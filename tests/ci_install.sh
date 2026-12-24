@@ -51,9 +51,15 @@ if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
   mkdir -p image/bin image/tmp
   cp "$(find busy -type f -name busybox -print -quit)" image/bin/busybox
   ln -s busybox image/bin/sh
-  tar -C image -cf - . | sudo docker import - arivo-test:local
+  # The runner uses umask 077. Keep credentials private but make the
+  # fixture executable without CAP_DAC_OVERRIDE inside the container.
+  chmod 0755 image image/bin image/bin/busybox
+  chmod 1777 image/tmp
+  tar --owner=0 --group=0 -C image -cf - . | sudo docker import - arivo-test:local
 )
 fi
+sudo docker run --rm --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true arivo-test:local /bin/busybox echo 'ok  fixture_runs_without_capabilities'
 # Keep existing services on the hosted runner untouched. Simulate a gateway
 # forwarding public 80/443 to isolated local ports, then test both a busy and
 # a free socket with real TLS. The application still receives the normal Host.
