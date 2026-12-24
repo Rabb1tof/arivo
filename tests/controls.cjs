@@ -1,0 +1,321 @@
+// UI-only contracts. Normal and installed end-to-end tests still run separately.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const { fixture, origin } = require('./control_fixture.cjs');
+const { startCoverage } = require('./ui_coverage.cjs');
+
+async function run() {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1380, height: 910 }, locale: 'ru-RU' });
+    const api = await fixture(page);
+    const hits = await startCoverage(page, 'controls');
+    page.setDefaultTimeout(11000);
+    const by = (selector) => page.locator(selector);
+    const act = (name, id) =>
+      by('[data-action="' + name + '"]' + (id ? '[data-id="' + id + '"]' : '')).first();
+    const field = (name, root = 'dialog') => by(root + ' [name="' + name + '"]');
+    const submit = async (root = 'dialog') => by(root + ' button[type=submit]').click();
+    const ready = async () => by('#view[aria-busy]').waitFor({ state: 'detached' });
+    async function nav(id) {
+      await by('#side [data-rail][data-id="' + id + '"]').click();
+      await by('#side [aria-current=page][data-id="' + id + '"]').waitFor();
+      await ready();
+      assert.equal(await by('.page-error').count(), 0);
+    }
+    async function confirm() {
+      await by('dialog [data-action=confirm]').click();
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+      await ready();
+    }
+    async function dismiss() {
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+    }
+
+    await page.goto(origin + '/#settings');
+    await field('code', '[data-form=handoff]').fill('transition');
+    await submit('[data-form=handoff]');
+    await act('access-confirm').click();
+    await act('access-confirm').waitFor({ state: 'detached' });
+    assert.equal(api.commands('panel/access-confirm').length, 1);
+    await field('domain', '[data-form=access-stage]').fill('New.Example.Test');
+    await submit('[data-form=access-stage]');
+    await by('dialog').filter({ hasText: '127.0.0.1:8731' }).waitFor();
+    assert.equal(await by('dialog a').getAttribute('href'), 'https://new.example.test/#settings');
+    await dismiss();
+    await act('access-mode', 'cancel').click();
+    assert.equal(api.commands('panel/access-mode').length, 0);
+    await confirm();
+    assert.deepEqual(api.commands('panel/access-mode'), [{ mode: 'cancel' }]);
+    console.log('ok  browser_contract_confirm_handoff_then_cancel_pending_domain');
+
+    await by('[data-change=word]').uncheck();
+    await by('body.noCaption').waitFor();
+    await by('[data-change=accent]').fill('#010101');
+    await by('[data-change=line][data-id="0"]').fill('#121212');
+    const colors = await page.evaluate(() => ({
+      graph: document.documentElement.style.getPropertyValue('--graph0'),
+      accent: document.documentElement.style.getPropertyValue('--cta'),
+    }));
+    assert.equal(colors.accent, '#010101');
+    assert.match(colors.graph, /^#[0-9a-f]{6}$/i);
+    assert.notEqual(colors.graph, '#121212');
+    await nav('overview');
+    await act('choose-image').click();
+    const chooseFile = by('dialog [data-change=upload]');
+    const samplePath = path.join(__dirname, '..', 'web', 'landscapes', '2.webp');
+    // Simulate denied IndexedDB access, then a transaction aborted by the browser.
+    await page.evaluate(() => {
+      const opened = indexedDB.open;
+      indexedDB.open = function () {
+        indexedDB.open = opened;
+        const request = {};
+        queueMicrotask(() => request.onerror());
+        return request;
+      };
+    });
+    await chooseFile.setInputFiles(samplePath);
+    await by('dialog [role=alert]').filter({ hasText: 'открыть хранилище изображений' }).waitFor();
+    await page.evaluate(() => {
+      const write = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (...args) {
+        IDBObjectStore.prototype.put = write;
+        const request = write.apply(this, args);
+        this.transaction.abort();
+        return request;
+      };
+    });
+    await chooseFile.setInputFiles([]);
+    await chooseFile.setInputFiles(samplePath);
+    await by('dialog [role=alert]').filter({ hasText: 'сохранить изображение' }).waitFor();
+    await chooseFile.setInputFiles([]);
+    await chooseFile.setInputFiles(samplePath);
+    await by('#scene.selectedArt').waitFor();
+    console.log('ok  browser_contract_image_storage_errors_are_recoverable');
+    await act('choose-image').click();
+    await act('fit', 'stretch').click();
+    await act('use-current').click();
+    await by('#scene.selectedArt').waitFor();
+    await act('choose-image').click();
+    assert.equal(await act('fit', 'stretch').getAttribute('aria-pressed'), 'true');
+    await dismiss();
+    console.log('ok  browser_contract_contrast_title_and_reuse_custom_image');
+
+    await page.setViewportSize({ width: 390, height: 820 });
+    await by('.mobilebar [data-action=menu]').click();
+    await by('body.open').waitFor();
+    await page.keyboard.press('Escape');
+    await by('body.open').waitFor({ state: 'detached' });
+    await page.setViewportSize({ width: 1380, height: 910 });
+    await act('about').click();
+    await by('dialog').filter({ hasText: 'Less overhead' }).waitFor();
+    await dismiss();
+    await act('rail').click();
+    await by('[data-change=node]').selectOption('edge');
+    await by('.hero h2').filter({ hasText: 'edge-fixture' }).waitFor();
+    await nav('nodes');
+    await act('switch-node', 'local').click();
+    await by('.hero h2').filter({ hasText: 'panel-fixture' }).waitFor();
+    await nav('nodes');
+    await act('invite').click();
+    await field('name').fill('lab');
+    await by('dialog [data-action=help]').click();
+    await by('.help-popup').filter({ hasText: 'подтвердить управление' }).waitFor();
+    await act('close-help').click();
+    await by('.help-popup').waitFor({ state: 'detached' });
+    assert.equal(await field('name').inputValue(), 'lab');
+    await field('control').check();
+    await field('updates').check();
+    await submit();
+    await act('copy-invite').click();
+    await by('html[data-copy=ok]').waitFor();
+    assert.match(await by('dialog pre').innerText(), /join --control --updates/);
+    await dismiss();
+    await act('revoke', 'watch').click();
+    await dismiss();
+    assert.equal(api.commands('panel/revoke').length, 0);
+    await act('revoke', 'watch').click();
+    await confirm();
+    assert.deepEqual(api.commands('panel/revoke'), [{ id: 'watch' }]);
+    console.log('ok  browser_contract_mobile_menu_node_selection_invite_and_revocation');
+
+    await nav('projects');
+    await act('go', 'deploy').click();
+    const input = (name) => field(name, '#deploy-form');
+    await input('project').fill('shop');
+    await input('repo').fill('https://example.test/team/shop.git');
+    await act('use-host').click();
+    assert.equal(await input('domains').inputValue(), 'shop.example.test');
+    await act('detect').click();
+    await act('choose-detected', 'systemd:package.json').click();
+    assert.equal(await input('method').inputValue(), 'systemd');
+    assert.equal(await input('start').inputValue(), 'npm start');
+    await act('choose-detected', 'docker:Dockerfile').click();
+    assert.equal(await input('method').inputValue(), 'docker');
+    assert.equal(await input('start').inputValue(), '');
+    assert.equal(await input('source').inputValue(), 'Dockerfile');
+    await act('choose-detected', 'compose:compose.yaml').click();
+    await input('port').fill('8080');
+    await input('bind').fill('18080');
+    const resume = api.holdPreview();
+    await Promise.all([
+      page.waitForRequest((req) => req.url().endsWith('/preview')),
+      act('preview').click(),
+    ]);
+    await input('bind').fill('18081');
+    resume();
+    await by('#toast').filter({ hasText: 'Настройки изменились' }).waitFor();
+    assert.equal(await by('#map-preview').innerText(), '');
+    await input('bind').fill('18080');
+    await act('preview').click();
+    await by('#map-preview').filter({ hasText: '127.0.0.1:18080' }).waitFor();
+    await act('choose-detected', 'systemd:go.mod').click();
+    assert.equal(await input('start').inputValue(), 'exec ./server');
+    assert.equal(await input('bind').inputValue(), '');
+    assert.equal(await by('#map-preview').innerText(), '');
+    assert.equal(api.commands('detect')[0].branch, 'main');
+    assert.equal(api.commands('deploy').length, 0);
+    console.log('ok  browser_contract_git_suggestions_clear_incompatible_commands_and_preview');
+
+    await nav('projects');
+    await by('button.dName[data-id="site:prod"]').click();
+    await by('[data-change=switch-instance]').selectOption('site:dev');
+    await act('redeploy', 'site:dev').click();
+    assert.equal(await input('instance').inputValue(), 'dev');
+    assert.equal(await input('method').isDisabled(), true);
+    await act('project-metrics', 'site:dev').click();
+    await by('[data-change=metric-target]').selectOption('docker:jobs');
+    await page.waitForURL(/docker%3Ajobs$/);
+    await ready();
+    assert.equal(api.commands('history').at(-1).series, 'docker:jobs');
+    await nav('domains');
+    await by('summary.tipSummary').click();
+    await by('pre').filter({ hasText: 'proxy_pass http://127.0.0.1:8080' }).waitFor();
+    await act('verify-domain', 'app.example.test').click();
+    await by('.check-result').filter({ hasText: 'HTTPS · HTTP 204' }).waitFor();
+    await act('edit-domain', 'app.example.test').click();
+    await field('host').fill('shop.example.test');
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    assert.deepEqual(api.commands('bind-domains')[0].domains, [
+      'keep.example.test',
+      'shop.example.test',
+    ]);
+    console.log('ok  browser_contract_switch_instance_and_source_preserve_sibling_domain');
+
+    await nav('services');
+    await act('sync-services').click();
+    await by('[data-service="docker:weather"]').waitFor();
+    await act('service-menu', 'docker:weather').click();
+    await act('restart-service').click();
+    assert.equal(api.commands('service-restart').length, 0);
+    await confirm();
+    assert.equal(api.commands('service-restart')[0].id, 'docker:weather');
+    assert.ok(api.commands('services').some((v) => v.refresh));
+    await act('service-menu', 'docker:weather').click();
+    await act('show-logs', 'docker:weather').click();
+    await by('#live').filter({ hasText: '503' }).waitFor();
+    await by('#live').filter({ hasText: 'Поток остановлен' }).waitFor();
+    await by('#log-window').filter({ hasText: 'last line' }).waitFor();
+    assert.equal(api.commands('logs').length, 2);
+    // Controlled visibility changes reproduce what a suspended browser tab reports.
+    for (const hidden of [true, false]) {
+      await page.evaluate((value) => {
+        if (value) Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+        else delete document.hidden;
+        document.dispatchEvent(new Event('visibilitychange'));
+      }, hidden);
+      await by('#live')
+        .filter({ hasText: hidden ? 'Пауза' : 'Поток остановлен' })
+        .waitFor();
+    }
+    assert.equal(api.commands('logs').length, 3);
+    await nav('traffic');
+    await by('.flowrow').filter({ hasText: 'weather' }).waitFor();
+    await act('iface', 'eth1').click();
+    await by('button.selected[data-id=eth1]').waitFor();
+    assert.equal(api.commands('traffic').at(-1).iface, 'eth1');
+    console.log('ok  browser_contract_confirm_restart_reconnect_logs_and_switch_interface');
+
+    await nav('cleanup');
+    await act('protection').click();
+    await by('dialog').filter({ hasText: 'резервные копии' }).waitFor();
+    await dismiss();
+    await act('preview-clean').click();
+    await by('dialog .cleanFile').filter({ hasText: 'previous.log.gz' }).waitFor();
+    assert.ok(!(await by('dialog').innerText()).includes('skip.tmp'));
+    await act('remove-files').click();
+    await dismiss();
+    assert.equal(api.commands('cleanup-run').length, 0);
+    await act('preview-clean').click();
+    await act('remove-files').click();
+    await confirm();
+    assert.deepEqual(
+      api.commands('cleanup-run').map((r) => r.confirmed),
+      ['preview-hash'],
+    );
+    console.log('ok  browser_contract_cleanup_requires_confirmation_and_the_reviewed_fingerprint');
+
+    await nav('integrations');
+    await act('test-channel', 'webhook').click();
+    await dismiss();
+    assert.equal(api.commands('panel/test-channel').length, 0);
+    await act('test-channel', 'webhook').click();
+    await confirm();
+    await by('.deliveryrow').filter({ hasText: 'Ошибка' }).waitFor();
+    await act('retry-delivery', 'webhook:41').click();
+    await by('.deliveryrow').filter({ hasText: 'Отправлено' }).waitFor();
+    assert.deepEqual(api.commands('panel/test-channel'), [{ channel: 'webhook', node: 'local' }]);
+    assert.deepEqual(api.commands('panel/retry-delivery'), [{ channel: 'webhook', id: 41 }]);
+    console.log('ok  browser_contract_cancel_test_notification_and_retry_a_failed_delivery');
+
+    await nav('settings');
+    await act('go', 'updates').click();
+    await by('[data-change=update-checks]').uncheck();
+    await act('check-release').click();
+    await ready();
+    assert.deepEqual(api.commands('panel/update-checks'), [{ enabled: false }]);
+    assert.equal(api.commands('panel/check-release').length, 1);
+    assert.equal(await by('[name=target][value=watch]').isDisabled(), true);
+    assert.equal(await by('[name=target][value=watch]').isChecked(), false);
+    assert.equal(await by('[name=target][value=local]').isChecked(), true);
+    await act('plan-release').click();
+    await by('dialog').filter({ hasText: 'Панель и локальный агент → Edge' }).waitFor();
+    await dismiss();
+    assert.equal(api.commands('panel/start-release').length, 0);
+    await act('plan-release').click();
+    await confirm();
+    await by('#view span.gold')
+      .filter({ hasText: /^Обновление$/ })
+      .waitFor();
+    assert.deepEqual(api.commands('panel/start-release'), [
+      { ids: ['local', 'edge'], version: '0.2.0' },
+    ]);
+    assert.equal(await act('plan-release').isDisabled(), true);
+    // Polling observes the simulated failure without a second install request.
+    await act('retry-upgrade').click();
+    await by('#view .good').filter({ hasText: 'Готово' }).first().waitFor();
+    assert.equal(api.commands('panel/retry-release').length, 1);
+    await act('rollback-panel').click();
+    await by('dialog').filter({ hasText: 'могут быть потеряны' }).waitFor();
+    await confirm();
+    assert.equal(api.commands('panel/rollback-panel').length, 1);
+    console.log('ok  browser_contract_rollout_order_observer_exclusion_retry_and_rollback');
+    api.check();
+    await hits();
+  } finally {
+    await browser.close();
+  }
+}
+run().catch((e) => {
+  console.error(
+    e.message.slice(0, 480),
+    e.stack
+      .split('\n')
+      .filter((l) => l.includes('controls.cjs'))
+      .join('\n'),
+  );
+  process.exitCode = 1;
+});

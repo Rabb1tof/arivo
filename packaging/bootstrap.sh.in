@@ -1,39 +1,88 @@
+# Preserve stdin for curl and open the SSH terminal only for interactive setup.
+# The final call runs only after the shell has parsed the complete function.
+arivo_bootstrap() {
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    case "${1:-}" in
+        -h|--help)
+            printf '%s\n' 'Arivo · Linux x86_64 / ARM64' \
+                'Панель: sh install.sh [panel] [--local] [--port 8731]' \
+                'Агент:  sh install.sh agent'
+            return 0 ;;
+        panel) shift ;;
+        agent|--agent) shift; set -- --agent "$@" ;;
+        ''|--local|--port|--port=*|--public-ip|--public-ip=*|--accept-acme) ;;
+        *) printf 'Неизвестный параметр. Используйте panel или agent.\n' >&2; return 2 ;;
+    esac
+    [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] && [ -f /sys/fs/cgroup/cgroup.controllers ] || {
+        printf 'Для Arivo нужен Linux с systemd и cgroup v2.\n' >&2; return 1
+    }
+    case "$(uname -m)" in x86_64|aarch64) ;; *)
+        printf 'Нужна архитектура x86_64 или ARM64.\n' >&2; return 1 ;;
+    esac
+    for tool in curl openssl gzip sha256sum base64 install cmp mktemp; do
+        command -v "$tool" >/dev/null || { printf 'Не найдена утилита %s.\n' "$tool" >&2; return 1; }
+    done
+    # Elevate once. The download directory and all verified files belong to root.
+    if [ "$(id -u)" -ne 0 ]; then
+        command -v sudo >/dev/null || { printf 'Запустите установку от root или установите sudo.\n' >&2; return 1; }
+        set -- sudo -- sh -s -- "$channel" "$payload" "$key" "$@"
+    else
+        set -- sh -s -- "$channel" "$payload" "$key" "$@"
+    fi
+    "$@" <<'ARIVO_INSTALL'
+set -eu
+umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-role=${1:-panel}
-if [ "$#" -gt 0 ]; then shift; fi
-case "$role" in agent) set -- --agent "$@";; panel) ;; *) echo 'Expected panel or agent' >&2; exit 1;; esac
-[ "$(id -u)" -eq 0 ] || { echo 'Run the verified installer using sudo.' >&2; exit 1; }
-[ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] || { echo 'Linux and systemd required' >&2; exit 1; }
-arch=$(uname -m)
-case "$arch" in x86_64|aarch64) ;; *) echo 'Unsupported architecture' >&2;exit 1;; esac
-for tool in openssl gzip sha256sum curl; do command -v "$tool" >/dev/null || { echo "Install $tool first" >&2; exit 1; }; done
+[ "$(id -u)" -eq 0 ] || exit 1
+channel=$1
+payload=$2
+key=$3
+shift 3
 tmp=$(mktemp -d /tmp/arivo.XXXXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
+arch=$(uname -m)
 base="arivo-linux-$arch"
+fail() {
+    printf 'Arivo: %s\n' "$1" >&2
+    exit 1
+}
 fetch() {
-    case "$channel" in
-        file:///*) cp -- "${channel#file://}/$base.$1" "$tmp/$1";;
-        https://*) curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize "$2" --max-time 180 "$channel/$base.$1" -o "$tmp/$1";;
-        *) return 1;;
+    case "$payload" in
+        file:///*) cp -- "${payload#file://}/$base.$1" "$tmp/$1";;
+        https://*) curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 \
+          --connect-timeout 10 --max-filesize "$2" --max-time 180 "$payload/$base.$1" -o "$tmp/$1";;
+        *) fail 'Нужен проверенный адрес загрузки.';;
     esac
 }
+printf 'Arivo · Linux %s\n' "$arch"
 printf '%s' "$key" | base64 -d > "$tmp/release.pub"
 if [ -f /etc/arivo/release.pub ] && ! cmp -s /etc/arivo/release.pub "$tmp/release.pub"; then
-    echo 'The release key has changed. Check its fingerprint before replacing it.' >&2
-    exit 1
+    fail 'Ключ подписи изменился. Сверьте его отпечаток перед повторной установкой.'
 fi
 fetch json 8192
 fetch sig 64
-openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$tmp/json" -sigfile "$tmp/sig"
-grep -qF "\"arch\":\"$arch\"" "$tmp/json"
+openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$tmp/json" \
+    -sigfile "$tmp/sig" >/dev/null || fail 'Подпись пакета недействительна.'
+grep -qF "\"arch\":\"$arch\"" "$tmp/json" || fail 'Несовместимая архитектура.'
 sha=$(sed -n 's/^.*"sha256":"\([0-9a-f]\{64\}\)".*$/\1/p' "$tmp/json")
 archive_sha=$(sed -n 's/^.*"archive_sha256":"\([0-9a-f]\{64\}\)".*$/\1/p' "$tmp/json")
-[ -n "$sha" ] && [ -n "$archive_sha" ] || exit 1
+bytes=$(sed -n 's/^.*"bytes":\([0-9]\{1,8\}\).*$/\1/p' "$tmp/json")
+[ -n "$sha" ] && [ -n "$archive_sha" ] && [ "$bytes" -gt 0 ] && [ "$bytes" -le 67108864 ] || fail 'Неверное описание пакета.'
 fetch gz 67108864
-printf '%s  %s\n' "$archive_sha" "$tmp/gz" | sha256sum -c --status -
+printf '%s  %s\n' "$archive_sha" "$tmp/gz" | sha256sum -c --status - || fail 'Архив повреждён.'
 (ulimit -f 131072; gzip -dc "$tmp/gz" > "$tmp/arivo")
-printf '%s  %s\n' "$sha" "$tmp/arivo" | sha256sum -c --status -
+[ "$(wc -c < "$tmp/arivo")" -eq "$bytes" ] || fail 'Размер программы не совпал.'
+printf '%s  %s\n' "$sha" "$tmp/arivo" | sha256sum -c --status - || fail 'Контрольная сумма программы не совпала.'
 chmod 0700 "$tmp/arivo"
-"$tmp/arivo" install "$@"
+printf 'Подпись и контрольные суммы проверены.\n'
+if ( : </dev/tty ) 2>/dev/null; then
+    "$tmp/arivo" install "$@" </dev/tty
+else
+    "$tmp/arivo" install "$@" </dev/null
+fi
 install -m 0644 "$tmp/release.pub" /etc/arivo/release.pub
-printf '%s\n' "$channel" >/etc/arivo/channel
+printf '%s\n' "$channel" > "$tmp/channel"
+install -m 0600 "$tmp/channel" /etc/arivo/channel
+ARIVO_INSTALL
+}
+arivo_bootstrap "$@"

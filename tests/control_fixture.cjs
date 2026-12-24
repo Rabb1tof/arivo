@@ -1,0 +1,307 @@
+// Isolated browser contracts for failures and confirmation flows. Static files
+// come from web/. Intercept every request before DNS, including the mock API.
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+
+const origin = 'https://panel.arivo.test';
+const root = path.join(__dirname, '..', 'web');
+const assets = new Set(
+  fs
+    .readdirSync(root)
+    .concat(fs.readdirSync(path.join(root, 'landscapes')).map((n) => 'landscapes/' + n)),
+);
+const ts = Math.floor(Date.now() / 1000);
+const host = {
+  name: 'panel-fixture',
+  total: 1024 ** 3,
+  capacity: 8 * 1024 ** 3,
+  os: 'Linux',
+  cores: 1,
+  interface: 'eth0',
+};
+const snapshot = {
+  ts,
+  host,
+  services: {},
+  free: 4 * 1024 ** 3,
+  ram: 128 * 1024 ** 2,
+  disk: 4 * 1024 ** 3,
+  uptime: 4100,
+  cpu: 8,
+  load: [1, 1, 1],
+};
+const nodes = [
+  {
+    id: 'local',
+    local: true,
+    control: true,
+    updates: true,
+    online: true,
+    version: '0.1.0',
+    update_available: true,
+    snapshot,
+  },
+  {
+    id: 'edge',
+    name: 'Edge',
+    control: true,
+    updates: true,
+    online: true,
+    version: '0.1.0',
+    update_available: true,
+    snapshot: { ...snapshot, host: { ...host, name: 'edge-fixture' } },
+  },
+  {
+    id: 'watch',
+    name: 'Observer',
+    control: false,
+    updates: false,
+    online: true,
+    version: '0.1.0',
+    update_available: true,
+    snapshot,
+  },
+];
+const app = {
+  id: 'site:prod',
+  project: 'site',
+  instance: 'prod',
+  method: 'compose',
+  version: 'release-a',
+  branch: 'main',
+  source: 'compose.yaml',
+  service: 'web',
+  repo: 'https://example.test/team/site.git',
+  directory: '',
+  port: 8080,
+  domains: ['app.example.test', 'keep.example.test'],
+  variables: ['SECRET_NAME'],
+  runtime: {
+    targets: ['docker:front', 'docker:jobs'],
+    endpoint: '127.0.0.1:8080',
+    running: true,
+    changed: ts,
+  },
+};
+const projects = [
+  app,
+  { ...app, id: 'site:dev', instance: 'dev', domains: [], branch: 'dev', version: 'release-b' },
+];
+const external = {
+  instance: 'site:prod',
+  host: 'app.example.test',
+  target: '127.0.0.1:8080',
+  enabled: true,
+  external: true,
+};
+const service = {
+  name: 'weather',
+  kind: 'docker',
+  id: 'docker:weather',
+  running: true,
+  monitor: true,
+  restart: true,
+  state: 'running',
+};
+const release = {
+  current: '0.1.0',
+  available: '0.2.0',
+  configured: true,
+  checked: ts,
+  rollback: true,
+};
+const clean = {
+  mode: 'off',
+  weekday: 0,
+  hour: 3,
+  minute: 0,
+  days: [7, 7, 7, 7],
+  selected: [true, false, false, false],
+};
+const preview = {
+  count: 1,
+  bytes: 1024,
+  confirmed: 'preview-hash',
+  items: [
+    { kind: 0, name: 'previous.log.gz', bytes: 1024, age: 10 },
+    { kind: 2, name: 'skip.tmp', bytes: 512, age: 19 },
+  ],
+};
+
+async function fixture(page) {
+  const calls = [],
+    errors = [];
+  let pending = 'panel.arivo.test',
+    daily = true,
+    rollout = '',
+    sent = false,
+    logAttempts = 0;
+  // Do not touch the user's clipboard. Verify the copied invitation locally.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText: async (value) => {
+          if (value !== 'test-invitation') throw Error('Wrong invitation');
+          document.documentElement.dataset.copy = 'ok';
+        },
+      },
+    });
+  });
+  let previewBlocked;
+  function holdPreview() {
+    let resume;
+    previewBlocked = new Promise((resolve) => {
+      resume = resolve;
+    });
+    return resume;
+  }
+  const commands = (name) => calls.filter((c) => c.name === name).map((c) => c.body);
+  const responses = {
+    'auth/status': () => ({ registered: true, password: true, handoff: true }),
+    'auth/handoff': () => ({ owner: 'qa', token: 'test-session' }),
+    'panel/nodes': () => nodes,
+    'panel/settings': () => ({ zone: 'example.test' }),
+    'panel/access': () => ({ tls: true, mode: 'domain', local_port: 8731, managed: true, pending }),
+    'panel/access-stage': ({ domain }) => ({
+      external: true,
+      code: 'test-code',
+      domain: (pending = domain),
+      port: 8731,
+    }),
+    'panel/access-confirm': () => {
+      pending = '';
+      return {};
+    },
+    'panel/access-mode': () => {
+      pending = '';
+      return {};
+    },
+    'panel/invite': () => ({ code: 'test-invitation', expires: ts + 600, fingerprint: 'fixture' }),
+    'panel/revoke': () => true,
+    'panel/channels': () => ({
+      channels: { webhook: { enabled: true, has_secret: true } },
+      rules: { traffic_gb: 5 },
+    }),
+    'panel/test-channel': () => true,
+    'panel/deliveries': () => [
+      {
+        id: 41,
+        channel: 'webhook',
+        state: sent ? 'sent' : 'failed',
+        message: 'test message',
+        ts,
+        tries: sent ? 1 : 3,
+      },
+    ],
+    'panel/retry-delivery': () => {
+      sent = true;
+      return true;
+    },
+    'panel/update-checks': ({ enabled }) => (daily = enabled),
+    'panel/release': () => {
+      const plan = rollout
+        ? {
+            version: '0.2.0',
+            steps: [
+              { name: 'Arivo', state: rollout, id: 'local' },
+              { name: 'Edge', id: 'edge', state: rollout === 'done' ? 'done' : 'waiting' },
+            ],
+          }
+        : null;
+      if (rollout === 'applying') rollout = 'reverted';
+      return { nodes, release, checks: daily, plan };
+    },
+    'panel/check-release': () => ({ release }),
+    'panel/start-release': () => {
+      rollout = 'applying';
+      return {};
+    },
+    'panel/retry-release': () => {
+      rollout = 'done';
+      return {};
+    },
+    'panel/rollback-panel': () => true,
+    storage: () => ({ minutes: 1 }),
+    overview: (_, node) => nodes.find((n) => n.id === node).snapshot,
+    projects: () => projects,
+    history: () => [{ ts: ts - 60, step: 60, cpu: 6, ram: 512, rd: 100, wr: 125 }],
+    events: () => [],
+    services: () => ({ control: true, items: [service], version: 0, warning: '' }),
+    'service-restart': () => true,
+    domains: () => [external],
+    'bind-domains': () => ({}),
+    'domain-check': () => ({ addresses: ['192.0.2.1'], http_status: 204, tls: true }),
+    detect: () => ({ files: ['compose.yaml', 'Dockerfile', 'package.json', 'go.mod'] }),
+    preview: ({ config }) => ({
+      hash: 'file-fingerprint',
+      service: 'web',
+      port: 8080,
+      changes: [{ service: 'web', isolated_name: true }],
+      bind: config.bind,
+    }),
+    'cleanup-policy': () => ({ policy: clean, events: [] }),
+    'cleanup-preview': () => preview,
+    'cleanup-run': () => ({ count: 1 }),
+    traffic: ({ iface }) => ({
+      interfaces: ['eth0', 'eth1'],
+      iface: iface || 'eth0',
+      since: ts - 60,
+      month_rx: 123,
+      month_tx: 45,
+      points: [],
+      speed: 0,
+      by_app: { 'docker:weather': { rx: 123, tx: 45 } },
+    }),
+  };
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.route('**/*', async (route) => {
+    const req = route.request(),
+      url = new URL(req.url());
+    if (url.origin !== origin) {
+      errors.push('Unexpected off-site request');
+      return route.abort();
+    }
+    if (!url.pathname.startsWith('/api/v1/')) {
+      const file = url.pathname.slice(1) || 'index.html';
+      if (!assets.has(file)) {
+        errors.push('Missing fixture asset ' + file);
+        return route.abort();
+      }
+      return route.fulfill({ path: path.join(root, file) });
+    }
+    const parts = url.pathname.slice(8).split('/');
+    const node = parts[0] === 'nodes' ? parts[1] : '';
+    const name = node ? parts[2] : parts.join('/');
+    const body = req.postDataJSON() || {};
+    calls.push({ name, node, body });
+    if (name === 'stream')
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: 'data: ' + JSON.stringify(nodes.find((n) => n.id === node).snapshot) + '\n\n',
+      });
+    if (name === 'logs') {
+      if (!logAttempts++)
+        return route.fulfill({
+          status: 503,
+          contentType: 'text/plain',
+          body: 'fixture unavailable',
+        });
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: 'data: {"text":"INFO last line","end":false}\n\ndata: {"text":"","end":true}\n\n',
+      });
+    }
+    if (!Object.hasOwn(responses, name)) {
+      errors.push('Unexpected API request ' + name);
+      return route.fulfill({ status: 400, json: { error: 'Unexpected route' } });
+    }
+    if (name === 'preview' && previewBlocked) {
+      await previewBlocked;
+      previewBlocked = undefined;
+    }
+    return route.fulfill({ json: responses[name](body, node) });
+  });
+  return { commands, holdPreview, check: () => assert.deepEqual(errors, []) };
+}
+module.exports = { fixture, origin };

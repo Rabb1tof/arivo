@@ -46,7 +46,6 @@ const $ = (s) => document.querySelector(s),
       /[&<>"']/g,
       (v) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[v],
     );
-const nums = (v, n = 1) => v.toFixed(n).replace('.', ',');
 
 Object.assign(paths, {
   nodes: paths.server,

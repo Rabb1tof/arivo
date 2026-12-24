@@ -44,6 +44,7 @@ root=$PWD
 if [[ "${ARIVO_BROWSER_TESTS:-}" == yes ]]; then
     export ARIVO_UI_COVERAGE="$work/browser"
     node tests/browser.cjs "$app"
+    node tests/controls.cjs
 fi
 if [[ "${ARIVO_ACME_TESTS:-}" == yes ]]; then
     bash tests/acme.sh
@@ -52,6 +53,7 @@ if [[ "${ARIVO_INSTALL_COVERAGE:-}" == yes ]]; then
     bash tests/coverage_services.sh "$app" "$work"
 fi
 if [[ -n "${ARIVO_UI_COVERAGE:-}" ]]; then
+    node tests/ui_coverage.cjs "$ARIVO_UI_COVERAGE" --live-only > "$out/browser-live.md"
     node tests/ui_coverage.cjs "$ARIVO_UI_COVERAGE" | tee "$out/browser.md"
 fi
 find "$work" -name '*.profraw' -size +0 -print0 | xargs -0 "$llvm/llvm-profdata" merge -sparse -o "$work/coverage.profdata"
@@ -76,6 +78,8 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         if [[ -f "$out/browser.md" ]]; then
             echo
             cat "$out/browser.md"
+            echo
+            cat "$out/browser-live.md"
         fi
     } >> "$GITHUB_STEP_SUMMARY"
 fi

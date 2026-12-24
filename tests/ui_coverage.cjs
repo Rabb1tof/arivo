@@ -1,6 +1,7 @@
 // Save only per-function V8 counters from our own static modules. Never retain
 // page HTML, browser storage, request bodies or URLs with session information.
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const path = require('node:path');
 const sources = path.join(__dirname, '..', 'web');
 const modules = fs
@@ -8,6 +9,14 @@ const modules = fs
   .filter((name) => name.endsWith('.js'))
   .sort();
 
+function source(file) {
+  return fs.readFileSync(path.join(sources, file), 'utf8').replaceAll('\r\n', '\n');
+}
+function version() {
+  const hash = createHash('sha256');
+  for (const name of modules) hash.update(name).update(source(name));
+  return hash.digest('hex');
+}
 async function startCoverage(page, suite) {
   const dir = process.env.ARIVO_UI_COVERAGE;
   if (!dir) return async () => {};
@@ -15,13 +24,16 @@ async function startCoverage(page, suite) {
   const stats = {};
   return async (resume = false) => {
     for (const script of await page.coverage.stopJSCoverage()) {
-      if (!script.url?.startsWith('http://')) continue;
+      if (!script.url) continue;
       const location = new URL(script.url);
       const file = location.pathname.slice(1);
-      if (!['localhost', '127.0.0.1'].includes(location.hostname) || !modules.includes(file))
-        continue;
-      const source = fs.readFileSync(path.join(sources, file), 'utf8').replaceAll('\r\n', '\n');
-      if (script.source && source !== script.source.replaceAll('\r\n', '\n'))
+      const app =
+        suite === 'controls'
+          ? location.origin === 'https://panel.arivo.test'
+          : ['localhost', '127.0.0.1'].includes(location.hostname);
+      if (!app || !modules.includes(file)) continue;
+      const code = source(file);
+      if (script.source && code !== script.source.replaceAll('\r\n', '\n'))
         throw Error('UI coverage and local source differ in ' + file);
       const counters = (stats[file] ??= {});
       for (const fn of script.functions) {
@@ -30,7 +42,7 @@ async function startCoverage(page, suite) {
         const key = entry.startOffset + '-' + entry.endOffset;
         const counter = (counters[key] ??= {
           name: fn.functionName,
-          line: source.slice(0, entry.startOffset).split('\n').length,
+          line: code.slice(0, entry.startOffset).split('\n').length,
           hit: false,
         });
         counter.hit ||= entry.count > 0;
@@ -41,16 +53,23 @@ async function startCoverage(page, suite) {
       return;
     }
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, suite + '.json'), JSON.stringify(stats));
+    fs.writeFileSync(
+      path.join(dir, suite + '.json'),
+      JSON.stringify({ version: version(), stats }),
+    );
   };
 }
 
-function report(dir) {
+function report(dir, liveOnly) {
   const data = {};
-  for (const suite of ['browser', 'installed']) {
+  const suites = liveOnly ? ['browser', 'installed'] : ['browser', 'installed', 'controls'];
+  const sourceVersion = version();
+  for (const suite of suites) {
     const file = path.join(dir, suite + '.json');
     if (!fs.existsSync(file)) continue;
-    for (const [module, entries] of Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))) {
+    const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (snapshot.version !== sourceVersion) throw Error('Stale UI counters for ' + suite);
+    for (const [module, entries] of Object.entries(snapshot.stats)) {
       const row = (data[module] ??= {});
       for (const [key, item] of Object.entries(entries)) {
         const merged = (row[key] ??= item);
@@ -61,7 +80,11 @@ function report(dir) {
   const unseen = modules.filter((k) => !data[k]);
   if (unseen.length)
     throw Error('UI modules not loaded by browser scenarios: ' + unseen.join(', '));
-  console.log('### Browser coverage');
+  console.log(
+    liveOnly
+      ? '### Browser coverage with real APIs'
+      : '### Browser coverage including controlled API responses',
+  );
   console.log(
     'V8 entry counters in browser workflows. Includes anonymous callbacks, excludes top-level scripts and Node-only tests.\n',
   );
@@ -89,4 +112,4 @@ function report(dir) {
     );
 }
 module.exports = { startCoverage };
-if (require.main === module) report(process.argv[2]);
+if (require.main === module) report(process.argv[2], process.argv.includes('--live-only'));

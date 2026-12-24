@@ -172,6 +172,8 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment: release
+    outputs:
+      installer: ${{ steps.sign.outputs.installer }}
     permissions:
       contents: write
     timeout-minutes: 10
@@ -184,6 +186,7 @@ jobs:
           pattern: arivo-linux-*
           path: binaries
       - name: Verify the tag and sign the tested artifacts
+        id: sign
         env:
           SIGNING_KEY: ${{ secrets.ARIVO_RELEASE_KEY_PEM }}
         run: |
@@ -196,24 +199,70 @@ jobs:
           trap 'rm -f -- "$key"' EXIT
           printf '%s\n' "$SIGNING_KEY" > "$key"
           unset SIGNING_KEY
+          openssl pkey -in "$key" -pubout | cmp - packaging/release.pub
+          export ARIVO_PAYLOAD_BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           for arch in x86_64 aarch64; do
             dir="binaries/arivo-linux-$arch"
             (cd "$dir" && sha256sum -c arivo.sha256)
             ARIVO_ARCH="$arch" ARIVO_VERSION="$version" sh packaging/package.sh "$dir/arivo" "$key" dist "https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
           done
-          (cd dist && sha256sum -c SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS && sh -n install.sh)
+          echo "installer=$(sha256sum dist/install.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Publish binaries, checksums and install instructions
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           {
-            echo '## Установка панели'
+            echo "## Arivo ${GITHUB_REF_NAME}"
+            echo 'Панель для Linux с systemd и cgroup v2. Поддерживаются x86_64 и ARM64. Docker нужен только для контейнерных приложений.'
+            echo
+            echo '### Установка панели'
+            echo '```sh'
+            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh"
+            echo '```'
+            echo 'Выполните на VPS. Команда выведет адрес и одноразовый код владельца. Код действует 10 минут.'
+            echo
+            echo '### Дополнительный сервер'
+            echo '```sh'
+            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh -s -- agent"
+            echo '```'
+            echo "Затем создайте приглашение в разделе «Серверы» и выполните \`sudo arivo join\` на дополнительном сервере."
+            echo
+            echo '### Установка этой версии с предварительной проверкой загрузчика'
             echo '```sh'
             cat dist/install-panel.txt
             echo '```'
-            echo '## Установка агента'
-            echo '```sh'
-            cat dist/install-agent.txt
-            echo '```'
+            echo "SHA-256 установщика \`$(sha256sum dist/install.sh | cut -d' ' -f1)\`"
+            echo
+            echo "[Руководство](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · [Результаты CI](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } > "$RUNNER_TEMP/release.md"
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Arivo $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release.md"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest --title "Arivo $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release.md"
+
+  verify-release:
+    name: "Public curl · ${{ matrix.role }} · ${{ matrix.arch }}"
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: x86_64, role: panel}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, role: panel}
+          - {runner: ubuntu-24.04, arch: x86_64, role: agent}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-linux-${{ matrix.arch }}
+          path: dist
+      - name: Run the README command anonymously and compare the installed binary
+        env:
+          HASH: ${{ needs.release.outputs.installer }}
+          ROLE: ${{ matrix.role }}
+        run: |
+          (cd dist && sha256sum -c arivo.sha256)
+          python3 -u tests/public_install.py dist/arivo "$HASH" "$ROLE"

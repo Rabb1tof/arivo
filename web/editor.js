@@ -125,6 +125,7 @@ function sync(f) {
 on('use-host', (id) => {
   const f = $('#deploy-form');
   f.elements.domains.value = id;
+  invalidatePreview(f);
   sync(f);
 });
 on('detect', async (_, el) => {
@@ -151,7 +152,11 @@ on('detect', async (_, el) => {
 on('choose-detected', (id, b) => {
   const [method, file] = id.split(':'),
     f = b.form;
-  if (!f.elements.method.disabled) f.elements.method.value = method;
+  if (f.elements.method.disabled && f.elements.method.value !== method) return;
+  if (f.elements.method.value !== method) {
+    f.elements.method.value = method;
+    resetLaunch(f);
+  }
   if (method !== 'systemd') f.elements.source.value = file;
   else {
     const options = {
@@ -171,8 +176,22 @@ on('choose-detected', (id, b) => {
     f.elements.start.value = start;
     f.elements.source.value = '';
   }
+  invalidatePreview(f);
   sync(f);
 });
+function invalidatePreview(f) {
+  $('#map-preview').replaceChildren();
+  delete f.dataset.preview;
+  delete f.dataset.hash;
+}
+function resetLaunch(form) {
+  const controls = form.elements;
+  controls.source.value = '';
+  controls.start.value = '';
+  controls.build.value = '';
+  if (controls.method.value === 'systemd') controls.bind.value = '';
+  invalidatePreview(form);
+}
 export async function editor(signal) {
   const edit = state.route === 'edit-project',
     fork = state.route === 'fork';
@@ -274,24 +293,21 @@ export async function editor(signal) {
       f.elements.method.disabled = edit;
       f.oninput = () => {
         sync(f);
-        $('#map-preview').replaceChildren();
-        delete f.dataset.preview;
+        invalidatePreview(f);
       };
       sync(f);
     },
   };
 }
 onChange('launch-method', (_, el) => {
-  const controls = el.form.elements;
-  controls.source.value = '';
-  controls.start.value = '';
-  controls.build.value = '';
-  if (el.value === 'systemd') controls.bind.value = '';
+  resetLaunch(el.form);
   sync(el.form);
 });
 async function preview(f) {
   const config = model(f);
   const result = await mutate('preview', { config, edit: state.route === 'edit-project' });
+  if (!f.isConnected || JSON.stringify(config) !== JSON.stringify(model(f)))
+    throw Error('Настройки изменились. Проверьте порты заново.');
   paint(
     '#map-preview',
     html`<div class="domainExample">

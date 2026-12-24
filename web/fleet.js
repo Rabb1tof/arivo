@@ -86,7 +86,10 @@ on('invite', () => {
         ${field('name', 'Название сервера', '', { required: true, placeholder: 'vps-02', maxLength: 70 })}
         ${field('address', 'Адрес панели для агента', address, { required: true, placeholder: 'panel.example.org:8732' })}
         ${toggle('local', 'Только через локальный туннель', false)}
-        ${toggle('control', 'Разрешить управление проектами', false, 'grant-control')}
+        <div class="row wrap">
+          ${toggle('control', 'Разрешить управление проектами', false, 'grant-control')}
+          ${help('Панель сможет запускать, изменять и останавливать приложения на этом сервере. На агенте нужно отдельно подтвердить управление при подключении. Обновления разрешаются отдельно.')}
+        </div>
         <div id="allow-updates" hidden>
           ${toggle('updates', 'Разрешить обновление агента', false)}
         </div>

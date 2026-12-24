@@ -17,3 +17,4 @@
 *.html text eol=lf
 *.svg text eol=lf
 *.webp binary
+*.pub text eol=lf

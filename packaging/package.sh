@@ -6,12 +6,16 @@ bin=$(realpath "$1")
 key=$(realpath "$2")
 out=$3
 channel=${4:-https://github.com/Rabb1tof/arivo/releases/latest/download}
+# Pin the three downloads to one release while leaving the update channel on latest.
+payload=${ARIVO_PAYLOAD_BASE:-$channel}
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-case "$channel" in
-    https://*|file:///*) ;;
-    *) echo "Use a public HTTPS channel or a local directory." >&2; exit 1;;
-esac
-case "$channel" in *[!A-Za-z0-9._:/-]*) echo 'Invalid release channel' >&2; exit 1;; esac
+for base in "$channel" "$payload"; do
+    case "$base" in
+        https://*|file:///*) ;;
+        *) echo "Use a public HTTPS channel or a local directory." >&2; exit 1;;
+    esac
+    case "$base" in *[!A-Za-z0-9._:/-]*) echo 'Invalid release channel' >&2; exit 1;; esac
+done
 version=${ARIVO_VERSION:-}
 if [ -z "$version" ]; then version=$("$bin" --version | awk '$1=="arivo"{print $2}'); fi
 printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$'
@@ -30,6 +34,7 @@ openssl pkey -in "$key" -pubout -out release.pub
 openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in "$stem.json" -sigfile "$stem.sig"
 {
     printf '#!/bin/sh\nset -eu\numask 077\nchannel="%s"\n' "$channel"
+    printf 'payload="%s"\n' "$payload"
     printf 'key="%s"\n' "$(base64 -w0 release.pub)"
     cat "$here/bootstrap.sh.in"
 } > install.sh
@@ -40,6 +45,6 @@ sha256sum release.pub
 if [ "$channel" != "${channel#https://}" ]; then
     # The pinned digest belongs on a trusted download page outside the code it verifies.
     for role in panel agent; do
-        printf '(f=$(mktemp) && trap '\''rm -f -- "$f"'\'' EXIT && curl -qfsSL --proto "=https" --proto-redir "=https" "%s/install.sh" -o "$f" && printf "%%s  %%s\\n" "%s" "$f" | sha256sum -c --status - && sudo sh "$f" %s)\n' "$channel" "$(sha256sum install.sh | cut -d' ' -f1)" "$role" > "install-$role.txt"
+        printf '(f=$(mktemp) && trap '\''rm -f -- "$f"'\'' EXIT && curl -qfsSL --proto "=https" --proto-redir "=https" "%s/install.sh" -o "$f" && printf "%%s  %%s\\n" "%s" "$f" | sha256sum -c --status - && sh "$f" %s)\n' "$payload" "$(sha256sum install.sh | cut -d' ' -f1)" "$role" > "install-$role.txt"
     done
 fi

@@ -158,7 +158,7 @@ async function customImage(mode, file) {
     const req = indexedDB.open('arivo-pictures', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('images');
     req.onsuccess = () => ok(req.result);
-    req.onerror = () => fail(req.error);
+    req.onerror = () => fail(new Error('Не удалось открыть хранилище изображений в браузере.'));
   });
   try {
     return await new Promise((ok, fail) => {
@@ -166,7 +166,14 @@ async function customImage(mode, file) {
       const store = tx.objectStore('images');
       const r = mode === 'get' ? store.get(state.node) : store.put(file, state.node);
       tx.oncomplete = () => ok(r.result);
-      tx.onabort = () => fail(tx.error);
+      tx.onabort = () =>
+        fail(
+          new Error(
+            mode === 'get'
+              ? 'Не удалось прочитать изображение.'
+              : 'Не удалось сохранить изображение в браузере. Проверьте свободное место.',
+          ),
+        );
     });
   } finally {
     db.close();

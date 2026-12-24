@@ -18,17 +18,18 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
 
-def check_command(www, temp):
+def check_command(www, temp, channel):
     command = (www / "install-panel.txt").read_text()
     assert len(command.splitlines()) == 1
     assert command.startswith("(f=$(mktemp)") and "https://127.0.0.1:" in command
     assert "sha256sum -c" in command
-    assert "sudo sh" in command
+    assert 'sh "$f" panel' in command
     subprocess.run(["sh", "-n", str(www / "install-agent.txt")], check=True)
 
-    def invoke(should_succeed, stage="original"):
+    def invoke(should_succeed, stage="original", *, short=False):
         profiles = os.environ.get("ARIVO_CLI_PROFILE")
-        result = subprocess.run(["sh", "-c", command], input=b"", timeout=100,
+        run = f"curl -fsSL {channel}/install.sh | sh" if short else command
+        result = subprocess.run(["bash", "-o", "pipefail", "-c", run], input=b"", timeout=100,
                                 cwd=Path(profiles).parent if profiles else None,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=os.environ | {"TMPDIR": str(temp)})
@@ -45,9 +46,13 @@ def check_command(www, temp):
         try:
             target.write_bytes(original[:4] + bytes([original[4] ^ 1]) + original[5:])
             invoke(False, name)
+            if name != "install.sh":
+                invoke(False, name, short=True)
         finally:
             target.write_bytes(original)
     print("ok  one_liner_refuses_changed_loader_manifest_signature_or_binary")
+    invoke(True, short=True)
+    print("ok  readme_curl_pipe_installs_without_root_shell_or_interactive_stdin")
     invoke(True)
     print("ok  one_liner_downloads_and_installs_over_verified_https")
 
@@ -78,7 +83,7 @@ def main():
             root("install", "-m", "0644", str(cert), ca)
             try:
                 root("update-ca-certificates")
-                check_command(www, tmp)
+                check_command(www, tmp, channel)
                 root("arivo", "update", "check")
             finally:
                 server.shutdown()
