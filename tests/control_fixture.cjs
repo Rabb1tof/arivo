@@ -72,6 +72,10 @@ const app = {
   branch: 'main',
   source: 'compose.yaml',
   service: 'web',
+  paths: [
+    { prefix: '/api', service: 'api', port: 5000 },
+    { prefix: '/api/v2', service: 'next', port: 8000 },
+  ],
   repo: 'https://example.test/team/site.git',
   directory: '',
   port: 8080,

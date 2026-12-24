@@ -441,6 +441,7 @@ async function run() {
     await rule.locator('select[name=mode]').selectOption('selected');
     await rule.locator('input[name=refs]').fill('dev');
     await rule.locator('input[name=max]').fill('0');
+    await rule.locator('input[name=watch-prod]').check();
     await rule.locator('button[type=submit]').click();
     await by('#toast').filter({ hasText: 'Правило сохранено' }).waitFor();
     await nav('projects');
@@ -448,6 +449,7 @@ async function run() {
     assert.equal(await rule.locator('select[name=mode]').inputValue(), 'selected');
     assert.equal(await rule.locator('input[name=max]').inputValue(), '0');
     assert.equal(await rule.locator('input[name=refs]').inputValue(), 'dev');
+    assert.equal(await rule.locator('input[name=watch-prod]').isChecked(), true);
     assert.equal(await rule.locator('.domainExample code').count(), 1);
     console.log('ok  browser_edit_git_rule_zero_quota_no_secret_replay');
     assert.deepEqual(errors, []);

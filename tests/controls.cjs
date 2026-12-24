@@ -204,9 +204,30 @@ async function run() {
 
     await nav('projects');
     await by('button.dName[data-id="site:prod"]').click();
+    await by('dt')
+      .filter({ hasText: /^\/api$/ })
+      .waitFor();
+    assert.equal(
+      await by('dt')
+        .filter({ hasText: /^\/api$/ })
+        .locator('..')
+        .locator('dd')
+        .innerText(),
+      'api:5000',
+    );
+    assert.equal(
+      await by('dt')
+        .filter({ hasText: /^\/api\/v2$/ })
+        .locator('..')
+        .locator('dd')
+        .innerText(),
+      'next:8000',
+    );
     await by('[data-change=switch-instance]').selectOption('site:dev');
     await act('redeploy', 'site:dev').click();
     assert.equal(await input('instance').inputValue(), 'dev');
+    assert.equal((await input('paths').inputValue()).trim(), '/api api:5000\n/api/v2 next:8000');
+    console.log('ok  browser_saved_routes_on_project_and_redeploy');
     assert.equal(await input('method').isDisabled(), true);
     await act('project-metrics', 'site:dev').click();
     await by('[data-change=metric-target]').selectOption('docker:jobs');

@@ -8,6 +8,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from http.client import HTTPSConnection
 from http.server import ThreadingHTTPServer
@@ -72,21 +73,35 @@ def repo(folder, files):
     run(folder, "git", "commit", "-m", "fixture")
 
 
+def connect_gateway(host, context):
+    # Reload returns before Caddy has issued the internal certificate for a
+    # fresh .test name. Retry that handshake only, never verification errors.
+    address = ("127.0.0.1", int(os.environ.get("TEST_HTTPS", "443")))
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            with socket.create_connection(address, timeout=3) as sock:
+                return context.wrap_socket(sock, server_hostname=host)
+        except (ConnectionRefusedError, ssl.SSLError) as exc:
+            if isinstance(exc, ssl.SSLError) and exc.reason != "TLSV1_ALERT_INTERNAL_ERROR":
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
+
+
 def domain_get(host, path):
     ca = root("cat", "/var/lib/arivo-caddy/.local/share/caddy/pki/authorities/local/root.crt")
     context = ssl.create_default_context(cadata=ca)
-    with socket.create_connection(
-        ("127.0.0.1", int(os.environ.get("TEST_HTTPS", "443"))), timeout=15
-    ) as sock:
-        connection = HTTPSConnection(host, context=context)
-        connection.sock = context.wrap_socket(sock, server_hostname=host)
-        try:
-            connection.request("GET", path)
-            response = connection.getresponse()
-            assert response.status == 200, (path, response.status)
-            return response.read().decode().strip()
-        finally:
-            connection.close()
+    connection = HTTPSConnection(host, context=context)
+    connection.sock = connect_gateway(host, context)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        assert response.status == 200, (path, response.status)
+        return response.read().decode().strip()
+    finally:
+        connection.close()
 
 
 def lifecycle(p, base):
