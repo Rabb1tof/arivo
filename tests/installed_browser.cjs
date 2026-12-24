@@ -62,6 +62,106 @@ async function run() {
     await by('[name=otp]').fill(totp(cred.secret));
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
+    await nav('settings');
+    await act('lan-toggle', 'on').click();
+    await page.keyboard.press('Escape');
+    await act('lan-toggle', 'on').click();
+    await act('confirm').click();
+    await act('lan-toggle', 'off').waitFor();
+    await by('.network-info a[href="/lan-ca.crt"]').waitFor();
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      by('a[href="/lan-ca.crt"]').click(),
+    ]);
+    assert.equal(download.suggestedFilename(), 'arivo-lan-ca.crt');
+    const cert = fs.readFileSync(await download.path(), 'utf8');
+    assert.ok(cert.includes('BEGIN CERTIFICATE') && !cert.includes('PRIVATE'));
+    await by('details.lan-alias summary').click();
+    await by('[data-form=lan-alias] [name=host]').fill('192.168.201.23');
+    await by('[data-form=lan-alias] button[type=submit]').click();
+    await by(
+      '.network-info a[href="https://192.168.201.23:' + new URL(origin).port + '"]',
+    ).waitFor();
+    await act('lan-toggle', 'off').click();
+    await act('confirm').click();
+    await act('lan-toggle', 'on').waitFor();
+    console.log('ok  browser_lan_toggle_download_and_alias');
+    if (process.env.ARIVO_EXAMPLES) {
+      // The fixture uses a real HTTPS Git backend and two isolated Compose files.
+      const source = process.env.ARIVO_EXAMPLES;
+      await nav('projects');
+      await act('go', 'deploy').click();
+      await input('project').fill('store-' + project);
+      await act('source-kind', 'git').click();
+      await input('repo').fill(source + '/portal.git');
+      await act('detect').click();
+      await input('compose.POSTGRES_PASSWORD').waitFor();
+      assert.equal(await input('source').inputValue(), 'docker-compose.registry.yml');
+      assert.equal(await input('service').inputValue(), 'frontend');
+      assert.equal(await input('port').inputValue(), '80');
+      assert.equal(await input('compose.POSTGRES_DB').inputValue(), 'demo');
+      assert.equal(await input('compose.JWT_SECRET').inputValue(), '');
+      await input('domains').fill('store-' + project + '.test');
+      assert.equal(
+        await input('compose.PUBLIC_URL').inputValue(),
+        'https://store-' + project + '.test',
+      );
+      await act('change-detected').click();
+      await input('service').selectOption('api');
+      assert.equal(await input('port').inputValue(), '5000');
+      assert.equal(await input('paths').inputValue(), '');
+      await input('service').selectOption('frontend');
+      await act('change-detected').click();
+      await act('compose-generate', 'JWT_SECRET').click();
+      await act('compose-generate', 'POSTGRES_PASSWORD').click();
+      assert.equal((await input('compose.JWT_SECRET').inputValue()).length, 64);
+      await act('compose-show', 'JWT_SECRET').click();
+      assert.equal(await input('compose.JWT_SECRET').getAttribute('type'), 'text');
+      await act('compose-show', 'JWT_SECRET').click();
+      await by('#deploy-form button[type=submit]').click();
+      await by('#map-preview')
+        .filter({ hasText: 'store-' + project + '.test/api' })
+        .waitFor();
+      assert.ok((await by('#map-preview').innerText()).includes('/hubs'));
+      assert.ok(
+        !(await by('#map-preview').innerText()).includes(
+          await input('compose.JWT_SECRET').inputValue(),
+        ),
+      );
+      assert.equal(await by('#deploy-dock [data-state=running]').count(), 0);
+      await page.setViewportSize({ width: 390, height: 844 });
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+      );
+      await page.setViewportSize({ width: 1366, height: 900 });
+      await shot('compose-preview');
+      console.log('ok  browser_registry_compose_proposes_frontend_api_and_public_url');
+      await input('repo').fill(source + '/collector.git');
+      assert.equal(await input('compose.JWT_SECRET').count(), 0);
+      assert.equal(await input('paths').inputValue(), '');
+      assert.equal(await by('#map-preview').innerText(), '');
+      await input('project').fill('single-' + project);
+      await input('domains').clear();
+      await act('detect').click();
+      await input('compose.SAMPLE_PASSWORD').waitFor();
+      assert.equal(await input('service').inputValue(), 'collector');
+      assert.equal(await input('port').inputValue(), '8080');
+      assert.equal(await input('paths').inputValue(), '');
+      await by('#deploy-form button[type=submit]').click();
+      await by('#deploy-form [role=alert]').filter({ hasText: 'SAMPLE_PASSWORD' }).waitFor();
+      await input('compose.SAMPLE_PASSWORD').fill(randomBytes(24).toString('hex'));
+      await act('editor-mode', 'pro').click();
+      await act('editor-mode', 'simple').click();
+      assert.equal((await input('compose.SAMPLE_PASSWORD').inputValue()).length, 48);
+      await by('#deploy-form button[type=submit]').click();
+      const id = 'single-' + project + ':prod';
+      await act('redeploy', id).waitFor();
+      await by('.projectHeader .status').filter({ hasText: 'Работает' }).waitFor();
+      await act('stop', id).click();
+      await act('confirm').click();
+      await act('start', id).waitFor();
+      console.log('ok  browser_single_service_detect_and_deploy_with_required_secret');
+    }
     await nav('journal');
     await by('#log-window .line').first().waitFor();
     await by('#pauseBtn').click();

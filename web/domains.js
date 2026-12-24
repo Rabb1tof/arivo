@@ -24,23 +24,47 @@ import { state, call, mutate, refresh, panel } from './client.js';
 
 let items = [],
   routes = [];
-const manual = (r) =>
-  html`<details>
+function proxyExamples(r) {
+  const routes = Object.entries(r.paths || {}).sort(([a], [b]) => b.length - a.length);
+  const caddy = [r.host + ' {', '  route {'];
+  const nginx = [];
+  const target = (path, address) => {
+    nginx.push(
+      'location ' + path + ' {',
+      '  proxy_http_version 1.1;',
+      '  proxy_set_header Host $host;',
+      '  proxy_set_header X-Forwarded-Proto $scheme;',
+      '  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+      '  proxy_set_header Upgrade $http_upgrade;',
+      '  proxy_set_header Connection "upgrade";',
+      '  proxy_pass http://' + address + ';',
+      '}',
+    );
+  };
+  for (const [index, [prefix, address]] of routes.entries()) {
+    caddy.push(
+      '    @path' + index + ' path ' + prefix + ' ' + prefix + '/*',
+      '    reverse_proxy @path' + index + ' ' + address,
+    );
+    target('= ' + prefix, address);
+    target('^~ ' + prefix + '/', address);
+  }
+  caddy.push('    reverse_proxy ' + r.target, '  }', '}');
+  target('/', r.target);
+  return { caddy: caddy.join('\n'), nginx: nginx.join('\n') };
+}
+const manual = (r) => {
+  const config = proxyExamples(r);
+  return html`<details>
     <summary class="tipSummary">Внешний прокси · конфигурация</summary>
     <div class="col">
       <h3>Caddy</h3>
-      <pre>
-${r.host} {
-  reverse_proxy ${r.target}
-}</pre>
+      <pre>${config.caddy}</pre>
       <h3>Nginx · внутри существующего server</h3>
-      <pre>
-location / {
-    proxy_set_header Host $host;
-    proxy_pass http://${r.target};
-}</pre>
+      <pre>${config.nginx}</pre>
     </div>
   </details>`;
+};
 const list = () =>
   html`<section class="card pad">
     ${
@@ -51,6 +75,7 @@ const list = () =>
                 <div class="grow">
                   <b class="break">${r.host}</b
                   ><small class="trunc">${r.instance} · ${r.target}</small>
+                  ${Object.entries(r.paths || {}).map(([prefix, target]) => html`<small class="break">${prefix} → ${target}</small>`)}
                   ${r.external ? manual(r) : html`<small class="${r.enabled ? 'good' : 'muted'}">${r.enabled ? 'Маршрут включён' : 'Инстанс остановлен'}</small>`}
                   <div class="check-result"></div>
                 </div>

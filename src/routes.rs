@@ -20,6 +20,8 @@ pub struct Route {
     pub host: String,
     pub instance: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paths: BTreeMap<String, String>,
     pub external: bool,
     pub enabled: bool,
 }
@@ -52,6 +54,7 @@ pub async fn panel(root: &Path, active: &str, pending: &str) -> Result<Value> {
                 host: name.to_string(),
                 instance: "@panel".into(),
                 target: format!("127.0.0.1:{port}"),
+                paths: BTreeMap::new(),
                 enabled: true,
                 external: occupied,
             },
@@ -77,6 +80,16 @@ pub fn routes(root: &Path) -> Result<Value> {
             .collect::<Vec<_>>()
     ))
 }
+fn upstream(target: &str) -> Result<SocketAddr> {
+    let addr = target.parse::<SocketAddr>()?;
+    ensure!(
+        addr.port() != 0
+            && (addr.ip().is_loopback()
+                || matches!(addr.ip(),std::net::IpAddr::V4(v) if v.is_private())),
+        "Недопустимый адрес проекта"
+    );
+    Ok(addr)
+}
 fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     let (http, https) = listener_ports()?;
     let mut body = format!(
@@ -95,10 +108,25 @@ fn render(all: &BTreeMap<String, Route>) -> Result<String> {
         } else {
             ""
         };
-        body.push_str(&format!(
-            "\n{} {{\n{tls}  reverse_proxy {addr}\n}}\n",
-            r.host
-        ));
+        body.push_str(&format!("\n{} {{\n{tls}", r.host));
+        if r.paths.is_empty() {
+            body.push_str(&format!("  reverse_proxy {addr}\n"));
+        } else {
+            // A segment match protects /apix and preserves the original URI.
+            // Longer prefixes take precedence over their parents.
+            let mut paths = r.paths.iter().collect::<Vec<_>>();
+            paths.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+            body.push_str("  route {\n");
+            for (i, (prefix, target)) in paths.into_iter().enumerate() {
+                crate::deploy::validate_prefix(prefix)?;
+                let target = upstream(target)?;
+                body.push_str(&format!(
+                    "    @path{i} path {prefix} {prefix}/*\n    reverse_proxy @path{i} {target}\n"
+                ));
+            }
+            body.push_str(&format!("    reverse_proxy {addr}\n  }}\n"));
+        }
+        body.push_str("}\n");
     }
     Ok(body)
 }
@@ -368,6 +396,7 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
                 host: host.clone(),
                 instance: id.clone(),
                 target,
+                paths: item.runtime.path_targets.clone(),
                 external: !managed,
                 enabled: item.runtime.running,
             },
@@ -414,6 +443,7 @@ mod tests {
             instance: "api:prod".into(),
             host: "api.example.org".into(),
             target: "127.0.0.1:19000".into(),
+            paths: BTreeMap::new(),
             external: false,
             enabled: true,
         };
@@ -423,6 +453,23 @@ mod tests {
                 .unwrap()
                 .contains("reverse_proxy 127.0.0.1:19000")
         );
+        r.paths.insert("/api".into(), "172.20.2.3:5000".into());
+        r.paths.insert("/api/v2".into(), "172.20.2.4:6000".into());
+        let proxy = build(r.clone()).unwrap();
+        assert!(proxy.contains("@path0 path /api/v2 /api/v2/*"));
+        assert!(proxy.contains("@path1 path /api /api/*"));
+        assert!(proxy.contains("reverse_proxy @path1 172.20.2.3:5000"));
+        assert!(proxy.find("172.20.2.3:5000").unwrap() < proxy.find("127.0.0.1:19000").unwrap());
+        for (prefix, addr) in [
+            ("/api\n}", "10.0.0.1:80"),
+            ("/api", "203.0.113.1:80"),
+            ("/", "127.0.0.1:80"),
+            ("/api/*", "10.0.0.4:8000"),
+        ] {
+            let mut bad = r.clone();
+            bad.paths.insert(prefix.into(), addr.into());
+            assert!(build(bad).is_err());
+        }
         r.external = true;
         assert!(!build(r.clone()).unwrap().contains("api.example.org"));
         r.external = false;

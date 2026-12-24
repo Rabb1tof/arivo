@@ -360,6 +360,12 @@ async function run() {
     await by('[data-form=login] [name=otp]').fill(totp(secret, 1));
     await by('[data-form=login] button[type=submit]').click();
     await by('#scene.selectedArt').waitFor();
+    assert.equal(await by('.hero + section .metric').count(), 4);
+    await saveCoverage(true);
+    await page.reload();
+    await by('#scene.selectedArt').waitFor();
+    assert.equal(await by('[data-form=login]').count(), 0);
+    console.log('ok  browser_f5_immediately_after_totp_login_keeps_dashboard');
     assert.equal(await by('html').getAttribute('data-theme'), 'light');
     await by('[data-action=choose-image]').click();
     await by('dialog [data-action=use-current]').waitFor();

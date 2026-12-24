@@ -256,6 +256,19 @@ class AccessTests(unittest.TestCase):
 
 
 class LoginMethods(unittest.TestCase):
+    def test_stale_browser_must_refresh_before_consuming_totp(self):
+        with serve() as (panel, code, _):
+            password, secret = panel.enroll(code)
+            panel.token = None
+            previous = {"Sec-Fetch-Site":"same-origin", "Sec-Fetch-Mode":"cors"}
+            login = {"name":"owner", "password":password, "otp":code_for(secret)}
+            refused = panel.send("auth/login", login, 409, **previous)
+            self.assertIn("F5", refused["error"])
+            self.assertNotIn("token", refused)
+            current = panel.send("auth/login", login, **(previous | {"X-Arivo-Browser":"1"}))
+            self.assertEqual(current["owner"], "owner")
+            panel.send("auth/login", login, 400, **(previous | {"X-Arivo-Browser":"1"}))
+
     def test_audit_shows_real_peer_attempted_login_and_reason_without_secrets(self):
         with serve() as (owner,code,cli):
             enrollment=owner.send('auth/begin',{'name':'owner','code':code})

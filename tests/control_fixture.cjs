@@ -94,6 +94,7 @@ const external = {
   target: '127.0.0.1:8080',
   enabled: true,
   external: true,
+  paths: { '/api': '172.18.0.2:5000', '/api/v2': '172.18.0.3:8000' },
 };
 const service = {
   name: 'weather',

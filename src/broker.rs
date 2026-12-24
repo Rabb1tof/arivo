@@ -22,6 +22,10 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 pub enum Task {
     Inventory,
     Routes,
+    PrivateAccess {
+        enabled: bool,
+        host: Option<std::net::Ipv4Addr>,
+    },
     PanelDomain {
         active: String,
         pending: String,
@@ -299,6 +303,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Inventory => inventory().await,
         Task::Cleanup { rules, confirm } => crate::cleanup::execute(root, rules, confirm).await,
         Task::Update { action, expected } => crate::update::broker(action, expected).await,
+        Task::PrivateAccess { enabled, host } => crate::lan::persist(root, enabled, host),
         Task::PanelDomain { active, pending } => {
             crate::routes::panel(root, &active, &pending).await
         }

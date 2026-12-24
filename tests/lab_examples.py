@@ -1,0 +1,258 @@
+"""Two real Compose deployments from disposable HTTPS Git origins."""
+
+import json
+import os
+import secrets
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import uuid
+from http.client import HTTPSConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from lab_git import GitEndpoint, run
+from lab_services import connect, mutate, require_guest, root
+
+SINGLE = """services:
+  collector:
+    build: .
+    environment:
+      SAMPLE_NAME: ${SAMPLE_NAME:-demo}
+      SAMPLE_PASSWORD: ${SAMPLE_PASSWORD:?required}
+    volumes: [store:/data]
+    expose: [8080]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    stop_grace_period: 1s
+volumes:
+  store:
+"""
+MULTI = """services:
+  db:
+    image: arivo-test:local
+    environment:
+      DB: ${POSTGRES_DB}
+      PASSWORD: ${POSTGRES_PASSWORD}
+    command: ['/bin/busybox','sleep','1500']
+    stop_grace_period: 1s
+  api:
+    image: arivo-test:${IMAGE_TAG:-local}
+    pull_policy: never
+    environment:
+      ASPNETCORE_URLS: http://+:5000
+      Public: ${PUBLIC_URL}
+      Signing: ${JWT_SECRET}
+    command: ['/bin/sh','-ec','/bin/busybox mkdir -p /tmp/api /tmp/hubs; echo upstream >/tmp/api/status; echo chat >/tmp/hubs/ping; exec /bin/busybox httpd -f -p 5000 -h /tmp']
+    depends_on: [db]
+    stop_grace_period: 1s
+  frontend:
+    image: arivo-test:local
+    depends_on: [api]
+    expose: ['80']
+    environment: {PUBLIC_LABEL: frontend}
+    command: ['/bin/sh','-ec','/bin/busybox mkdir -p /tmp; echo frontend >/tmp/index.html; echo exact >/tmp/apix; exec /bin/busybox httpd -f -p 80 -h /tmp']
+    stop_grace_period: 1s
+"""
+
+
+def repo(folder, files):
+    folder.mkdir()
+    run(folder, "git", "init", "-b", "main")
+    run(folder, "git", "config", "user.email", "sample@example.invalid")
+    run(folder, "git", "config", "user.name", "Sample")
+    for name, data in files.items():
+        dest = folder / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(data)
+    run(folder, "git", "add", "-f", ".")
+    run(folder, "git", "commit", "-m", "fixture")
+
+
+def domain_get(host, path):
+    ca = root("cat", "/var/lib/arivo-caddy/.local/share/caddy/pki/authorities/local/root.crt")
+    context = ssl.create_default_context(cadata=ca)
+    with socket.create_connection(
+        ("127.0.0.1", int(os.environ.get("TEST_HTTPS", "443"))), timeout=15
+    ) as sock:
+        connection = HTTPSConnection(host, context=context)
+        connection.sock = context.wrap_socket(sock, server_hostname=host)
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            assert response.status == 200, (path, response.status)
+            return response.read().decode().strip()
+        finally:
+            connection.close()
+
+
+def lifecycle(p, base):
+    project = "detect" + uuid.uuid4().hex[:6]
+    common = {"repo": base + "/collector.git", "branch": "main"}
+    detection = mutate(p, "detect", **common)
+    assert detection["recommended"] == "compose.yaml"
+    hints = detection["compose"]["compose.yaml"]
+    assert hints["services"] == {"collector": [8080]} and hints["primary"] == "collector"
+    config = dict(
+        **common,
+        project=project,
+        instance="prod",
+        method="compose",
+        source="compose.yaml",
+        port=8080,
+    )
+    preview = mutate(p, "preview", config=config)
+    assert preview["missing"] == ["SAMPLE_PASSWORD"] and preview["service"] == "collector"
+    mutate(p, "deploy", config=config, preview=preview["hash"], expected=400)
+    assert not any(row["project"] == project for row in p.node("projects"))
+    secret = "test $value #1 " + secrets.token_hex(10)
+    single = mutate(
+        p, "deploy", config=config | {"env": {"SAMPLE_PASSWORD": secret}}, preview=preview["hash"]
+    )
+    assert single["service"] == "collector"
+    target = single["runtime"]["targets"][0].split(":")[1]
+    assert root("docker", "inspect", "-f", "{{.HostConfig.ReadonlyRootfs}}", target) == "true"
+    assert "ALL" in root("docker", "inspect", "-f", "{{.HostConfig.CapDrop}}", target)
+    assert "no-new-privileges" in root(
+        "docker", "inspect", "-f", "{{.HostConfig.SecurityOpt}}", target
+    )
+    env = json.loads(root("docker", "inspect", "-f", "{{json .Config.Env}}", target))
+    assert "SAMPLE_PASSWORD=" + secret in env
+    root("docker", "exec", target, "/bin/sh", "-ec", "echo persistent >/data/demo")
+    again = mutate(p, "deploy", config=config, edit=True, preview=preview["hash"])
+    assert again["runtime"]["previous"] == single["runtime"]["release"]
+    assert root("docker", "exec", target, "/bin/busybox", "cat", "/data/demo") == "persistent"
+    assert secret not in json.dumps([detection, preview, single, again, p.node("events")])
+    mutate(p, "lifecycle", id=single["id"], action="stop")
+    print("ok  single_compose_detect_password_hardening_and_persistence")
+
+    common = {"repo": base + "/portal.git", "branch": "main"}
+    detected = mutate(p, "detect", **common)
+    source = detected["recommended"]
+    assert source == "docker-compose.registry.yml"
+    plan = detected["compose"][source]
+    assert plan["services"]["api"] == [5000] and plan["services"]["frontend"] == [80]
+    assert plan["primary"] == "frontend"
+    assert {r["prefix"] for r in plan["paths"]} == {"/api", "/hubs"}
+    assert plan["defaults"] == {"POSTGRES_DB": "demo"}
+    assert "hidden-sample" not in json.dumps(detected)
+    domain = project + ".test"
+    options = dict(
+        **common,
+        project=project,
+        instance="bundle",
+        method="compose",
+        source=source,
+        port=80,
+        service=plan["primary"],
+        paths=plan["paths"],
+        domains=[domain],
+    )
+    preview = mutate(p, "preview", config=options)
+    assert set(preview["missing"]) == {"POSTGRES_PASSWORD", "JWT_SECRET"}
+    values = {
+        "POSTGRES_PASSWORD": secret,
+        "JWT_SECRET": secrets.token_hex(32),
+        "POSTGRES_DB": "demo",
+        "PUBLIC_URL": "https://" + domain,
+    }
+    item = mutate(p, "deploy", config=options | {"env": values}, preview=preview["hash"])
+    assert len(item["runtime"]["targets"]) == 3
+    for target in item["runtime"]["targets"]:
+        name = target.split(":")[1]
+        assert root("docker", "inspect", "-f", "{{len .HostConfig.PortBindings}}", name) == "0"
+        env = json.loads(root("docker", "inspect", "-f", "{{json .Config.Env}}", name))
+        if "-frontend-" in name:
+            assert "PUBLIC_LABEL=frontend" in env
+            assert not any(secret in v or values["JWT_SECRET"] in v for v in env)
+        if "-db-" in name:
+            assert "PASSWORD=" + secret in env
+    assert domain_get(domain, "/") == "frontend"
+    assert domain_get(domain, "/api/status?from=main") == "upstream"
+    assert domain_get(domain, "/hubs/ping") == "chat"
+    assert domain_get(domain, "/apix") == "exact"
+    assert secret not in json.dumps([item, p.node("domains"), p.node("events")])
+    mutate(p, "lifecycle", id=item["id"], action="stop")
+    assert not next(r for r in p.node("domains") if r["host"] == domain)["enabled"]
+    mutate(p, "lifecycle", id=item["id"], action="remove")
+    assert not any(r for r in p.node("domains") if r["host"] == domain)
+    print("ok  registry_stack_routes_frontend_and_api_without_database_exposure")
+
+
+def main():
+    require_guest()
+    panel = connect()
+    with tempfile.TemporaryDirectory() as loc:
+        base = Path(loc)
+        repo(
+            base / "collector.git",
+            {
+                "compose.yaml": SINGLE,
+                "compose.port.yaml": "services: {collector: {ports: ['9000:8080']}}",
+                "Dockerfile": 'FROM arivo-test:local\nCMD ["/bin/busybox", "sleep", "3600"]\n',
+            },
+        )
+        repo(
+            base / "portal.git",
+            {
+                "docker-compose.yml": "services: {db: {image: postgres:16, env_file: .env}}",
+                "docker-compose.local.yml": "services: {frontend: {ports: ['3000:80']}}",
+                "docker-compose.prod.yml": "services: {proxy: {image: nginx, env_file: .env}}",
+                "docker-compose.registry.yml": MULTI,
+                "frontend/nginx.conf": "location /hubs/ {\nproxy_pass http://api:5000/hubs/;\n}\n",
+                ".env.example": "POSTGRES_DB=demo\nJWT_SECRET=hidden-sample\n",
+            },
+        )
+        run(
+            base,
+            "openssl",
+            "req",
+            "-x509",
+            "-nodes",
+            "-days",
+            "1",
+            "-newkey",
+            "rsa:2048",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+            "-keyout",
+            "lab.key",
+            "-out",
+            "lab.crt",
+        )
+        ca = "/usr/local/share/ca-certificates/arivo-examples-" + uuid.uuid4().hex + ".crt"
+        root("install", "-m", "0644", str(base / "lab.crt"), ca)
+        try:
+            root("update-ca-certificates")
+            with ThreadingHTTPServer(("127.0.0.1", 0), GitEndpoint) as server:
+                server.base = loc
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(base / "lab.crt", base / "lab.key")
+                server.socket = ctx.wrap_socket(server.socket, server_side=True)
+                worker = threading.Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    url = f"https://localhost:{server.server_port}"
+                    lifecycle(panel, url)
+                    if os.environ.get("ARIVO_INSTALLED_UI") == "yes":
+                        subprocess.run(
+                            ["node", "tests/installed_browser.cjs"],
+                            env=os.environ | {"ARIVO_EXAMPLES": url},
+                            check=True,
+                            timeout=360,
+                        )
+                finally:
+                    server.shutdown()
+                    worker.join()
+        finally:
+            root("unlink", ca)
+            root("update-ca-certificates")
+
+
+if __name__ == "__main__":
+    main()

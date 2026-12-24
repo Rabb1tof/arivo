@@ -232,32 +232,79 @@ pub async fn detect(repo: &str, git_branch: &str, directory: &str) -> Result<Val
     std::os::unix::fs::chown(d.path(), Some(uid), None)?;
     let revision = clone_git(repo, git_branch, d.path(), name).await?;
     let path = inside(&d.path().join("repo"), directory)?;
-    let choices = [
-        "compose.yaml",
-        "compose.yml",
-        "docker-compose.yml",
-        "docker-compose.yaml",
-        "Dockerfile",
-        "Cargo.toml",
-        "package.json",
-        "go.mod",
-        "pyproject.toml",
-        "requirements.txt",
-        "Makefile",
-    ];
+    discover_files(&path, &revision)
+}
+
+fn compose_filename(path: &str) -> bool {
+    let Some(stem) = path
+        .strip_suffix(".yaml")
+        .or_else(|| path.strip_suffix(".yml"))
+    else {
+        return false;
+    };
+    ["compose", "docker-compose"].iter().any(|base| {
+        stem == *base
+            || stem
+                .strip_prefix(base)
+                .is_some_and(|suffix| suffix.starts_with(['.', '-']))
+    })
+}
+fn discover_files(path: &Path, revision: &str) -> Result<Value> {
+    let mut candidates = std::collections::BTreeSet::new();
     let mut files = vec![];
-    for f in choices {
-        if fs::symlink_metadata(path.join(f)).is_ok_and(|m| m.is_file()) {
-            files.push(f.to_string())
+    let mut compose = serde_json::Map::new();
+    for entry in fs::read_dir(path)?.take(1024).flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !entry.file_type()?.is_file() || safe_file(&name).is_err() {
+            continue;
+        }
+        if compose_filename(&name) {
+            candidates.insert(name);
+        } else if name.ends_with(".csproj")
+            || matches!(
+                name.as_str(),
+                "Dockerfile"
+                    | "Cargo.toml"
+                    | "package.json"
+                    | "go.mod"
+                    | "pyproject.toml"
+                    | "requirements.txt"
+                    | "Makefile"
+            )
+        {
+            files.push(name);
         }
     }
-    for e in fs::read_dir(path)?.take(500).flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.ends_with(".csproj") && safe_file(&name).is_ok() {
-            files.push(name)
-        }
+    files.sort();
+    let mut ranked = vec![];
+    for file in candidates.into_iter().take(16) {
+        let result = read_limited(&path.join(&file), 256 * 1024)
+            .and_then(|bytes| crate::compose::inspect(&bytes));
+        let (rank, hints) = match result {
+            Ok(mut info) => {
+                info.enrich(path);
+                (info.rank(), json!(info))
+            }
+            Err(_) => (
+                0,
+                json!({"issue":"Проверьте синтаксис и раздел services в файле Compose"}),
+            ),
+        };
+        compose.insert(file.clone(), hints);
+        let variant = !matches!(
+            file.as_str(),
+            "compose.yaml" | "compose.yml" | "docker-compose.yml" | "docker-compose.yaml"
+        );
+        ranked.push((std::cmp::Reverse(rank), variant, file));
     }
-    Ok(json!({"files":files,"commit":revision}))
+    ranked.sort();
+    let recommended = ranked
+        .first()
+        .filter(|(rank, _, _)| rank.0 > 0)
+        .map(|(_, _, s)| s.clone());
+    let mut ordered = ranked.into_iter().map(|(_, _, s)| s).collect::<Vec<_>>();
+    ordered.extend(files);
+    Ok(json!({"files":ordered,"commit":revision,"compose":compose,"recommended":recommended}))
 }
 
 pub fn working_dir(item: &Deployment) -> Result<PathBuf> {
@@ -294,11 +341,7 @@ pub async fn preview(cfg: &Config) -> Result<Value> {
         inside(&d.path().join("repo"), &cfg.directory)?
     };
     let bytes = read_limited(&inside(&base, &cfg.source)?, 256 * 1024)?;
-    let plan = crate::compose::plan(&bytes, cfg, "preview")?;
-    Ok(
-        json!({"changes":plan.changes,"bind":cfg.bind,"port":cfg.port,"service":cfg.service,
-        "services":plan.model["services"].as_object().unwrap().keys().collect::<Vec<_>>(),"hash":digest(&bytes)}),
-    )
+    crate::compose::preview(&bytes, cfg)
 }
 async fn stage(
     root: &Path,
@@ -380,7 +423,7 @@ async fn stage(
         };
         write_atomic(&meta.join("command"), start, 0o600)?;
     } else {
-        crate::containers::prepare(root, &item, preview).await?;
+        crate::containers::prepare(root, &mut item, preview).await?;
     }
     if item.config.version.is_empty() {
         item.config.version = if item.runtime.revision.len() >= 12 {
@@ -727,4 +770,54 @@ pub async fn bind_domains(root: &Path, id: &str, domains: Vec<String>) -> Result
     crate::routes::update(root, &item).await?;
     save(root, &item)?;
     Ok(json!(item))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recommend_registry_stack_without_reading_private_files() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::write(
+            root.join("docker-compose.yml"),
+            "services:\n  postgres: {image: postgres:16, ports: ['5432:5432']}",
+        )?;
+        fs::write(
+            root.join("docker-compose.local.yml"),
+            "services:\n  frontend: {ports: ['5173:80']}",
+        )?;
+        fs::write(
+            root.join("docker-compose.prod.yml"),
+            "services:\n  api: {image: app, env_file: .env}",
+        )?;
+        fs::write(
+            root.join("docker-compose.registry.yml"),
+            "services:\n  frontend: {image: frontend, expose: [80]}\n  api: {image: backend, expose: [5000], environment: ['DB=${POSTGRES_DB}', 'SECRET=${JWT_SECRET}']}",
+        )?;
+        fs::write(root.join(".env"), "POSTGRES_DB=do-not-read")?;
+        fs::write(
+            root.join(".env.example"),
+            "POSTGRES_DB=sample\nJWT_SECRET=do-not-read",
+        )?;
+        fs::create_dir(root.join("frontend"))?;
+        fs::write(
+            root.join("frontend/nginx.conf"),
+            "location /hubs/ {\nproxy_pass http://api:5000/hubs/;\n}\nlocation /steal/ {\nproxy_pass http://outside:3333/steal/;\n}\n",
+        )?;
+        std::os::unix::fs::symlink(root.join(".env"), root.join("compose.other.yaml"))?;
+        let result = discover_files(root, "revision")?;
+        assert_eq!(result["recommended"], "docker-compose.registry.yml");
+        let info = &result["compose"]["docker-compose.registry.yml"];
+        assert_eq!(info["defaults"], json!({"POSTGRES_DB":"sample"}));
+        assert_eq!(
+            info["paths"],
+            json!([{"prefix":"/api","service":"api","port":5000},{"prefix":"/hubs","service":"api","port":5000}])
+        );
+        assert_eq!(result["files"].as_array().unwrap().len(), 4);
+        assert!(!result.to_string().contains("do-not-read"));
+        assert!(result["compose"]["docker-compose.local.yml"]["issue"].is_string());
+        assert!(result["compose"]["docker-compose.prod.yml"]["issue"].is_string());
+        Ok(())
+    }
 }

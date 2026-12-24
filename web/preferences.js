@@ -22,6 +22,62 @@ const labels = {
   direct: 'Прямой HTTPS',
   domain: 'По домену',
 };
+function lanActions(addr, password) {
+  const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
+  if (!addr.can_lan || !local) return '';
+  const enabled = addr.mode === 'private' && !!addr.lan;
+  return html`<div class="col">
+    <div class="actions">
+      ${button('lan-toggle', enabled ? 'Отключить вход по IP' : 'Включить HTTPS по IP', {
+        id: enabled ? 'off' : 'on',
+        symbol: 'lock',
+        kind: enabled ? '' : 'primary',
+        disabled: !enabled && !password,
+      })}
+    </div>
+    ${!password ? html`<small>Для входа по IP нужен пароль. С ключом доступа используйте localhost или домен.</small>` : ''}
+    ${
+      enabled
+        ? html`<details class="lan-alias">
+            <summary>
+              ${addr.lan.wsl ? 'Адрес Windows для других устройств' : 'Дополнительный адрес для проброса порта'}
+            </summary>
+            ${form(
+              'lan-alias',
+              html`<p>
+                  Если порт пересылается с другой машины, укажите её частный IPv4. Arivo добавит его
+                  в сертификат. Очистите поле, чтобы убрать адрес. При смене адреса понадобится
+                  новый сертификат доверия.
+                </p>
+                ${field('host', 'IPv4 хоста', addr.lan.alias?.split(':')[0] || '', { placeholder: '192.168.1.10', maxLength: 15 })}`,
+              'Обновить сертификат',
+            )}
+          </details>`
+        : ''
+    }
+  </div>`;
+}
+on('lan-toggle', (id) => {
+  const enabled = id === 'on';
+  confirmAction(
+    enabled ? 'Включить вход по IP?' : 'Оставить только localhost?',
+    enabled
+      ? 'Панель выпустит сертификат и откроет HTTPS на частном IPv4. Вход через localhost сохранится.'
+      : 'Порт в локальной сети закроется. Локальный сеанс останется активен.',
+    enabled ? 'Включить' : 'Отключить',
+    async () => {
+      await panel('access-lan', { enabled });
+      toast(enabled ? 'HTTPS по IP включён' : 'Вход по IP отключён');
+      refresh();
+    },
+  );
+});
+onForm('lan-alias', async ({ host }) => {
+  await panel('access-lan', { enabled: true, host: host.trim() });
+  toast('Адреса сертификата обновлены');
+  refresh();
+});
+
 function localNetwork(addr, password) {
   const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
   const info = addr.lan;
@@ -30,10 +86,10 @@ function localNetwork(addr, password) {
       return html`<a href="${addr.direct}" target="_blank" rel="noopener noreferrer"
         >${addr.direct}</a
       >`;
-    return local && addr.managed && addr.mode === 'local'
+    return addr.can_lan && local
       ? html`<small
-          >Открыть доступ по частному IP можно на сервере командой
-          <code>sudo arivo lan</code>.</small
+          >Откройте панель по IP с другого устройства в этой сети. Локальный вход останется
+          доступен.</small
         >`
       : '';
   }
@@ -50,13 +106,21 @@ function localNetwork(addr, password) {
     <small
       >${password ? 'Используйте логин и пароль. Если включена 2FA, потребуется код.' : 'Настроен вход только по ключу. На IP ключ недоступен. Для входа по IP настройте пароль через восстановление доступа.'}</small
     >
+    ${local && info.authority_fingerprint ? html`<a href="/lan-ca.crt" download="arivo-lan-ca.crt">Скачать сертификат доверия</a>` : ''}
     <details>
       <summary>Сертификат HTTPS</summary>
       <div class="col">
-        <small
-          >Перед входом сверьте SHA-256 с выводом <code>sudo arivo lan --status</code> на сервере.
-          При несовпадении не вводите пароль.</small
-        >
+        ${
+          info.authority_fingerprint
+            ? html`<small
+                  >Скачайте сертификат доверия с localhost. Сверьте его SHA-256 перед импортом в
+                  доверенные центры на своём устройстве. После смены IP загрузите новый
+                  сертификат.</small
+                >
+                <code class="break">${info.authority_fingerprint}</code>`
+            : ''
+        }
+        <small>SHA-256 сертификата самой панели</small>
         <code class="break">${info.fingerprint}</code>
         ${local ? html`<a href="/lan.crt" download="arivo-lan.crt">Скачать открытый сертификат</a>` : ''}
       </div>
@@ -84,11 +148,10 @@ function windowsNetwork(info, port) {
       ${
         !host
           ? html`<small
-                >Найдите IPv4 Wi-Fi или Ethernet через <code>ipconfig</code>. В Ubuntu замените
-                пример на этот адрес и выполните команду. После перезапуска войдите снова. Здесь
-                появятся команды проброса.</small
-              >
-              <code class="break">sudo arivo lan --host 192.168.1.10</code>`
+              >Укажите IPv4 Wi-Fi или Ethernet из параметров сети Windows в разделе «Адрес Windows
+              для других устройств» на localhost. Здесь появятся команды проброса на стороне
+              Windows.</small
+            >`
           : html`<small
                 >В PowerShell от администратора проверьте, что адрес и порт свободны. Применяйте
                 только в доверенной частной сети.</small
@@ -105,17 +168,20 @@ export async function serverSettings(signal, password) {
     panel('access', {}, signal),
     call('storage', {}, signal),
   ]);
-  const actions = html`<div class="actions">
-    ${Object.entries(labels)
-      .filter(
-        ([id]) =>
-          id !== 'domain' &&
-          (id === 'local' ? addr.local_port : addr.tls || (id === 'private' && addr.lan)),
-      )
-      .map(([id, label]) =>
-        button('access-mode', label, { id, kind: addr.mode === id ? 'selected' : '' }),
-      )}
-  </div>`;
+  const actions =
+    addr.can_lan && ['127.0.0.1', 'localhost'].includes(location.hostname)
+      ? lanActions(addr, password)
+      : html`<div class="actions">
+          ${Object.entries(labels)
+            .filter(
+              ([id]) =>
+                id !== 'domain' &&
+                (id === 'local' ? addr.local_port : addr.tls || (id === 'private' && addr.lan)),
+            )
+            .map(([id, label]) =>
+              button('access-mode', label, { id, kind: addr.mode === id ? 'selected' : '' }),
+            )}
+        </div>`;
   const pending = addr.pending
     ? html`<div class="col">
         <p>

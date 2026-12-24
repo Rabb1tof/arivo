@@ -107,6 +107,8 @@ async fn lan_checks_listener_private_peer_exact_host_and_local_recovery() -> Res
         wsl: true,
         fingerprint: "fixture".into(),
         certificate: "public".into(),
+        authority: String::new(),
+        authority_fingerprint: String::new(),
     };
     let access = Access::new(
         &node,

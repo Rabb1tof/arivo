@@ -18,6 +18,27 @@ pub enum Method {
     Systemd,
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServicePath {
+    pub prefix: String,
+    pub service: String,
+    pub port: u16,
+}
+pub fn validate_prefix(prefix: &str) -> Result<()> {
+    ensure!(
+        prefix.starts_with('/')
+            && prefix.len() <= 128
+            && prefix[1..]
+                .split('/')
+                .all(|segment| !matches!(segment, "" | "." | "..")
+                    && segment
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))),
+        "Для маршрута нужен путь вида /api без завершающего слеша"
+    );
+    Ok(())
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -57,6 +78,8 @@ pub struct Config {
     pub health: String,
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<ServicePath>,
     #[serde(default)]
     pub automatic: bool,
 }
@@ -199,7 +222,9 @@ impl Config {
             }
             Method::Compose => {
                 safe_file(&self.source)?;
-                ident(&self.service)?;
+                if !self.service.is_empty() {
+                    ident(&self.service)?;
+                }
             }
         }
         ensure!(
@@ -217,6 +242,20 @@ impl Config {
                 && self.domains.iter().collect::<BTreeSet<_>>().len() == self.domains.len(),
             "Адреса дублируются"
         );
+        ensure!(
+            self.paths.is_empty()
+                || (self.method == Method::Compose && self.port > 0 && self.paths.len() <= 16),
+            "Для маршрутов Compose укажите порт основного сервиса. Допустимо до 16 путей"
+        );
+        let mut prefixes = BTreeSet::new();
+        for path in &self.paths {
+            validate_prefix(&path.prefix)?;
+            ident(&path.service)?;
+            ensure!(
+                path.port != 0 && prefixes.insert(&path.prefix),
+                "Проверьте порты и уникальность путей"
+            );
+        }
         for d in &self.domains {
             hostname(d)?;
         }
@@ -228,7 +267,18 @@ impl Config {
             vars.entry("PORT".into())
                 .or_insert_with(|| self.port.to_string());
         }
-        vars.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+        vars.iter()
+            .map(|(k, v)| {
+                if self.method == Method::Compose {
+                    // env-file uses dotenv parsing. Quote literal values so comments,
+                    // dollars, spaces, quotes and backslashes survive interpolation.
+                    let escaped = serde_json::to_string(&v.replace('$', "$$")).expect("string");
+                    format!("{k}={escaped}\n")
+                } else {
+                    format!("{k}={v}\n")
+                }
+            })
+            .collect()
     }
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -237,6 +287,8 @@ pub struct Runtime {
     pub previous: Option<String>,
     pub targets: Vec<String>,
     pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_targets: BTreeMap<String, String>,
     pub running: bool,
     pub changed: i64,
     pub revision: String,
@@ -459,7 +511,13 @@ impl Node {
                 {
                     ensure!(data["edit"] == true, "Инстанс уже существует");
                     if data["replace_env"] != true {
-                        config.env = old.config.env
+                        if data["merge_env"] == true {
+                            let mut saved = old.config.env;
+                            saved.append(&mut config.env);
+                            config.env = saved;
+                        } else {
+                            config.env = old.config.env;
+                        }
                     }
                     config.automatic = old.config.automatic;
                 } else {

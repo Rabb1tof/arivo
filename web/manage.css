@@ -548,3 +548,107 @@ form .error:not(:empty) {
     flex-wrap: wrap;
   }
 }
+#domain-fields,
+.compose-settings {
+  min-width: 0;
+}
+#domain-fields #domain-hint:empty,
+#other-domain-slot:empty {
+  display: none;
+}
+.compose-var {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.compose-var label {
+  flex: 1;
+  min-width: min(100%, 230px);
+}
+.compose-var .btn {
+  min-height: 44px;
+}
+.compose-settings summary {
+  cursor: pointer;
+  color: var(--soft);
+  font-size: 0.9rem;
+}
+.compose-settings details[open] summary {
+  margin-bottom: 10px;
+}
+.compose-settings input {
+  min-width: 0;
+}
+.compose-settings textarea {
+  font-family: ui-monospace, monospace;
+}
+.compose-settings .field span {
+  overflow-wrap: anywhere;
+}
+.compose-settings {
+  gap: 12px;
+}
+#compose-vars:not([hidden]) {
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+#compose-vars strong {
+  font-weight: 600;
+}
+#chosen-file {
+  display: none;
+  align-items: center;
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+}
+#chosen-file small {
+  display: block;
+  margin-top: 3px;
+}
+#chosen-file b {
+  font-size: 0.94rem;
+}
+.editor[data-mode='simple'][data-detected] #chosen-file {
+  display: flex;
+}
+.editor[data-mode='simple'][data-detected]:not([data-expanded]) .choose-options {
+  display: none;
+}
+#detected .actions {
+  flex-wrap: wrap;
+}
+#detected button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  text-align: left;
+}
+#compose-vars .compose-auto[open] .grid2 {
+  margin-top: 14px;
+}
+.lan-alias summary {
+  cursor: pointer;
+  color: var(--soft);
+  font-size: 0.92rem;
+}
+.lan-alias[open] form {
+  margin-top: 12px;
+}
+.compose-settings details > small {
+  display: block;
+}
+@media (max-width: 520px) {
+  #chosen-file {
+    flex-wrap: wrap;
+  }
+  #chosen-file .grow {
+    flex-basis: 190px;
+  }
+  .compose-var label {
+    flex-basis: 100%;
+  }
+}

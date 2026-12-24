@@ -271,6 +271,7 @@ export async function project(signal) {
             ['Ветка', p.branch || '—'],
             ['Обновление', stamp(p.runtime.changed)],
             ['Маршрут', p.runtime.endpoint || 'Без порта'],
+            ...(p.paths || []).map((r) => [r.prefix, r.service + ':' + r.port]),
             ['Домены', p.domains.join(', ') || '—'],
             [
               'Лимиты CPU / ОЗУ',

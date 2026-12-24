@@ -34,6 +34,29 @@ import {
 import { state, call, mutate, go, refresh } from './client.js';
 import { methods, header } from './projects.js';
 import { submitDeployment } from './deployments.js';
+import {
+  serviceInput,
+  setProfile,
+  chooseService,
+  syncPublicUrl,
+  composeEnv,
+  readPaths,
+  writePaths,
+} from './compose.js';
+
+const suggestions = new WeakMap();
+function sourceKey(f) {
+  return JSON.stringify(['repo', 'branch', 'directory'].map((k) => f.elements[k].value.trim()));
+}
+function payloadFor(f, config) {
+  const replace = !!f.elements.replace_env?.checked || !!f.elements.env.value.trim();
+  return {
+    config,
+    edit: state.route === 'edit-project',
+    replace_env: replace,
+    merge_env: !replace && config.method === 'compose' && Object.keys(config.env).length > 0,
+  };
+}
 
 const split = (v) =>
   v
@@ -68,7 +91,8 @@ function model(f) {
     service: method === 'compose' ? data.service.trim() : '',
     start: method !== 'compose' ? data.start : '',
     build: method === 'systemd' ? data.build : '',
-    env: parseEnv(data.env),
+    env: method === 'compose' ? composeEnv(f, parseEnv(data.env)) : parseEnv(data.env),
+    ...(method === 'compose' && data.paths.trim() ? { paths: readPaths(data.paths) } : {}),
     port: Number(data.port),
     bind: method !== 'systemd' ? Number(data.bind) : 0,
     memory: Number(data.memory),
@@ -138,6 +162,46 @@ function sync(f) {
           : 'my-app';
   f.elements.port.closest('label').querySelector('span').textContent =
     method === 'systemd' ? 'Локальный порт' : 'Порт контейнера';
+  const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
+  if ($('#domain-fields').parentNode !== domainSlot) domainSlot.append($('#domain-fields'));
+  syncPublicUrl(f);
+  const paths = f.elements.paths.value.trim();
+  $('#compose-paths summary').textContent = paths ? 'Изменить маршруты' : 'Добавить путь для API';
+  const summary = $('#route-summary');
+  summary.hidden = !paths || !!f.dataset.preview;
+  if (paths)
+    paint(
+      summary,
+      html`<div>
+          <span>/</span><code>${f.elements.service.value}:${f.elements.port.value}</code>
+        </div>
+        ${paths.split('\n').map((line) => {
+          const [prefix, service] = line.trim().split(/\s+/);
+          return html`<div><span>${prefix}</span><code>${service || '—'}</code></div>`;
+        })}`,
+    );
+  const target = f.elements.service.value;
+  const compact =
+    method === 'compose' &&
+    target &&
+    f.elements.source.dataset.auto &&
+    !f.existing &&
+    $('#compose-error').hidden;
+  if (compact) f.dataset.detected = 'true';
+  else delete f.dataset.detected;
+  const auto = $('#chosen-file');
+  if (compact)
+    paint(
+      auto,
+      html`<div class="grow break">
+          <b
+            >Docker Compose ·
+            ${target}${f.elements.port.value ? ':' + f.elements.port.value : ''}</b
+          >
+          <small>${f.elements.source.value}</small>
+        </div>
+        ${button('change-detected', f.dataset.expanded ? 'Свернуть' : 'Изменить')}`,
+    );
   const host = proposal(f);
   paint(
     '#domain-hint',
@@ -148,6 +212,12 @@ function sync(f) {
       : html``,
   );
 }
+on('change-detected', (_, b) => {
+  const f = b.form;
+  if (f.dataset.expanded) delete f.dataset.expanded;
+  else f.dataset.expanded = 'true';
+  sync(f);
+});
 on('use-host', (id) => {
   const f = $('#deploy-form');
   f.elements.domains.value = id;
@@ -157,25 +227,47 @@ on('use-host', (id) => {
 on('detect', async (_, el) => {
   const f = el.form;
   const d = Object.fromEntries(new FormData(f));
-  const r = await mutate('detect', {
-    repo: d.repo.trim(),
-    branch: d.branch.trim(),
-    directory: d.directory.trim(),
-  });
+  const at = sourceKey(f);
+  let r;
+  const title = el.innerHTML;
+  el.disabled = true;
+  el.textContent = 'Читаем репозиторий…';
+  try {
+    r = await mutate('detect', {
+      repo: d.repo.trim(),
+      branch: d.branch.trim(),
+      directory: d.directory.trim(),
+    });
+  } finally {
+    el.disabled = false;
+    el.innerHTML = title;
+  }
+  if (!f.isConnected || sourceKey(f) !== at) return;
+  suggestions.set(f, r.compose || {});
+  delete f.dataset.expanded;
   const ideas = [];
   for (const path of r.files) {
-    if (/^((docker-)?compose\.ya?ml)$/.test(path)) ideas.push(['compose', path]);
+    if (/^(docker-)?compose([.-][\w.+-]+)?\.ya?ml$/.test(path)) ideas.push(['compose', path]);
     else if (path === 'Dockerfile') ideas.push(['docker', path]);
     else ideas.push(['systemd', path]);
   }
   paint(
     '#detected',
     html`<div class="actions">
-      ${ideas.length ? ideas.map(([key, path]) => button('choose-detected', methods[key] + ' · ' + path, { id: key + ':' + path, disabled: f.elements.method.disabled && key !== f.elements.method.value })) : html`<small>Выберите способ и задайте команды вручную.</small>`}
+      ${ideas.length ? ideas.map(([key, path]) => button('choose-detected', methods[key] + ' · ' + path + (path === r.recommended ? ' · Рекомендуем' : ''), { id: key + ':' + path, disabled: f.elements.method.disabled && key !== f.elements.method.value, title: r.compose?.[path]?.issue || path })) : html`<small>Выберите способ и задайте команды вручную.</small>`}
     </div>`,
   );
+  if (
+    r.recommended &&
+    !f.elements.method.disabled &&
+    !f.elements.source.value.trim() &&
+    !f.elements.start.value &&
+    !f.elements.build.value
+  )
+    chooseFile('compose:' + r.recommended, el);
 });
-on('choose-detected', (id, b) => {
+on('choose-detected', (id, b) => chooseFile(id, b));
+function chooseFile(id, b) {
   const [method, file] = id.split(':'),
     f = b.form;
   if (f.elements.method.disabled && f.elements.method.value !== method) return;
@@ -183,7 +275,13 @@ on('choose-detected', (id, b) => {
     f.elements.method.value = method;
     resetLaunch(f);
   }
-  if (method !== 'systemd') f.elements.source.value = file;
+  if (method === 'compose') {
+    const keep = f.elements.source.value === file;
+    f.elements.source.value = file;
+    f.elements.source.dataset.auto = 'true';
+    setProfile(f, suggestions.get(f)?.[file], keep);
+    if (!suggestions.get(f)?.[file]?.issue) delete f.dataset.expanded;
+  } else if (method !== 'systemd') f.elements.source.value = file;
   else {
     const options = {
       'package.json': ['npm ci && npm run build --if-present', 'npm start'],
@@ -204,17 +302,26 @@ on('choose-detected', (id, b) => {
   }
   invalidatePreview(f);
   sync(f);
-});
+}
 function invalidatePreview(f) {
   $('#map-preview').replaceChildren();
   delete f.dataset.preview;
   delete f.dataset.hash;
+  $('#route-summary').hidden = !f.elements.paths.value.trim();
+  const submit = f.querySelector('button[type=submit]');
+  if (submit.textContent === 'Подтвердить запуск')
+    submit.textContent = f.existing ? 'Обновить инстанс' : 'Развернуть';
 }
 function resetLaunch(form) {
   const controls = form.elements;
   controls.source.value = '';
+  delete controls.source.dataset.auto;
   controls.start.value = '';
   controls.build.value = '';
+  delete form.dataset.expanded;
+  delete controls.paths.dataset.manual;
+  controls.paths.value = '';
+  setProfile(form, null);
   if (controls.method.value === 'systemd') controls.bind.value = '';
   invalidatePreview(form);
 }
@@ -229,7 +336,7 @@ export async function editor(signal) {
     method: 'docker',
     instance: 'prod',
     branch: 'main',
-    service: 'web',
+    service: '',
     restart: 'on-failure',
     variables: [],
     domains: [],
@@ -259,19 +366,35 @@ export async function editor(signal) {
           <div class="grid2" data-pro>
             ${field('branch', 'Ветка', p.branch || 'main')}${field('directory', 'Каталог проекта', p.directory, { placeholder: 'Корень репозитория' })}
           </div>
-          <div class="actions">
+          <div id="chosen-file" class="row"></div>
+          <div class="actions choose-options">
             ${button('detect', 'Определить по файлам', { symbol: 'branch' })}<small
               id="detect-hint"
             ></small>
           </div>
-          <div id="detected"></div>
+          <div id="detected" class="choose-options"></div>
         </div>
       </div>
-      ${select('method', 'Способ запуска', Object.entries(methods), p.method, 'launch-method')}
-      ${field('source', 'Источник', p.source)}
-      <small id="source-hint"></small>
-      <div data-methods="compose">
-        ${field('service', 'Основной сервис Compose', p.service || 'web')}
+      <div class="col choose-options">
+        ${select('method', 'Способ запуска', Object.entries(methods), p.method, 'launch-method')}
+        ${field('source', 'Источник', p.source)}
+        <small id="source-hint"></small>
+      </div>
+      <div data-methods="compose" class="col compose-settings">
+        <div id="compose-target" class="choose-options">${serviceInput(p.service)}</div>
+        <small class="choose-options" id="compose-port" hidden></small>
+        <div id="compose-error" class="error" hidden></div>
+        <div id="compose-domain-slot"></div>
+        <div id="compose-vars" class="col" hidden></div>
+        <div id="route-summary" class="domainExample" hidden></div>
+        <details id="compose-paths">
+          <summary>Маршруты по домену</summary>
+          ${area('paths', 'Путь, сервис и порт', writePaths(p.paths), '/api api:5000', 3)}
+          <small
+            >Один путь на строку. Префикс передаётся приложению. Остальные запросы получит основной
+            сервис.</small
+          >
+        </details>
       </div>
       <div data-pro class="col">
         <div data-methods="systemd">${field('build', 'Команда сборки', p.build)}</div>
@@ -282,7 +405,7 @@ export async function editor(signal) {
       </div>
       <div data-simple id="command-hint"></div>
       <div data-methods="compose">
-        ${button('preview', 'Проверить изменения портов', { symbol: 'net' })}
+        ${button('preview', 'Предпросмотр запуска', { symbol: 'net' })}
       </div>
       <div id="map-preview"></div>
     </div>`,
@@ -325,8 +448,12 @@ export async function editor(signal) {
       <div data-methods="docker compose">
         ${numberField('bind', 'Порт на VPS · только 127.0.0.1', fork ? '' : p.bind, 1024, 65535)}
       </div>
-      ${field('domains', 'Домены через запятую', fork ? '' : p.domains.join(', '), { placeholder: 'Без домена' })}
-      <div id="domain-hint"></div> `,
+      <div id="other-domain-slot">
+        <div id="domain-fields">
+          ${field('domains', 'Домены через запятую', fork ? '' : p.domains.join(', '), { placeholder: 'Без домена' })}
+          <div id="domain-hint"></div>
+        </div>
+      </div> `,
     '',
     'Пустой порт на VPS оставляет сервис в сети Docker. Фоновый процесс можно запустить без порта. При запуске через Compose исходный файл остаётся неизменным.',
   );
@@ -343,7 +470,7 @@ export async function editor(signal) {
         <div data-pro class="col">${config}${network}</div>
         <div class="col deploy-bottom">
           <small data-simple id="advanced-note"
-            >В «Профи» можно указать порт, домен, команды, переменные и лимиты.</small
+            >В «Профи» можно указать порт, команды, переменные и лимиты.</small
           >
           <div class="error" role="alert"></div>
           <div class="actions end">
@@ -357,13 +484,32 @@ export async function editor(signal) {
     mount() {
       const f = $('#deploy-form');
       f.elements.method.disabled = edit;
+      f.savedVars = edit ? p.variables : [];
+      f.existing = edit;
+      if (edit && p.port) f.elements.port.dataset.manual = 'true';
       f.oninput = (e) => {
         if (e.target.closest('[data-pro]')) {
           $('#advanced-note').textContent =
             'Вы задали параметры в «Профи». Они сохранятся при запуске.';
         }
-        if (['repo', 'branch', 'directory'].includes(e.target.name))
+        const name = e.target.name;
+        if (['repo', 'branch', 'directory'].includes(name)) {
           $('#detected').replaceChildren();
+          suggestions.delete(f);
+          if (f.elements.source.dataset.auto && !edit) {
+            f.elements.source.value = '';
+            delete f.elements.source.dataset.auto;
+          }
+          setProfile(f, null, edit);
+        }
+        if (name === 'source' && f.elements.method.value === 'compose') {
+          delete f.elements.source.dataset.auto;
+          setProfile(f, suggestions.get(f)?.[f.elements.source.value.trim()]);
+        }
+        if (name === 'service') chooseService(f);
+        if (['paths', 'port', 'compose.PUBLIC_URL'].includes(name))
+          e.target.dataset.manual = 'true';
+        if (name === 'port') delete e.target.dataset.suggested;
         sync(f);
         invalidatePreview(f);
       };
@@ -394,6 +540,7 @@ on('source-kind', (id, b) => {
   const f = b.form;
   if (f.dataset.source === id) return;
   f.dataset.source = id;
+  suggestions.delete(f);
   markSelection(f, 'source-kind', id);
   resetLaunch(f);
   $('#detected').replaceChildren();
@@ -405,30 +552,50 @@ onChange('launch-method', (_, el) => {
 });
 async function preview(f) {
   const config = model(f);
-  const result = await mutate('preview', { config, edit: state.route === 'edit-project' });
+  const result = await mutate('preview', payloadFor(f, config));
   if (!f.isConnected || JSON.stringify(config) !== JSON.stringify(model(f)))
     throw Error('Настройки изменились. Проверьте порты заново.');
+  if (result.compose) {
+    const profile = { ...result.compose };
+    const detected = suggestions.get(f)?.[config.source];
+    if (detected) {
+      profile.defaults = detected.defaults;
+      if (detected.primary === profile.primary && detected.paths)
+        profile.paths = detected.paths.filter((r) => profile.services[r.service]?.includes(r.port));
+    }
+    setProfile(f, profile, true);
+    sync(f);
+  }
+  if (result.choose_service)
+    throw Error('Укажите основной сервис из файла Compose и проверьте настройки.');
+  if (result.missing?.length) {
+    f.elements.namedItem('compose.' + result.missing[0])?.focus();
+    throw Error('Заполните обязательные переменные · ' + result.missing.join(', '));
+  }
+  const resolved = model(f);
   paint(
     '#map-preview',
     html`<div class="domainExample">
       <b>Изменения при деплое</b>
       ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : html`<small>Публикации портов не заданы.</small>`}
       <div>
-        <span>${result.service}</span
+        <span>${result.service}${resolved.port ? ':' + resolved.port : ''}</span
         ><b>${result.bind ? '127.0.0.1:' + result.bind : 'Внутренняя сеть Docker'}</b>
       </div>
+      ${resolved.domains.map(
+        (host) =>
+          html`<div><span>${host}/</span><code>${resolved.service}:${resolved.port}</code></div>
+            ${resolved.paths?.map((r) => html`<div><span>${host}${r.prefix}</span><code>${r.service}:${r.port}</code></div>`)}`,
+      )}
     </div>`,
   );
+  $('#route-summary').hidden = true;
   f.dataset.preview = 'confirmed';
   f.dataset.hash = result.hash;
+  return result.changes.length > 0 || resolved.domains.length > 0;
 }
 on('preview', (_, b) => preview(b.form));
 onForm('deploy', async (data, f) => {
-  const config = model(f);
-  if (config.method === 'compose' && f.dataset.preview !== 'confirmed') {
-    await preview(f);
-    throw Error('Проверьте изменения портов и повторите запуск.');
-  }
   const node = state.node;
   const submit = f.querySelector('button[type=submit]');
   const original = submit.textContent;
@@ -436,17 +603,21 @@ onForm('deploy', async (data, f) => {
   submit.disabled = true;
   submit.textContent = 'Разворачиваем…';
   try {
-    const r = await submitDeployment({
-      config,
-      edit: state.route === 'edit-project',
-      replace_env: !!data.replace_env || !!data.env.trim(),
-      preview: f.dataset.hash,
-    });
+    if (f.elements.method.value === 'compose' && f.dataset.preview !== 'confirmed') {
+      submit.textContent = 'Проверяем Compose…';
+      if (await preview(f)) {
+        $('#map-preview').scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      if (!f.isConnected || node !== state.node) return;
+      submit.textContent = 'Разворачиваем…';
+    }
+    const r = await submitDeployment({ ...payloadFor(f, model(f)), preview: f.dataset.hash });
     if (f.isConnected && node === state.node) go('project', r.id);
   } finally {
     if (f.isConnected) {
       submit.disabled = false;
-      submit.textContent = original;
+      submit.textContent = f.dataset.preview === 'confirmed' ? 'Подтвердить запуск' : original;
       f.removeAttribute('aria-busy');
     }
   }

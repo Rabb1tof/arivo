@@ -214,6 +214,12 @@ async function run() {
     await ready();
     assert.equal(api.commands('history').at(-1).series, 'docker:jobs');
     await nav('domains');
+    assert.match(
+      await by('details pre').first().textContent(),
+      /@path0 path \/api\/v2 \/api\/v2\/\*/,
+    );
+    assert.ok((await by('details pre').nth(1).textContent()).includes('location ^~ /api/ {'));
+    console.log('ok  browser_external_proxy_routes_match_path_segments');
     await by('summary.tipSummary').click();
     await by('pre').filter({ hasText: 'proxy_pass http://127.0.0.1:8080' }).waitFor();
     await act('verify-domain', 'app.example.test').click();

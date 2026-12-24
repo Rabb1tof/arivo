@@ -1,5 +1,6 @@
 use crate::{
     broker::{output, program},
+    compose::Pull,
     deploy::{Deployment, Method},
     runtime::{compose_path, control_dir, inside, read_limited, working_dir},
     util::{ident, write_atomic},
@@ -41,7 +42,7 @@ async fn build(dir: &Path, file: &str, name: &str) -> Result<()> {
         .context("Не удалось собрать Docker-образ")?;
     Ok(())
 }
-async fn pinned(image: &str) -> Result<String> {
+async fn pinned(image: &str, policy: Pull) -> Result<String> {
     let lookup = || async {
         command(
             docker().args(["image", "inspect", "--format", "{{.Id}}", image]),
@@ -49,9 +50,18 @@ async fn pinned(image: &str) -> Result<String> {
         )
         .await
     };
-    let id = match lookup().await {
-        Ok(id) => id,
-        Err(_) => {
+    let present = if policy == Pull::Always {
+        None
+    } else {
+        lookup().await.ok()
+    };
+    let id = match present {
+        Some(id) => id,
+        None => {
+            ensure!(
+                policy != Pull::Never,
+                "Образ отсутствует, а pull_policy запрещает загрузку"
+            );
             command(docker().args(["pull", image]), 300)
                 .await
                 .context("Образ недоступен. Проверьте адрес и тег")?;
@@ -78,7 +88,7 @@ fn compose_cmd(root: &Path, item: &Deployment) -> Command {
     ]);
     cmd
 }
-pub async fn prepare(root: &Path, item: &Deployment, preview: Option<&str>) -> Result<()> {
+pub async fn prepare(root: &Path, item: &mut Deployment, preview: Option<&str>) -> Result<()> {
     let cfg = &item.config;
     let dir = control_dir(root, item);
     let name = cfg.runtime();
@@ -102,7 +112,7 @@ pub async fn prepare(root: &Path, item: &Deployment, preview: Option<&str>) -> R
                 .await?;
                 target
             };
-            let id = pinned(&image).await?;
+            let id = pinned(&image, Pull::Missing).await?;
             write_atomic(&dir.join("image"), id, 0o600)?;
         }
         Method::Compose => {
@@ -113,6 +123,12 @@ pub async fn prepare(root: &Path, item: &Deployment, preview: Option<&str>) -> R
                 "Файл Compose изменился. Откройте предпросмотр заново"
             );
             let mut plan = crate::compose::plan(&source, cfg, tag)?;
+            ensure!(
+                plan.missing.is_empty(),
+                "Заполните обязательные переменные Compose: {}",
+                plan.missing.join(", ")
+            );
+            item.config.service = plan.selected;
             for (image, context, file) in plan.builds {
                 let dir = inside(path.parent().unwrap(), &context)?;
                 build(&dir, &file, &image).await?;
@@ -120,7 +136,11 @@ pub async fn prepare(root: &Path, item: &Deployment, preview: Option<&str>) -> R
             // Pin a private local tag per service/release so a mutable tag cannot
             // turn an application rollback into an upgrade.
             for (service, v) in plan.model["services"].as_object_mut().unwrap() {
-                let id = pinned(v["image"].as_str().context("Нет образа")?).await?;
+                let id = pinned(
+                    v["image"].as_str().context("Нет образа")?,
+                    plan.pull.get(service).copied().unwrap_or_default(),
+                )
+                .await?;
                 let local = format!("{name}-{}:{tag}", service.to_lowercase());
                 command(docker().args(["tag", &id, &local]), 30).await?;
                 v["image"] = json!(local);
@@ -180,6 +200,23 @@ async fn endpoint(container: &str, port: u16, bind: u16) -> Result<Option<String
     ensure!(ip.is_private(), "Ожидался внутренний адрес контейнера");
     Ok(Some(format!("{ip}:{port}")))
 }
+async fn compose_container(root: &Path, item: &Deployment, service: &str) -> Result<String> {
+    ident(service)?;
+    let hash = command(compose_cmd(root, item).args(["ps", "--quiet", service]), 10).await?;
+    let id = hash
+        .lines()
+        .next()
+        .with_context(|| format!("Сервис {service} не запущен"))?;
+    ensure!(
+        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Неверный ID контейнера Compose"
+    );
+    let name = command(docker().args(["inspect", "--format", "{{.Name}}", id]), 10).await?;
+    let name = name.trim_start_matches('/');
+    owner(&item.config.runtime(), name).await?;
+    Ok(name.to_string())
+}
+
 pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
     let dir = control_dir(root, item);
     let c = &item.config;
@@ -259,14 +296,23 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             .await?;
             ensure!(!names.is_empty(), "Compose не вернул контейнеры");
             item.runtime.targets = names.lines().map(|n| format!("docker:{n}")).collect();
-            let hash = command(
-                compose_cmd(root, item).args(["ps", "--quiet", &c.service]),
-                10,
-            )
-            .await?;
-            let id = hash.lines().next().context("Целевой сервис не запущен")?;
-            let name = command(docker().args(["inspect", "--format", "{{.Name}}", id]), 10).await?;
-            name.trim_start_matches('/').to_owned()
+            let primary = compose_container(root, item, &c.service).await?;
+            let mut others = std::collections::BTreeMap::new();
+            let mut targets = std::collections::BTreeMap::new();
+            for route in &c.paths {
+                if !others.contains_key(&route.service) {
+                    others.insert(
+                        route.service.clone(),
+                        compose_container(root, item, &route.service).await?,
+                    );
+                }
+                let target = endpoint(&others[&route.service], route.port, 0)
+                    .await?
+                    .context("Нет адреса сервиса Compose")?;
+                targets.insert(route.prefix.clone(), target);
+            }
+            item.runtime.path_targets = targets;
+            primary
         }
         _ => bail!("Ожидался контейнер"),
     };
@@ -308,7 +354,7 @@ pub async fn probe(item: &Deployment) -> Result<()> {
             .strip_prefix("docker:")
             .context("Некорректный идентификатор")?;
         let mut ready = false;
-        for _ in 0..30 {
+        for _ in 0..120 {
             let format = "{{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}";
             let report = command(docker().args(["inspect", "--format", format, id]), 5).await?;
             match report.as_str() {

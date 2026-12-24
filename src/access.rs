@@ -23,7 +23,8 @@ struct Policy {
 pub struct Access {
     primary: Arc<Vec<String>>,
     pub tls: bool,
-    pub lan: Option<crate::lan::Info>,
+    lan: Arc<RwLock<Option<crate::lan::Info>>>,
+    listener: Arc<std::sync::Mutex<Option<crate::lan::Running>>>,
     pub local_port: Option<u16>,
     current: Arc<RwLock<Policy>>,
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -84,7 +85,8 @@ impl Access {
             policy.mode = "local".into();
         }
         Ok(Self {
-            lan,
+            lan: Arc::new(RwLock::new(lan)),
+            listener: Default::default(),
             primary: Arc::new(origins),
             tls,
             local_port,
@@ -92,9 +94,103 @@ impl Access {
             gate: Default::default(),
         })
     }
+    pub fn lan_info(&self) -> Option<crate::lan::Info> {
+        self.lan.read().unwrap().clone()
+    }
+    pub fn start_lan(
+        &self,
+        endpoint: Option<crate::lan::Endpoint>,
+        app: axum::Router,
+    ) -> Result<()> {
+        let info = endpoint.as_ref().map(|e| e.info.clone());
+        crate::lan::replace(&mut self.listener.lock().unwrap(), endpoint, app)?;
+        *self.lan.write().unwrap() = info;
+        Ok(())
+    }
+    pub async fn change_lan(
+        &self,
+        node: &Node,
+        auth: &Auth,
+        grant: &Grant,
+        data: &Value,
+        app: axum::Router,
+    ) -> Result<Value> {
+        let _lock = self.gate.lock().await;
+        let port = self
+            .local_port
+            .ok_or_else(|| anyhow::anyhow!("Нет локального входа"))?;
+        ensure!(
+            node.broker.enabled()
+                && !self.tls
+                && !self.primary.iter().any(|o| o.starts_with("https://")),
+            "Локальный HTTPS доступен при установке панели как службы на localhost"
+        );
+        ensure!(
+            grant.origin == format!("http://localhost:{port}")
+                || grant.origin == format!("http://127.0.0.1:{port}"),
+            "Измените вход по IP с адреса localhost"
+        );
+        let mut policy = self.current.read().unwrap().clone();
+        ensure!(
+            policy.pending.is_empty() && matches!(policy.mode.as_str(), "private" | "local"),
+            "Сначала завершите смену адреса панели"
+        );
+        let enabled = data["enabled"]
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("Выберите режим доступа"))?;
+        let host = match data.get("host") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(Value::String(s)) => Some(
+                s.parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| anyhow::anyhow!("Укажите частный IPv4 без порта"))?,
+            ),
+            _ => bail!("Укажите частный IPv4 без порта"),
+        };
+        let next = if enabled {
+            ensure!(
+                auth.status(&grant.origin).await?["password"] == true,
+                "Для входа по IP нужен пароль. На этом адресе ключ доступа недоступен."
+            );
+            let alias = host.map(|ip| ip.to_string()).unwrap_or("auto".into());
+            let current = self.lan_info().map(|s| s.address);
+            Some(crate::lan::prepare(&node.db, port, &alias, current).await?)
+        } else {
+            None
+        };
+        // Bind and validate before persisting anything. The local listener and
+        // its session stay active even if the secondary port is occupied.
+        node.broker
+            .run(Task::PrivateAccess { enabled, host })
+            .await?;
+        policy.mode = if enabled { "private" } else { "local" }.into();
+        node.db.save("access", &policy).await?;
+        self.start_lan(next, app)?;
+        *self.current.write().unwrap() = policy;
+        auth.restrict_sessions(&grant.origin).await;
+        crate::trace::Trace::reason("Изменение подтверждено владельцем через localhost");
+        node.db
+            .audit(
+                "security",
+                if enabled {
+                    "Включён HTTPS по частному IP"
+                } else {
+                    "Вход по IP отключён"
+                },
+            )
+            .await?;
+        Ok(json!({"lan":self.lan_info()}))
+    }
     pub fn origin(&self, host: &str) -> Option<String> {
         let policy = self.current.read().ok()?;
-        if policy.mode == "private" && self.lan.as_ref().is_some_and(|lan| lan.matches(host)) {
+        if policy.mode == "private"
+            && self
+                .lan
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|lan| lan.matches(host))
+        {
             return Some(format!("https://{host}"));
         }
         if !host.is_empty() && (host == policy.pending || host == policy.domain) {
@@ -113,7 +209,7 @@ impl Access {
             return false;
         };
         if tls_listener {
-            if let Some(lan) = &self.lan {
+            if let Some(lan) = self.lan.read().unwrap().as_ref() {
                 return p.mode == "private"
                     && lan.matches(host)
                     && matches!(peer,Some(IpAddr::V4(ip)) if ip.is_private());
@@ -152,7 +248,8 @@ impl Access {
         if op == "access" {
             return Ok(
                 json!({"mode":p.mode,"domain":p.domain,"pending":p.pending,"local_port":self.local_port,
-                "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan}),
+                "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan_info(),
+                    "can_lan":node.broker.enabled() && !self.tls && !self.primary.iter().any(|s|s.starts_with("https://")) && p.pending.is_empty() && matches!(p.mode.as_str(),"local"|"private")}),
             );
         }
         let mut handoff = None;
@@ -197,7 +294,7 @@ impl Access {
             match mode {
                 "local" => ensure!(self.local_port.is_some(), "Локальный вход отключён"),
                 "private" => ensure!(
-                    self.tls || self.lan.is_some(),
+                    self.tls || self.lan.read().unwrap().is_some(),
                     "Для частного адреса требуется настроенный TLS"
                 ),
                 "direct" => ensure!(

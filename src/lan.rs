@@ -8,7 +8,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum_server::tls_rustls::RustlsConfig;
 use chrono::{Datelike, Utc};
-use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, date_time_ymd};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose, date_time_ymd,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -25,6 +28,9 @@ pub struct Info {
     pub wsl: bool,
     #[serde(skip)]
     pub certificate: String,
+    #[serde(skip)]
+    pub authority: String,
+    pub authority_fingerprint: String,
 }
 
 impl Info {
@@ -38,6 +44,12 @@ impl Info {
             lines.push_str(&format!("Через проброс порта      https://{alias}\n"));
         }
         lines.push_str(&format!("Локальный сертификат, SHA-256   {}\nПеред входом по IP сверьте отпечаток сертификата. Вход по паролю или паролю и 2FA.\n",self.fingerprint));
+        if !self.authority_fingerprint.is_empty() {
+            lines.push_str(&format!(
+                "Центр сертификации Arivo, SHA-256   {}\n",
+                self.authority_fingerprint
+            ));
+        }
         if self.wsl {
             lines.push_str("WSL · с этого ПК используйте localhost или IP Ubuntu. Для других устройств в режиме NAT нужен проброс на Windows. См. «Настройки → Адрес панели».\n");
         }
@@ -51,6 +63,10 @@ struct Identity {
     cert: String,
     key: String,
     fingerprint: String,
+    #[serde(default)]
+    authority: String,
+    #[serde(default)]
+    authority_fingerprint: String,
 }
 impl Identity {
     fn issue(names: Vec<String>) -> Result<Self> {
@@ -64,20 +80,33 @@ impl Identity {
         p.not_before = date(now - chrono::Duration::days(1));
         p.not_after = date(now + chrono::Duration::days(365));
         let key = KeyPair::generate()?;
-        let cert = p.self_signed(&key)?;
+        // The issuing key is ephemeral. Only the server key is stored.
+        let mut ca = CertificateParams::default();
+        ca.distinguished_name.push(
+            DnType::CommonName,
+            format!("Arivo LAN {}", crate::util::random_token(6)),
+        );
+        ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        ca.not_before = p.not_before;
+        ca.not_after = p.not_after;
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let issuer = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
+        let cert = p.signed_by(&key, &issuer)?;
         Ok(Self {
             names,
             issued: crate::now(),
             cert: cert.pem(),
             key: key.serialize_pem(),
             fingerprint: digest(cert.der()).to_ascii_uppercase(),
+            authority: issuer.pem(),
+            authority_fingerprint: digest(issuer.der()).to_ascii_uppercase(),
         })
     }
 }
 
 pub struct Endpoint {
     pub info: Info,
-    pub listener: TcpListener,
+    pub listener: Option<TcpListener>,
     pub tls: RustlsConfig,
 }
 pub fn private_address() -> Option<Ipv4Addr> {
@@ -123,21 +152,36 @@ fn validate(alias: Option<Ipv4Addr>) -> Result<Ipv4Addr> {
         .context("Не найден частный IPv4 на основном интерфейсе. Доступ через localhost сохранён")
 }
 
-pub async fn prepare(db: &Store, port: u16, host: &str) -> Result<Endpoint> {
+pub async fn prepare(
+    db: &Store,
+    port: u16,
+    host: &str,
+    current: Option<SocketAddr>,
+) -> Result<Endpoint> {
     let alias = (host != "auto")
         .then(|| host.parse::<Ipv4Addr>())
         .transpose()?;
     let ip = validate(alias)?;
     let address = SocketAddr::from((ip, port));
-    let listener = TcpListener::bind(address).context("Не удалось открыть порт локальной сети")?;
-    listener.set_nonblocking(true)?;
+    let listener = if current == Some(address) {
+        None
+    } else {
+        let listener =
+            TcpListener::bind(address).context("Не удалось открыть порт локальной сети")?;
+        listener.set_nonblocking(true)?;
+        Some(listener)
+    };
     let alias = alias.filter(|v| *v != ip);
     let mut names = vec![ip.to_string()];
     if let Some(alt) = alias {
         names.push(alt.to_string());
     }
     let identity = match db.load::<Identity>("lan-identity").await? {
-        Some(id) if id.names == names && (0..335 * 86400).contains(&(crate::now() - id.issued)) => {
+        Some(id)
+            if id.names == names
+                && (0..335 * 86400).contains(&(crate::now() - id.issued))
+                && (current.is_none() || !id.authority.is_empty()) =>
+        {
             id
         }
         _ => {
@@ -153,6 +197,8 @@ pub async fn prepare(db: &Store, port: u16, host: &str) -> Result<Endpoint> {
         alias: alias.map(|ip| SocketAddr::from((ip, port))),
         certificate: identity.cert,
         fingerprint: identity.fingerprint,
+        authority: identity.authority,
+        authority_fingerprint: identity.authority_fingerprint,
         wsl: fs::read_to_string("/proc/sys/kernel/osrelease")
             .is_ok_and(|s| s.to_lowercase().contains("microsoft")),
     };
@@ -163,7 +209,70 @@ pub async fn prepare(db: &Store, port: u16, host: &str) -> Result<Endpoint> {
     })
 }
 
+pub struct Running {
+    handle: axum_server::Handle<SocketAddr>,
+    tls: RustlsConfig,
+}
+pub fn replace(
+    live: &mut Option<Running>,
+    next: Option<Endpoint>,
+    app: axum::Router,
+) -> Result<()> {
+    if let Some(ep) = next {
+        let Some(listener) = ep.listener else {
+            let previous = live.as_ref().context("Нет активного HTTPS")?;
+            previous.tls.reload_from_config(ep.tls.get_inner());
+            return Ok(());
+        };
+        let handle = axum_server::Handle::new();
+        let server = axum_server::from_tcp_rustls(listener, ep.tls.clone())?.handle(handle.clone());
+        let lan_app = app.layer(axum::Extension(crate::api::TlsListener));
+        tokio::spawn(async move {
+            if let Err(e) = server
+                .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+            {
+                eprintln!("Не удалось запустить HTTPS для локальной сети: {e}");
+            }
+        });
+        if let Some(old) = live.replace(Running {
+            handle,
+            tls: ep.tls,
+        }) {
+            old.handle.shutdown();
+        }
+    } else if let Some(old) = live.take() {
+        old.handle.shutdown();
+    }
+    Ok(())
+}
+
 const CONFIG: &str = "/etc/arivo/panel.env";
+fn config_text(original: &str, enabled: bool, host: Option<Ipv4Addr>) -> Result<String> {
+    local_port(original)?;
+    let mut updated = String::new();
+    for line in original.lines().filter(|s| !s.starts_with("ARIVO_LAN=")) {
+        updated.push_str(line);
+        updated.push('\n');
+    }
+    if enabled {
+        validate(host)?;
+        let option = host.map(|ip| ip.to_string()).unwrap_or("auto".into());
+        updated.push_str(&format!("ARIVO_LAN={option}\n"));
+    }
+    Ok(updated)
+}
+
+pub fn persist(root: &Path, enabled: bool, host: Option<Ipv4Addr>) -> Result<serde_json::Value> {
+    let _lock = crate::runtime::lock(root)?;
+    let config = Path::new(CONFIG);
+    let source = fs::read_to_string(config)?;
+    let updated = config_text(&source, enabled, host)?;
+    if source != updated {
+        write_atomic(config, updated, 0o600)?;
+    }
+    Ok(serde_json::json!({"ok":true}))
+}
 
 fn local_port(source: &str) -> Result<u16> {
     let addr: SocketAddr = source
@@ -293,6 +402,8 @@ mod tests {
             wsl: true,
             certificate: id.cert,
             fingerprint: id.fingerprint,
+            authority: id.authority,
+            authority_fingerprint: id.authority_fingerprint,
         };
         for host in ["10.1.1.4:8731", "192.168.1.10:8731"] {
             assert!(info.matches(host));

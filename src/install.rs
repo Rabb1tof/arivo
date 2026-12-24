@@ -46,16 +46,40 @@ pub fn install(
 ) -> Result<()> {
     ensure!(root(), "Для установки нужен sudo");
     ensure!(port >= 1024, "Укажите порт от 1024 до 65535");
-    let lan = if !local && !agent && public_ip.is_none() && crate::lan::private_address().is_some()
-    {
-        lan_host.map(|ip| ip.to_string()).unwrap_or("auto".into())
-    } else {
-        String::new()
-    };
+    let mut lan =
+        if !local && !agent && public_ip.is_none() && crate::lan::private_address().is_some() {
+            lan_host.map(|ip| ip.to_string()).unwrap_or("auto".into())
+        } else {
+            String::new()
+        };
     ensure!(
         lan_host.is_none_or(|ip| ip.is_private() && !lan.is_empty()),
         "Для --lan-host нужны частные IPv4 хоста и Ubuntu"
     );
+    if lan == "auto" && !Path::new("/etc/arivo/panel.env").exists() {
+        use std::io::{IsTerminal, Write};
+        if std::io::stdin().is_terminal() {
+            let ip = crate::lan::private_address().context("Адрес локальной сети изменился")?;
+            writeln!(
+                std::io::stdout(),
+                "\nКак открывать Arivo?\n  1. На этом ПК и по HTTPS в частной сети ({ip})\n  2. Только localhost или SSH-туннель"
+            )?;
+            loop {
+                write!(std::io::stdout(), "Ваш выбор [1]: ")?;
+                std::io::stdout().flush()?;
+                let mut reply = String::new();
+                std::io::stdin().read_line(&mut reply)?;
+                match reply.trim() {
+                    "" | "1" => break,
+                    "2" => {
+                        lan.clear();
+                        break;
+                    }
+                    _ => writeln!(std::io::stdout(), "Укажите 1 или 2.")?,
+                }
+            }
+        }
+    }
     let ip = if !local && !agent {
         public_ip.or_else(local_ip).filter(|ip| candidate(*ip))
     } else {

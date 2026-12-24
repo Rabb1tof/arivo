@@ -1,17 +1,20 @@
 //! Translate the supported, unprivileged subset into an isolated Compose model.
 //! Compose is a privileged client. Never hand it arbitrary files straight from Git.
 use crate::{
-    deploy::{Config, image},
+    deploy::{Config, ServicePath, image},
     util::{ident, safe_file},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Plan {
+    pub selected: String,
+    pub missing: Vec<String>,
     pub model: Value,
     pub changes: Vec<Value>,
     pub builds: Vec<(String, String, String)>,
+    pub pull: BTreeMap<String, Pull>,
 }
 fn named_volume(mount: &str) -> Result<&str> {
     let mut parts = mount.split(':');
@@ -34,9 +37,414 @@ fn relative(s: &str) -> Result<String> {
     Ok(safe_file(s.trim_start_matches("./"))?.into())
 }
 
-pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
+/// Render only service names, internal TCP ports, variable names and route suggestions.
+/// Never return interpolation messages, secrets or build commands.
+#[derive(Default, serde::Serialize)]
+pub struct Hints {
+    services: BTreeMap<String, BTreeSet<u16>>,
+    required: BTreeMap<String, bool>,
+    inputs: BTreeSet<String>,
+    #[serde(skip)]
+    referenced: BTreeSet<String>,
+    primary: Option<String>,
+    paths: Vec<ServicePath>,
+    issue: Option<&'static str>,
+    defaults: BTreeMap<String, String>,
+}
+
+fn target_port(value: &Value) -> Option<u16> {
+    let n = match value {
+        Value::Object(map) => {
+            if map.get("protocol").is_some_and(|p| p != "tcp") {
+                return None;
+            }
+            return match map.get("target")? {
+                v @ (Value::Number(_) | Value::String(_)) => target_port(v),
+                _ => None,
+            };
+        }
+        Value::Number(v) => u16::try_from(v.as_u64()?).ok()?,
+        Value::String(s) => {
+            let s = s.strip_suffix("/tcp").unwrap_or(s);
+            s.rsplit(':').next()?.parse().ok()?
+        }
+        _ => return None,
+    };
+    (n != 0).then_some(n)
+}
+fn variable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 120
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+fn port_from_env(key: &str, value: &str) -> Option<u16> {
+    let port = match key {
+        "ASPNETCORE_URLS" | "DOTNET_URLS" => value
+            .strip_prefix("http://")?
+            .split_once(':')?
+            .1
+            .parse()
+            .ok()?,
+        "PORT" | "ASPNETCORE_HTTP_PORTS" | "HTTP_PORT" => value.parse().ok()?,
+        _ => return None,
+    };
+    (port > 0).then_some(port)
+}
+fn is_web(name: &str) -> bool {
+    matches!(
+        name,
+        "frontend" | "web" | "ui" | "client" | "www" | "gateway" | "app"
+    )
+}
+
+impl Hints {
+    fn record_requirements(&mut self, value: &str) -> Result<()> {
+        let mut rest = value;
+        while let Some((_, tail)) = rest.split_once('$') {
+            if let Some(after) = tail.strip_prefix('$') {
+                rest = after;
+                continue;
+            }
+            rest = tail;
+            let Some((expr, after)) = tail.strip_prefix('{').and_then(|v| v.split_once('}')) else {
+                continue;
+            };
+            rest = after;
+            let end = expr
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(expr.len());
+            let (name, op) = expr.split_at(end);
+            if !variable_name(name) {
+                continue;
+            }
+            self.referenced.insert(name.to_owned());
+            ensure!(
+                self.referenced.len() <= 128,
+                "Слишком много переменных Compose"
+            );
+            if op.starts_with(":?") || op.starts_with('?') {
+                *self.required.entry(name.to_string()).or_default() |= op.starts_with(":?");
+            } else if op.is_empty() {
+                self.inputs.insert(name.to_owned());
+                // Configurations often use plain interpolation for essential
+                // credentials. Do not start a DB or signer with empty secrets.
+                if matches!(
+                    name,
+                    "POSTGRES_PASSWORD" | "MYSQL_ROOT_PASSWORD" | "JWT_SECRET"
+                ) {
+                    self.required.insert(name.to_owned(), true);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn from_services(services: &serde_json::Map<String, Value>) -> Result<Self> {
+        ensure!(
+            !services.is_empty() && services.len() <= 32,
+            "Нужно от 1 до 32 сервисов Compose"
+        );
+        let mut hints = Self::default();
+        for (name, service) in services {
+            ident(name)?;
+            if service.get("image").is_none() && service.get("build").is_none() {
+                hints.issue =
+                    Some("Дополнение к Compose. Нужен самостоятельный файл с image или build.");
+            } else if service.get("env_file").is_some() {
+                hints.issue = Some(
+                    "Этот файл использует env_file. Выберите вариант с environment и задайте переменные в панели.",
+                );
+            }
+            let mut ports: BTreeSet<u16> = ["expose", "ports"]
+                .into_iter()
+                .filter_map(|k| service[k].as_array())
+                .flatten()
+                .filter_map(target_port)
+                .take(32)
+                .collect();
+            if let Some(img) = service["image"].as_str() {
+                hints.record_requirements(img)?;
+            }
+            let mut inferred = BTreeSet::new();
+            let mut record = |k: &str, v: &str| -> Result<()> {
+                if let Some(port) = port_from_env(k, v) {
+                    inferred.insert(port);
+                }
+                hints.record_requirements(v)
+            };
+            match &service["environment"] {
+                Value::Object(vars) => {
+                    for (k, v) in vars {
+                        if let Some(value) = v.as_str() {
+                            record(k, value)?
+                        } else if v.is_number() {
+                            record(k, &v.to_string())?
+                        }
+                    }
+                }
+                Value::Array(vars) => {
+                    for value in vars.iter().filter_map(Value::as_str) {
+                        if let Some((k, v)) = value.split_once('=') {
+                            record(k, v)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if ports.is_empty() {
+                ports = inferred;
+            }
+            hints.services.insert(name.clone(), ports);
+        }
+        let web = hints
+            .services
+            .keys()
+            .filter(|name| is_web(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        hints.primary = if hints.services.len() == 1 {
+            hints.services.keys().next().cloned()
+        } else if web.len() == 1 && hints.services[&web[0]].len() == 1 {
+            Some(web[0].clone())
+        } else {
+            None
+        };
+        if hints.primary.as_deref().is_some_and(is_web)
+            && let Some(ports) = hints.services.get("api")
+            && ports.len() == 1
+        {
+            hints.paths.push(ServicePath {
+                prefix: "/api".into(),
+                service: "api".into(),
+                port: *ports.first().unwrap(),
+            });
+        }
+        Ok(hints)
+    }
+
+    pub fn enrich(&mut self, dir: &std::path::Path) {
+        use crate::runtime::{inside, read_limited};
+        let read = |path: &str| {
+            inside(dir, path)
+                .and_then(|file| read_limited(&file, 64 * 1024))
+                .ok()
+                .and_then(|v| String::from_utf8(v).ok())
+        };
+        // Only non-secret, simple template identifiers are eligible for suggestions.
+        // Never open the project's .env or expand variables on the host.
+        if let Some(sample) = read(".env.example") {
+            for line in sample.lines() {
+                if let Some((key, value)) = line.trim().split_once('=')
+                    && matches!(
+                        key,
+                        "POSTGRES_DB"
+                            | "POSTGRES_USER"
+                            | "MYSQL_DATABASE"
+                            | "MYSQL_USER"
+                            | "JWT_ISSUER"
+                            | "JWT_AUDIENCE"
+                    )
+                    && self.inputs.contains(key)
+                    && ident(value).is_ok()
+                {
+                    self.defaults.insert(key.to_owned(), value.to_owned());
+                }
+            }
+        }
+        // Only suggest a literal, prefix-preserving proxy to a declared service.
+        // User confirmation is required before any domain is routed.
+        if let Some(front) = self.primary.as_deref().filter(|s| is_web(s))
+            && let Some(conf) = read(&format!("{front}/nginx.conf"))
+        {
+            let mut location = None;
+            for line in conf.lines().map(str::trim) {
+                if line.starts_with("location ") {
+                    location = line.trim_end_matches('{').split_ascii_whitespace().last();
+                } else if line.starts_with('}') {
+                    location = None;
+                } else if let Some(path) = location
+                    && let Some(dest) = line.strip_prefix("proxy_pass http://")
+                    && let Some((authority, suffix)) = dest.trim_end_matches(';').split_once('/')
+                    && path.strip_prefix('/') == Some(suffix)
+                    && let Some((service, port)) = authority.split_once(':')
+                    && let Ok(port) = port.parse::<u16>()
+                    && matches!(service, "api" | "backend" | "server")
+                    && self
+                        .services
+                        .get(service)
+                        .is_some_and(|p| p.contains(&port))
+                    && let Some(prefix) = path.strip_suffix('/')
+                    && crate::deploy::validate_prefix(prefix).is_ok()
+                    && self.paths.len() < 16
+                    && !self.paths.iter().any(|r| r.prefix == prefix)
+                {
+                    self.paths.push(ServicePath {
+                        prefix: prefix.into(),
+                        service: service.into(),
+                        port,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn rank(&self) -> u8 {
+        if self.issue.is_some() {
+            return 0;
+        }
+        if !self.paths.is_empty() {
+            return 4;
+        }
+        match self.primary.as_ref() {
+            Some(name)
+                if matches!(
+                    name.as_str(),
+                    "db" | "postgres" | "mysql" | "redis" | "mongo" | "database"
+                ) =>
+            {
+                0
+            }
+            Some(name) if !self.services[name].is_empty() => 3,
+            Some(_) => 2,
+            None => 1,
+        }
+    }
+
+    fn missing(&self, cfg: &Config) -> Vec<String> {
+        self.required
+            .iter()
+            .filter(|(k, nonempty)| match cfg.env.get(*k) {
+                Some(v) => **nonempty && v.is_empty(),
+                None => !(k.as_str() == "PORT" && cfg.port != 0),
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+    fn selected(&self, service: &str) -> Result<String> {
+        if self.services.contains_key(service) {
+            return Ok(service.to_owned());
+        }
+        if service.is_empty()
+            && let Some(primary) = &self.primary
+        {
+            return Ok(primary.clone());
+        }
+        let choices = self.services.keys().cloned().collect::<Vec<_>>().join(", ");
+        if service.is_empty() {
+            bail!("Выберите основной сервис Compose из списка: {choices}")
+        }
+        bail!("В Compose нет сервиса «{service}». Доступны: {choices}")
+    }
+}
+
+fn parse(bytes: &[u8]) -> Result<Value> {
     ensure!(bytes.len() <= 256 * 1024, "Файл Compose больше 256 КиБ");
-    let raw: Value = serde_yaml_ng::from_slice(bytes).context("Не удалось прочитать Compose")?;
+    serde_yaml_ng::from_slice(bytes).map_err(|_| anyhow::anyhow!("Не удалось прочитать Compose"))
+}
+
+pub fn inspect(bytes: &[u8]) -> Result<Hints> {
+    let raw = parse(bytes)?;
+    Hints::from_services(
+        raw["services"]
+            .as_object()
+            .context("В Compose нет services")?,
+    )
+}
+
+pub fn preview(bytes: &[u8], cfg: &Config) -> Result<Value> {
+    let hints = inspect(bytes)?;
+    let names = hints.services.keys().collect::<Vec<_>>();
+    let Ok(selected) = hints.selected(&cfg.service) else {
+        return Ok(json!({"compose":hints,"services":names,"choose_service":true}));
+    };
+    let plan = plan(bytes, cfg, "preview")?;
+    Ok(
+        json!({"changes":plan.changes,"bind":cfg.bind,"port":cfg.port,"service":selected,
+        "services":names,"compose":hints,"missing":plan.missing,"hash":crate::util::digest(bytes)}),
+    )
+}
+
+// Resolve only explicit, non-secret image selectors. Never pass a repository
+// expression to a shell, or put credentials into a registry request.
+fn resolve_image(value: &str, env: &BTreeMap<String, String>) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some((before, tail)) = rest.split_once('$') {
+        out.push_str(before);
+        let (expr, after) = tail
+            .strip_prefix('{')
+            .and_then(|s| s.split_once('}'))
+            .context("Используйте переменную образа в формате ${IMAGE_TAG:-latest}")?;
+        let (key, default) = expr.split_once(":-").unwrap_or((expr, ""));
+        ensure!(
+            matches!(
+                key,
+                "IMAGE"
+                    | "IMAGE_OWNER"
+                    | "IMAGE_NAME"
+                    | "IMAGE_TAG"
+                    | "IMAGE_VERSION"
+                    | "IMAGE_REGISTRY"
+                    | "REGISTRY"
+                    | "REGISTRY_HOST"
+                    | "NAMESPACE"
+                    | "VERSION"
+                    | "TAG"
+            ),
+            "В имени образа разрешены только переменные реестра, имени и тега"
+        );
+        let text = env
+            .get(key)
+            .filter(|v| !v.is_empty())
+            .map(String::as_str)
+            .unwrap_or(default);
+        ensure!(!text.is_empty(), "Укажите переменную {key} для образа");
+        out.push_str(text);
+        ensure!(out.len() <= 240, "Слишком длинное имя образа");
+        rest = after;
+    }
+    out.push_str(rest);
+    ensure!(image(&out), "Проверьте имя и тег образа Compose");
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pull {
+    Always,
+    Never,
+    #[default]
+    Missing,
+}
+
+fn check_restrictions(obj: &serde_json::Map<String, Value>) -> Result<()> {
+    if let Some(drop) = obj.get("cap_drop") {
+        ensure!(
+            drop.as_array().is_some_and(|items| !items.is_empty()
+                && items
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|cap| !cap.is_empty()
+                        && cap.len() <= 64
+                        && cap
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())))),
+            "Проверьте список cap_drop в Compose"
+        );
+    }
+    if let Some(options) = obj.get("security_opt") {
+        ensure!(
+            options.as_array().is_some_and(|items| !items.is_empty()
+                && items.iter().all(|v| matches!(
+                    v.as_str(),
+                    Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true")
+                ))),
+            "В security_opt разрешён только no-new-privileges"
+        );
+    }
+    Ok(())
+}
+
+pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
+    let raw = parse(bytes)?;
     let map = raw.as_object().context("Нужен объект Compose")?;
     for k in map.keys() {
         ensure!(
@@ -51,10 +459,18 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         .as_object()
         .context("В Compose нет services")?
         .clone();
-    ensure!(
-        services.len() <= 32 && services.contains_key(&cfg.service),
-        "Проверьте целевой сервис Compose"
-    );
+    let hints = Hints::from_services(&services)?;
+    let selected = hints.selected(&cfg.service)?;
+    let missing = hints.missing(cfg);
+    for route in &cfg.paths {
+        ensure!(
+            services.contains_key(&route.service),
+            "Для пути {} нет сервиса {}",
+            route.prefix,
+            route.service
+        );
+    }
+    let mut pull = BTreeMap::new();
     let mut changes = vec![];
     let mut builds = vec![];
     let mut volumes = BTreeSet::new();
@@ -89,6 +505,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                 matches!(
                     key.as_str(),
                     "image"
+                        | "pull_policy"
                         | "build"
                         | "container_name"
                         | "ports"
@@ -102,6 +519,8 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                         | "healthcheck"
                         | "init"
                         | "read_only"
+                        | "cap_drop"
+                        | "security_opt"
                         | "volumes"
                         | "networks"
                         | "stop_grace_period"
@@ -118,6 +537,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                 "Параметр Compose «{key}» требует ручной проверки"
             );
         }
+        check_restrictions(obj)?;
         if let Some(v) = obj.get("volumes") {
             for item in v.as_array().context("Проверьте volumes")? {
                 let key = named_volume(
@@ -144,6 +564,19 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         if obj.remove("container_name").is_some() {
             changes.push(json!({"service":name,"isolated_name":true}))
         }
+        if let Some(policy) = obj.remove("pull_policy") {
+            let rule = match policy.as_str() {
+                Some("always") => Pull::Always,
+                Some("never") => Pull::Never,
+                Some("missing" | "if_not_present") => Pull::Missing,
+                _ => bail!("Неподдерживаемый pull_policy для сервиса {name}"),
+            };
+            ensure!(
+                !obj.contains_key("build") || rule != Pull::Always,
+                "Выберите образ или сборку, без pull_policy always при build"
+            );
+            pull.insert(name.clone(), rule);
+        }
         if let Some(build) = obj.remove("build") {
             let (context, file) = if let Some(s) = build.as_str() {
                 (relative(s)?, "Dockerfile".into())
@@ -164,10 +597,12 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             builds.push((id.clone(), context, file));
             obj.insert("image".into(), json!(id));
         } else {
-            ensure!(
-                obj.get("image").and_then(Value::as_str).is_some_and(image),
-                "Укажите статическое имя образа для {name}"
-            );
+            let raw = obj
+                .get("image")
+                .and_then(Value::as_str)
+                .context("Сервису нужен образ или сборка")?;
+            let actual = resolve_image(raw, &cfg.env)?;
+            obj.insert("image".into(), json!(actual));
         }
         obj.insert("security_opt".into(), json!(["no-new-privileges:true"]));
         obj.insert(
@@ -180,7 +615,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         if cfg.cpu > 0. {
             obj.insert("cpus".into(), json!(cfg.cpu));
         }
-        if name == &cfg.service {
+        if name == &selected {
             if !cfg.restart.is_empty() {
                 obj.insert("restart".into(), json!(cfg.restart));
             }
@@ -205,7 +640,11 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                     _ => bail!("Некорректный environment"),
                 }
                 for (key, value) in &cfg.env {
-                    env.insert(key.into(), json!(value.replace('$', "$$")));
+                    // Variables used for interpolation belong only to services
+                    // that request them. Do not copy DB/JWT secrets to the frontend.
+                    if !hints.referenced.contains(key) || env.contains_key(key) {
+                        env.insert(key.into(), json!(value.replace('$', "$$")));
+                    }
                 }
                 obj.insert("environment".into(), Value::Object(env));
             }
@@ -219,6 +658,9 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         model["networks"][&name] = json!({})
     }
     Ok(Plan {
+        selected,
+        pull,
+        missing,
         model,
         changes,
         builds,
@@ -273,9 +715,194 @@ mod tests {
         assert_eq!(web["volumes"][0], "store:/data");
     }
     #[test]
+    fn detect_internal_ports_requirements_and_ambiguous_services() -> Result<()> {
+        let src = br#"services:
+  red:
+    image: test:latest
+    ports: ['127.0.0.1:19000:7000', {target: 7001, published: 9100}, '8080/udp', '9000-9010']
+    expose: [7000, "7002/tcp", 0, 90000]
+    environment:
+      DB: "${DB:?do not publish this message}"
+      EXAMPLE: "${NOT_REQUIRED:-do-not-expose-this-value}"
+      ESCAPED: "$${NOT_PARSED:?optional}"
+  blue:
+    image: test:latest
+    environment: ["ASPNETCORE_URLS=http://+:5000","EXTRA=${FOO?required}"]
+"#;
+        let h = inspect(src)?;
+        assert_eq!(h.services["red"], BTreeSet::from([7000, 7001, 7002]));
+        assert_eq!(h.services["blue"], BTreeSet::from([5000]));
+        assert_eq!(h.primary, None);
+        assert!(h.selected("web").is_err());
+        assert_eq!(h.selected("blue")?, "blue");
+        let text = serde_json::to_string(&h)?;
+        assert!(
+            !text.contains("do-not-expose")
+                && !text.contains("do not publish")
+                && !text.contains("NOT_PARSED")
+        );
+        let mut cfg = config();
+        cfg.service.clear();
+        let choice = preview(src, &cfg)?;
+        assert_eq!(choice["choose_service"], true);
+        assert!(choice.get("hash").is_none());
+        assert!(plan(src, &cfg, "new").is_err());
+        cfg.service = "blue".into();
+        assert_eq!(h.missing(&cfg), ["DB", "FOO"]);
+        cfg.env.insert("FOO".into(), String::new());
+        cfg.env.insert("DB".into(), String::new());
+        assert_eq!(h.missing(&cfg), ["DB"]);
+        cfg.env.insert("DB".into(), "hidden-fixture".into());
+        assert!(h.missing(&cfg).is_empty());
+        assert!(!preview(src, &cfg)?.to_string().contains("hidden-fixture"));
+        Ok(())
+    }
+
+    #[test]
+    fn registry_compose_routes_and_secret_scope() -> Result<()> {
+        let src = br#"services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      PASSWORD: ${POSTGRES_PASSWORD}
+  api:
+    image: ghcr.io/${IMAGE_OWNER:-example}/api:${IMAGE_TAG:-latest}
+    pull_policy: always
+    environment:
+      ASPNETCORE_URLS: http://+:5000
+      Signing: ${JWT_SECRET}
+      Db: ${POSTGRES_PASSWORD}
+  frontend:
+    image: ghcr.io/${IMAGE_OWNER:-example}/front:${IMAGE_TAG:-latest}
+    expose: ['80']
+    depends_on:
+      api: {condition: service_healthy}
+"#;
+        let mut cfg = config();
+        cfg.service.clear();
+        cfg.port = 80;
+        let hints = inspect(src)?;
+        assert_eq!(hints.primary.as_deref(), Some("frontend"));
+        assert_eq!(hints.paths[0].prefix, "/api");
+        assert_eq!(hints.paths[0].port, 5000);
+        cfg.paths = hints.paths;
+        assert_eq!(
+            preview(src, &cfg)?["missing"],
+            json!(["JWT_SECRET", "POSTGRES_PASSWORD"])
+        );
+        cfg.env = [
+            ("JWT_SECRET".to_string(), "hidden-value-one".to_string()),
+            ("POSTGRES_PASSWORD".into(), "hidden-db-value".into()),
+            ("IMAGE_TAG".into(), "release-42".into()),
+            ("WEB".into(), "public".into()),
+        ]
+        .into();
+        let p = plan(src, &cfg, "abc")?;
+        assert_eq!(p.selected, "frontend");
+        assert!(p.pull["api"] == Pull::Always);
+        assert!(p.missing.is_empty());
+        let services = &p.model["services"];
+        assert_eq!(services["api"]["image"], "ghcr.io/example/api:release-42");
+        assert_eq!(services["frontend"]["environment"], json!({"WEB":"public"}));
+        assert!(services["api"].get("pull_policy").is_none());
+        assert_eq!(services["api"]["environment"]["Signing"], "${JWT_SECRET}");
+        cfg.paths[0].service = "other".into();
+        assert!(plan(src, &cfg, "abc").is_err());
+        assert!(resolve_image("localhost/repo:${JWT_SECRET}", &cfg.env).is_err());
+        assert!(resolve_image("test:${IMAGE_VERSION}", &cfg.env).is_err());
+        assert!(resolve_image("test:${IMAGE_TAG:-bad tag}", &BTreeMap::new()).is_err());
+        assert!(resolve_image("test:$(command)", &cfg.env).is_err());
+        Ok(())
+    }
+    #[test]
+    fn reject_unknown_compose_targets_and_out_of_bounds_files() {
+        for input in [
+            "services: {}",
+            "services: [foo]",
+            "services: { 'invalid/name': {image: abc} }",
+            "not-yaml: [",
+        ] {
+            assert!(inspect(input.as_bytes()).is_err());
+        }
+        let services = |n| {
+            (0..n)
+                .map(|i| format!("  service{i}: {{image: test}}\n"))
+                .collect::<String>()
+        };
+        assert!(inspect(format!("services:\n{}", services(32)).as_bytes()).is_ok());
+        assert!(inspect(format!("services:\n{}", services(33)).as_bytes()).is_err());
+        assert!(inspect(&vec![b'a'; 256 * 1024 + 1]).is_err());
+        let mut cfg = config();
+        cfg.paths = vec![ServicePath {
+            prefix: "/api".into(),
+            service: "api".into(),
+            port: 5000,
+        }];
+        cfg.validate().unwrap();
+        cfg.paths.push(cfg.paths[0].clone());
+        assert!(cfg.validate().is_err());
+        cfg.paths.pop();
+        for path in [
+            "no-slash",
+            "/",
+            "/api/",
+            "/api//v1",
+            "/../escape",
+            "/api ?",
+            "/api\n}",
+            "/:x",
+            "/a%2fb",
+        ] {
+            cfg.paths[0].prefix = path.into();
+            assert!(cfg.validate().is_err());
+        }
+        cfg.paths[0].prefix = "/api/v1".into();
+        cfg.paths[0].port = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn protected_single_service_is_deployable_without_web() {
+        let src = br#"services:
+  collector:
+    build: .
+    expose: [8080]
+    environment:
+      APP_USER: ${APP_USER:-admin}
+      APP_PASSWORD: ${APP_PASSWORD:?required}
+    volumes: [store:/data]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  store:
+"#;
+        let cfg = Config {
+            service: String::new(),
+            env: [("APP_PASSWORD".into(), "qa-$pass".into())].into(),
+            ..config()
+        };
+        let p = plan(src, &cfg, "new").unwrap();
+        let svc = &p.model["services"]["collector"];
+        assert_eq!(svc["cap_drop"], json!(["ALL"]));
+        assert_eq!(svc["security_opt"], json!(["no-new-privileges:true"]));
+        assert_eq!(svc["read_only"], true);
+        assert!(svc.get("ports").is_none());
+        assert_eq!(svc["volumes"], json!(["store:/data"]));
+        assert_eq!(svc["environment"]["APP_PASSWORD"], "qa-$$pass");
+        assert_eq!(svc["environment"]["APP_USER"], "${APP_USER:-admin}");
+    }
+
+    #[test]
     fn compose_rejects_host_privileges_before_running_docker() {
         for line in [
             "privileged: true",
+            "cap_add: [SYS_ADMIN]",
+            "cap_drop: [\"${CAP}\"]",
+            "security_opt: ['seccomp:unconfined']",
+            "security_opt: ['no-new-privileges:false']",
+            "security_opt: ['no-new-privileges:true', 'apparmor:unconfined']",
+            "security_opt: []",
             "network_mode: host",
             "pid: host",
             "volumes: ['/etc:/host']",

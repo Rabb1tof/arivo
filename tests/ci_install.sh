@@ -70,9 +70,7 @@ python3 -u tests/lab_domains.py
 python3 -u tests/lab_access.py
 python3 -u tests/lab_git.py
 python3 -u tests/lab_cleanup.py
-if [[ "${ARIVO_INSTALLED_UI:-}" == yes ]]; then
-    node tests/installed_browser.cjs
-fi
+python3 -u tests/lab_examples.py
 "${installer[@]}" sh "$channel/install.sh" panel --local > "$scratch/reinstall"
 grep -q 'Настройки владельца сохранены' "$scratch/reinstall"
 # Sign a test executable that fails its service health check.
@@ -92,3 +90,21 @@ echo "ok  signed_installer_and_automatic_rollback"
 # Restore the functional test channel before exercising the standalone uninstaller.
 sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channel"
 python3 -u tests/lab_uninstall.py "$channel/uninstall.sh"
+
+# Both installer choices must work through a real terminal despite the curl pipe.
+for choice in 2 1; do
+    printf 'invalid\n%s\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh" /dev/null > "$scratch/tty"
+    grep -q 'Ваш выбор' "$scratch/tty"
+    grep -q 'http://localhost:8731' "$scratch/tty"
+    if [[ "$choice" == 1 ]]; then
+        grep -q 'Панель в локальной сети' "$scratch/tty"
+        sudo grep -q '^ARIVO_LAN=auto' /etc/arivo/panel.env
+    else
+        if grep -q 'Панель в локальной сети' "$scratch/tty" || sudo grep -q '^ARIVO_LAN=' /etc/arivo/panel.env; then
+            echo 'Unexpected private listener after choosing localhost'; exit 1
+        fi
+    fi
+    "${installer[@]}" arivo uninstall --yes >/dev/null
+    test ! -e /etc/arivo
+done
+echo 'ok  interactive_curl_offers_localhost_only_or_private_https'

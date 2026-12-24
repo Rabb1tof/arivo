@@ -287,7 +287,7 @@ async fn start(args: Cli) -> Result<()> {
                     listen.ip() == std::net::Ipv4Addr::LOCALHOST,
                     "Нужен основной адрес 127.0.0.1"
                 );
-                match lan::prepare(&db, listen.port(), &option).await {
+                match lan::prepare(&db, listen.port(), &option, None).await {
                     Ok(endpoint) => Some(endpoint),
                     Err(e) => {
                         eprintln!("Вход по IP не активирован: {e}");
@@ -303,21 +303,9 @@ async fn start(args: Cli) -> Result<()> {
                 origin,
                 cert.is_some(),
                 internal_port,
-                endpoint.as_ref().map(|e| e.info.clone()),
+                endpoint,
             )
             .await?;
-            if let Some(endpoint) = endpoint {
-                let https = axum_server::from_tcp_rustls(endpoint.listener, endpoint.tls)?;
-                let lan_app = app.clone().layer(axum::Extension(api::TlsListener));
-                tokio::spawn(async move {
-                    if let Err(e) = https
-                        .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
-                        .await
-                    {
-                        eprintln!("Не удалось запустить HTTPS для локальной сети: {e}");
-                    }
-                });
-            }
             if cert.is_some()
                 && let Some(port) = internal_port
             {

@@ -40,9 +40,17 @@ pub async fn router(
     external: Option<String>,
     tls: bool,
     internal: Option<u16>,
-    lan: Option<crate::lan::Info>,
+    lan: Option<crate::lan::Endpoint>,
 ) -> Result<Router> {
-    let access = crate::access::Access::new(&node, listen, external, tls, internal, lan).await?;
+    let access = crate::access::Access::new(
+        &node,
+        listen,
+        external,
+        tls,
+        internal,
+        lan.as_ref().map(|e| e.info.clone()),
+    )
+    .await?;
     let notify = crate::notify::Notifications::default();
     let fleet = crate::fleet::Fleet::new(node.db.clone());
     tokio::spawn(notify.clone().run(node.clone(), fleet.clone()));
@@ -64,7 +72,14 @@ pub async fn router(
         connections: Arc::new(Semaphore::new(32)),
         streams: Arc::new(Semaphore::new(20)),
     };
-    Ok(Router::new()
+    let app = routes(state.clone());
+    if lan.is_some() {
+        state.access.start_lan(lan, app.clone())?;
+    }
+    Ok(app)
+}
+fn routes(state: Web) -> Router {
+    Router::new()
         .route(
             "/hooks/{node}/{key}",
             post(webhook).layer(DefaultBodyLimit::max(512 * 1024)),
@@ -72,6 +87,7 @@ pub async fn router(
         .route("/healthz", get(|| async { "ok" }))
         .route("/lan.txt", get(lan_info))
         .route("/lan.crt", get(lan_cert))
+        .route("/lan-ca.crt", get(lan_cert))
         .route("/api/v1/auth/{action}", post(auth_handler))
         .route("/api/v1/nodes/{node}/{action}", post(call))
         .route("/api/v1/nodes/{node}/stream", get(stream))
@@ -80,10 +96,10 @@ pub async fn router(
         .fallback(get(static_file))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), secure))
-        .with_state(state))
+        .with_state(state)
 }
 async fn lan_info(State(s): State<Web>) -> String {
-    if let Some(info) = &s.access.lan
+    if let Some(info) = s.access.lan_info()
         && s.access
             .permits(&info.address.to_string(), true, Some(info.address.ip()))
     {
@@ -92,21 +108,27 @@ async fn lan_info(State(s): State<Web>) -> String {
         "Вход по IP локальной сети выключен.\n".into()
     }
 }
-async fn lan_cert(State(s): State<Web>) -> Response {
-    match &s.access.lan {
-        Some(info) => (
-            [
-                (header::CONTENT_TYPE, "application/x-pem-file"),
-                (
-                    header::CONTENT_DISPOSITION,
-                    "attachment; filename=arivo-lan.crt",
-                ),
-            ],
-            info.certificate.clone(),
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+async fn lan_cert(State(s): State<Web>, uri: axum::http::Uri) -> Response {
+    let Some(info) = s.access.lan_info() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (filename, pem) = if uri.path() == "/lan-ca.crt" {
+        ("attachment; filename=arivo-lan-ca.crt", info.authority)
+    } else {
+        ("attachment; filename=arivo-lan.crt", info.certificate)
+    };
+    if pem.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
     }
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-pem-file"),
+            (header::CONTENT_DISPOSITION, filename),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        pem,
+    )
+        .into_response()
 }
 fn origin(s: &Web, h: &HeaderMap) -> Option<String> {
     let host = h.get(header::HOST)?.to_str().ok()?;
@@ -160,7 +182,7 @@ async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response 
     {
         return error(StatusCode::FORBIDDEN, "Вход по этому адресу отключён");
     }
-    if matches!(req.uri().path(), "/lan.txt" | "/lan.crt")
+    if matches!(req.uri().path(), "/lan.txt" | "/lan.crt" | "/lan-ca.crt")
         && (!peer.is_some_and(|p| p.is_loopback())
             || req.extensions().get::<TlsListener>().is_some()
             || !s.access.local_port.is_some_and(|p| {
@@ -294,6 +316,24 @@ async fn auth_handler(
         }));
     }
     let browser = h.get("x-arivo-browser").is_some_and(|v| v == "1");
+    // The pre-0.1.1 browser keeps its token only in memory. An open tab
+    // can survive an upgrade. Reject that form before consuming a TOTP,
+    // a setup code or a WebAuthn challenge. Non-browser API clients still
+    // use their existing bearer contract.
+    if !browser
+        && h.get("sec-fetch-site").is_some_and(|v| v == "same-origin")
+        && h.get("sec-fetch-mode")
+            .is_some_and(|v| v == "cors" || v == "same-origin")
+        && matches!(
+            action.as_str(),
+            "login" | "activate" | "begin" | "handoff" | "key-start" | "key-login"
+        )
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "Вкладка открыта до обновления Arivo. Нажмите Ctrl+F5 и войдите снова. Одноразовый код не использован.",
+        );
+    }
     if action == "logout" {
         let Some(g) = g else { return unauthorized() };
         s.auth.logout(&g, data["all"] == true).await;
@@ -381,6 +421,11 @@ async fn panel(
 async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result<Value> {
     let db = &s.node.db;
     match action {
+        "access-lan" => {
+            s.access
+                .change_lan(&s.node, &s.auth, grant, &data, routes(s.clone()))
+                .await
+        }
         "access" | "access-stage" | "access-confirm" | "access-mode" => {
             s.access
                 .change(&s.node, &s.auth, grant, action, &data)

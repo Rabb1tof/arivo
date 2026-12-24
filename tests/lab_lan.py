@@ -27,7 +27,13 @@ def endpoint():
     der = ssl.PEM_cert_to_DER_cert(pem)
     fingerprint = hashlib.sha256(der).hexdigest().upper()
     assert fingerprint in links
-    return ip, int(port), ssl.create_default_context(cadata=pem), fingerprint
+    with request.urlopen(LOCAL + "/lan-ca.crt", timeout=8) as r:
+        authority = r.read().decode()
+        assert r.headers.get("Cache-Control") == "no-store"
+    assert "PRIVATE" not in authority and authority != pem
+    ca_hash = hashlib.sha256(ssl.PEM_cert_to_DER_cert(authority)).hexdigest().upper()
+    assert ca_hash in links
+    return ip, int(port), ssl.create_default_context(cadata=authority), fingerprint
 
 
 class Client:
@@ -136,6 +142,7 @@ def main():
     native.headers = other.headers | {"Origin": native.origin}
     native.send("nodes/local/overview", expected=401)
     other.send("panel/access-mode", {"mode": "local"}, 400)
+    other.send("panel/access-lan", {"enabled": False}, 400)
     local.token = local.send("auth/login", credentials)["token"]
     info = local.send("panel/access")
     assert info["mode"] == "private" and info["lan"]["address"] == native.authority
@@ -153,6 +160,29 @@ def main():
         assert test.connect_ex((remote.ip, remote.port)) != 0
     assert local.send("auth/status")["registered"]
     print("ok  lan_off_closes_private_socket_and_keeps_localhost")
+    local.token = local.send("auth/login", credentials)["token"]
+    pid = root("systemctl", "show", "arivo", "-p", "MainPID", "--value")
+    with socket.socket() as busy:
+        busy.bind((remote.ip, remote.port))
+        busy.listen()
+        local.send("panel/access-lan", {"enabled": True}, 400)
+        assert local.send("panel/access")["lan"] is None
+        assert "ARIVO_LAN" not in root("cat", "/etc/arivo/panel.env")
+    local.send("panel/access-lan", {"enabled": True, "host": "203.0.113.8"}, 400)
+    local.send("panel/access-lan", {"enabled": True})
+    enabled = endpoint()
+    assert Client(enabled).send("auth/status")["password"]
+    assert "ARIVO_LAN=auto" in root("cat", "/etc/arivo/panel.env")
+    local.send("panel/access-lan", {"enabled": True, "host": alias})
+    replaced = endpoint()
+    assert enabled[3] != replaced[3]
+    assert Client(replaced, alias).send("auth/status")["password"]
+    assert local.send("auth/status")["session"]["owner"] == "test-owner"
+    local.send("panel/access-lan", {"enabled": False})
+    assert "ARIVO_LAN" not in root("cat", "/etc/arivo/panel.env")
+    assert local.send("panel/access")["mode"] == "local"
+    assert pid == root("systemctl", "show", "arivo", "-p", "MainPID", "--value")
+    print("ok  lan_hot_switch_keeps_pid_session_and_trusted_certificate_chain")
 
 
 if __name__ == "__main__":
