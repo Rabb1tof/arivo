@@ -48,6 +48,7 @@ async function run() {
     await act('start', project + ':' + instance).waitFor();
   }
   const shot = async (label) => {
+    await by('#toast.show').waitFor({ state: 'hidden' });
     if (process.env.ARIVO_SCREENSHOTS)
       await page.screenshot({ path: path.join(process.env.ARIVO_SCREENSHOTS, label + '.png') });
   };
@@ -237,7 +238,6 @@ async function run() {
     await nav('overview');
     await by('.hero').waitFor();
     await page.mouse.move(400, 90);
-    await by('#toast.show').waitFor({ state: 'hidden' });
     await shot('live-overview');
     for (const instance of ['nightly', 'test', 'prod']) {
       await nav('projects');

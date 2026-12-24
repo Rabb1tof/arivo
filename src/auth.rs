@@ -183,7 +183,7 @@ fn argon(req: PasswordRequest) -> Result<String> {
 /// short-lived releases Argon2's working memory even with a caching allocator.
 pub fn password_worker() -> Result<()> {
     let req: PasswordRequest = serde_json::from_reader(std::io::stdin().lock().take(4096))?;
-    print!("{}", argon(req)?);
+    std::io::Write::write_all(&mut std::io::stdout().lock(), argon(req)?.as_bytes())?;
     Ok(())
 }
 async fn password(value: &str, encoded: Option<String>) -> Result<String> {

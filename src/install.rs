@@ -53,9 +53,10 @@ pub fn install(
     let ip = if ip.is_some() && !accept_acme {
         use std::io::{IsTerminal, Write};
         if std::io::stdin().is_terminal() {
-            print!(
+            write!(
+                std::io::stdout(),
                 "Принять условия Let’s Encrypt (https://letsencrypt.org/repository/) для HTTPS по IP? [y/N] "
-            );
+            )?;
             std::io::stdout().flush()?;
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer)?;

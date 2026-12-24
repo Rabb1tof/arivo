@@ -8,6 +8,16 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// A pipe reader such as a status filter can exit before the command finishes.
+/// The operation has already completed. Do not panic or repeat it.
+pub fn print_line(value: impl std::fmt::Display) -> std::io::Result<()> {
+    use std::io::{self, Write};
+    match writeln!(io::stdout().lock(), "{value}") {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 pub fn random_token(n: usize) -> String {
     let mut bytes = vec![0u8; n];
     OsRng.fill_bytes(&mut bytes);

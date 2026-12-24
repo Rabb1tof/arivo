@@ -714,14 +714,11 @@ pub async fn join(
     drop(input);
     let cfg = enroll(invitation, control, updates).await?;
     write_atomic(&file, serde_json::to_vec(&cfg)?, 0o600)?;
-    println!(
-        "Агент зарегистрирован · {}",
-        if cfg.control {
-            "управление"
-        } else {
-            "наблюдение"
-        }
-    );
+    crate::util::print_line(if cfg.control {
+        "Агент зарегистрирован · управление"
+    } else {
+        "Агент зарегистрирован · наблюдение"
+    })?;
     Ok(())
 }
 

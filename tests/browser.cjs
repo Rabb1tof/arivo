@@ -38,6 +38,7 @@ async function run() {
       if (msg.type() === 'error') consoleErrors.push(msg.text().slice(0, 200));
     });
     const shot = async (name) => {
+      await by('#toast.show').waitFor({ state: 'hidden' });
       await page.evaluate(() =>
         Promise.all(
           document

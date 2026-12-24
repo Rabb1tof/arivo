@@ -72,6 +72,16 @@ def main():
             password, secret = panel.enroll(code)
             print("ok  busy_panel_port_preserves_listener_and_reports_working_tunnel")
         assert filecmp.cmp(previous, INSTALLED, shallow=False)
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            closed = subprocess.run(["sudo", "-n", "arivo", "update", "status"], stdout=writer,
+                                    stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(writer)
+        assert closed.returncode == 0 and b"panicked" not in closed.stderr
+        assert json.loads(root("arivo", "update", "status"))["current"] == prior
+        print("ok  status_cli_survives_closed_stdout_and_returns_valid_json_next_time")
         panel.send("panel/save-settings", {"zone": "staging.example.org"})
         place("qa-native", "#!/bin/sh\nexec /bin/sleep 1200\n")
         app = mutate(panel, "deploy", config=dict(project="native", instance="prod",

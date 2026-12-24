@@ -164,7 +164,7 @@ async fn start(args: Cli) -> Result<()> {
             if let Err(e) = &out {
                 update::record_failure(e);
             }
-            println!("{}", serde_json::to_string_pretty(&out?)?);
+            util::print_line(serde_json::to_string_pretty(&out?)?)?;
         }
         Command::Rollback => {
             update::perform(update::Op::Rollback, None).await?;
@@ -210,7 +210,7 @@ async fn start(args: Cli) -> Result<()> {
                 return Ok(());
             }
             let code = auth::issue(&database(&args.home)?, recover).await?;
-            println!("{code}");
+            util::print_line(code)?;
         }
         Command::Serve {
             listen,
