@@ -1,0 +1,101 @@
+#scene.selectedArt {
+  width: 100%;
+  left: 0;
+  image-rendering: auto;
+  object-fit: fill;
+}
+.hero > .editScene {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  min-height: 34px;
+  width: 34px;
+  background: #0a0d1499;
+  color: #fff;
+  border: 1px solid #fff3;
+  border-radius: 10px;
+}
+.hero > .editScene:hover {
+  background: #0b0d17dc;
+}
+.landDialog {
+  width: min(820px, 94vw);
+}
+.galleryPicks {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 11px;
+}
+.picBtn {
+  overflow: hidden;
+  min-width: 0;
+  border-radius: 9px;
+  min-height: 50px;
+  background: var(--side);
+  border: 1px solid var(--line);
+  aspect-ratio: 3.72;
+  width: 100%;
+}
+.picBtn:hover {
+  border-color: var(--text);
+}
+.picBtn[aria-pressed='true'] {
+  outline: 2px solid var(--identity);
+  outline-offset: 2px;
+}
+.landDialog [hidden] {
+  display: none !important;
+}
+.picBtn canvas {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  object-fit: cover;
+}
+#testScene {
+  display: block;
+  width: 100%;
+  aspect-ratio: 5.7;
+  min-height: 74px;
+  border-radius: 10px;
+  background: var(--side);
+}
+.previewName {
+  max-width: 15ch;
+}
+@media (max-width: 670px) {
+  .galleryPicks {
+    grid-template-columns: 1fr 1fr;
+  }
+  .landDialog .col {
+    gap: 12px;
+  }
+  .landDialog .picBtn {
+    min-height: 42px;
+  }
+  .hero > .editScene {
+    bottom: 9px;
+    right: 10px;
+  }
+  .seg.mode button {
+    padding-inline: 10px;
+  }
+}
+@media (max-width: 460px) {
+  .landDialog .dbody {
+    padding: 14px;
+  }
+  .landDialog #sizing {
+    flex-grow: 1;
+  }
+  .landDialog #testScene {
+    aspect-ratio: 2.4;
+  }
+  .seg.mode button {
+    padding-inline: 7px;
+  }
+  .mode button svg {
+    width: 17px;
+    height: 17px;
+  }
+}

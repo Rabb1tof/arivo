@@ -1,0 +1,308 @@
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 1.75rem;
+  font-weight: 720;
+  letter-spacing: -1.35px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.wordmark img {
+  display: block;
+  width: 39px;
+  height: 39px;
+  object-fit: contain;
+}
+[data-theme='light'] .wordmark img {
+  filter: brightness(0.7);
+}
+.mobilebar {
+  display: none;
+}
+.pagebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+.switchView {
+  display: flex;
+  align-items: center;
+  gap: 23px;
+  border-bottom: 1px solid var(--line);
+  margin-top: -10px;
+}
+.switchView button {
+  padding: 1px 2px 12px;
+  color: var(--soft);
+  border-bottom: 2px solid transparent;
+  font-size: 0.95rem;
+  line-height: 1.4;
+}
+.switchView button[aria-pressed='true'] {
+  color: var(--green);
+  border-bottom-color: currentColor;
+  font-weight: 600;
+}
+.switchView button:hover {
+  color: var(--green);
+}
+.svcRow {
+  display: grid;
+  grid-template-columns:
+    minmax(178px, 2fr) minmax(65px, 0.65fr) minmax(84px, 0.8fr) minmax(100px, 1fr)
+    minmax(125px, 1.3fr) minmax(130px, 1.25fr);
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--rule);
+  padding: 19px 21px;
+  font-size: 0.9rem;
+}
+.svcRow:first-child {
+  border-top: 0;
+}
+.svcTitle {
+  padding-block: 14px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.svcRow > div > small {
+  display: none;
+}
+.svcName {
+  justify-content: flex-start;
+  text-align: left;
+}
+.svcName:hover b {
+  color: var(--green);
+}
+.svcName small {
+  display: block;
+  margin-top: 3px;
+  font-size: 0.82rem;
+}
+.svcActions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+}
+.svcActions button {
+  border: 1px solid var(--line);
+}
+.configIntro {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.configText {
+  margin-top: 7px;
+}
+.configSeg button {
+  padding: 9px 5px;
+  line-height: 1.3;
+}
+.configSeg button.on {
+  background: var(--accent);
+  color: var(--green);
+  box-shadow: none;
+}
+.setup .col {
+  gap: 20px;
+}
+.setup dl {
+  margin: 0;
+}
+.setup dd {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.setup dt {
+  flex-shrink: 0;
+}
+@media (min-width: 981px) and (max-width: 1180px) {
+  .svcRow {
+    padding-inline: 13px;
+    grid-template-columns: minmax(155px, 1.6fr) 0.58fr 0.8fr 0.95fr 1.15fr 1.26fr;
+    gap: 6px;
+  }
+  .svcRow .badge {
+    display: none;
+  }
+  .svcTitle {
+    font-size: 0.83rem;
+  }
+  .svcActions .status {
+    font-size: 0.8rem;
+  }
+  .setup > .pad {
+    padding: 17px;
+  }
+}
+@media (max-width: 980px) {
+  .wideOnly {
+    display: none;
+  }
+  .mobilebar {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    height: 58px;
+    border-bottom: 1px solid var(--line);
+  }
+  .mobilebar .wordmark {
+    font-size: 1.38rem;
+    gap: 5px;
+    letter-spacing: -1px;
+  }
+  .mobilebar img {
+    width: 29px;
+    height: 29px;
+  }
+  .mobilebar .row {
+    gap: 5px;
+  }
+  .mobilebar .miniNode {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: min(40vw, 235px);
+    color: var(--soft);
+    font-size: 0.875rem;
+  }
+  header {
+    height: auto;
+    flex-direction: column;
+    gap: 0;
+    align-items: stretch;
+  }
+  .pagebar {
+    min-height: 62px;
+    padding: 12px 0;
+  }
+  .switchView {
+    margin-top: 0;
+  }
+  .switchView button {
+    font-size: 0.9rem;
+    padding-bottom: 10px;
+  }
+}
+@media (max-width: 850px) {
+  .svcTable.card {
+    background: none;
+    border: none;
+    display: grid;
+    gap: 12px;
+  }
+  .svcRow {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--rad);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px 8px;
+    padding: 16px;
+  }
+  .svcTitle {
+    display: none;
+  }
+  .svcRow > div > small {
+    display: block;
+    margin-bottom: 3px;
+  }
+  .svcName {
+    grid-column: 1/3;
+    grid-row: 1;
+  }
+  .svcActions {
+    grid-column: 3/5;
+    grid-row: 1;
+    justify-content: flex-end;
+    gap: 12px;
+  }
+  .setup {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 565px) {
+  .svcRow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 8px;
+  }
+  .svcName {
+    grid-column: 1/-1;
+    padding-right: 136px;
+  }
+  .svcActions {
+    grid-column: 2;
+    gap: 7px;
+  }
+  .svcName .mono {
+    font-size: 0.76rem;
+  }
+  .svcActions .status {
+    font-size: 0.8rem;
+  }
+  .pagebar {
+    min-height: 58px;
+  }
+  .switchView {
+    gap: 20px;
+  }
+  .configIntro {
+    gap: 5px;
+  }
+  .configSeg button {
+    font-size: 0.86rem;
+  }
+  .svcRow .badge {
+    width: 30px;
+    height: 30px;
+  }
+  .mobilebar .miniNode {
+    max-width: 38vw;
+  }
+  .setup dd {
+    white-space: normal;
+  }
+  .setup dl > div {
+    align-items: flex-start;
+  }
+  .setup .col {
+    gap: 16px;
+  }
+}
+@media (max-width: 385px) {
+  .mobilebar .miniNode svg,
+  .svcRow .badge {
+    display: none;
+  }
+  .switchView {
+    gap: 16px;
+  }
+  .switchView button {
+    font-size: 0.855rem;
+  }
+  .svcName {
+    padding-right: 125px;
+  }
+  .configSeg button {
+    font-size: 0.81rem;
+    padding-inline: 3px;
+  }
+}
+
+.setup.split {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+}
+@media (max-width: 850px) {
+  .setup.split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

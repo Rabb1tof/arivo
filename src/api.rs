@@ -1,0 +1,405 @@
+use crate::{
+    auth::{Auth, Grant},
+    node::Node,
+    util::digest,
+};
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
+
+#[derive(Clone)]
+struct Web {
+    node: Node,
+    auth: Auth,
+    notify: crate::notify::Notifications,
+    fleet: crate::fleet::Fleet,
+    rollout: crate::rollout::Rollout,
+    access: crate::access::Access,
+    connections: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
+}
+#[derive(Clone, Copy)]
+pub struct TlsListener;
+
+pub async fn router(
+    node: Node,
+    listen: SocketAddr,
+    external: Option<String>,
+    tls: bool,
+    internal: Option<u16>,
+) -> Result<Router> {
+    let access = crate::access::Access::new(&node, listen, external, tls, internal).await?;
+    let notify = crate::notify::Notifications::default();
+    let fleet = crate::fleet::Fleet::new(node.db.clone());
+    tokio::spawn(notify.clone().run(node.clone(), fleet.clone()));
+    let transport = fleet.clone();
+    tokio::spawn(async move {
+        if let Err(e) = transport.resume().await {
+            eprintln!("Агенты: {e}")
+        }
+    });
+    let rollout = crate::rollout::Rollout::new(node.clone(), fleet.clone());
+    tokio::spawn(rollout.clone().run());
+    let state = Web {
+        rollout,
+        fleet,
+        notify,
+        auth: Auth::new(node.db.clone()),
+        node,
+        access,
+        connections: Arc::new(Semaphore::new(32)),
+        streams: Arc::new(Semaphore::new(20)),
+    };
+    Ok(Router::new()
+        .route("/hooks/{node}/{key}", post(webhook))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/api/v1/auth/{action}", post(auth_handler))
+        .route("/api/v1/nodes/{node}/{action}", post(call))
+        .route("/api/v1/nodes/{node}/stream", get(stream))
+        .route("/api/v1/nodes/{node}/logs/{target}", get(logs))
+        .route("/api/v1/panel/{action}", post(panel))
+        .fallback(get(static_file))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), secure))
+        .with_state(state))
+}
+fn origin(s: &Web, h: &HeaderMap) -> Option<String> {
+    let host = h.get(header::HOST)?.to_str().ok()?;
+    let origin = s.access.origin(host)?;
+    if let Some(client) = h.get(header::ORIGIN)
+        && client.to_str().ok() != Some(origin.as_str())
+    {
+        return None;
+    }
+    if let Some(source) = h.get("sec-fetch-site")
+        && source != "same-origin"
+        && source != "none"
+    {
+        return None;
+    }
+    Some(origin)
+}
+async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
+    let Ok(_permit) = s.connections.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let api = req.uri().path().starts_with("/api/");
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|e| e.0.ip());
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if req.uri().path() != "/healthz"
+        && !s
+            .access
+            .permits(&host, req.extensions().get::<TlsListener>().is_some(), peer)
+    {
+        return error(StatusCode::FORBIDDEN, "Вход по этому адресу отключён");
+    }
+    if api
+        && (origin(&s, req.headers()).is_none()
+            || req.headers().get("x-arivo").and_then(|v| v.to_str().ok()) != Some("1"))
+    {
+        return error(StatusCode::FORBIDDEN, "Недопустимый источник запроса");
+    }
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert("x-content-type-options", "nosniff".parse().unwrap());
+    h.insert("x-frame-options", "DENY".parse().unwrap());
+    h.insert("referrer-policy", "no-referrer".parse().unwrap());
+    h.insert(
+        "cross-origin-resource-policy",
+        "same-origin".parse().unwrap(),
+    );
+    h.insert("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
+    if api {
+        h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
+    res
+}
+fn asset(path: &str) -> Option<(&'static str, bool, &'static [u8])> {
+    include!(concat!(env!("OUT_DIR"), "/assets.rs"))
+}
+async fn static_file(uri: axum::http::Uri, h: HeaderMap) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let Some((mime, gz, bytes)) = asset(if path.is_empty() { "index.html" } else { path }) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut res = Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::VARY, "Accept-Encoding")
+        .header(header::CACHE_CONTROL, "no-cache");
+    let body = if gz
+        && h.get(header::ACCEPT_ENCODING)
+            .and_then(|s| s.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|w| w.trim() == "gzip"))
+    {
+        res = res.header(header::CONTENT_ENCODING, "gzip");
+        Body::from(bytes)
+    } else if gz {
+        use std::io::Read;
+        let mut data = Vec::new();
+        if flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut data)
+            .is_err()
+        {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Body::from(data)
+    } else {
+        Body::from(bytes)
+    };
+    res.body(body).unwrap()
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error":message}))).into_response()
+}
+fn json_result(result: Result<Value>) -> Response {
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(
+            StatusCode::BAD_REQUEST,
+            &e.to_string().chars().take(400).collect::<String>(),
+        ),
+    }
+}
+fn unauthorized() -> Response {
+    error(StatusCode::UNAUTHORIZED, "Требуется вход")
+}
+async fn grant(s: &Web, h: &HeaderMap) -> Option<Grant> {
+    let token = h
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?;
+    s.auth.check(token, &origin(s, h)?).await
+}
+async fn auth_handler(
+    State(s): State<Web>,
+    Path(action): Path<String>,
+    h: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    let Some(origin) = origin(&s, &h) else {
+        return unauthorized();
+    };
+    if action == "status" {
+        return json_result(s.auth.status(&origin).await);
+    }
+    let g = grant(&s, &h).await;
+    if action == "logout" {
+        let Some(g) = g else { return unauthorized() };
+        s.auth.logout(&g, data["all"] == true).await;
+        return Json(json!({"ok":true})).into_response();
+    }
+    json_result(s.auth.handle(&action, &origin, &data, g).await)
+}
+async fn call(
+    State(s): State<Web>,
+    Path((node, action)): Path<(String, String)>,
+    h: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    if grant(&s, &h).await.is_none() {
+        return unauthorized();
+    }
+    let response = if node == "local" {
+        s.node.call(&action, data).await
+    } else {
+        s.fleet.call(&node, &action, &data).await
+    };
+    if action == "history"
+        && let Ok(v) = &response
+    {
+        let encoded = serde_json::to_vec(v).unwrap_or_default();
+        let etag = format!("\"{}\"", digest(&encoded));
+        if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(&etag) {
+            return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+        }
+        return (
+            [
+                (header::ETAG, etag),
+                (header::CONTENT_TYPE, "application/json".to_owned()),
+            ],
+            encoded,
+        )
+            .into_response();
+    }
+    json_result(response)
+}
+async fn panel(
+    State(s): State<Web>,
+    Path(action): Path<String>,
+    h: HeaderMap,
+    Json(data): Json<Value>,
+) -> Response {
+    let Some(g) = grant(&s, &h).await else {
+        return unauthorized();
+    };
+    json_result(panel_call(&s, &g, &action, data).await)
+}
+async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result<Value> {
+    let db = &s.node.db;
+    match action {
+        "access" | "access-stage" | "access-confirm" | "access-mode" => {
+            s.access
+                .change(&s.node, &s.auth, grant, action, &data)
+                .await
+        }
+        "channels" | "channel-set" | "rules-set" | "test-channel" | "deliveries"
+        | "retry-delivery" => s.notify.call(&s.node, action, data).await,
+        "rollback-panel" => {
+            s.node
+                .broker
+                .run(crate::broker::Task::Update {
+                    action: crate::update::Op::Rollback,
+                    expected: None,
+                })
+                .await
+        }
+        "release" | "check-release" | "start-release" | "retry-release" => {
+            s.rollout.call(action, data).await
+        }
+        "update-checks" => {
+            if let Some(mode) = data["enabled"].as_bool() {
+                db.save("check-updates", &mode).await?;
+            }
+            Ok(json!(
+                db.load::<bool>("check-updates").await?.unwrap_or(true)
+            ))
+        }
+        "settings" => Ok(db
+            .load::<Value>("settings")
+            .await?
+            .unwrap_or_else(|| json!({}))),
+        "save-settings" => {
+            ensure!(
+                data.is_object() && data.to_string().len() < 8192,
+                "Слишком большой объём настроек"
+            );
+            db.save("settings", &data).await?;
+            Ok(data)
+        }
+        "nodes" => s.fleet.nodes(&s.node).await,
+        "invite" | "revoke" | "disable-fleet" => s.fleet.manage(action, data).await,
+        _ => anyhow::bail!("Неизвестный раздел"),
+    }
+}
+async fn stream(State(s): State<Web>, Path(node): Path<String>, h: HeaderMap) -> Response {
+    let Some(g) = grant(&s, &h).await else {
+        return unauthorized();
+    };
+    let Ok(permit) = s.streams.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let mut rx = if node == "local" {
+        s.node.metrics.subscribe()
+    } else {
+        match s.fleet.subscribe(&node).await {
+            Ok(rx) => rx,
+            Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+        }
+    };
+    let output = async_stream::stream! {
+        let _hold=permit;
+        loop {
+            let item=rx.borrow_and_update().clone();
+            if item.ts>0{
+                yield Ok::<_,Infallible>(Event::default().event("snapshot").json_data(item.as_ref()).unwrap());
+            }
+            tokio::select!{
+                _=g.ended()=>break,
+                changed=rx.changed()=>if changed.is_err(){break}
+            }
+        }
+    };
+    Sse::new(output)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(12)))
+        .into_response()
+}
+async fn logs(
+    State(s): State<Web>,
+    Path((node, target)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    let Some(g) = grant(&s, &h).await else {
+        return unauthorized();
+    };
+    let Ok(permit) = s.streams.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    enum Journal {
+        Here(crate::logs::Reader),
+        Remote(crate::fleet::RemoteLog),
+    }
+    impl Journal {
+        async fn next(&mut self) -> Option<Arc<crate::logs::Frame>> {
+            match self {
+                Self::Here(v) => v.next().await,
+                Self::Remote(v) => v.next().await,
+            }
+        }
+    }
+    let source = if node == "local" {
+        if s.node.service(&target).await.is_err() {
+            return error(StatusCode::NOT_FOUND, "Источник недоступен");
+        }
+        s.node
+            .logs
+            .subscribe(&s.node.broker, &target)
+            .await
+            .map(Journal::Here)
+    } else {
+        s.fleet.log(&node, &target).await.map(Journal::Remote)
+    };
+    let mut reader = match source {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let output = async_stream::stream! {
+        let _hold=permit;
+        loop {
+            let item=tokio::select!{_=g.ended()=>break,item=reader.next()=>item};
+            let Some(frame)=item else{break};
+            yield Ok::<_,Infallible>(Event::default().event("logs").json_data(frame.as_ref()).unwrap());
+            if frame.end{break}
+        }
+    };
+    Sse::new(output)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(8)))
+        .into_response()
+}
+async fn webhook(
+    State(s): State<Web>,
+    Path((node, key)): Path<(String, String)>,
+    h: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if node != "local" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let result = s.node.webhook(&key, &h, &bytes).await;
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => StatusCode::FORBIDDEN.into_response(),
+    }
+}

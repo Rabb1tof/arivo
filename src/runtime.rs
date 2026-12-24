@@ -1,0 +1,680 @@
+//! Root-side release bookkeeping. Workload users cannot edit the manifests,
+//! generated units, environment files, or another instance's working directory.
+use crate::{
+    broker::{output, program},
+    deploy::{Change, Config, Deployment, Method, Runtime, branch, check_repo},
+    now,
+    util::{digest, safe_file, write_atomic},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub const SOURCES: &str = "/srv/arivo/sources";
+pub const APPS: &str = "/var/lib/arivo-apps";
+pub fn workload_id(id: &str) -> String {
+    format!("arivo-{}", &digest(id)[..16])
+}
+pub fn state_dir(root: &Path, id: &str) -> PathBuf {
+    root.join("instances").join(workload_id(id))
+}
+pub fn release_dir(item: &Deployment) -> PathBuf {
+    Path::new(APPS)
+        .join(item.config.runtime())
+        .join(&item.runtime.release)
+}
+pub fn control_dir(root: &Path, item: &Deployment) -> PathBuf {
+    state_dir(root, &item.config.id()).join(&item.runtime.release)
+}
+fn lock(root: &Path) -> Result<fs::File> {
+    let fp = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("deployment.lock"))?;
+    fp.try_lock()
+        .context("Уже выполняется операция над проектом")?;
+    Ok(fp)
+}
+fn mkdir(path: &Path, mode: u32) -> Result<()> {
+    if !path.exists() {
+        fs::create_dir(path)?;
+    }
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(meta.is_dir() && meta.uid() == 0, "Недоверенный каталог");
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+pub fn inside(root: &Path, relative: &str) -> Result<PathBuf> {
+    if relative == "." || relative.is_empty() {
+        return Ok(root.to_owned());
+    }
+    safe_file(relative)?;
+    let mut path = root.to_path_buf();
+    for p in relative.split('/') {
+        path.push(p);
+        let meta = fs::symlink_metadata(&path).context("Указанный файл или каталог не найден")?;
+        ensure!(
+            meta.is_file() || meta.is_dir(),
+            "Разрешены только обычные файлы и каталоги"
+        );
+    }
+    Ok(path)
+}
+pub fn read_limited(file: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    ensure!(fs::symlink_metadata(file)?.is_file(), "Нужен обычный файл");
+    let mut out = Vec::new();
+    fs::File::open(file)?
+        .take(limit + 1)
+        .read_to_end(&mut out)?;
+    ensure!(out.len() as u64 <= limit, "Слишком большой файл");
+    Ok(out)
+}
+pub fn active(root: &Path, id: &str) -> Result<Deployment> {
+    let item: Deployment = serde_json::from_slice(
+        &fs::read(state_dir(root, id).join("active.json")).context("Релиз не найден")?,
+    )?;
+    ensure!(item.config.id() == id, "Неверная цель");
+    Ok(item)
+}
+fn save(root: &Path, item: &Deployment) -> Result<()> {
+    let data = serde_json::to_vec(item)?;
+    write_atomic(&control_dir(root, item).join("manifest.json"), &data, 0o600)?;
+    write_atomic(
+        &state_dir(root, &item.config.id()).join("active.json"),
+        data,
+        0o600,
+    )
+}
+
+async fn user(name: &str) -> Result<u32> {
+    if !fs::read_to_string("/etc/passwd")?
+        .lines()
+        .any(|l| l.starts_with(&format!("{name}:")))
+    {
+        output(
+            program("/usr/sbin/useradd").args([
+                "--system",
+                "--user-group",
+                "--no-create-home",
+                "--home-dir",
+                "/nonexistent",
+                "--shell",
+                "/usr/sbin/nologin",
+                name,
+            ]),
+            15,
+            8192,
+        )
+        .await?;
+    }
+    let users = fs::read_to_string("/etc/passwd")?;
+    let fields = users
+        .lines()
+        .find(|l| l.starts_with(&format!("{name}:")))
+        .context("Нет системного пользователя")?
+        .split(':')
+        .collect::<Vec<_>>();
+    ensure!(
+        fields.get(5) == Some(&"/nonexistent") && fields.get(6) == Some(&"/usr/sbin/nologin"),
+        "Учётная запись приложения занята"
+    );
+    let uid: u32 = fields[2].parse()?;
+    ensure!(uid > 0, "Неверный пользователь приложения");
+    Ok(uid)
+}
+pub async fn job(
+    user: &str,
+    work: &Path,
+    bin: &str,
+    args: &[&str],
+    seconds: u64,
+) -> Result<Vec<u8>> {
+    let mut cmd = program("/usr/bin/systemd-run");
+    cmd.args([
+        "--collect",
+        "--quiet",
+        "--pipe",
+        "--wait",
+        "--service-type=exec",
+    ])
+    .arg(format!("--uid={user}"))
+    .arg(format!("--working-directory={}", work.display()))
+    .args([
+        "-p",
+        "NoNewPrivileges=yes",
+        "-p",
+        "PrivateTmp=yes",
+        "-p",
+        "PrivateDevices=yes",
+        "-p",
+        "ProtectSystem=strict",
+        "-p",
+        "ProtectHome=yes",
+        "-p",
+        "RestrictSUIDSGID=yes",
+        "-p",
+        "ProtectKernelTunables=yes",
+        "-p",
+        "ProtectControlGroups=yes",
+        "-p",
+        "ProtectKernelModules=yes",
+        "-p",
+        "MemoryMax=45%",
+        "-p",
+        "TasksMax=96",
+        "-p",
+        "CPUQuota=80%",
+        "-p",
+        "LimitFSIZE=512M",
+        "--setenv=GIT_TERMINAL_PROMPT=0",
+        "--setenv=GIT_CONFIG_NOSYSTEM=1",
+    ])
+    .arg(format!("--setenv=HOME={}", work.display()))
+    .arg(format!("--property=ReadWritePaths={}", work.display()))
+    .arg(format!("--property=RuntimeMaxSec={seconds}"))
+    .arg("--")
+    .arg(bin)
+    .args(args);
+    output(&mut cmd, seconds + 5, 4 * 1024 * 1024).await
+}
+async fn clone_git(repo: &str, git_branch: &str, work: &Path, account: &str) -> Result<String> {
+    check_repo(repo)?;
+    ensure!(branch(git_branch), "Неверное имя ветки");
+    job(
+        account,
+        work,
+        "/usr/bin/git",
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+            "clone",
+            "--no-tags",
+            "--depth=1",
+            "--single-branch",
+            "--branch",
+            git_branch,
+            "--",
+            repo,
+            "repo",
+        ],
+        150,
+    )
+    .await
+    .context("Git не смог загрузить репозиторий. Проверьте ветку, доступ и наличие Git на VPS")?;
+    let commit = job(
+        account,
+        work,
+        "/usr/bin/git",
+        &["-C", "repo", "rev-parse", "HEAD"],
+        8,
+    )
+    .await?;
+    Ok(String::from_utf8(commit)?.trim().to_owned())
+}
+pub async fn detect(repo: &str, git_branch: &str, directory: &str) -> Result<Value> {
+    mkdir(Path::new(APPS), 0o711)?;
+    let d = tempfile::Builder::new()
+        .prefix("detect-")
+        .tempdir_in(APPS)?;
+    let name = "arivo-reader";
+    let uid = user(name).await?;
+    std::os::unix::fs::chown(d.path(), Some(uid), None)?;
+    let revision = clone_git(repo, git_branch, d.path(), name).await?;
+    let path = inside(&d.path().join("repo"), directory)?;
+    let choices = [
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "Dockerfile",
+        "Cargo.toml",
+        "package.json",
+        "go.mod",
+        "pyproject.toml",
+        "requirements.txt",
+        "Makefile",
+    ];
+    let mut files = vec![];
+    for f in choices {
+        if fs::symlink_metadata(path.join(f)).is_ok_and(|m| m.is_file()) {
+            files.push(f.to_string())
+        }
+    }
+    for e in fs::read_dir(path)?.take(500).flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".csproj") && safe_file(&name).is_ok() {
+            files.push(name)
+        }
+    }
+    Ok(json!({"files":files,"commit":revision}))
+}
+
+pub fn working_dir(item: &Deployment) -> Result<PathBuf> {
+    let work = release_dir(item);
+    if item.config.repo.is_empty() {
+        return Ok(work);
+    }
+    inside(&work.join("repo"), &item.config.directory)
+}
+pub fn compose_path(item: &Deployment) -> Result<PathBuf> {
+    let base = if item.config.repo.is_empty() {
+        PathBuf::from(SOURCES)
+    } else {
+        working_dir(item)?
+    };
+    inside(&base, &item.config.source)
+}
+pub async fn preview(cfg: &Config) -> Result<Value> {
+    cfg.validate()?;
+    if cfg.method != Method::Compose {
+        return Ok(json!({"changes":[]}));
+    }
+    let d;
+    let base = if cfg.repo.is_empty() {
+        PathBuf::from(SOURCES)
+    } else {
+        mkdir(Path::new(APPS), 0o711)?;
+        d = tempfile::Builder::new()
+            .prefix("preview-")
+            .tempdir_in(APPS)?;
+        let uid = user("arivo-reader").await?;
+        std::os::unix::fs::chown(d.path(), Some(uid), None)?;
+        clone_git(&cfg.repo, &cfg.branch, d.path(), "arivo-reader").await?;
+        inside(&d.path().join("repo"), &cfg.directory)?
+    };
+    let bytes = read_limited(&inside(&base, &cfg.source)?, 256 * 1024)?;
+    let plan = crate::compose::plan(&bytes, cfg, "preview")?;
+    Ok(
+        json!({"changes":plan.changes,"bind":cfg.bind,"port":cfg.port,"service":cfg.service,
+        "services":plan.model["services"].as_object().unwrap().keys().collect::<Vec<_>>(),"hash":digest(&bytes)}),
+    )
+}
+async fn stage(root: &Path, cfg: Config, previous: Option<String>) -> Result<Deployment> {
+    let id = cfg.runtime();
+    let dir = state_dir(root, &cfg.id());
+    fs::create_dir_all(&dir)?;
+    mkdir(Path::new(APPS), 0o711)?;
+    let base = Path::new(APPS).join(&id);
+    mkdir(&base, 0o711)?;
+    let mut item = Deployment {
+        config: cfg,
+        runtime: Runtime {
+            release: uuid::Uuid::new_v4().simple().to_string(),
+            previous,
+            changed: now(),
+            ..Default::default()
+        },
+    };
+    let work = release_dir(&item);
+    let meta = control_dir(root, &item);
+    fs::create_dir(&meta)?;
+    fs::create_dir(&work)?;
+    let uid = user(&id).await?;
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
+    std::os::unix::fs::chown(&work, Some(uid), None)?;
+    let c = &item.config;
+    if !c.repo.is_empty() {
+        item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id).await?;
+    }
+    if c.method == Method::Systemd {
+        if c.repo.is_empty() {
+            let src = inside(Path::new(SOURCES), &c.source)?;
+            ensure!(
+                fs::symlink_metadata(&src)?.is_file(),
+                "Укажите исполняемый файл из каталога исходников"
+            );
+            // Copy as the project user. A workload cannot redirect a root write through a link.
+            job(
+                &id,
+                &work,
+                "/usr/bin/install",
+                &[
+                    "-m",
+                    "0500",
+                    "--",
+                    src.to_str().context("Путь к файлу")?,
+                    "./app",
+                ],
+                120,
+            )
+            .await?;
+        }
+        let cwd = working_dir(&item)?;
+        if !c.build.is_empty() {
+            job(&id, &cwd, "/bin/sh", &["-ec", &c.build], 600)
+                .await
+                .context("Сборка не завершена. Проверьте команду и зависимости")?;
+        }
+        let start = if !c.start.trim().is_empty() {
+            c.start.clone()
+        } else if c.repo.is_empty() {
+            "exec ./app".into()
+        } else {
+            ensure!(
+                inside(&cwd, &c.source)?.is_file(),
+                "Программа не найдена в каталоге проекта"
+            );
+            format!("exec ./{}", c.source)
+        };
+        write_atomic(&meta.join("command"), start, 0o600)?;
+    } else {
+        crate::containers::prepare(root, &item).await?;
+    }
+    if item.config.version.is_empty() {
+        item.config.version = if item.runtime.revision.len() >= 12 {
+            item.runtime.revision[..12].to_owned()
+        } else {
+            item.runtime.release[..12].to_owned()
+        };
+    }
+    Ok(item)
+}
+fn native_unit(item: &Deployment) -> String {
+    item.config.runtime() + ".service"
+}
+fn unit_file(item: &Deployment) -> PathBuf {
+    Path::new("/etc/systemd/system").join(native_unit(item))
+}
+const HEADER: &str = "# Managed by Arivo\n";
+fn check_unit(path: &Path) -> Result<()> {
+    if path.exists() {
+        ensure!(
+            fs::read_to_string(path)?.starts_with(HEADER),
+            "Служба с этим именем уже существует"
+        )
+    }
+    Ok(())
+}
+fn systemd_environment(c: &Config) -> String {
+    let mut vars = c.env.clone();
+    if c.port != 0 {
+        vars.entry("PORT".into())
+            .or_insert_with(|| c.port.to_string());
+    }
+    vars.iter()
+        .map(|(k, v)| {
+            format!(
+                "{k}=\"{}\"\n",
+                v.replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('$', "\\$")
+                    .replace('\u{60}', "\\\u{60}")
+            )
+        })
+        .collect()
+}
+async fn native_start(root: &Path, item: &mut Deployment) -> Result<()> {
+    let meta = control_dir(root, item);
+    let unit = native_unit(item);
+    let path = unit_file(item);
+    check_unit(&path)?;
+    let c = &item.config;
+    let cwd = working_dir(item)?;
+    let account = c.runtime();
+    let env = meta.join("environment");
+    write_atomic(&env, systemd_environment(c), 0o600)?;
+    let script = String::from_utf8(fs::read(meta.join("command"))?)?;
+    // Keep the command outside the project-controlled working tree.
+    let commands = Path::new(APPS)
+        .join(&account)
+        .join(format!("{}.sh", item.runtime.release));
+    write_atomic(&commands, script, 0o644)?;
+    let restart = match c.restart.as_str() {
+        "no" => "no",
+        "always" => "always",
+        _ => "on-failure",
+    };
+    let mut contents = format!(
+        "{HEADER}[Unit]
+Description=Arivo application {account}
+After=network.target
+[Service]
+User={account}
+Group={account}
+WorkingDirectory={}
+ExecStart=/bin/sh {}
+EnvironmentFile={}
+Restart={restart}
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+StateDirectory={account}
+StateDirectoryMode=0700
+ReadWritePaths={}
+TasksMax=256
+LimitCORE=0
+UMask=0077
+",
+        cwd.display(),
+        commands.display(),
+        env.display(),
+        release_dir(item).display()
+    );
+    if c.memory > 0 {
+        contents.push_str(&format!("MemoryMax={}M\n", c.memory))
+    }
+    if c.cpu > 0. {
+        contents.push_str(&format!("CPUQuota={:.0}%\n", c.cpu * 100.))
+    }
+    contents.push_str("[Install]\nWantedBy=multi-user.target\n");
+    write_atomic(&path, contents, 0o644)?;
+    for args in [
+        vec!["daemon-reload"],
+        vec!["enable", &unit],
+        vec!["restart", &unit],
+    ] {
+        output(program("/usr/bin/systemctl").args(args), 60, 8192).await?;
+    }
+    item.runtime.targets = vec![format!("systemd:{unit}")];
+    item.runtime.endpoint = (c.port != 0).then(|| format!("127.0.0.1:{}", c.port));
+    Ok(())
+}
+
+async fn stop(root: &Path, item: &Deployment, disable: bool) -> Result<()> {
+    if item.config.method == Method::Systemd {
+        check_unit(&unit_file(item))?;
+        let unit = native_unit(item);
+        let mut cmd = program("/usr/bin/systemctl");
+        if disable {
+            cmd.args(["disable", "--now", &unit]);
+        } else {
+            cmd.args(["stop", &unit]);
+        }
+        output(&mut cmd, 60, 8192).await?;
+    } else {
+        crate::containers::stop(root, item).await?;
+    }
+    Ok(())
+}
+async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
+    if item.config.method == Method::Systemd {
+        native_start(root, item).await?
+    } else {
+        crate::containers::start(root, item).await?
+    }
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    if item.config.method == Method::Systemd {
+        output(
+            program("/usr/bin/systemctl").args(["is-active", "--quiet", &native_unit(item)]),
+            6,
+            128,
+        )
+        .await
+        .context("Служба не запустилась")?;
+    } else {
+        crate::containers::probe(item).await?
+    }
+    if !item.config.health.is_empty() {
+        let endpoint = item
+            .runtime
+            .endpoint
+            .as_ref()
+            .context("Цель HTTP недоступна")?;
+        let url = format!("http://{endpoint}{}", item.config.health);
+        let c = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let mut ready = false;
+        for _ in 0..12 {
+            if c.get(&url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(650)).await;
+        }
+        ensure!(ready, "Приложение не прошло проверку HTTP");
+    }
+    item.runtime.running = true;
+    item.runtime.changed = now();
+    Ok(())
+}
+async fn switch(
+    root: &Path,
+    mut item: Deployment,
+    previous: Option<Deployment>,
+) -> Result<Deployment> {
+    if let Some(old) = previous.as_ref().filter(|o| o.runtime.running) {
+        stop(root, old, false)
+            .await
+            .context("Не удалось остановить старую версию")?;
+    }
+    let apply = async {
+        start(root, &mut item).await?;
+        crate::routes::update(root, &item).await?;
+        save(root, &item)?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(e) = apply {
+        let _ = stop(root, &item, true).await;
+        if let Some(mut old) = previous {
+            if old.runtime.running {
+                start(root, &mut old).await.context(
+                    "Сбой нового релиза и восстановления прежней версии. Проверьте журнал",
+                )?;
+                crate::routes::update(root, &old).await?;
+                save(root, &old)?;
+                bail!("{e}. Предыдущий релиз восстановлен")
+            }
+            save(root, &old)?;
+        }
+        return Err(e);
+    }
+    Ok(item)
+}
+
+pub async fn deploy(root: &Path, cfg: Config) -> Result<Value> {
+    let _lock = lock(root)?;
+    cfg.validate()?;
+    let old = if state_dir(root, &cfg.id()).join("active.json").is_file() {
+        Some(active(root, &cfg.id())?)
+    } else {
+        None
+    };
+    if let Some(prev) = &old {
+        ensure!(
+            prev.config.method == cfg.method,
+            "Нельзя сменить способ запуска существующего инстанса"
+        )
+    }
+    let (_, _, free, _) = crate::metrics::space(root)?;
+    ensure!(
+        free > 100 * 1024 * 1024,
+        "Для развёртывания нужно 100 МиБ свободного места"
+    );
+    let item = stage(root, cfg, old.as_ref().map(|p| p.runtime.release.clone())).await?;
+    Ok(serde_json::to_value(switch(root, item, old).await?)?)
+}
+pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
+    let _lock = lock(root)?;
+    let mut item = active(root, id)?;
+    match action {
+        Change::Stop => {
+            if item.runtime.running {
+                stop(root, &item, true).await?;
+            }
+            item.runtime.running = false;
+        }
+        Change::Remove => {
+            ensure!(
+                !item.runtime.running && item.config.instance != "prod",
+                "Сначала остановите дочерний инстанс"
+            );
+            if item.config.method == Method::Systemd {
+                let path = unit_file(&item);
+                check_unit(&path)?;
+                if path.exists() {
+                    fs::remove_file(path)?;
+                }
+                output(program("/usr/bin/systemctl").arg("daemon-reload"), 15, 4096).await?;
+            }
+            item.config.domains.clear();
+            crate::routes::update(root, &item).await?;
+            fs::remove_file(state_dir(root, id).join("active.json"))?;
+            return Ok(json!({"ok":true}));
+        }
+        Change::Start if item.runtime.running => return Ok(json!(item)),
+        Change::Start | Change::Restart => {
+            if item.runtime.running {
+                stop(root, &item, false).await?
+            }
+            start(root, &mut item).await?;
+        }
+        Change::Rollback => {
+            let previous = item
+                .runtime
+                .previous
+                .clone()
+                .context("Нет версии для отката")?;
+            ensure!(
+                uuid::Uuid::try_parse(&previous).is_ok(),
+                "Некорректный релиз"
+            );
+            let mut rollback: Deployment = serde_json::from_slice(&fs::read(
+                state_dir(root, id).join(previous).join("manifest.json"),
+            )?)?;
+            ensure!(
+                rollback.config.id() == id,
+                "Не совпадает идентификатор инстанса"
+            );
+            rollback.runtime.previous = Some(item.runtime.release.clone());
+            return Ok(json!(switch(root, rollback, Some(item)).await?));
+        }
+    }
+    item.runtime.changed = now();
+    crate::routes::update(root, &item).await?;
+    save(root, &item)?;
+    Ok(json!(item))
+}
+pub async fn bind_domains(root: &Path, id: &str, domains: Vec<String>) -> Result<Value> {
+    let _lock = lock(root)?;
+    let mut item = active(root, id)?;
+    item.config.domains = domains;
+    item.config.validate()?;
+    crate::routes::update(root, &item).await?;
+    save(root, &item)?;
+    Ok(json!(item))
+}

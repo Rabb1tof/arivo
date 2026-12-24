@@ -1,0 +1,212 @@
+//! Fan out a single reader per source. Readers live only until the last
+//! subscription is dropped. Backpressure never expands a queue without bound.
+use crate::broker::{Client, Task};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::{Mutex, broadcast},
+};
+const CHUNK: usize = 32 * 1024;
+const TAIL: usize = 64 * 1024;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Frame {
+    pub text: String,
+    pub gap: bool,
+    pub end: bool,
+}
+impl Frame {
+    pub fn gap() -> Self {
+        Self {
+            text: String::new(),
+            gap: true,
+            end: false,
+        }
+    }
+    pub fn end() -> Self {
+        Self {
+            text: String::new(),
+            gap: false,
+            end: true,
+        }
+    }
+}
+struct Source {
+    sender: broadcast::Sender<Arc<Frame>>,
+    tail: std::sync::Mutex<VecDeque<Arc<Frame>>>,
+}
+pub struct Reader {
+    queued: VecDeque<Arc<Frame>>,
+    rx: broadcast::Receiver<Arc<Frame>>,
+}
+impl Reader {
+    pub async fn next(&mut self) -> Option<Arc<Frame>> {
+        if let Some(first) = self.queued.pop_front() {
+            return Some(first);
+        }
+        match self.rx.recv().await {
+            Ok(item) => Some(item),
+            Err(broadcast::error::RecvError::Lagged(_)) => Some(Arc::new(Frame::gap())),
+            Err(_) => None,
+        }
+    }
+}
+#[derive(Clone, Default)]
+pub struct Logs {
+    active: Arc<Mutex<HashMap<String, Weak<Source>>>>,
+}
+impl Logs {
+    pub async fn subscribe(&self, client: &Client, target: &str) -> Result<Reader> {
+        self.open(target, async {
+            let (_, s) = client
+                .open(Task::Logs {
+                    target: target.to_owned(),
+                })
+                .await?;
+            Ok(s)
+        })
+        .await
+    }
+    async fn open<R: AsyncRead + Send + Unpin + 'static>(
+        &self,
+        key: &str,
+        start: impl Future<Output = Result<R>>,
+    ) -> Result<Reader> {
+        let mut sources = self.active.lock().await;
+        sources.retain(|_, src| src.strong_count() > 0);
+        if let Some(src) = sources.get(key).and_then(Weak::upgrade)
+            && src.sender.receiver_count() > 0
+        {
+            let history = src.tail.lock().unwrap();
+            let rx = src.sender.subscribe();
+            return Ok(Reader {
+                queued: history.clone(),
+                rx,
+            });
+        }
+        ensure!(
+            sources.len() < 4,
+            "Уже открыты четыре журнала, закройте один из них"
+        );
+        let input = tokio::time::timeout(Duration::from_secs(8), start).await??;
+        let (sender, rx) = broadcast::channel(16);
+        let source = Arc::new(Source {
+            sender,
+            tail: Default::default(),
+        });
+        sources.insert(key.into(), Arc::downgrade(&source));
+        tokio::spawn(pump(input, source));
+        Ok(Reader {
+            queued: VecDeque::new(),
+            rx,
+        })
+    }
+}
+fn post(src: &Source, frame: Frame) {
+    let frame = Arc::new(frame);
+    let mut tail = src.tail.lock().unwrap();
+    tail.push_back(frame.clone());
+    while tail.len() > 16 || tail.iter().map(|f| f.text.len()).sum::<usize>() > TAIL {
+        tail.pop_front();
+    }
+    let _ = src.sender.send(frame);
+}
+fn flush(src: &Source, buf: &mut Vec<u8>, finish: bool) {
+    if buf.is_empty() {
+        return;
+    }
+    let mut n = buf.len();
+    if !finish
+        && let Err(err) = std::str::from_utf8(buf)
+        && err.error_len().is_none()
+    {
+        n = err.valid_up_to()
+    }
+    if n == 0 {
+        return;
+    }
+    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+    buf.drain(..n);
+    post(
+        src,
+        Frame {
+            text,
+            gap: false,
+            end: false,
+        },
+    )
+}
+async fn pump<R: AsyncRead + Unpin>(mut r: R, src: Arc<Source>) {
+    let mut bytes = vec![0u8; 8192];
+    let mut batch = Vec::with_capacity(CHUNK);
+    let mut deadline = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            _=src.sender.closed()=>return,
+            _=tokio::time::sleep_until(deadline),if !batch.is_empty()=>{
+                flush(&src,&mut batch,false);
+                deadline=tokio::time::Instant::now()+Duration::from_millis(250);
+            }
+            result=r.read(&mut bytes)=>match result{
+                Ok(0)=>break,
+                Ok(n)=>{
+                    if batch.is_empty(){deadline=tokio::time::Instant::now()+Duration::from_millis(250)}
+                    batch.extend_from_slice(&bytes[..n]);
+                    if batch.len()>=CHUNK{flush(&src,&mut batch,false);}
+                }
+                Err(_)=>{post(&src,Frame::gap());break}
+            }
+        }
+    }
+    flush(&src, &mut batch, true);
+    post(&src, Frame::end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    #[tokio::test]
+    async fn shared_log_reader_closes_after_last_subscriber() -> Result<()> {
+        let pool = Logs::default();
+        for _ in 0..100 {
+            let (mut output, source) = tokio::io::duplex(128);
+            let first = pool.open("svc", async { Ok(source) }).await?;
+            let second = pool
+                .open::<tokio::io::DuplexStream>("svc", async { panic!("duplicate reader") })
+                .await?;
+            let third = pool
+                .open::<tokio::io::DuplexStream>("svc", async { panic!("duplicate reader") })
+                .await?;
+            output.write_all(b"message\n").await?;
+            drop(third);
+            drop(second);
+            drop(first);
+            let mut buf = [0u8; 1];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), output.read(&mut buf)).await??,
+                0
+            );
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn slow_viewer_sees_gap_without_unbounded_buffer() -> Result<()> {
+        let pool = Logs::default();
+        let (mut w, r) = tokio::io::duplex(32768);
+        let mut reader = pool.open("app", async { Ok(r) }).await?;
+        for _ in 0..40 {
+            w.write_all(&vec![b'a'; 32768]).await?;
+        }
+        drop(w);
+        tokio::task::yield_now().await;
+        assert!(reader.next().await.unwrap().gap);
+        Ok(())
+    }
+}

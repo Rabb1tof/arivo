@@ -1,0 +1,15 @@
+{
+  "name": "arivo-ui-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "node tests/browser.cjs",
+    "format": "prettier --write web tests/*.cjs tests/*.mjs",
+    "format:check": "prettier --check web tests/*.cjs tests/*.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1",
+    "prettier": "3.10.3"
+  }
+}

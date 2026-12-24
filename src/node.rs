@@ -1,0 +1,282 @@
+use crate::{
+    metrics::Metrics,
+    now,
+    store::Store,
+    util::{field, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc};
+use tokio::sync::Semaphore;
+
+#[derive(Clone)]
+pub struct Node {
+    pub db: Store,
+    pub home: Arc<PathBuf>,
+    pub broker: crate::broker::Client,
+    pub services: crate::services::Inventory,
+    pub logs: crate::logs::Logs,
+    pub metrics: Metrics,
+    pub jobs: Arc<Semaphore>,
+}
+impl Node {
+    pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
+        Self {
+            metrics: Metrics::new(db.clone()),
+            db,
+            home: Arc::new(home),
+            broker: crate::broker::Client(broker),
+            services: Default::default(),
+            logs: Default::default(),
+            jobs: Arc::new(Semaphore::new(1)),
+        }
+    }
+    pub async fn maintenance_loop(self) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(
+                (60 - now().rem_euclid(60)) as u64,
+            ))
+            .await;
+            if self.broker.enabled()
+                && !self.home.join("agent.json").exists()
+                && self
+                    .db
+                    .load::<bool>("check-updates")
+                    .await
+                    .unwrap_or_default()
+                    .unwrap_or(true)
+            {
+                let last = self
+                    .db
+                    .load::<i64>("last-update-check")
+                    .await
+                    .unwrap_or_default()
+                    .unwrap_or(0);
+                if now() - last >= 86400 {
+                    let _ = self.db.save("last-update-check", &now()).await;
+                    if let Ok(status) = self
+                        .broker
+                        .run(crate::broker::Task::Update {
+                            action: crate::update::Op::Status,
+                            expected: None,
+                        })
+                        .await
+                        && status["configured"] == true
+                    {
+                        let _ = self
+                            .broker
+                            .run(crate::broker::Task::Update {
+                                action: crate::update::Op::Check,
+                                expected: None,
+                            })
+                            .await;
+                    }
+                }
+            }
+            if let Err(e) = self.cleanup_tick().await {
+                let _ = self.db.audit("error", format!("Обслуживание · {e}")).await;
+            }
+        }
+    }
+    pub fn read_only(op: &str) -> bool {
+        matches!(
+            op,
+            "overview"
+                | "history"
+                | "traffic"
+                | "events"
+                | "health"
+                | "services"
+                | "security"
+                | "logs"
+                | "projects"
+                | "git-rule"
+                | "cleanup-policy"
+                | "cleanup-preview"
+                | "domains"
+                | "usage"
+                | "update-status"
+                | "storage"
+        )
+    }
+    pub async fn call(&self, action: &str, data: Value) -> Result<Value> {
+        if Self::read_only(action) {
+            return self.dispatch(action, data).await;
+        }
+        let key = text(&data, "request_id")?.to_owned();
+        ensure!(
+            uuid::Uuid::try_parse(&key).is_ok(),
+            "Неверный номер операции"
+        );
+        let hash = crate::util::digest(serde_json::to_vec(&(action, &data))?);
+        let id = key.clone();
+        let cached = self
+            .db
+            .run(move |c| {
+                let tx = c.transaction()?;
+                if tx.execute(
+                    "INSERT OR IGNORE INTO operations(id,ts,fingerprint) VALUES(?,?,?)",
+                    rusqlite::params![id, now(), hash],
+                )? == 1
+                {
+                    tx.commit()?;
+                    return Ok(None);
+                }
+                let (prior, result): (String, Option<String>) = tx.query_row(
+                    "SELECT fingerprint,result FROM operations WHERE id=?",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                ensure!(prior == hash, "Номер операции занят другим запросом");
+                Ok(Some(serde_json::from_str::<Value>(&result.ok_or_else(
+                    || anyhow::anyhow!("Проверьте состояние уже отправленного задания"),
+                )?)?))
+            })
+            .await?;
+        if let Some(record) = cached {
+            if let Some(message) = record["error"].as_str() {
+                bail!("{message}")
+            }
+            return Ok(record["ok"].clone());
+        }
+        let node = self.clone();
+        let action = action.to_owned();
+        tokio::spawn(async move {
+            let result = node.dispatch(&action, data).await;
+            let record = match &result {
+                Ok(v) => json!({"ok":v}),
+                Err(e) => {
+                    let _ = node
+                        .db
+                        .audit("error", format!("Операция {action} не выполнена"))
+                        .await;
+                    json!({"error":e.to_string()})
+                }
+            };
+            node.db
+                .run(move |c| {
+                    c.execute(
+                        "UPDATE operations SET result=? WHERE id=?",
+                        rusqlite::params![record.to_string(), key],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            result
+        })
+        .await?
+    }
+    async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
+        match action {
+            "services" | "service-config" | "service-restart" => {
+                self.service_call(action, data).await
+            }
+            "security" => self.security().await,
+            "cleanup-policy" | "cleanup-preview" | "save-cleanup" | "cleanup-run" => {
+                self.maintenance(action, data).await
+            }
+            "update-status" => {
+                self.broker
+                    .run(crate::broker::Task::Update {
+                        action: crate::update::Op::Status,
+                        expected: None,
+                    })
+                    .await
+            }
+            "system-update" => {
+                let action = serde_json::from_value(data["action"].clone())?;
+                let result = self
+                    .broker
+                    .run(crate::broker::Task::Update {
+                        action,
+                        expected: data["version"].as_str().map(str::to_owned),
+                    })
+                    .await?;
+                self.db
+                    .audit("update", format!("Обновление · {}", field(&data, "action")))
+                    .await?;
+                Ok(result)
+            }
+            "domains" => {
+                if self.broker.enabled() {
+                    self.broker.run(crate::broker::Task::Routes).await
+                } else {
+                    Ok(json!([]))
+                }
+            }
+            "domain-check" => crate::routes::diagnose(text(&data, "domain")?).await,
+            "bind-domains" => {
+                let _slot = self
+                    .jobs
+                    .try_acquire()
+                    .context("На узле выполняется другое задание")?;
+                let id = text(&data, "id")?.to_owned();
+                let domains = serde_json::from_value(data["domains"].clone())?;
+                let item: crate::deploy::Deployment = serde_json::from_value(
+                    self.broker
+                        .run(crate::broker::Task::Bind { id, domains })
+                        .await?,
+                )?;
+                self.db
+                    .save(&format!("instance:{}", item.config.id()), &item)
+                    .await?;
+                self.db
+                    .audit("domain", format!("Обновлены адреса · {}", item.config.id()))
+                    .await?;
+                Ok(item.exposed())
+            }
+            "projects" | "preview" | "deploy" | "detect" | "lifecycle" | "git-rule"
+            | "save-rule" => self.project_call(action, data).await,
+            "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
+            "save-storage" => {
+                let minutes = data["minutes"].as_u64().unwrap_or_default();
+                ensure!(matches!(minutes, 1 | 5), "Допустимы интервалы 1 и 5 минут");
+                self.db.save("flush", &minutes).await?;
+                Ok(json!(true))
+            }
+            "overview" => Ok(serde_json::to_value(self.metrics.latest.borrow().as_ref())?),
+            "history" => Ok(serde_json::to_value(
+                self.metrics
+                    .history(
+                        data["series"].as_str().unwrap_or("host"),
+                        data["range"].as_i64().unwrap_or(3600),
+                    )
+                    .await?,
+            )?),
+            "traffic" => {
+                let iface = data["iface"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.metrics.latest.borrow().host.interface.clone());
+                if let Some(period) = data["period"].as_str() {
+                    self.metrics.traffic_report(iface, period).await
+                } else {
+                    self.metrics
+                        .traffic(iface, data["days"].as_i64().unwrap_or(30))
+                        .await
+                }
+            }
+            "events" => Ok(Value::Array(
+                self.db
+                    .events(data["kind"].as_str().map(str::to_owned), 100)
+                    .await?,
+            )),
+            "usage" => {
+                let size =
+                    |name: &str| std::fs::metadata(self.home.join(name)).map_or(0, |m| m.len());
+                let fd = std::fs::read_dir("/proc/self/fd")?
+                    .count()
+                    .saturating_sub(1);
+                let status = self.metrics.latest.borrow().clone();
+                Ok(
+                    json!({"rss":status.rss,"peak":status.peak,"cpu":status.overhead,
+                        "fd":fd,"db":size("arivo.sqlite"),"wal":size("arivo.sqlite-wal"),
+                        "subscribers":self.metrics.latest.receiver_count(),"version":env!("CARGO_PKG_VERSION"),
+                        "sampled":status.ts,"ts":now(),"broker":self.broker.enabled()}),
+                )
+            }
+            _ => bail!("Неизвестная операция"),
+        }
+    }
+}

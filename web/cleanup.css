@@ -1,0 +1,143 @@
+.careGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 18px;
+}
+.spaceHead small {
+  font-size: 0.875rem;
+}
+.largeAmount {
+  font-size: 2rem;
+  font-weight: 650;
+  letter-spacing: -0.9px;
+}
+.spaceBar {
+  display: flex;
+  height: 10px;
+  border-radius: 20px;
+  overflow: hidden;
+  background: var(--line);
+}
+.spaceBar i,
+.spaceBar b {
+  display: block;
+  height: 100%;
+}
+.spaceBar i {
+  background: var(--blue);
+}
+.spaceBar b {
+  background: var(--green);
+}
+.diskLegend {
+  font-size: 0.91rem;
+  color: var(--soft);
+}
+.cleanRow,
+.cleanFile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 17px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.915rem;
+}
+.cleanRow small,
+.cleanFile small {
+  display: block;
+  margin-top: 3px;
+}
+.cleanRow .badge {
+  height: 36px;
+  width: 36px;
+}
+.cleanAmount {
+  text-align: right;
+  white-space: nowrap;
+}
+.protect {
+  color: var(--green);
+  padding: 16px 0 0;
+}
+.protect:hover {
+  text-decoration: underline;
+}
+.cleanFile {
+  padding: 10px 0;
+  cursor: pointer;
+  font-size: 0.88rem;
+}
+.cleanFile input {
+  accent-color: var(--cta);
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+.washLink p {
+  margin-top: 5px;
+}
+@media (max-width: 1150px) {
+  .careGrid .cleanRow .badge {
+    display: none;
+  }
+  .careGrid .pad {
+    padding: 18px;
+  }
+}
+@media (max-width: 830px) {
+  .careGrid .automatic {
+    order: -1;
+  }
+  .careGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .careGrid .cleanRow .badge {
+    display: grid;
+  }
+}
+@media (max-width: 560px) {
+  .careGrid .cleanRow .badge {
+    display: none;
+  }
+  .cleanRow {
+    gap: 7px;
+  }
+  .careGrid .pad {
+    padding: 15px;
+  }
+  .cleanRow small {
+    font-size: 0.8rem;
+  }
+  .cleanRow b {
+    font-size: 0.875rem;
+  }
+  .diskLegend {
+    font-size: 0.85rem;
+    gap: 5px;
+  }
+  .spaceHead .actions {
+    width: 100%;
+  }
+  .washLink .grow {
+    flex-basis: 100%;
+  }
+  .cleanFile {
+    gap: 8px;
+  }
+  .cleanFile b {
+    font-size: 0.83rem;
+  }
+  .careGrid h2 {
+    font-size: 1.04rem;
+  }
+  .spaceHead .actions .btn {
+    padding-inline: 7px;
+  }
+}
+
+.keep-days {
+  width: 90px;
+}
+.cleanRow > .grow > label {
+  flex-wrap: wrap;
+}

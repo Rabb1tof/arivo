@@ -1,0 +1,172 @@
+.hubtabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+.hubtabs button {
+  border-bottom: 2px solid transparent;
+  padding: 8px 18px 13px;
+  color: var(--soft);
+  font-size: 0.96rem;
+  white-space: nowrap;
+  gap: 9px;
+}
+.hubtabs button.here {
+  border-color: var(--green);
+  color: var(--green);
+}
+.hubtabs button:hover {
+  background: var(--hover);
+  border-radius: 8px 8px 0 0;
+}
+.connectorgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.channel {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+.channel p {
+  margin-bottom: 5px;
+}
+.channel .actions {
+  margin-top: auto;
+}
+.plug,
+.routeTag {
+  color: var(--color);
+  background: color-mix(in srgb, var(--color) 13%, transparent);
+}
+.badge.plug {
+  width: 43px;
+  height: 43px;
+  border-radius: 13px;
+}
+.channel .status {
+  font-size: 0.86rem;
+}
+.deliveryrow,
+.routeLine {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.92rem;
+  width: 100%;
+  text-align: left;
+}
+.routeLine {
+  justify-content: space-between;
+  font-weight: 400;
+}
+.routeLine > svg {
+  color: var(--muted);
+}
+.routeLine small {
+  display: block;
+  margin: 4px 0 8px;
+}
+.routeLine:hover > svg,
+.routeLine:hover b {
+  color: var(--green);
+}
+.routeLine:first-child,
+.deliveryrow:first-child {
+  padding-top: 2px;
+}
+.routeLine:last-child,
+.deliveryrow:last-child {
+  border: 0;
+}
+.routeNames {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.81rem;
+}
+.routeTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 6px;
+  padding: 4px 7px;
+  font-size: 0.82rem;
+}
+.switch:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+@media (max-width: 1180px) {
+  .channel .status {
+    font-size: 0.8rem;
+  }
+  .channel .row {
+    gap: 7px;
+  }
+  .channel .spread {
+    gap: 7px;
+  }
+}
+@media (max-width: 760px) {
+  .connectorgrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .channel {
+    gap: 10px;
+  }
+  .hubtabs button {
+    padding-inline: 13px;
+  }
+  .deliveryrow {
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .deliveryrow > .grow {
+    min-width: 125px;
+  }
+}
+@media (max-width: 560px) {
+  .hubtabs {
+    width: 100%;
+    justify-content: space-between;
+    gap: 2px;
+  }
+  .hubtabs button {
+    flex: 1;
+    padding: 9px 5px 12px;
+    font-size: 0.87rem;
+    gap: 6px;
+  }
+  .channel .actions .btn {
+    flex-grow: 0;
+  }
+  .badge.plug {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+  .channel .row h2 {
+    font-size: 1.04rem;
+  }
+  .deliveryrow .row.wrap {
+    font-size: 0.83rem;
+  }
+}
+@media (max-width: 380px) {
+  .hubtabs button {
+    padding-inline: 4px;
+    font-size: 0.81rem;
+  }
+  .channel .status {
+    font-size: 0.77rem;
+  }
+  .channel .actions .btn {
+    font-size: 0.84rem;
+    padding-inline: 8px;
+  }
+}

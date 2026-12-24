@@ -1,0 +1,85 @@
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::{RngCore, rngs::OsRng};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+pub fn random_token(n: usize) -> String {
+    let mut bytes = vec![0u8; n];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+pub fn digest(bytes: impl AsRef<[u8]>) -> String {
+    data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
+}
+pub fn secure_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>, mode: u32) -> Result<()> {
+    let dir = path.parent().context("Target directory missing")?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(content.as_ref())?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+pub fn text<'v>(v: &'v Value, key: &str) -> Result<&'v str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("Укажите {key}"))
+}
+pub fn ident(name: &str) -> Result<&str> {
+    ensure!(
+        (1..=64).contains(&name.len())
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+            && !name.contains(".."),
+        "Недопустимое имя"
+    );
+    Ok(name)
+}
+pub fn hostname(name: &str) -> Result<&str> {
+    ensure!(
+        name.len() <= 253
+            && name.contains('.')
+            && !name.ends_with('.')
+            && name.parse::<std::net::IpAddr>().is_err()
+            && name.split('.').all(|label| !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
+        "Укажите полное доменное имя без схемы и порта"
+    );
+    Ok(name)
+}
+pub fn safe_file(path: &str) -> Result<&str> {
+    ensure!(
+        !path.is_empty()
+            && path.len() <= 512
+            && !path.starts_with(['/', '-'])
+            && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-+".contains(&b)),
+        "Укажите относительный путь внутри проекта"
+    );
+    Ok(path)
+}
+pub fn field<'v>(v: &'v Value, k: &str) -> &'v str {
+    v.get(k).and_then(Value::as_str).unwrap_or_default()
+}

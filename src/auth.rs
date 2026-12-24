@@ -1,0 +1,615 @@
+use crate::{
+    now,
+    store::{Store, get, put},
+    util::{digest, field, ident, random_token, secure_eq, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use data_encoding::BASE32_NOPAD;
+use rand::{RngCore, rngs::OsRng};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::HashMap, io::Read, process::Stdio, sync::Arc};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Mutex, Semaphore, watch},
+};
+use totp_rs::{Algorithm, TOTP};
+use webauthn_rs::prelude::*;
+
+const SESSION_SECS: i64 = 12 * 3600;
+const INVALID: &str = "Проверьте данные для входа";
+#[derive(Serialize, Deserialize)]
+struct Owner {
+    name: String,
+    id: Uuid,
+    password: Option<String>,
+    totp: Option<String>,
+    last_step: u64,
+    keys: Vec<SavedKey>,
+    #[serde(default)]
+    epoch: u64,
+}
+#[derive(Serialize, Deserialize)]
+struct SavedKey {
+    origin: String,
+    key: Passkey,
+}
+#[derive(Serialize, Deserialize)]
+struct Activation {
+    hash: String,
+    expires: i64,
+    recover: bool,
+}
+struct Enroll {
+    expires: i64,
+    ticket: String,
+    name: String,
+    id: Uuid,
+    secret: String,
+    registration: Option<PasskeyRegistration>,
+    origin: String,
+    recover: bool,
+}
+struct Challenge {
+    expires: i64,
+    origin: String,
+    auth: PasskeyAuthentication,
+}
+struct Session {
+    expires: i64,
+    origin: String,
+    revoked: watch::Sender<bool>,
+}
+#[derive(Clone)]
+pub struct Grant {
+    pub origin: String,
+    pub expires: i64,
+    pub revoked: watch::Receiver<bool>,
+    pub key: String,
+}
+impl Grant {
+    pub async fn ended(&self) {
+        let mut rx = self.revoked.clone();
+        if *rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            _=tokio::time::sleep(std::time::Duration::from_secs((self.expires-now()).max(0) as u64))=>{},
+            _=rx.changed()=>{}
+        }
+    }
+}
+#[derive(Default)]
+struct State {
+    sessions: HashMap<String, Session>,
+    enrollment: Option<Enroll>,
+    challenges: HashMap<String, Challenge>,
+    key_add: HashMap<String, (i64, PasskeyRegistration)>,
+    attempts: std::collections::VecDeque<i64>,
+    handoff: Option<(String, String, i64)>,
+}
+impl State {
+    fn prune(&mut self, ts: i64) {
+        self.sessions.retain(|_, s| s.expires > ts);
+        self.challenges.retain(|_, s| s.expires > ts);
+        self.key_add.retain(|_, s| s.0 > ts);
+        if self.enrollment.as_ref().is_some_and(|s| s.expires <= ts) {
+            self.enrollment = None;
+        }
+        self.attempts.retain(|&t| t > ts - 60);
+    }
+    fn revoke(&mut self) {
+        for s in self.sessions.values() {
+            s.revoked.send_replace(true);
+        }
+        self.sessions.clear();
+        self.challenges.clear();
+        self.key_add.clear();
+        self.handoff = None;
+    }
+}
+#[derive(Clone)]
+pub struct Auth {
+    db: Store,
+    inner: Arc<Mutex<State>>,
+    gate: Arc<Semaphore>,
+}
+
+fn web(origin: &str) -> Result<Webauthn> {
+    let url = Url::parse(origin)?;
+    let rp = url
+        .domain()
+        .context("Ключи доступа доступны на домене или localhost")?;
+    ensure!(
+        url.scheme() == "https" || rp == "localhost",
+        "Для ключа доступа необходим HTTPS"
+    );
+    Ok(WebauthnBuilder::new(rp, &url)?.rp_name("Arivo").build()?)
+}
+fn totp(secret: &str, name: &str) -> Result<TOTP> {
+    Ok(TOTP::new(
+        Algorithm::SHA1,
+        6,
+        0,
+        30,
+        BASE32_NOPAD.decode(secret.as_bytes())?,
+        Some("Arivo".to_string()),
+        name.into(),
+    )?)
+}
+fn otp_step(secret: &str, name: &str, token: &str, time: u64, last: u64) -> Result<u64> {
+    let t = totp(secret, name)?;
+    let step = time / 30;
+    for x in [step, step.saturating_sub(1), step + 1] {
+        if x > last && t.check(token, x * 30) {
+            return Ok(x);
+        }
+    }
+    bail!(INVALID)
+}
+
+#[derive(Serialize, Deserialize)]
+struct PasswordRequest {
+    password: String,
+    encoded: Option<String>,
+}
+fn argon(req: PasswordRequest) -> Result<String> {
+    ensure!(
+        (12..=256).contains(&req.password.len()),
+        "Пароль должен содержать от 12 до 256 байт"
+    );
+    let argon = Argon2::default();
+    match req.encoded {
+        None => Ok(argon
+            .hash_password(req.password.as_bytes(), &SaltString::generate(&mut OsRng))?
+            .to_string()),
+        Some(hash) => {
+            let v = PasswordHash::new(&hash)?;
+            ensure!(
+                v.algorithm.as_str() == "argon2id",
+                "Invalid password format"
+            );
+            ensure!(
+                argon.verify_password(req.password.as_bytes(), &v).is_ok(),
+                INVALID
+            );
+            Ok("ok".into())
+        }
+    }
+}
+/// Executed under the unprivileged service UID. Keeping the password check
+/// short-lived releases Argon2's working memory even with a caching allocator.
+pub fn password_worker() -> Result<()> {
+    let req: PasswordRequest = serde_json::from_reader(std::io::stdin().lock().take(4096))?;
+    print!("{}", argon(req)?);
+    Ok(())
+}
+async fn password(value: &str, encoded: Option<String>) -> Result<String> {
+    let req = PasswordRequest {
+        password: value.to_owned(),
+        encoded,
+    };
+    if cfg!(test) {
+        return tokio::task::spawn_blocking(move || argon(req)).await?;
+    }
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .arg("password-worker")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("No password pipe")?;
+    stdin.write_all(&serde_json::to_vec(&req)?).await?;
+    drop(stdin);
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+        .await??;
+    ensure!(r.status.success(), INVALID);
+    Ok(String::from_utf8(r.stdout)?)
+}
+
+/// Invoked locally by the owner from a TTY, never returned by the web API.
+pub async fn issue(db: &Store, recover: bool) -> Result<String> {
+    let code = random_token(24);
+    let a = Activation {
+        hash: digest(&code),
+        expires: now() + 600,
+        recover,
+    };
+    db.run(move |c| {
+        let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists = get::<Owner>(&t, "owner")?.is_some();
+        ensure!(
+            recover == exists,
+            "Владелец уже зарегистрирован или восстановление не требуется"
+        );
+        put(&t, "activation", &a)?;
+        t.commit()?;
+        Ok(())
+    })
+    .await?;
+    Ok(code)
+}
+
+impl Auth {
+    pub fn new(db: Store) -> Self {
+        Self {
+            db,
+            inner: Default::default(),
+            gate: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    pub async fn check(&self, token: &str, origin: &str) -> Option<Grant> {
+        if token.len() != 43 {
+            return None;
+        }
+        let key = digest(token);
+        let mut state = self.inner.lock().await;
+        state.prune(now());
+        let s = state.sessions.get(&key)?;
+        if s.origin != origin {
+            return None;
+        }
+        Some(Grant {
+            origin: origin.into(),
+            expires: s.expires,
+            revoked: s.revoked.subscribe(),
+            key,
+        })
+    }
+    pub async fn logout(&self, grant: &Grant, all: bool) {
+        let mut state = self.inner.lock().await;
+        if all {
+            state.revoke()
+        } else if let Some(s) = state.sessions.remove(&grant.key) {
+            s.revoked.send_replace(true);
+        }
+    }
+
+    pub async fn create_handoff(&self, grant: &Grant, origin: &str) -> Result<String> {
+        let mut state = self.inner.lock().await;
+        ensure!(state.sessions.contains_key(&grant.key), INVALID);
+        let token = random_token(24);
+        state.handoff = Some((origin.to_owned(), digest(&token), now() + 600));
+        Ok(token)
+    }
+    pub async fn restrict_sessions(&self, origin: &str) {
+        let mut s = self.inner.lock().await;
+        s.sessions.retain(|_, v| v.origin == origin);
+        s.handoff = None;
+    }
+    pub async fn status(&self, origin: &str) -> Result<Value> {
+        let owner = self.db.load::<Owner>("owner").await?;
+        let active = self
+            .db
+            .load::<Activation>("activation")
+            .await?
+            .is_some_and(|a| a.expires > now());
+        let pending = self
+            .inner
+            .lock()
+            .await
+            .handoff
+            .as_ref()
+            .is_some_and(|(o, _, ts)| o == origin && *ts > now());
+        Ok(
+            json!({"handoff":pending,"registered":owner.is_some(),"activation":active,
+            "passkey":web(origin).is_ok(),"has_key":owner.as_ref().is_some_and(|o|o.keys.iter().any(|k|k.origin==origin)),
+            "password":owner.as_ref().is_some_and(|o|o.password.is_some())}),
+        )
+    }
+
+    pub async fn handle(
+        &self,
+        action: &str,
+        origin: &str,
+        data: &Value,
+        grant: Option<Grant>,
+    ) -> Result<Value> {
+        let _slot = self
+            .gate
+            .try_acquire()
+            .context("Попробуйте ещё раз через несколько секунд")?;
+        if action.starts_with("key-add") {
+            let g = grant.context(INVALID)?;
+            return self.add_key(action, origin, data, g).await;
+        }
+        {
+            let mut s = self.inner.lock().await;
+            s.prune(now());
+            ensure!(
+                s.attempts.len() < 16,
+                "Слишком много попыток. Повторите через минуту"
+            );
+            s.attempts.push_back(now());
+        }
+        let r = self.login(action, origin, data).await;
+        if r.is_err() {
+            let _ = self.db.audit("security", "Неудачная попытка входа").await;
+        }
+        r
+    }
+
+    async fn login(&self, action: &str, origin: &str, data: &Value) -> Result<Value> {
+        let mut owner = self.db.load::<Owner>("owner").await?;
+        match action {
+            "handoff" => {
+                let mut s = self.inner.lock().await;
+                let (url, hash, expires) = s.handoff.as_ref().context(INVALID)?;
+                ensure!(
+                    url == origin
+                        && *expires > now()
+                        && secure_eq(hash, &digest(text(data, "code")?.trim())),
+                    INVALID
+                );
+                s.handoff = None;
+            }
+            "begin" => {
+                let name = ident(text(data, "name")?)?.to_string();
+                let hash = digest(text(data, "code")?.trim());
+                let recover = self
+                    .db
+                    .run(move |c| {
+                        let tx =
+                            c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        let a = get::<Activation>(&tx, "activation")?
+                            .context("Код истёк. Запросите новый через SSH")?;
+                        ensure!(a.expires > now() && secure_eq(&a.hash, &hash), INVALID);
+                        tx.execute("DELETE FROM kv WHERE k='activation'", [])?;
+                        tx.commit()?;
+                        Ok(a.recover)
+                    })
+                    .await?;
+                let id = owner.as_ref().map_or_else(Uuid::new_v4, |o| o.id);
+                let mut bytes = [0u8; 20];
+                OsRng.fill_bytes(&mut bytes);
+                let secret = BASE32_NOPAD.encode(&bytes);
+                let uri = totp(&secret, &name)?.get_url();
+                let qr = qrcode::QrCode::new(uri.as_bytes())?
+                    .render::<qrcode::render::svg::Color>()
+                    .min_dimensions(188, 188)
+                    .build();
+                let ticket = random_token(32);
+                let registration = web(origin)
+                    .ok()
+                    .and_then(|w| w.start_passkey_registration(id, &name, &name, None).ok());
+                let (options, registration) = match registration {
+                    Some((ccr, s)) => (Some(ccr), Some(s)),
+                    None => (None, None),
+                };
+                let result = json!({"ticket":ticket,"secret":secret,"qr":STANDARD.encode(qr),"options":options});
+                self.inner.lock().await.enrollment = Some(Enroll {
+                    ticket: digest(&ticket),
+                    expires: now() + 600,
+                    id,
+                    name,
+                    secret,
+                    registration,
+                    origin: origin.into(),
+                    recover,
+                });
+                return Ok(result);
+            }
+            "activate" => {
+                let hash = digest(text(data, "ticket")?);
+                let mut s = self.inner.lock().await;
+                let e = s
+                    .enrollment
+                    .as_ref()
+                    .context("Запросите новый код через SSH")?;
+                ensure!(
+                    e.expires > now() && secure_eq(&e.ticket, &hash) && e.origin == origin,
+                    INVALID
+                );
+                let mut new = Owner {
+                    name: e.name.clone(),
+                    id: e.id,
+                    keys: vec![],
+                    totp: None,
+                    password: None,
+                    last_step: 0,
+                    epoch: owner.as_ref().map_or(0, |o| o.epoch + 1),
+                };
+                if let Some(pk) = data.get("credential") {
+                    let passkey = web(origin)?.finish_passkey_registration(
+                        &serde_json::from_value(pk.clone())?,
+                        e.registration.as_ref().context(INVALID)?,
+                    )?;
+                    new.keys.push(SavedKey {
+                        origin: origin.into(),
+                        key: passkey,
+                    })
+                } else {
+                    new.last_step =
+                        otp_step(&e.secret, &e.name, text(data, "otp")?, now() as u64, 0)?;
+                    new.totp = Some(e.secret.clone());
+                    let value = text(data, "password")?;
+                    ensure!(
+                        (12..=256).contains(&value.len()),
+                        "Пароль должен содержать от 12 до 256 байт"
+                    );
+                    new.password = Some(password(value, None).await?);
+                }
+                ensure!(e.recover == owner.is_some(), INVALID);
+                self.db.save("owner", &new).await?;
+                s.revoke();
+                s.enrollment = None;
+                owner = Some(new);
+            }
+            "login" => {
+                let o = owner.as_mut().context(INVALID)?;
+                ensure!(secure_eq(&o.name, field(data, "name")), INVALID);
+                let step = otp_step(
+                    o.totp.as_ref().context(INVALID)?,
+                    &o.name,
+                    field(data, "otp"),
+                    now() as u64,
+                    o.last_step,
+                )?;
+                let encoded = o.password.clone().context(INVALID)?;
+                password(field(data, "password"), Some(encoded)).await?;
+                o.last_step = step;
+                self.db.save("owner", &o).await?;
+            }
+            "key-start" => {
+                let o = owner.as_ref().context(INVALID)?;
+                let keys: Vec<_> = o
+                    .keys
+                    .iter()
+                    .filter(|k| k.origin == origin)
+                    .map(|k| k.key.clone())
+                    .collect();
+                ensure!(!keys.is_empty(), INVALID);
+                let (options, auth) = web(origin)?.start_passkey_authentication(&keys)?;
+                let ticket = random_token(32);
+                self.inner.lock().await.challenges.insert(
+                    digest(&ticket),
+                    Challenge {
+                        expires: now() + 120,
+                        origin: origin.into(),
+                        auth,
+                    },
+                );
+                return Ok(json!({"ticket":ticket,"options":options}));
+            }
+            "key-login" => {
+                let o = owner.as_mut().context(INVALID)?;
+                let step = self
+                    .inner
+                    .lock()
+                    .await
+                    .challenges
+                    .remove(&digest(text(data, "ticket")?))
+                    .context(INVALID)?;
+                ensure!(step.origin == origin && step.expires > now(), INVALID);
+                let credential = serde_json::from_value(data["credential"].clone())?;
+                let auth = web(origin)?.finish_passkey_authentication(&credential, &step.auth)?;
+                let k = o
+                    .keys
+                    .iter_mut()
+                    .find(|k| k.origin == origin && k.key.cred_id() == auth.cred_id())
+                    .context(INVALID)?;
+                k.key.update_credential(&auth);
+                self.db.save("owner", &o).await?;
+            }
+            _ => bail!("Неизвестный способ входа"),
+        }
+        let owner = owner.context(INVALID)?;
+        let token = random_token(32);
+        let mut state = self.inner.lock().await;
+        state.attempts.clear();
+        if state.sessions.len() >= 32
+            && let Some(key) = state
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires)
+                .map(|(k, _)| k.clone())
+        {
+            state.sessions.remove(&key);
+        }
+        state.sessions.insert(
+            digest(&token),
+            Session {
+                expires: now() + SESSION_SECS,
+                origin: origin.into(),
+                revoked: watch::channel(false).0,
+            },
+        );
+        drop(state);
+        self.db
+            .audit("security", format!("Вход владельца · {}", owner.name))
+            .await?;
+        Ok(json!({"token":token,"owner":owner.name,"expires":now()+SESSION_SECS}))
+    }
+    async fn add_key(&self, action: &str, origin: &str, data: &Value, g: Grant) -> Result<Value> {
+        let mut o = self.db.load::<Owner>("owner").await?.context(INVALID)?;
+        ensure!(o.keys.len() < 10, "Достигнут лимит ключей");
+        let w = web(origin)?;
+        let mut s = self.inner.lock().await;
+        ensure!(s.sessions.contains_key(&g.key), INVALID);
+        if action == "key-add-start" {
+            let ids = o.keys.iter().map(|k| k.key.cred_id().clone()).collect();
+            let (options, reg) = w.start_passkey_registration(o.id, &o.name, &o.name, Some(ids))?;
+            s.key_add.insert(g.key, (now() + 120, reg));
+            return Ok(json!({"options":options}));
+        }
+        let (expires, reg) = s.key_add.remove(&g.key).context(INVALID)?;
+        ensure!(expires > now(), INVALID);
+        let k = w.finish_passkey_registration(
+            &serde_json::from_value(data["credential"].clone())?,
+            &reg,
+        )?;
+        o.keys.push(SavedKey {
+            origin: origin.into(),
+            key: k,
+        });
+        self.db.save("owner", &o).await?;
+        self.db.audit("security", "Добавлен ключ доступа").await?;
+        Ok(json!({"ok":true}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const URL: &str = "http://localhost:8731";
+    #[test]
+    fn totp_rejects_reuse_and_stale_tokens() {
+        let key = BASE32_NOPAD.encode(&[9; 20]);
+        let code = totp(&key, "test").unwrap().generate(3000);
+        assert!(otp_step(&key, "test", &code, 3000, 0).is_ok());
+        assert!(otp_step(&key, "test", &code, 3000, 100).is_err());
+        assert!(otp_step(&key, "test", &code, 3300, 0).is_err());
+        assert!(web("https://192.0.2.1:8731").is_err());
+        assert!(web(URL).is_ok());
+    }
+    #[tokio::test]
+    async fn one_time_setup_origin_binding_and_revocation() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("m.db"))?;
+        let auth = Auth::new(db.clone());
+        let code = issue(&db, false).await?;
+        let first = json!({"name":"owner","code":code});
+        let a = auth.handle("begin", URL, &first, None).await?;
+        assert!(auth.handle("begin", URL, &first, None).await.is_err());
+        let otp = totp(a["secret"].as_str().unwrap(), "owner")?.generate_current()?;
+        let enroll = json!({"ticket":a["ticket"],"password":random_token(18),"otp":otp});
+        let info = auth.handle("activate", URL, &enroll, None).await?;
+        assert!(auth.handle("activate", URL, &enroll, None).await.is_err());
+        assert!(issue(&db, false).await.is_err());
+        let t = info["token"].as_str().unwrap();
+        assert!(auth.check(t, "http://localhost:3000").await.is_none());
+        let g = auth.check(t, URL).await.unwrap();
+        auth.logout(&g, false).await;
+        assert!(auth.check(t, URL).await.is_none());
+        assert!(*g.revoked.borrow());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn expired_setup_cannot_claim_owner() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("m.db"))?;
+        let code = random_token(16);
+        db.save(
+            "activation",
+            &Activation {
+                hash: digest(&code),
+                expires: now() - 1,
+                recover: false,
+            },
+        )
+        .await?;
+        let a = Auth::new(db);
+        assert!(
+            a.handle("begin", URL, &json!({"name":"owner","code":code}), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(a.status(URL).await?["registered"], false);
+        Ok(())
+    }
+}

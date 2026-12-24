@@ -1,0 +1,92 @@
+"""Run only inside a disposable Arivo validation guest after local installation."""
+import json
+import os
+import socket
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from http_smoke import Panel
+
+
+def root(*args):
+    return subprocess.check_output(["sudo", "-n", *args], text=True).strip()
+
+
+def require_guest():
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    if (not hosted and not socket.gethostname().startswith("arivo-lab-")) or os.getuid() == 0:
+        raise SystemExit("Use an isolated arivo-lab-* VM as unprivileged user")
+
+
+def connect(base="http://127.0.0.1:8731"):
+    require_guest()
+    panel = Panel(base)
+    # A disposable owner. Nothing confidential is printed by the test.
+    saved = Path(os.environ.get("RUNNER_TEMP", ".")) / ".owner-fixture"
+    if panel.send("auth/status")["registered"] and saved.exists():
+        session = json.loads(saved.read_text())
+        panel.token = session["token"]
+        try:
+            panel.node("overview")
+            return panel
+        except AssertionError:
+            pass
+    recovering = panel.send("auth/status")["registered"]
+    code = root("arivo", "setup-code", *(["--recover"] if recovering else []))
+    password, secret = panel.enroll(code)
+    with os.fdopen(os.open(saved, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w") as out:
+        json.dump({"password": password, "secret": secret, "token": panel.token}, out)
+    return panel
+
+
+def mutate(p, operation, expected=200, **args):
+    return p.node(operation, dict(request_id=str(uuid.uuid4()), **args), expected=expected)
+
+
+def main():
+    p = connect()
+    target = "docker:weather-api"
+    command = ["docker", "inspect", "-f", "{{.State.Pid}}", "weather-api"]
+    if "weather-api" not in root("docker", "ps", "-a", "--format", "{{.Names}}").splitlines():
+        root("docker", "run", "-d", "--network", "none", "--name", "weather-api",
+             "arivo-test:local", "/bin/sh", "-c",
+             "while :; do echo 'INFO gauge online'; /bin/busybox sleep 1; done")
+    initial = root(*command)
+    snapshot = p.node("services", {"refresh": True})
+    ids = {v["id"]: v for v in snapshot["items"]}
+    assert "systemd:docker.service" in ids and target in ids, snapshot["warning"]
+    assert snapshot["control"]
+    mutate(p, "service-config", id=target, restart=False, monitor=True)
+    mutate(p, "service-restart", id=target, expected=400)
+    assert root(*command) == initial
+    print("ok  discover_docker_systemd_and_deny_restart")
+    with p.stream() as stream:
+        samples = []
+        for line in stream:
+            if line.startswith(b"data:"):
+                sample = json.loads(line[5:])
+                samples.append(sample)
+                if target in sample["services"] and sample["services"][target]["cpu"] is not None:
+                    assert sample["services"][target]["ram"] > 0
+                    break
+            assert len(samples) < 10, "missing cgroup counters"
+    print("ok  selected_container_real_cgroup")
+    with p.stream("logs/" + target) as stream:
+        f = next(json.loads(line[5:]) for line in stream if line.startswith(b"data:"))
+        assert "gauge online" in f["text"], "docker log did not reach browser"
+    print("ok  container_log_subscription")
+    mutate(p, "service-config", id=target, restart=True)
+    payload = {"id": target, "request_id": str(uuid.uuid4())}
+    result = p.node("service-restart", payload)
+    after = root(*command)
+    assert result["ok"] and after != initial
+    assert p.node("service-restart", payload) == result
+    assert root(*command) == after
+    mutate(p, "service-config", id=target, restart=False, monitor=False)
+    print("ok  permitted_restart_runs_only_once")
+    print("observer:", p.node("usage"))
+
+
+if __name__ == "__main__":
+    main()

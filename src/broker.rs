@@ -1,0 +1,423 @@
+//! The HTTP process can submit typed operations, never a shell or a filepath
+//! to execute as root. systemd starts one helper per connected Unix socket.
+use crate::util::{digest, ident, write_atomic};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    os::fd::FromRawFd,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    process::Command,
+};
+
+pub const MAX_PACKET: usize = 1024 * 1024;
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Task {
+    Inventory,
+    Routes,
+    PanelDomain {
+        active: String,
+        pending: String,
+    },
+    Update {
+        action: crate::update::Op,
+        expected: Option<String>,
+    },
+    Cleanup {
+        rules: crate::cleanup::Policy,
+        confirm: Option<String>,
+    },
+    Bind {
+        id: String,
+        domains: Vec<String>,
+    },
+    Deploy {
+        config: Box<crate::deploy::Config>,
+    },
+    Preview {
+        config: Box<crate::deploy::Config>,
+    },
+    Lifecycle {
+        id: String,
+        action: crate::deploy::Change,
+    },
+    Detect {
+        repo: String,
+        branch: String,
+        directory: String,
+    },
+    AllowRestart {
+        target: String,
+        allowed: bool,
+    },
+    Restart {
+        target: String,
+    },
+    Logs {
+        target: String,
+    },
+    Security,
+}
+#[derive(Clone, Default)]
+pub struct Client(pub Option<PathBuf>);
+impl Client {
+    pub fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+    pub async fn open(&self, task: Task) -> Result<(Value, UnixStream)> {
+        let path = self
+            .0
+            .as_ref()
+            .context("Установите локальный исполнитель Arivo для этой операции")?;
+        let mut sock = UnixStream::connect(path)
+            .await
+            .context("Нет связи с локальным исполнителем Arivo")?;
+        let data = serde_json::to_vec(&task)?;
+        write_packet(&mut sock, &data).await?;
+        let resp = tokio::time::timeout(Duration::from_secs(900), read_packet(&mut sock)).await??;
+        let mut reply: Value = serde_json::from_slice(&resp)?;
+        if let Some(e) = reply["error"].as_str() {
+            bail!("{e}")
+        }
+        Ok((reply["data"].take(), sock))
+    }
+    pub async fn run(&self, task: Task) -> Result<Value> {
+        Ok(self.open(task).await?.0)
+    }
+}
+async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
+    let size = stream.read_u32().await? as usize;
+    ensure!(size <= MAX_PACKET, "Сообщение превышает допустимый размер");
+    let mut buffer = vec![0; size];
+    stream.read_exact(&mut buffer).await?;
+    Ok(buffer)
+}
+async fn write_packet(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
+    ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
+    stream.write_u32(data.len() as u32).await?;
+    stream.write_all(data).await?;
+    Ok(())
+}
+pub async fn serve(uid: u32, root: &Path) -> Result<()> {
+    ensure!(uid != 0, "Web UID must not be root");
+    // SAFETY: fd 0 is the socket provided by systemd. We own only the new fd.
+    let fd = unsafe { libc::dup(0) };
+    ensure!(fd >= 0, "No broker socket");
+    let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    socket.set_nonblocking(true)?;
+    let mut socket = UnixStream::from_std(socket)?;
+    serve_connection(&mut socket, uid, root).await
+}
+async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Result<()> {
+    ensure!(
+        socket.peer_cred()?.uid() == uid,
+        "Неверный пользователь сокета"
+    );
+    let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
+    let task: Task = serde_json::from_slice(&buf)?;
+    if let Task::Logs { target } = task {
+        match log_source(&target) {
+            Ok(mut command) => {
+                let mut child = spawn_capture(&mut command)?;
+                write_packet(socket, b"{\"data\":true}").await?;
+                return pipe_logs(&mut child, socket).await;
+            }
+            Err(e) => {
+                write_packet(
+                    socket,
+                    &serde_json::to_vec(&json!({"error":e.to_string()}))?,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+    let reply = match execute(task, root).await {
+        Ok(data) => json!({"data":data}),
+        Err(e) => json!({"error":e.to_string().chars().take(360).collect::<String>()}),
+    };
+    write_packet(socket, &serde_json::to_vec(&reply)?).await
+}
+pub fn program(file: &str) -> Command {
+    let mut cmd = Command::new(file);
+    cmd.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("LC_ALL", "C.UTF-8")
+        .env("HOME", "/nonexistent")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+pub async fn output(cmd: &mut Command, secs: u64, cap: usize) -> Result<Vec<u8>> {
+    let mut proc = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Команда недоступна на узле")?;
+    let stdout = proc.stdout.take().context("Нет канала вывода")?;
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        let mut buf = Vec::new();
+        stdout.take(cap as u64 + 1).read_to_end(&mut buf).await?;
+        ensure!(buf.len() <= cap, "Слишком большой ответ системной службы");
+        ensure!(
+            proc.wait().await?.success(),
+            "Системная команда завершилась ошибкой"
+        );
+        Ok(buf)
+    })
+    .await
+    .context("Превышено время ожидания команды")?
+}
+fn unit(target: &str) -> Result<(&str, &str)> {
+    let (kind, id) = target.split_once(':').context("Требуется тип цели")?;
+    match kind {
+        "systemd" => ensure!(
+            id.ends_with(".service")
+                && id.len() <= 205
+                && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.@:-".contains(&c))
+                && !id.contains(".."),
+            "Некорректное имя службы"
+        ),
+        "docker" => {
+            ident(id)?;
+        }
+        _ => bail!("Недопустимый тип объекта"),
+    }
+    Ok((kind, id))
+}
+fn restart_target(target: &str) -> Result<(&str, &str)> {
+    let (kind, id) = unit(target)?;
+    if kind == "systemd" {
+        ensure!(
+            !id.starts_with("arivo")
+                && !id.starts_with("systemd-")
+                && ![
+                    "sshd.service",
+                    "ssh.service",
+                    "dbus.service",
+                    "docker.service",
+                    "containerd.service",
+                    "networking.service",
+                    "NetworkManager.service",
+                    "wsl-pro.service"
+                ]
+                .contains(&id),
+            "Для этой службы перезапуск из панели запрещён"
+        );
+    } else {
+        ensure!(!id.starts_with("arivo-"), "Используйте управление проектом");
+    }
+    Ok((kind, id))
+}
+fn log_source(target: &str) -> Result<Command> {
+    let (kind, id) = unit(target)?;
+    if kind == "systemd" {
+        ensure!(!id.starts_with("arivo-broker@"), "Источник недоступен");
+        let mut c = program("/usr/bin/journalctl");
+        c.args([
+            "--no-pager",
+            "--output=short-iso",
+            "--lines=100",
+            "--follow",
+            "--unit",
+            id,
+        ]);
+        Ok(c)
+    } else {
+        let mut c = program("/usr/bin/docker");
+        c.args(["logs", "--tail", "100", "--timestamps", "--follow", id]);
+        Ok(c)
+    }
+}
+fn spawn_capture(cmd: &mut Command) -> Result<tokio::process::Child> {
+    Ok(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?)
+}
+async fn pipe_logs(child: &mut tokio::process::Child, sock: &mut UnixStream) -> Result<()> {
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let (mut a, mut b) = ([0u8; 8192], [0u8; 8192]);
+    let (mut out, mut err) = (true, true);
+    let mut stop = [0u8; 1];
+    while out || err {
+        tokio::select! {
+            _=sock.read(&mut stop)=>break,
+            result=stdout.read(&mut a),if out=>{let n=result?;out=n!=0;sock.write_all(&a[..n]).await?;}
+            result=stderr.read(&mut b),if err=>{let n=result?;err=n!=0;sock.write_all(&b[..n]).await?;}
+        }
+    }
+    let _ = child.kill().await;
+    Ok(())
+}
+
+async fn inventory() -> Result<Value> {
+    if !Path::new("/var/run/docker.sock").exists() {
+        return Ok(json!([]));
+    }
+    let mut cmd = program("/usr/bin/docker");
+    cmd.args(["ps","--all","--no-trunc","--format","{{.ID}}|{{.Names}}|{{.State}}|{{.Image}}|{{.Label \"com.docker.compose.project\"}}|{{.Label \"com.docker.compose.service\"}}"]);
+    let raw = output(&mut cmd, 8, 512 * 1024).await?;
+    let mut rows = vec![];
+    for line in std::str::from_utf8(&raw)?.lines().take(1024) {
+        let cols: Vec<_> = line.split('|').collect();
+        if cols.len() == 6
+            && ident(cols[1]).is_ok()
+            && cols[0].len() == 64
+            && cols[0].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            rows.push(json!({"container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],"stack":cols[4],"service":cols[5]}));
+        }
+    }
+    Ok(Value::Array(rows))
+}
+async fn execute(task: Task, root: &Path) -> Result<Value> {
+    match task {
+        Task::Inventory => inventory().await,
+        Task::Cleanup { rules, confirm } => crate::cleanup::execute(root, rules, confirm).await,
+        Task::Update { action, expected } => crate::update::broker(action, expected).await,
+        Task::PanelDomain { active, pending } => {
+            crate::routes::panel(root, &active, &pending).await
+        }
+        Task::Routes => crate::routes::routes(root),
+        Task::Bind { id, domains } => crate::runtime::bind_domains(root, &id, domains).await,
+        Task::Deploy { config } => crate::runtime::deploy(root, *config).await,
+        Task::Preview { config } => crate::runtime::preview(&config).await,
+        Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
+        Task::Detect {
+            repo,
+            branch,
+            directory,
+        } => crate::runtime::detect(&repo, &branch, &directory).await,
+        Task::AllowRestart { target, allowed } => {
+            restart_target(&target)?;
+            let dir = root.join("grants");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(digest(&target));
+            if allowed {
+                write_atomic(&path, &target, 0o600)?
+            } else if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+            Ok(json!(true))
+        }
+        Task::Restart { target } => {
+            let (kind, id) = restart_target(&target)?;
+            let grant = std::fs::read_to_string(root.join("grants").join(digest(&target)))
+                .unwrap_or_default();
+            ensure!(grant == target, "Нет разрешения на перезапуск этой службы");
+            if kind == "systemd" {
+                output(
+                    program("/usr/bin/systemctl").args(["restart", "--", id]),
+                    90,
+                    4096,
+                )
+                .await?;
+            } else {
+                output(program("/usr/bin/docker").args(["restart", id]), 90, 4096).await?;
+            }
+            Ok(json!(true))
+        }
+        Task::Logs { .. } => unreachable!(),
+        Task::Security => security().await,
+    }
+}
+async fn security() -> Result<Value> {
+    let mut rows = vec![];
+    for (kind, args) in [
+        ("ssh", vec!["-u", "ssh.service", "-u", "sshd.service"]),
+        ("firewall", vec!["-k", "--grep=IN=.*(SRC=|DPT=)"]),
+    ] {
+        let mut c = program("/usr/bin/journalctl");
+        c.args([
+            "--no-pager",
+            "--output=json",
+            "--lines=120",
+            "--since=-24h",
+            "--output-fields=MESSAGE",
+        ])
+        .args(args);
+        let Ok(raw) = output(&mut c, 5, 512 * 1024).await else {
+            continue;
+        };
+        for line in raw.split(|b| *b == b'\n') {
+            let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            let Some(msg) = v["MESSAGE"].as_str() else {
+                continue;
+            };
+            if kind == "ssh"
+                && ![
+                    "Failed ",
+                    "Invalid user",
+                    "Accepted ",
+                    "authentication failure",
+                ]
+                .iter()
+                .any(|k| msg.contains(k))
+            {
+                continue;
+            }
+            let ts = v["__REALTIME_TIMESTAMP"]
+                .as_str()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or_default()
+                / 1_000_000;
+            rows.push(
+                json!({"ts":ts,"kind":kind,"message":msg.chars().take(512).collect::<String>()}),
+            );
+        }
+    }
+    Ok(json!(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn broker_accepts_only_named_targets() {
+        for value in [
+            "systemd:nginx.service",
+            "docker:my_api-1",
+            "systemd:worker@prod.service",
+        ] {
+            assert!(restart_target(value).is_ok())
+        }
+        for value in [
+            "systemd:../../a.service",
+            "systemd:arivo.service",
+            "systemd:ssh.service",
+            "docker:-v",
+            "docker:/bin/sh",
+            "invalid",
+        ] {
+            assert!(restart_target(value).is_err())
+        }
+        assert!(
+            serde_json::from_str::<Task>(r#"{"op":"restart","target":"docker:a","cmd":"extra"}"#)
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn broker_verifies_peer_before_reading() {
+        let (mut a, _) = UnixStream::pair().unwrap();
+        let other = a.peer_cred().unwrap().uid().wrapping_add(1);
+        assert!(
+            serve_connection(&mut a, other, Path::new("/"))
+                .await
+                .is_err()
+        );
+    }
+}

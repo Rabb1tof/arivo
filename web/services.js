@@ -1,0 +1,287 @@
+import {
+  $,
+  html,
+  paint,
+  heading,
+  button,
+  iconButton,
+  icon,
+  badge,
+  status,
+  field,
+  select,
+  toggle,
+  form,
+  tabs,
+  on,
+  onForm,
+  onChange,
+  dialog,
+  close,
+  confirmAction,
+  toast,
+  empty,
+  bytes,
+  number,
+  stamp,
+  card,
+  segmented,
+} from './components.js';
+import { state, call, mutate, go, refresh, stream } from './client.js';
+import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
+
+let inventory,
+  filter = 'all',
+  query = '',
+  currentMetric = 'cpu';
+const found = (id) => inventory.items.find((s) => s.id === id);
+const fmtCpu = (v) => (v == null ? '—' : number(v, 2) + '%');
+const fmtRate = (v) => (v == null ? '—' : bytes(v) + '/с');
+const rowButton = (svc) =>
+  html`<button class="row svcName" data-action="service-view" data-id="${svc.id}">
+    ${badge(svc.kind === 'docker' ? 'layers' : 'terminal', svc.kind === 'docker' ? 'blue' : 'violet')}
+    <span class="grow"
+      ><b class="break">${svc.name}</b
+      ><small class="trunc">${svc.stack || svc.description || svc.kind}</small></span
+    >
+  </button>`;
+function renderList() {
+  const data = inventory.items.filter(
+    (s) =>
+      (filter === 'all' ||
+        filter === s.kind ||
+        (filter === 'selected' && s.monitor) ||
+        (filter === 'running' && s.running)) &&
+      [s.name, s.description, s.stack].join(' ').toLowerCase().includes(query.toLowerCase()),
+  );
+  const title = html`<div class="svcRow svcTitle">
+    <span>Сервис</span><span>CPU</span><span>Память</span><span>Чтение</span><span>Запись</span
+    ><span></span>
+  </div>`;
+  paint(
+    '#service-rows',
+    data.length
+      ? html`${title}${data.map(
+          (s) =>
+            html`<article class="svcRow" data-service="${s.id}">
+              ${rowButton(s)}
+              ${[
+                ['cpu', 'CPU'],
+                ['ram', 'Память'],
+                ['rd', 'Чтение'],
+                ['wr', 'Запись'],
+              ].map(
+                ([key, text]) =>
+                  html`<div><small>${text}</small><span data-value="${key}">—</span></div>`,
+              )}
+              <div class="svcActions">
+                ${s.monitor ? html`<span class="good" title="Запись истории включена">${icon('monitor', 16)}</span>` : ''}${status(s.running, 'Работает', s.state === 'failed' ? 'Ошибка' : 'Остановлен')}
+                ${iconButton('service-menu', 'Действия · ' + s.name, 'more', s.id, 'ghost')}
+              </div>
+            </article>`,
+        )}`
+      : empty('Подходящих служб не найдено.'),
+  );
+  $('#service-count').textContent = String(data.length);
+  updateRows(state.snapshot);
+}
+function updateRows(s) {
+  if (!s) return;
+  for (const row of document.querySelectorAll('[data-service]')) {
+    const u = s.services[row.dataset.service];
+    for (const entry of row.querySelectorAll('[data-value]')) {
+      const k = entry.dataset.value,
+        v = u?.[k];
+      entry.textContent = k === 'cpu' ? fmtCpu(v) : k === 'ram' ? bytes(v) : fmtRate(v);
+    }
+  }
+}
+export async function services(signal) {
+  inventory = await call('services', {}, signal);
+  const controls = segmented(
+    'Показывать',
+    'service-filter',
+    [
+      ['all', 'Все'],
+      ['selected', 'С историей'],
+      ['running', 'Активные'],
+      ['systemd', 'systemd'],
+      ['docker', 'Docker'],
+    ],
+    filter,
+  );
+  const view = html`<section>
+    ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Все службы обнаруживаются автоматически. Откройте настройки нужного сервиса, чтобы включить его историю.')}
+    <div class="spread wrap mb">
+      ${controls}<input
+        type="search"
+        class="search"
+        aria-label="Поиск сервиса"
+        placeholder="Поиск сервиса"
+        id="service-query"
+        value="${query}"
+      />
+    </div>
+    ${inventory.warning ? html`<div class="offline mb">${inventory.warning}</div>` : ''}
+    <div class="card svcTable" id="service-rows"></div>
+  </section>`;
+  return {
+    view,
+    mount() {
+      renderList();
+      $('#service-query').oninput = (e) => {
+        query = e.target.value;
+        renderList();
+      };
+    },
+    update(s) {
+      state.snapshot = s;
+      updateRows(s);
+    },
+  };
+}
+on('sync-services', async () => {
+  await call('services', { refresh: true });
+  refresh();
+});
+on('service-filter', (id, el) => {
+  filter = id;
+  for (const b of el.parentNode.children) {
+    b.classList.toggle('on', b === el);
+    b.setAttribute('aria-pressed', String(b === el));
+  }
+  renderList();
+});
+on('service-menu', (id) => {
+  const s = found(id);
+  dialog(
+    s.name,
+    html`<div class="col">
+      <div class="spread"><small>${s.kind} · ${s.state}</small>${status(s.running)}</div>
+      ${button('service-view', 'Метрики', { id, symbol: 'monitor' })}
+      ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
+      ${button('service-config', 'Настройки сервиса', { id, symbol: 'settings' })}
+      ${s.restart ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
+    </div>`,
+  );
+});
+on('service-config', (id) => {
+  const s = found(id);
+  dialog(
+    'Настройки · ' + s.name,
+    form(
+      'configure-service',
+      html`
+        ${toggle('monitor', 'Собирать историю нагрузки', s.monitor)}
+        ${toggle('restart', 'Разрешить перезапуск', s.restart, '', '', !inventory.control)}
+        ${!inventory.control ? html`<small>Для управления и чтения журналов нужен локальный исполнитель.</small>` : ''}
+      `,
+      'Сохранить',
+      id,
+    ),
+  );
+});
+onForm('configure-service', async (data, f, id) => {
+  await mutate('service-config', {
+    id,
+    monitor: !!data.monitor,
+    ...(inventory.control ? { restart: !!data.restart } : {}),
+  });
+  close();
+  refresh();
+});
+on('restart-service', (id) =>
+  confirmAction(
+    'Перезапустить ' + found(id).name + '?',
+    'Активные подключения могут прерваться.',
+    'Перезапустить',
+    async () => {
+      await mutate('service-restart', { id });
+      toast('Сервис перезапущен');
+      refresh();
+    },
+  ),
+);
+on('service-view', (id) => go('workload', id));
+on('show-logs', (id) => go('logs', id));
+on('service-metric', (id) => {
+  currentMetric = id;
+  refresh();
+});
+export async function workload(signal) {
+  inventory = await call('services', {}, signal);
+  const svc = found(state.id);
+  if (!svc) throw Error('Источник больше недоступен');
+  const points = await call('history', { series: svc.id, range: state.range }, signal);
+  const isLive = svc.monitor && svc.running;
+  const view = html`${heading(svc.name, html`<div class="actions">${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${button('service-config', 'Настройки', { id: svc.id, symbol: 'settings' })}</div>`)}
+    <section class="card pad">
+      ${heading(series[currentMetric][0], rangePicker())}
+      ${segmented(
+        'Метрика сервиса',
+        'service-metric',
+        ['cpu', 'ram', 'rd', 'wr'].map((k) => [k, series[k][0]]),
+        currentMetric,
+      )}
+      <div id="service-chart">${detailChart(currentMetric, points)}</div>
+      ${!svc.monitor ? html`<div class="spread wrap mt"><small>Запись истории этой службы отключена.</small>${button('service-config', 'Включить мониторинг', { id: svc.id })}</div>` : ''}
+    </section>
+    ${button('go', 'Все сервисы', { id: 'services' })}`;
+  return {
+    view,
+    mount() {
+      draw($('#service-chart svg'), points, currentMetric);
+    },
+    update: isLive
+      ? (s) => {
+          if (!s.services[svc.id]) return;
+          addPoint(points, { ts: s.ts, ...s.services[svc.id] });
+          if ($('#service-chart svg:hover, #service-chart svg:focus')) return;
+          paint('#service-chart', detailChart(currentMetric, points));
+          draw($('#service-chart svg'), points, currentMetric);
+        }
+      : undefined,
+  };
+}
+export async function security(signal) {
+  const { items, sources } = await call('security', {}, signal);
+  function filterEvents() {
+    const kind = $('#source-select').value,
+      q = $('#event-query').value.toLowerCase();
+    const list = items.filter(
+      (v) => (!kind || v.kind === kind) && v.message.toLowerCase().includes(q),
+    );
+    paint(
+      '#security-list',
+      list.length
+        ? html`${list.map((v) => html`<div class="list-row"><small>${stamp(v.ts)}</small><b>${v.kind === 'security' ? 'Arivo' : v.kind === 'ssh' ? 'SSH' : 'Firewall'}</b><span class="grow">${v.message}</span></div>`)}`
+        : empty('Нет событий для заданного фильтра.'),
+    );
+  }
+  return {
+    view: html`${heading('Входы и подключения', iconButton('retry', 'Обновить', 'rotate'), 'SSH и блокировки сети поступают из системного журнала за последние сутки. Запись пакетов зависит от правил на сервере.')}
+      ${!sources ? html`<div class="offline">Системный журнал недоступен. Показаны события панели.</div>` : ''}
+      <section class="card pad col">
+        <div class="grid2">
+          <select aria-label="Источник" id="source-select">
+            <option value="">Все источники</option>
+            <option value="security">Arivo</option>
+            <option value="ssh">SSH</option>
+            <option value="firewall">Firewall</option>
+          </select>
+          <input
+            type="search"
+            id="event-query"
+            aria-label="Поиск по IP или порту"
+            placeholder="IP, порт или текст"
+          />
+        </div>
+        <div id="security-list"></div>
+      </section>`,
+    mount() {
+      filterEvents();
+      $('#source-select').onchange = filterEvents;
+      $('#event-query').oninput = filterEvents;
+    },
+  };
+}

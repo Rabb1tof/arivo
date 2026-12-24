@@ -1,0 +1,431 @@
+//! Signed updates. The channel and release key are owned by root, not by
+//! the web account. An independent systemd task survives the service restart.
+use crate::{
+    broker::{output, program},
+    now,
+    runtime::read_limited,
+    util::write_atomic,
+};
+use anyhow::{Context, Result, bail, ensure};
+use ed25519_dalek::{Signature, VerifyingKey, pkcs8::DecodePublicKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+const ROOT: &str = "/var/lib/arivo-executor";
+const BIN: &str = "/usr/local/bin/arivo";
+const HOME: &str = "/var/lib/arivo";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Op {
+    Check,
+    Apply,
+    Rollback,
+    Status,
+}
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    arch: String,
+    version: String,
+    bytes: u64,
+    sha256: String,
+}
+fn verify(bytes: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<Manifest> {
+    key.verify_strict(bytes, &Signature::from_slice(signature)?)
+        .context("Неверная подпись релиза")?;
+    let manifest: Manifest = serde_json::from_slice(bytes)?;
+    ensure!(
+        manifest.arch == std::env::consts::ARCH,
+        "Пакет для другой архитектуры"
+    );
+    ensure!(
+        manifest.bytes > 0
+            && manifest.bytes <= 64 * 1024 * 1024
+            && manifest.sha256.len() == 64
+            && manifest.sha256.bytes().all(|x| x.is_ascii_hexdigit()),
+        "Неверное описание релиза"
+    );
+    semver::Version::parse(&manifest.version)?;
+    Ok(manifest)
+}
+struct Channel {
+    base: String,
+    key: VerifyingKey,
+}
+impl Channel {
+    fn load() -> Result<Self> {
+        let base = fs::read_to_string("/etc/arivo/channel")
+            .context("Канал релизов не настроен. Установите подписанный пакет")?;
+        let key =
+            VerifyingKey::from_public_key_pem(&fs::read_to_string("/etc/arivo/release.pub")?)?;
+        let base = base.trim().trim_end_matches('/').to_owned();
+        ensure!(
+            base.starts_with("https://") || base.starts_with("file:///"),
+            "Нужен HTTPS или локальный каталог"
+        );
+        Ok(Self { base, key })
+    }
+    async fn download(&self, suffix: &str, dest: &Path, limit: u64) -> Result<()> {
+        let file = format!("arivo-linux-{}.{}", std::env::consts::ARCH, suffix);
+        if let Some(dir) = self.base.strip_prefix("file://") {
+            let source = Path::new(dir).join(file);
+            ensure!(
+                fs::symlink_metadata(&source)?.is_file() && fs::metadata(&source)?.len() <= limit,
+                "Пакет недоступен"
+            );
+            fs::copy(source, dest)?;
+            return Ok(());
+        }
+        let url = format!("{}/{file}", self.base);
+        output(
+            program("/usr/bin/curl")
+                .args([
+                    "--disable",
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-filesize",
+                    &limit.to_string(),
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    "120",
+                    "--output",
+                ])
+                .arg(dest)
+                .arg(url),
+            125,
+            1024,
+        )
+        .await
+        .context("Не удалось получить релиз")?;
+        Ok(())
+    }
+    async fn verify(&self, tmp: &Path) -> Result<Manifest> {
+        let meta = tmp.join("manifest");
+        let sig = tmp.join("signature");
+        self.download("json", &meta, 8192).await?;
+        self.download("sig", &sig, 64).await?;
+        verify(
+            &read_limited(&meta, 8192)?,
+            &read_limited(&sig, 64)?,
+            &self.key,
+        )
+    }
+    async fn unpack(&self, tmp: &Path, m: &Manifest) -> Result<PathBuf> {
+        let archive = tmp.join("download.gz");
+        self.download("gz", &archive, 64 * 1024 * 1024).await?;
+        let path = tmp.join("arivo");
+        let mut reader = flate2::read::GzDecoder::new(fs::File::open(archive)?).take(m.bytes + 1);
+        let mut binary = fs::File::create(&path)?;
+        let mut sum = Sha256::new();
+        let mut buf = vec![0u8; 65536];
+        let mut n = 0;
+        loop {
+            let got = reader.read(&mut buf)?;
+            if got == 0 {
+                break;
+            }
+            sum.update(&buf[..got]);
+            binary.write_all(&buf[..got])?;
+            n += got as u64;
+        }
+        ensure!(
+            n == m.bytes && data_encoding::HEXLOWER.encode(&sum.finalize()) == m.sha256,
+            "Контрольная сумма пакета не совпала"
+        );
+        binary.sync_all()?;
+        binary.set_permissions(fs::Permissions::from_mode(0o755))?;
+        drop(binary);
+        let version = output(
+            program(path.to_str().context("Путь к пакету")?).arg("--version"),
+            8,
+            1024,
+        )
+        .await?;
+        ensure!(
+            String::from_utf8(version)?.trim() == format!("arivo {}", m.version),
+            "Версия пакета не совпала"
+        );
+        Ok(path)
+    }
+}
+fn service() -> Result<&'static str> {
+    match fs::read_to_string("/etc/arivo/role")?.trim() {
+        "panel" => Ok("arivo.service"),
+        "agent" => Ok("arivo-agent.service"),
+        _ => bail!("Неизвестная роль"),
+    }
+}
+fn status(root: &Path) -> Result<Value> {
+    let file = root.join("update-state.json");
+    let last: Value = if file.exists() {
+        serde_json::from_slice(&fs::read(file)?)?
+    } else {
+        json!({})
+    };
+    let cache = root.join("release-check.json");
+    let cached: Value = if cache.exists() {
+        serde_json::from_slice(&fs::read(cache)?)?
+    } else {
+        json!({})
+    };
+    Ok(
+        json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":Path::new("/etc/arivo/channel").is_file(),
+        "rollback":root.join("previous/arivo").is_file(),"last":last}),
+    )
+}
+fn report(root: &Path, state: &str, detail: &str) -> Result<()> {
+    write_atomic(
+        &root.join("update-state.json"),
+        serde_json::to_vec(&json!({"state":state,"message":detail,"time":now()}))?,
+        0o600,
+    )
+}
+fn copy_binary(from: &Path, to: &Path) -> Result<()> {
+    let dir = to.parent().context("Не найден каталог установки")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::copy(&mut fs::File::open(from)?, tmp.as_file_mut())?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(to)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+fn backup(dir: &Path) -> Result<()> {
+    fs::create_dir(dir)?;
+    copy_binary(Path::new(BIN), &dir.join("arivo"))?;
+    // The service has stopped. Copy the closed database and any residual WAL
+    // together, without loading user-controlled SQLite extensions as root.
+    for name in ["arivo.sqlite", "arivo.sqlite-wal", "agent.json"] {
+        let src = Path::new(HOME).join(name);
+        if src.exists() {
+            ensure!(
+                fs::symlink_metadata(&src)?.is_file(),
+                "Недопустимый файл в каталоге данных"
+            );
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut reader = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(src)?;
+            let mut dest = fs::File::create(dir.join(name))?;
+            std::io::copy(&mut reader, &mut dest)?;
+            dest.sync_all()?;
+        }
+    }
+    Ok(())
+}
+fn restore(dir: &Path) -> Result<()> {
+    ensure!(dir.join("arivo").is_file(), "Предыдущий релиз отсутствует");
+    copy_binary(&dir.join("arivo"), Path::new(BIN))?;
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(HOME)?);
+    let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(HOME)?);
+    for name in [
+        "arivo.sqlite",
+        "arivo.sqlite-wal",
+        "arivo.sqlite-shm",
+        "agent.json",
+    ] {
+        let dest = Path::new(HOME).join(name);
+        let source = dir.join(name);
+        if source.is_file() {
+            let mut tmp = tempfile::NamedTempFile::new_in(HOME)?;
+            std::io::copy(&mut fs::File::open(source)?, tmp.as_file_mut())?;
+            tmp.as_file().sync_all()?;
+            std::os::unix::fs::fchown(tmp.as_file(), Some(uid), Some(gid))?;
+            tmp.persist(dest)?;
+        } else if matches!(name, "arivo.sqlite-shm" | "arivo.sqlite-wal") && dest.exists() {
+            fs::remove_file(dest)?;
+        }
+    }
+    Ok(())
+}
+async fn control(op: &str, svc: &str) -> Result<()> {
+    output(program("/usr/bin/systemctl").args([op, svc]), 45, 2048).await?;
+    Ok(())
+}
+async fn healthy(svc: &str) -> Result<()> {
+    let panel = svc == "arivo.service";
+    for _ in 0..if panel { 20 } else { 60 } {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if control("is-active", svc).await.is_err() {
+            continue;
+        }
+        if panel {
+            if crate::install::health(Path::new("/etc/arivo/panel.env"))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        } else if fs::metadata("/run/arivo/connected").is_ok() {
+            return Ok(());
+        }
+    }
+    bail!("Проверка новой версии не пройдена")
+}
+pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
+    ensure!(
+        crate::install::root(),
+        "Запустите локальное обновление через sudo"
+    );
+    let root = Path::new(ROOT);
+    if op == Op::Status {
+        return status(root);
+    }
+    let lock = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join("deployment.lock"))?;
+    lock.try_lock().context("Уже выполняется задание на узле")?;
+    let tmp = tempfile::Builder::new()
+        .prefix("update-")
+        .tempdir_in(root)?;
+    let previous = root.join("previous");
+    let new = if op == Op::Rollback {
+        ensure!(previous.join("arivo").is_file(), "Нет сохранённой версии");
+        None
+    } else {
+        let src = Channel::load()?;
+        let m = src.verify(tmp.path()).await?;
+        ensure!(
+            expected.is_none_or(|v| v == m.version),
+            "Версия канала изменилась. Проверьте релиз заново"
+        );
+        let newer = semver::Version::parse(&m.version)? > semver::Version::parse(VERSION)?;
+        let check = json!({"checked":now(),"available":m.version,"newer":newer});
+        write_atomic(
+            &root.join("release-check.json"),
+            serde_json::to_vec(&check)?,
+            0o600,
+        )?;
+        if op == Op::Check {
+            return status(root);
+        }
+        ensure!(newer, "Более новой версии нет");
+        let db_size = fs::metadata(Path::new(HOME).join("arivo.sqlite")).map_or(0, |m| m.len());
+        ensure!(
+            crate::metrics::space(root)?.2 > db_size + m.bytes * 3 + 100 * 1024 * 1024,
+            "Недостаточно места для резервной копии"
+        );
+        Some(src.unpack(tmp.path(), &m).await?)
+    };
+    let saved = tmp.path().join("before");
+    let svc = service()?;
+    report(root, "switching", "Переключение версии")?;
+    control("stop", svc).await?;
+    if let Err(e) = backup(&saved) {
+        control("start", svc).await?;
+        return Err(e);
+    }
+    let switch = async {
+        if let Some(bin) = new {
+            copy_binary(&bin, Path::new(BIN))?
+        } else {
+            restore(&previous)?
+        }
+        control("start", svc).await?;
+        healthy(svc).await
+    }
+    .await;
+    if let Err(e) = switch {
+        let _ = control("stop", svc).await;
+        let emergency = root.join("recovery");
+        if emergency.exists() {
+            fs::rename(&emergency, tmp.path().join("prior-recovery"))?;
+        }
+        fs::rename(&saved, &emergency)?;
+        restore(&emergency)?;
+        control("start", svc).await?;
+        healthy(svc).await?;
+        report(
+            root,
+            "reverted",
+            "Сбой обновления. Восстановлены предыдущая версия и данные",
+        )?;
+        bail!("Новая версия не прошла проверку: {e}. Выполнен откат")
+    }
+    if previous.exists() {
+        fs::rename(&previous, tmp.path().join("older"))?;
+    }
+    fs::rename(saved, previous)?;
+    report(root, "done", "Проверка службы пройдена")?;
+    Ok(json!({"state":"done"}))
+}
+pub async fn broker(op: Op, expected: Option<String>) -> Result<Value> {
+    if matches!(op, Op::Status | Op::Check) {
+        return perform(op, None).await;
+    }
+    let root = Path::new(ROOT);
+    let cmd = if op == Op::Rollback {
+        "rollback"
+    } else {
+        "update"
+    };
+    let mut run = program("/usr/bin/systemd-run");
+    run.args([
+        "--quiet",
+        "--collect",
+        "--unit=arivo-update",
+        "--on-active=2s",
+        BIN,
+        cmd,
+    ]);
+    if op == Op::Apply
+        && let Some(ver) = expected
+    {
+        semver::Version::parse(&ver)?;
+        run.arg("--expected").arg(ver);
+    }
+    output(&mut run, 12, 1024).await?;
+    report(root, "queued", "Задание принято")?;
+    Ok(json!({"state":"queued"}))
+}
+pub fn record_failure(e: &anyhow::Error) {
+    let root = Path::new(ROOT);
+    let was_reverted = status(root).is_ok_and(|s| s["last"]["state"] == "reverted");
+    if !was_reverted {
+        let _ = report(root, "failed", &e.to_string());
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    #[test]
+    fn release_signature_covers_version_arch_size_and_digest() {
+        let key = SigningKey::from_bytes(&rand::random());
+        let meta = Manifest {
+            arch: std::env::consts::ARCH.into(),
+            version: "0.2.0".into(),
+            bytes: 8,
+            sha256: crate::util::digest("artifact"),
+        };
+        let raw = serde_json::to_vec(&meta).unwrap();
+        let sig = key.sign(&raw).to_bytes();
+        assert!(verify(&raw, &sig, &key.verifying_key()).is_ok());
+        let mut edited = meta;
+        edited.bytes = 9;
+        assert!(
+            verify(
+                &serde_json::to_vec(&edited).unwrap(),
+                &sig,
+                &key.verifying_key()
+            )
+            .is_err()
+        );
+        assert!(verify(&raw, &sig[..60], &key.verifying_key()).is_err());
+    }
+}

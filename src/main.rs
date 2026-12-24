@@ -1,0 +1,291 @@
+mod access;
+mod api;
+mod auth;
+mod broker;
+mod cert;
+mod cleanup;
+mod compose;
+mod containers;
+mod deploy;
+mod fleet;
+mod install;
+mod logs;
+mod metrics;
+mod node;
+mod notify;
+mod rollout;
+mod routes;
+mod runtime;
+mod services;
+mod store;
+mod update;
+mod util;
+
+use crate::{node::Node, store::Store};
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+use tokio::sync::watch;
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[arg(
+        long,
+        env = "ARIVO_HOME",
+        global = true,
+        default_value = "/var/lib/arivo"
+    )]
+    home: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Install a verified binary and its systemd units
+    Install {
+        #[arg(long, default_value_t = 8731)]
+        port: u16,
+        #[arg(long, conflicts_with = "public_ip")]
+        local: bool,
+        #[arg(long)]
+        public_ip: Option<std::net::IpAddr>,
+        #[arg(long)]
+        agent: bool,
+        #[arg(long)]
+        accept_acme: bool,
+    },
+    #[command(hide = true)]
+    Certificate { ip: std::net::IpAddr },
+    #[command(hide = true)]
+    Health {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Verify the signed release channel, show status, or apply an upgrade
+    Update {
+        #[arg(value_enum,default_value_t=update::Op::Apply)]
+        action: update::Op,
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Restore the previous binary and its matching state
+    Rollback,
+    /// Register the local agent using a one-time invitation on stdin
+    Join {
+        #[arg(long)]
+        control: bool,
+        #[arg(long, requires = "control")]
+        updates: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Connect to the hub as an agent
+    Agent {
+        #[arg(long, env = "ARIVO_BROKER")]
+        broker: Option<PathBuf>,
+    },
+    /// Start the unprivileged web panel
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8731", env = "ARIVO_LISTEN")]
+        listen: SocketAddr,
+        #[arg(long, env = "ARIVO_INTERNAL_PORT")]
+        internal_port: Option<u16>,
+        /// External origin (for a TLS reverse proxy)
+        #[arg(long, env = "ARIVO_ORIGIN")]
+        origin: Option<String>,
+        #[arg(long, env = "ARIVO_CERT", requires = "key")]
+        cert: Option<PathBuf>,
+        #[arg(long, env = "ARIVO_KEY", requires = "cert")]
+        key: Option<PathBuf>,
+        #[arg(long, env = "ARIVO_BROKER")]
+        broker: Option<PathBuf>,
+    },
+    /// Print a ten-minute one-time owner activation code on the local console
+    SetupCode {
+        #[arg(long)]
+        recover: bool,
+    },
+    #[command(hide = true)]
+    PasswordWorker,
+    #[command(hide = true)]
+    Broker {
+        #[arg(long)]
+        uid: u32,
+        #[arg(long, default_value = "/var/lib/arivo-executor")]
+        root: PathBuf,
+    },
+}
+fn database(home: &Path) -> Result<Store> {
+    std::fs::create_dir_all(home)?;
+    let meta = std::fs::symlink_metadata(home)?;
+    use std::os::unix::fs::MetadataExt;
+    ensure!(
+        meta.is_dir() && meta.mode() & 0o077 == 0,
+        "Каталог данных должен принадлежать пользователю Arivo с правами 0700"
+    );
+    Store::open(&home.join("arivo.sqlite"))
+}
+
+fn main() -> Result<()> {
+    // SAFETY: process initialization, before creating any threads.
+    unsafe { libc::umask(0o077) };
+    let args = Cli::parse();
+    if matches!(args.command, Command::PasswordWorker) {
+        return auth::password_worker();
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(8))
+        .build()?
+        .block_on(start(args))
+}
+
+async fn start(args: Cli) -> Result<()> {
+    match args.command {
+        Command::PasswordWorker => unreachable!(),
+        Command::Update { action, expected } => {
+            let out = update::perform(action, expected.as_deref()).await;
+            if let Err(e) = &out {
+                update::record_failure(e);
+            }
+            println!("{}", serde_json::to_string_pretty(&out?)?);
+        }
+        Command::Rollback => {
+            update::perform(update::Op::Rollback, None).await?;
+        }
+        Command::Join {
+            control,
+            updates,
+            yes,
+        } => fleet::join(&args.home, control, updates, yes).await?,
+        Command::Agent { broker } => {
+            ensure!(!install::root(), "Запуск агента от root запрещён");
+            let db = database(&args.home)?;
+            let node = Node::new(db, args.home, broker);
+            let (stop, rx) = watch::channel(false);
+            let sampler = tokio::spawn(node.metrics.clone().run(rx));
+            tokio::spawn(node.clone().discovery());
+            tokio::spawn(node.clone().maintenance_loop());
+            let mut sig =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::select! {r=fleet::run_agent(node)=>r?,_=tokio::signal::ctrl_c()=>(),_=sig.recv()=>()}
+            let _ = stop.send(true);
+            sampler.await?;
+        }
+        Command::Install {
+            port,
+            local,
+            public_ip,
+            agent,
+            accept_acme,
+        } => install::install(port, local, public_ip, agent, accept_acme)?,
+        Command::Certificate { ip } => cert::renew(&args.home, ip).await?,
+        Command::Health { config } => install::health(&config).await?,
+        Command::Broker { uid, root } => broker::serve(uid, &root).await?,
+        Command::SetupCode { recover } => {
+            if install::root() && args.home == Path::new("/var/lib/arivo") {
+                let mut cmd = std::process::Command::new("/usr/sbin/runuser");
+                cmd.args(["-u", "arivo", "--", "/usr/local/bin/arivo", "setup-code"]);
+                if recover {
+                    cmd.arg("--recover");
+                }
+                ensure!(cmd.status()?.success(), "Не удалось выдать код");
+                return Ok(());
+            }
+            let code = auth::issue(&database(&args.home)?, recover).await?;
+            println!("{code}");
+        }
+        Command::Serve {
+            listen,
+            origin,
+            cert,
+            key,
+            broker,
+            internal_port,
+        } => {
+            // SAFETY: geteuid has no arguments.
+            ensure!(
+                unsafe { libc::geteuid() } != 0,
+                "Не запускайте веб-панель от root. Используйте arivo install"
+            );
+            ensure!(
+                listen.ip().is_loopback() || cert.is_some(),
+                "Внешнему интерфейсу нужен TLS-сертификат"
+            );
+            let db = database(&args.home)?;
+            let (stop, rx) = watch::channel(false);
+            let node = Node::new(db.clone(), args.home, broker);
+            let sampler = tokio::spawn(node.metrics.clone().run(rx.clone()));
+            tokio::spawn(node.clone().discovery());
+            tokio::spawn(node.clone().maintenance_loop());
+            let app =
+                api::router(node.clone(), listen, origin, cert.is_some(), internal_port).await?;
+            if cert.is_some()
+                && let Some(port) = internal_port
+            {
+                let local = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+                let local_app = app.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(
+                        local,
+                        local_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await;
+                });
+            }
+            let handle = axum_server::Handle::new();
+            let shutdown = handle.clone();
+            tokio::spawn(async move {
+                let mut sig =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("signal");
+                tokio::select! { _=tokio::signal::ctrl_c()=>(),_=sig.recv()=>() }
+                shutdown.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
+            });
+            eprintln!("Arivo {} · {listen}", env!("CARGO_PKG_VERSION"));
+            let result = if let (Some(cert), Some(key)) = (cert, key) {
+                let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await?;
+                let reload = tls.clone();
+                tokio::spawn(async move {
+                    let mut sig =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                            .unwrap();
+                    while sig.recv().await.is_some() {
+                        if let Err(e) = reload.reload_from_pem_file(&cert, &key).await {
+                            eprintln!("TLS: {e}")
+                        }
+                    }
+                });
+                axum_server::bind_rustls(listen, tls)
+                    .handle(handle)
+                    .serve(
+                        app.layer(axum::Extension(api::TlsListener))
+                            .into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+            } else {
+                axum_server::bind(listen)
+                    .handle(handle)
+                    .serve(app.into_make_service())
+                    .await
+            };
+            let _ = stop.send(true);
+            sampler.await.context("collector")?;
+            result?;
+        }
+    }
+    Ok(())
+}

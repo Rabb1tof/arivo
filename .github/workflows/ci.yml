@@ -1,0 +1,177 @@
+name: Arivo CI
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "arivo-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  quality:
+    name: Rust, HTTP and browser
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Check formatting, lint and run Rust tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+      - name: Test HTTP activation and session lifecycle
+        run: |
+          cargo build --locked
+          python3 tests/http_smoke.py target/debug/arivo
+      - name: Test UI components and workflows
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm run format:check
+          npm test
+          npx --no-install playwright install --with-deps chromium --only-shell
+          mkdir -p "$RUNNER_TEMP/screens"
+          ARIVO_SCREENSHOTS="$RUNNER_TEMP/screens" npm run test:browser
+      - name: Save UI evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-ui
+          path: ${{ runner.temp }}/screens/*.png
+          retention-days: 7
+          if-no-files-found: error
+
+  build:
+    name: "Linux · ${{ matrix.arch }}"
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$ARCH-unknown-linux-musl" --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Build and verify static binary
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          export "CC_${ARCH}_unknown_linux_musl=musl-gcc"
+          export "CARGO_TARGET_${ARCH^^}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+          cargo build --locked --release --target "$ARCH-unknown-linux-musl"
+          mkdir -p dist
+          cp "target/$ARCH-unknown-linux-musl/release/arivo" dist/arivo
+          if readelf -d dist/arivo | grep -q NEEDED; then echo 'Dynamic dependency found'; exit 1; fi
+          dist/arivo --version
+          python3 tests/http_smoke.py dist/arivo
+          (cd dist && sha256sum arivo > arivo.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "arivo-linux-${{ matrix.arch }}"
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
+
+  install:
+    name: Installer, Docker, Compose, systemd and rollback
+    needs: [quality, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-linux-x86_64
+          path: dist
+      - name: Test the actual artifact on a disposable runner
+        run: |
+          (cd dist && sha256sum -c arivo.sha256 && chmod +x arivo)
+          bash tests/ci_install.sh dist/arivo
+
+  release:
+    name: Sign and publish a versioned release
+    needs: install
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: arivo-linux-*
+          path: binaries
+      - name: Verify the tag and sign the tested artifacts
+        env:
+          SIGNING_KEY: ${{ secrets.ARIVO_RELEASE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "v$version" = "$GITHUB_REF_NAME"
+          test -n "$SIGNING_KEY" || { echo 'Missing release signing key'; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/ed25519.pem"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          for arch in x86_64 aarch64; do
+            dir="binaries/arivo-linux-$arch"
+            (cd "$dir" && sha256sum -c arivo.sha256)
+            ARIVO_ARCH="$arch" ARIVO_VERSION="$version" sh packaging/package.sh "$dir/arivo" "$key" dist "https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
+          done
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Publish binaries, checksums and install instructions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo '## Установка панели'
+            echo '```sh'
+            cat dist/install-panel.txt
+            echo '```'
+            echo '## Установка агента'
+            echo '```sh'
+            cat dist/install-agent.txt
+            echo '```'
+          } > "$RUNNER_TEMP/release.md"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Arivo $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release.md"

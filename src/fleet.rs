@@ -1,0 +1,848 @@
+//! Outbound agents, live commands only. Each connection owns its pending
+//! requests. Disconnecting fails them instead of replaying them on another VM.
+use crate::{
+    logs::Frame as LogFrame,
+    metrics::Snapshot,
+    node::Node,
+    now,
+    store::{Store, put},
+    util::{digest, random_token, text, write_atomic},
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::{
+    Request, Response, Status, Streaming,
+    transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig},
+};
+
+pub mod rpc {
+    tonic::include_proto!("arivo.v1");
+}
+use rpc::{
+    Frame,
+    fleet_client::FleetClient,
+    fleet_server::{Fleet as Service, FleetServer},
+};
+
+const HUB_NAME: &str = "arivo-hub.internal";
+const TIMEOUT: u64 = 35;
+const LIMIT: usize = 1024 * 1024;
+#[derive(Clone, Serialize, Deserialize)]
+struct IdentityFiles {
+    cert: String,
+    key: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Authority {
+    ca: IdentityFiles,
+    server: IdentityFiles,
+}
+impl Authority {
+    fn new() -> Result<Self> {
+        let mut p = CertificateParams::default();
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        p.distinguished_name = DistinguishedName::new();
+        p.distinguished_name
+            .push(DnType::CommonName, format!("Arivo {}", random_token(8)));
+        let k = KeyPair::generate()?;
+        let ca = IdentityFiles {
+            cert: p.self_signed(&k)?.pem(),
+            key: k.serialize_pem(),
+        };
+        let server = Self::issue(&ca, HUB_NAME, true)?.0;
+        Ok(Self { ca, server })
+    }
+    fn issue(ca: &IdentityFiles, id: &str, server: bool) -> Result<(IdentityFiles, String)> {
+        let signer = Issuer::from_ca_cert_pem(&ca.cert, KeyPair::from_pem(&ca.key)?)?;
+        let secret = KeyPair::generate()?;
+        let mut p = CertificateParams::new(vec![id.into()])?;
+        p.distinguished_name = DistinguishedName::new();
+        p.distinguished_name.push(DnType::CommonName, id);
+        p.extended_key_usages = vec![if server {
+            ExtendedKeyUsagePurpose::ServerAuth
+        } else {
+            ExtendedKeyUsagePurpose::ClientAuth
+        }];
+        let cert = p.signed_by(&secret, &signer)?;
+        Ok((
+            IdentityFiles {
+                cert: cert.pem(),
+                key: secret.serialize_pem(),
+            },
+            digest(cert.der()),
+        ))
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Invitation {
+    address: String,
+    ca: String,
+    secret: String,
+    expires: i64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Pending {
+    name: String,
+    control: bool,
+    updates: bool,
+    expires: i64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Device {
+    id: String,
+    name: String,
+    fingerprint: String,
+    control: bool,
+    updates: bool,
+    created: i64,
+}
+#[derive(Serialize, Deserialize)]
+struct AgentConfig {
+    address: String,
+    ca: String,
+    id: String,
+    identity: IdentityFiles,
+    control: bool,
+    updates: bool,
+}
+#[derive(Clone)]
+pub struct Fleet {
+    db: Store,
+    links: Arc<RwLock<HashMap<String, Arc<Link>>>>,
+    server: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    admission: Arc<Mutex<()>>,
+}
+type PendingCalls = HashMap<u64, oneshot::Sender<Frame>>;
+struct Link {
+    tx: mpsc::Sender<std::result::Result<Frame, Status>>,
+    id: AtomicU64,
+    replies: Mutex<PendingCalls>,
+    last: watch::Sender<Arc<Snapshot>>,
+    stop: watch::Sender<bool>,
+    logs: std::sync::Mutex<HashMap<u64, mpsc::Sender<Arc<LogFrame>>>>,
+    version: String,
+}
+impl Link {
+    fn next_id(&self) -> u64 {
+        self.id.fetch_add(1, Ordering::Relaxed)
+    }
+    fn send(&self, id: u64, kind: &str, payload: Vec<u8>) -> Result<()> {
+        ensure!(payload.len() <= LIMIT, "Слишком большой запрос к агенту");
+        self.tx
+            .try_send(Ok(Frame {
+                id,
+                kind: kind.into(),
+                payload,
+                expires_at: now() + 20,
+            }))
+            .map_err(|_| anyhow::anyhow!("Канал агента занят"))?;
+        Ok(())
+    }
+    async fn request(&self, op: &str, data: &Value) -> Result<Value> {
+        let id = self.next_id();
+        let (reply, rx) = oneshot::channel();
+        {
+            let mut replies = self.replies.lock().await;
+            replies.retain(|_, r| !r.is_closed());
+            ensure!(replies.len() < 16, "Слишком много заданий на агенте");
+            replies.insert(id, reply);
+        }
+        let seconds = if Node::read_only(op) { 25 } else { 900 };
+        self.send(id, op, serde_json::to_vec(data)?)?;
+        let response = tokio::time::timeout(Duration::from_secs(seconds), rx).await;
+        self.replies.lock().await.remove(&id);
+        let frame = response
+            .context("Нет ответа агента. Перед повтором проверьте состояние")?
+            .context("Связь с агентом потеряна")?;
+        if frame.kind == "error" {
+            bail!("{}", String::from_utf8_lossy(&frame.payload))
+        }
+        Ok(serde_json::from_slice(&frame.payload)?)
+    }
+}
+pub struct RemoteLog {
+    link: Arc<Link>,
+    id: u64,
+    rx: mpsc::Receiver<Arc<LogFrame>>,
+}
+impl RemoteLog {
+    pub async fn next(&mut self) -> Option<Arc<LogFrame>> {
+        self.rx.recv().await
+    }
+}
+impl Drop for RemoteLog {
+    fn drop(&mut self) {
+        self.link.logs.lock().unwrap().remove(&self.id);
+        let _ = self.link.send(self.id, "stop-log", vec![]);
+    }
+}
+impl Fleet {
+    pub fn new(db: Store) -> Self {
+        Self {
+            db,
+            links: Default::default(),
+            server: Default::default(),
+            admission: Default::default(),
+        }
+    }
+    async fn authority(&self) -> Result<Authority> {
+        if let Some(authority) = self.db.load::<Authority>("authority").await? {
+            return Ok(authority);
+        }
+        let a = Authority::new()?;
+        self.db.save("authority", &a).await?;
+        Ok(a)
+    }
+    pub async fn resume(&self) -> Result<()> {
+        if let Some(addr) = self.db.load::<SocketAddr>("fleet-address").await? {
+            self.enable(addr).await?;
+        }
+        Ok(())
+    }
+    async fn enable(&self, addr: SocketAddr) -> Result<Authority> {
+        let mut server = self.server.lock().await;
+        let a = self.authority().await?;
+        if server.as_ref().is_some_and(|t| !t.is_finished()) {
+            ensure!(
+                self.db.load::<SocketAddr>("fleet-address").await? == Some(addr),
+                "Для смены порта сначала выключите подключение агентов"
+            );
+            return Ok(a);
+        }
+        ensure!(
+            addr.port() >= 1024,
+            "Для агентов нужен непривилегированный порт"
+        );
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .context("Не удалось открыть порт агентов")?;
+        let tls = ServerTlsConfig::new()
+            .identity(Identity::from_pem(&a.server.cert, &a.server.key))
+            .client_ca_root(Certificate::from_pem(&a.ca.cert))
+            .client_auth_optional(true);
+        // Initial registration uses the short-lived invitation over pinned TLS.
+        // Connect additionally requires the exact client certificate we issued.
+        let mut grpc = Server::builder()
+            .tls_config(tls)?
+            .concurrency_limit_per_connection(4)
+            .max_concurrent_streams(4)
+            .http2_keepalive_interval(Some(Duration::from_secs(20)))
+            .http2_keepalive_timeout(Some(Duration::from_secs(10)));
+        let api = FleetServer::new(self.clone())
+            .max_decoding_message_size(LIMIT + 512)
+            .max_encoding_message_size(LIMIT + 512);
+        self.db.save("fleet-address", &addr).await?;
+        *server = Some(tokio::spawn(async move {
+            if let Err(e) = grpc
+                .add_service(api)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+            {
+                eprintln!("Fleet transport: {e}")
+            }
+        }));
+        Ok(a)
+    }
+    async fn device(&self, id: &str) -> Result<Device> {
+        self.db
+            .load(&format!("device:{id}"))
+            .await?
+            .context("Узел отсутствует или доступ отозван")
+    }
+    async fn link(&self, id: &str) -> Result<Arc<Link>> {
+        let link = self
+            .links
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .context("Узел не в сети")?;
+        ensure!(!*link.stop.borrow(), "Нет связи с узлом");
+        Ok(link)
+    }
+    pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
+        let d = self.device(id).await?;
+        ensure!(
+            Self::allowed(op, d.control, d.updates),
+            "Агент в режиме наблюдения"
+        );
+        self.link(id).await?.request(op, data).await
+    }
+    fn allowed(op: &str, control: bool, updates: bool) -> bool {
+        if op == "system-update" {
+            return control && updates;
+        }
+        control || Node::read_only(op)
+    }
+    pub async fn subscribe(&self, id: &str) -> Result<watch::Receiver<Arc<Snapshot>>> {
+        self.device(id).await?;
+        let link = self.link(id).await?;
+        let rx = link.last.subscribe();
+        link.send(0, "live", vec![])?;
+        Ok(rx)
+    }
+    pub async fn log(&self, id: &str, target: &str) -> Result<RemoteLog> {
+        self.device(id).await?;
+        let link = self.link(id).await?;
+        let sub = link.next_id();
+        let (tx, rx) = mpsc::channel(8);
+        {
+            let mut logs = link.logs.lock().unwrap();
+            ensure!(logs.len() < 12, "Достигнут лимит потоков журналов");
+            logs.insert(sub, tx);
+        }
+        let reader = RemoteLog {
+            link: link.clone(),
+            id: sub,
+            rx,
+        };
+        link.send(sub, "start-log", target.as_bytes().to_vec())?;
+        Ok(reader)
+    }
+    pub async fn snapshots(&self) -> Result<Vec<(String, String, Option<Arc<Snapshot>>)>> {
+        let devices = self.db.list::<Device>("device:").await?;
+        let links = self.links.read().await;
+        Ok(devices
+            .into_iter()
+            .map(|d| {
+                let snap = links.get(&d.id).map(|l| l.last.borrow().clone());
+                (d.id, d.name, snap)
+            })
+            .collect())
+    }
+    pub async fn nodes(&self, node: &Node) -> Result<Value> {
+        let mut list = vec![
+            json!({"id":"local","local":true,"online":true,"control":true,"updates":true,
+            "version":env!("CARGO_PKG_VERSION"),"snapshot":node.metrics.latest.borrow().as_ref()}),
+        ];
+        let devices = self.db.list::<Device>("device:").await?;
+        let links = self.links.read().await;
+        for d in devices {
+            let l = links.get(&d.id);
+            let snap = l.map(|l| l.last.borrow().clone());
+            list.push(json!({"id":d.id,"name":d.name,"local":false,"control":d.control,"updates":d.updates,
+                "fingerprint":d.fingerprint,"online":l.is_some(),"version":l.map(|l|l.version.clone()),
+                "snapshot":snap.as_deref()}));
+        }
+        Ok(Value::Array(list))
+    }
+    pub async fn manage(&self, op: &str, data: Value) -> Result<Value> {
+        match op {
+            "invite" => {
+                let name = text(&data, "name")?.trim().to_owned();
+                ensure!(
+                    !name.is_empty() && name.len() <= 80 && !name.contains(['\r', '\n']),
+                    "Некорректное имя узла"
+                );
+                let address = text(&data, "address")?;
+                let parsed = url::Url::parse(&format!("https://{address}"))?;
+                ensure!(
+                    parsed.username().is_empty()
+                        && parsed.password().is_none()
+                        && parsed.host().is_some()
+                        && parsed.path() == "/"
+                        && parsed.query().is_none()
+                        && parsed.fragment().is_none(),
+                    "Укажите адрес панели и порт агентов"
+                );
+                let port = parsed.port_or_known_default().context("Не указан порт")?;
+                let ip = if data["local"] == true {
+                    "127.0.0.1"
+                } else {
+                    "0.0.0.0"
+                };
+                let a = self.enable(format!("{ip}:{port}").parse()?).await?;
+                let code = Invitation {
+                    address: address.to_string(),
+                    ca: a.ca.cert.clone(),
+                    secret: random_token(32),
+                    expires: now() + 600,
+                };
+                let hash = digest(&code.secret);
+                let grant = Pending {
+                    name,
+                    control: data["control"] == true,
+                    updates: data["control"] == true && data["updates"] == true,
+                    expires: code.expires,
+                };
+                self.db.run(move|c|{
+                    c.execute("DELETE FROM kv WHERE k LIKE 'invite:%' AND json_extract(v,'$.expires')<=?",[now()])?;
+                    let n=c.query_row("SELECT count(*) FROM kv WHERE k LIKE 'invite:%'",[],|r|r.get::<_,u32>(0))?;
+                    ensure!(n<20,"Слишком много активных приглашений");put(c,&format!("invite:{hash}"),&grant)
+                }).await?;
+                self.db
+                    .audit("agent", "Создано приглашение для нового сервера")
+                    .await?;
+                Ok(
+                    json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,"fingerprint":digest(&a.ca.cert)}),
+                )
+            }
+            "revoke" => {
+                let _guard = self.admission.lock().await;
+                let id = text(&data, "id")?;
+                self.device(id).await?;
+                self.db.delete(&format!("device:{id}")).await?;
+                if let Some(l) = self.links.write().await.remove(id) {
+                    l.stop.send_replace(true);
+                }
+                self.db.audit("agent", "Доступ агента отозван").await?;
+                Ok(json!(true))
+            }
+            "disable-fleet" => {
+                if let Some(task) = self.server.lock().await.take() {
+                    task.abort()
+                }
+                self.db.delete("fleet-address").await?;
+                for (_, l) in self.links.write().await.drain() {
+                    l.stop.send_replace(true);
+                }
+                Ok(json!(true))
+            }
+            _ => bail!("Неизвестная операция"),
+        }
+    }
+}
+
+fn denied() -> Status {
+    Status::permission_denied("Приглашение или сертификат недействительны")
+}
+fn internal<T>(_: T) -> Status {
+    Status::internal("Ошибка связи с узлом")
+}
+#[tonic::async_trait]
+impl Service for Fleet {
+    type SessionStream = ReceiverStream<std::result::Result<Frame, Status>>;
+
+    async fn enroll(&self, req: Request<Frame>) -> std::result::Result<Response<Frame>, Status> {
+        let code = req.into_inner();
+        if code.payload.len() > 128 {
+            return Err(denied());
+        }
+        let hash = digest(&code.payload);
+        let _admit = self.admission.lock().await;
+        let key = format!("invite:{hash}");
+        let mut policy = self
+            .db
+            .load::<Pending>(&key)
+            .await
+            .map_err(internal)?
+            .ok_or_else(denied)?;
+        if policy.expires <= now() {
+            return Err(denied());
+        }
+        policy.control &= code.id & 1 != 0;
+        policy.updates &= policy.control && code.id & 2 != 0;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let authority = self.authority().await.map_err(internal)?;
+        let (identity, fingerprint) =
+            Authority::issue(&authority.ca, &format!("agent-{id}.internal"), false)
+                .map_err(internal)?;
+        let d = Device {
+            id: id.clone(),
+            name: policy.name,
+            control: policy.control,
+            updates: policy.updates,
+            fingerprint,
+            created: now(),
+        };
+        let result = serde_json::to_vec(&(d.clone(), identity)).map_err(internal)?;
+        let name = d.name.clone();
+        self.db
+            .run(move |c| {
+                let tx = c.transaction()?;
+                ensure!(
+                    tx.execute("DELETE FROM kv WHERE k=?", [key])? == 1,
+                    "Приглашение погашено"
+                );
+                put(&tx, &format!("device:{id}"), &d)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .map_err(internal)?;
+        let _ = self
+            .db
+            .audit("agent", format!("Зарегистрирован агент · {name}"))
+            .await;
+        Ok(Response::new(Frame {
+            kind: "identity".into(),
+            payload: result,
+            ..Default::default()
+        }))
+    }
+
+    async fn session(
+        &self,
+        request: Request<Streaming<Frame>>,
+    ) -> std::result::Result<Response<Self::SessionStream>, Status> {
+        let certs = request.peer_certs().ok_or_else(denied)?;
+        let fp = digest(certs.first().ok_or_else(denied)?);
+        let mut incoming = request.into_inner();
+        let hello = tokio::time::timeout(Duration::from_secs(8), incoming.message())
+            .await
+            .map_err(internal)??
+            .ok_or_else(denied)?;
+        if hello.kind != "hello" || hello.payload.len() > 512 {
+            return Err(denied());
+        }
+        let (id, version): (String, String) =
+            serde_json::from_slice(&hello.payload).map_err(internal)?;
+        let _admit = self.admission.lock().await;
+        let d = self.device(&id).await.map_err(|_| denied())?;
+        if fp != d.fingerprint {
+            return Err(denied());
+        }
+        let (tx, rx) = mpsc::channel(16);
+        let (stop, mut stop_rx) = watch::channel(false);
+        let link = Arc::new(Link {
+            tx,
+            id: AtomicU64::new(1),
+            replies: Default::default(),
+            last: watch::channel(Arc::new(Snapshot::default())).0,
+            stop,
+            logs: Default::default(),
+            version,
+        });
+        if let Some(old) = self.links.write().await.insert(id.clone(), link.clone()) {
+            old.stop.send_replace(true);
+        }
+        let fleet = self.clone();
+        tokio::spawn(async move {
+            let _ = fleet
+                .db
+                .audit("agent", format!("Агент в сети · {}", d.name))
+                .await;
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(8));
+            let mut seen = tokio::time::Instant::now();
+            loop {
+                tokio::select! {
+                    _=stop_rx.changed()=>break,
+                    _=heartbeat.tick()=>{
+                        if seen.elapsed().as_secs()>TIMEOUT{break}
+                        if link.last.receiver_count()>0&&link.send(0,"live",vec![]).is_err(){break}
+                    }
+                    msg=incoming.message()=>{
+                        let Ok(Some(frame))=msg else{break};
+                        seen=tokio::time::Instant::now();
+                        match frame.kind.as_str(){
+                            "snapshot"=>{
+                                if let Ok(s)=serde_json::from_slice::<Snapshot>(&frame.payload){link.last.send_replace(Arc::new(s));}
+                            }
+                            "log"=>{
+                                if let Ok(row)=serde_json::from_slice::<LogFrame>(&frame.payload){
+                                    let mut logs=link.logs.lock().unwrap();
+                                    if let Some(tx)=logs.get(&frame.id)&&tx.try_send(Arc::new(row)).is_err(){
+                                        logs.remove(&frame.id);
+                                        let _=link.send(frame.id,"stop-log",vec![]);
+                                    }
+                                }
+                            }
+                            _=>if let Some(tx)=link.replies.lock().await.remove(&frame.id){let _=tx.send(frame);},
+                        }
+                    }
+                }
+            }
+            link.stop.send_replace(true);
+            link.replies.lock().await.clear();
+            link.logs.lock().unwrap().clear();
+            let mut links = fleet.links.write().await;
+            if links.get(&id).is_some_and(|v| Arc::ptr_eq(v, &link)) {
+                links.remove(&id);
+            }
+            drop(links);
+            let _ = fleet
+                .db
+                .audit("agent", format!("Связь потеряна · {}", d.name))
+                .await;
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+fn endpoint(address: &str, ca: &str, identity: Option<&IdentityFiles>) -> Result<Endpoint> {
+    let mut tls = ClientTlsConfig::new()
+        .domain_name(HUB_NAME)
+        .ca_certificate(Certificate::from_pem(ca));
+    if let Some(client) = identity {
+        tls = tls.identity(Identity::from_pem(&client.cert, &client.key))
+    }
+    let uri = format!("https://{address}");
+    Ok(Endpoint::from_shared(uri)?
+        .connect_timeout(Duration::from_secs(10))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .keep_alive_timeout(Duration::from_secs(8))
+        .tls_config(tls)?)
+}
+async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentConfig> {
+    ensure!(code.expires > now(), "Приглашение истекло");
+    let channel = endpoint(&code.address, &code.ca, None)?.connect().await?;
+    let mut client = FleetClient::new(channel);
+    let response = client
+        .enroll(Frame {
+            id: u64::from(control) + 2 * u64::from(updates),
+            kind: "enroll".into(),
+            payload: code.secret.into_bytes(),
+            expires_at: code.expires,
+        })
+        .await?
+        .into_inner();
+    let (device, identity): (Device, IdentityFiles) = serde_json::from_slice(&response.payload)?;
+    Ok(AgentConfig {
+        address: code.address,
+        ca: code.ca,
+        id: device.id,
+        identity,
+        control: control && device.control,
+        updates: updates && device.updates,
+    })
+}
+
+pub async fn join(home: &Path, control: bool, updates: bool, confirm: bool) -> Result<()> {
+    use std::io::{BufRead, IsTerminal};
+    if crate::install::root() && home == Path::new("/var/lib/arivo") {
+        let mut c = std::process::Command::new("/usr/sbin/runuser");
+        c.args(["-u", "arivo", "--", "/usr/local/bin/arivo", "join"]);
+        if control {
+            c.arg("--control");
+        }
+        if updates {
+            c.arg("--updates");
+        }
+        if confirm {
+            c.arg("--yes");
+        }
+        ensure!(c.status()?.success(), "Не удалось подключить агента");
+        ensure!(
+            std::process::Command::new("/usr/bin/systemctl")
+                .args(["enable", "--now", "arivo-agent.service"])
+                .status()?
+                .success(),
+            "Не удалось запустить агента"
+        );
+        return Ok(());
+    }
+    let file = home.join("agent.json");
+    ensure!(!file.exists(), "Агент уже настроен");
+    eprint!("Приглашение из раздела «Серверы»: ");
+    let mut input = std::io::stdin().lock().lines();
+    let line = input.next().context("Требуется приглашение")??;
+    ensure!(line.len() < 8192, "Слишком длинное приглашение");
+    let invitation: Invitation = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(line.trim())?)?;
+    eprintln!(
+        "Панель: {}\nОтпечаток: {}",
+        invitation.address,
+        digest(&invitation.ca)
+    );
+    if !confirm {
+        ensure!(
+            std::io::stdin().is_terminal(),
+            "Сверьте отпечаток и подтвердите подключение"
+        );
+        eprint!("Отпечаток совпадает? [y/N] ");
+        ensure!(
+            matches!(
+                input.next().context("Подтверждение")??.trim(),
+                "y" | "yes" | "да"
+            ),
+            "Подключение отменено"
+        );
+    }
+    drop(input);
+    let cfg = enroll(invitation, control, updates).await?;
+    write_atomic(&file, serde_json::to_vec(&cfg)?, 0o600)?;
+    println!(
+        "Агент зарегистрирован · {}",
+        if cfg.control {
+            "управление"
+        } else {
+            "наблюдение"
+        }
+    );
+    Ok(())
+}
+
+pub async fn run_agent(node: Node) -> Result<()> {
+    let cfg: AgentConfig = serde_json::from_slice(
+        &std::fs::read(node.home.join("agent.json")).context("Сначала выполните arivo join")?,
+    )?;
+    let mut delay = 1;
+    loop {
+        let connected = tokio::time::Instant::now();
+        if session(&node, &cfg).await.is_err() {
+            eprintln!("Нет связи с панелью. Повтор через {delay} с.")
+        }
+        if connected.elapsed().as_secs() > 60 {
+            delay = 1
+        }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        delay = (delay * 2).min(60);
+    }
+}
+struct ReaderTasks(HashMap<u64, tokio::task::JoinHandle<()>>);
+impl Drop for ReaderTasks {
+    fn drop(&mut self) {
+        for (_, handle) in self.0.drain() {
+            handle.abort();
+        }
+    }
+}
+async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
+    let conn = endpoint(&cfg.address, &cfg.ca, Some(&cfg.identity))?
+        .connect()
+        .await?;
+    let mut client = FleetClient::new(conn)
+        .max_decoding_message_size(LIMIT + 512)
+        .max_encoding_message_size(LIMIT + 512);
+    let (tx, rx) = mpsc::channel(16);
+    tx.send(Frame {
+        kind: "hello".into(),
+        payload: serde_json::to_vec(&(&cfg.id, env!("CARGO_PKG_VERSION")))?,
+        ..Default::default()
+    })
+    .await?;
+    let mut inbound = client.session(ReceiverStream::new(rx)).await?.into_inner();
+    if node.home.as_path() == Path::new("/var/lib/arivo") {
+        write_atomic(Path::new("/run/arivo/connected"), now().to_string(), 0o600)?;
+    }
+    let mut live = None;
+    let mut expires = 0;
+    let mut next = tokio::time::Instant::now();
+    let mut tasks = ReaderTasks(HashMap::new());
+    let readers = &mut tasks.0;
+    let permits = Arc::new(tokio::sync::Semaphore::new(8));
+    let _ = node
+        .db
+        .audit("agent", "Установлено соединение с панелью")
+        .await;
+    loop {
+        tokio::select! {
+            _=tokio::time::sleep_until(next)=>{
+                if expires<=now(){live=None;}
+                let s=node.metrics.latest.borrow().clone();
+                tx.send(Frame{kind:"snapshot".into(),payload:serde_json::to_vec(s.as_ref())?,..Default::default()}).await?;
+                next=tokio::time::Instant::now()+Duration::from_secs(if live.is_some(){2}else{10});
+            }
+            msg=inbound.message()=>{
+                let Some(f)=msg? else{break};
+                let id=f.id;
+                if f.expires_at<now()||f.expires_at>now()+45{
+                    tx.send(Frame{id,kind:"error".into(),payload:"Команда устарела".as_bytes().to_vec(),..Default::default()}).await?;
+                    continue;
+                }
+                if f.kind=="live"{
+                    expires=now()+14;
+                    if live.is_none(){live=Some(node.metrics.subscribe());next=tokio::time::Instant::now();}
+                    continue
+                }
+                if f.kind=="stop-log"{if let Some(task)=readers.remove(&id){task.abort()}continue}
+                if f.kind=="start-log"{
+                    let target=String::from_utf8(f.payload)?;
+                    readers.retain(|_,r|!r.is_finished());
+                    let source=node.clone();let channel=tx.clone();
+                    if readers.len()>=12{continue}
+                    readers.insert(id,tokio::spawn(async move{
+                        let sub=async{
+                            source.service(&target).await?;
+                            source.logs.subscribe(&source.broker,&target).await
+                        }.await;
+                        if let Ok(mut reader)=sub{
+                            while let Some(row)=reader.next().await{
+                                let packet=Frame{id,kind:"log".into(),payload:serde_json::to_vec(row.as_ref()).unwrap_or_default(),..Default::default()};
+                                if channel.send(packet).await.is_err(){return}
+                            }
+                        }
+                        let _=channel.send(Frame{id,kind:"log".into(),payload:serde_json::to_vec(&LogFrame::end()).unwrap(),..Default::default()}).await;
+                    }));
+                    continue
+                }
+                if !Fleet::allowed(&f.kind,cfg.control,cfg.updates){
+                    tx.send(Frame{id,kind:"error".into(),payload:"Управление запрещено".as_bytes().to_vec(),..Default::default()}).await?;continue
+                }
+                let Ok(permit)=permits.clone().try_acquire_owned()else{
+                    tx.send(Frame{id,kind:"error".into(),payload:"Узел занят".as_bytes().to_vec(),..Default::default()}).await?;continue
+                };
+                let node=node.clone();let tx=tx.clone();
+                tokio::spawn(async move{
+                    let _permit=permit;
+                    let result=match serde_json::from_slice::<Value>(&f.payload){
+                        Ok(data)=>node.call(&f.kind,data).await,
+                        Err(e)=>Err(e.into()),
+                    };
+                    let (kind,payload)=match result{
+                        Ok(v)=>("result",serde_json::to_vec(&v).unwrap_or_default()),
+                        Err(e)=>("error",e.to_string().into_bytes()),
+                    };
+                    let _=tx.send(Frame{id,kind:kind.into(),payload,..Default::default()}).await;
+                });
+            }
+        }
+    }
+    drop(tasks);
+    bail!("Связь потеряна")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn real_mtls_one_use_invite_permissions_and_revoke() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("fleet.db"))?;
+        let fleet = Fleet::new(db.clone());
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let code = fleet
+            .manage(
+                "invite",
+                json!({"address":addr.to_string(),"local":true,"name":"lab","control":true}),
+            )
+            .await?;
+        let arg: Invitation =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(crate::util::field(&code, "code"))?)?;
+        let cfg = enroll(arg.clone(), false, false).await?;
+        assert!(enroll(arg, true, true).await.is_err());
+        assert!(!cfg.control);
+        let id = cfg.id.clone();
+        let node = Node::new(db, d.path().into(), None);
+        node.metrics.latest.send_replace(Arc::new(Snapshot {
+            ts: 77,
+            ..Default::default()
+        }));
+        let session = tokio::spawn(async move { session(&node, &cfg).await });
+        for _ in 0..50 {
+            if fleet.link(&id).await.is_ok() || session.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if session.is_finished() {
+            session.await??;
+            bail!("agent stopped")
+        }
+        assert_eq!(fleet.call(&id, "overview", &json!({})).await?["ts"], 77);
+        assert!(fleet.call(&id, "deploy", &json!({})).await.is_err());
+        let mut feed = fleet.subscribe(&id).await?;
+        tokio::time::timeout(Duration::from_secs(3), feed.wait_for(|snap| snap.ts == 77)).await??;
+        fleet.manage("revoke", json!({"id":id})).await?;
+        assert!(fleet.call(&id, "overview", &json!({})).await.is_err());
+        fleet.manage("disable-fleet", json!({})).await?;
+        session.abort();
+        Ok(())
+    }
+}

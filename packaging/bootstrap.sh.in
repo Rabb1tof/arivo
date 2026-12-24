@@ -1,0 +1,37 @@
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+role=${1:-panel}
+if [ "$#" -gt 0 ]; then shift; fi
+case "$role" in agent) set -- --agent "$@";; panel) ;; *) echo 'Expected panel or agent' >&2; exit 1;; esac
+[ "$(id -u)" -eq 0 ] || { echo 'Run the verified installer using sudo.' >&2; exit 1; }
+[ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] || { echo 'Linux and systemd required' >&2; exit 1; }
+arch=$(uname -m)
+case "$arch" in x86_64|aarch64) ;; *) echo 'Unsupported architecture' >&2;exit 1;; esac
+for tool in openssl gzip sha256sum curl; do command -v "$tool" >/dev/null || { echo "Install $tool first" >&2; exit 1; }; done
+tmp=$(mktemp -d /tmp/arivo.XXXXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+base="arivo-linux-$arch"
+fetch() {
+    case "$channel" in
+        file:///*) cp -- "${channel#file://}/$base.$1" "$tmp/$1";;
+        https://*) curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize "$2" --max-time 180 "$channel/$base.$1" -o "$tmp/$1";;
+        *) return 1;;
+    esac
+}
+printf '%s' "$key" | base64 -d > "$tmp/release.pub"
+if [ -f /etc/arivo/release.pub ] && ! cmp -s /etc/arivo/release.pub "$tmp/release.pub"; then
+    echo 'The release key has changed. Check its fingerprint before replacing it.' >&2
+    exit 1
+fi
+fetch json 8192
+fetch sig 64
+openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$tmp/json" -sigfile "$tmp/sig"
+grep -qF "\"arch\":\"$arch\"" "$tmp/json"
+sha=$(sed -n 's/^.*"sha256":"\([0-9a-f]\{64\}\)".*$/\1/p' "$tmp/json")
+[ -n "$sha" ]
+fetch gz 67108864
+(ulimit -f 131072; gzip -dc "$tmp/gz" > "$tmp/arivo")
+printf '%s  %s\n' "$sha" "$tmp/arivo" | sha256sum -c --status -
+chmod 0700 "$tmp/arivo"
+"$tmp/arivo" install "$@"
+install -m 0644 "$tmp/release.pub" /etc/arivo/release.pub
+printf '%s\n' "$channel" >/etc/arivo/channel

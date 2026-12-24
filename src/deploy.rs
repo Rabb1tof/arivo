@@ -1,0 +1,766 @@
+//! Project is a grouping key. Every deployable setting belongs to an instance.
+use crate::{
+    broker::Task,
+    node::Node,
+    now,
+    util::{digest, field, hostname, ident, random_token, safe_file, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    Docker,
+    Compose,
+    Systemd,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub project: String,
+    pub instance: String,
+    pub method: Method,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub directory: String,
+    /// Docker image, path relative to the repository, or path in the owner's source directory.
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub build: String,
+    #[serde(default)]
+    pub start: String,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub bind: u16,
+    #[serde(default)]
+    pub memory: u32,
+    #[serde(default)]
+    pub cpu: f32,
+    #[serde(default)]
+    pub restart: String,
+    #[serde(default)]
+    pub health: String,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub automatic: bool,
+}
+fn slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|v| v == b'-' || v.is_ascii_lowercase() || v.is_ascii_digit())
+        && !s.ends_with('-')
+}
+pub fn branch(s: &str) -> bool {
+    s.len() <= 128
+        && !s.is_empty()
+        && !s.starts_with('-')
+        && s.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && !part.ends_with(".lock")
+                && !part.contains("..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+pub fn image(s: &str) -> bool {
+    s.len() <= 240
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && !s.contains("..")
+        && !s.contains("//")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":/@._-".contains(&b))
+}
+pub fn check_repo(s: &str) -> Result<()> {
+    let url = url::Url::parse(s).context("Проверьте ссылку Git")?;
+    ensure!(
+        s.len() < 400
+            && url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.domain().is_some()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && !url.path().is_empty()
+            && !s.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Для Git укажите HTTPS-адрес без логина и пароля"
+    );
+    Ok(())
+}
+impl Config {
+    pub fn id(&self) -> String {
+        format!("{}:{}", self.project, self.instance)
+    }
+    pub fn runtime(&self) -> String {
+        format!("arivo-{}", &digest(self.id())[..16])
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            slug(&self.project) && slug(&self.instance),
+            "Укажите имена латиницей в нижнем регистре, допускаются цифры и дефис"
+        );
+        ensure!(
+            self.version.len() <= 90 && self.version.chars().all(|c| !c.is_control()),
+            "Некорректная версия"
+        );
+        ensure!(
+            self.cpu.is_finite()
+                && self.cpu >= 0.
+                && self.cpu <= 256.
+                && (self.cpu == 0. || self.cpu >= 0.01)
+                && (self.memory == 0 || (16..=1048576).contains(&self.memory)),
+            "Проверьте лимиты CPU и ОЗУ"
+        );
+        ensure!(
+            matches!(self.restart.as_str(), "" | "always" | "on-failure" | "no"),
+            "Проверьте политику перезапуска"
+        );
+        if !self.repo.is_empty() {
+            check_repo(&self.repo)?;
+            ensure!(branch(&self.branch), "Некорректная ветка Git");
+            if !self.directory.is_empty() {
+                safe_file(&self.directory)?;
+            }
+        } else {
+            ensure!(
+                self.directory.is_empty(),
+                "Каталог указывается только для Git"
+            );
+        }
+        ensure!(
+            self.bind == 0 || (self.bind >= 1024 && self.port != 0),
+            "Для привязки нужен локальный порт от 1024"
+        );
+        ensure!(
+            self.port > 0 || (self.domains.is_empty() && self.health.is_empty()),
+            "Домен или проверка HTTP требуют порт"
+        );
+        ensure!(
+            self.health.is_empty()
+                || (self.health.starts_with('/')
+                    && !self.health.starts_with("//")
+                    && !self
+                        .health
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                    && self.health.len() <= 256),
+            "Проверьте путь проверки HTTP"
+        );
+        for s in [&self.build, &self.start] {
+            ensure!(
+                s.len() <= 2048 && !s.contains('\0'),
+                "Ошибка в команде сборки или запуска"
+            );
+        }
+        match self.method {
+            Method::Systemd => {
+                ensure!(
+                    self.port == 0 || self.port >= 1024,
+                    "Для службы укажите непривилегированный порт"
+                );
+                ensure!(
+                    !self.start.trim().is_empty() || !self.source.is_empty(),
+                    "Укажите команду запуска или путь к файлу"
+                );
+                if !self.source.is_empty() {
+                    safe_file(&self.source)?;
+                }
+                ensure!(
+                    !self.repo.is_empty() || !self.source.is_empty(),
+                    "Укажите источник для службы"
+                );
+            }
+            Method::Docker => {
+                if self.repo.is_empty() {
+                    ensure!(image(&self.source), "Укажите образ Docker вместе с тегом")
+                } else if !self.source.is_empty() {
+                    safe_file(&self.source)?;
+                }
+            }
+            Method::Compose => {
+                safe_file(&self.source)?;
+                ident(&self.service)?;
+            }
+        }
+        ensure!(
+            self.env.len() <= 128
+                && self.env.iter().all(|(k, v)| !k.is_empty()
+                    && k.len() <= 120
+                    && !k.as_bytes()[0].is_ascii_digit()
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && v.len() <= 4096
+                    && !v.contains(['\0', '\r', '\n'])),
+            "Проверьте имена и значения переменных"
+        );
+        ensure!(
+            self.domains.len() <= 16
+                && self.domains.iter().collect::<BTreeSet<_>>().len() == self.domains.len(),
+            "Адреса дублируются"
+        );
+        for d in &self.domains {
+            hostname(d)?;
+        }
+        Ok(())
+    }
+    pub fn env_text(&self) -> String {
+        let mut vars = self.env.clone();
+        if self.port != 0 {
+            vars.entry("PORT".into())
+                .or_insert_with(|| self.port.to_string());
+        }
+        vars.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+    }
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Runtime {
+    pub release: String,
+    pub previous: Option<String>,
+    pub targets: Vec<String>,
+    pub endpoint: Option<String>,
+    pub running: bool,
+    pub changed: i64,
+    pub revision: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Deployment {
+    pub config: Config,
+    pub runtime: Runtime,
+}
+impl Deployment {
+    pub fn exposed(&self) -> Value {
+        let mut v = serde_json::to_value(&self.config).unwrap();
+        v.as_object_mut().unwrap().remove("env");
+        v["variables"] = json!(self.config.env.keys().collect::<Vec<_>>());
+        v["id"] = Value::String(self.config.id());
+        v["runtime"] = json!(self.runtime);
+        v
+    }
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rule {
+    pub mode: String,
+    pub branches: Vec<String>,
+    pub watch: Vec<String>,
+    pub max: usize,
+    pub pattern: String,
+}
+impl Rule {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.mode.as_str(), "off" | "all" | "selected") && self.max <= 20,
+            "Проверьте режим и лимит"
+        );
+        ensure!(
+            self.mode != "selected" || !self.branches.is_empty(),
+            "Нужна хотя бы одна ветка"
+        );
+        ensure!(
+            self.branches.iter().all(|s| branch(s)) && self.watch.iter().all(|s| slug(s)),
+            "Проверьте ветки и инстансы"
+        );
+        if !self.pattern.is_empty() {
+            ensure!(
+                self.pattern.contains("{instance}"),
+                "Добавьте {{instance}} в шаблон"
+            );
+            hostname(
+                &self
+                    .pattern
+                    .replace("{project}", "p")
+                    .replace("{instance}", "i"),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Hook {
+    pub id: String,
+    pub key: String,
+    pub project: String,
+    pub rule: Rule,
+}
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Start,
+    Stop,
+    Restart,
+    Rollback,
+    Remove,
+}
+
+fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
+    let addresses = |p: &Config| {
+        if p.method == Method::Systemd {
+            p.port
+        } else {
+            p.bind
+        }
+    };
+    for d in all {
+        let c = &d.config;
+        if c.id() == cfg.id() {
+            continue;
+        }
+        ensure!(
+            !c.domains.iter().any(|d| cfg.domains.contains(d)),
+            "Домен уже прикреплён к другому инстансу"
+        );
+        ensure!(
+            addresses(cfg) == 0 || addresses(cfg) != addresses(c),
+            "Локальный порт уже используется"
+        );
+    }
+    Ok(())
+}
+impl Node {
+    pub async fn deployments(&self) -> Result<Vec<Deployment>> {
+        self.db.list("instance:").await
+    }
+    pub async fn deployment(&self, id: &str) -> Result<Deployment> {
+        self.db
+            .load(&format!("instance:{id}"))
+            .await?
+            .context("Инстанс не найден")
+    }
+    async fn persist_deploy(&self, item: &Deployment) -> Result<()> {
+        self.db
+            .save(&format!("instance:{}", item.config.id()), item)
+            .await?;
+        self.refresh_services().await?;
+        Ok(())
+    }
+    async fn deploy_locked(&self, config: Config) -> Result<Value> {
+        config.validate()?;
+        let all = self.deployments().await?;
+        check_conflicts(&config, &all)?;
+        let id = config.id();
+        if let Some(old) = all.iter().find(|p| p.config.id() == id) {
+            ensure!(
+                old.config.method == config.method,
+                "Способ уже созданного инстанса закреплён. Создайте новый инстанс"
+            );
+        }
+        self.db
+            .audit("deploy", format!("{id} · Начало развёртывания"))
+            .await?;
+        let value = self
+            .broker
+            .run(Task::Deploy {
+                config: Box::new(config),
+            })
+            .await?;
+        let item: Deployment = serde_json::from_value(value)?;
+        self.persist_deploy(&item).await?;
+        self.db
+            .audit(
+                "deploy",
+                format!("{id} · Развёрнута версия {}", item.config.version),
+            )
+            .await?;
+        Ok(item.exposed())
+    }
+
+    pub async fn project_call(&self, op: &str, data: Value) -> Result<Value> {
+        if op == "projects" {
+            let mut list = self.deployments().await?;
+            let services = self.services.all.read().await;
+            for item in &mut list {
+                if !item.runtime.targets.is_empty() {
+                    item.runtime.running = item
+                        .runtime
+                        .targets
+                        .iter()
+                        .all(|id| services.iter().any(|s| &s.id == id && s.running))
+                }
+            }
+            return Ok(Value::Array(list.iter().map(Deployment::exposed).collect()));
+        }
+        if op == "git-rule" {
+            let project = text(&data, "project")?;
+            let hook: Option<Hook> = self.db.load(&format!("hook:{project}")).await?;
+            return Ok(hook.map_or_else(
+                || json!({"rule":{"mode":"off","max":0,"watch":[],"branches":[],"pattern":""}}),
+                |h| json!({"id":h.id,"rule":h.rule}),
+            ));
+        }
+        let _slot = self
+            .jobs
+            .try_acquire()
+            .context("На узле выполняется другое задание")?;
+        match op {
+            "detect" => {
+                let repo = text(&data, "repo")?.to_owned();
+                let git_branch = text(&data, "branch")?.to_owned();
+                let directory = field(&data, "directory").to_owned();
+                check_repo(&repo)?;
+                ensure!(branch(&git_branch), "Проверьте ветку Git");
+                self.broker
+                    .run(Task::Detect {
+                        repo,
+                        branch: git_branch,
+                        directory,
+                    })
+                    .await
+            }
+            "deploy" | "preview" => {
+                let mut config: Config = serde_json::from_value(data["config"].clone())?;
+                if let Some(old) = self
+                    .db
+                    .load::<Deployment>(&format!("instance:{}", config.id()))
+                    .await?
+                {
+                    ensure!(data["edit"] == true, "Инстанс уже существует");
+                    if data["replace_env"] != true {
+                        config.env = old.config.env
+                    }
+                    config.automatic = old.config.automatic;
+                } else {
+                    ensure!(data["edit"] != true, "Инстанс больше не существует");
+                    config.automatic = false;
+                }
+                config.validate()?;
+                if op == "preview" {
+                    return self
+                        .broker
+                        .run(Task::Preview {
+                            config: Box::new(config),
+                        })
+                        .await;
+                }
+                self.deploy_locked(config).await
+            }
+            "lifecycle" => {
+                let id = text(&data, "id")?;
+                let action: Change = serde_json::from_value(data["action"].clone())?;
+                let item = self.deployment(id).await?;
+                if action == Change::Remove {
+                    ensure!(
+                        item.config.instance != "prod" && !item.runtime.running,
+                        "Удалить можно только остановленный дочерний инстанс"
+                    );
+                    ensure!(
+                        self.deployments()
+                            .await?
+                            .iter()
+                            .any(|other| other.config.project == item.config.project
+                                && other.config.id() != id),
+                        "Нельзя удалить единственный инстанс"
+                    );
+                }
+                let result = self
+                    .broker
+                    .run(Task::Lifecycle {
+                        id: id.to_owned(),
+                        action,
+                    })
+                    .await?;
+                let out = if action == Change::Remove {
+                    self.db.delete(&format!("instance:{id}")).await?;
+                    self.refresh_services().await?;
+                    json!({"removed":true})
+                } else {
+                    let item: Deployment = serde_json::from_value(result)?;
+                    self.persist_deploy(&item).await?;
+                    item.exposed()
+                };
+                self.db
+                    .audit("project", format!("{} · {id}", field(&data, "action")))
+                    .await?;
+                Ok(out)
+            }
+            "save-rule" => {
+                let project = text(&data, "project")?.to_string();
+                let rule: Rule = serde_json::from_value(data["rule"].clone())?;
+                rule.validate()?;
+                ensure!(
+                    self.deployments()
+                        .await?
+                        .iter()
+                        .any(|d| d.config.project == project && !d.config.repo.is_empty()),
+                    "Нужен проект из Git"
+                );
+                let key = format!("hook:{project}");
+                let old = self.db.load::<Hook>(&key).await?;
+                let rotate = old.is_none() || data["rotate"] == true;
+                let hook = match old {
+                    Some(old) if !rotate => Hook { rule, ..old },
+                    _ => Hook {
+                        project,
+                        rule,
+                        id: random_token(18),
+                        key: random_token(32),
+                    },
+                };
+                self.db.save(&key, &hook).await?;
+                self.db.audit("project", "Обновлено правило Git").await?;
+                Ok(json!({"id":hook.id,"secret":rotate.then_some(hook.key)}))
+            }
+            _ => bail!("Недоступное действие"),
+        }
+    }
+
+    pub async fn push(&self, hook: &Hook, git_branch: &str, repo: &str) -> Result<Value> {
+        let _slot = self.jobs.try_acquire().context("Задание уже выполняется")?;
+        let r = &hook.rule;
+        ensure!(branch(git_branch), "Неверное имя ветки");
+        if r.mode == "off" || r.mode == "selected" && !r.branches.iter().any(|b| b == git_branch) {
+            return Ok(json!({"updated":0}));
+        }
+        let mut all = self.deployments().await?;
+        all.retain(|d| {
+            d.config.project == hook.project
+                && d.config.repo.trim_end_matches(".git") == repo.trim_end_matches(".git")
+        });
+        ensure!(!all.is_empty(), "Репозиторий не совпадает с проектом");
+        let matches = all
+            .iter()
+            .filter(|d| d.config.branch == git_branch)
+            .collect::<Vec<_>>();
+        let mut updated = 0;
+        if !matches.is_empty() {
+            for d in matches {
+                if d.runtime.running && (d.config.automatic || r.watch.contains(&d.config.instance))
+                {
+                    self.deploy_locked(d.config.clone()).await?;
+                    updated += 1;
+                }
+            }
+        } else if all.iter().filter(|d| d.config.automatic).count() < r.max {
+            let base = all
+                .iter()
+                .find(|d| d.config.instance == "prod")
+                .unwrap_or(&all[0]);
+            let mut config = base.config.clone();
+            config.instance = git_branch
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .take(32)
+                .collect();
+            ensure!(
+                slug(&config.instance) && !all.iter().any(|d| d.config.instance == config.instance),
+                "Конфликт имён инстансов"
+            );
+            config.automatic = true;
+            config.env.clear();
+            config.domains.clear();
+            config.bind = 0;
+            config.branch = git_branch.into();
+            if config.method == Method::Systemd && config.port > 0 {
+                config.port = (18080..30000)
+                    .find(|p| {
+                        !all.iter().any(|x| x.config.port == *p)
+                            && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
+                    })
+                    .context("Нет свободного порта")?;
+            }
+            if !r.pattern.is_empty() && config.port > 0 {
+                config.domains.push(
+                    r.pattern
+                        .replace("{project}", &config.project)
+                        .replace("{instance}", &config.instance),
+                );
+            }
+            self.deploy_locked(config).await?;
+            updated = 1;
+        }
+        Ok(json!({"updated":updated}))
+    }
+}
+
+/// A Git push is an authenticated hint. Deploy only the branch and repository
+/// already configured by the owner; never run commands taken from the payload.
+pub fn verify_push(
+    hook: &Hook,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> Result<(String, String, String)> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let header = |k: &str| {
+        headers
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+    };
+    let github = header("x-github-event") == "push";
+    if github {
+        let bytes = header("x-hub-signature-256")
+            .strip_prefix("sha256=")
+            .context("Требуется подпись")?;
+        let mut signer = Hmac::<Sha256>::new_from_slice(hook.key.as_bytes())?;
+        signer.update(body);
+        signer.verify_slice(&data_encoding::HEXLOWER.decode(bytes.as_bytes())?)?;
+    } else {
+        ensure!(
+            header("x-gitlab-event") == "Push Hook"
+                && crate::util::secure_eq(header("x-gitlab-token"), &hook.key),
+            "Отказано"
+        );
+    }
+    let payload: Value = serde_json::from_slice(body)?;
+    let repo = if github {
+        text(&payload["repository"], "clone_url")?
+    } else {
+        text(&payload["project"], "git_http_url")?
+    };
+    let name = text(&payload, "ref")?
+        .strip_prefix("refs/heads/")
+        .context("Не ветка")?;
+    let revision = text(&payload, "after")?;
+    ensure!(
+        (40..=64).contains(&revision.len())
+            && revision.bytes().all(|b| b.is_ascii_hexdigit())
+            && !revision.bytes().all(|v| v == b'0')
+            && branch(name),
+        "Нужна ветка с коммитом"
+    );
+    Ok((name.into(), repo.into(), revision.into()))
+}
+
+impl Node {
+    pub async fn webhook(
+        &self,
+        key: &str,
+        h: &axum::http::HeaderMap,
+        bytes: &[u8],
+    ) -> Result<Value> {
+        let hook = self
+            .db
+            .list::<Hook>("hook:")
+            .await?
+            .into_iter()
+            .find(|h| h.id == key)
+            .context("Неизвестный webhook")?;
+        let (git_branch, repo, revision) = verify_push(&hook, h, bytes)?;
+        let hash = digest(format!("{key}\n{repo}\n{git_branch}\n{revision}"));
+        let id = format!("push:{hash}");
+        let k = id.clone();
+        let claimed = self
+            .db
+            .run(move |c| {
+                Ok(c.execute(
+                    "INSERT OR IGNORE INTO operations(id,ts,fingerprint) VALUES(?,?,?)",
+                    rusqlite::params![k, now(), hash],
+                )? == 1)
+            })
+            .await?;
+        if !claimed {
+            return Ok(json!({"updated":0,"duplicate":true}));
+        }
+        let result = self.push(&hook, &git_branch, &repo).await;
+        if result.is_err() {
+            self.db
+                .run(move |c| {
+                    c.execute("DELETE FROM operations WHERE id=?", [id])?;
+                    Ok(())
+                })
+                .await?;
+            let _ = self.db.audit("error", "Автодеплой Git не завершён").await;
+        }
+        result
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn config(instance: &str, method: &str, source: &str) -> Config {
+        serde_json::from_value(json!({"project":"api","instance":instance,"method":method,"source":source,
+            "service":"web","repo":"https://example.org/team/project.git","branch":"dev","start":"./run","port":8080})).unwrap()
+    }
+    #[test]
+    fn same_branch_can_have_three_independent_launch_methods() {
+        let mut items = vec![];
+        for (i, m, s) in [
+            ("prod", "compose", "compose.yaml"),
+            ("test", "docker", "Dockerfile"),
+            ("experimental", "systemd", "app"),
+        ] {
+            let c = config(i, m, s);
+            c.validate().unwrap();
+            assert!(check_conflicts(&c, &items).is_ok());
+            items.push(Deployment {
+                config: c,
+                runtime: Default::default(),
+            });
+        }
+        let ids: BTreeSet<_> = items.iter().map(|d| d.config.runtime()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(items.iter().all(|d| d.config.branch == "dev"));
+        items[2].config.domains.push("dev.example.org".into());
+        let mut same = items[0].config.clone();
+        same.domains = items[2].config.domains.clone();
+        assert!(check_conflicts(&same, &items).is_err());
+    }
+    #[test]
+    fn api_redacts_secrets_and_rejects_bad_paths_and_refs() {
+        let mut c = config("prod", "compose", "compose.yaml");
+        let value = random_token(20);
+        c.env.insert("API_KEY".into(), value.clone());
+        let exposed = Deployment {
+            config: c.clone(),
+            runtime: Default::default(),
+        }
+        .exposed();
+        assert_eq!(exposed["variables"], json!(["API_KEY"]));
+        assert!(!exposed.to_string().contains(&value));
+        for s in ["../compose.yaml", "t/../../file", "/tmp/x", "-bad"] {
+            c.source = s.into();
+            assert!(c.validate().is_err())
+        }
+        for b in ["", "-x", "..", "dev/./x", "a..b", "a b", "a:", "refs//a"] {
+            assert!(!branch(b))
+        }
+        assert!(branch("feature/my-branch"));
+        for url in [
+            "http://example.org/p",
+            "https://name:password@example.org/p",
+            "https://example.org/p?token=x",
+            "file:///tmp/test",
+        ] {
+            assert!(check_repo(url).is_err())
+        }
+    }
+    #[test]
+    fn zero_new_instances_is_valid_without_enabling_all_branches() {
+        let mut rule = Rule {
+            mode: "selected".into(),
+            max: 0,
+            branches: vec!["dev".into()],
+            watch: vec!["test".into()],
+            pattern: String::new(),
+        };
+        assert!(rule.validate().is_ok());
+        rule.max = 21;
+        assert!(rule.validate().is_err());
+        rule.max = 0;
+        rule.pattern = "api.example.org".into();
+        assert!(rule.validate().is_err());
+        rule.pattern = "{project}-{instance}.example.org".into();
+        assert!(rule.validate().is_ok());
+    }
+}

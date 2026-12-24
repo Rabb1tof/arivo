@@ -1,0 +1,345 @@
+//! Caddy is provisioned on demand. Existing listeners and proxy configuration
+//! are never overwritten. Only server-derived socket addresses reach Caddy.
+use crate::{
+    broker::{output, program},
+    deploy::Deployment,
+    util::{hostname, write_atomic},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    path::Path,
+};
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Route {
+    pub host: String,
+    pub instance: String,
+    pub target: String,
+    pub external: bool,
+    pub enabled: bool,
+}
+pub async fn panel(root: &Path, active: &str, pending: &str) -> Result<Value> {
+    let lock = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join("deployment.lock"))?;
+    lock.try_lock().context("Уже выполняется задание")?;
+    let mut all = list(root)?;
+    let config = fs::read_to_string("/etc/arivo/panel.env")?;
+    let port = config
+        .lines()
+        .find_map(|s| s.strip_prefix("ARIVO_INTERNAL_PORT="))
+        .or_else(|| {
+            config
+                .lines()
+                .find_map(|s| s.strip_prefix("ARIVO_LISTEN=127.0.0.1:"))
+        })
+        .context("Отсутствует локальный адрес панели")?
+        .parse::<u16>()?;
+    let occupied = !Path::new(UNIT).is_file() && !ports_free();
+    all.retain(|_, r| r.instance != "@panel");
+    for name in [active, pending].into_iter().filter(|s| !s.is_empty()) {
+        hostname(name)?;
+        ensure!(!all.contains_key(name), "Домен уже используется проектом");
+        all.insert(
+            name.to_string(),
+            Route {
+                host: name.to_string(),
+                instance: "@panel".into(),
+                target: format!("127.0.0.1:{port}"),
+                enabled: true,
+                external: occupied,
+            },
+        );
+    }
+    apply(root, &all).await?;
+    write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
+    Ok(json!({"external":occupied}))
+}
+fn list(root: &Path) -> Result<BTreeMap<String, Route>> {
+    let p = root.join("routes.json");
+    if p.exists() {
+        Ok(serde_json::from_slice(&fs::read(p)?)?)
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+pub fn routes(root: &Path) -> Result<Value> {
+    Ok(json!(
+        list(root)?
+            .into_values()
+            .filter(|r| r.instance != "@panel")
+            .collect::<Vec<_>>()
+    ))
+}
+fn render(all: &BTreeMap<String, Route>) -> Result<String> {
+    let mut body =
+        String::from("{\n  admin unix//run/arivo-caddy/admin.sock\n  persist_config off\n}\n");
+    for r in all.values().filter(|r| !r.external && r.enabled) {
+        hostname(&r.host)?;
+        let addr = r.target.parse::<SocketAddr>()?;
+        ensure!(
+            addr.ip().is_loopback()
+                || matches!(addr.ip(),std::net::IpAddr::V4(v) if v.is_private()),
+            "Недопустимый адрес проекта"
+        );
+        let tls = if r.host.ends_with(".test") {
+            "  tls internal\n"
+        } else {
+            ""
+        };
+        body.push_str(&format!(
+            "\n{} {{\n{tls}  reverse_proxy {addr}\n}}\n",
+            r.host
+        ));
+    }
+    Ok(body)
+}
+const PROXY: &str = "/usr/local/lib/arivo/caddy";
+const FILE: &str = "/etc/arivo-caddy/Caddyfile";
+const UNIT: &str = "/etc/systemd/system/arivo-caddy.service";
+const UNIT_TEXT:&str="[Unit]
+Description=Arivo managed HTTPS gateway
+Wants=network-online.target
+After=network-online.target docker.service
+[Service]
+Type=notify
+ExecStart=/usr/local/lib/arivo/caddy run --config /etc/arivo-caddy/Caddyfile --adapter caddyfile
+ExecReload=/usr/local/lib/arivo/caddy reload --config /etc/arivo-caddy/Caddyfile --adapter caddyfile --address unix//run/arivo-caddy/admin.sock
+DynamicUser=yes
+StateDirectory=arivo-caddy
+RuntimeDirectory=arivo-caddy
+RuntimeDirectoryMode=0700
+Environment=HOME=/var/lib/arivo-caddy
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+";
+
+async fn provision(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if Path::new(PROXY).is_file() {
+        return Ok(());
+    }
+    let (arch, checksum) = match std::env::consts::ARCH {
+        "x86_64" => (
+            "amd64",
+            "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb",
+        ),
+        "aarch64" => (
+            "arm64",
+            "5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165",
+        ),
+        _ => bail!("Установите Caddy для этой архитектуры"),
+    };
+    let archive = root.join("caddy.tar.gz");
+    if !archive.exists() {
+        let url = format!(
+            "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_{arch}.tar.gz"
+        );
+        let tmp = root.join("caddy.part");
+        output(
+            program("/usr/bin/curl")
+                .args([
+                    "--disable",
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-filesize",
+                    "67108864",
+                    "-o",
+                ])
+                .arg(&tmp)
+                .arg(url),
+            120,
+            1024,
+        )
+        .await
+        .context("Не удалось получить Caddy. Проверьте подключение к GitHub")?;
+        fs::rename(tmp, &archive)?;
+    }
+    use sha2::{Digest, Sha256};
+    let mut sum = Sha256::new();
+    std::io::copy(&mut fs::File::open(&archive)?, &mut sum)?;
+    if data_encoding::HEXLOWER.encode(&sum.finalize()) != checksum {
+        fs::remove_file(&archive)?;
+        bail!("Неверная контрольная сумма Caddy")
+    }
+    let dir = Path::new(PROXY).parent().unwrap();
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    let tmp = tempfile::Builder::new().prefix("proxy-").tempdir_in(dir)?;
+    output(
+        program("/usr/bin/tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(tmp.path())
+            .args(["--no-same-owner", "--", "caddy"]),
+        40,
+        1024,
+    )
+    .await?;
+    let binary = tmp.path().join("caddy");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    fs::rename(binary, PROXY)?;
+    fs::remove_file(archive)?;
+    Ok(())
+}
+fn ports_free() -> bool {
+    [80, 443]
+        .iter()
+        .all(|p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok())
+}
+async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !all.values().any(|r| r.enabled && !r.external) {
+        if Path::new(UNIT).exists() {
+            output(
+                program("/usr/bin/systemctl").args(["disable", "--now", "arivo-caddy.service"]),
+                25,
+                1024,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    let conf = render(all)?;
+    provision(root).await?;
+    let path = Path::new(FILE);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755))?;
+    let old = fs::read(path).ok();
+    write_atomic(path, conf, 0o644)?;
+    let result = async {
+        if !Path::new(UNIT).exists() {
+            write_atomic(Path::new(UNIT), UNIT_TEXT, 0o644)?;
+            output(program("/usr/bin/systemctl").arg("daemon-reload"), 20, 4096).await?;
+        } else {
+            ensure!(
+                fs::read_to_string(UNIT)?.starts_with("[Unit]\nDescription=Arivo managed"),
+                "Уже существует другая служба прокси"
+            )
+        }
+        output(
+            program("/usr/bin/systemctl").args(["enable", "arivo-caddy.service"]),
+            25,
+            4096,
+        )
+        .await?;
+        output(
+            program("/usr/bin/systemctl").args(["reload-or-restart", "arivo-caddy.service"]),
+            45,
+            4096,
+        )
+        .await
+        .context("Не удалось применить маршруты Caddy")?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if result.is_err()
+        && let Some(old) = old
+    {
+        write_atomic(path, old, 0o644)?;
+    }
+    result
+}
+pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
+    let mut all = list(root)?;
+    let id = item.config.id();
+    let had = all.values().any(|r| r.instance == id);
+    if !had && item.config.domains.is_empty() {
+        return Ok(());
+    }
+    all.retain(|_, r| r.instance != id);
+    let managed = Path::new(UNIT).is_file() || ports_free();
+    for host in &item.config.domains {
+        hostname(host)?;
+        ensure!(!all.contains_key(host), "Имя принадлежит другому инстансу");
+        let target = item
+            .runtime
+            .endpoint
+            .clone()
+            .context("У проекта нет HTTP-адреса")?;
+        all.insert(
+            host.clone(),
+            Route {
+                host: host.clone(),
+                instance: id.clone(),
+                target,
+                external: !managed,
+                enabled: item.runtime.running,
+            },
+        );
+    }
+    apply(root, &all).await?;
+    write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)
+}
+
+pub async fn diagnose(domain: &str) -> Result<Value> {
+    hostname(domain)?;
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((domain, 443)),
+    )
+    .await??;
+    let addresses = resolved.map(|a| a.ip()).take(10).collect::<Vec<_>>();
+    ensure!(!addresses.is_empty(), "Отсутствуют записи DNS");
+    // A public certificate check must not become an HTTP client for internal services.
+    let target = addresses
+        .iter()
+        .find(|ip| crate::install::candidate(**ip))
+        .context("DNS указывает на частный адрес")?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(domain, SocketAddr::new(*target, 443))
+        .build()?;
+    let code = client
+        .head(format!("https://{domain}/"))
+        .send()
+        .await
+        .ok()
+        .map(|r| r.status().as_u16());
+    Ok(json!({"addresses":addresses,"http_status":code,"tls":code.is_some()}))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn caddy_only_routes_valid_known_targets() {
+        let mut r = Route {
+            instance: "api:prod".into(),
+            host: "api.example.org".into(),
+            target: "127.0.0.1:19000".into(),
+            external: false,
+            enabled: true,
+        };
+        let build = |r: Route| render(&BTreeMap::from([(r.host.clone(), r)]));
+        assert!(
+            build(r.clone())
+                .unwrap()
+                .contains("reverse_proxy 127.0.0.1:19000")
+        );
+        r.external = true;
+        assert!(!build(r.clone()).unwrap().contains("api.example.org"));
+        r.external = false;
+        r.host = "bad.example.org\n}".into();
+        assert!(build(r).is_err());
+    }
+}

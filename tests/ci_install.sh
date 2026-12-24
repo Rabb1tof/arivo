@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# The full installation changes systemd. Run it only on a fresh hosted CI VM.
+set -euo pipefail
+if [[ "$(hostname)" == arivo-lab-* && "${ARIVO_LAB_VM:-}" == yes ]]; then
+    export RUNNER_TEMP=/tmp
+else
+    [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
+fi
+[[ ! -e /etc/arivo && ! -e /var/lib/arivo && $(id -u) != 0 ]]
+binary=$(realpath "$1")
+umask 077
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"; rm -f -- "$RUNNER_TEMP/.owner-fixture"' EXIT
+openssl genpkey -algorithm ED25519 -out "$scratch/test.pem"
+channel="$scratch/channel"
+sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channel"
+(
+  cd "$channel"
+  sh -n install.sh
+  sha256sum -c SHA256SUMS
+  cp arivo-linux-x86_64.gz saved
+  printf broken > arivo-linux-x86_64.gz
+  if sudo sh install.sh panel --local > "$scratch/invalid" 2>&1; then
+    echo 'Corrupted download accepted'
+    exit 1
+  fi
+  test ! -f /usr/local/bin/arivo
+  mv saved arivo-linux-x86_64.gz
+  sudo sh install.sh panel --local > "$scratch/setup"
+)
+cmp "$binary" /usr/local/bin/arivo
+test "$(systemctl show arivo -p User --value)" = arivo
+curl -fsS http://127.0.0.1:8731/healthz
+sudo arivo update check
+sudo systemctl start docker
+sudo docker compose version
+if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
+  sudo apt-get update -qq
+(
+  cd "$scratch"
+  apt-get download busybox-static
+  dpkg-deb -x busybox-static*.deb busy
+  mkdir -p image/bin image/tmp
+  cp "$(find busy -type f -name busybox -print -quit)" image/bin/busybox
+  ln -s busybox image/bin/sh
+  tar -C image -cf - . | sudo docker import - arivo-test:local
+)
+fi
+python3 -u tests/lab_services.py
+python3 -u tests/lab_deploy.py
+python3 -u tests/lab_domains.py
+python3 -u tests/lab_access.py
+python3 -u tests/lab_git.py
+python3 -u tests/lab_cleanup.py
+sudo sh "$channel/install.sh" panel --local > "$scratch/reinstall"
+grep -q 'Настройки владельца сохранены' "$scratch/reinstall"
+# Sign a test executable that fails its service health check.
+cat > "$scratch/bad" <<'STUB'
+#!/bin/sh
+if [ "$1" = --version ]; then echo "arivo 999.0.0"; exit 0; fi
+exit 1
+STUB
+chmod 700 "$scratch/bad"
+sh packaging/package.sh "$scratch/bad" "$scratch/test.pem" "$channel" "file://$channel"
+if sudo arivo update; then echo "Failed release reported success"; exit 1; fi
+sudo arivo update status | grep -q '"state": "reverted"'
+cmp "$binary" /usr/local/bin/arivo
+curl -fsS http://127.0.0.1:8731/healthz
+echo "ok  signed_installer_and_automatic_rollback"

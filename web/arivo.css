@@ -1,0 +1,237 @@
+.plainArivo {
+  font-size: 1.75rem;
+  line-height: 1;
+  font-family: Arial, sans-serif;
+  letter-spacing: -0.07em;
+  font-weight: 700;
+}
+.wordmark {
+  gap: 7px;
+}
+.wordmark img.serverArt,
+.brand .wordmark img.serverArt {
+  width: 34px;
+  height: 34px;
+  filter: none;
+}
+.activeBase,
+.selected,
+.btn.selected {
+  color: var(--identity);
+  border-color: var(--identity);
+  background: var(--idTint);
+}
+a.btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  color: var(--text);
+  font-size: 0.9rem;
+}
+.overviewTop {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.overviewTop h2 {
+  font-size: 1.32rem;
+  letter-spacing: -0.04em;
+}
+.overviewTop .row {
+  gap: 14px;
+}
+.overviewTop + .metrics {
+  margin-top: -7px;
+}
+.contextHelp {
+  font-size: 0.81rem;
+  font-weight: 600;
+  min-width: 30px;
+  min-height: 32px;
+  color: var(--muted);
+  position: relative;
+  border-radius: 7px;
+}
+.contextHelp:before {
+  content: '';
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  border: 1.5px solid currentColor;
+  border-radius: 100%;
+}
+.contextHelp:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.onHelp,
+#networkNote,
+.cleanRow .grow small,
+.field > small:not(.gold):not(.error):not(.caution),
+#scheduleNote:empty,
+#artStatus:empty,
+#formTips[hidden] {
+  display: none !important;
+}
+#view .setup .configText {
+  line-height: 1.45;
+}
+#view .lastEvents {
+  border-top: 1px solid var(--rule);
+  padding-top: 22px;
+}
+.navlabel {
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: none;
+  font-size: 0.81rem;
+}
+.navitem {
+  padding-block: 10px;
+  font-size: 0.92rem;
+}
+.navgroup {
+  gap: 3px;
+  margin-bottom: 16px;
+}
+#side .brand {
+  height: 78px;
+}
+header {
+  height: 78px;
+}
+.navfoot {
+  padding-top: 10px;
+}
+.navgroup .navlabel {
+  padding-bottom: 2px;
+}
+.navgroup + .navgroup {
+  border-top: 1px solid var(--rule);
+  padding-top: 13px;
+}
+.navgroup > .navlabel {
+  display: none;
+}
+#side .navitem {
+  font-weight: 500;
+}
+#view .tipSummary {
+  cursor: pointer;
+  line-height: 1.6;
+  color: var(--soft);
+  font-size: 0.9rem;
+}
+#view details[open] > .tipSummary {
+  margin-bottom: 16px;
+}
+#view .profileControl {
+  margin: 16px 0;
+}
+#view .benchTable {
+  font-variant-numeric: tabular-nums;
+}
+.benchTable > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, minmax(96px, 15%));
+  align-items: center;
+  gap: 12px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.94rem;
+}
+.benchTable > div > span:not(:first-child) {
+  text-align: right;
+}
+.benchTable > div:first-child {
+  color: var(--muted);
+  font-size: 0.84rem;
+  padding-top: 0;
+}
+.benchTable > div:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.benchTable .val {
+  color: var(--identity);
+}
+@media (max-width: 850px) {
+  .mobilebar .plainArivo {
+    font-size: 1.44rem;
+  }
+  .benchTable > div {
+    grid-template-columns: minmax(0, 1fr) repeat(2, 95px);
+  }
+  .benchTable > div > :last-child {
+    display: none;
+  }
+  .headleft {
+    gap: 3px;
+  }
+  .headleft h1 {
+    letter-spacing: -0.04em;
+  }
+}
+@media (max-width: 590px) {
+  .benchTable > div {
+    grid-template-columns: minmax(0, 1fr) 73px 63px;
+    gap: 6px;
+    font-size: 0.84rem;
+  }
+  .benchTable > div:first-child {
+    font-size: 0.76rem;
+  }
+  .pagebar .headleft {
+    min-width: 0;
+  }
+  .overviewTop {
+    gap: 12px;
+  }
+  .navitem {
+    padding-block: 13px;
+  }
+  .overviewTop h2 {
+    font-size: 1.15rem;
+  }
+}
+
+.dhead .contextHelp {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.dhead:has(.contextHelp) {
+  gap: 8px;
+}
+#formTips {
+  max-height: 42dvh;
+  overflow: auto;
+  background: var(--hover);
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--line);
+  overscroll-behavior: contain;
+}
+.contextHelp:focus-visible {
+  outline: 2px solid var(--identity);
+  outline-offset: 1px;
+}
+.benchTable.liveBench > div {
+  grid-template-columns: minmax(0, 1fr) repeat(3, minmax(80px, 15%));
+}
+.benchTable.liveBench > div > :last-child {
+  display: block;
+}
+@media (max-width: 590px) {
+  .benchTable.liveBench > div {
+    grid-template-columns: minmax(0, 1fr) repeat(3, 49px);
+    gap: 4px;
+    font-size: 0.79rem;
+  }
+  .benchTable.liveBench > div:first-child {
+    font-size: 0.72rem;
+  }
+  .liveBench span {
+    overflow-wrap: anywhere;
+  }
+}

@@ -1,0 +1,268 @@
+use crate::{
+    broker::{self, Task},
+    metrics::Target,
+    node::Node,
+    util::text,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, Notify, RwLock};
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+pub struct Policy {
+    #[serde(default)]
+    pub monitor: bool,
+    #[serde(default)]
+    pub restart: bool,
+}
+#[derive(Clone, Serialize)]
+pub struct Service {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub state: String,
+    pub stack: String,
+    pub running: bool,
+    #[serde(flatten)]
+    pub policy: Policy,
+    #[serde(skip)]
+    pub group: PathBuf,
+}
+#[derive(Default, Clone)]
+pub struct Inventory {
+    pub all: Arc<RwLock<Vec<Service>>>,
+    pub refreshed: Arc<Notify>,
+    pub lock: Arc<Mutex<()>>,
+    pub warning: Arc<RwLock<String>>,
+}
+async fn system_units() -> Result<Vec<Service>> {
+    let mut cmd = broker::program("/usr/bin/systemctl");
+    cmd.args([
+        "list-units",
+        "--no-pager",
+        "--plain",
+        "--all",
+        "--type=service",
+        "--output=json",
+    ]);
+    let raw = broker::output(&mut cmd, 10, 1024 * 1024).await?;
+    let units: Vec<Value> = serde_json::from_slice(&raw)?;
+    let mut list = vec![];
+    for unit in units.into_iter().take(2048) {
+        let Some(name) = unit["unit"].as_str() else {
+            continue;
+        };
+        if name.starts_with("arivo-broker@")
+            || name.contains('/')
+            || !name.ends_with(".service")
+            || unit["load"] != "loaded"
+        {
+            continue;
+        }
+        let state = unit["active"].as_str().unwrap_or("unknown");
+        let slice = if let Some((template, _)) = name.split_once('@') {
+            format!("system-{template}.slice/")
+        } else {
+            String::new()
+        };
+        let group = PathBuf::from("/sys/fs/cgroup/system.slice")
+            .join(slice)
+            .join(name);
+        let description = unit["description"].as_str().unwrap_or_default();
+        list.push(Service {
+            id: format!("systemd:{name}"),
+            kind: "systemd".into(),
+            name: name.into(),
+            description: description.into(),
+            state: unit["sub"].as_str().unwrap_or(state).into(),
+            stack: String::new(),
+            running: state == "active",
+            policy: Policy::default(),
+            group,
+        });
+    }
+    Ok(list)
+}
+
+impl Node {
+    pub async fn refresh_services(&self) -> Result<()> {
+        let _lock = self.services.lock.lock().await;
+        let mut warning = vec![];
+        let mut units = match system_units().await {
+            Ok(items) => items,
+            Err(_) => {
+                warning.push("Нет данных systemd");
+                vec![]
+            }
+        };
+        if self.broker.enabled() {
+            match self.broker.run(Task::Inventory).await {
+                Ok(Value::Array(rows)) => {
+                    for row in rows {
+                        let name = text(&row, "name")?;
+                        let hash = text(&row, "container")?;
+                        let mut group = PathBuf::from(format!(
+                            "/sys/fs/cgroup/system.slice/docker-{hash}.scope"
+                        ));
+                        if !group.exists() {
+                            group = PathBuf::from("/sys/fs/cgroup/docker").join(hash);
+                        }
+                        units.push(Service {
+                            id: format!("docker:{name}"),
+                            kind: "docker".into(),
+                            name: name.into(),
+                            description: text(&row, "image").unwrap_or_default().into(),
+                            state: text(&row, "state")?.into(),
+                            stack: row["stack"].as_str().unwrap_or_default().into(),
+                            running: row["state"] == "running",
+                            policy: Policy::default(),
+                            group,
+                        });
+                    }
+                }
+                _ => warning.push("Нет данных Docker"),
+            }
+        }
+        let policies: BTreeMap<String, Policy> =
+            self.db.load("monitored").await?.unwrap_or_default();
+        let managed: std::collections::BTreeSet<_> = self
+            .deployments()
+            .await?
+            .into_iter()
+            .flat_map(|d| d.runtime.targets)
+            .collect();
+        let mut targets = Vec::new();
+        for unit in &mut units {
+            unit.policy = policies.get(&unit.id).cloned().unwrap_or_default();
+            if managed.contains(&unit.id) {
+                unit.policy.monitor = true;
+                unit.policy.restart = false;
+            }
+            if unit.policy.monitor && unit.running {
+                targets.push(Target {
+                    id: unit.id.clone(),
+                    path: unit.group.clone(),
+                });
+            }
+        }
+        units.sort_by(|a, b| {
+            b.policy
+                .monitor
+                .cmp(&a.policy.monitor)
+                .then(b.running.cmp(&a.running))
+                .then(a.name.cmp(&b.name))
+        });
+        *self.metrics.targets.write().await = targets;
+        *self.services.all.write().await = units;
+        *self.services.warning.write().await = warning.join(". ");
+        Ok(())
+    }
+    pub async fn discovery(self) {
+        use futures_util::StreamExt;
+        use inotify::{Inotify, WatchMask};
+        let mask =
+            WatchMask::CREATE | WatchMask::DELETE | WatchMask::MOVED_TO | WatchMask::MOVED_FROM;
+        let mut stream = Inotify::init().ok().and_then(|i| {
+            i.watches().add("/sys/fs/cgroup/system.slice", mask).ok()?;
+            i.into_event_stream(vec![0u8; 8192]).ok()
+        });
+        loop {
+            if let Err(e) = self.refresh_services().await {
+                eprintln!("Обнаружение служб: {e}")
+            }
+            let delay = tokio::time::sleep(Duration::from_secs(120));
+            tokio::pin!(delay);
+            loop {
+                tokio::select! {
+                    _=&mut delay=>break,
+                    _=self.services.refreshed.notified()=>break,
+                    item=async{match &mut stream{Some(w)=>w.next().await,None=>std::future::pending().await}}=>{
+                        let Some(Ok(item))=item else{stream=None;continue};
+                        if item.name.as_deref().is_some_and(|s|{
+                            let name=s.to_string_lossy();
+                            (name.ends_with(".service")&&!name.starts_with("arivo-"))||name.starts_with("docker-")
+                        }) {break}
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    }
+    pub async fn service(&self, id: &str) -> Result<Service> {
+        self.services
+            .all
+            .read()
+            .await
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .context("Сервис не найден")
+    }
+    pub async fn service_call(&self, action: &str, data: Value) -> Result<Value> {
+        if action == "services" {
+            if data["refresh"] == true {
+                self.refresh_services().await?
+            }
+            let list = self.services.all.read().await.clone();
+            let warning = self.services.warning.read().await.clone();
+            return Ok(json!({"items":list,"warning":warning,"control":self.broker.enabled()}));
+        }
+        let id = text(&data, "id")?.to_owned();
+        let service = self.service(&id).await?;
+        if action == "service-restart" {
+            ensure!(
+                service.policy.restart,
+                "Перезапуск не разрешён для этого сервиса"
+            );
+            self.broker
+                .run(Task::Restart { target: id.clone() })
+                .await?;
+            self.db
+                .audit("service", format!("Перезапуск · {id}"))
+                .await?;
+        } else {
+            let _guard = self.services.lock.lock().await;
+            let mut policies: BTreeMap<String, Policy> =
+                self.db.load("monitored").await?.unwrap_or_default();
+            let mut policy = policies.get(&id).cloned().unwrap_or_default();
+            if let Some(restart) = data["restart"].as_bool()
+                && restart != policy.restart
+            {
+                self.broker
+                    .run(Task::AllowRestart {
+                        target: id.clone(),
+                        allowed: restart,
+                    })
+                    .await?;
+                policy.restart = restart;
+            }
+            if let Some(monitor) = data["monitor"].as_bool() {
+                policy.monitor = monitor;
+            }
+            if policy.monitor || policy.restart {
+                policies.insert(id.clone(), policy);
+            } else {
+                policies.remove(&id);
+            }
+            self.db.save("monitored", &policies).await?;
+            self.db
+                .audit("service", format!("Настройки наблюдения · {id}"))
+                .await?;
+        }
+        self.refresh_services().await?;
+        Ok(json!({"ok":true}))
+    }
+    pub async fn security(&self) -> Result<Value> {
+        let mut items = self.db.events(Some("security".into()), 100).await?;
+        let mut available = false;
+        if let Ok(Value::Array(mut logs)) = self.broker.run(Task::Security).await {
+            available = true;
+            items.append(&mut logs);
+        }
+        items.sort_by_key(|r| std::cmp::Reverse(r["ts"].as_i64().unwrap_or_default()));
+        Ok(json!({"sources":available,"items":items}))
+    }
+}

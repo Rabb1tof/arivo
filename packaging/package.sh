@@ -1,0 +1,44 @@
+#!/bin/sh
+# Usage: sh packaging/package.sh path/to/arivo /private/release-ed25519.pem dist [channel]
+set -eu
+umask 077
+bin=$(realpath "$1")
+key=$(realpath "$2")
+out=$3
+channel=${4:-https://github.com/Rabb1tof/arivo/releases/latest/download}
+here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+case "$channel" in
+    https://*|file:///*) ;;
+    *) echo "Use a public HTTPS channel or a local directory." >&2; exit 1;;
+esac
+case "$channel" in *[!A-Za-z0-9._:/-]*) echo 'Invalid release channel' >&2; exit 1;; esac
+version=${ARIVO_VERSION:-}
+if [ -z "$version" ]; then version=$("$bin" --version | awk '$1=="arivo"{print $2}'); fi
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$'
+arch=${ARIVO_ARCH:-$(uname -m)}
+case "$arch" in x86_64|aarch64) ;; *) echo 'Unsupported architecture' >&2;exit 1;; esac
+mkdir -p "$out"
+cd "$out"
+stem="arivo-linux-$arch"
+bytes=$(wc -c <"$bin" | tr -d ' ')
+sha=$(sha256sum "$bin" | cut -d' ' -f1)
+gzip -n -9 -c "$bin" > "$stem.gz"
+printf '{"arch":"%s","version":"%s","bytes":%s,"sha256":"%s"}\n' "$arch" "$version" "$bytes" "$sha" > "$stem.json"
+openssl pkeyutl -sign -inkey "$key" -rawin -in "$stem.json" -out "$stem.sig"
+openssl pkey -in "$key" -pubout -out release.pub
+openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in "$stem.json" -sigfile "$stem.sig"
+{
+    printf '#!/bin/sh\nset -eu\numask 077\nchannel="%s"\n' "$channel"
+    printf 'key="%s"\n' "$(base64 -w0 release.pub)"
+    cat "$here/bootstrap.sh.in"
+} > install.sh
+chmod 0755 install.sh
+sha256sum install.sh release.pub arivo-linux-*.json arivo-linux-*.sig arivo-linux-*.gz > SHA256SUMS
+printf 'Packaged version %s (%s). Confirm the public key fingerprint before publishing.\n' "$version" "$arch"
+sha256sum release.pub
+if [ "$channel" != "${channel#https://}" ]; then
+    # The pinned digest belongs on a trusted download page outside the code it verifies.
+    for role in panel agent; do
+        printf '(f=$(mktemp) && trap '\''rm -f -- "$f"'\'' EXIT && curl -qfsSL --proto "=https" --proto-redir "=https" "%s/install.sh" -o "$f" && printf "%%s  %%s\\n" "%s" "$f" | sha256sum -c --status - && sudo sh "$f" %s)\n' "$channel" "$(sha256sum install.sh | cut -d' ' -f1)" "$role" > "install-$role.txt"
+    done
+fi

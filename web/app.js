@@ -1,0 +1,401 @@
+import {
+  $,
+  html,
+  paint,
+  form,
+  field,
+  on,
+  onChange,
+  button,
+  icon,
+  iconButton,
+  help,
+  toast,
+  close,
+  segmented,
+  initActions,
+  dialog,
+  empty,
+} from './components.js';
+import { state, panel, auth, clearSession, signedIn, go, stream, refresh } from './client.js';
+import { showLogin } from './auth.js';
+import { applyAppearance, saveAppearance, theme } from './appearance.js';
+import { PlotProbe } from './plot.js';
+import { overview, activity, settings, usage } from './overview.js';
+
+import { services, workload, security } from './services.js';
+import { logs } from './logs.js';
+import { projects, project } from './projects.js';
+import { editor } from './editor.js';
+import { domains } from './domains.js';
+import { cleanup } from './cleanup.js';
+import { integrations, alerts, deliveries } from './notifications.js';
+import { nodes } from './fleet.js';
+import { traffic } from './traffic.js';
+import { updates } from './updates.js';
+const routes = {
+  updates: ['Обновления', updates],
+  nodes: ['Серверы', nodes],
+  integrations: ['Интеграции', integrations],
+  alerts: ['Оповещения', alerts],
+  deliveries: ['Журнал доставки', deliveries],
+  cleanup: ['Очистка диска', cleanup],
+  domains: ['Домены', domains],
+  projects: ['Проекты', projects],
+  project: ['Проект', project],
+  deploy: ['Новый проект', editor],
+  'edit-project': ['Настройки инстанса', editor],
+  fork: ['Новый инстанс', editor],
+  branches: ['Инстансы', project],
+  'project-logs': ['Логи', project],
+  'project-metrics': ['Метрики', project],
+  services: ['Сервисы', services],
+  workload: ['Метрики сервиса', workload],
+  security: ['Безопасность', security],
+  logs: ['Логи', logs],
+  overview: ['Обзор', overview],
+  monitor: ['Мониторинг', overview],
+  events: ['События', activity],
+  traffic: ['Сеть', traffic],
+  settings: ['Настройки', settings],
+  usage: ['Нагрузка панели', usage],
+};
+const groups = [
+  ['nodes'],
+  ['overview', 'projects', 'services', 'domains', 'cleanup'],
+  ['traffic', 'security'],
+  ['alerts', 'integrations', 'settings'],
+];
+const parents = {
+  'edit-project': 'projects',
+  'project-logs': 'projects',
+  'project-metrics': 'projects',
+  monitor: 'overview',
+  events: 'overview',
+  usage: 'settings',
+  updates: 'settings',
+  deliveries: 'integrations',
+  project: 'projects',
+  deploy: 'projects',
+  branches: 'projects',
+  config: 'projects',
+  fork: 'projects',
+  logs: 'services',
+  workload: 'services',
+};
+let generation = 0,
+  controller,
+  stopStream,
+  dispose;
+const alive = () => signedIn() && !document.hidden;
+const mark = () =>
+  html`<button class="wordmark" data-action="go" data-id="overview" aria-label="Arivo · Обзор">
+    <img src="/panel.svg" alt="" class="serverArt" /><span class="plainArivo">Arivo</span>
+  </button>`;
+function railButton() {
+  return html`<button
+    class="ghost railButton"
+    aria-label="${theme.slim ? 'Развернуть меню' : 'Свернуть меню'}"
+    aria-controls="side"
+    aria-expanded="${String(!theme.slim)}"
+    data-action="rail"
+  >
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.75"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    >
+      <rect x="3" y="4" width="18" height="16" rx="3" />
+      <path d="M9 4V20" />
+      <path class="railArrow" d="M14 9L17 12L14 15" />
+    </svg>
+  </button>`;
+}
+function navigation() {
+  const current = parents[state.route] || state.route;
+  const item = (k) => {
+    if (!routes[k]) return '';
+    const name = routes[k][0];
+    return html`<button
+      aria-label="${name}"
+      data-rail="${name}"
+      class="navitem ${current === k ? 'active' : ''}"
+      ${current === k ? html`aria-current="page"` : ''}
+      data-action="go"
+      data-id="${k}"
+    >
+      ${icon(k, 19)}<span class="navCaption">${name}</span>
+    </button>`;
+  };
+  paint(
+    '#side',
+    html`<div class="brand">
+        ${mark()}${iconButton('menu', 'Закрыть меню', 'close', '', 'ghost ml mobnav')}
+      </div>
+      ${groups.map((keys, i) =>
+        keys.some((k) => routes[k])
+          ? html`<div class="navgroup">
+              ${keys.map(item)}
+              ${
+                i === 0
+                  ? html`<select class="nodeSelect" aria-label="Активный сервер" data-change="node">
+                      ${state.nodes.map((n) => html`<option value="${n.id}" ${n.id === state.node ? 'selected' : ''}>${n.name || n.snapshot?.host?.name || 'Локальный сервер'}</option>`)}
+                    </select>`
+                  : ''
+              }
+            </div>`
+          : '',
+      )}
+      <div class="navfoot">
+        <button class="navitem" data-rail="О панели" aria-label="О панели" data-action="about">
+          ${icon('info', 19)}<span class="navCaption">О панели</span>
+        </button>
+        <button class="profile" data-action="account" title="Открыть профиль">
+          <div class="avatar">${state.owner.charAt(0).toUpperCase()}</div>
+          <div class="trunc">${state.owner}<br /><small>Владелец</small></div>
+        </button>
+      </div>`,
+  );
+  const title = current === 'overview' ? 'Обзор' : routes[state.route][0];
+  const host = state.snapshot?.host?.name || 'Arivo';
+  document.title = title + ' · ' + host + ' · Arivo';
+  const themeSwitch = () =>
+    iconButton('theme', 'Сменить тему', theme.theme === 'dark' ? 'sun' : 'moon', '', 'icon');
+  const mode = segmented(
+    'Вид обзора',
+    'mode',
+    [
+      ['overview', 'Графики', 'overview'],
+      ['panorama', 'Панорама', 'scenic'],
+      ['compact', 'Таблица', 'table'],
+    ],
+    state.mode,
+    'mode',
+  );
+  const nodeLink = html`<button class="miniNode" data-action="go" data-id="nodes">
+    ${icon('server', 16)}<span class="trunc">${host}</span>
+  </button>`;
+  paint(
+    '#head',
+    html`<div class="mobilebar">
+        <div class="row">${iconButton('menu', 'Меню', 'list', '', 'ghost mobnav')}${mark()}</div>
+        <div class="row">${nodeLink}${themeSwitch()}</div>
+      </div>
+      <div class="pagebar">
+        <div class="row headleft">
+          ${railButton()}
+          <h1>${title}</h1>
+        </div>
+        <div class="row headright">
+          ${state.route === 'overview' ? mode : nodeLink}${themeSwitch()}
+        </div>
+      </div>`,
+  );
+}
+let tip;
+function hideTip() {
+  if (tip) tip.hidden = true;
+}
+function showTip(event) {
+  const button = event.target.closest?.('[data-rail]');
+  if (
+    !button ||
+    !theme.slim ||
+    !matchMedia('(min-width:981px)').matches ||
+    event.pointerType === 'touch'
+  )
+    return;
+  if (!tip) {
+    tip = document.createElement('div');
+    tip.className = 'railTip';
+    document.body.append(tip);
+  }
+  const b = button.getBoundingClientRect();
+  tip.textContent = button.dataset.rail;
+  tip.style.top = b.top + b.height / 2 + 'px';
+  tip.hidden = false;
+}
+function reset() {
+  generation++;
+  controller?.abort();
+  stopStream?.();
+  stopStream = null;
+  dispose?.();
+  dispose = null;
+  PlotProbe.hide();
+  hideTip();
+  document.body.classList.remove('open');
+}
+async function render() {
+  if (!signedIn()) return;
+  reset();
+  if ($('#modal').open) close();
+  const here = generation;
+  controller = new AbortController();
+  const { signal } = controller;
+  const parts = location.hash
+    .slice(1)
+    .split('/')
+    .map((p) => {
+      try {
+        return decodeURIComponent(p);
+      } catch {
+        return '';
+      }
+    });
+  const route = parts[0] || 'overview';
+  if (['panorama', 'compact'].includes(route)) state.mode = route;
+  state.route = Object.hasOwn(routes, route) ? route : 'overview';
+  state.id = parts[1] || '';
+  state.tab = parts[2] || '';
+  applyAppearance();
+  navigation();
+  const target = $('#view');
+  target.setAttribute('aria-busy', 'true');
+  try {
+    const result = await routes[state.route][1](signal);
+    if (here !== generation || !signedIn()) return;
+    paint(
+      target,
+      html`<div class="offline" role="status" id="connection" hidden></div>
+        ${result.view}`,
+    );
+    dispose = result.dispose;
+    target.removeAttribute('aria-busy');
+    result.mount?.();
+    const update = (s) => {
+      if (here !== generation || !s?.ts) return;
+      state.snapshot = s;
+      const alert = $('#connection');
+      const stale = Date.now() / 1000 - s.ts > 35;
+      state.online = !stale;
+      alert.hidden = !stale;
+      if (stale) alert.textContent = 'Данные устарели. Проверяем подключение…';
+      result.update?.(s);
+    };
+    if (result.update && alive()) {
+      stopStream = stream('stream', update, () => {
+        if (here === generation) {
+          state.online = false;
+          const alert = $('#connection');
+          alert.hidden = false;
+          alert.textContent = 'Связь с сервером потеряна. Переподключение…';
+        }
+      });
+    }
+  } catch (e) {
+    if (signal.aborted || !signedIn()) return;
+    target.removeAttribute('aria-busy');
+    paint(
+      target,
+      html`<div class="card page-error">
+        ${empty(e.message, button('retry', 'Повторить', { symbol: 'rotate' }))}
+      </div>`,
+    );
+  }
+}
+async function start() {
+  try {
+    const [nodes, settings] = await Promise.all([panel('nodes'), panel('settings')]);
+    state.nodes = nodes;
+    state.settings = settings;
+    const active = nodes.find((n) => n.id === state.node) || nodes[0];
+    state.node = active.id;
+    state.snapshot = active.snapshot;
+    await render();
+  } catch (e) {
+    if (signedIn()) paint('#view', empty(e.message, button('retry-start', 'Повторить')));
+  }
+}
+on('retry', refresh);
+on('retry-start', start);
+on('go', (page) => go(page));
+on('menu', () => document.body.classList.toggle('open'));
+on('mode', (mode) => {
+  state.mode = theme.mode = mode;
+  saveAppearance();
+  history.replaceState(null, '', '#' + mode);
+  refresh();
+});
+on('rail', () => {
+  theme.slim = !theme.slim;
+  hideTip();
+  saveAppearance();
+  navigation();
+  window.dispatchEvent(new Event('resize'));
+});
+on('about', () =>
+  dialog(
+    'Arivo',
+    html`<div class="col">
+      ${mark()}
+      <p>Less overhead. More control.</p>
+      ${button('go', 'Нагрузка панели', { id: 'usage', symbol: 'monitor' })}
+    </div>`,
+  ),
+);
+on('account', () =>
+  dialog(
+    'Владелец · ' + state.owner,
+    html`<div class="col">
+      ${button('sign-out', 'Выйти')}${button('sign-out', 'Выйти на всех устройствах', { id: 'all', kind: 'danger' })}
+    </div>`,
+  ),
+);
+on('sign-out', async (what) => {
+  await auth('logout', { all: what === 'all' });
+  clearSession();
+});
+on('switch-node', async (id) => {
+  reset();
+  state.node = id;
+  state.snapshot = null;
+  history.replaceState(null, '', '#overview');
+  await start();
+});
+onChange('node', async (id) => {
+  reset();
+  state.node = id;
+  state.snapshot = null;
+  history.replaceState(null, '', '#overview');
+  await start();
+});
+initActions();
+for (const e of ['pointerover', 'focusin']) $('#side').addEventListener(e, showTip);
+for (const e of ['pointerout', 'focusout', 'scroll']) $('#side').addEventListener(e, hideTip);
+window.addEventListener('resize', hideTip);
+window.addEventListener('hashchange', () => {
+  scrollTo(0, 0);
+  render();
+});
+window.addEventListener('refresh', render);
+window.addEventListener('signed-in', start);
+window.addEventListener('signed-out', () => {
+  reset();
+  state.node = 'local';
+  showLogin();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    hideTip();
+    document.body.classList.remove('open');
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (!signedIn()) return;
+  if (document.hidden) {
+    stopStream?.();
+    stopStream = null;
+  } else if (
+    ['overview', 'monitor', 'usage', 'workload', 'traffic'].includes(state.route) &&
+    !$('#modal').open
+  )
+    render();
+});
+applyAppearance();
+showLogin();

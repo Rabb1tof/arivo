@@ -1,0 +1,14 @@
+syntax = "proto3";
+package arivo.v1;
+
+// Agents initiate connections. The hub never dials an agent or stores a shell.
+service Fleet {
+  rpc Enroll(Frame) returns (Frame);
+  rpc Session(stream Frame) returns (stream Frame);
+}
+message Frame {
+  uint64 id = 1;
+  string kind = 2;
+  bytes payload = 3;
+  int64 expires_at = 4;
+}

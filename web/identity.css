@@ -1,0 +1,102 @@
+:root {
+  --idTint: color-mix(in srgb, var(--identity) 12%, transparent);
+}
+.navitem.active,
+.seg.mode button.on,
+.configSeg button.on,
+.pill:not(.hero .pill) {
+  color: var(--identity);
+  background: var(--idTint);
+}
+.switchView button[aria-pressed='true'],
+.switchView button:hover,
+.hubtabs button.here {
+  color: var(--identity);
+  border-bottom-color: currentColor;
+}
+.profileControl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 14px;
+}
+.profileControl > div {
+  display: grid;
+  gap: 7px;
+  grid-template-rows: auto 1fr;
+}
+.profileControl .seg {
+  flex-wrap: wrap;
+}
+.budgetIcon {
+  color: var(--identity);
+}
+.targets {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.targets > div {
+  flex: 1;
+}
+.targets b {
+  display: block;
+  color: var(--identity);
+  font-size: clamp(1.25rem, 1.9vw, 1.75rem);
+  letter-spacing: -0.7px;
+  white-space: nowrap;
+  margin-top: 3px;
+}
+#profileValues section dl {
+  margin-top: 10px;
+}
+.watchList > div {
+  display: grid;
+  grid-template-columns: 175px 1fr;
+  gap: 18px;
+  border-bottom: 1px solid var(--line);
+  padding: 16px 0;
+}
+.watchList {
+  margin-top: 10px;
+}
+.watchList > div:last-child {
+  border: 0;
+  padding-bottom: 0;
+}
+@media (max-width: 850px) {
+  .profileControl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .profileControl .seg {
+    min-height: 44px;
+  }
+  .watchList > div {
+    grid-template-columns: 1fr;
+    gap: 5px;
+  }
+}
+@media (max-width: 480px) {
+  .targets {
+    gap: 9px;
+  }
+  .targets small {
+    font-size: 0.77rem;
+  }
+  .profileControl > div {
+    gap: 4px;
+  }
+  .profileControl {
+    gap: 10px;
+  }
+}
+.avatar {
+  background: var(--cta);
+  color: var(--ctat);
+}
+.subSettings {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}

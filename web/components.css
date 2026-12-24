@@ -1,0 +1,338 @@
+/* Shared states. Page layout and color tokens are in style.css and identity.css. */
+:root {
+  --identity: var(--cta);
+  --graph0: var(--green);
+  --graph1: var(--violet);
+  --graph2: var(--blue);
+  --graph3: var(--gold);
+  --graph4: var(--blue);
+}
+[hidden],
+#toast:not(.show) {
+  display: none !important;
+}
+button[data-pending],
+form[data-pending] button[type='submit'] {
+  opacity: 0.62;
+  cursor: progress;
+  pointer-events: none;
+}
+[role='alert']:empty {
+  display: none;
+}
+[role='alert'] {
+  overflow-wrap: anywhere;
+}
+.empty {
+  padding: clamp(24px, 4vw, 48px) 20px;
+  text-align: center;
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+}
+.empty p {
+  color: var(--muted);
+  max-width: 38ch;
+}
+.sign-in {
+  max-width: 455px;
+}
+.sign-in .fr-cover {
+  min-height: 132px;
+  background-position: 60% 50%;
+}
+.enroll summary {
+  color: var(--soft);
+  cursor: pointer;
+}
+.enroll[open] summary {
+  margin-bottom: 18px;
+}
+.enroll .grow {
+  min-width: 145px;
+}
+#firstRunForm input {
+  min-height: 44px;
+}
+#firstRunForm .primary {
+  min-height: 43px;
+}
+#firstRunForm .actions .btn {
+  width: 100%;
+}
+#firstRunForm .row.soft {
+  font-size: 0.875rem;
+}
+.fr-word b {
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: -0.06em;
+}
+dialog {
+  max-height: 90svh;
+  overscroll-behavior: contain;
+}
+dialog .error {
+  margin-top: 8px;
+}
+.actions.end {
+  justify-content: flex-end;
+}
+.danger {
+  color: var(--red);
+}
+[aria-busy='true'] {
+  cursor: progress;
+}
+[data-action] {
+  touch-action: manipulation;
+}
+button .badge {
+  flex-shrink: 0;
+}
+.btn[data-action='deploy'] {
+  white-space: nowrap;
+}
+a {
+  color: var(--identity);
+}
+.text-start {
+  text-align: left;
+}
+.page-error {
+  margin: auto;
+  max-width: 42rem;
+}
+.row select {
+  min-width: 0;
+}
+.list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding-block: 13px;
+  border-bottom: 1px solid var(--rule);
+}
+.list-row:last-child {
+  border-bottom: 0;
+}
+.list-row .grow {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.list-row:not(:last-child) {
+  margin-bottom: 0;
+}
+.subtle {
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.offline {
+  border: 1px solid color-mix(in srgb, var(--red), transparent 60%);
+  padding: 10px 14px;
+  border-radius: 12px;
+  color: var(--red);
+}
+.empty-graph {
+  height: 60px;
+  display: grid;
+  align-content: center;
+  color: var(--muted);
+  padding: 0 20px;
+  font-size: 0.81rem;
+}
+.history-plot {
+  height: 260px;
+  min-width: 0;
+  position: relative;
+  display: grid;
+}
+.history-plot > svg {
+  width: 100%;
+  height: 100%;
+  align-self: end;
+}
+.history-axis {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  margin-top: 8px;
+}
+.history-plot .empty-graph {
+  position: absolute;
+  inset: 0;
+  place-content: center;
+  height: 100%;
+}
+.mini-plot {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 41%;
+  overflow: visible;
+}
+.profile {
+  max-width: 100%;
+  text-align: left;
+}
+.field > input[type='color'] {
+  padding: 3px;
+}
+#view > .col {
+  min-width: 0;
+}
+:focus-visible {
+  outline: 2px solid var(--identity);
+  outline-offset: 3px;
+}
+@media (max-width: 670px) {
+  .list-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .list-row > .actions {
+    width: 100%;
+  }
+  .history-plot {
+    height: 190px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+dialog {
+  padding: 22px 24px;
+}
+input.choice-color,
+button.choice-color {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--choice);
+  border: 2px solid var(--panel);
+}
+.choice-color[aria-pressed='true'] {
+  outline: 1.5px solid var(--identity);
+  outline-offset: 2px;
+}
+input[type='color']:not([type='checkbox']) {
+  width: 33px;
+  padding: 2px;
+  cursor: pointer;
+}
+.profile .avatar {
+  background: var(--cta);
+  color: var(--ctat);
+}
+button.profile {
+  justify-content: flex-start;
+  text-align: left;
+}
+#side .nodeSelect {
+  font-size: 0.875rem;
+}
+#modal[open] {
+  display: block;
+}
+#metric-grid svg.spark {
+  margin-top: 7px;
+}
+#view .empty {
+  color: var(--muted);
+}
+#hero .editScene {
+  z-index: 1;
+}
+@media (max-width: 980px) {
+  #head .pagebar > .headright > .icon,
+  #head .pagebar .miniNode {
+    display: none;
+  }
+}
+@media (max-width: 670px) {
+  dialog {
+    padding: 16px;
+  }
+  .pagebar .headright .mode svg {
+    display: none;
+  }
+  .pagebar .headright .mode button {
+    padding-inline: 7px;
+  }
+}
+
+input.search:not([type='checkbox']) {
+  width: min(100%, 290px);
+  font-size: 0.92rem;
+}
+.svcRow .svcName .trunc {
+  display: block;
+  max-width: 22ch;
+}
+.svcRow .svcName .grow {
+  overflow: hidden;
+  text-align: left;
+}
+.svcActions {
+  justify-content: flex-end;
+}
+.console:empty::before {
+  content: 'Нет строк для отображения';
+  display: block;
+  padding: 10px;
+  color: var(--muted);
+}
+
+.pagebar .miniNode {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 170px;
+  color: var(--soft);
+  font-size: 0.875rem;
+}
+#side .profile .trunc {
+  display: grid;
+  justify-items: start;
+  gap: 3px;
+}
+@media (max-width: 980px) {
+  #head {
+    height: auto;
+  }
+  #head .mobilebar {
+    min-height: 56px;
+  }
+  #head .pagebar {
+    height: auto;
+    min-height: 62px;
+    flex-wrap: wrap;
+  }
+  #view > .switchView {
+    margin-top: 0;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  #view > .switchView button {
+    flex-shrink: 0;
+  }
+}
+@media (max-width: 370px) {
+  #head .pagebar .mode button {
+    padding-inline: 6px;
+    font-size: 0.8rem;
+  }
+  #head .pagebar {
+    gap: 7px;
+  }
+}

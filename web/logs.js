@@ -1,0 +1,183 @@
+import { $, html, paint, heading, button, icon, on, toast, select, empty } from './components.js';
+import { state, call, go, stream } from './client.js';
+
+export function logView(name, sources, header = '') {
+  let paused = false,
+    stops = [],
+    rows = [],
+    follow = true,
+    renderTimer;
+  const partial = new Map();
+  const view = html`${header || heading(name, button('go', 'Все сервисы', { id: 'services', symbol: 'services' }))}
+    <section class="card pad col logCard">
+      <div class="spread wrap">
+        <div class="row">
+          <span id="live" class="good">Подключение…</span><small id="line-count"></small>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn primary" id="pauseBtn">
+            ${icon('pause', 16)} Пауза
+          </button>
+          <button type="button" class="btn" id="bottom">${icon('list', 16)} К последним</button>
+        </div>
+      </div>
+      <div class="logFilters">
+        <input
+          type="search"
+          id="log-search"
+          placeholder="Поиск по логам"
+          aria-label="Поиск по логам"
+        />
+        <select id="log-level" aria-label="Уровень">
+          <option value="">Все уровни</option>
+          <option>ERROR</option>
+          <option>WARN</option>
+          <option>INFO</option>
+          <option>DEBUG</option>
+        </select>
+        <select id="log-source" aria-label="Источник">
+          <option value="">Все источники</option>
+          ${sources.map((s) => html`<option value="${s}">${s.split(':')[1]}</option>`)}
+        </select>
+      </div>
+      <div class="console" id="log-window" role="log" tabindex="0" aria-label="Журнал"></div>
+    </section>`;
+  function show() {
+    renderTimer = null;
+    const box = $('#log-window');
+    if (!box) return;
+    const q = $('#log-search').value.toLowerCase(),
+      level = $('#log-level').value,
+      source = $('#log-source').value;
+    const shown = rows.filter(
+      (r) =>
+        (!source || r.source === source) &&
+        (!level || level === r.level) &&
+        r.text.toLowerCase().includes(q),
+    );
+    const last = shown.slice(-500);
+    $('#line-count').textContent = last.length + ' / ' + rows.length;
+    const previous = box.scrollTop;
+    paint(
+      box,
+      html`${last.map((r) => html`<div class="line"><time>${r.time}</time><b class="level${r.level}">${r.level}</b><span>${sources.length > 1 ? html`<em>${r.source.split(':')[1]}</em>` : ''}${r.text}</span></div>`)}`,
+    );
+    box.scrollTop = follow ? box.scrollHeight : previous;
+  }
+  function record(source, line) {
+    const time = line.match(/^\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)\S*\s*/);
+    const level = line.match(/\b(error|fatal|warn(?:ing)?|debug|info)\b/i)?.[1].toUpperCase() || '';
+    rows.push({
+      source,
+      time: time?.[1] || '',
+      level: level === 'FATAL' ? 'ERROR' : level === 'WARNING' ? 'WARN' : level,
+      text: line.slice(time?.[0].length || 0, 4096),
+    });
+  }
+  function setStatus(s, cls = 'good') {
+    const el = $('#live');
+    if (el) {
+      el.textContent = s;
+      el.className = cls;
+    }
+  }
+  function stop() {
+    stops.forEach((fn) => fn());
+    stops = [];
+    partial.clear();
+    clearTimeout(renderTimer);
+    renderTimer = null;
+  }
+  function start() {
+    stop();
+    if (paused || document.hidden) {
+      setStatus('Пауза', 'gold');
+      return;
+    }
+    const selected = $('#log-source').value;
+    const targets = selected ? [selected] : sources;
+    if (targets.length > 4) {
+      setStatus('Выберите источник для просмотра', 'gold');
+      return;
+    }
+    if (!targets.length) {
+      setStatus('Нет доступных источников', 'gold');
+      return;
+    }
+    setStatus('В эфире');
+    rows = [];
+    show();
+    stops = targets.map((source) =>
+      stream(
+        'logs/' + encodeURIComponent(source),
+        (frame) => {
+          if (frame.end) {
+            setStatus('Поток остановлен', 'gold');
+            stop();
+            return;
+          }
+          if (frame.gap) {
+            record(source, 'WARN Часть строк пропущена из-за перегрузки.');
+            partial.delete(source);
+          }
+          const lines = ((partial.get(source) || '') + frame.text).split('\n');
+          let tail = lines.pop();
+          if (tail.length > 8192) {
+            record(source, tail.slice(0, 4095) + '…');
+            tail = '';
+          }
+          partial.set(source, tail);
+          for (const line of lines) record(source, line);
+          if (rows.length > 1500) rows = rows.slice(-1500);
+          if (!renderTimer) renderTimer = setTimeout(show, 200);
+          setStatus('В эфире');
+        },
+        (error) => {
+          setStatus(error.message, 'bad');
+          record(source, 'WARN Соединение прервано. Возможен пропуск строк.');
+          show();
+        },
+      ),
+    );
+  }
+  function visibility() {
+    if (document.hidden) {
+      stop();
+      setStatus('Пауза', 'gold');
+    } else start();
+  }
+  return {
+    view,
+    mount() {
+      const box = $('#log-window');
+      box.onscroll = () => {
+        follow = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+      };
+      $('#pauseBtn').onclick = (e) => {
+        paused = !paused;
+        if (paused) show();
+        start();
+        paint(
+          e.currentTarget,
+          html`${icon(paused ? 'play' : 'pause', 16)} ${paused ? 'Продолжить' : 'Пауза'}`,
+        );
+      };
+      $('#bottom').onclick = () => {
+        follow = true;
+        box.scrollTop = box.scrollHeight;
+      };
+      $('#log-search').oninput = show;
+      $('#log-level').onchange = show;
+      $('#log-source').onchange = start;
+      document.addEventListener('visibilitychange', visibility);
+      start();
+    },
+    dispose() {
+      stop();
+      document.removeEventListener('visibilitychange', visibility);
+    },
+  };
+}
+export async function logs() {
+  return logView(state.id.split(':')[1] || 'Логи', [state.id]);
+}
