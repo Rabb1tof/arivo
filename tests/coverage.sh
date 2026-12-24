@@ -43,17 +43,23 @@ root=$PWD
 if [[ "${ARIVO_BROWSER_TESTS:-}" == yes ]]; then
     node tests/browser.cjs "$app"
 fi
-"$llvm/llvm-profdata" merge -sparse "$work"/*.profraw -o "$work/coverage.profdata"
+if [[ "${ARIVO_ACME_TESTS:-}" == yes ]]; then
+    bash tests/acme.sh
+fi
+if [[ "${ARIVO_INSTALL_COVERAGE:-}" == yes ]]; then
+    bash tests/coverage_services.sh "$app" "$work"
+fi
+find "$work" -name '*.profraw' -size +0 -print0 | xargs -0 "$llvm/llvm-profdata" merge -sparse -o "$work/coverage.profdata"
 flags=("$tests" -object "$app" -instr-profile="$work/coverage.profdata" --ignore-filename-regex='(/rustc/|/registry/|/target/|build.rs|tests/cases/)')
 "$llvm/llvm-cov" report "${flags[@]}" | tee "$out/summary.txt"
 "$llvm/llvm-cov" export "${flags[@]}" --format=lcov > "$out/coverage.lcov"
+python3 tests/coverage_summary.py "$out/coverage.lcov" | tee "$out/production.md"
 "$llvm/llvm-cov" show "${flags[@]}" --format=html --output-dir="$out/report"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
-        echo '### Rust line and region coverage'
-        echo 'Includes inline test modules and instrumented HTTP and browser cases. VM and installation tests run separately on the release artifact.'
-        echo '~~~'
-        cat "$out/summary.txt"
-        echo '~~~'
+        echo '### Rust production line coverage'
+        echo 'Source lines reported by LLVM, excluding inline test modules, generated code and the test harness. The actual release binary is also tested in a separate clean installation job.'
+        echo
+        cat "$out/production.md"
     } >> "$GITHUB_STEP_SUMMARY"
 fi

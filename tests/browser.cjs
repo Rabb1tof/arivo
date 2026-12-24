@@ -1,7 +1,7 @@
 // Run with an isolated Chromium installation. This fixture has no privileged socket.
 const { chromium } = require('playwright');
 const { spawn } = require('node:child_process');
-const { createHmac, randomBytes } = require('node:crypto');
+const { randomBytes } = require('node:crypto');
 const { createInterface } = require('node:readline');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -11,15 +11,7 @@ const assertNoOverflow = async (page) =>
     'horizontal overflow at ' + page.viewportSize().width,
   );
 
-function totp(key) {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-  const bits = Array.from(key, (c) => alphabet.indexOf(c).toString(2).padStart(5, '0')).join('');
-  const bytes = Buffer.from(bits.match(/.{8}/g).map((s) => parseInt(s, 2)));
-  const counter = Buffer.alloc(8);
-  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
-  const mac = createHmac('sha1', bytes).update(counter).digest();
-  return String((mac.readUInt32BE(mac[19] & 15) & 0x7fffffff) % 1000000).padStart(6, '0');
-}
+const { totp } = require('./otp.cjs');
 async function run() {
   const win = process.platform === 'win32';
   const binary = process.argv[2] || 'target/debug/arivo';

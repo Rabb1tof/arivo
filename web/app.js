@@ -392,7 +392,16 @@ document.addEventListener('visibilitychange', () => {
     stopStream?.();
     stopStream = null;
   } else if (
-    ['overview', 'monitor', 'usage', 'workload', 'traffic'].includes(state.route) &&
+    [
+      'overview',
+      'monitor',
+      'usage',
+      'workload',
+      'traffic',
+      'project',
+      'project-metrics',
+      'services',
+    ].includes(state.route) &&
     !$('#modal').open
   )
     render();

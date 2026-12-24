@@ -69,6 +69,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 python3 tests/http_smoke.py target/debug/arivo
+python3 tests/http_scenarios.py target/debug/arivo
+bash tests/acme.sh
 npm ci --ignore-scripts
 npm test
 npx --no-install playwright install --with-deps chromium --only-shell

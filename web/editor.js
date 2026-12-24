@@ -282,7 +282,11 @@ export async function editor(signal) {
   };
 }
 onChange('launch-method', (_, el) => {
-  el.form.elements.source.value = '';
+  const controls = el.form.elements;
+  controls.source.value = '';
+  controls.start.value = '';
+  controls.build.value = '';
+  if (el.value === 'systemd') controls.bind.value = '';
   sync(el.form);
 });
 async function preview(f) {

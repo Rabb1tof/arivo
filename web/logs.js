@@ -71,7 +71,9 @@ export function logView(name, sources, header = '') {
       source,
       time: time?.[1] || '',
       level: level === 'FATAL' ? 'ERROR' : level === 'WARNING' ? 'WARN' : level,
-      text: line.slice(time?.[0].length || 0, 4096),
+      text: line
+        .slice(time?.[0].length || 0, 4096)
+        .replace(/^(?:error|fatal|warn(?:ing)?|debug|info)\s+/i, ''),
     });
   }
   function setStatus(s, cls = 'good') {

@@ -55,9 +55,11 @@ jobs:
           npx --no-install playwright install --with-deps chromium --only-shell
           mkdir -p "$RUNNER_TEMP/screens"
           ARIVO_SCREENSHOTS="$RUNNER_TEMP/screens" npm run test:browser
-      - name: Collect Rust coverage including browser requests
+      - name: Measure coverage from HTTP, browsers, mTLS, ACME and Linux services
         env:
           ARIVO_BROWSER_TESTS: 'yes'
+          ARIVO_ACME_TESTS: 'yes'
+          ARIVO_INSTALL_COVERAGE: 'yes'
         run: bash tests/coverage.sh "$RUNNER_TEMP/coverage"
       - name: Save HTML and LCOV reports
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -131,10 +133,28 @@ jobs:
         with:
           name: arivo-linux-x86_64
           path: dist
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install browser for live deployment checks
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npx --no-install playwright install --with-deps chromium --only-shell
+          mkdir -p "$RUNNER_TEMP/installed-ui"
       - name: Test the actual artifact on a disposable runner
+        env:
+          ARIVO_INSTALLED_UI: 'yes'
+          ARIVO_SCREENSHOTS: ${{ runner.temp }}/installed-ui
         run: |
           (cd dist && sha256sum -c arivo.sha256 && chmod +x arivo)
           bash tests/ci_install.sh dist/arivo
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-installed-ui
+          path: ${{ runner.temp }}/installed-ui/*.png
+          retention-days: 7
+          if-no-files-found: error
 
   release:
     name: Sign and publish a versioned release

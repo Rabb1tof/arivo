@@ -249,7 +249,20 @@ async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
         }
         return Ok(());
     }
-    let conf = render(all)?;
+    let mut conf = render(all)?;
+    if let Ok(env) = fs::read_to_string("/etc/arivo/panel.env")
+        && let Some(s) = env
+            .lines()
+            .find_map(|line| line.strip_prefix("ARIVO_ORIGIN="))
+        && let Ok(url) = url::Url::parse(s)
+        && let Some(name) = url.host_str()
+        && name
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
+        conf.push_str(&format!("\nhttp://{name} {{\n  handle_path /.well-known/acme-challenge/* {{\n    root * /run/arivo-challenges\n    file_server\n  }}\n  respond 404\n}}\n"));
+    }
     provision(root).await?;
     let path = Path::new(FILE);
     fs::create_dir_all(path.parent().unwrap())?;

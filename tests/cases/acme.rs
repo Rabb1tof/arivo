@@ -1,0 +1,96 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+fn local(ca: &Path) -> Authority<'_> {
+    Authority {
+        directory: "https://127.0.0.1:17401/dir",
+        ca: Some(ca),
+        http: 17403,
+        tls: 17404,
+        webroot: None,
+    }
+}
+fn earlier(path: &Path) -> Result<()> {
+    fs::File::open(path)?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 86400))?;
+    Ok(())
+}
+#[tokio::test]
+async fn recent_valid_key_pair_is_reused_offline() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let dir = d.path().join("tls");
+    fs::create_dir(&dir)?;
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+    fs::write(dir.join("cert.pem"), cert.cert.pem())?;
+    fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem())?;
+    fs::write(dir.join("ip"), "127.0.0.1")?;
+    request(
+        d.path(),
+        "127.0.0.1".parse()?,
+        local(Path::new("/no-such-ca")),
+    )
+    .await?;
+    assert!(!dir.join("account.json").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run with tests/acme.sh"]
+async fn pebble_http_then_alpn_renewal_and_conflict() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let ca = std::env::var("ARIVO_TEST_CA")?;
+    let opts = || local(Path::new(&ca));
+    let ip = "127.0.0.1".parse()?;
+    request(d.path(), ip, opts())
+        .await
+        .context("HTTP-01 issuance")?;
+    let dir = d.path().join("tls");
+    let file = dir.join("cert.pem");
+    let one = fs::read(&file)?;
+    let account = fs::read(dir.join("account.json"))?;
+    assert_eq!(
+        fs::metadata(dir.join("key.pem"))?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_to_string(dir.join("ip"))?, "127.0.0.1");
+    earlier(&file)?;
+    let http = TcpListener::bind("127.0.0.1:17403").await?;
+    request(d.path(), ip, opts())
+        .await
+        .context("TLS-ALPN-01 renewal")?;
+    assert_eq!(fs::read(dir.join("account.json"))?, account);
+    let next = fs::read(&file)?;
+    assert_ne!(one, next);
+    earlier(&file)?;
+    let tls = TcpListener::bind("127.0.0.1:17404").await?;
+    assert!(request(d.path(), ip, opts()).await.is_err());
+    assert_eq!(fs::read(&file)?, next);
+    let www = d.path().join("tokens");
+    fs::create_dir(&www)?;
+    let root = www.clone();
+    let router = axum::Router::new().route(
+        "/.well-known/acme-challenge/{name}",
+        axum::routing::get(
+            move |axum::extract::Path(name): axum::extract::Path<String>| async move {
+                fs::read_to_string(root.join(name)).unwrap_or_default()
+            },
+        ),
+    );
+    let web = tokio::spawn(async move {
+        let _ = axum::serve(http, router).await;
+    });
+    request(
+        d.path(),
+        ip,
+        Authority {
+            webroot: Some(&www),
+            ..opts()
+        },
+    )
+    .await?;
+    assert_ne!(fs::read(file)?, next);
+    assert_eq!(fs::read_dir(www)?.count(), 0);
+    web.abort();
+    drop(tls);
+    Ok(())
+}

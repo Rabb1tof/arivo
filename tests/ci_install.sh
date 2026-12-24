@@ -60,6 +60,9 @@ python3 -u tests/lab_domains.py
 python3 -u tests/lab_access.py
 python3 -u tests/lab_git.py
 python3 -u tests/lab_cleanup.py
+if [[ "${ARIVO_INSTALLED_UI:-}" == yes ]]; then
+    node tests/installed_browser.cjs
+fi
 sudo sh "$channel/install.sh" panel --local > "$scratch/reinstall"
 grep -q 'Настройки владельца сохранены' "$scratch/reinstall"
 # Sign a test executable that fails its service health check.
@@ -71,7 +74,8 @@ STUB
 chmod 700 "$scratch/bad"
 sh packaging/package.sh "$scratch/bad" "$scratch/test.pem" "$channel" "file://$channel"
 if sudo arivo update; then echo "Failed release reported success"; exit 1; fi
-sudo arivo update status | grep -q '"state": "reverted"'
+sudo arivo update status > "$scratch/after.json"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["last"]["state"] == "reverted"' "$scratch/after.json"
 cmp "$binary" /usr/local/bin/arivo
 curl -fsS http://127.0.0.1:8731/healthz
 echo "ok  signed_installer_and_automatic_rollback"

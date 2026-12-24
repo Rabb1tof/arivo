@@ -9,7 +9,67 @@ use instant_acme::{
 use std::{fs, net::IpAddr, path::Path, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
+struct Authority<'a> {
+    directory: &'a str,
+    http: u16,
+    tls: u16,
+    ca: Option<&'a Path>,
+    webroot: Option<&'a Path>,
+}
+// RFC 8737 requires a *critical* acmeIdentifier. It is only valid on the
+// challenge listener for acme-tls/1. Ordinary HTTPS continues using WebPKI.
+#[derive(Debug)]
+struct ChallengeCert(Arc<rustls::sign::CertifiedKey>);
+impl rustls::server::ResolvesServerCert for ChallengeCert {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let mut protocols = hello.alpn()?;
+        if protocols.next() != Some(&b"acme-tls/1"[..]) || protocols.next().is_some() {
+            return None;
+        }
+        Some(self.0.clone())
+    }
+}
+#[derive(Default)]
+struct ChallengeGuard {
+    task: Option<tokio::task::JoinHandle<()>>,
+    file: Option<std::path::PathBuf>,
+}
+impl Drop for ChallengeGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        if let Some(path) = self.file.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
+    // When Caddy serves project domains, its explicit HTTP challenge handler
+    // can answer for the panel IP without taking those sites offline.
+    let webroot = fs::read_to_string("/etc/arivo-caddy/Caddyfile")
+        .ok()
+        .filter(|s| s.contains("/run/arivo-challenges"))
+        .map(|_| Path::new("/run/arivo-challenges"));
+    request(
+        home,
+        ip,
+        Authority {
+            directory: LetsEncrypt::Production.url(),
+            http: 80,
+            tls: 443,
+            ca: None,
+            webroot,
+        },
+    )
+    .await
+}
+
+async fn request(home: &Path, ip: IpAddr, service: Authority<'_>) -> Result<()> {
     let dir = home.join("tls");
     fs::create_dir_all(&dir)?;
     let cert = dir.join("cert.pem");
@@ -27,20 +87,24 @@ pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
     {
         return Ok(());
     }
+    let builder = match service.ca {
+        Some(p) => Account::builder_with_root(p)?,
+        None => Account::builder()?,
+    };
     let path = dir.join("account.json");
     let account = if path.exists() {
-        Account::builder()?
+        builder
             .from_credentials(serde_json::from_slice(&fs::read(path)?)?)
             .await?
     } else {
-        let (account, creds) = Account::builder()?
+        let (account, creds) = builder
             .create(
                 &NewAccount {
                     contact: &[],
                     terms_of_service_agreed: true,
                     only_return_existing: false,
                 },
-                LetsEncrypt::Production.url().to_string(),
+                service.directory.to_string(),
                 None,
             )
             .await?;
@@ -48,20 +112,19 @@ pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
         account
     };
     let bind = if ip.is_ipv4() { "0.0.0.0" } else { "::" };
-    let (listener, challenge) = match TcpListener::bind((bind, 80)).await {
-        Ok(l) => (l, ChallengeType::Http01),
-        Err(_) => (
-            TcpListener::bind((bind, 443))
-                .await
-                .context("Порты 80 и 443 заняты")?,
-            ChallengeType::TlsAlpn01,
-        ),
+    let (listener, challenge) = match TcpListener::bind((bind, service.http)).await {
+        Ok(l) => (Some(l), ChallengeType::Http01),
+        Err(_) => match TcpListener::bind((bind, service.tls)).await {
+            Ok(l) => (Some(l), ChallengeType::TlsAlpn01),
+            Err(_) if service.webroot.is_some() => (None, ChallengeType::Http01),
+            Err(_) => bail!("Порты 80 и 443 заняты"),
+        },
     };
     let ids = [Identifier::Ip(ip)];
     let mut order = account
         .new_order(&NewOrder::new(&ids).profile("shortlived"))
         .await?;
-    let mut server = None;
+    let mut server = ChallengeGuard::default();
     {
         let mut auths = order.authorizations();
         if let Some(result) = auths.next().await {
@@ -74,40 +137,60 @@ pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
                         .challenge(challenge)
                         .context("IP challenge unavailable")?;
                     let key = ch.key_authorization();
-                    let handle = if tls {
-                        let mut params = rcgen::CertificateParams::new(vec![ip.to_string()])?;
-                        params
-                            .custom_extensions
-                            .push(rcgen::CustomExtension::new_acme_identifier(
-                                key.digest().as_ref(),
-                            ));
-                        let key = rcgen::KeyPair::generate()?;
-                        let cert = params.self_signed(&key)?;
-                        let provider = axum_server::tls_rustls::RustlsConfig::from_pem(
-                            cert.pem().into_bytes(),
-                            key.serialize_pem().into_bytes(),
-                        )
-                        .await?;
-                        let mut config = provider.get_inner().as_ref().clone();
-                        config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
-                        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-                        tokio::spawn(async move {
-                            while let Ok((sock, _)) = listener.accept().await {
-                                let _ =
-                                    tokio::time::timeout(Duration::from_secs(3), tls.accept(sock))
-                                        .await;
-                            }
-                        })
+                    if let Some(listener) = listener {
+                        let handle = if tls {
+                            let mut params = rcgen::CertificateParams::new(vec![ip.to_string()])?;
+                            params.custom_extensions.push(
+                                rcgen::CustomExtension::new_acme_identifier(key.digest().as_ref()),
+                            );
+                            let key = rcgen::KeyPair::generate()?;
+                            let cert = params.self_signed(&key)?;
+                            let provider = rustls::crypto::CryptoProvider::get_default()
+                                .cloned()
+                                .context("TLS provider unavailable")?;
+                            let der =
+                                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+                            let signer = provider.key_provider.load_private_key(der.into())?;
+                            let pair =
+                                rustls::sign::CertifiedKey::new(vec![cert.der().clone()], signer);
+                            let mut config = rustls::ServerConfig::builder_with_provider(provider)
+                                .with_safe_default_protocol_versions()?
+                                .with_no_client_auth()
+                                .with_cert_resolver(Arc::new(ChallengeCert(Arc::new(pair))));
+                            config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+                            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+                            tokio::spawn(async move {
+                                while let Ok((sock, _)) = listener.accept().await {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        tls.accept(sock),
+                                    )
+                                    .await;
+                                }
+                            })
+                        } else {
+                            let token = format!("/.well-known/acme-challenge/{}", ch.token);
+                            let answer = key.as_str().to_string();
+                            let router = axum::Router::new()
+                                .route(&token, axum::routing::get(move || async move { answer }));
+                            tokio::spawn(async move {
+                                let _ = axum::serve(listener, router).await;
+                            })
+                        };
+                        server.task = Some(handle);
                     } else {
-                        let token = format!("/.well-known/acme-challenge/{}", ch.token);
-                        let answer = key.as_str().to_string();
-                        let router = axum::Router::new()
-                            .route(&token, axum::routing::get(move || async move { answer }));
-                        tokio::spawn(async move {
-                            let _ = axum::serve(listener, router).await;
-                        })
-                    };
-                    server = Some(handle);
+                        ensure!(
+                            !ch.token.is_empty()
+                                && ch
+                                    .token
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                            "Invalid ACME challenge name"
+                        );
+                        let path = service.webroot.context("ACME webroot")?.join(&ch.token);
+                        write_atomic(&path, key.as_str(), 0o644)?;
+                        server.file = Some(path);
+                    }
                     ch.set_ready().await?;
                 }
                 _ => bail!("ACME authorization rejected"),
@@ -115,9 +198,7 @@ pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
         }
     }
     let status = order.poll_ready(&RetryPolicy::default()).await?;
-    if let Some(handle) = server {
-        handle.abort()
-    }
+    drop(server);
     ensure!(status == OrderStatus::Ready, "ACME verification failed");
     let private = order.finalize().await?;
     let chain = order.poll_certificate(&RetryPolicy::default()).await?;
@@ -131,3 +212,6 @@ pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
     write_atomic(&dir.join("ip"), ip.to_string(), 0o600)?;
     Ok(())
 }
+#[cfg(test)]
+#[path = "../tests/cases/acme.rs"]
+mod scenarios;
