@@ -81,7 +81,7 @@ async fn system_units() -> Result<Vec<Service>> {
             description: description.into(),
             state: unit["sub"].as_str().unwrap_or(state).into(),
             stack: String::new(),
-            running: state == "active",
+            running: state == "active" && unit["sub"] != "exited",
             managed_by: None,
             policy: Policy::default(),
             group,
@@ -152,10 +152,11 @@ impl Node {
                 unit.policy.monitor = true;
                 unit.policy.restart = false;
             }
-            if unit.policy.monitor && unit.running {
+            if unit.running {
                 targets.push(Target {
                     id: unit.id.clone(),
                     path: unit.group.clone(),
+                    record: unit.policy.monitor,
                 });
             }
         }
@@ -246,6 +247,9 @@ impl Node {
             self.broker
                 .run(Task::Restart { target: id.clone() })
                 .await?;
+            crate::trace::Trace::reason(
+                "Для службы разрешён перезапуск. Исполнитель подтвердил команду владельца",
+            );
             self.db
                 .record(
                     "service",
@@ -272,12 +276,26 @@ impl Node {
             if let Some(monitor) = data["monitor"].as_bool() {
                 policy.monitor = monitor;
             }
+            let details = format!(
+                "Запись истории {}. Перезапуск из панели {}",
+                if policy.monitor {
+                    "включена"
+                } else {
+                    "выключена"
+                },
+                if policy.restart {
+                    "разрешён"
+                } else {
+                    "запрещён"
+                }
+            );
             if policy.monitor || policy.restart {
                 policies.insert(id.clone(), policy);
             } else {
                 policies.remove(&id);
             }
             self.db.save("monitored", &policies).await?;
+            crate::trace::Trace::reason(&details);
             self.db
                 .record(
                     "service",
@@ -290,7 +308,8 @@ impl Node {
         Ok(json!({"ok":true}))
     }
     pub async fn security(&self) -> Result<Value> {
-        let mut items = self.db.events(Some("security".into()), 100).await?;
+        let mut items = self.db.events(None, 200).await?;
+        items.retain(|e| e["kind"] == "security" || e["kind"] == "error" || e["actor"].is_string());
         let mut available = false;
         if let Ok(Value::Array(mut logs)) = self.broker.run(Task::Security).await {
             available = true;

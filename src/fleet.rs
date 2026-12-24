@@ -136,6 +136,7 @@ struct Link {
     id: AtomicU64,
     replies: Mutex<PendingCalls>,
     last: watch::Sender<Arc<Snapshot>>,
+    services: watch::Sender<()>,
     stop: watch::Sender<bool>,
     logs: std::sync::Mutex<HashMap<u64, mpsc::Sender<Arc<LogFrame>>>>,
     version: String,
@@ -284,7 +285,18 @@ impl Fleet {
             Self::allowed(op, d.control, d.updates),
             "Агент в режиме наблюдения"
         );
-        self.link(id).await?.request(op, data).await
+        let link = self.link(id).await?;
+        if Node::read_only(op) {
+            return link.request(op, data).await;
+        }
+        let mut payload = data.clone();
+        if let Some(fields) = payload.as_object_mut() {
+            fields.insert(
+                "_arivo_request".into(),
+                json!(crate::trace::Trace::current()),
+            );
+        }
+        link.request(op, &payload).await
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
         if op == "system-update" {
@@ -292,15 +304,24 @@ impl Fleet {
         }
         control || Node::read_only(op)
     }
-    pub async fn subscribe(&self, id: &str) -> Result<watch::Receiver<Arc<Snapshot>>> {
+    pub async fn subscribe(&self, id: &str, services: bool) -> Result<crate::metrics::Feed> {
         self.device(id).await?;
         let link = self.link(id).await?;
         let rx = link.last.subscribe();
-        link.send(0, "live", vec![])?;
-        Ok(rx)
+        let interest = services.then(|| link.services.subscribe());
+        link.send(
+            0,
+            "live",
+            vec![u8::from(link.services.receiver_count() > 0)],
+        )?;
+        Ok((rx, interest))
     }
     pub async fn log(&self, id: &str, target: &str) -> Result<RemoteLog> {
-        self.device(id).await?;
+        let device = self.device(id).await?;
+        ensure!(
+            target != "server:journal" || device.control,
+            "Для общего журнала требуется разрешение на управление сервером"
+        );
         let link = self.link(id).await?;
         let sub = link.next_id();
         let (tx, rx) = mpsc::channel(8);
@@ -540,6 +561,7 @@ impl Service for Fleet {
             id: AtomicU64::new(1),
             replies: Default::default(),
             last: watch::channel(Arc::new(Snapshot::default())).0,
+            services: watch::channel(()).0,
             stop,
             logs: Default::default(),
             version,
@@ -560,7 +582,7 @@ impl Service for Fleet {
                     _=stop_rx.changed()=>break,
                     _=heartbeat.tick()=>{
                         if seen.elapsed().as_secs()>TIMEOUT{break}
-                        if link.last.receiver_count()>0&&link.send(0,"live",vec![]).is_err(){break}
+                        if link.last.receiver_count()>0&&link.send(0,"live",vec![u8::from(link.services.receiver_count()>0)]).is_err(){break}
                     }
                     msg=incoming.message()=>{
                         let Ok(Some(frame))=msg else{break};
@@ -768,7 +790,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     if node.home.as_path() == Path::new("/var/lib/arivo") {
         write_atomic(Path::new("/run/arivo/connected"), now().to_string(), 0o600)?;
     }
-    let mut live = None;
+    let mut live: Option<crate::metrics::Feed> = None;
     let mut expires = 0;
     let mut next = tokio::time::Instant::now();
     let mut tasks = ReaderTasks(HashMap::new());
@@ -795,7 +817,11 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                 }
                 if f.kind=="live"{
                     expires=now()+14;
-                    if live.is_none(){live=Some(node.metrics.subscribe());next=tokio::time::Instant::now();}
+                    let all = f.payload.first()==Some(&1);
+                    if live.as_ref().is_none_or(|(_,interest)|interest.is_some()!=all) {
+                        live=Some(node.metrics.subscribe(all));
+                        next=tokio::time::Instant::now();
+                    }
                     continue
                 }
                 if f.kind=="stop-log"{if let Some(task)=readers.remove(&id){task.abort()}continue}
@@ -804,9 +830,14 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     readers.retain(|_,r|!r.is_finished());
                     let source=node.clone();let channel=tx.clone();
                     if readers.len()>=12{continue}
+                    let control = cfg.control;
                     readers.insert(id,tokio::spawn(async move{
                         let sub=async{
-                            source.service(&target).await?;
+                            if target=="server:journal" {
+                                ensure!(control,"Агент в режиме наблюдения");
+                            } else {
+                                source.service(&target).await?;
+                            }
                             source.logs.subscribe(&source.broker,&target).await
                         }.await;
                         if let Ok(mut reader)=sub{
@@ -829,7 +860,11 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                 tokio::spawn(async move{
                     let _permit=permit;
                     let result=match serde_json::from_slice::<Value>(&f.payload){
-                        Ok(data)=>node.call(&f.kind,data).await,
+                        Ok(mut data)=>{
+                            let trace=data.as_object_mut().and_then(|o|o.remove("_arivo_request"))
+                              .and_then(|s|serde_json::from_value::<crate::trace::Trace>(s).ok()).unwrap_or_default();
+                            trace.scope(node.call(&f.kind,data)).await
+                        },
                         Err(e)=>Err(e.into()),
                     };
                     let (kind,payload)=match result{
@@ -883,7 +918,8 @@ mod tests {
         }
         assert_eq!(fleet.call(&id, "overview", &json!({})).await?["ts"], 77);
         assert!(fleet.call(&id, "deploy", &json!({})).await.is_err());
-        let mut feed = fleet.subscribe(&id).await?;
+        assert!(fleet.log(&id, "server:journal").await.is_err());
+        let (mut feed, _interest) = fleet.subscribe(&id, true).await?;
         tokio::time::timeout(Duration::from_secs(3), feed.wait_for(|snap| snap.ts == 77)).await??;
         fleet.manage("revoke", json!({"id":id})).await?;
         assert!(fleet.call(&id, "overview", &json!({})).await.is_err());

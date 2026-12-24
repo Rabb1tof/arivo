@@ -40,8 +40,9 @@ pub async fn router(
     external: Option<String>,
     tls: bool,
     internal: Option<u16>,
+    lan: Option<crate::lan::Info>,
 ) -> Result<Router> {
-    let access = crate::access::Access::new(&node, listen, external, tls, internal).await?;
+    let access = crate::access::Access::new(&node, listen, external, tls, internal, lan).await?;
     let notify = crate::notify::Notifications::default();
     let fleet = crate::fleet::Fleet::new(node.db.clone());
     tokio::spawn(notify.clone().run(node.clone(), fleet.clone()));
@@ -69,6 +70,8 @@ pub async fn router(
             post(webhook).layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route("/healthz", get(|| async { "ok" }))
+        .route("/lan.txt", get(lan_info))
+        .route("/lan.crt", get(lan_cert))
         .route("/api/v1/auth/{action}", post(auth_handler))
         .route("/api/v1/nodes/{node}/{action}", post(call))
         .route("/api/v1/nodes/{node}/stream", get(stream))
@@ -78,6 +81,32 @@ pub async fn router(
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), secure))
         .with_state(state))
+}
+async fn lan_info(State(s): State<Web>) -> String {
+    if let Some(info) = &s.access.lan
+        && s.access
+            .permits(&info.address.to_string(), true, Some(info.address.ip()))
+    {
+        info.links()
+    } else {
+        "Вход по IP локальной сети выключен.\n".into()
+    }
+}
+async fn lan_cert(State(s): State<Web>) -> Response {
+    match &s.access.lan {
+        Some(info) => (
+            [
+                (header::CONTENT_TYPE, "application/x-pem-file"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=arivo-lan.crt",
+                ),
+            ],
+            info.certificate.clone(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 fn origin(s: &Web, h: &HeaderMap) -> Option<String> {
     let host = h.get(header::HOST)?.to_str().ok()?;
@@ -95,7 +124,24 @@ fn origin(s: &Web, h: &HeaderMap) -> Option<String> {
     }
     Some(origin)
 }
-async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
+// HTTP/2 clients usually send :authority without a Host header. Resolve the
+// authority once for the access check and every subsequent session check.
+fn normalize_host(req: &mut Request) -> Option<String> {
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let host = hosts.next().map(|h| h.to_str()).transpose().ok()?;
+    if hosts.next().is_some() {
+        return None;
+    }
+    let authority = req.uri().authority().map(|v| v.as_str());
+    let name = match (host, authority) {
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => return None,
+        (Some(v), _) | (_, Some(v)) => v.to_ascii_lowercase(),
+        _ => return None,
+    };
+    req.headers_mut().insert(header::HOST, name.parse().ok()?);
+    Some(name)
+}
+async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response {
     let Ok(_permit) = s.connections.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -104,12 +150,9 @@ async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|e| e.0.ip());
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+    let Some(host) = normalize_host(&mut req) else {
+        return error(StatusCode::FORBIDDEN, "Неверный адрес запроса");
+    };
     if req.uri().path() != "/healthz"
         && !s
             .access
@@ -117,13 +160,28 @@ async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
     {
         return error(StatusCode::FORBIDDEN, "Вход по этому адресу отключён");
     }
+    if matches!(req.uri().path(), "/lan.txt" | "/lan.crt")
+        && (!peer.is_some_and(|p| p.is_loopback())
+            || req.extensions().get::<TlsListener>().is_some()
+            || !s.access.local_port.is_some_and(|p| {
+                host == format!("127.0.0.1:{p}") || host == format!("localhost:{p}")
+            }))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if api
         && (origin(&s, req.headers()).is_none()
             || req.headers().get("x-arivo").and_then(|v| v.to_str().ok()) != Some("1"))
     {
         return error(StatusCode::FORBIDDEN, "Недопустимый источник запроса");
     }
-    let mut res = next.run(req).await;
+    let agent = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let trace = crate::trace::Trace::from_peer(peer, agent);
+    let mut res = trace.scope(next.run(req)).await;
     let h = res.headers_mut();
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
     h.insert("x-frame-options", "DENY".parse().unwrap());
@@ -194,7 +252,28 @@ async fn grant(s: &Web, h: &HeaderMap) -> Option<Grant> {
         .to_str()
         .ok()?
         .strip_prefix("Bearer ")?;
-    s.auth.check(token, &origin(s, h)?).await
+    let cookies = h
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let grant = s.auth.check(token, &origin(s, h)?, &cookies).await?;
+    crate::trace::Trace::user(&grant.owner);
+    Some(grant)
+}
+fn session_cookie(response: &mut Response, token: &str, value: &str, origin: &str) {
+    let secure = if origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let age = if value.is_empty() { "; Max-Age=0" } else { "" };
+    let name = Auth::cookie_name(token);
+    let cookie = format!("{name}={value}; HttpOnly; SameSite=Strict; Path=/api/v1/{secure}{age}");
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, cookie.parse().expect("ASCII cookie"));
 }
 async fn auth_handler(
     State(s): State<Web>,
@@ -205,16 +284,55 @@ async fn auth_handler(
     let Some(origin) = origin(&s, &h) else {
         return unauthorized();
     };
-    if action == "status" {
-        return json_result(s.auth.status(&origin).await);
-    }
     let g = grant(&s, &h).await;
+    if action == "status" {
+        return json_result(s.auth.status(&origin).await.map(|mut info| {
+            if let Some(g) = g {
+                info["session"] = json!({"owner":g.owner,"expires":g.expires});
+            }
+            info
+        }));
+    }
+    let browser = h.get("x-arivo-browser").is_some_and(|v| v == "1");
     if action == "logout" {
         let Some(g) = g else { return unauthorized() };
         s.auth.logout(&g, data["all"] == true).await;
-        return Json(json!({"ok":true})).into_response();
+        let _ = s
+            .node
+            .db
+            .audit(
+                "security",
+                if data["all"] == true {
+                    "Выход на всех устройствах"
+                } else {
+                    "Выход из панели"
+                },
+            )
+            .await;
+        let mut response = Json(json!({"ok":true})).into_response();
+        if browser
+            && let Some(token) = h
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+        {
+            session_cookie(&mut response, token, "", &origin);
+        }
+        return response;
     }
-    json_result(s.auth.handle(&action, &origin, &data, g).await)
+    let result = s.auth.handle(&action, &origin, &data, g).await;
+    if browser
+        && let Ok(info) = &result
+        && let Some(token) = info["token"].as_str()
+    {
+        let Ok(value) = s.auth.bind_browser(token).await else {
+            return unauthorized();
+        };
+        let mut response = Json(info).into_response();
+        session_cookie(&mut response, token, &value, &origin);
+        return response;
+    }
+    json_result(result)
 }
 async fn call(
     State(s): State<Web>,
@@ -307,23 +425,30 @@ async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result
         _ => anyhow::bail!("Неизвестный раздел"),
     }
 }
-async fn stream(State(s): State<Web>, Path(node): Path<String>, h: HeaderMap) -> Response {
+async fn stream(
+    State(s): State<Web>,
+    Path(node): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
     let Ok(permit) = s.streams.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let mut rx = if node == "local" {
-        s.node.metrics.subscribe()
+    let all = query.get("services").is_some_and(|v| v == "1");
+    let (mut rx, service_interest) = if node == "local" {
+        s.node.metrics.subscribe(all)
     } else {
-        match s.fleet.subscribe(&node).await {
+        match s.fleet.subscribe(&node, all).await {
             Ok(rx) => rx,
             Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
         }
     };
     let output = async_stream::stream! {
         let _hold=permit;
+        let _visible=service_interest;
         loop {
             let item=rx.borrow_and_update().clone();
             if item.ts>0{
@@ -363,7 +488,7 @@ async fn logs(
         }
     }
     let source = if node == "local" {
-        if s.node.service(&target).await.is_err() {
+        if target != "server:journal" && s.node.service(&target).await.is_err() {
             return error(StatusCode::NOT_FOUND, "Источник недоступен");
         }
         s.node
@@ -408,5 +533,38 @@ async fn webhook(
     match result {
         Ok(v) => Json(v).into_response(),
         Err(_) => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn http2_authority_is_canonical_but_ambiguous_hosts_are_rejected() -> Result<()> {
+        let mut h2 = axum::http::Request::builder()
+            .uri("https://192.168.10.8:8731/api/v1/auth/status")
+            .version(axum::http::Version::HTTP_2)
+            .body(Body::empty())?;
+        assert_eq!(
+            normalize_host(&mut h2).as_deref(),
+            Some("192.168.10.8:8731")
+        );
+        assert_eq!(h2.headers()[header::HOST], "192.168.10.8:8731");
+        h2.headers_mut()
+            .insert(header::HOST, "other.example.test".parse()?);
+        assert!(normalize_host(&mut h2).is_none());
+        let mut legacy = axum::http::Request::builder()
+            .uri("/")
+            .header(header::HOST, "LOCALHOST:8731")
+            .body(Body::empty())?;
+        assert_eq!(
+            normalize_host(&mut legacy).as_deref(),
+            Some("localhost:8731")
+        );
+        legacy
+            .headers_mut()
+            .append(header::HOST, "localhost:8731".parse()?);
+        assert!(normalize_host(&mut legacy).is_none());
+        Ok(())
     }
 }

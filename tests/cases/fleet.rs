@@ -41,7 +41,10 @@ impl Machine {
                 stream.read_exact(&mut buf).await.unwrap();
                 let call: Task = serde_json::from_slice(&buf).unwrap();
                 if let Task::Logs { target } = &call {
-                    assert_eq!(target, "systemd:weather.service");
+                    assert!(matches!(
+                        target.as_str(),
+                        "systemd:weather.service" | "server:journal"
+                    ));
                     let ready = br#"{"data":true}"#;
                     stream.write_u32(ready.len() as u32).await.unwrap();
                     stream.write_all(ready).await.unwrap();
@@ -304,6 +307,13 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
     assert!(end.end);
     drop(reader);
     assert!(link.logs.lock().unwrap().is_empty());
+    let mut journal = c.fleet.log(&agent.id, "server:journal").await?;
+    let record = tokio::time::timeout(Duration::from_secs(5), journal.next())
+        .await?
+        .unwrap();
+    assert_eq!(record.text, "INFO запись удалённой службы\n");
+    drop(journal);
+    assert!(link.logs.lock().unwrap().is_empty());
     let mut absent = c.fleet.log(&agent.id, "systemd:missing.service").await?;
     let result = tokio::time::timeout(Duration::from_secs(5), absent.next())
         .await?
@@ -311,6 +321,35 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
     assert!(result.end && result.text.is_empty());
     drop(absent);
     assert!(link.logs.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_actions_record_the_authenticated_panel_peer_and_resist_client_spoofing()
+-> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let agent = &c.first;
+    let trace = crate::trace::Trace::from_peer(Some("192.0.2.77".parse()?), "Firefox/120");
+    let payload = json!({"request_id":uuid::Uuid::new_v4().to_string(),"minutes":5,
+        "_arivo_request":{"ip":"198.51.100.1","login":"fake"}});
+    trace
+        .scope(async {
+            crate::trace::Trace::user("operator");
+            c.fleet.call(&agent.id, "save-storage", &payload).await
+        })
+        .await?;
+    let event = agent
+        .machine
+        .node
+        .db
+        .events(Some("service".into()), 1)
+        .await?
+        .remove(0);
+    assert_eq!(event["ip"], "192.0.2.77");
+    assert_eq!(event["login"], "operator");
+    assert_eq!(event["client"], "Firefox");
+    assert_eq!(event["outcome"], "done");
+    assert!(!event.to_string().contains("fake"));
     Ok(())
 }
 

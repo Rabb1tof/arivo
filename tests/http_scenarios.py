@@ -255,6 +255,114 @@ class AccessTests(unittest.TestCase):
         other.node("overview", expected=401)
 
 
+class LoginMethods(unittest.TestCase):
+    def test_audit_shows_real_peer_attempted_login_and_reason_without_secrets(self):
+        with serve() as (owner,code,cli):
+            enrollment=owner.send('auth/begin',{'name':'owner','code':code})
+            secret=enrollment['secret']
+            password=uuid.uuid4().hex
+            owner.token=owner.send('auth/activate',{'ticket':enrollment['ticket'],'password':password,
+                                                   'otp':code_for(secret,-1)})['token']
+            req={'name':'unknown-login','password':'restricted-fixture-do-not-log','otp':'010101'}
+            owner.send('auth/login',req,400,**{'User-Agent':'Firefox/123 custom-data','X-Forwarded-For':'203.0.113.72'})
+            events=owner.node('events')
+            self.assertEqual(events[0]['login'],'unknown-login')
+            self.assertEqual(events[0]['ip'],'127.0.0.1')
+            self.assertEqual(events[0]['client'],'Firefox')
+            self.assertEqual(events[0]['outcome'],'failed')
+            self.assertIn('логин',events[0]['reason'])
+            self.assertEqual(events[1]['login'],'owner')
+            self.assertEqual(events[1]['outcome'],'done')
+            self.assertEqual(events[1]['method'],'Пароль и 2FA')
+            owner.send('auth/login',req | {'name':'owner','otp':'invalid-otp-fixture'},400)
+            data=owner.node('security')
+            self.assertIn('2FA',data['items'][0]['reason'])
+            owner.send('auth/login',req | {'name':'owner','otp':code_for(secret)},400)
+            login=owner.node('events')[0]
+            self.assertIn('Пароль',login['reason'])
+            summary=owner.node('security-summary')
+            self.assertEqual(summary['accepted'],1)
+            self.assertEqual(summary['denied'],3)
+            owner.node('save-storage',operation(minutes=5))
+            rules=owner.node('cleanup-policy')['policy']
+            owner.node('save-cleanup',operation(policy=rules|{'mode':'report'}))
+            events=owner.node('events')
+            self.assertEqual(events[0]['login'],'owner')
+            self.assertEqual(events[0]['ip'],'127.0.0.1')
+            self.assertIn('только отчёт',events[0]['message'])
+            for value in (req['password'],password,secret,'invalid-otp-fixture',code,'custom-data','203.0.113.72'):
+                self.assertNotIn(value,json.dumps(events))
+
+    def test_password_only_requires_explicit_choice_and_keeps_recovery_secure(self):
+        with serve() as (owner, code, cli):
+            s = owner.send('auth/begin', {'code':code, 'name':'admin'})
+            password = uuid.uuid4().hex
+            payload = {'ticket':s['ticket'], 'password':password}
+            owner.send('auth/activate', payload, 400)
+            owner.send('auth/activate', payload | {'method':'unknown'}, 400)
+            owner.send('auth/activate', payload | {'method':'password','password':'short'}, 400)
+            owner.send('auth/activate', payload | {'method':'password','otp':'000000'}, 400)
+            owner.token = owner.send('auth/activate',payload | {'method':'password'})['token']
+            self.assertTrue(owner.node('overview')['ts'])
+            state=owner.send('auth/status')
+            self.assertTrue(state['password'])
+            self.assertFalse(state['totp'] or state['has_key'])
+            owner.send('auth/logout')
+            owner.token=None
+            owner.send('auth/login', {'name':'admin','password':'wrong'},400)
+            owner.token=owner.send('auth/login', {'name':'admin','password':password})['token']
+            self.assertTrue(owner.node('overview')['ts'])
+            recovery=subprocess.check_output(cli + ['setup-code','--recover'],text=True).strip()
+            other=Panel(owner.base)
+            new_password,_=other.enroll(recovery)
+            self.assertTrue(other.send("auth/status")["totp"])
+            owner.node('overview',expected=401)
+            owner.send('auth/login',{'name':'owner','password':new_password,'method':'password'},400)
+
+    def test_tab_header_and_httponly_cookie_are_both_required_independent_of_other_ports(self):
+        with serve() as (p,code,_):
+            s=p.send('auth/begin',{'name':'owner','code':code})
+            body=json.dumps({'ticket':s['ticket'],'method':'password','password':uuid.uuid4().hex}).encode()
+            with raw(p,'/api/v1/auth/activate',body,{'X-Arivo-Browser':'1'}) as r:
+                self.assertEqual(r.status,200)
+                cookie=r.getheader('Set-Cookie')
+                self.assertIn("HttpOnly",cookie)
+                self.assertIn("SameSite=Strict",cookie)
+                self.assertIn("Path=/api/v1/",cookie)
+                p.token=json.load(r)['token']
+            self.assertNotIn(p.token,cookie)
+            headers={'Cookie':cookie.split(';')[0]}
+            self.assertEqual(p.node('overview',expected=401)['error'],'Требуется вход')
+            with raw(p,'/api/v1/nodes/local/overview',b'{}',headers,session=False) as r:
+                self.assertEqual(r.status,401)
+            p.node('overview',expected=401,Cookie=headers['Cookie']+'modified')
+            self.assertEqual(p.send('auth/status',**headers)['session']['owner'],'owner')
+            other=Panel(p.base.replace('127.0.0.1','localhost'))
+            other.token=p.token
+            self.assertNotIn('session',other.send('auth/status',**headers))
+            self.assertTrue(p.node('overview', **headers)['ts'])
+            with raw(p,'/api/v1/auth/logout',b'{}',{'X-Arivo-Browser':'1', **headers}) as r:
+                self.assertIn("Max-Age=0",r.getheader('Set-Cookie'))
+            p.node('overview',expected=401,**headers)
+
+    def test_daily_summary_cannot_outlive_the_last_connected_destination(self):
+        with serve() as (p,code,_):
+            p.enroll(code)
+            p.send('panel/rules-set',{'rules':{'daily':True}},400)
+            p.send('panel/rules-set',{'rules':{'daily':True,'routes':{'summary':['webhook']}}},400)
+            p.send('panel/channel-set',{'channel':'webhook','config':{'enabled':True,'secret':'https://example.invalid/test-only'}})
+            p.send('panel/rules-set',{'rules':{'daily':True,'routes':{'summary':[]}}},400)
+            for node in ['local','second']:
+                p.send('panel/rules-set',{'node':node,'rules':{'daily':True,'routes':{'summary':['webhook']},
+                    'hour': (time.gmtime().tm_hour+5)%24}})
+                self.assertTrue(p.send('panel/channels',{'node':node})['rules']['daily'])
+            p.send('panel/channel-set',{'channel':'webhook','config':{'enabled':False}})
+            for node in ['local','second']:
+                rules=p.send('panel/channels',{'node':node})['rules']
+                self.assertFalse(rules['daily'])
+                self.assertEqual(rules['routes']['summary'],[])
+
+
 class OwnerLifecycle(unittest.TestCase):
     def test_recovery_revokes_other_devices_and_expires_old_credentials(self):
         with serve() as (owner, code, cli):

@@ -14,7 +14,11 @@
   display: none;
 }
 .railButton {
-  margin-left: -6px;
+  margin-left: auto;
+  flex: 0 0 34px;
+  min-height: 34px;
+  padding: 5px;
+  border-radius: 9px;
   color: var(--soft);
 }
 body:not(.slim) .railArrow {
@@ -43,9 +47,23 @@ body:not(.slim) .railArrow {
     padding: 0 12px;
     scrollbar-width: none;
   }
+  #side .brand {
+    padding-inline: 5px;
+    gap: 5px;
+  }
+  #side .brand .wordmark {
+    font-size: 1.48rem;
+  }
   .slim #side .brand {
-    padding: 0;
+    padding: 8px 0;
     justify-content: center;
+    flex-direction: column;
+    height: auto;
+    gap: 4px;
+  }
+  .slim #side .railButton {
+    margin-inline: auto;
+    width: 100%;
   }
   .slim #side .plainArivo,
   .slim #side .navCaption,
@@ -85,7 +103,9 @@ body:not(.slim) .railArrow {
     min-height: 36px;
   }
   .slim #side .brand {
-    height: 60px;
+    height: auto;
+    gap: 0;
+    padding-block: 4px;
   }
   .slim #side .navgroup {
     gap: 1px;

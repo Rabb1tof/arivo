@@ -376,7 +376,17 @@ impl Node {
                 policy.validate()?;
                 self.db.save("cleanup", &policy).await?;
                 self.db
-                    .audit("cleanup", format!("Расписание изменено · {}", policy.mode))
+                    .audit(
+                        "cleanup",
+                        format!(
+                            "Расписание очистки · {}",
+                            match policy.mode.as_str() {
+                                "auto" => "автоматическое удаление",
+                                "report" => "только отчёт",
+                                _ => "выключено",
+                            }
+                        ),
+                    )
                     .await?;
                 Ok(json!(true))
             }

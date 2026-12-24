@@ -11,7 +11,7 @@ import {
   help,
   toast,
 } from './components.js';
-import { auth, setSession } from './client.js';
+import { auth, setSession, signedIn, clearSession } from './client.js';
 let setup, status;
 
 function toBuffer(s) {
@@ -24,14 +24,23 @@ function b64(buffer) {
     .replaceAll('+', '-')
     .replace(/=+$/g, '');
 }
-async function credential({ publicKey }, create) {
+async function credential(options, create) {
+  // Binary conversion must not mutate the challenge kept for a second attempt.
+  const publicKey = structuredClone(options.publicKey);
   if (!window.PublicKeyCredential)
     throw Error('Для ключа доступа откройте Arivo через HTTPS или localhost.');
   publicKey.challenge = toBuffer(publicKey.challenge);
   if (publicKey.user) publicKey.user.id = toBuffer(publicKey.user.id);
   for (const entry of publicKey.allowCredentials || publicKey.excludeCredentials || [])
     entry.id = toBuffer(entry.id);
-  const c = await navigator.credentials[create ? 'create' : 'get']({ publicKey });
+  let c;
+  try {
+    c = await navigator.credentials[create ? 'create' : 'get']({ publicKey });
+  } catch (e) {
+    if (e.name === 'NotAllowedError' || e.name === 'AbortError')
+      throw Error('Вход с ключом отменён. Можно повторить попытку.');
+    throw e;
+  }
   if (!c) throw Error('Вход отменён');
   const response = {};
   for (const k of [
@@ -53,7 +62,7 @@ async function credential({ publicKey }, create) {
   };
 }
 function frame(title, body, step = 0) {
-  const steps = ['Владелец', 'Защита входа'];
+  const steps = ['Владелец', 'Способ входа'];
   return html`<section class="fr-box ${step ? '' : 'sign-in'}">
     <div class="fr-cover">
       <div class="fr-word"><img alt="" width="42" height="42" src="/panel.svg" /><b>Arivo</b></div>
@@ -109,6 +118,7 @@ function showCode() {
         'begin',
         html`
           ${loginField()}
+          ${location.hostname === '127.0.0.1' ? html`<small>Для входа с ключом доступа откройте <a href="http://localhost:${location.port}/">localhost:${location.port}</a> до ввода кода.</small>` : ''}
           ${field('code', 'Одноразовый код из SSH', '', { type: 'password', required: true, maxLength: 128, autocomplete: 'off' })}
           <div class="row soft">${icon('lock', 15)} Код действует 10 минут</div>
         `,
@@ -126,8 +136,19 @@ function chooseLogin() {
       html`
         ${status.handoff ? form('handoff', field('code', 'Код перехода на новый адрес', '', { type: 'password', required: true }), 'Подтвердить вход') : ''}
         ${status.has_key ? button('passkey-login', 'Войти с ключом доступа', { symbol: 'lock', kind: 'primary' }) : ''}
-        ${status.password ? form('login', html`${loginField()}${passwordField(false)}${otpField()}`, 'Войти') : ''}
-        ${status.activation ? button('recover', 'Восстановить вход по коду из SSH') : ''}
+        ${status.password ? form('login', html`${loginField()}${passwordField(false)}${status.totp ? otpField() : ''}`, 'Войти') : ''}
+        ${
+          status.activation
+            ? button('recover', 'Восстановить вход по коду из SSH')
+            : html`<details class="lost-key">
+                <summary>Потеряли ключ доступа или пароль?</summary>
+                <p>
+                  На сервере выполните <code>sudo arivo setup-code --recover</code>. Обновите
+                  страницу и выберите восстановление по коду из SSH. Завершение настройки заменит
+                  старые способы входа.
+                </p>
+              </details>`
+        }
         ${!status.handoff && !status.has_key && !status.password && !status.activation ? html`<p>Для этого адреса нет ключа. Откройте прежний адрес или запросите код восстановления через SSH.</p>` : ''}
       `,
     ),
@@ -142,6 +163,8 @@ export async function showLogin() {
   setup = null;
   try {
     status = await auth('status');
+    if (signedIn() && status.session) return finish(status.session);
+    if (signedIn()) clearSession(false);
     if (status.registered) chooseLogin();
     else if (status.activation) showCode();
     else
@@ -175,47 +198,97 @@ function finish(data) {
 }
 on('retry-auth', showLogin);
 on('recover', showCode);
-onForm('begin', async (data) => {
-  setup = await auth('begin', data);
+function methods() {
+  const passkeyReady = !!(setup.options && window.PublicKeyCredential);
+  const option = (action, id, symbol, title, description, disabled = false) =>
+    html`<button
+      type="button"
+      class="login-choice"
+      ${disabled ? 'disabled' : ''}
+      data-action="${action}"
+      data-id="${id}"
+    >
+      <span class="login-symbol">${icon(symbol, 21)}</span>
+      <span class="grow"><b>${title}</b><small>${description}</small></span>
+      <svg
+        aria-hidden="true"
+        width="17"
+        height="17"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.7"
+      >
+        <path d="m9 6 6 6-6 6" />
+      </svg>
+    </button>`;
   paint(
     '#view',
     frame(
-      'Защита входа',
+      'Выберите способ входа',
+      html`<div class="login-choices">
+        ${option('activate-key', 'passkey', 'lock', 'Ключ доступа · Passkey', passkeyReady ? 'Отпечаток, распознавание лица или PIN устройства' : setup.options ? 'Ваш браузер не поддерживает ключи доступа.' : 'Доступен на localhost или HTTPS-домене. На IP выберите пароль.', !passkeyReady)}
+        ${option('enroll-mode', 'totp', 'clock', 'Пароль и 2FA', 'Пароль и одноразовый код из приложения')}
+        ${option('enroll-mode', 'password', 'terminal', 'Только пароль', 'Вход по логину и паролю без второго фактора')}
+      </div>`,
+      2,
+    ),
+  );
+}
+on('auth-methods', methods);
+onForm('begin', async (data) => {
+  setup = await auth('begin', data);
+  methods();
+});
+on('enroll-mode', (method) => {
+  const second = method === 'totp';
+  paint(
+    '#view',
+    frame(
+      second ? 'Пароль и 2FA' : 'Только пароль',
       html`
-        ${setup.options && window.PublicKeyCredential ? button('activate-key', 'Настроить ключ доступа', { symbol: 'lock', kind: 'primary' }) : ''}
-        <details class="enroll" ${!setup.options || !window.PublicKeyCredential ? 'open' : ''}>
-          <summary>Пароль и второй фактор</summary>
-          ${form(
-            'activate',
-            html`
-              <div class="row wrap g16">
-                <img
-                  alt="QR-код для приложения-аутентификатора"
-                  src="data:image/svg+xml;base64,${setup.qr}"
-                  width="164"
-                  height="164"
-                />
-                <div class="grow">
-                  <p>Отсканируйте код в приложении-аутентификаторе.</p>
-                  <details class="mt">
-                    <summary>Ввести ключ вручную</summary>
-                    <code class="break">${setup.secret}</code>
-                  </details>
-                </div>
-              </div>
-              ${passwordField(true)}${otpField()}
-            `,
-            'Открыть панель',
-          )}
-        </details>
+        ${form(
+          'activate',
+          html`
+            ${
+              second
+                ? html`<div class="row wrap g16">
+                    <img
+                      alt="QR-код для приложения-аутентификатора"
+                      src="data:image/svg+xml;base64,${setup.qr}"
+                      width="152"
+                      height="152"
+                    />
+                    <div class="grow">
+                      <p>Отсканируйте QR-код в приложении-аутентификаторе.</p>
+                      <details class="enroll mt">
+                        <summary>Ввести ключ вручную</summary>
+                        <code class="break">${setup.secret}</code>
+                      </details>
+                    </div>
+                  </div>`
+                : html`<p class="soft">
+                    Второй фактор отключён. Используйте длинный уникальный пароль.
+                  </p>`
+            }
+            ${passwordField(true)}
+            ${second ? otpField() : field('repeat', 'Повторите пароль', '', { type: 'password', required: true, autocomplete: 'new-password', maxLength: 256 })}
+          `,
+          'Открыть панель',
+          method,
+        )}
+        <div>${button('auth-methods', 'Другой способ входа', { kind: 'ghost' })}</div>
       `,
       2,
     ),
   );
 });
-onForm('activate', async (data) =>
-  finish(await auth('activate', { ...data, ticket: setup.ticket })),
-);
+onForm('activate', async (data, _, method) => {
+  if (method === 'password' && data.repeat !== data.password) throw Error('Пароли не совпадают');
+  const payload = { method, password: data.password, ticket: setup.ticket };
+  if (method === 'totp') payload.otp = data.otp;
+  finish(await auth('activate', payload));
+});
 onForm('login', async (data) => finish(await auth('login', data)));
 on('activate-key', async () => {
   const key = await credential(setup.options, true);

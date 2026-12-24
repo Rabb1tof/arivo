@@ -13,6 +13,7 @@ port=$2
 address=$3
 role=$4
 internal_port=$5
+lan_host=${6:-}
 [ "$role" = panel ] || [ "$role" = agent ] || exit 1
 [ -f "$source_bin" ] || exit 1
 [ "$(df -Pk /var/lib | awk 'END{print $4}')" -ge 102400 ] || { echo 'Требуется 100 МиБ свободного места.' >&2; exit 1; }
@@ -36,6 +37,16 @@ if [ ! -e "$dest" ] || ! cmp -s "$source_bin" "$dest"; then
     mv -f "$dest.next" "$dest"
 fi
 system_units=/etc/systemd/system
+# A repeated bootstrap on the same release should not invalidate the user's
+# session or use up systemd's service start limit.
+previous_unit=''
+if [ "$role" = panel ] && [ -f /etc/arivo/panel.env ] && [ -f "$system_units/arivo.service" ]; then
+    pid=$(systemctl show arivo.service --property=MainPID --value 2>/dev/null || true)
+    if [ -n "$pid" ] && [ "/proc/$pid/exe" -ef "$dest" ] &&
+        "$dest" health --config /etc/arivo/panel.env 2>/dev/null; then
+        previous_unit=$(sha256sum "$system_units/arivo.service")
+    fi
+fi
 cat > "$system_units/arivo-broker.socket" <<'SOCKET'
 [Unit]
 Description=Arivo local operation socket
@@ -118,7 +129,9 @@ config=/etc/arivo/$role.env
 if [ ! -f "$config" ]; then
     if [ "$role" = panel ]; then
         printf 'ARIVO_LISTEN=127.0.0.1:%s\n' "$port" > "$config"
-        if [ -n "$address" ]; then
+        if [ -n "$lan_host" ]; then
+            printf 'ARIVO_LAN=%s\n' "$lan_host" >> "$config"
+        elif [ -n "$address" ]; then
             cat > "$system_units/arivo-cert.service" <<UNIT
 [Unit]
 Description=Renew Arivo IP certificate
@@ -174,7 +187,11 @@ if [ "$role" = agent ] && [ ! -s /var/lib/arivo/agent.json ]; then
     exit 0
 fi
 systemctl enable "$service.service"
-systemctl restart "$service.service"
+if [ -n "$previous_unit" ] && [ "$previous_unit" = "$(sha256sum "$system_units/$service.service")" ]; then
+    systemctl start "$service.service"
+else
+    systemctl restart "$service.service"
+fi
 if [ "$role" = agent ]; then echo "Агент запущен."; exit 0; fi
 port=$(sed -n 's/^ARIVO_LISTEN=.*://p' "$config")
 url=$(sed -n 's/^ARIVO_ORIGIN=//p' "$config")
@@ -193,8 +210,11 @@ else
     [ -n "$user" ] || user=root
     host=$(printf '%s' "${SSH_CONNECTION:-}" 2>/dev/null | awk '{print $3}' || true)
     [ -n "$host" ] || host=$(hostname -I | awk '{print $1}')
-    printf 'Выполните на вашем компьютере:\n  ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%s:127.0.0.1:%s %s@%s\n\n' "$port" "$port" "$user" "$host"
-    printf 'Панель          http://localhost:%s\n' "$port"
+    printf 'На этом компьютере      http://localhost:%s\n' "$port"
+    if grep -q '^ARIVO_LAN=' "$config"; then
+        curl -qfsS --noproxy '*' --max-time 4 "http://127.0.0.1:$port/lan.txt" || printf 'Проверьте доступ командой sudo arivo lan --status\n'
+    fi
+    printf '\nДля удалённого входа через SSH при необходимости:\n  ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%s:127.0.0.1:%s %s@%s\n\n' "$port" "$port" "$user" "$host"
 fi
 if code=$(runuser -u arivo -- "$dest" setup-code 2>/dev/null); then
     printf 'Код владельца   %s\nСрок действия   10 минут\n' "$code"

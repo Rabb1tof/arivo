@@ -30,7 +30,7 @@ pub fn candidate(ip: IpAddr) -> bool {
         }
     }
 }
-fn local_ip() -> Option<IpAddr> {
+pub(crate) fn local_ip() -> Option<IpAddr> {
     // UDP connect selects a source address without sending a datagram.
     let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     s.connect(("192.0.2.1", 443)).ok()?;
@@ -42,9 +42,20 @@ pub fn install(
     public_ip: Option<IpAddr>,
     agent: bool,
     accept_acme: bool,
+    lan_host: Option<Ipv4Addr>,
 ) -> Result<()> {
     ensure!(root(), "Для установки нужен sudo");
     ensure!(port >= 1024, "Укажите порт от 1024 до 65535");
+    let lan = if !local && !agent && public_ip.is_none() && crate::lan::private_address().is_some()
+    {
+        lan_host.map(|ip| ip.to_string()).unwrap_or("auto".into())
+    } else {
+        String::new()
+    };
+    ensure!(
+        lan_host.is_none_or(|ip| ip.is_private() && !lan.is_empty()),
+        "Для --lan-host нужны частные IPv4 хоста и Ubuntu"
+    );
     let ip = if !local && !agent {
         public_ip.or_else(local_ip).filter(|ip| candidate(*ip))
     } else {
@@ -92,6 +103,7 @@ pub fn install(
         .arg(ip.map(|i| i.to_string()).unwrap_or_default())
         .arg(if agent { "agent" } else { "panel" })
         .arg(internal.to_string())
+        .arg(lan)
         .status()?;
     ensure!(status.success(), "Не удалось завершить установку Arivo");
     Ok(())

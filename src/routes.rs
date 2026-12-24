@@ -219,7 +219,7 @@ fn listener_ports() -> Result<(u16, u16)> {
     );
     Ok((http, https))
 }
-fn owned_unit() -> bool {
+pub fn owned_unit() -> bool {
     fs::read_to_string(UNIT).is_ok_and(|s| s.starts_with("[Unit]\nDescription=Arivo managed"))
 }
 fn managed_listener() -> Result<bool> {
@@ -236,6 +236,49 @@ fn managed_listener() -> Result<bool> {
     }
     Ok(true)
 }
+/// Keep app-only proxy routes alive after the panel is gone. Preserve the
+/// existing listener configuration even if the CLI has no broker overrides.
+pub async fn preserve_apps(root: &Path) -> Result<bool> {
+    let mut routes = list(root)?;
+    routes.retain(|_, r| r.instance != "@panel");
+    if !routes.values().any(|r| !r.external && r.enabled) {
+        return Ok(false);
+    }
+    let path = Path::new(FILE);
+    let old = fs::read_to_string(path)?;
+    let (header, _) = old
+        .split_once("\n}\n")
+        .context("Не удалось проверить конфигурацию Caddy")?;
+    ensure!(
+        header.contains("admin unix//run/arivo-caddy/admin.sock"),
+        "Файл Caddy не принадлежит Arivo"
+    );
+    let rendered = render(&routes)?;
+    let (_, sites) = rendered
+        .split_once("\n}\n")
+        .context("Нет конфигурации сайтов")?;
+    let conf = format!("{header}\n}}\n{sites}");
+    if conf != old {
+        write_atomic(path, &conf, 0o644)?;
+        if let Err(e) = output(
+            program("/usr/bin/systemctl").args(["reload", "arivo-caddy.service"]),
+            25,
+            8192,
+        )
+        .await
+        {
+            write_atomic(path, old, 0o644)?;
+            return Err(e).context("Не удалось сохранить маршруты приложений");
+        }
+    }
+    write_atomic(
+        &root.join("routes.json"),
+        serde_json::to_vec(&routes)?,
+        0o600,
+    )?;
+    Ok(true)
+}
+
 async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if !all.values().any(|r| r.enabled && !r.external) {

@@ -2,17 +2,27 @@
 # The final call runs only after the shell has parsed the complete function.
 arivo_bootstrap() {
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    if [ "$operation" = uninstall ]; then
+        case "${1:-}" in
+          -h|--help)
+            printf '%s\n' 'Arivo · удаление' 'sh uninstall.sh [--dry-run] [--keep-apps] [--yes]'
+            return 0 ;;
+          ''|--dry-run|--keep-apps|--yes) ;;
+          *) printf 'Доступны --dry-run, --keep-apps и --yes.\n' >&2; return 2 ;;
+        esac
+    else
     case "${1:-}" in
         -h|--help)
             printf '%s\n' 'Arivo · Linux x86_64 / ARM64' \
-                'Панель: sh install.sh [panel] [--local] [--port 8731]' \
+                'Панель: sh install.sh [panel] [--local | --lan-host 192.168.1.10] [--port 8731]' \
                 'Агент:  sh install.sh agent'
             return 0 ;;
         panel) shift ;;
         agent|--agent) shift; set -- --agent "$@" ;;
-        ''|--local|--port|--port=*|--public-ip|--public-ip=*|--accept-acme) ;;
+        ''|--local|--lan-host|--lan-host=*|--port|--port=*|--public-ip|--public-ip=*|--accept-acme) ;;
         *) printf 'Неизвестный параметр. Используйте panel или agent.\n' >&2; return 2 ;;
     esac
+    fi
     [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] && [ -f /sys/fs/cgroup/cgroup.controllers ] || {
         printf 'Для Arivo нужен Linux с systemd и cgroup v2.\n' >&2; return 1
     }
@@ -25,9 +35,9 @@ arivo_bootstrap() {
     # Elevate once. The download directory and all verified files belong to root.
     if [ "$(id -u)" -ne 0 ]; then
         command -v sudo >/dev/null || { printf 'Запустите установку от root или установите sudo.\n' >&2; return 1; }
-        set -- sudo -- sh -s -- "$channel" "$payload" "$key" "$@"
+        set -- sudo -- sh -s -- "$channel" "$payload" "$key" "$operation" "$@"
     else
-        set -- sh -s -- "$channel" "$payload" "$key" "$@"
+        set -- sh -s -- "$channel" "$payload" "$key" "$operation" "$@"
     fi
     "$@" <<'ARIVO_INSTALL'
 set -eu
@@ -37,7 +47,8 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 channel=$1
 payload=$2
 key=$3
-shift 3
+operation=$4
+shift 4
 tmp=$(mktemp -d /tmp/arivo.XXXXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 arch=$(uname -m)
@@ -76,10 +87,11 @@ printf '%s  %s\n' "$sha" "$tmp/arivo" | sha256sum -c --status - || fail 'Кон�
 chmod 0700 "$tmp/arivo"
 printf 'Подпись и контрольные суммы проверены.\n'
 if ( : </dev/tty ) 2>/dev/null; then
-    "$tmp/arivo" install "$@" </dev/tty
+    "$tmp/arivo" "$operation" "$@" </dev/tty
 else
-    "$tmp/arivo" install "$@" </dev/null
+    "$tmp/arivo" "$operation" "$@" </dev/null
 fi
+[ "$operation" = install ] || exit 0
 install -m 0644 "$tmp/release.pub" /etc/arivo/release.pub
 printf '%s\n' "$channel" > "$tmp/channel"
 install -m 0600 "$tmp/channel" /etc/arivo/channel

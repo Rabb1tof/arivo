@@ -112,6 +112,7 @@ async fn summary_schedule_runs_once_per_server_across_restarts() -> Result<()> {
     let file = d.path().join("schedule.db");
     let r = Rules {
         daily: true,
+        routes: [("summary".to_owned(), vec!["mail".to_owned()])].into(),
         hour: 3,
         minute: 15,
         ..Default::default()

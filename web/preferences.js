@@ -17,19 +17,101 @@ import { state, panel, call, mutate, refresh } from './client.js';
 import { zoneForm } from './domains.js';
 
 const labels = {
-  local: 'Только через SSH',
+  local: 'Только localhost',
   private: 'Частная сеть',
   direct: 'Прямой HTTPS',
   domain: 'По домену',
 };
-export async function serverSettings(signal) {
+function localNetwork(addr, password) {
+  const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
+  const info = addr.lan;
+  if (!info) {
+    if (addr.tls && addr.direct && ['direct', 'private'].includes(addr.mode))
+      return html`<a href="${addr.direct}" target="_blank" rel="noopener noreferrer"
+        >${addr.direct}</a
+      >`;
+    return local && addr.managed && addr.mode === 'local'
+      ? html`<small
+          >Открыть доступ по частному IP можно на сервере командой
+          <code>sudo arivo lan</code>.</small
+        >`
+      : '';
+  }
+  if (addr.mode !== 'private')
+    return html`<small>Для входа по IP выберите «Частная сеть» с локального адреса панели.</small>`;
+  const link = (address) =>
+    html`<a href="https://${address}" target="_blank" rel="noopener noreferrer"
+      >https://${address}</a
+    >`;
+  return html`<section class="network-info col">
+    <strong>Вход по IP</strong>
+    <div>${info.wsl ? 'Ubuntu в WSL' : 'В локальной сети'} · ${link(info.address)}</div>
+    ${info.alias ? html`<div>Через проброс порта · ${link(info.alias)}</div>` : ''}
+    <small
+      >${password ? 'Используйте логин и пароль. Если включена 2FA, потребуется код.' : 'Настроен вход только по ключу. На IP ключ недоступен. Для входа по IP настройте пароль через восстановление доступа.'}</small
+    >
+    <details>
+      <summary>Сертификат HTTPS</summary>
+      <div class="col">
+        <small
+          >Перед входом сверьте SHA-256 с выводом <code>sudo arivo lan --status</code> на сервере.
+          При несовпадении не вводите пароль.</small
+        >
+        <code class="break">${info.fingerprint}</code>
+        ${local ? html`<a href="/lan.crt" download="arivo-lan.crt">Скачать открытый сертификат</a>` : ''}
+      </div>
+    </details>
+    ${info.wsl ? windowsNetwork(info, addr.local_port) : ''}
+  </section>`;
+}
+function windowsNetwork(info, port) {
+  const guest = info.address.split(':')[0];
+  const host = info.alias?.split(':')[0];
+  const commands = [
+    'netsh interface portproxy show v4tov4',
+    `netsh interface portproxy add v4tov4 listenaddress=${host} listenport=${port} connectaddress=${guest} connectport=${port}`,
+    `New-NetFirewallRule -Name Arivo-WSL-${port} -DisplayName Arivo-WSL-${port} -Profile Private -Direction Inbound -Action Allow -Protocol TCP -LocalAddress ${host} -LocalPort ${port} -RemoteAddress LocalSubnet`,
+    `netsh interface portproxy delete v4tov4 listenaddress=${host} listenport=${port}`,
+    `Remove-NetFirewallRule -Name Arivo-WSL-${port}`,
+  ];
+  return html`<details class="wsl-network">
+    <summary>Как открыть с телефона через Windows</summary>
+    <div class="col">
+      <small
+        >В режиме WSL с NAT нужен проброс на IP Windows в вашей частной сети. IP Ubuntu может
+        измениться после перезапуска WSL.</small
+      >
+      ${
+        !host
+          ? html`<small
+                >Найдите IPv4 Wi-Fi или Ethernet через <code>ipconfig</code>. В Ubuntu замените
+                пример на этот адрес и выполните команду. После перезапуска войдите снова. Здесь
+                появятся команды проброса.</small
+              >
+              <code class="break">sudo arivo lan --host 192.168.1.10</code>`
+          : html`<small
+                >В PowerShell от администратора проверьте, что адрес и порт свободны. Применяйте
+                только в доверенной частной сети.</small
+              >
+              ${commands.slice(0, 3).map((line) => html`<code class="break">${line}</code>`)}
+              <small>Чтобы отменить созданные правила на Windows, выполните</small>
+              ${commands.slice(3).map((line) => html`<code class="break">${line}</code>`)}`
+      }
+    </div>
+  </details>`;
+}
+export async function serverSettings(signal, password) {
   const [addr, storage] = await Promise.all([
     panel('access', {}, signal),
     call('storage', {}, signal),
   ]);
   const actions = html`<div class="actions">
     ${Object.entries(labels)
-      .filter(([id]) => id !== 'domain' && (id === 'local' ? addr.local_port : addr.tls))
+      .filter(
+        ([id]) =>
+          id !== 'domain' &&
+          (id === 'local' ? addr.local_port : addr.tls || (id === 'private' && addr.lan)),
+      )
       .map(([id, label]) =>
         button('access-mode', label, { id, kind: addr.mode === id ? 'selected' : '' }),
       )}
@@ -56,10 +138,10 @@ export async function serverSettings(signal) {
         ['Домен', addr.domain || '—'],
         ['Локальный вход', addr.local_port ? 'localhost:' + addr.local_port : '—'],
       ])}
-      ${actions}${pending}
+      ${actions}${pending}${localNetwork(addr, password)}
       ${addr.managed && addr.local_port ? form('access-stage', field('domain', 'Домен панели', addr.pending || addr.domain, { placeholder: 'panel.example.org', required: true }), 'Подготовить адрес') : ''} `,
       '',
-      'Локальный вход остаётся доступен через SSH. При смене домена зарегистрируйте новый ключ и подтвердите вход на новом адресе. Доступ агентов настраивается отдельно.',
+      'На этом компьютере вход доступен через localhost, удалённо можно использовать SSH-туннель. При смене домена зарегистрируйте новый ключ и подтвердите вход на новом адресе. Доступ агентов настраивается отдельно.',
     )}
     <div class="col">
       ${card(

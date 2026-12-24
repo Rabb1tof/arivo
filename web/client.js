@@ -1,8 +1,19 @@
-// Authentication is scoped to the current document. No token in URLs,
-// localStorage, analytics or cookies shared across ports.
+// A session needs both a tab-bound header and an independent HttpOnly cookie.
+// Neither alone grants access, including on another port of the same host.
+const sessionKey = 'arivo-session';
 let token = '';
+let initialNode = 'local';
+try {
+  const saved = JSON.parse(sessionStorage.getItem(sessionKey));
+  if (typeof saved?.tab === 'string' && saved.tab.length === 43) {
+    token = saved.tab;
+    if (typeof saved.node === 'string') initialNode = saved.node;
+  }
+} catch {
+  /* Storage may be disabled. Keep the session in memory. */
+}
 export const state = {
-  node: 'local',
+  node: initialNode,
   nodes: [],
   owner: '',
   snapshot: null,
@@ -15,39 +26,55 @@ export const state = {
   tab: '',
   online: true,
 };
+export function rememberNode() {
+  try {
+    if (token) sessionStorage.setItem(sessionKey, JSON.stringify({ tab: token, node: state.node }));
+    else sessionStorage.removeItem(sessionKey);
+  } catch {
+    /* In-memory mode. */
+  }
+}
 export function setSession(data) {
-  token = data.token;
+  if (data.token) token = data.token;
   state.owner = data.owner;
+  rememberNode();
 }
 export function signedIn() {
   return !!token;
 }
-export function clearSession() {
+export function clearSession(notify = true) {
   token = '';
   state.owner = '';
   state.nodes = [];
   state.snapshot = null;
   state.settings = {};
-  window.dispatchEvent(new Event('signed-out'));
+  state.node = 'local';
+  rememberNode();
+  if (notify) window.dispatchEvent(new Event('signed-out'));
 }
 function headers() {
-  return { 'X-Arivo': '1', ...(token ? { Authorization: 'Bearer ' + token } : {}) };
+  return {
+    'X-Arivo': '1',
+    'X-Arivo-Browser': '1',
+    ...(token ? { Authorization: 'Bearer ' + token } : {}),
+  };
 }
-async function check(res) {
+async function check(res, sentWith) {
   if (res.ok) return;
-  if (res.status === 401 && token) clearSession();
+  if (res.status === 401 && token && token === sentWith) clearSession();
   const data = await res.json().catch(() => ({}));
   throw new Error(data.error || 'Ошибка запроса · ' + res.status);
 }
 export async function request(path, data = {}, signal) {
+  const sentWith = token;
   const res = await fetch('/api/v1/' + path, {
     method: 'POST',
     headers: { ...headers(), 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
     signal,
-    credentials: 'omit',
+    credentials: 'same-origin',
   });
-  await check(res);
+  await check(res, sentWith);
   return res.json();
 }
 export const panel = (name, payload = {}, signal) => request('panel/' + name, payload, signal);
@@ -61,12 +88,13 @@ export function stream(resource, receive, disconnected) {
   const { signal } = abort;
   async function follow() {
     try {
+      const sentWith = token;
       const res = await fetch('/api/v1/nodes/' + encodeURIComponent(node) + '/' + resource, {
         headers: headers(),
         signal,
-        credentials: 'omit',
+        credentials: 'same-origin',
       });
-      await check(res);
+      await check(res, sentWith);
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = '';
       for (;;) {

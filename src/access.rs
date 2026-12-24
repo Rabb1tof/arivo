@@ -23,6 +23,7 @@ struct Policy {
 pub struct Access {
     primary: Arc<Vec<String>>,
     pub tls: bool,
+    pub lan: Option<crate::lan::Info>,
     pub local_port: Option<u16>,
     current: Arc<RwLock<Policy>>,
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -34,6 +35,7 @@ impl Access {
         external: Option<String>,
         tls: bool,
         internal: Option<u16>,
+        lan: Option<crate::lan::Info>,
     ) -> Result<Self> {
         let scheme = if tls { "https" } else { "http" };
         let mut origins = vec![];
@@ -63,15 +65,26 @@ impl Access {
             origins.push(format!("http://localhost:{port}"));
             origins.push(format!("http://127.0.0.1:{port}"));
         }
-        let policy = node
+        let mut policy = node
             .db
             .load::<Policy>("access")
             .await?
             .unwrap_or_else(|| Policy {
-                mode: if primary { "direct" } else { "local" }.into(),
+                mode: if lan.is_some() {
+                    "private"
+                } else if primary {
+                    "direct"
+                } else {
+                    "local"
+                }
+                .into(),
                 ..Policy::default()
             });
+        if policy.mode == "private" && !tls && lan.is_none() {
+            policy.mode = "local".into();
+        }
         Ok(Self {
+            lan,
             primary: Arc::new(origins),
             tls,
             local_port,
@@ -81,6 +94,9 @@ impl Access {
     }
     pub fn origin(&self, host: &str) -> Option<String> {
         let policy = self.current.read().ok()?;
+        if policy.mode == "private" && self.lan.as_ref().is_some_and(|lan| lan.matches(host)) {
+            return Some(format!("https://{host}"));
+        }
         if !host.is_empty() && (host == policy.pending || host == policy.domain) {
             return Some(format!("https://{host}"));
         }
@@ -97,6 +113,11 @@ impl Access {
             return false;
         };
         if tls_listener {
+            if let Some(lan) = &self.lan {
+                return p.mode == "private"
+                    && lan.matches(host)
+                    && matches!(peer,Some(IpAddr::V4(ip)) if ip.is_private());
+            }
             return match p.mode.as_str() {
                 "direct" => true,
                 "private" => peer.is_some_and(|ip| match ip {
@@ -131,7 +152,7 @@ impl Access {
         if op == "access" {
             return Ok(
                 json!({"mode":p.mode,"domain":p.domain,"pending":p.pending,"local_port":self.local_port,
-                "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled()}),
+                "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan}),
             );
         }
         let mut handoff = None;
@@ -175,7 +196,10 @@ impl Access {
             let mode = field(data, "mode");
             match mode {
                 "local" => ensure!(self.local_port.is_some(), "Локальный вход отключён"),
-                "private" => ensure!(self.tls, "Для частного адреса требуется настроенный TLS"),
+                "private" => ensure!(
+                    self.tls || self.lan.is_some(),
+                    "Для частного адреса требуется настроенный TLS"
+                ),
                 "direct" => ensure!(
                     self.primary.iter().any(|v| v.starts_with("https://")),
                     "Внешний HTTPS не настроен"
@@ -208,6 +232,18 @@ impl Access {
         }
         node.db.save("access", &p).await?;
         *self.current.write().unwrap() = p.clone();
+        crate::trace::Trace::reason(match op {
+            "access-stage" => {
+                "Владелец запросил новый адрес панели. До проверки работает прежний адрес"
+            }
+            "access-confirm" => "Владелец подтвердил вход на новом домене",
+            _ => match field(data, "mode") {
+                "cancel" => "Владелец отменил смену адреса панели",
+                "local" => "Владелец оставил локальный вход через SSH",
+                "private" => "Владелец ограничил доступ частной сетью",
+                _ => "Владелец разрешил прямой вход по HTTPS",
+            },
+        });
         node.db
             .audit("security", "Изменены настройки входа в панель")
             .await?;

@@ -28,6 +28,7 @@ import {
   segmented,
 } from './components.js';
 import { state, call, mutate, go, refresh, stream } from './client.js';
+import { eventList } from './audit.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 let inventory,
@@ -136,7 +137,7 @@ export async function services(signal) {
     filter,
   );
   const view = html`<section>
-    ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Все службы обнаруживаются автоматически. Откройте настройки нужного сервиса, чтобы включить его историю.')}
+    ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Пока вы смотрите список, панель показывает доступные счётчики всех запущенных служб. История сохраняется только для выбранных служб и проектов Arivo.')}
     <div class="spread wrap mb">
       ${controls}<input
         type="search"
@@ -150,6 +151,10 @@ export async function services(signal) {
     <div id="inventory-warning" class="offline mb" ${inventory.warning ? '' : 'hidden'}>
       ${inventory.warning}
     </div>
+    <small class="service-info"
+      >Текущая нагрузка отображается автоматически. Значок ${icon('monitor', 15)} отмечает службы с
+      записью истории.</small
+    >
     <div class="card svcTable" id="service-rows"></div>
   </section>`;
   return {
@@ -241,7 +246,7 @@ export async function workload(signal) {
   const svc = found(state.id);
   if (!svc) throw Error('Источник больше недоступен');
   const points = await call('history', { series: svc.id, range: state.range }, signal);
-  const isLive = svc.monitor && svc.running;
+  const isLive = svc.running;
   const view = html`${heading(svc.name, html`<div class="actions">${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}</div>`)}
     <section class="card pad">
       ${heading(series[currentMetric][0], rangePicker())}
@@ -272,36 +277,52 @@ export async function workload(signal) {
   };
 }
 export async function security(signal) {
-  const { items, sources } = await call('security', {}, signal);
+  const [{ items, sources }, info] = await Promise.all([
+    call('security', {}, signal),
+    call('security-summary', {}, signal).catch(() => null),
+  ]);
   function filterEvents() {
     const kind = $('#source-select').value,
       q = $('#event-query').value.toLowerCase();
-    const list = items.filter(
-      (v) => (!kind || v.kind === kind) && v.message.toLowerCase().includes(q),
-    );
+    const list = items.filter((v) => {
+      const login =
+        v.kind === 'security' &&
+        (v.target === 'login' ||
+          (!v.target && /^(Вход владельца|Неудачная попытка)/.test(v.message)));
+      return (
+        (!kind ||
+          (kind === 'security' && login) ||
+          (['ssh', 'firewall'].includes(kind) && v.kind === kind) ||
+          (kind === 'action' && !login && !['ssh', 'firewall'].includes(v.kind))) &&
+        [v.message, v.ip, v.method, v.reason, v.login, v.port, v.client, v.target, v.outcome]
+          .join(' ')
+          .toLowerCase()
+          .includes(q)
+      );
+    });
     paint(
       '#security-list',
-      list.length
-        ? html`${list.map((v) => html`<div class="list-row"><small>${stamp(v.ts)}</small><b>${v.kind === 'security' ? 'Arivo' : v.kind === 'ssh' ? (v.outcome === 'accepted' ? 'SSH · вход' : v.outcome === 'denied' ? 'SSH · отказ' : 'SSH') : 'Firewall'}</b><span class="grow">${v.message}</span></div>`)}`
-        : empty('Нет событий для заданного фильтра.'),
+      list.length ? eventList(list) : empty('Нет событий для заданного фильтра.'),
     );
   }
   return {
-    view: html`${heading('Входы и подключения', iconButton('retry', 'Обновить', 'rotate'), 'SSH и блокировки сети поступают из системного журнала за последние сутки. Запись пакетов зависит от правил на сервере.')}
+    view: html`${heading('Входы и действия', html`<div class="actions">${button('go', 'Логи сервера', { id: 'journal', symbol: 'list' })}${iconButton('retry', 'Обновить', 'rotate')}</div>`, 'Указан адрес подключения к панели. Через туннель или прокси он может быть локальным. Записи SSH и межсетевого экрана поступают из системного журнала за последние сутки.')}
+      ${info ? html`<small>За 24 ч в панели · успешных входов ${info.accepted} · отклонено ${info.denied}</small>` : ''}
       ${!sources ? html`<div class="offline">Системный журнал недоступен. Показаны события панели.</div>` : ''}
       <section class="card pad col">
         <div class="grid2">
           <select aria-label="Источник" id="source-select">
             <option value="">Все источники</option>
-            <option value="security">Arivo</option>
+            <option value="security">Входы в Arivo</option>
+            <option value="action">Действия в панели</option>
             <option value="ssh">SSH</option>
-            <option value="firewall">Firewall</option>
+            <option value="firewall">Межсетевой экран</option>
           </select>
           <input
             type="search"
             id="event-query"
-            aria-label="Поиск по IP или порту"
-            placeholder="IP, порт или текст"
+            aria-label="Поиск по IP, логину и причине"
+            placeholder="IP, логин, причина или текст"
           />
         </div>
         <div id="security-list"></div>

@@ -391,3 +391,160 @@ form .error:not(:empty) {
     overflow-wrap: anywhere;
   }
 }
+.editor[data-mode='simple'] {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 780px;
+  margin: 0 auto;
+  width: 100%;
+}
+.editor[data-mode='simple'] [data-pro],
+.editor[data-mode='pro'] [data-simple],
+.editor [hidden],
+#command-hint:empty,
+#detected:empty,
+#map-preview:empty {
+  display: none !important;
+}
+.editor .section-head {
+  flex-wrap: wrap;
+}
+.editor .section-head h2 {
+  flex: 1;
+}
+.editor .field-source {
+  gap: 7px;
+  align-items: flex-start;
+}
+.field-source .seg {
+  flex-wrap: wrap;
+}
+#project-source {
+  gap: 15px;
+}
+#command-hint {
+  display: grid;
+  gap: 4px;
+}
+#command-hint code {
+  word-break: break-word;
+}
+.deploy-bottom {
+  grid-column: 1/-1;
+}
+.editor[aria-busy='true'] {
+  cursor: progress;
+}
+.editor[aria-busy='true'] button[type='submit'] {
+  opacity: 0.85;
+}
+.service-info {
+  display: block;
+  color: var(--soft);
+  margin: 0 0 14px;
+}
+.service-info svg {
+  vertical-align: middle;
+  color: var(--green);
+}
+#deploy-dock {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 60;
+  display: grid;
+  gap: 10px;
+  width: min(366px, calc(100vw - 28px));
+  pointer-events: none;
+}
+#deploy-dock[hidden] {
+  display: none;
+}
+.task-notice {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--panel);
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  box-shadow: 0 8px 40px #0307153b;
+  padding: 4px 8px;
+  color: var(--text);
+  pointer-events: auto;
+}
+.task-notice[data-state='running'] {
+  border-color: color-mix(in srgb, var(--identity) 60%, var(--line));
+}
+.task-link,
+.task-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  text-align: left;
+  width: 100%;
+  padding: 12px 9px;
+  min-width: 0;
+}
+.task-link:hover b,
+.task-badge,
+.task-ring {
+  color: var(--identity);
+}
+.task-link small {
+  display: block;
+  margin-top: 3px;
+  white-space: normal;
+  color: var(--muted);
+}
+.task-notice[data-state='failed'] b,
+.task-notice[data-state='failed'] svg {
+  color: var(--bad, #fb7979);
+}
+.task-notice[data-state='done'] svg {
+  color: var(--green);
+}
+.task-badge {
+  display: inline-flex;
+  font-size: 0.88rem;
+  gap: 8px;
+  align-items: center;
+  font-weight: 550;
+}
+.task-row {
+  padding: 18px 22px;
+  margin-bottom: 12px;
+}
+.task-ring {
+  flex: none;
+  display: inline-block;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: task-spin 0.9s linear infinite;
+}
+@keyframes task-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .task-ring {
+    animation: none;
+  }
+}
+@media (max-width: 670px) {
+  #deploy-dock {
+    bottom: 10px;
+    right: 14px;
+  }
+  body:has(#deploy-dock:not([hidden])) main {
+    padding-bottom: 115px;
+  }
+  .task-link {
+    padding: 8px 4px;
+  }
+  .task-row {
+    flex-wrap: wrap;
+  }
+}

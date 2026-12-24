@@ -1,0 +1,128 @@
+//! Request metadata for audit rows. Never record request bodies, tokens, raw
+//! user agents or an untrusted forwarding header. The web peer may be a tunnel.
+use serde::{Deserialize, Serialize};
+use std::{cell::RefCell, net::IpAddr};
+
+tokio::task_local! { static REQUEST: RefCell<Trace>; }
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Trace {
+    pub ip: Option<IpAddr>,
+    pub login: Option<String>,
+    pub client: Option<String>,
+    pub method: Option<String>,
+    pub reason: Option<String>,
+}
+impl Trace {
+    pub fn from_peer(ip: Option<IpAddr>, agent: &str) -> Self {
+        let client = match agent {
+            s if s.contains("Firefox/") || s.contains("FxiOS/") => Some("Firefox"),
+            s if s.contains("Edg/") => Some("Edge"),
+            s if s.contains("Chrome/") || s.contains("CriOS/") => Some("Chrome"),
+            s if s.contains("Safari/") => Some("Safari"),
+            s if s.contains("curl/") => Some("curl"),
+            "" => None,
+            _ => Some("Другой клиент"),
+        };
+        Self {
+            ip,
+            client: client.map(str::to_string),
+            ..Default::default()
+        }
+    }
+    pub async fn scope<T>(self, f: impl Future<Output = T>) -> T {
+        REQUEST.scope(RefCell::new(self), f).await
+    }
+    pub fn current() -> Self {
+        REQUEST.try_with(|v| v.borrow().clone()).unwrap_or_default()
+    }
+    fn edit(f: impl FnOnce(&mut Trace)) {
+        let _ = REQUEST.try_with(|v| f(&mut v.borrow_mut()));
+    }
+    pub fn user(name: &str) {
+        Self::edit(|v| v.login = crate::util::ident(name).ok().map(str::to_string));
+    }
+    pub fn reason(reason: &str) {
+        Self::edit(|v| v.reason = Some(reason.chars().take(240).collect()));
+    }
+    // Never persist raw command output, request contents or deserialization errors.
+    pub fn failure(action: &str, error: &anyhow::Error) {
+        let detail = error.to_string();
+        let cause: &str = match detail.as_str() {
+            "Перезапуск не разрешён для этого сервиса"
+            | "Для этой службы перезапуск из панели запрещён"
+            | "Сервис не найден"
+            | "Управляйте службой на странице инстанса"
+            | "На узле выполняется другое задание"
+            | "Задание уже выполняется"
+            | "Установите локальный исполнитель Arivo для этой операции"
+            | "Нет связи с локальным исполнителем Arivo"
+            | "Инстанс уже существует"
+            | "Инстанс не найден"
+            | "Нельзя удалить единственный инстанс"
+            | "Удалить можно только остановленный дочерний инстанс"
+            | "Локальный порт уже используется"
+            | "Домен уже прикреплён к другому инстансу"
+            | "Файл Compose изменился. Откройте предпросмотр заново"
+            | "Не удалось собрать Docker-образ"
+            | "Не прошла проверка итоговой конфигурации Compose"
+            | "Образ недоступен. Проверьте адрес и тег"
+            | "Сборка не завершена. Проверьте команду и зависимости"
+            | "Приложение не прошло проверку HTTP"
+            | "Служба не запустилась"
+            | "Для развёртывания нужно 100 МиБ свободного места"
+            | "Сбой нового релиза и восстановления прежней версии. Проверьте журнал"
+            | "Приложение не прошло проверку HTTP. Предыдущий релиз восстановлен" => {
+                &detail
+            }
+            _ if detail.ends_with(". Предыдущий релиз восстановлен") => {
+                "Новая версия не запустилась. Предыдущий релиз восстановлен"
+            }
+            _ => match action {
+                "deploy" | "preview" => {
+                    "Не удалось подготовить или запустить релиз. Проверьте настройки и журнал сервера"
+                }
+                "lifecycle" => "Инстанс не перешёл в запрошенное состояние. Проверьте его журнал",
+                "service-restart" => "Служба не подтвердила перезапуск. Проверьте журнал сервера",
+                "detect" => {
+                    "Не удалось прочитать файлы проекта. Проверьте адрес Git, ветку и каталог"
+                }
+                "cleanup-run" => "Очистка не подтверждена. Проверьте актуальный список файлов",
+                _ => "Запрос отклонён. Проверьте параметры операции и журнал сервера",
+            },
+        };
+        Self::reason(cause);
+    }
+    pub fn method(name: &str) {
+        Self::edit(|v| v.method = Some(name.into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn concurrent_requests_keep_their_own_names_without_recording_unsafe_input() {
+        let a = Trace::from_peer(Some("::1".parse().unwrap()), "Firefox/122 private text");
+        let b = Trace::from_peer(Some("127.0.0.1".parse().unwrap()), "Chrome/123 Edg/123");
+        let (one, two) = tokio::join!(
+            a.scope(async {
+                Trace::user("alex");
+                tokio::task::yield_now().await;
+                Trace::current()
+            }),
+            b.scope(async {
+                Trace::user("invalid\ninput");
+                Trace::failure("deploy", &anyhow::anyhow!("sensitive command text"));
+                tokio::task::yield_now().await;
+                Trace::current()
+            })
+        );
+        assert_eq!(one.login.as_deref(), Some("alex"));
+        assert_eq!(one.client.as_deref(), Some("Firefox"));
+        assert_eq!(two.client.as_deref(), Some("Edge"));
+        assert!(two.login.is_none());
+        assert!(!two.reason.unwrap().contains("sensitive"));
+        assert!(Trace::current().login.is_none());
+    }
+}

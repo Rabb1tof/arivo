@@ -16,6 +16,7 @@ async fn explicit_proxy_origin_and_internal_listener_stay_independent() -> Resul
         Some("https://panel.example.org".into()),
         false,
         None,
+        None,
     )
     .await?;
     assert!(access.permits("panel.example.org", false, None));
@@ -34,7 +35,7 @@ async fn explicit_proxy_origin_and_internal_listener_stay_independent() -> Resul
         "https://panel.example.org/#settings",
     ] {
         assert!(
-            Access::new(&node, listen, Some(origin.into()), false, None)
+            Access::new(&node, listen, Some(origin.into()), false, None, None)
                 .await
                 .is_err()
         );
@@ -66,6 +67,7 @@ async fn private_tls_checks_the_peer_and_keeps_the_ssh_recovery_listener() -> Re
         Some(format!("https://{name}")),
         true,
         Some(8733),
+        None,
     )
     .await?;
     for (peer, accepted) in [
@@ -86,5 +88,54 @@ async fn private_tls_checks_the_peer_and_keeps_the_ssh_recovery_listener() -> Re
     assert!(!access.permits(name, true, None));
     assert!(access.permits("localhost:8733", false, None));
     assert!(!access.permits("localhost:8731", false, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lan_checks_listener_private_peer_exact_host_and_local_recovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = Node::new(
+        Store::open(&dir.path().join("db"))?,
+        dir.path().into(),
+        None,
+    );
+    let ip = "10.0.2.15:8731";
+    let host = "192.168.10.8:8731";
+    let info = crate::lan::Info {
+        address: ip.parse()?,
+        alias: Some(host.parse()?),
+        wsl: true,
+        fingerprint: "fixture".into(),
+        certificate: "public".into(),
+    };
+    let access = Access::new(
+        &node,
+        "127.0.0.1:8731".parse()?,
+        None,
+        false,
+        None,
+        Some(info),
+    )
+    .await?;
+    let peer = Some("10.0.2.30".parse()?);
+    for name in [ip, host] {
+        assert!(access.permits(name, true, peer));
+        assert_eq!(access.origin(name), Some(format!("https://{name}")));
+        assert!(!access.permits(name, false, peer));
+        assert!(!access.permits(name, true, Some("203.0.113.1".parse()?)));
+        assert!(!access.permits(name, true, None));
+    }
+    for name in [
+        "localhost:8731",
+        "10.0.2.15:8741",
+        "example.test",
+        "192.168.10.7:8731",
+    ] {
+        assert!(!access.permits(name, true, peer));
+    }
+    assert!(access.permits("localhost:8731", false, Some("127.0.0.1".parse()?)));
+    access.current.write().unwrap().mode = "local".into();
+    assert!(access.origin(ip).is_none());
+    assert!(!access.permits(ip, true, peer));
     Ok(())
 }

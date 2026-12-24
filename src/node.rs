@@ -18,6 +18,7 @@ pub struct Node {
     pub logs: crate::logs::Logs,
     pub metrics: Metrics,
     pub jobs: Arc<Semaphore>,
+    pub tasks: crate::tasks::Tasks,
 }
 impl Node {
     pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
@@ -29,6 +30,7 @@ impl Node {
             services: Default::default(),
             logs: Default::default(),
             jobs: Arc::new(Semaphore::new(1)),
+            tasks: Default::default(),
         }
     }
     pub async fn maintenance_loop(self) {
@@ -88,8 +90,10 @@ impl Node {
                 | "health"
                 | "services"
                 | "security"
+                | "security-summary"
                 | "logs"
                 | "projects"
+                | "deployment-tasks"
                 | "git-rule"
                 | "cleanup-policy"
                 | "cleanup-preview"
@@ -144,15 +148,28 @@ impl Node {
         }
         let node = self.clone();
         let action = action.to_owned();
-        tokio::spawn(async move {
+        tokio::spawn(crate::trace::Trace::current().scope(async move {
             let result = node.dispatch(&action, data).await;
             let record = match &result {
                 Ok(v) => json!({"ok":v}),
                 Err(e) => {
-                    let _ = node
-                        .db
-                        .audit("error", format!("Операция {action} не выполнена"))
-                        .await;
+                    // Deploy and lifecycle errors already have an instance-specific entry.
+                    if crate::trace::Trace::current().reason.is_none() {
+                        crate::trace::Trace::failure(&action, e);
+                        let label = match action.as_str() {
+                            "deploy" => "Развёртывание",
+                            "preview" => "Предпросмотр Compose",
+                            "lifecycle" => "Изменение состояния инстанса",
+                            "service-config" => "Настройка сервиса",
+                            "service-restart" => "Перезапуск сервиса",
+                            "detect" => "Определение способа запуска",
+                            "cleanup-run" => "Очистка диска",
+                            "bind-domains" => "Обновление адресов",
+                            "save-rule" => "Правило автодеплоя",
+                            _ => "Операция",
+                        };
+                        let _ = node.db.audit("error", format!("{label} · Ошибка")).await;
+                    }
                     json!({"error":e.to_string()})
                 }
             };
@@ -166,7 +183,7 @@ impl Node {
                 })
                 .await?;
             result
-        })
+        }))
         .await?
     }
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
@@ -175,6 +192,8 @@ impl Node {
                 self.service_call(action, data).await
             }
             "security" => self.security().await,
+            "security-summary" => self.db.security_summary().await,
+            "deployment-tasks" => Ok(json!(self.tasks.list())),
             "cleanup-policy" | "cleanup-preview" | "save-cleanup" | "cleanup-run" => {
                 self.maintenance(action, data).await
             }
@@ -240,6 +259,12 @@ impl Node {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();
                 ensure!(matches!(minutes, 1 | 5), "Допустимы интервалы 1 и 5 минут");
                 self.db.save("flush", &minutes).await?;
+                self.db
+                    .audit(
+                        "service",
+                        format!("Интервал записи истории · {minutes} мин"),
+                    )
+                    .await?;
                 Ok(json!(true))
             }
             "overview" => Ok(serde_json::to_value(self.metrics.latest.borrow().as_ref())?),

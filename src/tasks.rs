@@ -1,0 +1,115 @@
+//! Browser-independent deployment status. Only non-secret display fields are
+//! retained. The permanent history remains in the instance event journal.
+use crate::{
+    deploy::{Config, Method},
+    now,
+};
+use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Serialize)]
+pub struct Progress {
+    id: String,
+    target: String,
+    method: Method,
+    actor: &'static str,
+    started: i64,
+    finished: Option<i64>,
+    state: &'static str,
+    message: String,
+}
+
+#[derive(Clone, Default)]
+pub struct Tasks(Arc<Mutex<VecDeque<Progress>>>);
+
+impl Tasks {
+    pub fn begin(&self, cfg: &Config, actor: &'static str, request: Option<&str>) -> Running {
+        let id = request
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut tasks = self.0.lock().unwrap();
+        tasks.push_front(Progress {
+            id: id.clone(),
+            target: cfg.id(),
+            method: cfg.method,
+            actor,
+            started: now(),
+            finished: None,
+            state: "running",
+            message: String::new(),
+        });
+        tasks.truncate(8);
+        Running {
+            tasks: self.clone(),
+            id,
+        }
+    }
+
+    pub fn list(&self) -> Vec<Progress> {
+        let mut list = self.0.lock().unwrap();
+        list.retain(|t| t.finished.is_none_or(|ts| now() - ts < 120));
+        list.iter().cloned().collect()
+    }
+}
+
+pub struct Running {
+    tasks: Tasks,
+    id: String,
+}
+impl Running {
+    pub fn finish(&self, ok: bool, message: &str) {
+        let mut tasks = self.tasks.0.lock().unwrap();
+        if let Some(t) = tasks
+            .iter_mut()
+            .find(|t| t.id == self.id && t.finished.is_none())
+        {
+            t.finished = Some(now());
+            t.state = if ok { "done" } else { "failed" };
+            t.message = message.chars().take(360).collect();
+        }
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.finish(
+            false,
+            "Нет подтверждения результата. Проверьте состояние инстанса.",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn tasks_are_bounded_redacted_and_disappear_after_completion() {
+        let cfg: Config = serde_json::from_value(json!({
+            "project":"site","instance":"prod","method":"systemd","source":"app",
+            "start":"secret-command", "env":{"TOKEN":"private-fixture"}
+        }))
+        .unwrap();
+        let log = Tasks::default();
+        for _ in 0..10 {
+            drop(log.begin(&cfg, "git", None))
+        }
+        let active = log.begin(&cfg, "owner", Some("job"));
+        let snapshot = serde_json::to_value(log.list()).unwrap();
+        assert_eq!(snapshot[0]["id"], "job");
+        assert_eq!(snapshot[0]["state"], "running");
+        assert_eq!(snapshot[1]["state"], "failed");
+        assert_eq!(snapshot.as_array().unwrap().len(), 8);
+        assert!(!snapshot.to_string().contains("private-fixture"));
+        assert!(!snapshot.to_string().contains("secret-command"));
+        active.finish(true, "published");
+        drop(active);
+        assert_eq!(log.list()[0].state, "done");
+        for t in log.0.lock().unwrap().iter_mut() {
+            t.finished = Some(now() - 121);
+        }
+        assert!(log.list().is_empty());
+    }
+}

@@ -193,3 +193,23 @@ export function logView(name, sources, header = '') {
 export async function logs() {
   return logView(state.id.split(':')[1] || 'Логи', [state.id]);
 }
+export async function journal(signal) {
+  if (state.nodes.some((n) => n.id === state.node && n.control === false))
+    return {
+      view: empty(
+        'Для общего журнала нужен агент с разрешением на управление. В режиме наблюдения доступны логи отдельных служб.',
+      ),
+    };
+  const info = await call('usage', {}, signal);
+  if (!info.broker)
+    return { view: empty('Системный журнал доступен после установки Arivo как службы systemd.') };
+  return logView(
+    'Системный журнал',
+    ['server:journal'],
+    heading(
+      'Системный журнал',
+      button('go', 'Безопасность', { id: 'security', symbol: 'lock' }),
+      'Последние строки systemd за текущую загрузку и новые события. Чтение останавливается при паузе или скрытии вкладки.',
+    ),
+  );
+}

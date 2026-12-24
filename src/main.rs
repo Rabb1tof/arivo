@@ -9,6 +9,7 @@ mod containers;
 mod deploy;
 mod fleet;
 mod install;
+mod lan;
 mod logs;
 mod metrics;
 mod node;
@@ -18,6 +19,9 @@ mod routes;
 mod runtime;
 mod services;
 mod store;
+mod tasks;
+mod trace;
+mod uninstall;
 mod update;
 mod util;
 
@@ -61,10 +65,37 @@ enum Command {
         local: bool,
         #[arg(long)]
         public_ip: Option<std::net::IpAddr>,
+        /// Additional private IP of the host forwarding to this installation (e.g. Windows with WSL).
+        #[arg(long, conflicts_with_all=["local","public_ip","agent","accept_acme"])]
+        lan_host: Option<std::net::Ipv4Addr>,
         #[arg(long)]
         agent: bool,
         #[arg(long)]
         accept_acme: bool,
+    },
+    /// Enable private HTTPS for a local panel and show its addresses.
+    Lan {
+        /// Include this private IPv4 address of a forwarding host in the certificate.
+        #[arg(long, conflicts_with_all=["off","status"])]
+        host: Option<std::net::Ipv4Addr>,
+        /// Remove the private listener and keep localhost.
+        #[arg(long, conflicts_with = "status")]
+        off: bool,
+        /// Only print current addresses and the local certificate fingerprint.
+        #[arg(long)]
+        status: bool,
+    },
+    /// Remove Arivo and local Arivo deployments. Requires confirmation.
+    Uninstall {
+        /// Leave managed workloads, their data and their app routes running.
+        #[arg(long)]
+        keep_apps: bool,
+        /// List the affected resources without making changes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm the displayed plan non-interactively.
+        #[arg(long)]
+        yes: bool,
     },
     #[command(hide = true)]
     Certificate { ip: std::net::IpAddr },
@@ -103,6 +134,8 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8731", env = "ARIVO_LISTEN")]
         listen: SocketAddr,
+        #[arg(long, env = "ARIVO_LAN", conflicts_with_all=["cert","origin","internal_port"])]
+        lan: Option<String>,
         #[arg(long, env = "ARIVO_INTERNAL_PORT")]
         internal_port: Option<u16>,
         /// External origin (for a TLS reverse proxy)
@@ -159,6 +192,17 @@ fn main() -> Result<()> {
 async fn start(args: Cli) -> Result<()> {
     match args.command {
         Command::PasswordWorker => unreachable!(),
+        Command::Uninstall {
+            keep_apps,
+            dry_run,
+            yes,
+        } => {
+            ensure!(
+                args.home == Path::new("/var/lib/arivo"),
+                "Удаление доступно только для системной установки"
+            );
+            uninstall::uninstall(keep_apps, dry_run, yes).await?;
+        }
         Command::Update { action, expected } => {
             let out = update::perform(action, expected.as_deref()).await;
             if let Err(e) = &out {
@@ -193,9 +237,11 @@ async fn start(args: Cli) -> Result<()> {
             port,
             local,
             public_ip,
+            lan_host,
             agent,
             accept_acme,
-        } => install::install(port, local, public_ip, agent, accept_acme)?,
+        } => install::install(port, local, public_ip, agent, accept_acme, lan_host)?,
+        Command::Lan { host, off, status } => lan::configure(host, off, status).await?,
         Command::Certificate { ip } => cert::renew(&args.home, ip).await?,
         Command::Health { config } => install::health(&config).await?,
         Command::Broker { uid, root } => broker::serve(uid, &root).await?,
@@ -214,6 +260,7 @@ async fn start(args: Cli) -> Result<()> {
         }
         Command::Serve {
             listen,
+            lan,
             origin,
             cert,
             key,
@@ -235,8 +282,42 @@ async fn start(args: Cli) -> Result<()> {
             let sampler = tokio::spawn(node.metrics.clone().run(rx.clone()));
             tokio::spawn(node.clone().discovery());
             tokio::spawn(node.clone().maintenance_loop());
-            let app =
-                api::router(node.clone(), listen, origin, cert.is_some(), internal_port).await?;
+            let endpoint = if let Some(option) = lan {
+                ensure!(
+                    listen.ip() == std::net::Ipv4Addr::LOCALHOST,
+                    "Нужен основной адрес 127.0.0.1"
+                );
+                match lan::prepare(&db, listen.port(), &option).await {
+                    Ok(endpoint) => Some(endpoint),
+                    Err(e) => {
+                        eprintln!("Вход по IP не активирован: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let app = api::router(
+                node.clone(),
+                listen,
+                origin,
+                cert.is_some(),
+                internal_port,
+                endpoint.as_ref().map(|e| e.info.clone()),
+            )
+            .await?;
+            if let Some(endpoint) = endpoint {
+                let https = axum_server::from_tcp_rustls(endpoint.listener, endpoint.tls)?;
+                let lan_app = app.clone().layer(axum::Extension(api::TlsListener));
+                tokio::spawn(async move {
+                    if let Err(e) = https
+                        .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
+                        .await
+                    {
+                        eprintln!("Не удалось запустить HTTPS для локальной сети: {e}");
+                    }
+                });
+            }
             if cert.is_some()
                 && let Some(port) = internal_port
             {
@@ -283,7 +364,7 @@ async fn start(args: Cli) -> Result<()> {
             } else {
                 axum_server::bind(listen)
                     .handle(handle)
-                    .serve(app.into_make_service())
+                    .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                     .await
             };
             let _ = stop.send(true);

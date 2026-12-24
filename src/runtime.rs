@@ -31,7 +31,7 @@ pub fn release_dir(item: &Deployment) -> PathBuf {
 pub fn control_dir(root: &Path, item: &Deployment) -> PathBuf {
     state_dir(root, &item.config.id()).join(&item.runtime.release)
 }
-fn lock(root: &Path) -> Result<fs::File> {
+pub(crate) fn lock(root: &Path) -> Result<fs::File> {
     let fp = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -112,6 +112,9 @@ async fn user(name: &str) -> Result<u32> {
             8192,
         )
         .await?;
+        if name == "arivo-reader" {
+            write_atomic(Path::new("/etc/arivo/reader-created"), b"1", 0o600)?;
+        }
     }
     let users = fs::read_to_string("/etc/passwd")?;
     let fields = users
@@ -306,6 +309,12 @@ async fn stage(
     let id = cfg.runtime();
     let dir = state_dir(root, &cfg.id());
     fs::create_dir_all(&dir)?;
+    let method = match cfg.method {
+        Method::Docker => "docker",
+        Method::Compose => "compose",
+        Method::Systemd => "systemd",
+    };
+    write_atomic(&dir.join("owner"), format!("{}\n{method}", cfg.id()), 0o600)?;
     mkdir(Path::new(APPS), 0o711)?;
     let base = Path::new(APPS).join(&id);
     mkdir(&base, 0o711)?;

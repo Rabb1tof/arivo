@@ -11,6 +11,9 @@ async function run() {
     process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_ENVIRONMENT === 'github-hosted';
   if (!hosted && process.env.ARIVO_LAB_VM !== 'yes')
     throw Error('Requires a disposable Arivo installation');
+  const origin = hosted ? 'http://127.0.0.1:8731' : process.env.ARIVO_LAB_URL;
+  if (!hosted && !/^http:\/\/127\.0\.0\.1:1873[1-9]$/.test(origin))
+    throw Error('Expected a dedicated loopback tunnel to a disposable VM');
   const cred = JSON.parse(
     fs
       .readFileSync(hosted ? path.join(process.env.RUNNER_TEMP, '.owner-fixture') : 0, 'utf8')
@@ -53,12 +56,21 @@ async function run() {
       await page.screenshot({ path: path.join(process.env.ARIVO_SCREENSHOTS, label + '.png') });
   };
   try {
-    await page.goto('http://127.0.0.1:8731');
+    await page.goto(origin);
     await by('[data-form=login] [name=name]').fill('owner');
     await by('[name=password]').fill(cred.password);
     await by('[name=otp]').fill(totp(cred.secret));
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
+    await nav('journal');
+    await by('#log-window .line').first().waitFor();
+    await by('#pauseBtn').click();
+    await by('#live').filter({ hasText: 'Пауза' }).waitFor();
+    await by('#log-search').fill('absent-' + project);
+    await page.waitForFunction(() => !document.querySelector('#log-window .line'));
+    await by('#log-search').clear();
+    await by('#log-window .line').first().waitFor();
+    console.log('ok  browser_server_journal_without_selected_unit');
     await nav('services');
     const search = by('#service-query');
     await search.fill('weather-api');
@@ -76,6 +88,10 @@ async function run() {
         .locator('[title="Запись истории включена"]')
         .waitFor({ state: enabled ? 'visible' : 'hidden' });
     }
+    await row.locator('[data-value=ram]').filter({ hasText: /[0-9]/ }).waitFor();
+    await row.locator('[data-value=cpu]').filter({ hasText: /%/ }).waitFor();
+    assert.equal(await row.locator('[title="Запись истории включена"]').count(), 0);
+    console.log('ok  browser_live_metrics_for_unselected_container');
     await monitor(true);
     await act('service-view', container).click();
     await by('#service-chart svg').waitFor();
@@ -146,6 +162,7 @@ async function run() {
     await act('go', 'deploy').click();
     await input('project').fill(project);
     await input('source').fill('arivo-test:local');
+    await act('editor-mode', 'pro').click();
     await input('version').fill('1.0');
     await input('start').fill(
       "trap 'exit 0' TERM; while :; do echo 'INFO sample online <strong>plain text</strong>'; /bin/busybox sleep 1; done",
@@ -182,6 +199,7 @@ async function run() {
     await act('project', project + ':prod').click();
     await act('fork').click();
     await input('instance').waitFor();
+    await act('editor-mode', 'pro').click();
     assert.equal(await input('method').inputValue(), 'docker');
     assert.equal(await input('env').inputValue(), '');
     await input('method').selectOption('compose');
@@ -219,12 +237,53 @@ async function run() {
     await act('fork').waitFor();
     console.log('ok  browser_attach_edit_and_detach_local_test_domain');
     await act('fork').click();
+    await act('editor-mode', 'pro').click();
     await input('instance').fill('nightly');
     await input('port').fill('');
     await input('method').selectOption('systemd');
     await input('source').fill('worker');
     await input('start').fill('');
-    await save('nightly');
+    await input('build').fill('sleep 12');
+    await act('editor-mode', 'simple').click();
+    let launches = 0;
+    page.on('request', (req) => {
+      if (req.url().endsWith('/deploy')) launches++;
+    });
+    const submitJob = by('#deploy-form button[type=submit]');
+    await submitJob.click();
+    await by('#deploy-dock [data-state=running]')
+      .filter({ hasText: project + ':nightly' })
+      .waitFor();
+    assert.equal(await submitJob.isDisabled(), true);
+    await nav('settings');
+    await by('#deploy-dock [data-state=running]').waitFor();
+    await nav('projects');
+    await by('.task-row')
+      .filter({ hasText: project + ':nightly' })
+      .waitFor();
+    await by('#deploy-dock [data-state=running] .task-link').click();
+    await by('#deploy-placeholder .task-badge').waitFor();
+    await saveCoverage(true);
+    await page.reload();
+    await by('#deploy-placeholder .task-badge').waitFor();
+    await shot('deploying');
+    await act('redeploy', project + ':nightly').waitFor();
+    await by('#deploy-dock [data-state=done]').waitFor();
+    assert.equal(launches, 1);
+    console.log('ok  browser_deployment_survives_navigation_and_refresh_once');
+    for (const close of await by('#deploy-dock [data-action=dismiss-task]').all())
+      await close.click();
+    await act('redeploy', project + ':nightly').click();
+    await input('build').fill('exit 1');
+    await input('env').fill('PASSWORD=do-not-log-this-fixture');
+    await by('#deploy-form button[type=submit]').click();
+    const failed = by('#deploy-dock [data-state=failed]').filter({ hasText: project + ':nightly' });
+    await failed.waitFor();
+    assert.ok(!(await failed.innerText()).includes('do-not-log-this-fixture'));
+    await failed.locator('.task-link').click();
+    await by('.projectHeader .status').filter({ hasText: 'Работает' }).waitFor();
+    await failed.locator('[data-action=dismiss-task]').click();
+    console.log('ok  browser_failed_build_notifies_and_preserves_previous_instance');
     await act('branches').click();
     const rows = by('.deployment');
     await rows.nth(2).waitFor();
@@ -237,8 +296,10 @@ async function run() {
     console.log('ok  browser_three_launch_methods_inside_one_project');
     await nav('overview');
     await by('.hero').waitFor();
+    await page.setViewportSize({ width: 1366, height: 985 });
     await page.mouse.move(400, 90);
     await shot('live-overview');
+    await page.setViewportSize({ width: 1366, height: 900 });
     for (const instance of ['nightly', 'test', 'prod']) {
       await nav('projects');
       await by('button.dName[data-id="' + project + ':' + instance + '"]').click();
@@ -266,6 +327,10 @@ async function run() {
     await by('#event-query').clear();
     await by('#source-select').selectOption('security');
     await by('#security-list .list-row').first().waitFor();
+    await by('#event-query').fill('127.0.0.1');
+    await by('#security-list .audit-row').filter({ hasText: 'Пароль и 2FA' }).first().waitFor();
+    await page.mouse.move(400, 90);
+    await shot('live-security');
     console.log('ok  browser_traffic_periods_and_security_source_filters');
     await nav('projects');
     const gitProject = by('button[data-action=branches][data-id^="git"][data-id$=":prod"]').first();

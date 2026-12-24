@@ -112,6 +112,9 @@ def main():
         unchanged = next(row for row in p.node("projects") if row["id"] == created[2])
         assert unchanged["runtime"]["release"] == projects[created[2]]["runtime"]["release"]
         assert unchanged["variables"] == ["EXAMPLE"]
+        tasks=p.node('deployment-tasks')
+        assert tasks[0]['target']==created[2] and tasks[0]['state']=='failed'
+        assert 'internal-test-value' not in json.dumps(tasks)
         print("ok  native_build_failure_keeps_running_version_and_secrets")
         good = configs[2] | dict(version="3.1")
         mutate(p, "deploy", config=good, edit=True)
@@ -122,6 +125,7 @@ def main():
         assert all(row["target"] == created[2] and row["actor"] == "owner" for row in log)
         assert "Откат" in log[0]["message"] and "3.0" in log[0]["message"]
         assert log[0]["outcome"] == "done" and any(row["outcome"] == "failed" for row in log)
+        assert any("Сборка" in (row.get("reason") or "") for row in log if row["outcome"] == "failed")
         assert "internal-test-value" not in json.dumps(log)
         print("ok  explicit_native_rollback")
         mutate(p, "lifecycle", id=created[1], action="stop")

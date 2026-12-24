@@ -55,6 +55,18 @@ def main():
         assert all(not services[name]["monitor"] and not services[name]["restart"]
                    for name in (selected, other))
         print("ok  two_external_units_autodiscovered_without_manual_refresh")
+        with panel.stream("stream?services=1") as feed:
+            for i,line in enumerate(feed):
+                if not line.startswith(b"data:"):
+                    continue
+                live=json.loads(line[5:])["services"]
+                if all(live.get(key,{}).get("cpu") is not None and live[key]["ram"]>0 for key in [selected,other]):
+                    break
+                assert i<35, "missing automatic live metrics"
+        wait_for(lambda:not panel.node("usage")["subscribers"])
+        wait_for(lambda:other not in panel.node("overview")["services"],24)
+        assert not inventory()[other]["monitor"]
+        print("ok  all_running_services_live_without_opting_into_history")
         initial = pids()
         assert all(initial)
         mutate(panel, "service-config", id=selected, monitor=True)

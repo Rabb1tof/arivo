@@ -224,6 +224,17 @@ fn restart_target(target: &str) -> Result<(&str, &str)> {
     Ok((kind, id))
 }
 fn log_source(target: &str) -> Result<Command> {
+    if target == "server:journal" {
+        let mut c = program("/usr/bin/journalctl");
+        c.args([
+            "--no-pager",
+            "--output=short-iso",
+            "--lines=100",
+            "--follow",
+            "--boot",
+        ]);
+        return Ok(c);
+    }
     let (kind, id) = unit(target)?;
     if kind == "systemd" {
         ensure!(!id.starts_with("arivo-broker@"), "Источник недоступен");
@@ -354,8 +365,62 @@ fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
         _ => return None,
     };
     let ts = v["__REALTIME_TIMESTAMP"].as_str()?.parse::<i64>().ok()? / 1_000_000;
+    let value = |prefix: &str| {
+        msg.split_ascii_whitespace()
+            .find_map(|s| s.strip_prefix(prefix))
+            .filter(|v| !v.is_empty())
+    };
+    let after = |mark: &str| {
+        msg.split_once(mark)
+            .and_then(|(_, part)| part.split_ascii_whitespace().next())
+    };
+    let ip = if kind == "ssh" {
+        after(" from ").or_else(|| value("rhost="))
+    } else {
+        value("SRC=")
+    }
+    .and_then(|v| v.parse::<std::net::IpAddr>().ok());
+    let login = if kind == "ssh" {
+        after("invalid user ")
+            .or_else(|| after("Invalid user "))
+            .or_else(|| after(" for "))
+            .or_else(|| value("user="))
+            .filter(|s| s.len() <= 64)
+    } else {
+        None
+    };
+    let method = if kind == "firewall" {
+        value("PROTO=")
+    } else if msg.contains(" publickey ") {
+        Some("SSH · ключ")
+    } else if msg.contains(" password ") {
+        Some("SSH · пароль")
+    } else {
+        Some("SSH")
+    };
+    let port = if kind == "firewall" {
+        value("DPT=")
+    } else {
+        after(" port ")
+    }
+    .and_then(|v| v.parse::<u16>().ok());
+    let (result, reason) = if kind == "firewall" {
+        if msg.contains("BLOCK") || msg.contains("DROP") || msg.contains("REJECT") {
+            ("blocked", "Межсетевой экран заблокировал пакет")
+        } else {
+            (result, "Пакет зарегистрирован межсетевым экраном")
+        }
+    } else if result == "accepted" {
+        (result, "Служба SSH подтвердила вход")
+    } else if msg.contains("invalid user") || msg.starts_with("Invalid user") {
+        (result, "Имя пользователя не найдено")
+    } else if msg.starts_with("Failed password") {
+        (result, "Служба SSH отклонила пароль")
+    } else {
+        (result, "Служба SSH не подтвердила вход")
+    };
     Some(json!({
-        "ts":ts, "kind":kind, "outcome":result,
+        "ts":ts,"kind":kind,"outcome":result,"ip":ip,"login":login,"port":port,"reason":reason,"method":method,
         "message":msg.chars().take(512).collect::<String>()
     }))
 }
@@ -417,8 +482,17 @@ mod tests {
         let fw = row("[UFW BLOCK] IN=ens3 SRC=192.0.2.5 DPT=443");
         assert_eq!(
             security_event("firewall", &fw).unwrap()["outcome"],
-            "packet"
+            "blocked"
         );
+        let access = security_event(
+            "ssh",
+            &row("Failed password for invalid user demo from 2001:db8::8 port 54123 ssh2"),
+        )
+        .unwrap();
+        assert_eq!(access["ip"], "2001:db8::8");
+        assert_eq!(access["login"], "demo");
+        assert_eq!(access["port"], 54123);
+        assert_eq!(security_event("firewall", &fw).unwrap()["port"], 443);
         assert!(security_event("ssh", &fw).is_none());
         assert!(security_event("firewall", &row("no network fields")).is_none());
         assert!(security_event("ssh", &row("Failed to start OpenSSH")).is_none());

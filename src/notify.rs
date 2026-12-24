@@ -125,7 +125,17 @@ impl Default for Rules {
     }
 }
 impl Rules {
+    fn summary_routed(&self) -> bool {
+        self.routes
+            .get("summary")
+            .is_some_and(|receivers| !receivers.is_empty())
+    }
+
     fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.daily || self.summary_routed(),
+            "Выберите получателя ежедневной сводки"
+        );
         ensure!(
             self.thresholds.iter().all(|&x| x <= 100)
                 && self.minutes >= 1
@@ -324,6 +334,10 @@ impl Notifications {
         let db = &node.db;
         let _lock = self.config_lock.lock().await;
         let mut cfg = db.load::<Config>("channels").await?.unwrap_or_default();
+        // Old configurations could have an active schedule without recipients.
+        for rule in cfg.rules.values_mut() {
+            rule.daily &= rule.summary_routed();
+        }
         let k = field(&data, "channel");
         let target = data["node"].as_str().unwrap_or("local");
         ident(target)?;
@@ -335,7 +349,10 @@ impl Notifications {
             "channel-set"=>{
                 let mut ch:Channel=serde_json::from_value(data["config"].clone())?;
                 if !ch.enabled{
-                    for rules in cfg.rules.values_mut(){for list in rules.routes.values_mut(){list.retain(|v|v!=k)}}
+                    for rules in cfg.rules.values_mut(){
+                        for list in rules.routes.values_mut(){list.retain(|v|v!=k)}
+                        rules.daily &= rules.summary_routed();
+                    }
                     cfg.channels.remove(k);
                     let key=k.to_owned();
                     db.run(move|c|{c.execute("UPDATE deliveries SET state='cancelled' WHERE channel=? AND state='waiting'",[key])?;Ok(())}).await?;
@@ -379,8 +396,34 @@ impl Notifications {
             _=>bail!("Неизвестное действие")
         }
         db.save("channels", &cfg).await?;
-        db.audit("integration", "Параметры оповещений изменены")
-            .await?;
+        let message = if action == "rules-set" {
+            let rule = &cfg.rules[target];
+            if rule.daily {
+                format!(
+                    "Настройки оповещений · {target} · сводка в {:02}:{:02} МСК",
+                    rule.hour, rule.minute
+                )
+            } else {
+                format!("Настройки оповещений · {target} · сводка выключена")
+            }
+        } else {
+            let name = match k {
+                "telegram" => "Telegram",
+                "smtp" => "SMTP",
+                "webhook" => "Вебхук",
+                "discord" => "Discord",
+                _ => "Получатель",
+            };
+            format!(
+                "{name} · {}",
+                if cfg.channels.contains_key(k) {
+                    "параметры сохранены"
+                } else {
+                    "отключён"
+                }
+            )
+        };
+        db.audit("integration", message).await?;
         self.wake.notify_one();
         Ok(json!(true))
     }
@@ -834,6 +877,7 @@ async fn evaluate_node(
         }
     }
     if r.daily
+        && r.summary_routed()
         && let Some(dt) = Utc.timestamp_opt(current + 10800, 0).single()
         && dt.hour() == r.hour as u32
         && dt.minute() == r.minute as u32

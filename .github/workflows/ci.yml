@@ -174,6 +174,7 @@ jobs:
     environment: release
     outputs:
       installer: ${{ steps.sign.outputs.installer }}
+      uninstaller: ${{ steps.sign.outputs.uninstaller }}
     permissions:
       contents: write
     timeout-minutes: 10
@@ -206,8 +207,9 @@ jobs:
             (cd "$dir" && sha256sum -c arivo.sha256)
             ARIVO_ARCH="$arch" ARIVO_VERSION="$version" sh packaging/package.sh "$dir/arivo" "$key" dist "https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
           done
-          (cd dist && sha256sum -c SHA256SUMS && sh -n install.sh)
+          (cd dist && sha256sum -c SHA256SUMS && sh -n install.sh && sh -n uninstall.sh)
           echo "installer=$(sha256sum dist/install.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "uninstaller=$(sha256sum dist/uninstall.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Publish binaries, checksums and install instructions
         env:
           GH_TOKEN: ${{ github.token }}
@@ -220,7 +222,13 @@ jobs:
             echo '```sh'
             echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh"
             echo '```'
-            echo 'Выполните на VPS. Команда выведет адрес и одноразовый код владельца. Код действует 10 минут.'
+            echo 'Команда выведет адрес панели и одноразовый код владельца на 10 минут. На компьютере с частным IPv4 доступны localhost и HTTPS по IP. Сверьте SHA-256 локального сертификата перед входом. Ключ доступа доступен через localhost или HTTPS-домен.'
+            echo
+            echo '### Обновление с 0.1.0'
+            echo '```sh'
+            echo 'sudo arivo update'
+            echo '```'
+            echo 'Если нужен вход в локальной сети по IP после обновления, выполните `sudo arivo lan`.'
             echo
             echo '### Дополнительный сервер'
             echo '```sh'
@@ -228,11 +236,20 @@ jobs:
             echo '```'
             echo "Затем создайте приглашение в разделе «Серверы» и выполните \`sudo arivo join\` на дополнительном сервере."
             echo
+            echo '### Удаление с текущего сервера'
+            echo '**По умолчанию удаляются приложения Arivo и их данные.** Перед подтверждением проверьте список. Для сохранения приложений добавьте `-s -- --keep-apps` после `sh`.'
+            echo '```sh'
+            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/uninstall.sh | sh"
+            echo '```'
+            echo 'Для предварительного просмотра используйте `sudo arivo uninstall --dry-run` с версии 0.1.1. Скрипт по ссылке работает и для 0.1.0.'
+            echo
             echo '### Установка этой версии с предварительной проверкой загрузчика'
             echo '```sh'
             cat dist/install-panel.txt
             echo '```'
             echo "SHA-256 установщика \`$(sha256sum dist/install.sh | cut -d' ' -f1)\`"
+            echo
+            echo "SHA-256 скрипта удаления \`$(sha256sum dist/uninstall.sh | cut -d' ' -f1)\`"
             echo
             echo "[Руководство](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · [Результаты CI](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } > "$RUNNER_TEMP/release.md"
@@ -259,9 +276,10 @@ jobs:
         with:
           name: arivo-linux-${{ matrix.arch }}
           path: dist
-      - name: Run the README command anonymously and compare the installed binary
+      - name: Install via public curl, compare the binary, preview and uninstall
         env:
           HASH: ${{ needs.release.outputs.installer }}
+          UNINSTALL_HASH: ${{ needs.release.outputs.uninstaller }}
           ROLE: ${{ matrix.role }}
         run: |
           (cd dist && sha256sum -c arivo.sha256)

@@ -336,3 +336,122 @@ input.search:not([type='checkbox']) {
     gap: 7px;
   }
 }
+.audit-row {
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 0;
+}
+.audit-row .grow {
+  min-width: 0;
+}
+.audit-row b {
+  font-weight: 550;
+}
+.audit-icon {
+  flex: 0 0 18px;
+  display: inline-flex;
+  margin-top: 3px;
+}
+.audit-reason {
+  margin-top: 4px;
+  color: var(--soft);
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+.audit-meta {
+  display: block;
+  margin-top: 5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.audit-time {
+  display: grid;
+  gap: 5px;
+  justify-items: end;
+  font-size: 0.86rem;
+  text-align: right;
+}
+.audit-raw {
+  margin-top: 8px;
+  font-size: 0.88rem;
+  color: var(--soft);
+}
+.audit-raw summary {
+  cursor: pointer;
+}
+.audit-raw code {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.security-strip {
+  display: flex;
+  align-items: center;
+  gap: 18px 26px;
+  flex-wrap: wrap;
+  padding: 16px 21px;
+  color: var(--soft);
+}
+.security-strip strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  color: var(--text);
+}
+.security-strip .actions {
+  margin-left: auto;
+}
+.security-strip div span {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 720px) {
+  .security-strip {
+    padding: 16px;
+    gap: 10px 20px;
+  }
+  .security-strip strong,
+  .security-strip .actions {
+    width: 100%;
+  }
+  .security-strip .actions button {
+    padding: 0 9px;
+    font-size: 0.86rem;
+  }
+  .audit-row.list-row {
+    display: grid;
+    grid-template-columns: 18px minmax(0, 1fr);
+    align-items: start;
+    gap: 6px 10px;
+  }
+  .audit-time {
+    grid-column: 2;
+    display: flex;
+    align-items: center;
+    text-align: left;
+    gap: 10px;
+  }
+}
+.network-info {
+  border-block: 1px solid var(--line);
+  padding-block: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.network-info summary {
+  cursor: pointer;
+  font-size: 0.9rem;
+  color: var(--soft);
+}
+.network-info details[open] > .col {
+  margin-top: 12px;
+}
+.network-info .break {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: block;
+  background: var(--side);
+  padding: 10px 12px;
+  font-size: 0.83rem;
+  border-radius: 8px;
+}

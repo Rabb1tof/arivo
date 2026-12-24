@@ -148,6 +148,8 @@ async function fixture(page) {
       },
     });
   });
+  const jobs = [];
+  let lan;
   let previewBlocked;
   function holdPreview() {
     let resume;
@@ -158,11 +160,23 @@ async function fixture(page) {
   }
   const commands = (name) => calls.filter((c) => c.name === name).map((c) => c.body);
   const responses = {
-    'auth/status': () => ({ registered: true, password: true, handoff: true }),
-    'auth/handoff': () => ({ owner: 'qa', token: 'test-session' }),
+    'auth/status': () => ({
+      registered: true,
+      password: true,
+      handoff: true,
+      session: { owner: 'qa' },
+    }),
+    'auth/handoff': () => ({ owner: 'qa', token: 's'.repeat(43) }),
     'panel/nodes': () => nodes,
     'panel/settings': () => ({ zone: 'example.test' }),
-    'panel/access': () => ({ tls: true, mode: 'domain', local_port: 8731, managed: true, pending }),
+    'panel/access': () => ({
+      tls: !lan,
+      mode: lan ? 'private' : 'domain',
+      local_port: 8731,
+      managed: true,
+      pending,
+      lan,
+    }),
     'panel/access-stage': ({ domain }) => ({
       external: true,
       code: 'test-code',
@@ -225,6 +239,35 @@ async function fixture(page) {
     storage: () => ({ minutes: 1 }),
     overview: (_, node) => nodes.find((n) => n.id === node).snapshot,
     projects: () => projects,
+    'deployment-tasks': (_, node) => (node === 'local' ? jobs : []),
+    security: () => ({
+      sources: true,
+      items: [
+        {
+          ts,
+          kind: 'ssh',
+          outcome: 'denied',
+          method: 'SSH · пароль',
+          reason: 'Имя пользователя не найдено',
+          ip: '2001:db8::8',
+          port: 54123,
+          login: 'alice',
+          message: 'Failed password for invalid user alice from 2001:db8::8 port 54123 ssh2',
+        },
+        {
+          ts,
+          kind: 'firewall',
+          outcome: 'blocked',
+          ip: '192.0.2.90',
+          port: 443,
+          reason: 'Пакет отклонён',
+          message: '[UFW BLOCK] IN=eth0 SRC=192.0.2.90 DPT=443',
+        },
+        { ts, kind: 'security', message: 'Вход владельца · старое событие' },
+      ],
+    }),
+    'security-summary': () => ({ accepted: 2, denied: 1 }),
+    usage: () => ({ broker: true }),
     history: () => [{ ts: ts - 60, step: 60, cpu: 6, ram: 512, rd: 100, wr: 125 }],
     events: () => [],
     services: () => ({ control: true, items: [service], version: 0, warning: '' }),
@@ -275,6 +318,8 @@ async function fixture(page) {
     const name = node ? parts[2] : parts.join('/');
     const body = req.postDataJSON() || {};
     calls.push({ name, node, body });
+    if (name === 'security-summary' && node === 'edge')
+      return route.fulfill({ status: 404, json: { error: 'Older agent' } });
     if (name === 'stream')
       return route.fulfill({
         contentType: 'text/event-stream',
@@ -302,6 +347,9 @@ async function fixture(page) {
     }
     return route.fulfill({ json: responses[name](body, node) });
   });
-  return { commands, holdPreview, check: () => assert.deepEqual(errors, []) };
+  const setLan = (info) => {
+    lan = info;
+  };
+  return { commands, holdPreview, jobs, setLan, check: () => assert.deepEqual(errors, []) };
 }
 module.exports = { fixture, origin };

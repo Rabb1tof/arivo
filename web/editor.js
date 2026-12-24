@@ -15,6 +15,7 @@ import {
   iconButton,
   primary,
   heading,
+  segmented,
   tabs,
   help,
   close,
@@ -32,6 +33,7 @@ import {
 } from './components.js';
 import { state, call, mutate, go, refresh } from './client.js';
 import { methods, header } from './projects.js';
+import { submitDeployment } from './deployments.js';
 
 const split = (v) =>
   v
@@ -85,8 +87,32 @@ function proposal(f) {
 }
 function sync(f) {
   const method = f.elements.method.value;
-  const git = !!f.elements.repo.value.trim();
-  f.querySelector('[data-git]').hidden = !git;
+  const git = f.dataset.source === 'git';
+  f.querySelector('[data-repo]').hidden = !git;
+  f.elements.repo.disabled = !git;
+  f.elements.repo.required = git;
+  f.querySelector('[data-git]').hidden = !git || !f.elements.repo.value.trim();
+  $('#detect-hint').textContent = 'Ветка ' + (f.elements.branch.value || 'main');
+  $('#source-hint').textContent = git
+    ? method === 'docker'
+      ? 'Если файл называется Dockerfile, поле можно оставить пустым.'
+      : method === 'compose'
+        ? 'Путь к файлу в репозитории.'
+        : 'Путь к исполняемому файлу или задайте команду в «Профи».'
+    : method === 'docker'
+      ? 'Укажите готовый Docker-образ с тегом.'
+      : 'Укажите имя файла из /srv/arivo/sources.';
+  const commands = [
+    method === 'systemd' ? f.elements.build.value : '',
+    method !== 'compose' ? f.elements.start.value : '',
+  ].filter(Boolean);
+  paint(
+    '#command-hint',
+    commands.length
+      ? html`<small>Команды из «Профи»</small
+          >${commands.map((cmd) => html`<code class="break">${cmd}</code>`)}`
+      : html``,
+  );
   for (const node of f.querySelectorAll('[data-methods]'))
     node.hidden = !node.dataset.methods.split(' ').includes(method);
   const title = f.elements.source.closest('label').querySelector('span');
@@ -209,33 +235,67 @@ export async function editor(signal) {
     domains: [],
   };
   const source = card(
-    'Источник',
-    html`
-      <div class="grid2">
-        ${field('project', 'Имя проекта', p.project, { required: true, maxLength: 40, readonly: edit || fork, placeholder: 'my-api' })}
+    edit ? 'Запуск инстанса' : 'Источник и запуск',
+    html` <div class="col" id="project-source">
+      ${field('project', 'Название проекта', p.project, { required: true, maxLength: 40, readonly: edit || fork, placeholder: 'my-api' })}
+      <div ${edit || fork ? '' : 'data-pro'}>
         ${field('instance', 'Имя инстанса', fork ? 'test' : p.instance, { required: true, readonly: edit, maxLength: 40 })}
       </div>
-      ${field('repo', 'Git-репозиторий', p.repo, { type: 'url', placeholder: 'https://github.com/team/app.git' })}
-      <div class="col" data-git>
-        <div class="grid2">
-          ${field('branch', 'Ветка', p.branch || 'main')}${field('directory', 'Каталог проекта', p.directory, { placeholder: 'Корень репозитория' })}
+      <div class="col field-source">
+        <span class="soft">Источник</span>
+        ${segmented(
+          'Источник приложения',
+          'source-kind',
+          [
+            ['ready', 'Образ или файл'],
+            ['git', 'Из Git'],
+          ],
+          p.repo ? 'git' : 'ready',
+        )}
+      </div>
+      <div data-repo class="col">
+        ${field('repo', 'Git-репозиторий', p.repo, { type: 'url', placeholder: 'https://github.com/team/app.git' })}
+        <div class="col" data-git>
+          <div class="grid2" data-pro>
+            ${field('branch', 'Ветка', p.branch || 'main')}${field('directory', 'Каталог проекта', p.directory, { placeholder: 'Корень репозитория' })}
+          </div>
+          <div class="actions">
+            ${button('detect', 'Определить по файлам', { symbol: 'branch' })}<small
+              id="detect-hint"
+            ></small>
+          </div>
+          <div id="detected"></div>
         </div>
-        ${button('detect', 'Определить по файлам', { symbol: 'branch' })}
-        <div id="detected"></div>
       </div>
       ${select('method', 'Способ запуска', Object.entries(methods), p.method, 'launch-method')}
       ${field('source', 'Источник', p.source)}
+      <small id="source-hint"></small>
       <div data-methods="compose">
         ${field('service', 'Основной сервис Compose', p.service || 'web')}
       </div>
-      <div data-methods="systemd">${field('build', 'Команда сборки', p.build)}</div>
-      <div data-methods="systemd docker">
-        ${field('start', 'Команда запуска', p.start, { placeholder: 'По умолчанию' })}
+      <div data-pro class="col">
+        <div data-methods="systemd">${field('build', 'Команда сборки', p.build)}</div>
+        <div data-methods="systemd docker">
+          ${field('start', 'Команда запуска', p.start, { placeholder: 'По умолчанию' })}
+        </div>
+        ${field('version', 'Версия', fork ? '' : p.version, { placeholder: 'По коммиту или номеру релиза' })}
       </div>
-      ${field('version', 'Версия', fork ? '' : p.version, { placeholder: 'По коммиту или номеру релиза' })}
-    `,
-    '',
-    'Git необязателен. Для Compose и прямого запуска без Git укажите файл относительно /srv/arivo/sources. Выберите готовый образ или настройте сборку из исходников. Предложения можно изменить.',
+      <div data-simple id="command-hint"></div>
+      <div data-methods="compose">
+        ${button('preview', 'Проверить изменения портов', { symbol: 'net' })}
+      </div>
+      <div id="map-preview"></div>
+    </div>`,
+    segmented(
+      'Режим настройки',
+      'editor-mode',
+      [
+        ['simple', 'Простой'],
+        ['pro', 'Профи'],
+      ],
+      edit ? 'pro' : 'simple',
+    ),
+    'В простом режиме достаточно имени и источника. В режиме «Профи» доступны команды, переменные окружения, лимиты, порты и домены. При переключении заполненные поля сохраняются.',
   );
   const config = card(
     'Ресурсы и запуск',
@@ -266,23 +326,29 @@ export async function editor(signal) {
         ${numberField('bind', 'Порт на VPS · только 127.0.0.1', fork ? '' : p.bind, 1024, 65535)}
       </div>
       ${field('domains', 'Домены через запятую', fork ? '' : p.domains.join(', '), { placeholder: 'Без домена' })}
-      <div id="domain-hint"></div>
-      <div data-methods="compose">
-        ${button('preview', 'Проверить изменения портов', { symbol: 'net' })}
-      </div>
-      <div id="map-preview"></div>`,
+      <div id="domain-hint"></div> `,
     '',
     'Пустой порт на VPS оставляет сервис в сети Docker. Фоновый процесс можно запустить без порта. При запуске через Compose исходный файл остаётся неизменным.',
   );
   return {
     view: html`${edit || fork ? header(p, items, edit ? 'edit-project' : 'fork') : ''}
-      <form class="editor" data-form="deploy" id="deploy-form">
+      <form
+        class="editor"
+        data-form="deploy"
+        id="deploy-form"
+        data-mode="${edit ? 'pro' : 'simple'}"
+        data-source="${p.repo ? 'git' : 'ready'}"
+      >
         <div class="col">${source}</div>
-        <div class="col">
-          ${config}${network}
+        <div data-pro class="col">${config}${network}</div>
+        <div class="col deploy-bottom">
+          <small data-simple id="advanced-note"
+            >В «Профи» можно указать порт, домен, команды, переменные и лимиты.</small
+          >
           <div class="error" role="alert"></div>
           <div class="actions end">
-            ${button('go', 'Отмена', { id: 'projects' })}<button class="btn primary" type="submit">
+            ${button('go', 'Отмена', { id: 'projects' })}
+            <button class="btn primary" type="submit">
               ${icon('cloud')} ${edit ? 'Обновить инстанс' : 'Развернуть'}
             </button>
           </div>
@@ -291,14 +357,48 @@ export async function editor(signal) {
     mount() {
       const f = $('#deploy-form');
       f.elements.method.disabled = edit;
-      f.oninput = () => {
+      f.oninput = (e) => {
+        if (e.target.closest('[data-pro]')) {
+          $('#advanced-note').textContent =
+            'Вы задали параметры в «Профи». Они сохранятся при запуске.';
+        }
+        if (['repo', 'branch', 'directory'].includes(e.target.name))
+          $('#detected').replaceChildren();
         sync(f);
         invalidatePreview(f);
       };
+      f.addEventListener(
+        'invalid',
+        (e) => {
+          if (e.target.closest('[data-pro]')) setMode(f, 'pro');
+        },
+        true,
+      );
       sync(f);
     },
   };
 }
+function markSelection(f, action, value) {
+  for (const b of f.querySelectorAll('[data-action="' + action + '"]')) {
+    b.classList.toggle('on', b.dataset.id === value);
+    b.setAttribute('aria-pressed', String(b.dataset.id === value));
+  }
+}
+function setMode(f, value) {
+  f.dataset.mode = value;
+  markSelection(f, 'editor-mode', value);
+  sync(f);
+}
+on('editor-mode', (id, b) => setMode(b.form, id));
+on('source-kind', (id, b) => {
+  const f = b.form;
+  if (f.dataset.source === id) return;
+  f.dataset.source = id;
+  markSelection(f, 'source-kind', id);
+  resetLaunch(f);
+  $('#detected').replaceChildren();
+  sync(f);
+});
 onChange('launch-method', (_, el) => {
   resetLaunch(el.form);
   sync(el.form);
@@ -329,12 +429,25 @@ onForm('deploy', async (data, f) => {
     await preview(f);
     throw Error('Проверьте изменения портов и повторите запуск.');
   }
-  const r = await mutate('deploy', {
-    config,
-    edit: state.route === 'edit-project',
-    replace_env: !!data.replace_env || !!data.env.trim(),
-    preview: f.dataset.hash,
-  });
-  go('project', r.id);
-  toast('Релиз запущен');
+  const node = state.node;
+  const submit = f.querySelector('button[type=submit]');
+  const original = submit.textContent;
+  f.setAttribute('aria-busy', 'true');
+  submit.disabled = true;
+  submit.textContent = 'Разворачиваем…';
+  try {
+    const r = await submitDeployment({
+      config,
+      edit: state.route === 'edit-project',
+      replace_env: !!data.replace_env || !!data.env.trim(),
+      preview: f.dataset.hash,
+    });
+    if (f.isConnected && node === state.node) go('project', r.id);
+  } finally {
+    if (f.isConnected) {
+      submit.disabled = false;
+      submit.textContent = original;
+      f.removeAttribute('aria-busy');
+    }
+  }
 });

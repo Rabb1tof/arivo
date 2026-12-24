@@ -84,12 +84,14 @@ struct Raw {
     proc_ticks: u64,
     net: BTreeMap<String, (u64, u64)>,
     groups: BTreeMap<String, Counters>,
+    recorded: std::collections::BTreeSet<String>,
     snapshot: Snapshot,
 }
 #[derive(Clone)]
 pub struct Target {
     pub id: String,
     pub path: PathBuf,
+    pub record: bool,
 }
 fn read(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap_or_default()
@@ -199,8 +201,12 @@ fn group(path: &Path) -> Option<Counters> {
     let inode = fs::metadata(path).ok()?.ino();
     let cpu = entry(&read(path.join("cpu.stat")), "usage_usec");
     let ram = read(path.join("memory.current")).trim().parse().ok();
-    let (mut rd, mut wr) = (None, None);
-    for kv in read(path.join("io.stat")).split_whitespace() {
+    let io = fs::read_to_string(path.join("io.stat")).ok();
+    let (mut rd, mut wr) = match &io {
+        Some(s) if s.trim().is_empty() => (Some(0), Some(0)),
+        _ => (None, None),
+    };
+    for kv in io.as_deref().unwrap_or_default().split_whitespace() {
         if let Some(v) = kv.strip_prefix("rbytes=") {
             *rd.get_or_insert(0) += num(v)
         }
@@ -353,6 +359,11 @@ fn collect(mut host: Host, devices: &[String], targets: &[Target]) -> Result<Raw
         },
         proc_ticks,
         net,
+        recorded: targets
+            .iter()
+            .filter(|t| t.record)
+            .map(|t| t.id.clone())
+            .collect(),
         groups,
         snapshot,
     })
@@ -479,7 +490,9 @@ impl Batch {
             .or_default()
             .push(&s.usage, secs);
         for (id, u) in &s.services {
-            self.values.entry(id.clone()).or_default().push(u, secs)
+            if raw.recorded.contains(id) {
+                self.values.entry(id.clone()).or_default().push(u, secs)
+            }
         }
         for (name, (rx, tx)) in &raw.net {
             if let Some((r, t)) = prev.net.get(name) {
@@ -558,11 +571,14 @@ pub struct Point {
     pub ram_max: Option<u64>,
 }
 
+pub type Feed = (watch::Receiver<Arc<Snapshot>>, Option<watch::Receiver<()>>);
+
 #[derive(Clone)]
 pub struct Metrics {
     pub latest: watch::Sender<Arc<Snapshot>>,
     pub wake: Arc<Notify>,
     pub targets: Arc<RwLock<Vec<Target>>>,
+    live_services: watch::Sender<()>,
     pub inventory_version: Arc<AtomicU64>,
     recent: Arc<RwLock<VecDeque<Point>>>,
     db: Store,
@@ -573,17 +589,21 @@ impl Metrics {
             latest: watch::channel(Arc::new(Snapshot::default())).0,
             wake: Default::default(),
             targets: Default::default(),
+            live_services: watch::channel(()).0,
             inventory_version: Default::default(),
             recent: Default::default(),
             db,
         }
     }
-    pub fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
+    pub fn subscribe(&self, services: bool) -> Feed {
         let rx = self.latest.subscribe();
-        if self.latest.receiver_count() == 1 {
+        let interest = services.then(|| self.live_services.subscribe());
+        if self.latest.receiver_count() == 1
+            || (services && self.live_services.receiver_count() == 1)
+        {
             self.wake.notify_one()
         }
-        rx
+        (rx, interest)
     }
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut host = info();
@@ -597,7 +617,15 @@ impl Metrics {
         let mut last_hour = 0;
         let mut first = true;
         loop {
-            let targets = self.targets.read().await.clone();
+            let show_all = self.live_services.receiver_count() > 0;
+            let targets = self
+                .targets
+                .read()
+                .await
+                .iter()
+                .filter(|t| show_all || t.record)
+                .cloned()
+                .collect::<Vec<_>>();
             let h = host.clone();
             let d = devices.clone();
             match tokio::task::spawn_blocking(move || collect(h, &d, &targets)).await {

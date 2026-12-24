@@ -32,14 +32,17 @@ printf '{"arch":"%s","version":"%s","bytes":%s,"sha256":"%s","archive_sha256":"%
 openssl pkeyutl -sign -inkey "$key" -rawin -in "$stem.json" -out "$stem.sig"
 openssl pkey -in "$key" -pubout -out release.pub
 openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in "$stem.json" -sigfile "$stem.sig"
+for operation in install uninstall; do
 {
     printf '#!/bin/sh\nset -eu\numask 077\nchannel="%s"\n' "$channel"
     printf 'payload="%s"\n' "$payload"
     printf 'key="%s"\n' "$(base64 -w0 release.pub)"
+    printf 'operation="%s"\n' "$operation"
     cat "$here/bootstrap.sh.in"
-} > install.sh
-chmod 0755 install.sh
-sha256sum install.sh release.pub arivo-linux-*.json arivo-linux-*.sig arivo-linux-*.gz > SHA256SUMS
+} > "$operation.sh"
+chmod 0755 "$operation.sh"
+done
+sha256sum install.sh uninstall.sh release.pub arivo-linux-*.json arivo-linux-*.sig arivo-linux-*.gz > SHA256SUMS
 printf 'Packaged version %s (%s). Confirm the public key fingerprint before publishing.\n' "$version" "$arch"
 sha256sum release.pub
 if [ "$channel" != "${channel#https://}" ]; then

@@ -29,7 +29,11 @@ async function run() {
       child.once('exit', () => reject(Error('UI fixture not available')));
     });
     browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage({ viewport: { width: 1440, height: 940 }, locale: 'ru-RU' });
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 940 },
+      locale: 'ru-RU',
+    });
+    const page = await context.newPage();
     const saveCoverage = await require('./ui_coverage.cjs').startCoverage(page, 'browser');
     const by = (s) => page.locator(s);
     page.setDefaultTimeout(7500);
@@ -72,6 +76,9 @@ async function run() {
     await by('[data-form=begin] [name=name]').fill('owner');
     await by('[name=code]').fill(data.code);
     await by('[data-form=begin] button[type=submit]').click();
+    await by('[data-action=enroll-mode][data-id=totp]').waitFor();
+    await shot('sign-in-methods');
+    await by('[data-action=enroll-mode][data-id=totp]').click();
     const secret = await by('details.enroll code').textContent();
     const password = randomBytes(18).toString('hex');
     await by('[data-form=activate] input[name=password]').fill(password);
@@ -80,6 +87,50 @@ async function run() {
     await by('.hero').waitFor();
     await by('svg.spark path').first().waitFor({ state: 'attached' });
     assert.equal(await by('.metric').count(), 4);
+    const otpStep = Math.floor(Date.now() / 30000);
+    await page.setViewportSize({ width: 2560, height: 1280 });
+    for (const expanded of [false, true]) {
+      const rail = by('#side [data-action=rail]');
+      assert.equal(await rail.getAttribute('aria-expanded'), String(expanded));
+      const layout = await page.evaluate(() => {
+        const side = document.querySelector('#side').getBoundingClientRect();
+        const toggle = document.querySelector('#side [data-action=rail]').getBoundingClientRect();
+        const hero = document.querySelector('.hero').getBoundingClientRect();
+        return [
+          hero.left - side.right,
+          document.documentElement.clientWidth - hero.right,
+          toggle.left >= side.left && toggle.right <= side.right,
+          document.querySelector('#side').scrollWidth <=
+            document.querySelector('#side').clientWidth + 1,
+        ];
+      });
+      assert.ok(
+        Math.abs(layout[0] - layout[1]) < 2 && layout[1] <= 60 && layout[2] && layout[3],
+        'sidebar or dashboard width ' + JSON.stringify(layout),
+      );
+      await assertNoOverflow(page);
+      if (!expanded) await shot('wide');
+      await rail.click();
+    }
+    await page.setViewportSize({ width: 1440, height: 940 });
+    console.log('ok  browser_wide_view_fills_2560_with_both_rail_states');
+    await saveCoverage(true);
+    await page.reload();
+    await by('.hero').waitFor();
+    assert.equal(await by('[data-form=login]').count(), 0);
+    const fresh = await page.context().newPage();
+    await fresh.goto(data.url);
+    await fresh.locator('[data-form=login]').waitFor();
+    await fresh.close();
+    assert.ok(
+      await page.evaluate(
+        () =>
+          !localStorage.getItem('arivo-session') &&
+          !!sessionStorage.getItem('arivo-session') &&
+          !document.cookie.includes('arivo_'),
+      ),
+    );
+    console.log('ok  browser_f5_preserves_tab_and_independent_tab_still_requires_login');
     await shot('overview');
     await assertNoOverflow(page);
     await by('[data-plot=net]').hover();
@@ -119,12 +170,28 @@ async function run() {
     await by('.summary').waitFor();
     await by('[data-action=mode][data-id=panorama]').click();
     await by('.hero').waitFor();
+    await by('.security-strip').waitFor();
+    await nav('journal');
+    await by('#view').filter({ hasText: 'Системный журнал доступен после установки' }).waitFor();
     await nav('services');
     await by('#service-rows').waitFor();
     await shot('services');
     await nav('projects');
     await by('[data-id=deploy]').first().click();
+    await by('#deploy-form[data-mode=simple]').waitFor();
+    assert.equal(await by('[name=memory]').isVisible(), false);
+    assert.equal(await by('[name=instance]').inputValue(), 'prod');
     await by('[name=method]').selectOption('systemd');
+    await by('[name=project]').fill('test');
+    await by('[name=source]').fill('worker');
+    await shot('simple-project');
+    await by('[data-action=editor-mode][data-id=pro]').click();
+    await by('[name=memory]').fill('128');
+    await by('[data-action=editor-mode][data-id=simple]').click();
+    assert.equal(await by('[name=source]').inputValue(), 'worker');
+    await by('[data-action=editor-mode][data-id=pro]').click();
+    assert.equal(await by('[name=memory]').inputValue(), '128');
+    console.log('ok  browser_simple_and_pro_editor_preserve_draft');
     assert.equal(await by('[name=build]').isVisible(), true);
     await by('[name=method]').selectOption('compose');
     assert.equal(await by('[name=service]').isVisible(), true);
@@ -148,6 +215,11 @@ async function run() {
       await assertNoOverflow(page);
       if (['nodes', 'alerts', 'integrations', 'cleanup'].includes(pageName)) await shot(pageName);
     }
+    await nav('security');
+    await by('#security-list').filter({ hasText: '127.0.0.1' }).waitFor();
+    await by('#event-query').fill('owner');
+    await by('#security-list .audit-meta').filter({ hasText: 'owner' }).first().waitFor();
+    await shot('security');
     await nav('nodes');
     await by('[data-action=invite]').click();
     await by('dialog [name=name]').fill('extra-node');
@@ -201,6 +273,13 @@ async function run() {
     assert.ok(!(await page.content()).includes(endpoint));
     await page.keyboard.press('Escape');
     await nav('alerts');
+    assert.equal(await by('[name=daily]').isDisabled(), true);
+    await by('[name=summary-webhook]').check();
+    await by('[name=daily]').check();
+    assert.equal(await by('[name=at]').isDisabled(), false);
+    await by('[name=summary-webhook]').uncheck();
+    assert.equal(await by('[name=daily]').isDisabled(), true);
+    assert.equal(await by('[name=daily]').isChecked(), false);
     await by('[name=summary-webhook]').check();
     await by('[name=daily]').uncheck();
     await by('[name=minutes]').fill('8');
@@ -220,6 +299,9 @@ async function run() {
     await nav('alerts');
     await by('[data-form=rules]').waitFor();
     assert.equal(await by('[name=summary-webhook]').count(), 0);
+    assert.equal(await by('[name=daily]').isDisabled(), true);
+    assert.equal(await by('[name=at]').isDisabled(), true);
+    console.log('ok  browser_summary_requires_connected_recipient');
     console.log('ok  browser_alert_routing_traffic_limit_and_redacted_channel_lifecycle');
     await nav('settings');
     await by('[data-action=storage][data-id="5"]').click();
@@ -259,6 +341,18 @@ async function run() {
     );
     await by('dialog[open]').waitFor({ state: 'hidden' });
     await by('#scene.selectedArt').waitFor();
+    // Cross a real TOTP boundary. Refresh must not consume a second code.
+    if (Math.floor(Date.now() / 30000) === otpStep)
+      await new Promise((resolve) => setTimeout(resolve, 30050 - (Date.now() % 30000)));
+    await saveCoverage(true);
+    await page.reload();
+    await by('#scene.selectedArt').waitFor();
+    assert.ok(Math.floor(Date.now() / 30000) > otpStep);
+    console.log('ok  browser_reload_after_totp_step_does_not_log_out');
+    await by('[data-action=account]').click();
+    await by('dialog [data-action=sign-out]').first().click();
+    await by('[data-form=login]').waitFor();
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('arivo-session')), null);
     await saveCoverage(true);
     await page.reload();
     await by('[data-form=login] [name=name]').fill('owner');
@@ -306,10 +400,27 @@ async function run() {
       await by('[data-action=recover]').click();
       await by('[name=code]').fill(recovery.code);
       await by('[data-form=begin] button[type=submit]').click();
+      async function cancelPrompt(method, selector) {
+        await page.evaluate((key) => {
+          const original = navigator.credentials[key].bind(navigator.credentials);
+          navigator.credentials[key] = async (options) => {
+            navigator.credentials[key] = original;
+            if (!(options.publicKey.challenge instanceof Uint8Array)) throw Error('Bad challenge');
+            throw new DOMException('User cancelled', 'NotAllowedError');
+          };
+        }, method);
+        await by(selector).click();
+        await by('#toast').filter({ hasText: 'Можно повторить' }).waitFor();
+        await by(selector + ':not([data-pending])').waitFor();
+      }
+      assert.equal(await by('[data-action=activate-key]').isEnabled(), true);
+      await shot('passkey-methods');
+      await cancelPrompt('create', '[data-action=activate-key]');
       await by('[data-action=activate-key]').click();
       await by('.hero').waitFor();
       await by('[data-action=account]').click();
       await by('dialog [data-action=sign-out]').first().click();
+      await cancelPrompt('get', '[data-action=passkey-login]');
       await by('[data-action=passkey-login]').click();
       await by('.hero').waitFor();
       console.log('ok  browser_passkey_registration_and_login');
@@ -326,6 +437,46 @@ async function run() {
       await by('.hero').waitFor();
       assert.deepEqual(consoleErrors, []);
       console.log('ok  browser_sign_in_with_a_second_passkey');
+      await saveCoverage(true);
+      await page.reload();
+      await by('.hero').waitFor();
+      await by('[data-action=account]').click();
+      await by('dialog [data-action=sign-out]').first().click();
+      await by('[data-action=passkey-login]').waitFor();
+      const next = new Promise((resolve) =>
+        createInterface({ input: child.stdout }).once('line', resolve),
+      );
+      child.stdin.write('reset\n');
+      const code = JSON.parse(await next).code;
+      await saveCoverage(true);
+      await page.reload();
+      await by('[data-action=recover]').click();
+      await by('[name=code]').fill(code);
+      await by('[data-form=begin] button[type=submit]').click();
+      await by('[data-action=enroll-mode][data-id=password]').click();
+      assert.equal(await by('[name=otp]').count(), 0);
+      await by('[data-action=auth-methods]').click();
+      await by('[data-action=enroll-mode][data-id=password]').click();
+      const simple = randomBytes(24).toString('hex');
+      await by('[name=password]').fill(simple);
+      await by('[name=repeat]').fill('not matching');
+      await by('[data-form=activate] button[type=submit]').click();
+      await by('[role=alert]').filter({ hasText: 'Пароли не совпадают' }).waitFor();
+      await by('[name=repeat]').fill(simple);
+      await by('[data-form=activate] button[type=submit]').click();
+      await by('.hero').waitFor();
+      await by('[data-action=account]').click();
+      await by('dialog [data-action=sign-out]').first().click();
+      await by('[data-form=login]').waitFor();
+      assert.equal(await by('[name=otp],[data-action=passkey-login]').count(), 0);
+      await by('[name=password]').fill(simple);
+      await by('[data-form=login] button[type=submit]').click();
+      await by('.hero').waitFor();
+      await saveCoverage(true);
+      await page.reload();
+      await by('.hero').waitFor();
+      assert.deepEqual(consoleErrors, []);
+      console.log('ok  browser_password_only_activation_login_and_refresh');
     }
     await saveCoverage();
     console.log('ok  browser_panorama_theme_mobile_and_no_exceptions');

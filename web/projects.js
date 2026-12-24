@@ -31,6 +31,7 @@ import {
 } from './components.js';
 import { state, call, mutate, go, refresh } from './client.js';
 import { logView } from './logs.js';
+import { deploying, pending, currentTask, taskBadge } from './deployments.js';
 import { detailChart, draw, addPoint, rangePicker } from './charts.js';
 
 export const methods = {
@@ -48,46 +49,60 @@ function usage(p, s) {
       : null;
   return { cpu: sum('cpu'), ram: sum('ram'), rd: sum('rd'), wr: sum('wr') };
 }
+function newDeployments(items) {
+  return html`${pending()
+    .filter((t) => !items.some((p) => p.id === t.target))
+    .map(
+      (t) =>
+        html` <button class="card task-row" data-action="project" data-id="${t.target}">
+          ${badge(symbols[t.method])}<b class="grow break">${t.target}</b>${taskBadge()}
+        </button>`,
+    )}`;
+}
 export function projectTable(items) {
   items = [...items].sort((a, b) => Number(b.runtime.running) - Number(a.runtime.running));
+  if (!items.length && pending().length) return newDeployments(items);
   if (!items.length)
     return html`<div class="card">${empty('На этом сервере ещё нет проектов.')}</div>`;
-  return html`<div class="table card">
-    <table>
-      <thead>
-        <tr>
-          <th style="width:27%">Проект</th>
-          <th class="statcol">Статус</th>
-          <th class="sm-hide">Тип запуска</th>
-          <th class="desktop">CPU</th>
-          <th class="desktop">ОЗУ</th>
-          <th class="tablet-hide">Домен</th>
-          <th style="width:58px" aria-label="Управление"></th>
-        </tr>
-      </thead>
-      <tbody>
-        ${items.map(
-          (p) =>
-            html`<tr data-action="project" data-id="${p.id}">
-              <td>
-                <button class="projectlink">
-                  ${badge(symbols[p.method])}<span class="grow"
-                    ><b class="trunc">${p.project}</b
-                    ><small class="trunc">${p.version} · ${p.instance}</small></span
-                  >
-                </button>
-              </td>
-              <td class="statcol">${status(p.runtime.running)}</td>
-              <td class="sm-hide soft">${methods[p.method]}</td>
-              <td class="desktop" data-usage="cpu">—</td>
-              <td class="desktop" data-usage="ram">—</td>
-              <td class="tablet-hide soft" title="${route(p)}">${p.domains[0] || '—'}</td>
-              <td>${iconButton('project', 'Управление ' + p.project, 'more', p.id, 'ghost')}</td>
-            </tr>`,
-        )}
-      </tbody>
-    </table>
-  </div>`;
+  return html`${newDeployments(items)}
+    <div class="table card">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:27%">Проект</th>
+            <th class="statcol">Статус</th>
+            <th class="sm-hide">Тип запуска</th>
+            <th class="desktop">CPU</th>
+            <th class="desktop">ОЗУ</th>
+            <th class="tablet-hide">Домен</th>
+            <th style="width:58px" aria-label="Управление"></th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items.map(
+            (p) =>
+              html`<tr data-action="project" data-id="${p.id}">
+                <td>
+                  <button class="projectlink">
+                    ${badge(symbols[p.method])}<span class="grow"
+                      ><b class="trunc">${p.project}</b
+                      ><small class="trunc">${p.version} · ${p.instance}</small></span
+                    >
+                  </button>
+                </td>
+                <td class="statcol">
+                  ${deploying(p.id) ? taskBadge() : status(p.runtime.running)}
+                </td>
+                <td class="sm-hide soft">${methods[p.method]}</td>
+                <td class="desktop" data-usage="cpu">—</td>
+                <td class="desktop" data-usage="ram">—</td>
+                <td class="tablet-hide soft" title="${route(p)}">${p.domains[0] || '—'}</td>
+                <td>${iconButton('project', 'Управление ' + p.project, 'more', p.id, 'ghost')}</td>
+              </tr>`,
+          )}
+        </tbody>
+      </table>
+    </div>`;
 }
 export function projectNumbers(items, s) {
   const rows = document.querySelectorAll('tr[data-action=project]');
@@ -110,7 +125,11 @@ function instanceRow(p) {
       >
       <small class="break">${route(p)}</small>
     </button>
-    <div>${status(p.runtime.running)}<small>${methods[p.method]} · ${p.version}</small></div>
+    <div>
+      ${deploying(p.id) ? taskBadge() : status(p.runtime.running)}<small
+        >${methods[p.method]} · ${p.version}</small
+      >
+    </div>
     <div class="actions">
       ${button('project-logs', 'Логи', { id: p.id, symbol: 'list' })}${iconButton('edit-project', 'Настройки', 'settings', p.id)}${iconButton('project', 'Открыть инстанс', 'more', p.id, 'ghost')}
     </div>
@@ -134,7 +153,7 @@ export async function projects(signal) {
   return {
     view: html`${heading('Запущено ' + items.filter((i) => i.runtime.running).length + ' из ' + items.length, primary('go', 'Развернуть', 'plus', 'deploy'))}
       <div class="col">
-        ${items.length ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
+        ${newDeployments(items)}${items.length || pending().length ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
       </div>`,
   };
 }
@@ -145,7 +164,7 @@ export function header(p, all, tab) {
       <div class="row wrap">
         <button class="row projectTitle" data-action="project" data-id="${p.id}">
           ${badge(symbols[p.method])}<b>${p.project}</b></button
-        >${status(p.runtime.running)}
+        >${deploying(p.id) ? taskBadge() : status(p.runtime.running)}
       </div>
       <div class="actions">
         ${select(
@@ -190,6 +209,7 @@ on('release-history', async (id) => {
                 ${badge(event.outcome === 'failed' ? 'alerts' : 'events', event.outcome === 'failed' ? 'gold' : 'blue')}
                 <div class="grow break">
                   <b>${event.message}</b>
+                  ${event.reason ? html`<small>${event.reason}</small>` : ''}
                   <small>${event.actor === 'git' ? 'Git' : 'Владелец'} · ${stamp(event.ts)}</small>
                 </div>
                 ${status(event.outcome === 'done', 'Готово', 'Ошибка')}
@@ -201,6 +221,10 @@ on('release-history', async (id) => {
 });
 
 function control(p) {
+  if (deploying(p.id))
+    return html`<small
+      >Обновляем инстанс. До проверки новой версии доступна предыдущая конфигурация.</small
+    >`;
   const id = p.id,
     run = p.runtime.running;
   return html`<div class="actions">
@@ -214,7 +238,23 @@ function control(p) {
 export async function project(signal) {
   const all = await call('projects', {}, signal);
   const p = all.find((p) => p.id === state.id);
-  if (!p) throw Error('Инстанс не найден');
+  if (!p) {
+    const job = currentTask(state.id);
+    if (!job) throw Error('Инстанс не найден');
+    return {
+      view: card(
+        job.target,
+        html`<div class="col" id="deploy-placeholder">
+          ${job.state === 'running' ? taskBadge() : html`<b class="bad">Не удалось развернуть</b>`}
+          <p>
+            ${job.state === 'running' ? 'Готовим первый релиз. Можно перейти в другой раздел.' : job.message}
+          </p>
+          <small>${methods[job.method]} · ${stamp(job.started)}</small>
+          <div>${button('go', 'Все проекты', { id: 'projects' })}</div>
+        </div>`,
+      ),
+    };
+  }
   const top = header(p, all, state.route);
   if (state.route === 'project-logs') return logView(p.project, p.runtime.targets, top);
   if (state.route === 'branches') return branches(p, all, top, signal);

@@ -23,6 +23,7 @@ import {
 import { state, call, auth, go, refresh } from './client.js';
 import { metricCards, detailChart, renderCharts, series, addPoint, rangePicker } from './charts.js';
 import { PlotProbe } from './plot.js';
+import { eventList, securityStrip } from './audit.js';
 import { showScene, appearanceSettings } from './appearance.js';
 
 import { projectTable, projectNumbers } from './projects.js';
@@ -69,12 +70,6 @@ function hero(s) {
     </div>
   </section>`;
 }
-export function eventList(items) {
-  if (!items.length) return empty('Событий пока нет');
-  return html`<div>
-    ${items.map((item) => html`<div class="list-row"><span class="muted">${icon(item.kind === 'security' ? 'lock' : item.kind === 'error' ? 'alerts' : 'events', 17)}</span><span class="grow">${item.message}</span><small>${stamp(item.ts)}</small></div>`)}
-  </div>`;
-}
 function hostDetails(s) {
   return html`<div class="split">
     ${facts([
@@ -93,11 +88,12 @@ function hostDetails(s) {
 }
 export async function overview(signal) {
   const monitor = state.route === 'monitor';
-  const [s, points, events, projects] = await Promise.all([
+  const [s, points, events, projects, accessSummary] = await Promise.all([
     call('overview', {}, signal),
     call('history', { range: state.range }, signal),
     call('events', {}, signal),
     call('projects', {}, signal),
+    call('security-summary', {}, signal).catch(() => null),
   ]);
   if (!s.ts) throw Error('Сборщик ещё не получил показатели сервера.');
   state.snapshot = s;
@@ -117,6 +113,7 @@ export async function overview(signal) {
           </section>`
         : ''
     }
+    ${monitor ? '' : securityStrip(accessSummary)}
     <section id="home-projects">
       ${heading('Проекты', primary('go', 'Развернуть', 'plus', 'deploy'))} ${projectTable(projects)}
     </section>
@@ -157,7 +154,8 @@ export async function activity(signal) {
 }
 import { serverSettings } from './preferences.js';
 export async function settings(signal) {
-  const [access, options] = await Promise.all([auth('status'), serverSettings(signal)]);
+  const access = await auth('status');
+  const options = await serverSettings(signal, access.password);
   return {
     view: html`${heading('Общие настройки', html`<div class="actions">${button('go', 'Очистка диска', { id: 'cleanup', symbol: 'cleanup' })}${button('go', 'Обновления', { id: 'updates', symbol: 'rotate' })}${button('go', 'Нагрузка панели', { id: 'usage', symbol: 'monitor' })}</div>`)}
       <div class="split setup">
@@ -168,7 +166,10 @@ export async function settings(signal) {
               ['Владелец', state.owner],
               ['Адрес панели', location.origin],
               ['Ключ доступа', access.has_key ? 'Настроен' : 'Не добавлен'],
-              ['Второй фактор', access.password ? 'Настроен' : 'Вход по ключу'],
+              [
+                'Второй фактор',
+                access.totp ? 'Настроен' : access.password ? 'Отключён' : 'Вход по ключу',
+              ],
             ])}
             <div class="actions">
               ${access.passkey ? button('add-key', 'Добавить ключ', { symbol: 'lock' }) : ''}${button('sign-out', 'Выйти на всех устройствах', { id: 'all' })}

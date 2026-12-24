@@ -366,6 +366,7 @@ impl Node {
         config: Config,
         preview: Option<String>,
         actor: &'static str,
+        request: Option<&str>,
     ) -> Result<Value> {
         config.validate()?;
         let all = self.deployments().await?;
@@ -377,6 +378,7 @@ impl Node {
                 "Способ уже созданного инстанса закреплён. Создайте новый инстанс"
             );
         }
+        let task = self.tasks.begin(&config, actor, request);
         let value = match self
             .broker
             .run(Task::Deploy {
@@ -387,6 +389,8 @@ impl Node {
         {
             Ok(value) => value,
             Err(error) => {
+                crate::trace::Trace::failure("deploy", &error);
+                task.finish(false, &error.to_string());
                 self.db
                     .record(
                         "error",
@@ -406,6 +410,7 @@ impl Node {
                 format!("{id} · Развёрнута версия {}", item.config.version),
             )
             .await?;
+        task.finish(true, &format!("Версия {}", item.config.version));
         Ok(item.exposed())
     }
 
@@ -470,8 +475,13 @@ impl Node {
                         })
                         .await;
                 }
-                self.deploy_locked(config, data["preview"].as_str().map(str::to_owned), "owner")
-                    .await
+                self.deploy_locked(
+                    config,
+                    data["preview"].as_str().map(str::to_owned),
+                    "owner",
+                    data["request_id"].as_str(),
+                )
+                .await
             }
             "lifecycle" => {
                 let id = text(&data, "id")?;
@@ -508,6 +518,7 @@ impl Node {
                 {
                     Ok(value) => value,
                     Err(error) => {
+                        crate::trace::Trace::failure("lifecycle", &error);
                         self.db
                             .record(
                                 "error",
@@ -611,7 +622,7 @@ impl Node {
                 if d.runtime.revision.get(..12) == Some(config.version.as_str()) {
                     config.version.clear();
                 }
-                self.deploy_locked(config, None, "git").await?;
+                self.deploy_locked(config, None, "git", None).await?;
                 updated += 1;
             }
         } else if project.clone().filter(|d| d.config.automatic).count() < r.max {
@@ -654,7 +665,7 @@ impl Node {
                         .replace("{instance}", &config.instance),
                 );
             }
-            self.deploy_locked(config, None, "git").await?;
+            self.deploy_locked(config, None, "git", None).await?;
             updated = 1;
         }
         Ok(json!({"updated":updated}))

@@ -11,7 +11,8 @@ from http_smoke import Panel
 
 def root(*args):
     extra = []
-    if args[0] == "arivo" and os.environ.get("ARIVO_CLI_PROFILE"):
+    cli = args[0] == "arivo" or (args[0] == "sh" and Path(args[1]).name == "uninstall.sh")
+    if cli and os.environ.get("ARIVO_CLI_PROFILE"):
         extra = ["env", "LLVM_PROFILE_FILE=" + os.environ["ARIVO_CLI_PROFILE"]]
     return subprocess.check_output(["sudo", "-n", *extra, *args], text=True).strip()
 
@@ -67,7 +68,15 @@ def main():
     security = p.node("security")
     assert security["sources"]
     assert any(event["kind"] == "security" for event in security["items"])
+    denied = next(event for event in security["items"] if event["kind"] == "error")
+    assert denied["login"] == "owner" and denied["ip"] == "127.0.0.1"
+    assert denied["outcome"] == "failed" and "Перезапуск не разрешён" in denied["reason"]
+    print("ok  denied_restart_records_owner_peer_and_policy_reason")
     print("ok  broker_journal_and_panel_audit_are_available")
+    with p.stream("logs/server:journal") as stream:
+        packet=next(json.loads(line[5:]) for line in stream if line.startswith(b"data:"))
+        assert packet["text"] and not packet["end"]
+    print("ok  server_journal_stream_without_service_selection")
     with p.stream() as stream:
         samples = []
         for line in stream:

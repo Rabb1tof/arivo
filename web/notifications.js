@@ -203,7 +203,7 @@ export async function alerts(signal) {
     html`<section class="col routeLine">
       <h3>${label}</h3>
       <div class="row wrap">
-        ${active.map((k) => toggle(topic + '-' + k, names[k], (r.routes[topic] || []).includes(k)))}
+        ${active.map((k) => toggle(topic + '-' + k, names[k], (r.routes[topic] || []).includes(k), topic === 'summary' ? 'summary-route' : ''))}
       </div>
     </section>`;
   return {
@@ -224,18 +224,33 @@ export async function alerts(signal) {
           )}
           ${card(
             'Ежедневная сводка',
-            html`${toggle('daily', 'Отправлять по расписанию', r.daily)}
-            ${field('at', 'Время · МСК', pad(r.hour) + ':' + pad(r.minute), { type: 'time', required: true })}`,
+            html`${toggle('daily', 'Отправлять по расписанию', r.daily, 'daily-toggle')}
+              <small id="summary-reason"
+                >${active.length ? 'Выберите получателя в разделе «Сводка».' : 'Сначала подключите канал в разделе «Интеграции».'}</small
+              >
+              ${field('at', 'Время · МСК', pad(r.hour) + ':' + pad(r.minute), { type: 'time', required: true })}`,
           )}
         </div>
         ${card('Получатели', active.length ? html`<div>${Object.entries(topics).map(route)}</div>` : empty('Подключите первый канал уведомлений.', button('go', 'Подключить', { id: 'integrations', symbol: 'plus' })))}
       </div>`,
       'Сохранить правила',
     )}`,
+    mount: syncSchedule,
   };
 }
-onForm('rules', async (data) => {
-  const [hour, minute] = data.at.split(':').map(Number);
+function syncSchedule() {
+  const form = $('[data-form=rules]');
+  const enabled = !!form.querySelector('[data-change=summary-route]:checked');
+  const toggle = form.elements.daily;
+  toggle.disabled = !enabled;
+  if (!enabled) toggle.checked = false;
+  form.elements.at.disabled = !toggle.checked;
+  $('#summary-reason').hidden = enabled;
+}
+onChange('summary-route', syncSchedule);
+onChange('daily-toggle', syncSchedule);
+onForm('rules', async (data, f) => {
+  const [hour, minute] = f.elements.at.value.split(':').map(Number);
   const routes = Object.fromEntries(
     Object.keys(topics).map((t) => [t, Object.keys(names).filter((k) => data[t + '-' + k])]),
   );

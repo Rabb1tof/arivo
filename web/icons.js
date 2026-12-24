@@ -50,6 +50,7 @@ const $ = (s) => document.querySelector(s),
 Object.assign(paths, {
   nodes: paths.server,
   traffic: paths.net,
+  journal: paths.list,
   services: paths.layers,
   security: 'M12 2l8 3v6c0 6-5 9-8 11-3-2-8-5-8-11V5zM8 11l3 3 5-5',
 });

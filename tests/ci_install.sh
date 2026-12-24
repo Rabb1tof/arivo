@@ -32,6 +32,7 @@ sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channe
   mv saved arivo-linux-x86_64.gz
 )
 python3 -u tests/lab_bootstrap.py "$binary" "$scratch/test.pem"
+python3 -u tests/lab_lan.py
 "${installer[@]}" sh "$channel/install.sh" panel --local > "$scratch/setup"
 cmp "$binary" /usr/local/bin/arivo
 test "$(systemctl show arivo -p User --value)" = arivo
@@ -88,3 +89,6 @@ python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["last"]["state"
 cmp "$binary" /usr/local/bin/arivo
 curl -fsS http://127.0.0.1:8731/healthz
 echo "ok  signed_installer_and_automatic_rollback"
+# Restore the functional test channel before exercising the standalone uninstaller.
+sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channel"
+python3 -u tests/lab_uninstall.py "$channel/uninstall.sh"

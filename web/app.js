@@ -17,14 +17,25 @@ import {
   dialog,
   empty,
 } from './components.js';
-import { state, panel, auth, clearSession, signedIn, go, stream, refresh } from './client.js';
+import {
+  state,
+  panel,
+  auth,
+  clearSession,
+  signedIn,
+  go,
+  stream,
+  refresh,
+  rememberNode,
+} from './client.js';
 import { showLogin } from './auth.js';
+import { watchTasks } from './deployments.js';
 import { applyAppearance, saveAppearance, theme } from './appearance.js';
 import { PlotProbe } from './plot.js';
 import { overview, activity, settings, usage } from './overview.js';
 
 import { services, workload, security } from './services.js';
-import { logs } from './logs.js';
+import { logs, journal } from './logs.js';
 import { projects, project } from './projects.js';
 import { editor } from './editor.js';
 import { domains } from './domains.js';
@@ -53,6 +64,7 @@ const routes = {
   workload: ['Метрики сервиса', workload],
   security: ['Безопасность', security],
   logs: ['Логи', logs],
+  journal: ['Логи сервера', journal],
   overview: ['Обзор', overview],
   monitor: ['Мониторинг', overview],
   events: ['События', activity],
@@ -63,7 +75,7 @@ const routes = {
 const groups = [
   ['nodes'],
   ['overview', 'projects', 'services', 'domains', 'cleanup'],
-  ['traffic', 'security'],
+  ['traffic', 'security', 'journal'],
   ['alerts', 'integrations', 'settings'],
 ];
 const parents = {
@@ -99,6 +111,7 @@ function railButton() {
     aria-controls="side"
     aria-expanded="${String(!theme.slim)}"
     data-action="rail"
+    title="${theme.slim ? 'Развернуть меню' : 'Свернуть меню'}"
   >
     <svg
       width="20"
@@ -135,7 +148,7 @@ function navigation() {
   paint(
     '#side',
     html`<div class="brand">
-        ${mark()}${iconButton('menu', 'Закрыть меню', 'close', '', 'ghost ml mobnav')}
+        ${mark()}${railButton()}${iconButton('menu', 'Закрыть меню', 'close', '', 'ghost ml mobnav')}
       </div>
       ${groups.map((keys, i) =>
         keys.some((k) => routes[k])
@@ -188,7 +201,6 @@ function navigation() {
       </div>
       <div class="pagebar">
         <div class="row headleft">
-          ${railButton()}
           <h1>${title}</h1>
         </div>
         <div class="row headright">
@@ -279,7 +291,10 @@ async function render() {
       result.update?.(s);
     };
     if (result.update && alive()) {
-      stopStream = stream('stream', update, () => {
+      const source = ['services', 'workload'].includes(state.route)
+        ? 'stream?services=1'
+        : 'stream';
+      stopStream = stream(source, update, () => {
         if (here === generation) {
           state.online = false;
           const alert = $('#connection');
@@ -306,12 +321,20 @@ async function start() {
     state.settings = settings;
     const active = nodes.find((n) => n.id === state.node) || nodes[0];
     state.node = active.id;
+    rememberNode();
     state.snapshot = active.snapshot;
+    await watchTasks();
     await render();
   } catch (e) {
     if (signedIn()) paint('#view', empty(e.message, button('retry-start', 'Повторить')));
   }
 }
+window.addEventListener('task-open', async (e) => {
+  reset();
+  state.node = e.detail.node;
+  history.replaceState(null, '', '#project/' + encodeURIComponent(e.detail.id));
+  await start();
+});
 on('retry', refresh);
 on('retry-start', start);
 on('go', (page) => go(page));

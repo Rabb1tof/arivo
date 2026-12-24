@@ -31,7 +31,7 @@ impl Store {
             PRAGMA trusted_schema=OFF;",
         )?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version <= 3, "Database is newer than this binary");
+        ensure!(version <= 4, "Database is newer than this binary");
         if version == 0 {
             c.execute_batch(include_str!("../schema.sql"))?;
         }
@@ -40,6 +40,9 @@ impl Store {
         }
         if version < 3 {
             c.execute_batch(include_str!("../migrations/003-project-events.sql"))?;
+        }
+        if version < 4 {
+            c.execute_batch(include_str!("../migrations/004-audit.sql"))?;
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(c)),
@@ -112,10 +115,23 @@ impl Store {
             (Some(id.to_owned()), Some(who), Some(state))
         });
         let (kind, what) = (category.to_owned(), message.into());
+        let trace = crate::trace::Trace::current();
+        let actor = actor.or(trace.login.as_ref().map(|_| "owner"));
+        let outcome = outcome.or_else(|| {
+            actor.map(|_| {
+                if category == "error" {
+                    "failed"
+                } else {
+                    "done"
+                }
+            })
+        });
         self.run(move |c| {
             c.execute(
-                "INSERT INTO events(ts,kind,message,target,actor,outcome) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![now(),kind,what.chars().take(640).collect::<String>(),target,actor,outcome],
+                "INSERT INTO events(ts,kind,message,target,actor,outcome,ip,login,client,method,reason)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![now(),kind,what.chars().take(640).collect::<String>(),target,actor,outcome,
+                    trace.ip.map(|ip|ip.to_string()),trace.login,trace.client,trace.method,trace.reason],
             )?;
             // Event count and age both bound storage, even during an incident.
             if c.last_insert_rowid() % 64 == 0 {
@@ -132,6 +148,21 @@ impl Store {
     pub async fn events(&self, kind: Option<String>, count: u32) -> Result<Vec<Value>> {
         self.event_list(kind, None, count).await
     }
+    pub async fn security_summary(&self) -> Result<Value> {
+        self.run(|c| {
+            let mut query=c.prepare_cached("SELECT
+                COUNT(*) FILTER(WHERE outcome='done' OR (outcome IS NULL AND message LIKE 'Вход владельца%')),
+                COUNT(*) FILTER(WHERE outcome='failed' OR (outcome IS NULL AND message LIKE 'Неудачная попытка%')),
+                MAX(ts)
+                FROM events WHERE kind='security' AND ts>=?1 AND
+                  (target='login' OR (target IS NULL AND (message LIKE 'Вход владельца%' OR message LIKE 'Неудачная попытка%')))")?;
+            Ok(query.query_row([now()-86400],|row|Ok(json!({
+                "accepted":row.get::<_,u32>(0)?,
+                "denied":row.get::<_,u32>(1)?,
+                "latest":row.get::<_,Option<i64>>(2)?
+            })))?)
+        }).await
+    }
     pub async fn event_list(
         &self,
         kind: Option<String>,
@@ -140,7 +171,7 @@ impl Store {
     ) -> Result<Vec<Value>> {
         self.run(move |c| {
             let mut s = c.prepare_cached(
-                "SELECT id,ts,kind,message,target,actor,outcome FROM events
+                "SELECT id,ts,kind,message,target,actor,outcome,ip,login,client,method,reason FROM events
                 WHERE (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR target=?2)
                 ORDER BY id DESC LIMIT ?3",
             )?;
@@ -149,7 +180,10 @@ impl Store {
                     "id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,
                     "kind":r.get::<_,String>(2)?,"message":r.get::<_,String>(3)?,
                     "target":r.get::<_,Option<String>>(4)?, "actor":r.get::<_,Option<String>>(5)?,
-                    "outcome":r.get::<_,Option<String>>(6)?
+                    "outcome":r.get::<_,Option<String>>(6)?,
+                    "ip":r.get::<_,Option<String>>(7)?,"login":r.get::<_,Option<String>>(8)?,
+                    "client":r.get::<_,Option<String>>(9)?,"method":r.get::<_,Option<String>>(10)?,
+                    "reason":r.get::<_,Option<String>>(11)?
                 }))
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)

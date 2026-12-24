@@ -115,6 +115,20 @@ async function run() {
     await act('rail').click();
     await by('[data-change=node]').selectOption('edge');
     await by('.hero h2').filter({ hasText: 'edge-fixture' }).waitFor();
+    assert.equal(await by('.security-strip').count(), 0);
+    await nav('security');
+    await by('#security-list').filter({ hasText: 'Данные об источнике не записаны' }).waitFor();
+    await by('#event-query').fill('2001:db8::8');
+    assert.equal(await by('.audit-row').count(), 1);
+    const ssh = by('.audit-row').first();
+    assert.match(await ssh.innerText(), /alice.+2001:db8::8.+54123/);
+    await ssh.locator('summary').click();
+    assert.ok((await ssh.innerText()).includes('Failed password for invalid user'));
+    await by('#event-query').clear();
+    await by('#source-select').selectOption('firewall');
+    assert.equal(await by('.audit-row').count(), 1);
+    assert.match(await by('.audit-row').innerText(), /192\.0\.2\.90.+443/);
+    console.log('ok  browser_ssh_firewall_metadata_and_legacy_agent_without_summary');
     await nav('nodes');
     await act('switch-node', 'local').click();
     await by('.hero h2').filter({ hasText: 'panel-fixture' }).waitFor();
@@ -145,6 +159,8 @@ async function run() {
     await act('go', 'deploy').click();
     const input = (name) => field(name, '#deploy-form');
     await input('project').fill('shop');
+    await act('source-kind', 'git').click();
+    await act('editor-mode', 'pro').click();
     await input('repo').fill('https://example.test/team/shop.git');
     await act('use-host').click();
     assert.equal(await input('domains').inputValue(), 'shop.example.test');
@@ -177,6 +193,13 @@ async function run() {
     assert.equal(await by('#map-preview').innerText(), '');
     assert.equal(api.commands('detect')[0].branch, 'main');
     assert.equal(api.commands('deploy').length, 0);
+    await input('cpu').fill('300');
+    await act('editor-mode', 'simple').click();
+    await submit('#deploy-form');
+    await by('#deploy-form[data-mode=pro]').waitFor();
+    assert.equal(await input('cpu').inputValue(), '300');
+    assert.equal(api.commands('deploy').length, 0);
+    console.log('ok  browser_invalid_advanced_option_opens_pro_without_sending');
     console.log('ok  browser_contract_git_suggestions_clear_incompatible_commands_and_preview');
 
     await nav('projects');
@@ -303,6 +326,65 @@ async function run() {
     await confirm();
     assert.equal(api.commands('panel/rollback-panel').length, 1);
     console.log('ok  browser_contract_rollout_order_observer_exclusion_retry_and_rollback');
+    await nav('projects');
+    api.setLan({
+      wsl: true,
+      address: '172.20.100.4:8731',
+      alias: '192.168.11.32:8731',
+      fingerprint: 'A'.repeat(64),
+    });
+    await nav('settings');
+    const net = by('.network-info');
+    assert.equal(await net.locator('a').first().getAttribute('href'), 'https://172.20.100.4:8731');
+    assert.equal(await net.locator('a').nth(1).getAttribute('href'), 'https://192.168.11.32:8731');
+    await net.locator('.wsl-network summary').click();
+    const commands = await net.locator('.wsl-network code').allTextContents();
+    assert.equal(commands.length, 5);
+    assert.ok(commands.every((v) => !v.includes('\n') && !v.includes('0.0.0.0')));
+    assert.ok(
+      commands[1].includes(
+        'listenaddress=192.168.11.32 listenport=8731 connectaddress=172.20.100.4',
+      ),
+    );
+    assert.ok(
+      commands[2].includes('-Profile Private') &&
+        commands[2].endsWith('-RemoteAddress LocalSubnet'),
+    );
+    assert.ok(commands[3].includes('delete v4tov4 listenaddress=192.168.11.32'));
+    assert.equal(await act('access-mode', 'direct').count(), 0);
+    await page.setViewportSize({ width: 390, height: 840 });
+    assert.ok(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+    );
+    await page.setViewportSize({ width: 1380, height: 910 });
+    api.setLan(null);
+    await nav('projects');
+    console.log('ok  browser_lan_link_and_scoped_wsl_forwarding_with_undo');
+    const job = {
+      id: 'test-job',
+      state: 'running',
+      target: 'fresh:prod',
+      method: 'docker',
+      started: Math.floor(Date.now() / 1000),
+    };
+    api.jobs.push(job);
+    await hits(true);
+    await page.reload();
+    await by('#deploy-dock [data-state=running]').waitFor();
+    job.state = 'failed';
+    job.message = 'Сборка остановлена';
+    api.jobs.push({ ...job, id: 'older-job', target: 'old:prod' });
+    await hits(true);
+    await page.reload();
+    await by('#deploy-dock [data-state=failed]').filter({ hasText: job.message }).waitFor();
+    assert.equal(await by('#deploy-dock .task-notice').count(), 1);
+    await act('jump-task', job.id).click();
+    await by('#deploy-placeholder .bad').waitFor();
+    assert.match(await by('#deploy-placeholder').innerText(), /Сборка остановлена/);
+    await act('dismiss-task', job.id).click();
+    await by('#deploy-dock').waitFor({ state: 'hidden' });
+    assert.equal(api.commands('deploy').length, 0);
+    console.log('ok  browser_completion_during_reload_restores_only_known_job_without_reposting');
     api.check();
     await hits();
   } finally {

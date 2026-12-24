@@ -37,6 +37,7 @@ def check_command(www, temp, channel):
         assert not list(temp.iterdir()), "bootstrap did not clean its temporary file"
         if should_succeed:
             assert b"http://localhost:8731" in result.stdout
+            assert b"https://" in result.stdout and b"SHA-256" in result.stdout
         else:
             assert not Path("/usr/local/bin/arivo").exists()
 
@@ -53,8 +54,16 @@ def check_command(www, temp, channel):
     print("ok  one_liner_refuses_changed_loader_manifest_signature_or_binary")
     invoke(True, short=True)
     print("ok  readme_curl_pipe_installs_without_root_shell_or_interactive_stdin")
+    pid = root("systemctl", "show", "arivo", "-p", "MainPID", "--value")
     invoke(True)
+    assert int(pid) > 0 and pid == root("systemctl", "show", "arivo", "-p", "MainPID", "--value")
     print("ok  one_liner_downloads_and_installs_over_verified_https")
+    print("ok  same_binary_reinstall_does_not_restart_the_panel")
+    for mode in ["--dry-run","--keep-apps --dry-run"]:
+        subprocess.run(["bash","-o","pipefail","-c",f"curl -fsSL {channel}/uninstall.sh | sh -s -- {mode}"],
+                       input=b"", check=True, timeout=100, stdout=subprocess.PIPE)
+        assert Path("/usr/local/bin/arivo").is_file()
+    print("ok  signed_uninstaller_preview_preserves_the_installation")
 
 
 def main():
