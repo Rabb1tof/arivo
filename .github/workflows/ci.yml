@@ -35,7 +35,7 @@ jobs:
           package-manager-cache: false
       - name: Set up Rust
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy,llvm-tools-preview --no-self-update
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
       - name: Check formatting, lint and run Rust tests
         run: |
@@ -46,6 +46,7 @@ jobs:
         run: |
           cargo build --locked
           python3 tests/http_smoke.py target/debug/arivo
+          python3 tests/http_scenarios.py target/debug/arivo
       - name: Test UI components and workflows
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
@@ -54,6 +55,17 @@ jobs:
           npx --no-install playwright install --with-deps chromium --only-shell
           mkdir -p "$RUNNER_TEMP/screens"
           ARIVO_SCREENSHOTS="$RUNNER_TEMP/screens" npm run test:browser
+      - name: Collect Rust coverage including browser requests
+        env:
+          ARIVO_BROWSER_TESTS: 'yes'
+        run: bash tests/coverage.sh "$RUNNER_TEMP/coverage"
+      - name: Save HTML and LCOV reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-coverage
+          path: ${{ runner.temp }}/coverage
+          retention-days: 14
+          if-no-files-found: error
       - name: Save UI evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

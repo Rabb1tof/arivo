@@ -46,6 +46,14 @@ if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
   tar -C image -cf - . | sudo docker import - arivo-test:local
 )
 fi
+# Keep existing services on the hosted runner untouched. Simulate a gateway
+# forwarding public 80/443 to isolated local ports, then test both a busy and
+# a free socket with real TLS. The application still receives the normal Host.
+export TEST_HTTPS=19443
+sudo install -d /run/systemd/system/arivo-broker@.service.d
+printf '%s\n' '[Service]' 'Environment=ARIVO_PROXY_HTTP_PORT=19080 ARIVO_PROXY_HTTPS_PORT=19443' |
+  sudo tee /run/systemd/system/arivo-broker@.service.d/listeners.conf >/dev/null
+sudo systemctl daemon-reload
 python3 -u tests/lab_services.py
 python3 -u tests/lab_deploy.py
 python3 -u tests/lab_domains.py

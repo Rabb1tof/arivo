@@ -158,7 +158,7 @@ impl Rollout {
             self.fleet.call(id, op, &payload).await
         }
     }
-    async fn tick(&self) -> Result<bool> {
+    pub(crate) async fn tick(&self) -> Result<bool> {
         let _guard = self.gate.lock().await;
         let db = &self.node.db;
         let Some(mut p) = db.load::<Plan>("rollout").await? else {

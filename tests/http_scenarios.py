@@ -1,0 +1,270 @@
+"""Independent request contracts against a real Linux process, no root or Docker."""
+from contextlib import contextmanager
+import gzip
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from urllib import error, request
+import uuid
+from http_smoke import Panel, code_for
+
+BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 else 'target/debug/arivo').resolve()
+
+
+@contextmanager
+def serve():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with tempfile.TemporaryDirectory(prefix="arivo-tests-") as home:
+        cmd = [BINARY, "--home", home]
+        panel = Panel(f"http://127.0.0.1:{port}")
+        code = subprocess.check_output(cmd + ["setup-code"], text=True).strip()
+        app = subprocess.Popen(cmd + ["serve", "--listen", f"127.0.0.1:{port}"],
+                               stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if app.poll() is not None:
+                    raise RuntimeError("The test process stopped unexpectedly")
+                try:
+                    with request.urlopen(panel.base + "/healthz", timeout=1) as resp:
+                        assert resp.read() == b"ok"
+                    break
+                except error.URLError:
+                    time.sleep(.05)
+            yield panel, code, cmd
+        finally:
+            app.terminate()
+            app.wait(timeout=10)
+
+
+def raw(panel, path, body=None, headers=None, session=True):
+    headers = {"X-Arivo": "1", "Content-Type": "application/json", **(headers or {})}
+    if panel.token and session:
+        headers["Authorization"] = "Bearer " + panel.token
+    req = request.Request(panel.base + path, data=body, headers=headers)
+    try:
+        return request.urlopen(req, timeout=10)
+    except error.HTTPError as ex:
+        return ex
+
+
+def operation(**data):
+    return {"request_id": str(uuid.uuid4()), **data}
+
+
+class AccessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = serve()
+        cls.panel, cls.code, cls.cmd = cls.fixture.__enter__()
+        cls.addClassCleanup(cls.fixture.__exit__, None, None, None)
+        cls.panel.enroll(cls.code)
+
+    def test_asset_negotiation_and_script_policy(self):
+        for path in ["/", "/components.js", "/style.css", "/panel.svg"]:
+            with self.subTest(path=path):
+                with raw(self.panel, path, headers={"Accept-Encoding": "gzip"}) as z:
+                    self.assertEqual(z.status, 200)
+                    self.assertEqual(z.getheader('Content-Encoding'), 'gzip')
+                    self.assertIn("script-src 'self';", z.getheader('Content-Security-Policy'))
+                    self.assertIn("frame-ancestors 'none'", z.getheader('Content-Security-Policy'))
+                    content = gzip.decompress(z.read())
+                with raw(self.panel, path) as plain:
+                    self.assertEqual(content, plain.read())
+        with raw(self.panel, "/landscapes/1.webp", headers={"Accept-Encoding": "gzip"}) as r:
+            self.assertIsNone(r.getheader("Content-Encoding"))
+            self.assertEqual(r.read(4), b"RIFF")
+
+    def test_all_ten_landscapes_are_available(self):
+        unique = set()
+        for i in range(1, 11):
+            with raw(self.panel, f"/landscapes/{i}.webp") as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.getheader("Content-Type"), "image/webp")
+                unique.add(r.read())
+        self.assertEqual(len(unique), 10)
+
+    def test_private_paths_never_become_web_assets(self):
+        for path in ["/arivo.sqlite", "/.git/config", "/Cargo.toml", "/not-found.js"]:
+            with self.subTest(path=path), raw(self.panel, path) as r:
+                self.assertEqual(r.status, 404)
+
+    def test_session_and_same_origin_required(self):
+        for headers in [{"Origin": "https://different.invalid"}, {"Sec-Fetch-Site": "cross-site"},
+                        {"X-Arivo": "0"}, {"Host": "other.invalid"}]:
+            with self.subTest(headers=headers), raw(self.panel, "/api/v1/nodes/local/overview", b"{}", headers) as r:
+                self.assertEqual(r.status, 403)
+        with raw(self.panel, "/api/v1/panel/settings", b"{}", session=False) as r:
+            self.assertEqual(r.status, 401)
+
+    def test_unauthenticated_observers_do_not_subscribe(self):
+        for path in ["/api/v1/nodes/local/stream", "/api/v1/nodes/local/logs/systemd:ssh.service"]:
+            with raw(self.panel, path, session=False) as r:
+                self.assertEqual(r.status, 401)
+        self.assertEqual(self.panel.node("usage")["subscribers"], 0)
+
+    def test_request_size_and_malformed_json(self):
+        with raw(self.panel, "/api/v1/panel/settings", b"[]"+b" "*65536) as r:
+            self.assertEqual(r.status, 413)
+        with raw(self.panel, "/api/v1/panel/settings", b"{") as r:
+            self.assertEqual(r.status, 400)
+
+    def test_offline_node_is_not_a_local_alias(self):
+        self.panel.send("nodes/missing/overview", expected=400)
+        self.panel.send("nodes/missing/deploy", operation(), expected=400)
+        self.assertEqual(self.panel.node("projects"), [])
+
+    def test_history_etag_only_after_authorization(self):
+        path = "/api/v1/nodes/local/history"
+        body = b'{"range":86400,"series":"systemd:empty.service"}'
+        with raw(self.panel, path, body) as r:
+            self.assertEqual(json.load(r), [])
+            version = r.getheader("ETag")
+            self.assertTrue(version)
+        with raw(self.panel, path, body, {"If-None-Match": version}) as r:
+            self.assertEqual(r.status, 304)
+            self.assertEqual(r.read(), b"")
+        with raw(self.panel, path, body, {"If-None-Match": version}, False) as r:
+            self.assertEqual(r.status, 401)
+
+    def test_history_window_bounds_and_empty_series(self):
+        for seconds in (0, 59, -1, 90*86400+1):
+            self.panel.node("history", {"range": seconds}, 400)
+        for seconds in (60, 3600, 86400, 7*86400, 90*86400):
+            rows = self.panel.node("history", {"range": seconds, "series": "no-such-unit"})
+            self.assertEqual(rows, [])
+        self.panel.node("history", {"series": ""}, 400)
+
+    def test_five_tabs_close_without_extra_collectors(self):
+        sinks = []
+        try:
+            for _ in range(5):
+                s = self.panel.stream()
+                sinks.append(s)
+                first = next(json.loads(l[5:]) for l in s if l.startswith(b"data:"))
+                self.assertTrue(first["host"]["boot_id"])
+            self.assertEqual(self.panel.node("usage")["subscribers"], 5)
+            samples = [next(json.loads(l[5:]) for l in s if l.startswith(b"data:"))["ts"] for s in sinks]
+            self.assertLessEqual(max(samples)-min(samples), 3)
+        finally:
+            for s in sinks:
+                s.close()
+        for _ in range(90):
+            if self.panel.node("usage")["subscribers"] == 0:
+                return
+            time.sleep(.1)
+        self.fail("A disconnected tab kept a metrics subscription")
+
+    def test_operation_replay_must_preserve_payload(self):
+        same = operation(minutes=5)
+        self.panel.node("save-storage", same)
+        self.panel.node("save-storage", operation(minutes=1))
+        self.panel.node("save-storage", same)
+        self.assertEqual(self.panel.node("storage")["minutes"], 1)
+        self.panel.node("save-storage", same | {"minutes": 1}, 400)
+        self.panel.node("save-storage", {"minutes": 5}, 400)
+        self.panel.node("save-storage", operation(minutes=0), 400)
+        self.panel.node("save-storage", operation(minutes=2), 400)
+
+    def test_traffic_periods_and_unavailable_interface(self):
+        for period in ["hour", "day", "week", "month"]:
+            out = self.panel.node("traffic", {"period": period, "iface": "missing0"})
+            self.assertEqual(out["points"], [])
+            self.assertEqual(out["month_tx"], 0)
+            self.assertEqual(out["month_rx"], 0)
+        self.panel.node("traffic", {"period": "century"}, 400)
+        self.panel.node("traffic", {"days": 0}, 400)
+
+    def test_schedule_validation_and_no_deletion_by_default(self):
+        old = self.panel.node("cleanup-policy")["policy"]
+        self.assertEqual(old["mode"], "off")
+        for bad in [{"weekday": 8}, {"days": [0, 1, 1, 1]}, {"hour": 24}, {"minute": 60},
+                    {"mode": "auto", "selected": [False]*4}]:
+            self.panel.node("save-cleanup", operation(policy=old | bad), 400)
+        self.assertEqual(self.panel.node("cleanup-policy")["policy"], old)
+        self.panel.node("save-cleanup", operation(policy=old | {"mode": "report", "minute": 4}))
+        self.assertEqual(self.panel.node("cleanup-policy")["policy"]["minute"], 4)
+
+    def test_read_only_server_cannot_run_privileged_commands(self):
+        self.panel.node("service-restart", operation(id="systemd:absent.service"), 400)
+        self.panel.node("deploy", operation(config={"project": "test", "instance": "prod",
+                                                     "method": "docker", "source": "image:local"}), 400)
+        self.panel.node("cleanup-run", operation(confirmed="anything"), 400)
+        self.assertEqual(self.panel.node("projects"), [])
+
+    def test_domain_change_requires_real_route_and_verified_address(self):
+        self.panel.send("panel/access-stage", {"domain": "bad host"}, 400)
+        self.panel.send("panel/access-stage", {"domain": "panel.example.org"}, 400)
+        self.panel.send("panel/access-confirm", {}, 400)
+        self.panel.send("panel/access-mode", {"mode": "private"}, 400)
+        self.assertEqual(self.panel.send("panel/access")["mode"], "local")
+
+    def test_channel_routes_and_secret_redaction(self):
+        config = {"enabled": True, "secret": "https://example.invalid/fixture-only"}
+        self.panel.send("panel/channel-set", {"channel": "webhook", "config": config})
+        view = self.panel.send("panel/channels")
+        self.assertEqual(view["channels"]["webhook"]["has_secret"], True)
+        self.assertNotIn(config["secret"], json.dumps(view))
+        rule = {"routes": {"summary": ["webhook"]}, "daily": False}
+        self.panel.send("panel/rules-set", {"rules": rule})
+        self.assertEqual(self.panel.send("panel/channels")["rules"]["routes"], rule["routes"])
+        self.panel.send("panel/channel-set", {"channel": "webhook", "config": {"enabled": False}})
+        disabled = self.panel.send("panel/channels")
+        self.assertNotIn("webhook", disabled["channels"])
+        self.assertEqual(disabled["rules"]["routes"]["summary"], [])
+        self.panel.send("panel/test-channel", {"channel": "webhook"}, 400)
+        self.assertEqual(self.panel.send("panel/deliveries"), [])
+
+    def test_alert_invalid_settings(self):
+        for bad in [{"minutes": 0}, {"thresholds": [0, 0, 101]}, {"routes": {"unknown": []}},
+                    {"routes": {"load": ["nonexistent"]}}, {"hour": 24}, {"minute": 60}]:
+            self.panel.send("panel/rules-set", {"rules": bad}, 400)
+        for name, cfg in [("discord", {"secret": "https://wrong.invalid/path"}),
+                          ("mail", {"port": 25}), ("telegram", {"address": "-1"}),
+                          ("webhook", {"secret": "http://example.invalid"})]:
+            self.panel.send("panel/channel-set", {"channel": name, "config": cfg | {"enabled": True}}, 400)
+
+    def test_settings_are_saved_and_shape_checked(self):
+        self.panel.send("panel/save-settings", {"zone": "example.org"})
+        self.panel.send("panel/save-settings", {"zone": "x"*9000}, 400)
+        self.assertEqual(self.panel.send("panel/settings")["zone"], "example.org")
+
+    def test_unsigned_install_does_not_claim_available_release(self):
+        status = self.panel.send("panel/release")
+        self.assertFalse(status["release"]["configured"])
+        self.panel.send("panel/start-release", {"version": "99.1.0", "ids": ["local"]}, 400)
+        self.panel.send("panel/retry-release", {}, 400)
+        self.panel.send("panel/update-checks", {"enabled": False})
+        self.assertFalse(self.panel.send("panel/release")["checks"])
+
+    def test_token_not_bound_to_unrelated_origin(self):
+        other = Panel(self.panel.base.replace("127.0.0.1", "localhost"))
+        other.token = self.panel.token
+        other.node("overview", expected=401)
+
+
+class OwnerLifecycle(unittest.TestCase):
+    def test_recovery_revokes_other_devices_and_expires_old_credentials(self):
+        with serve() as (owner, code, cli):
+            password, secret = owner.enroll(code)
+            second = Panel(owner.base)
+            result = second.send("auth/login", {"name": "owner", "password": password, "otp": code_for(secret)})
+            second.token = result["token"]
+            self.assertEqual(len(second.send("panel/nodes")), 1)
+            recovery = subprocess.check_output(cli + ["setup-code", "--recover"], text=True).strip()
+            replacement = Panel(owner.base)
+            replacement.enroll(recovery)
+            owner.node("overview", expected=401)
+            second.node("overview", expected=401)
+            replacement.send("auth/login", {"name": "owner", "password": password, "otp": code_for(secret)}, 400)
+            self.assertTrue(replacement.node("overview")["ts"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

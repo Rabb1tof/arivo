@@ -1,4 +1,6 @@
 """Caddy end-to-end using a reserved .test name, no public certificate issuance."""
+import os
+import socket
 import time
 import uuid
 import subprocess
@@ -14,6 +16,23 @@ def main():
     app = mutate(p, "deploy", config=c)
     key = app["id"]
     try:
+        port = int(os.environ.get("TEST_HTTPS", "443"))
+        if port > 1024:
+            with socket.socket() as busy:
+                busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                busy.bind(("127.0.0.1", port))
+                busy.listen()
+                mutate(p, "bind-domains", id=key, domains=[host])
+                external = next(x for x in p.node("domains") if x["host"] == host)
+                assert external["external"] and external["enabled"]
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as caller:
+                    client, _ = busy.accept()
+                    caller.shutdown(socket.SHUT_WR)
+                    with client:
+                        client.settimeout(2)
+                        assert client.recv(1) == b""
+                mutate(p, "bind-domains", id=key, domains=[])
+                print("ok  existing_listener_not_replaced")
         mutate(p, "bind-domains", id=key, domains=[host])
         r = next(x for x in p.node("domains") if x["host"] == host)
         assert r["enabled"] and not r["external"]
@@ -21,7 +40,7 @@ def main():
         for _ in range(25):
             time.sleep(.25)
             response = subprocess.run(["sudo", "-n", "curl", "--max-time", "2", "--noproxy", "*",
-                                       "--resolve", f"{host}:443:127.0.0.1", "--cacert", ca,
+                                       "--connect-to", f"{host}:443:127.0.0.1:{port}", "--cacert", ca,
                                        "-fsS", f"https://{host}/probe"], capture_output=True)
             if response.returncode == 0:
                 break

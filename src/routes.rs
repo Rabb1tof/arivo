@@ -41,7 +41,7 @@ pub async fn panel(root: &Path, active: &str, pending: &str) -> Result<Value> {
         })
         .context("Отсутствует локальный адрес панели")?
         .parse::<u16>()?;
-    let occupied = !Path::new(UNIT).is_file() && !ports_free();
+    let occupied = !managed_listener()?;
     all.retain(|_, r| r.instance != "@panel");
     for name in [active, pending].into_iter().filter(|s| !s.is_empty()) {
         hostname(name)?;
@@ -78,8 +78,10 @@ pub fn routes(root: &Path) -> Result<Value> {
     ))
 }
 fn render(all: &BTreeMap<String, Route>) -> Result<String> {
-    let mut body =
-        String::from("{\n  admin unix//run/arivo-caddy/admin.sock\n  persist_config off\n}\n");
+    let (http, https) = listener_ports()?;
+    let mut body = format!(
+        "{{\n  admin unix//run/arivo-caddy/admin.sock\n  persist_config off\n  http_port {http}\n  https_port {https}\n}}\n"
+    );
     for r in all.values().filter(|r| !r.external && r.enabled) {
         hostname(&r.host)?;
         let addr = r.target.parse::<SocketAddr>()?;
@@ -200,15 +202,44 @@ async fn provision(root: &Path) -> Result<()> {
     fs::remove_file(archive)?;
     Ok(())
 }
-fn ports_free() -> bool {
-    [80, 443]
-        .iter()
-        .all(|p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok())
+// Local listen ports can differ from public ports behind a forwarding device.
+// Only the administrator of the socket-activated service can override them.
+fn listener_ports() -> Result<(u16, u16)> {
+    let read = |name: &str, default: u16| -> Result<u16> {
+        Ok(match std::env::var(name) {
+            Ok(s) => s.parse()?,
+            Err(_) => default,
+        })
+    };
+    let http = read("ARIVO_PROXY_HTTP_PORT", 80)?;
+    let https = read("ARIVO_PROXY_HTTPS_PORT", 443)?;
+    ensure!(
+        http > 0 && https > 0 && http != https,
+        "Неверные порты прокси"
+    );
+    Ok((http, https))
+}
+fn owned_unit() -> bool {
+    fs::read_to_string(UNIT).is_ok_and(|s| s.starts_with("[Unit]\nDescription=Arivo managed"))
+}
+fn managed_listener() -> Result<bool> {
+    if owned_unit() && Path::new("/run/arivo-caddy/admin.sock").exists() {
+        return Ok(true);
+    }
+    let (http, https) = listener_ports()?;
+    for port in [http, https] {
+        match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+            Ok(listener) => drop(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Ok(false),
+            Err(e) => return Err(e).context("Не удалось проверить порт прокси"),
+        }
+    }
+    Ok(true)
 }
 async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if !all.values().any(|r| r.enabled && !r.external) {
-        if Path::new(UNIT).exists() {
+        if owned_unit() {
             output(
                 program("/usr/bin/systemctl").args(["disable", "--now", "arivo-caddy.service"]),
                 25,
@@ -266,7 +297,7 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
         return Ok(());
     }
     all.retain(|_, r| r.instance != id);
-    let managed = Path::new(UNIT).is_file() || ports_free();
+    let managed = managed_listener()?;
     for host in &item.config.domains {
         hostname(host)?;
         ensure!(!all.contains_key(host), "Имя принадлежит другому инстансу");

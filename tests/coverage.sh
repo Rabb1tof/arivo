@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Collect Rust line coverage for the unit, mTLS and black-box contract suites.
+# Instrument only the local crate. No test hooks in the release build.
+set -euo pipefail
+out=${1:-target/coverage}
+mkdir -p "$out"
+out=$(realpath "$out")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+base=$(rustc --print sysroot)
+target=$(rustc -vV | sed -n 's/^host: //p')
+llvm=${ARIVO_LLVM:-"$base/lib/rustlib/$target/bin"}
+test -x "$llvm/llvm-cov" || { echo 'Install rustup component llvm-tools-preview' >&2; exit 1; }
+cat > "$work/compile" <<'WRAPPER'
+#!/bin/sh
+exec "$@" -Cinstrument-coverage
+WRAPPER
+chmod +x "$work/compile"
+export RUSTC_WORKSPACE_WRAPPER="$work/compile"
+export LLVM_PROFILE_FILE="$work/%m-%p.profraw"
+cargo test --locked --no-run --message-format=json > "$work/tests.json"
+cargo build --locked --message-format=json > "$work/app.json"
+get_binary() {
+    python3 - "$1" <<'PY'
+import json
+import sys
+entries = [json.loads(line) for line in open(sys.argv[1])]
+files = [v["executable"] for v in entries if v.get("executable") and v["target"]["name"] == "arivo"]
+if len(files) != 1:
+    raise RuntimeError("expected exactly one Arivo executable")
+print(files[0])
+PY
+}
+tests=$(get_binary "$work/tests.json")
+app=$(get_binary "$work/app.json")
+root=$PWD
+(
+    cd "$work"
+    "$tests"
+    python3 "$root/tests/http_smoke.py" "$app"
+    python3 "$root/tests/http_scenarios.py" "$app"
+)
+if [[ "${ARIVO_BROWSER_TESTS:-}" == yes ]]; then
+    node tests/browser.cjs "$app"
+fi
+"$llvm/llvm-profdata" merge -sparse "$work"/*.profraw -o "$work/coverage.profdata"
+flags=("$tests" -object "$app" -instr-profile="$work/coverage.profdata" --ignore-filename-regex='(/rustc/|/registry/|/target/|build.rs|tests/cases/)')
+"$llvm/llvm-cov" report "${flags[@]}" | tee "$out/summary.txt"
+"$llvm/llvm-cov" export "${flags[@]}" --format=lcov > "$out/coverage.lcov"
+"$llvm/llvm-cov" show "${flags[@]}" --format=html --output-dir="$out/report"
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    {
+        echo '### Rust line and region coverage'
+        echo 'Includes inline test modules and instrumented HTTP and browser cases. VM and installation tests run separately on the release artifact.'
+        echo '~~~'
+        cat "$out/summary.txt"
+        echo '~~~'
+    } >> "$GITHUB_STEP_SUMMARY"
+fi

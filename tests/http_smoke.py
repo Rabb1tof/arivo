@@ -45,8 +45,8 @@ class Panel:
                 raise AssertionError((path, resp.status, expected, details))
             return json.load(resp) if resp.status != 304 else None
 
-    def node(self, op, body=None, **kw):
-        return self.send("nodes/local/" + op, body, **kw)
+    def node(self, op, body=None, expected=200, **kw):
+        return self.send("nodes/local/" + op, body, expected, **kw)
 
     def enroll(self, code):
         data = {"name": "owner", "code": code}

@@ -1,0 +1,258 @@
+//! Use the real hub, SQLite, mTLS streams and command dispatcher. Only the
+//! privileged service that swaps the binary is represented by a socket fixture.
+use super::*;
+use crate::{broker::Task, rollout::Rollout, update::Op};
+use std::sync::atomic::{AtomicUsize, Ordering as O};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixListener,
+};
+
+const TARGET: &str = "99.0.0";
+struct Machine {
+    _dir: tempfile::TempDir,
+    node: Node,
+    upgrades: Arc<AtomicUsize>,
+    socket: tokio::task::JoinHandle<()>,
+}
+impl Drop for Machine {
+    fn drop(&mut self) {
+        self.socket.abort()
+    }
+}
+impl Machine {
+    fn new(fail_first: bool) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("executor.sock");
+        let listener = UnixListener::bind(&path)?;
+        let node = Node::new(
+            Store::open(&dir.path().join("state.db"))?,
+            dir.path().into(),
+            Some(path),
+        );
+        let upgrades = Arc::new(AtomicUsize::new(0));
+        let count = upgrades.clone();
+        let socket = tokio::spawn(async move {
+            let mut last = "idle";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let len = stream.read_u32().await.unwrap();
+                assert!(len <= 1024 * 1024);
+                let mut buf = vec![0; len as usize];
+                stream.read_exact(&mut buf).await.unwrap();
+                let call: Task = serde_json::from_slice(&buf).unwrap();
+                let r = match call {
+                    Task::Update {
+                        action: Op::Status, ..
+                    } => {
+                        json!({"current":if last=="done"{TARGET}else{env!("CARGO_PKG_VERSION")},"configured":true,"available":TARGET,"last":{"state":last,"time":now()}})
+                    }
+                    Task::Update {
+                        action: Op::Apply,
+                        expected,
+                    } => {
+                        assert_eq!(expected.as_deref(), Some(TARGET));
+                        let n = count.fetch_add(1, O::SeqCst);
+                        last = if n == 0 && fail_first {
+                            "reverted"
+                        } else {
+                            "done"
+                        };
+                        json!({"state":"queued"})
+                    }
+                    _ => panic!("unexpected privileged operation"),
+                };
+                let bytes = serde_json::to_vec(&json!({"data":r})).unwrap();
+                stream.write_u32(bytes.len() as u32).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+            }
+        });
+        Ok(Self {
+            _dir: dir,
+            node,
+            upgrades,
+            socket,
+        })
+    }
+    fn count(&self) -> usize {
+        self.upgrades.load(O::SeqCst)
+    }
+}
+struct Agent {
+    machine: Machine,
+    join: tokio::task::JoinHandle<Result<()>>,
+    id: String,
+}
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.join.abort()
+    }
+}
+async fn add(f: &Fleet, addr: SocketAddr, name: &str, fail: bool) -> Result<Agent> {
+    let request=f.manage("invite",json!({"address":addr.to_string(),"local":true,"name":name,"control":true,"updates":true})).await?;
+    let encoded = request["code"].as_str().unwrap();
+    let config = enroll(
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?,
+        true,
+        true,
+    )
+    .await?;
+    let id = config.id.clone();
+    let m = Machine::new(fail)?;
+    let server = m.node.clone();
+    let join = tokio::spawn(async move { session(&server, &config).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.link(&id).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(Agent {
+        machine: m,
+        join,
+        id,
+    })
+}
+struct Cluster {
+    hub: Machine,
+    fleet: Fleet,
+    first: Agent,
+    second: Agent,
+}
+impl Cluster {
+    async fn new(hub_fails: bool, agents_fail: bool) -> Result<Self> {
+        let hub = Machine::new(hub_fails)?;
+        let fleet = Fleet::new(hub.node.db.clone());
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let mut a = add(&fleet, addr, "a", agents_fail).await?;
+        let mut b = add(&fleet, addr, "b", agents_fail).await?;
+        // The dashboard enumerates registered devices in persistent ID order.
+        if a.id > b.id {
+            std::mem::swap(&mut a, &mut b);
+        }
+        Ok(Self {
+            hub,
+            fleet,
+            first: a,
+            second: b,
+        })
+    }
+    fn driver(&self) -> Rollout {
+        Rollout::new(self.hub.node.clone(), self.fleet.clone())
+    }
+    async fn plan(&self) -> Result<Rollout> {
+        let r = self.driver();
+        let v = r
+            .call(
+                "start-release",
+                json!({"version":TARGET,"ids":[self.second.id,self.first.id,"local"]}),
+            )
+            .await?;
+        assert_eq!(v["plan"]["steps"][0]["id"], "local");
+        assert_eq!(v["plan"]["steps"][1]["id"], self.first.id);
+        Ok(r)
+    }
+    fn counts(&self) -> [usize; 3] {
+        [
+            self.hub.count(),
+            self.first.machine.count(),
+            self.second.machine.count(),
+        ]
+    }
+}
+#[tokio::test]
+async fn hub_rollback_pauses_both_agents() -> Result<()> {
+    let c = Cluster::new(true, false).await?;
+    let r = c.plan().await?;
+    assert!(r.tick().await?);
+    assert!(r.tick().await?);
+    assert!(!r.tick().await?);
+    let status = r.call("release", json!({})).await?;
+    assert_eq!(status["plan"]["steps"][0]["state"], "reverted");
+    assert_eq!(c.counts(), [1, 0, 0]);
+    Ok(())
+}
+#[tokio::test]
+async fn agent_failure_pauses_next_and_retry_skips_updated_hub() -> Result<()> {
+    let c = Cluster::new(false, true).await?;
+    let first = c.plan().await?;
+    assert!(first.tick().await?);
+    drop(first);
+    // Simulate process re-creation with the same database while the hub updates.
+    let r = c.driver();
+    for _ in 0..3 {
+        assert!(r.tick().await?)
+    }
+    assert!(!r.tick().await?);
+    let status = r.call("release", json!({})).await?;
+    assert_eq!(status["plan"]["steps"][0]["state"], "done");
+    assert_eq!(status["plan"]["steps"][1]["state"], "reverted");
+    assert_eq!(status["plan"]["steps"][2]["state"], "waiting");
+    assert_eq!(c.counts(), [1, 1, 0]);
+    r.call("retry-release", json!({})).await?;
+    for _ in 0..4 {
+        assert!(r.tick().await?)
+    }
+    assert_eq!(c.counts(), [1, 2, 1]);
+    r.call("retry-release", json!({})).await?;
+    for _ in 0..2 {
+        assert!(r.tick().await?)
+    }
+    assert!(!r.tick().await?);
+    assert_eq!(c.counts(), [1, 2, 2]);
+    Ok(())
+}
+#[tokio::test]
+async fn disconnected_agent_does_not_get_a_queued_action() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let r = c.plan().await?;
+    for _ in 0..2 {
+        r.tick().await?;
+    }
+    c.fleet.manage("revoke", json!({"id":c.first.id})).await?;
+    assert!(r.tick().await?);
+    assert!(!r.tick().await?);
+    assert_eq!(c.counts(), [1, 0, 0]);
+    assert!(r.call("retry-release", json!({})).await.is_err());
+    Ok(())
+}
+#[tokio::test]
+async fn expired_invite_is_rejected_before_connection() -> Result<()> {
+    let invite = Invitation {
+        address: "127.0.0.1:1".into(),
+        ca: String::new(),
+        secret: String::new(),
+        expires: now() - 1,
+    };
+    assert!(
+        enroll(invite, true, true)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("истекло")
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn monitoring_and_update_grants_are_separate() {
+    for op in [
+        "overview", "history", "traffic", "services", "usage", "events", "projects",
+    ] {
+        assert!(Fleet::allowed(op, false, false), "{op}");
+    }
+    for op in [
+        "save-rule",
+        "deploy",
+        "lifecycle",
+        "service-config",
+        "service-restart",
+        "cleanup-run",
+        "system-update",
+        "bind-domains",
+    ] {
+        assert!(!Fleet::allowed(op, false, true), "{op}");
+    }
+    assert!(Fleet::allowed("deploy", true, false));
+    assert!(!Fleet::allowed("system-update", true, false));
+    assert!(Fleet::allowed("system-update", true, true));
+}

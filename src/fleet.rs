@@ -846,3 +846,6 @@ mod tests {
         Ok(())
     }
 }
+#[cfg(test)]
+#[path = "../tests/cases/fleet.rs"]
+mod scenarios;

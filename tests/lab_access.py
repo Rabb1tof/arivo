@@ -1,3 +1,4 @@
+import os
 import json
 import socket
 import ssl
@@ -13,7 +14,11 @@ def main():
     result = p.send("panel/access-stage", {"domain": hp})
     assert not result["external"]
     old_dns = socket.getaddrinfo
-    socket.getaddrinfo = lambda host, *a, **k: old_dns("127.0.0.1" if host == hp else host, *a, **k)
+    def resolve(host, port, *a, **k):
+        if host == hp:
+            return old_dns("127.0.0.1", int(os.environ.get("TEST_HTTPS", "443")), *a, **k)
+        return old_dns(host, port, *a, **k)
+    socket.getaddrinfo = resolve
     origin = "https://" + hp
     time.sleep(2)
     ctx = ssl.create_default_context(cadata=root("cat", cert))
