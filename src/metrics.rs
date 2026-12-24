@@ -7,7 +7,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 use tokio::sync::{Notify, RwLock, watch};
@@ -52,6 +55,8 @@ pub struct Snapshot {
     pub rss: u64,
     pub peak: u64,
     pub overhead: Option<f64>,
+    #[serde(default)]
+    pub inventory_version: u64,
     pub services: BTreeMap<String, Usage>,
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -504,11 +509,13 @@ impl Batch {
                 let traffic=batch.traffic;
                 let mut stmt=tx.prepare_cached("INSERT INTO samples VALUES(60,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(resolution,ts,series) DO UPDATE SET
-                 cpu=coalesce(excluded.cpu,cpu), ram=excluded.ram, disk=excluded.disk,
-                 rx=coalesce(rx,0)+excluded.rx, tx=coalesce(tx,0)+excluded.tx,
-                 rd=coalesce(rd,0)+excluded.rd, wr=coalesce(wr,0)+excluded.wr,
-                 cpu_max=max(coalesce(cpu_max,0),coalesce(excluded.cpu_max,0)),
-                 ram_max=max(coalesce(ram_max,0),coalesce(excluded.ram_max,0)),
+                 cpu=coalesce((cpu*elapsed+excluded.cpu*excluded.elapsed)/(elapsed+excluded.elapsed),excluded.cpu,cpu),
+                 ram=coalesce(round((ram*elapsed+excluded.ram*excluded.elapsed)/(elapsed+excluded.elapsed)),excluded.ram,ram),
+                 disk=coalesce(round((disk*elapsed+excluded.disk*excluded.elapsed)/(elapsed+excluded.elapsed)),excluded.disk,disk),
+                 rx=coalesce(rx+excluded.rx,excluded.rx,rx), tx=coalesce(tx+excluded.tx,excluded.tx,tx),
+                 rd=coalesce(rd+excluded.rd,excluded.rd,rd), wr=coalesce(wr+excluded.wr,excluded.wr,wr),
+                 cpu_max=coalesce(max(cpu_max,excluded.cpu_max),excluded.cpu_max,cpu_max),
+                 ram_max=coalesce(max(ram_max,excluded.ram_max),excluded.ram_max,ram_max),
                  elapsed=elapsed+excluded.elapsed")?;
                 for (id,cpu,ram,disk,rx,send,read,write,max_cpu,max_ram,duration) in points{
                     stmt.execute(params![ts,id,cpu,ram,disk,rx,send,read,write,max_cpu,max_ram,duration])?;
@@ -555,6 +562,7 @@ pub struct Metrics {
     pub latest: watch::Sender<Arc<Snapshot>>,
     pub wake: Arc<Notify>,
     pub targets: Arc<RwLock<Vec<Target>>>,
+    pub inventory_version: Arc<AtomicU64>,
     recent: Arc<RwLock<VecDeque<Point>>>,
     db: Store,
 }
@@ -564,6 +572,7 @@ impl Metrics {
             latest: watch::channel(Arc::new(Snapshot::default())).0,
             wake: Default::default(),
             targets: Default::default(),
+            inventory_version: Default::default(),
             recent: Default::default(),
             db,
         }
@@ -592,7 +601,8 @@ impl Metrics {
             let d = devices.clone();
             match tokio::task::spawn_blocking(move || collect(h, &d, &targets)).await {
                 Ok(Ok(raw)) => {
-                    let s = raw.compare(previous.as_ref());
+                    let mut s = raw.compare(previous.as_ref());
+                    s.inventory_version = self.inventory_version.load(Ordering::Acquire);
                     host = raw.host.clone();
                     let minute = s.ts / 60 * 60;
                     if batch.ts != minute {
@@ -788,6 +798,74 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn restart_in_same_minute_merges_weighted_values_and_missing_counters() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let source = d.path().join("split.db");
+        let ts = now() / 60 * 60 - 60;
+        for (cpu, sec, rate) in [(12., 40., Some(3)), (24., 20., None)] {
+            let db = Store::open(&source)?;
+            let mut minute = Batch {
+                ts,
+                ..Default::default()
+            };
+            minute.values.entry("host".into()).or_default().push(
+                &Usage {
+                    cpu: Some(cpu),
+                    rx: rate,
+                    ..Default::default()
+                },
+                sec,
+            );
+            Batch::save_all(&db, vec![minute]).await?;
+        }
+        let m = Metrics::new(Store::open(&source)?);
+        let points = m.history("host", 600).await?;
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].usage.cpu, Some(16.));
+        assert_eq!(points[0].cpu_max, Some(24.));
+        assert_eq!(points[0].usage.rx, Some(2));
+        assert_eq!(points[0].usage.tx, None);
+        assert_eq!(points[0].ram_max, None);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn delayed_flush_keeps_five_minute_points_and_traffic_on_one_interface() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let m = Metrics::new(Store::open(&d.path().join("five.db"))?);
+        let mut group = vec![];
+        let end = now() / 60 * 60;
+        for offset in 1..=5 {
+            let mut b = Batch {
+                ts: end - 60 * offset,
+                ..Default::default()
+            };
+            b.values.entry("nic:a".into()).or_default().push(
+                &Usage {
+                    rx: Some(10),
+                    tx: Some(4),
+                    ..Default::default()
+                },
+                60.,
+            );
+            b.traffic.insert("a".into(), (600, 240));
+            b.traffic.insert("b".into(), (800, 100));
+            group.push(b);
+        }
+        Batch::save_all(&m.db, group).await?;
+        assert_eq!(m.history("nic:a", 3600).await?.len(), 5);
+        let report = m.traffic_report("a".into(), "day").await?;
+        let rows = report["points"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r["rx"].as_u64().unwrap()).sum::<u64>(),
+            3000
+        );
+        assert_eq!(
+            rows.iter().map(|r| r["tx"].as_u64().unwrap()).sum::<u64>(),
+            1200
+        );
+        Ok(())
+    }
     #[test]
     fn cpu_idle_and_device_deltas() {
         let a = cpu("cpu  10 2 4 20 3 6 3 2 9 2").unwrap();

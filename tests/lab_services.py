@@ -10,7 +10,10 @@ from http_smoke import Panel
 
 
 def root(*args):
-    return subprocess.check_output(["sudo", "-n", *args], text=True).strip()
+    extra = []
+    if args[0] == "arivo" and os.environ.get("ARIVO_CLI_PROFILE"):
+        extra = ["env", "LLVM_PROFILE_FILE=" + os.environ["ARIVO_CLI_PROFILE"]]
+    return subprocess.check_output(["sudo", "-n", *extra, *args], text=True).strip()
 
 
 def require_guest():

@@ -9,6 +9,10 @@ fi
 [[ ! -e /etc/arivo && ! -e /var/lib/arivo && $(id -u) != 0 ]]
 binary=$(realpath "$1")
 umask 077
+installer=(sudo)
+if [[ -n "${ARIVO_CLI_PROFILE:-}" ]]; then
+    installer+=(env "LLVM_PROFILE_FILE=$ARIVO_CLI_PROFILE")
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"; rm -f -- "$RUNNER_TEMP/.owner-fixture"' EXIT
 openssl genpkey -algorithm ED25519 -out "$scratch/test.pem"
@@ -26,12 +30,13 @@ sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channe
   fi
   test ! -f /usr/local/bin/arivo
   mv saved arivo-linux-x86_64.gz
-  sudo sh install.sh panel --local > "$scratch/setup"
 )
+python3 -u tests/lab_bootstrap.py "$binary" "$scratch/test.pem"
+"${installer[@]}" sh "$channel/install.sh" panel --local > "$scratch/setup"
 cmp "$binary" /usr/local/bin/arivo
 test "$(systemctl show arivo -p User --value)" = arivo
 curl -fsS http://127.0.0.1:8731/healthz
-sudo arivo update check
+"${installer[@]}" arivo update check
 sudo systemctl start docker
 sudo docker compose version
 if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
@@ -55,6 +60,8 @@ printf '%s\n' '[Service]' 'Environment=ARIVO_PROXY_HTTP_PORT=19080 ARIVO_PROXY_H
   sudo tee /run/systemd/system/arivo-broker@.service.d/listeners.conf >/dev/null
 sudo systemctl daemon-reload
 python3 -u tests/lab_services.py
+python3 -u tests/lab_monitoring.py
+python3 -u tests/lab_stream.py
 python3 -u tests/lab_deploy.py
 python3 -u tests/lab_domains.py
 python3 -u tests/lab_access.py
@@ -63,7 +70,7 @@ python3 -u tests/lab_cleanup.py
 if [[ "${ARIVO_INSTALLED_UI:-}" == yes ]]; then
     node tests/installed_browser.cjs
 fi
-sudo sh "$channel/install.sh" panel --local > "$scratch/reinstall"
+"${installer[@]}" sh "$channel/install.sh" panel --local > "$scratch/reinstall"
 grep -q 'Настройки владельца сохранены' "$scratch/reinstall"
 # Sign a test executable that fails its service health check.
 cat > "$scratch/bad" <<'STUB'
@@ -73,8 +80,8 @@ exit 1
 STUB
 chmod 700 "$scratch/bad"
 sh packaging/package.sh "$scratch/bad" "$scratch/test.pem" "$channel" "file://$channel"
-if sudo arivo update; then echo "Failed release reported success"; exit 1; fi
-sudo arivo update status > "$scratch/after.json"
+if "${installer[@]}" arivo update; then echo "Failed release reported success"; exit 1; fi
+"${installer[@]}" arivo update status > "$scratch/after.json"
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["last"]["state"] == "reverted"' "$scratch/after.json"
 cmp "$binary" /usr/local/bin/arivo
 curl -fsS http://127.0.0.1:8731/healthz

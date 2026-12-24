@@ -57,6 +57,71 @@ async function run() {
     await by('[name=otp]').fill(totp(cred.secret));
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
+    await nav('services');
+    const search = by('#service-query');
+    await search.fill('weather-api');
+    const container = 'docker:weather-api';
+    const row = by('[data-service="' + container + '"]');
+    await row.waitFor();
+    async function monitor(enabled) {
+      await act('service-menu', container).click();
+      await act('service-config', container).click();
+      await by('dialog [name=monitor]').setChecked(enabled);
+      assert.equal(await by('dialog [name=restart]').isChecked(), false);
+      await by('dialog button[type=submit]').click();
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+      await row
+        .locator('[title="Запись истории включена"]')
+        .waitFor({ state: enabled ? 'visible' : 'hidden' });
+    }
+    await monitor(true);
+    await act('service-view', container).click();
+    await by('#service-chart svg').waitFor();
+    await act('service-metric', 'ram').click();
+    await by('#service-chart svg[data-detail=ram]').waitFor();
+    await nav('services');
+    assert.equal(await search.inputValue(), 'weather-api');
+    await monitor(false);
+    console.log('ok  browser_toggle_monitoring_without_granting_restart');
+    if (hosted) {
+      const { execFileSync } = require('node:child_process');
+      const name = 'weather-' + randomBytes(5).toString('hex') + '.service';
+      await search.fill(name);
+      await by('#service-count').filter({ hasText: /^0$/ }).waitFor();
+      execFileSync('sudo', [
+        '-n',
+        'systemd-run',
+        '--collect',
+        '--unit=' + name,
+        '--property=DynamicUser=yes',
+        '/bin/sleep',
+        '90',
+      ]);
+      try {
+        await by('[data-service="systemd:' + name + '"]').waitFor();
+        assert.equal(await search.inputValue(), name);
+        console.log('ok  browser_open_list_discovers_new_unit_and_preserves_filter');
+      } finally {
+        execFileSync('sudo', ['-n', 'systemctl', 'stop', name]);
+      }
+    }
+    await search.clear();
+    await nav('cleanup');
+    await act('cleanup-config').click();
+    await by('dialog [name=mode]').selectOption('report');
+    await by('dialog [name=weekday]').selectOption('3');
+    await by('dialog [name=at]').fill('03:42');
+    await by('dialog button[type=submit]').click();
+    await by('#view').filter({ hasText: 'Среда · 03:42' }).waitFor();
+    await act('preview-clean').click();
+    await by('dialog[open]').filter({ hasText: 'Предпросмотр очистки' }).waitFor();
+    assert.equal(await act('remove-files').count(), 0);
+    await page.keyboard.press('Escape');
+    await act('cleanup-config').click();
+    await by('dialog [name=mode]').selectOption('off');
+    await by('dialog button[type=submit]').click();
+    await by('#view h3').filter({ hasText: 'Выключена' }).waitFor();
+    console.log('ok  browser_cleanup_schedule_report_has_no_delete_action');
     await nav('projects');
     await act('go', 'deploy').click();
     await input('project').fill(project);
@@ -109,6 +174,8 @@ async function run() {
     console.log('ok  browser_three_launch_methods_inside_one_project');
     await nav('overview');
     await by('.hero').waitFor();
+    await page.mouse.move(400, 90);
+    await by('#toast.show').waitFor({ state: 'hidden' });
     await shot('live-overview');
     for (const instance of ['nightly', 'test', 'prod']) {
       await nav('projects');

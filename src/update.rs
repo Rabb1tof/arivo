@@ -37,6 +37,7 @@ struct Manifest {
     version: String,
     bytes: u64,
     sha256: String,
+    archive_sha256: String,
 }
 fn verify(bytes: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<Manifest> {
     key.verify_strict(bytes, &Signature::from_slice(signature)?)
@@ -49,6 +50,11 @@ fn verify(bytes: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<Manifest
     ensure!(
         manifest.bytes > 0
             && manifest.bytes <= 64 * 1024 * 1024
+            && manifest.archive_sha256.len() == 64
+            && manifest
+                .archive_sha256
+                .bytes()
+                .all(|x| x.is_ascii_hexdigit())
             && manifest.sha256.len() == 64
             && manifest.sha256.bytes().all(|x| x.is_ascii_hexdigit()),
         "Неверное описание релиза"
@@ -125,6 +131,12 @@ impl Channel {
     async fn unpack(&self, tmp: &Path, m: &Manifest) -> Result<PathBuf> {
         let archive = tmp.join("download.gz");
         self.download("gz", &archive, 64 * 1024 * 1024).await?;
+        let mut archive_sum = Sha256::new();
+        std::io::copy(&mut fs::File::open(&archive)?, &mut archive_sum)?;
+        ensure!(
+            data_encoding::HEXLOWER.encode(&archive_sum.finalize()) == m.archive_sha256,
+            "Контрольная сумма архива не совпала"
+        );
         let path = tmp.join("arivo");
         let mut reader = flate2::read::GzDecoder::new(fs::File::open(archive)?).take(m.bytes + 1);
         let mut binary = fs::File::create(&path)?;
@@ -361,7 +373,15 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
         fs::rename(&previous, tmp.path().join("older"))?;
     }
     fs::rename(saved, previous)?;
-    report(root, "done", "Проверка службы пройдена")?;
+    if op == Op::Rollback {
+        report(
+            root,
+            "rolled_back",
+            "Восстановлена предыдущая версия и база данных",
+        )?;
+    } else {
+        report(root, "done", "Проверка службы пройдена")?;
+    }
     Ok(json!({"state":"done"}))
 }
 pub async fn broker(op: Op, expected: Option<String>) -> Result<Value> {
@@ -412,6 +432,7 @@ mod tests {
             version: "0.2.0".into(),
             bytes: 8,
             sha256: crate::util::digest("artifact"),
+            archive_sha256: crate::util::digest("archive"),
         };
         let raw = serde_json::to_vec(&meta).unwrap();
         let sig = key.sign(&raw).to_bytes();
@@ -429,3 +450,7 @@ mod tests {
         assert!(verify(&raw, &sig[..60], &key.verifying_key()).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/update.rs"]
+mod scenarios;

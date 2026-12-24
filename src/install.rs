@@ -11,7 +11,10 @@ pub fn root() -> bool {
 pub fn candidate(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
-            !v.is_private()
+            v.octets()[0] != 0
+                && v.octets()[0] < 224
+                && !v.is_private()
+                && !(v.octets()[0] == 198 && matches!(v.octets()[1], 18 | 19))
                 && !v.is_loopback()
                 && !v.is_link_local()
                 && !v.is_unspecified()
@@ -20,7 +23,11 @@ pub fn candidate(ip: IpAddr) -> bool {
                 && !v.is_broadcast()
                 && !(v.octets()[0] == 100 && (64..128).contains(&v.octets()[1]))
         }
-        IpAddr::V6(v) => v.segments()[0] & 0xe000 == 0x2000 && !v.is_loopback(),
+        IpAddr::V6(v) => {
+            v.segments()[0] & 0xe000 == 0x2000
+                && v.segments()[..2] != [0x2001, 0xdb8]
+                && !v.is_loopback()
+        }
     }
 }
 fn local_ip() -> Option<IpAddr> {
@@ -114,4 +121,37 @@ pub async fn health(config: &Path) -> Result<()> {
         bail!("Служба не отвечает")
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_reserved_and_documentation_ips_never_trigger_public_ca() {
+        for value in [
+            "127.0.0.1",
+            "0.1.1.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "169.254.1.1",
+            "198.18.1.1",
+            "198.19.1.1",
+            "10.1.0.1",
+            "172.20.100.5",
+            "192.168.1.2",
+            "100.64.0.1",
+            "100.127.255.255",
+            "224.100.1.1",
+            "240.0.0.1",
+            "192.0.2.1",
+            "::1",
+            "fc00::1",
+            "fe80::a",
+            "2001:db8::1",
+        ] {
+            assert!(!candidate(value.parse().unwrap()), "{value}")
+        }
+        for value in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(candidate(value.parse().unwrap()), "{value}")
+        }
+    }
 }

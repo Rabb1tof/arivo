@@ -1,5 +1,6 @@
 """End-to-end release tests for the disposable lab VMs only."""
 import json
+import socket
 import subprocess
 import time
 import uuid
@@ -8,12 +9,18 @@ from lab_services import connect, root, mutate
 COMPOSE = """services:
   web:
     image: arivo-test:local
-    command: ["/bin/busybox", "httpd", "-f", "-p", "8900"]
+    command: ["/bin/sh", "-ec", "echo ok >/data/ready; exec /bin/busybox httpd -f -p 8900 -h /data"]
+    restart: always
+    stop_grace_period: 1s
+    volumes: ["data:/data"]
     ports: ["8180:8900"]
   worker:
     image: arivo-test:local
     command: ["/bin/busybox", "sleep", "86400"]
     ports: ["8180:9908"]
+    stop_grace_period: 1s
+volumes:
+  data: {}
 """
 
 
@@ -31,15 +38,27 @@ def main():
     place("worker", "#!/bin/sh\necho 'INFO service ready'\nexec /bin/sleep 600\n")
     configs = [
         dict(project=project, instance="prod", method="compose", service="web",
-             source="example.yaml", port=8900, version="1.0"),
+             source="example.yaml", port=8900, version="1.0", health="/ready", restart="on-failure"),
         dict(project=project, instance="test", method="docker", source="arivo-test:local",
              start="exec /bin/busybox sleep 3600", version="2.0"),
-        dict(project=project, instance="exp", method="systemd", source="worker",
+        dict(project=project, instance="exp", method="systemd", source="worker", memory=64, cpu=0.25,
              version="3.0", env={"EXAMPLE": "internal-test-value"}),
     ]
     preview = mutate(p, "preview", config=configs[0])
     assert len(preview["changes"]) == 2
+    place("example.yaml", COMPOSE + "\n# changed after preview\n")
+    mutate(p, "deploy", config=configs[0], preview=preview["hash"], expected=400)
+    assert not any(d["project"] == project for d in p.node("projects"))
+    place("example.yaml", COMPOSE)
+    print("ok  changed_compose_requires_a_new_preview")
     assert root("cat", "/srv/arivo/sources/example.yaml") == COMPOSE.strip()
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        conflict = configs[2] | dict(port=busy.getsockname()[1])
+        mutate(p, "deploy", config=conflict, expected=400)
+        assert not any(d["project"] == project for d in p.node("projects"))
+    print("ok  occupied_native_port_does_not_claim_a_foreign_service")
     created = []
     try:
         for cfg in configs:
@@ -52,7 +71,31 @@ def main():
         projects = {row["id"]: row for row in p.node("projects")}
         assert all(projects[k]["runtime"]["running"] for k in created)
         assert len(projects[created[0]]["runtime"]["targets"]) == 2
+        web = next(t.removeprefix("docker:") for t in projects[created[0]]["runtime"]["targets"] if "-web-" in t)
+        assert root("docker", "inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", web) == "on-failure"
+        assert not root("docker", "port", web)
+        root("docker", "exec", web, "/bin/sh", "-ec", "echo persisted >/data/proof")
+        native = projects[created[2]]["runtime"]["targets"][0].removeprefix("systemd:")
+        assert int(root("systemctl", "show", "-p", "MemoryMax", "--value", native)) == 64 * 1024**2
         old = projects[created[0]]["runtime"]["release"]
+        bad_health = configs[0] | dict(health="/missing", version="unhealthy")
+        mutate(p, "deploy", config=bad_health, edit=True, expected=400)
+        assert root("docker", "exec", web, "/bin/busybox", "cat", "/data/proof") == "persisted"
+        assert root("docker", "exec", web, "/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8900/ready") == "ok"
+        print("ok  compose_http_failure_restores_healthy_release_and_named_volume")
+        for idx in [1, 2]:
+            target = projects[created[idx]]["runtime"]["targets"][0].split(":", 1)[1]
+            if idx == 1:
+                root("docker", "stop", "--time", "1", target)
+            else:
+                root("systemctl", "stop", target)
+            p.node("services", {"refresh": True})
+            assert not next(item for item in p.node("projects") if item["id"] == created[idx])["runtime"]["running"]
+            mutate(p, "lifecycle", id=created[idx], action="start")
+            status = {item["id"]: item for item in p.node("projects")}
+            assert status[created[idx]]["runtime"]["running"]
+            assert status[created[idx]]["runtime"]["release"] == projects[created[idx]]["runtime"]["release"]
+        print("ok  externally_stopped_docker_and_systemd_can_start_again")
         bad = configs[1] | dict(start="exit 2", version="failed")
         mutate(p, "deploy", config=bad, edit=True, expected=400)
         p.node("services", {"refresh": True})
@@ -61,6 +104,13 @@ def main():
         assert current[created[1]]["version"] == "2.0"
         assert old == current[created[0]]["runtime"]["release"]
         print("ok  failed_release_restores_only_selected_instance")
+        mutate(p, "lifecycle", id=created[2], action="remove", expected=400)
+        mutate(p, "deploy", config=configs[2] | dict(build="exit 32"), edit=True, expected=400)
+        assert root("systemctl", "is-active", native) == "active"
+        unchanged = next(row for row in p.node("projects") if row["id"] == created[2])
+        assert unchanged["runtime"]["release"] == projects[created[2]]["runtime"]["release"]
+        assert unchanged["variables"] == ["EXAMPLE"]
+        print("ok  native_build_failure_keeps_running_version_and_secrets")
         good = configs[2] | dict(version="3.1")
         mutate(p, "deploy", config=good, edit=True)
         restored = mutate(p, "lifecycle", id=created[2], action="rollback")

@@ -35,6 +35,13 @@ let inventory,
   query = '',
   currentMetric = 'cpu';
 const found = (id) => inventory.items.find((s) => s.id === id);
+const isObserver = () => state.nodes.find((node) => node.id === state.node)?.control === false;
+const settingsButton = (s, label) => {
+  if (s.managed_by)
+    return button('project', 'Открыть инстанс', { id: s.managed_by, symbol: 'projects' });
+  if (isObserver()) return html`<small>Только наблюдение</small>`;
+  return button('service-config', label, { id: s.id, symbol: 'settings' });
+};
 const fmtCpu = (v) => (v == null ? '—' : number(v, 2) + '%');
 const fmtRate = (v) => (v == null ? '—' : bytes(v) + '/с');
 const rowButton = (svc) =>
@@ -98,6 +105,24 @@ function updateRows(s) {
 }
 export async function services(signal) {
   inventory = await call('services', {}, signal);
+  let refreshing = false;
+  async function syncInventory(version) {
+    if (refreshing || version == null || version === inventory.version) return;
+    refreshing = true;
+    try {
+      const current = await call('services', {}, signal);
+      if (signal.aborted || current.version === inventory.version) return;
+      inventory = current;
+      const warning = $('#inventory-warning');
+      warning.textContent = current.warning;
+      warning.hidden = !current.warning;
+      renderList();
+    } catch (e) {
+      if (!signal.aborted) toast(e.message);
+    } finally {
+      refreshing = false;
+    }
+  }
   const controls = segmented(
     'Показывать',
     'service-filter',
@@ -122,7 +147,9 @@ export async function services(signal) {
         value="${query}"
       />
     </div>
-    ${inventory.warning ? html`<div class="offline mb">${inventory.warning}</div>` : ''}
+    <div id="inventory-warning" class="offline mb" ${inventory.warning ? '' : 'hidden'}>
+      ${inventory.warning}
+    </div>
     <div class="card svcTable" id="service-rows"></div>
   </section>`;
   return {
@@ -137,6 +164,7 @@ export async function services(signal) {
     update(s) {
       state.snapshot = s;
       updateRows(s);
+      void syncInventory(s.inventory_version);
     },
   };
 }
@@ -160,8 +188,8 @@ on('service-menu', (id) => {
       <div class="spread"><small>${s.kind} · ${s.state}</small>${status(s.running)}</div>
       ${button('service-view', 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
-      ${button('service-config', 'Настройки сервиса', { id, symbol: 'settings' })}
-      ${s.restart ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
+      ${settingsButton(s, 'Настройки сервиса')}
+      ${s.restart && !isObserver() ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     </div>`,
   );
 });
@@ -214,7 +242,7 @@ export async function workload(signal) {
   if (!svc) throw Error('Источник больше недоступен');
   const points = await call('history', { series: svc.id, range: state.range }, signal);
   const isLive = svc.monitor && svc.running;
-  const view = html`${heading(svc.name, html`<div class="actions">${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${button('service-config', 'Настройки', { id: svc.id, symbol: 'settings' })}</div>`)}
+  const view = html`${heading(svc.name, html`<div class="actions">${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}</div>`)}
     <section class="card pad">
       ${heading(series[currentMetric][0], rangePicker())}
       ${segmented(
@@ -224,7 +252,7 @@ export async function workload(signal) {
         currentMetric,
       )}
       <div id="service-chart">${detailChart(currentMetric, points)}</div>
-      ${!svc.monitor ? html`<div class="spread wrap mt"><small>Запись истории этой службы отключена.</small>${button('service-config', 'Включить мониторинг', { id: svc.id })}</div>` : ''}
+      ${!svc.monitor ? html`<div class="spread wrap mt"><small>Запись истории этой службы отключена.</small>${settingsButton(svc, 'Включить мониторинг')}</div>` : ''}
     </section>
     ${button('go', 'Все сервисы', { id: 'services' })}`;
   return {

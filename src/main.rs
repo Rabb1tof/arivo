@@ -90,6 +90,9 @@ enum Command {
         updates: bool,
         #[arg(long)]
         yes: bool,
+        /// Replace an old, revoked invitation only after the new handshake succeeds
+        #[arg(long)]
+        replace: bool,
     },
     /// Connect to the hub as an agent
     Agent {
@@ -170,7 +173,8 @@ async fn start(args: Cli) -> Result<()> {
             control,
             updates,
             yes,
-        } => fleet::join(&args.home, control, updates, yes).await?,
+            replace,
+        } => fleet::join(&args.home, control, updates, yes, replace).await?,
         Command::Agent { broker } => {
             ensure!(!install::root(), "Запуск агента от root запрещён");
             let db = database(&args.home)?;

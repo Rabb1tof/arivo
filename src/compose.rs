@@ -181,6 +181,9 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             obj.insert("cpus".into(), json!(cfg.cpu));
         }
         if name == &cfg.service {
+            if !cfg.restart.is_empty() {
+                obj.insert("restart".into(), json!(cfg.restart));
+            }
             if cfg.bind != 0 {
                 obj.insert(
                     "ports".into(),
@@ -244,6 +247,30 @@ mod tests {
             json!(["127.0.0.1:18880:8080"])
         );
         assert!(p.model["services"]["db"].get("ports").is_none());
+    }
+    #[test]
+    fn instance_restart_policy_is_applied_and_named_volumes_are_isolated() {
+        let cfg = Config {
+            restart: "on-failure".into(),
+            memory: 96,
+            cpu: 0.25,
+            env: [("PRICE".into(), "x$HOME".into())].into(),
+            ..config()
+        };
+        let src = b"services:\n  web:\n    build: {context: ./site, dockerfile: Dockerfile.app}\n    restart: always\n    environment: [LOG=on]\n    volumes: [store:/data]\n  db:\n    image: redis:alpine\nvolumes:\n  store: {}";
+        let plan = plan(src, &cfg, "r1").unwrap();
+        let web = &plan.model["services"]["web"];
+        assert_eq!(plan.builds.len(), 1);
+        assert_eq!(plan.builds[0].1, "site");
+        assert_eq!(plan.builds[0].2, "Dockerfile.app");
+        assert_eq!(web["restart"], "on-failure");
+        assert_eq!(web["mem_limit"], "96m");
+        assert_eq!(web["cpus"], 0.25);
+        assert_eq!(web["environment"]["PRICE"], "x$$HOME");
+        assert_eq!(web["environment"]["LOG"], "on");
+        assert!(plan.model["services"]["db"].get("environment").is_none());
+        assert_eq!(plan.model["volumes"]["store"], json!({}));
+        assert_eq!(web["volumes"][0], "store:/data");
     }
     #[test]
     fn compose_rejects_host_privileges_before_running_docker() {

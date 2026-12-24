@@ -64,7 +64,10 @@ pub async fn router(
         streams: Arc::new(Semaphore::new(20)),
     };
     Ok(Router::new()
-        .route("/hooks/{node}/{key}", post(webhook))
+        .route(
+            "/hooks/{node}/{key}",
+            post(webhook).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/v1/auth/{action}", post(auth_handler))
         .route("/api/v1/nodes/{node}/{action}", post(call))
@@ -394,10 +397,14 @@ async fn webhook(
     h: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
-    if node != "local" {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let result = s.node.webhook(&key, &h, &bytes).await;
+    // Authenticate the original, unmodified bytes on the machine that owns
+    // this hook. Only the provider's signature headers cross the mTLS link.
+    let result = if node == "local" {
+        s.node.webhook(&key, &h, &bytes).await
+    } else {
+        let forwarded = crate::deploy::forward_push(&key, &h, &bytes);
+        s.fleet.call(&node, "git-push", &forwarded).await
+    };
     match result {
         Ok(v) => Json(v).into_response(),
         Err(_) => StatusCode::FORBIDDEN.into_response(),

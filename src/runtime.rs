@@ -297,7 +297,12 @@ pub async fn preview(cfg: &Config) -> Result<Value> {
         "services":plan.model["services"].as_object().unwrap().keys().collect::<Vec<_>>(),"hash":digest(&bytes)}),
     )
 }
-async fn stage(root: &Path, cfg: Config, previous: Option<String>) -> Result<Deployment> {
+async fn stage(
+    root: &Path,
+    cfg: Config,
+    previous: Option<String>,
+    preview: Option<&str>,
+) -> Result<Deployment> {
     let id = cfg.runtime();
     let dir = state_dir(root, &cfg.id());
     fs::create_dir_all(&dir)?;
@@ -366,7 +371,7 @@ async fn stage(root: &Path, cfg: Config, previous: Option<String>) -> Result<Dep
         };
         write_atomic(&meta.join("command"), start, 0o600)?;
     } else {
-        crate::containers::prepare(root, &item).await?;
+        crate::containers::prepare(root, &item, preview).await?;
     }
     if item.config.version.is_empty() {
         item.config.version = if item.runtime.revision.len() >= 12 {
@@ -417,6 +422,10 @@ async fn native_start(root: &Path, item: &mut Deployment) -> Result<()> {
     let path = unit_file(item);
     check_unit(&path)?;
     let c = &item.config;
+    if c.port != 0 {
+        std::net::TcpListener::bind(("127.0.0.1", c.port))
+            .context("Локальный порт уже занят. Измените порт приложения")?;
+    }
     let cwd = working_dir(item)?;
     let account = c.runtime();
     let env = meta.join("environment");
@@ -586,7 +595,7 @@ async fn switch(
     Ok(item)
 }
 
-pub async fn deploy(root: &Path, cfg: Config) -> Result<Value> {
+pub async fn deploy(root: &Path, cfg: Config, preview: Option<&str>) -> Result<Value> {
     let _lock = lock(root)?;
     cfg.validate()?;
     let old = if state_dir(root, &cfg.id()).join("active.json").is_file() {
@@ -605,7 +614,13 @@ pub async fn deploy(root: &Path, cfg: Config) -> Result<Value> {
         free > 100 * 1024 * 1024,
         "Для развёртывания нужно 100 МиБ свободного места"
     );
-    let item = stage(root, cfg, old.as_ref().map(|p| p.runtime.release.clone())).await?;
+    let item = stage(
+        root,
+        cfg,
+        old.as_ref().map(|p| p.runtime.release.clone()),
+        preview,
+    )
+    .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
 pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
@@ -636,12 +651,38 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
             fs::remove_file(state_dir(root, id).join("active.json"))?;
             return Ok(json!({"ok":true}));
         }
-        Change::Start if item.runtime.running => return Ok(json!(item)),
         Change::Start | Change::Restart => {
             if item.runtime.running {
-                stop(root, &item, false).await?
+                // The manifest describes the last requested state. A service may
+                // have exited, or the owner may have stopped it outside Arivo.
+                if action == Change::Start {
+                    let running = if item.config.method == Method::Systemd {
+                        output(
+                            program("/usr/bin/systemctl").args([
+                                "is-active",
+                                "--quiet",
+                                &native_unit(&item),
+                            ]),
+                            6,
+                            128,
+                        )
+                        .await
+                        .is_ok()
+                    } else {
+                        crate::containers::running(&item).await?
+                    };
+                    if running {
+                        return Ok(json!(item));
+                    }
+                }
+                stop(root, &item, false).await?;
             }
-            start(root, &mut item).await?;
+            if let Err(e) = start(root, &mut item).await {
+                let _ = stop(root, &item, true).await;
+                item.runtime.running = false;
+                save(root, &item)?;
+                return Err(e);
+            }
         }
         Change::Rollback => {
             let previous = item

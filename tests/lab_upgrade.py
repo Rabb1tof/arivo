@@ -1,0 +1,124 @@
+"""Run a real older build -> the exact CI binary -> rollback on a fresh VM.
+
+Both builds use the same source. The earlier one has only its package version
+changed in a temporary directory. No test hooks, external signing or release.
+"""
+import filecmp
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from http_smoke import Panel, code_for
+from lab_deploy import place
+from lab_services import require_guest, root, mutate
+
+INSTALLED = "/usr/local/bin/arivo"
+
+
+def version(binary):
+    return subprocess.check_output([binary, "--version"], text=True).split()[1]
+
+
+def wait_until(check, timeout=70):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(1)
+    raise AssertionError("Timed out waiting for " + check.__name__)
+
+
+def main():
+    require_guest()
+    assert not Path("/etc/arivo").exists() and not Path(INSTALLED).exists()
+    previous, current = (str(Path(x).resolve()) for x in sys.argv[1:3])
+    prior, target = version(previous), version(current)
+    assert prior != target
+    assert os.access(previous, os.X_OK) and os.access(current, os.X_OK)
+    if os.environ.get("ARIVO_LAB_VM") == "yes":
+        assert not Path("/var/run/docker.sock").exists() and not Path("/usr/bin/docker").exists()
+    with tempfile.TemporaryDirectory() as work:
+        key = Path(work) / "key.pem"
+        folder = Path(work) / "package"
+        # The broker has a private /tmp, so use a separate root-owned test mirror.
+        channel = Path(root("mktemp", "-d", "/opt/arivo-channel.XXXXXXXX"))
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", key], check=True)
+
+        def publish_fixture(binary):
+            subprocess.run(["sh", "packaging/package.sh", binary, key, folder,
+                            channel.as_uri()], stdout=subprocess.DEVNULL, check=True)
+            for item in folder.iterdir():
+                root("install", "-m", "0600", str(item), str(channel / item.name))
+
+        publish_fixture(previous)
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 8731))
+            busy.listen()
+            setup = root("sh", str(channel / "install.sh"), "panel", "--local")
+            port = int(re.search(r"http://localhost:(\d+)", setup).group(1))
+            assert 8731 < port <= 8831
+            assert f"127.0.0.1:{port}:127.0.0.1:{port}" in setup
+            assert busy.getsockname()[1] == 8731
+            panel = Panel(f"http://127.0.0.1:{port}")
+            code = re.search(r"Код владельца\s+(\S+)", setup).group(1)
+            assert code not in panel.base
+            password, secret = panel.enroll(code)
+            print("ok  busy_panel_port_preserves_listener_and_reports_working_tunnel")
+        assert filecmp.cmp(previous, INSTALLED, shallow=False)
+        panel.send("panel/save-settings", {"zone": "staging.example.org"})
+        place("qa-native", "#!/bin/sh\nexec /bin/sleep 1200\n")
+        app = mutate(panel, "deploy", config=dict(project="native", instance="prod",
+                    method="systemd", memory=32, cpu=0.25, source="qa-native"))
+        native = app["runtime"]["targets"][0].removeprefix("systemd:")
+
+        def pid():
+            return int(root("systemctl", "show", "-p", "MainPID", "--value", native))
+
+        original_pid = pid()
+        assert original_pid
+        assert root("systemctl", "show", native, "-p", "User", "--value").startswith("arivo-")
+        assert root("systemctl", "show", native, "-p", "MemoryMax", "--value") == str(32 * 1024**2)
+        publish_fixture(current)
+        status = panel.send("panel/check-release")["release"]
+        assert status["current"] == prior and status["available"] == target
+        panel.send("panel/start-release", {"ids": ["local"], "version": "0.0.0"}, expected=400)
+        assert version(INSTALLED) == prior
+        plan = panel.send("panel/start-release", {"ids": ["local"], "version": target})
+        assert plan["plan"]["steps"][0]["state"] == "waiting"
+
+        def upgraded():
+            result = json.loads(root("arivo", "update", "status"))
+            return result["current"] == target and result["last"].get("state") == "done"
+
+        def check_owner():
+            panel.node("overview", expected=401)
+            panel.token = None
+            login = {"name": "owner", "password": password, "otp": code_for(secret)}
+            panel.token = panel.send("auth/login", login)["token"]
+            assert panel.send("panel/settings")["zone"] == "staging.example.org"
+            assert any(row["id"] == app["id"] for row in panel.node("projects"))
+            assert pid() == original_pid
+
+        wait_until(upgraded)
+        assert filecmp.cmp(current, INSTALLED, shallow=False)
+        check_owner()
+        wait_until(lambda: panel.send("panel/release")["plan"]["steps"][0]["state"] == "done")
+        print(f"ok  real_upgrade_{platform.machine()} {prior} -> {target} with the same app PID")
+        panel.send("panel/save-settings", {"zone": "changed.example.org"})
+        root("arivo", "rollback")
+        assert filecmp.cmp(previous, INSTALLED, shallow=False)
+        assert json.loads(root("arivo", "update", "status"))["last"]["state"] == "rolled_back"
+        check_owner()
+        mutate(panel, "lifecycle", id=app["id"], action="stop")
+        print("ok  rollback_restores_previous_binary_owner_and_database_snapshot")
+
+
+if __name__ == "__main__":
+    main()

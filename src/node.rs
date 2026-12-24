@@ -100,6 +100,9 @@ impl Node {
         )
     }
     pub async fn call(&self, action: &str, data: Value) -> Result<Value> {
+        if action == "git-push" {
+            return self.forwarded_push(&data).await;
+        }
         if Self::read_only(action) {
             return self.dispatch(action, data).await;
         }

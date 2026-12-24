@@ -49,6 +49,7 @@ function usage(p, s) {
   return { cpu: sum('cpu'), ram: sum('ram'), rd: sum('rd'), wr: sum('wr') };
 }
 export function projectTable(items) {
+  items = [...items].sort((a, b) => Number(b.runtime.running) - Number(a.runtime.running));
   if (!items.length)
     return html`<div class="card">${empty('На этом сервере ещё нет проектов.')}</div>`;
   return html`<div class="table card">
@@ -90,9 +91,11 @@ export function projectTable(items) {
 }
 export function projectNumbers(items, s) {
   const rows = document.querySelectorAll('tr[data-action=project]');
-  for (const [i, row] of rows.entries()) {
-    if (!items[i]) continue;
-    const u = usage(items[i], s);
+  const index = new Map(items.map((item) => [item.id, item]));
+  for (const row of rows) {
+    const current = index.get(row.dataset.id);
+    if (!current) continue;
+    const u = usage(current, s);
     row.querySelector('[data-usage=cpu]').textContent =
       u.cpu == null ? '—' : number(u.cpu, 2) + '%';
     row.querySelector('[data-usage=ram]').textContent = bytes(u.ram);

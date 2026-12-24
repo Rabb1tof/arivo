@@ -1,0 +1,144 @@
+use super::*;
+use crate::util::digest;
+use ed25519_dalek::{Signer, SigningKey};
+use flate2::{Compression, write::GzEncoder};
+
+fn seal(data: &[u8]) -> Result<(Manifest, Vec<u8>)> {
+    let mut z = GzEncoder::new(vec![], Compression::fast());
+    z.write_all(data)?;
+    let bytes = z.finish()?;
+    Ok((
+        Manifest {
+            version: "1.2.3".into(),
+            arch: std::env::consts::ARCH.into(),
+            bytes: data.len() as u64,
+            sha256: digest(data),
+            archive_sha256: digest(&bytes),
+        },
+        bytes,
+    ))
+}
+
+#[test]
+fn signed_but_mismatched_metadata_is_rejected() -> Result<()> {
+    let key = SigningKey::from_bytes(&rand::random());
+    let other = SigningKey::from_bytes(&rand::random());
+    let (meta, _) = seal(b"test")?;
+    let mut good = serde_json::to_value(meta)?;
+    let signed = serde_json::to_vec(&good)?;
+    assert!(
+        verify(
+            &signed,
+            &other.sign(&signed).to_bytes(),
+            &key.verifying_key()
+        )
+        .is_err()
+    );
+    for (field, bad) in [
+        ("arch", json!("unknown")),
+        ("version", json!("not a release")),
+        ("bytes", json!(0)),
+        ("bytes", json!(64 * 1024 * 1024 + 1)),
+        ("archive_sha256", json!("wrong")),
+        ("sha256", json!("f".repeat(63))),
+    ] {
+        let mut v = good.clone();
+        v[field] = bad;
+        let payload = serde_json::to_vec(&v)?;
+        assert!(
+            verify(
+                &payload,
+                &key.sign(&payload).to_bytes(),
+                &key.verifying_key()
+            )
+            .is_err(),
+            "{field}"
+        );
+    }
+    good["unrecognised"] = json!(true);
+    let payload = serde_json::to_vec(&good)?;
+    assert!(
+        verify(
+            &payload,
+            &key.sign(&payload).to_bytes(),
+            &key.verifying_key()
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_header_is_verified_before_decompression() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = SigningKey::from_bytes(&rand::random());
+    let channel = Channel {
+        base: format!("file://{}", dir.path().display()),
+        key: key.verifying_key(),
+    };
+    let data = b"#!/bin/sh\nprintf 'arivo 1.2.3\\n'\n";
+    let (meta, mut bytes) = seal(data)?;
+    // MTIME has no effect on the executable so the payload digest alone cannot catch this.
+    bytes[4] ^= 1;
+    let mut same = vec![];
+    flate2::read::GzDecoder::new(&bytes[..]).read_to_end(&mut same)?;
+    assert_eq!(same, data);
+    fs::write(
+        dir.path()
+            .join(format!("arivo-linux-{}.gz", std::env::consts::ARCH)),
+        &bytes,
+    )?;
+    let temp = tempfile::tempdir()?;
+    let err = channel.unpack(temp.path(), &meta).await.unwrap_err();
+    assert!(err.to_string().contains("архива"));
+    assert!(!temp.path().join("arivo").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn installer_checks_expanded_size_digest_and_reported_version() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = SigningKey::from_bytes(&rand::random());
+    let channel = Channel {
+        base: format!("file://{}", dir.path().display()),
+        key: key.verifying_key(),
+    };
+    let (meta, bytes) = seal(b"#!/bin/sh\nprintf 'arivo 1.2.3\\n'\n")?;
+    let stem = dir
+        .path()
+        .join(format!("arivo-linux-{}", std::env::consts::ARCH));
+    fs::write(stem.with_extension("gz"), &bytes)?;
+    let data = serde_json::to_vec(&meta)?;
+    fs::write(stem.with_extension("json"), &data)?;
+    fs::write(stem.with_extension("sig"), key.sign(&data).to_bytes())?;
+    for fault in ["size", "digest", "version", "none"] {
+        let stage = tempfile::tempdir()?;
+        let mut checked = channel.verify(stage.path()).await?;
+        match fault {
+            "size" => checked.bytes -= 1,
+            "digest" => checked.sha256 = digest(b"different"),
+            "version" => checked.version = "1.2.4".into(),
+            _ => (),
+        }
+        let result = channel.unpack(stage.path(), &checked).await;
+        assert_eq!(result.is_ok(), fault == "none", "{fault}");
+        if let Ok(path) = result {
+            assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o755);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn atomic_copy_preserves_installed_version_on_missing_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = dir.path().join("arivo");
+    fs::write(&old, b"original")?;
+    assert!(copy_binary(&dir.path().join("missing"), &old).is_err());
+    assert_eq!(fs::read(&old)?, b"original");
+    let new = dir.path().join("new");
+    fs::write(&new, b"next")?;
+    copy_binary(&new, &old)?;
+    assert_eq!(fs::read(old)?, b"next");
+    Ok(())
+}

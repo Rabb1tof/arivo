@@ -40,6 +40,7 @@ pub enum Task {
     },
     Deploy {
         config: Box<crate::deploy::Config>,
+        preview: Option<String>,
     },
     Preview {
         config: Box<crate::deploy::Config>,
@@ -292,7 +293,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         }
         Task::Routes => crate::routes::routes(root),
         Task::Bind { id, domains } => crate::runtime::bind_domains(root, &id, domains).await,
-        Task::Deploy { config } => crate::runtime::deploy(root, *config).await,
+        Task::Deploy { config, preview } => {
+            crate::runtime::deploy(root, *config, preview.as_deref()).await
+        }
         Task::Preview { config } => crate::runtime::preview(&config).await,
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
         Task::Detect {

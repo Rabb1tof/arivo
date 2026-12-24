@@ -23,7 +23,8 @@ stem="arivo-linux-$arch"
 bytes=$(wc -c <"$bin" | tr -d ' ')
 sha=$(sha256sum "$bin" | cut -d' ' -f1)
 gzip -n -9 -c "$bin" > "$stem.gz"
-printf '{"arch":"%s","version":"%s","bytes":%s,"sha256":"%s"}\n' "$arch" "$version" "$bytes" "$sha" > "$stem.json"
+archive_sha=$(sha256sum "$stem.gz" | cut -d' ' -f1)
+printf '{"arch":"%s","version":"%s","bytes":%s,"sha256":"%s","archive_sha256":"%s"}\n' "$arch" "$version" "$bytes" "$sha" "$archive_sha" > "$stem.json"
 openssl pkeyutl -sign -inkey "$key" -rawin -in "$stem.json" -out "$stem.sig"
 openssl pkey -in "$key" -pubout -out release.pub
 openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in "$stem.json" -sigfile "$stem.sig"

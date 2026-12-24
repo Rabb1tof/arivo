@@ -188,6 +188,8 @@ pub struct Notifications {
     client: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     #[cfg(test)]
     test_origin: Option<String>,
+    #[cfg(test)]
+    test_smtp: Option<(u16, String)>,
 }
 fn summary(s: &Snapshot) -> String {
     let cpu = s.usage.cpu.map_or("—".into(), |v| format!("{v:.1}%"));
@@ -321,8 +323,22 @@ impl Notifications {
             } else {
                 AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&ch.server)?
             };
+            let builder = builder.port(ch.port);
+            #[cfg(test)]
+            let builder = if let Some((local_port, ca)) = &self.test_smtp {
+                use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
+                let params = TlsParameters::builder(ch.server.clone())
+                    .add_root_certificate(Certificate::from_pem(ca.as_bytes())?)
+                    .build()?;
+                builder.port(*local_port).tls(if ch.port == 465 {
+                    Tls::Wrapper(params)
+                } else {
+                    Tls::Required(params)
+                })
+            } else {
+                builder
+            };
             let transport = builder
-                .port(ch.port)
                 .credentials(Credentials::new(ch.user.clone(), ch.secret.clone()))
                 .build();
             transport.send(email).await?;
@@ -883,3 +899,6 @@ mod tests {
         assert!(!ch.public().to_string().contains("hidden"));
     }
 }
+#[cfg(test)]
+#[path = "../tests/cases/notify.rs"]
+mod scenarios;

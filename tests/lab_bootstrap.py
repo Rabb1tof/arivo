@@ -1,0 +1,91 @@
+"""Install the exact generated curl command from a private loopback HTTPS mirror."""
+import functools
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+
+from lab_services import require_guest, root
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+
+def check_command(www, temp):
+    command = (www / "install-panel.txt").read_text()
+    assert len(command.splitlines()) == 1
+    assert command.startswith("(f=$(mktemp)") and "https://127.0.0.1:" in command
+    assert "sha256sum -c" in command
+    assert "sudo sh" in command
+    subprocess.run(["sh", "-n", str(www / "install-agent.txt")], check=True)
+
+    def invoke(should_succeed, stage="original"):
+        profiles = os.environ.get("ARIVO_CLI_PROFILE")
+        result = subprocess.run(["sh", "-c", command], input=b"", timeout=100,
+                                cwd=Path(profiles).parent if profiles else None,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=os.environ | {"TMPDIR": str(temp)})
+        assert (result.returncode == 0) == should_succeed, ("installer exit", stage, result.returncode)
+        assert not list(temp.iterdir()), "bootstrap did not clean its temporary file"
+        if should_succeed:
+            assert b"http://localhost:8731" in result.stdout
+        else:
+            assert not Path("/usr/local/bin/arivo").exists()
+
+    for name in ("install.sh", "arivo-linux-x86_64.json", "arivo-linux-x86_64.sig", "arivo-linux-x86_64.gz"):
+        target = www / name
+        original = target.read_bytes()
+        try:
+            target.write_bytes(original[:4] + bytes([original[4] ^ 1]) + original[5:])
+            invoke(False, name)
+        finally:
+            target.write_bytes(original)
+    print("ok  one_liner_refuses_changed_loader_manifest_signature_or_binary")
+    invoke(True)
+    print("ok  one_liner_downloads_and_installs_over_verified_https")
+
+
+def main():
+    require_guest()
+    binary, key = sys.argv[1:3]
+    assert not Path("/usr/local/bin/arivo").exists()
+    with tempfile.TemporaryDirectory() as loc:
+        base = Path(loc)
+        www, tmp = base / "downloads", base / "client"
+        tmp.mkdir()
+        handler = functools.partial(Handler, directory=www)
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            channel = f"https://127.0.0.1:{server.server_port}"
+            subprocess.run(["sh", "packaging/package.sh", binary, key, www, channel], check=True)
+            cert, private = base / "cert.pem", base / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-nodes", "-days", "1",
+                            "-newkey", "rsa:2048", "-subj", "/CN=localhost",
+                            "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", private, "-out", cert], check=True, stderr=subprocess.DEVNULL)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, private)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            ca = "/usr/local/share/ca-certificates/arivo-bootstrap-" + uuid.uuid4().hex + ".crt"
+            root("install", "-m", "0644", str(cert), ca)
+            try:
+                root("update-ca-certificates")
+                check_command(www, tmp)
+                root("arivo", "update", "check")
+            finally:
+                server.shutdown()
+                worker.join()
+                root("unlink", ca)
+                root("update-ca-certificates")
+
+
+if __name__ == "__main__":
+    main()

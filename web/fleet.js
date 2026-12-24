@@ -122,6 +122,7 @@ onForm('invite', async (data) => {
       <pre class="fr-cmd">
 sudo ./arivo install --agent
 sudo arivo join${flags}</pre>
+      <small>При повторном подключении после отзыва добавьте к команде join флаг --replace.</small>
       <label class="field"
         >Действует до ${stamp(result.expires)}<textarea
           id="invitation"

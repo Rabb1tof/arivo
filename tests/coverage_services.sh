@@ -4,6 +4,10 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
 [[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
+cli=$(mktemp -d)
+chmod 1733 "$cli"
+trap 'sudo rm -rf -- "$cli"' EXIT
+export ARIVO_CLI_PROFILE="$cli/cli-%m-%p.profraw"
 app=$(realpath "$1")
 dest=$(realpath "$2")
 sudo install -d -m 0700 /var/lib/arivo-executor/profiles
@@ -15,6 +19,6 @@ printf '%s\n' '[Service]' 'Environment=LLVM_PROFILE_FILE=/var/lib/arivo-executor
 ARIVO_INSTALLED_UI=yes bash tests/ci_install.sh "$app"
 sudo systemctl stop arivo
 mkdir -p "$dest/services"
-sudo find /var/lib/arivo-executor/profiles /var/lib/arivo -maxdepth 1 -type f -name '*.profraw' \
+sudo find "$cli" /var/lib/arivo-executor/profiles /var/lib/arivo -maxdepth 1 -type f -name '*.profraw' \
   -size +0 -print0 | sudo tar -c --null -T - | tar -xf - --no-same-owner -C "$dest/services"
 test -n "$(find "$dest/services" -name '*.profraw' -print -quit)"

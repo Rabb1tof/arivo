@@ -7,17 +7,18 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify, RwLock};
 
-#[derive(Default, Serialize, Deserialize, Clone)]
+#[derive(Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Policy {
     #[serde(default)]
     pub monitor: bool,
     #[serde(default)]
     pub restart: bool,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq)]
 pub struct Service {
     pub id: String,
     pub kind: String,
@@ -26,6 +27,7 @@ pub struct Service {
     pub state: String,
     pub stack: String,
     pub running: bool,
+    pub managed_by: Option<String>,
     #[serde(flatten)]
     pub policy: Policy,
     #[serde(skip)]
@@ -80,6 +82,7 @@ async fn system_units() -> Result<Vec<Service>> {
             state: unit["sub"].as_str().unwrap_or(state).into(),
             stack: String::new(),
             running: state == "active",
+            managed_by: None,
             policy: Policy::default(),
             group,
         });
@@ -118,6 +121,7 @@ impl Node {
                             state: text(&row, "state")?.into(),
                             stack: row["stack"].as_str().unwrap_or_default().into(),
                             running: row["state"] == "running",
+                            managed_by: None,
                             policy: Policy::default(),
                             group,
                         });
@@ -128,16 +132,23 @@ impl Node {
         }
         let policies: BTreeMap<String, Policy> =
             self.db.load("monitored").await?.unwrap_or_default();
-        let managed: std::collections::BTreeSet<_> = self
+        let managed: BTreeMap<_, _> = self
             .deployments()
             .await?
             .into_iter()
-            .flat_map(|d| d.runtime.targets)
+            .flat_map(|d| {
+                let id = d.config.id();
+                d.runtime
+                    .targets
+                    .into_iter()
+                    .map(move |target| (target, id.clone()))
+            })
             .collect();
         let mut targets = Vec::new();
         for unit in &mut units {
             unit.policy = policies.get(&unit.id).cloned().unwrap_or_default();
-            if managed.contains(&unit.id) {
+            if let Some(id) = managed.get(&unit.id) {
+                unit.managed_by = Some(id.clone());
                 unit.policy.monitor = true;
                 unit.policy.restart = false;
             }
@@ -156,8 +167,16 @@ impl Node {
                 .then(a.name.cmp(&b.name))
         });
         *self.metrics.targets.write().await = targets;
-        *self.services.all.write().await = units;
-        *self.services.warning.write().await = warning.join(". ");
+        let mut current = self.services.all.write().await;
+        let mut previous_warning = self.services.warning.write().await;
+        let warning = warning.join(". ");
+        if *current != units || *previous_warning != warning {
+            *current = units;
+            *previous_warning = warning;
+            self.metrics
+                .inventory_version
+                .fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
     pub async fn discovery(self) {
@@ -183,7 +202,7 @@ impl Node {
                         let Some(Ok(item))=item else{stream=None;continue};
                         if item.name.as_deref().is_some_and(|s|{
                             let name=s.to_string_lossy();
-                            (name.ends_with(".service")&&!name.starts_with("arivo-"))||name.starts_with("docker-")
+                            (name.ends_with(".service")&&!name.starts_with("arivo-broker@"))||name.starts_with("docker-")
                         }) {break}
                     }
                 }
@@ -206,12 +225,19 @@ impl Node {
             if data["refresh"] == true {
                 self.refresh_services().await?
             }
-            let list = self.services.all.read().await.clone();
+            let list = self.services.all.read().await;
             let warning = self.services.warning.read().await.clone();
-            return Ok(json!({"items":list,"warning":warning,"control":self.broker.enabled()}));
+            let version = self.metrics.inventory_version.load(Ordering::Acquire);
+            return Ok(
+                json!({"items":*list,"warning":warning,"control":self.broker.enabled(),"version":version}),
+            );
         }
         let id = text(&data, "id")?.to_owned();
         let service = self.service(&id).await?;
+        ensure!(
+            service.managed_by.is_none(),
+            "Управляйте службой на странице инстанса"
+        );
         if action == "service-restart" {
             ensure!(
                 service.policy.restart,

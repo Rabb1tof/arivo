@@ -3,7 +3,6 @@ import hashlib
 import hmac
 import json
 import os
-import shutil
 import ssl
 import subprocess
 import tempfile
@@ -11,7 +10,7 @@ import threading
 import uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from urllib import request, parse
+from urllib import error, request, parse
 from lab_services import connect, root, mutate
 
 
@@ -43,40 +42,120 @@ def run(path, *args):
     return subprocess.check_output(args, cwd=path, stderr=subprocess.DEVNULL).decode().strip()
 
 
+def notify(p, hook, url, branch, oid, provider="github", expected=200):
+    body = {"ref": "refs/heads/" + branch, "after": oid}
+    if provider == "github":
+        body["repository"] = {"clone_url": url}
+        message = json.dumps(body).encode()
+        mac = hmac.new(hook["secret"].encode(), message, hashlib.sha256).hexdigest()
+        headers = {"X-GitHub-Event": "push", "X-Hub-Signature-256": "sha256=" + mac}
+    else:
+        body["project"] = {"git_http_url": url}
+        message = json.dumps(body).encode()
+        headers = {"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": hook["secret"]}
+    push = request.Request(p.base + "/hooks/local/" + hook["id"], data=message,
+                           headers={"Content-Type": "application/json", **headers})
+    try:
+        with request.urlopen(push, timeout=150) as response:
+            assert response.status == expected
+            return json.load(response)
+    except error.HTTPError as ex:
+        assert ex.code == expected, (ex.code, expected)
+
+
+def commit(path, message):
+    (path / "change").write_text(message)
+    run(path, "git", "add", ".")
+    run(path, "git", "commit", "-m", message)
+    return run(path, "git", "rev-parse", "HEAD")
+
+
 def check_actions(p, url, path):
     project = "git" + uuid.uuid4().hex[:6]
+
+    def project_rows():
+        return {d["instance"]: d for d in p.node("projects") if d["project"] == project}
+
     common = dict(repo=url, branch="main")
     hints = mutate(p, "detect", **common)
     assert set(hints["files"]) == {"Dockerfile", "compose.yaml", "Makefile"}
+    assert not mutate(p, "detect", directory="manual", **common)["files"]
+    assert project_rows() == {}
     print("ok  git_detect_without_build")
-    base = dict(project=project, **common, instance="prod", method="systemd",
-                source="app.sh", build="chmod +x app.sh")
-    first = mutate(p, "deploy", config=base)
-    extra = mutate(p, "deploy", config=base | dict(instance="dev", method="compose",
-                                                   service="api", source="compose.yaml", build=""))
-    assert first["runtime"]["revision"] == extra["runtime"]["revision"]
-    rule = dict(mode="selected", branches=["main"], max=0, watch=["prod"], pattern="")
-    hook = mutate(p, "save-rule", project=project, rule=rule)
-    (path / "change").write_text("next")
-    run(path, "git", "add", "change")
-    run(path, "git", "commit", "-m", "update")
-    oid = run(path, "git", "rev-parse", "HEAD")
-    msg = json.dumps({"ref": "refs/heads/main", "repository": {"clone_url": url},
-                      "after": oid}).encode()
-    mac = hmac.new(hook["secret"].encode(), msg, hashlib.sha256).hexdigest()
-    push = request.Request(p.base + "/hooks/local/" + hook["id"], data=msg, headers={
-        "Content-Type": "application/json", "X-GitHub-Event": "push", "X-Hub-Signature-256": "sha256="+mac})
-    with request.urlopen(push, timeout=100) as response:
-        assert json.load(response)["updated"] == 1
-    with request.urlopen(push, timeout=30) as response:
-        assert json.load(response)["duplicate"] is True
-    items = {d["id"]: d for d in p.node("projects")}
-    assert items[first["id"]]["runtime"]["revision"] == oid
-    assert items[first["id"]]["method"] == "systemd"
-    assert items[extra["id"]]["runtime"] == extra["runtime"]
-    print("ok  signed_git_event_updates_only_selected_instance_once")
-    for item in [first, extra]:
-        mutate(p, "lifecycle", id=item["id"], action="stop")
+    run(path, "git", "switch", "-c", "dev")
+    prod = dict(project=project, **common, instance="prod", method="compose", service="api",
+                source="compose.yaml", env={"PRIVATE": "only-in-main"})
+    dev = dict(project=project, repo=url, branch="dev")
+    test = dict(**dev, instance="test", method="docker", source="Dockerfile")
+    exp = dict(**dev, instance="experimental", method="systemd", directory="manual",
+               source="app.sh", build="chmod +x app.sh")
+    try:
+        for cfg in [prod, test, exp]:
+            instance = mutate(p, "deploy", config=cfg)
+            assert instance["runtime"]["running"]
+            assert instance["runtime"]["revision"] == hints["commit"]
+        initial = project_rows()
+        assert p.node("git-rule", {"project": project})["rule"]["mode"] == "off"
+        print("ok  git_compose_dockerfile_and_manual_subdirectory")
+        rule = dict(mode="selected", branches=["dev"], max=0, watch=["test"], pattern="")
+        hook = mutate(p, "save-rule", project=project, rule=rule)
+        oid = commit(path, "first")
+        notify(p, hook | {"secret": "wrong"}, url, "dev", oid, expected=403)
+        assert project_rows() == initial
+        assert notify(p, hook, url, "dev", oid)["updated"] == 1
+        assert notify(p, hook, url, "dev", oid)["duplicate"] is True
+        first = project_rows()
+        assert first["test"]["runtime"]["revision"] == oid
+        assert first["test"]["method"] == "docker" and first["test"]["version"] == oid[:12]
+        assert first["experimental"] == initial["experimental"] and first["prod"] == initial["prod"]
+        print("ok  signed_git_event_updates_only_selected_instance_once")
+        rule.update(watch=["experimental", "test"])
+        changed = mutate(p, "save-rule", project=project, rule=rule)
+        assert changed["secret"] is None and changed["id"] == hook["id"]
+        oid = commit(path, "second")
+        assert notify(p, hook, url, "dev", oid, "gitlab")["updated"] == 2
+        second = project_rows()
+        for cfg in [test, exp]:
+            item = second[cfg["instance"]]
+            assert item["runtime"]["revision"] == oid and item["method"] == cfg["method"]
+        assert second["prod"] == initial["prod"]
+        mutate(p, "lifecycle", id=second["test"]["id"], action="rollback")
+        restored = project_rows()
+        assert restored["test"]["runtime"]["revision"] == first["test"]["runtime"]["revision"]
+        assert restored["experimental"] == second["experimental"] and restored["prod"] == initial["prod"]
+        print("ok  gitlab_two_selected_methods_and_isolated_rollback")
+        # A separate administrator stopped the unit without using Arivo.
+        native = second["experimental"]["runtime"]["targets"][0].removeprefix("systemd:")
+        root("systemctl", "stop", native)
+        p.node("services", {"refresh": True})
+        stopped = project_rows()["experimental"]
+        oid = commit(path, "third")
+        assert notify(p, hook, url, "dev", oid)["updated"] == 1
+        assert project_rows()["experimental"] == stopped and not stopped["runtime"]["running"]
+        rule.update(mode="all")
+        mutate(p, "save-rule", project=project, rule=rule)
+        run(path, "git", "branch", "feature/blocked")
+        assert notify(p, hook, url, "feature/blocked", oid)["updated"] == 0
+        assert len(project_rows()) == 3
+        mutate(p, "lifecycle", id=second["experimental"]["id"], action="stop")
+        print("ok  stopped_instance_and_zero_quota_remain_untouched")
+        rule.update(max=1)
+        new_hook = mutate(p, "save-rule", project=project, rule=rule, rotate=True)
+        assert new_hook["id"] != hook["id"]
+        run(path, "git", "branch", "feature/demo")
+        notify(p, hook, url, "feature/demo", oid, expected=403)
+        assert notify(p, new_hook, url, "feature/demo", oid)["updated"] == 1
+        child = project_rows()["feature-demo"]
+        assert child["automatic"] and child["method"] == "compose"
+        assert not child["variables"] and not child["domains"] and child["branch"] == "feature/demo"
+        run(path, "git", "branch", "feature/over-quota")
+        assert notify(p, new_hook, url, "feature/over-quota", oid)["updated"] == 0
+        assert len(project_rows()) == 4 and project_rows()["prod"] == initial["prod"]
+        print("ok  rotated_hook_creates_one_child_without_parent_secrets")
+    finally:
+        for item in project_rows().values():
+            if item["runtime"]["running"]:
+                mutate(p, "lifecycle", id=item["id"], action="stop")
 
 
 def main():
@@ -87,10 +166,11 @@ def main():
         run(repo, "git", "init", "-b", "main")
         run(repo, "git", "config", "user.name", "Integration test")
         run(repo, "git", "config", "user.email", "test@example.invalid")
-        (repo / "app.sh").write_text("#!/bin/sh\nexec /bin/sleep 1200\n")
+        (repo / "manual").mkdir()
+        (repo / "manual" / "app.sh").write_text("#!/bin/sh\nexec /bin/sleep 1200\n")
         (repo / "Makefile").write_text("all:\n\tfalse\n")
         (repo / "Dockerfile").write_text("FROM arivo-test:local\nCMD [\"/bin/busybox\",\"sleep\",\"1111\"]\n")
-        (repo / "compose.yaml").write_text("services:\n  api:\n    image: arivo-test:local\n    command: ['/bin/busybox','sleep','1111']\n")
+        (repo / "compose.yaml").write_text("services:\n  api:\n    image: arivo-test:local\n    command: ['/bin/busybox','sleep','1111']\n    stop_grace_period: 1s\n")
         run(repo, "git", "add", ".")
         run(repo, "git", "commit", "-m", "start")
         run(folder, "openssl", "req", "-x509", "-nodes", "-days", "1", "-newkey", "rsa:2048",

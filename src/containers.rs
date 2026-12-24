@@ -78,7 +78,7 @@ fn compose_cmd(root: &Path, item: &Deployment) -> Command {
     ]);
     cmd
 }
-pub async fn prepare(root: &Path, item: &Deployment) -> Result<()> {
+pub async fn prepare(root: &Path, item: &Deployment, preview: Option<&str>) -> Result<()> {
     let cfg = &item.config;
     let dir = control_dir(root, item);
     let name = cfg.runtime();
@@ -107,7 +107,12 @@ pub async fn prepare(root: &Path, item: &Deployment) -> Result<()> {
         }
         Method::Compose => {
             let path = compose_path(item)?;
-            let mut plan = crate::compose::plan(&read_limited(&path, 256 * 1024)?, cfg, tag)?;
+            let source = read_limited(&path, 256 * 1024)?;
+            ensure!(
+                preview.is_none_or(|hash| hash == crate::util::digest(&source)),
+                "Файл Compose изменился. Откройте предпросмотр заново"
+            );
+            let mut plan = crate::compose::plan(&source, cfg, tag)?;
             for (image, context, file) in plan.builds {
                 let dir = inside(path.parent().unwrap(), &context)?;
                 build(&dir, &file, &image).await?;
@@ -186,6 +191,7 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             let restart = match c.restart.as_str() {
                 "no" => "no",
                 "on-failure" => "on-failure",
+                "always" => "always",
                 _ => "unless-stopped",
             };
             cmd.args([
@@ -268,6 +274,34 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
     item.runtime.endpoint = endpoint(&target, c.port, c.bind).await?;
     Ok(())
 }
+pub async fn running(item: &Deployment) -> Result<bool> {
+    let owner_id = item.config.runtime();
+    for target in &item.runtime.targets {
+        let name = target
+            .strip_prefix("docker:")
+            .context("Ожидался контейнер")?;
+        ident(name)?;
+        let status = command(
+            docker().args([
+                "ps",
+                "--no-trunc",
+                "--filter",
+                &format!("name=^/{name}$"),
+                "--filter",
+                &format!("label=io.arivo.instance={owner_id}"),
+                "--format",
+                "{{.Names}} {{.State}}",
+            ]),
+            10,
+        )
+        .await?;
+        if status != format!("{name} running") {
+            return Ok(false);
+        }
+    }
+    Ok(!item.runtime.targets.is_empty())
+}
+
 pub async fn probe(item: &Deployment) -> Result<()> {
     for unit in &item.runtime.targets {
         let id = unit
@@ -275,7 +309,8 @@ pub async fn probe(item: &Deployment) -> Result<()> {
             .context("Некорректный идентификатор")?;
         let mut ready = false;
         for _ in 0..30 {
-            let report=command(docker().args(["inspect","--format","{{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",id]),5).await?;
+            let format = "{{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}";
+            let report = command(docker().args(["inspect", "--format", format, id]), 5).await?;
             match report.as_str() {
                 "running 0" | "running 0 healthy" => {
                     ready = true;

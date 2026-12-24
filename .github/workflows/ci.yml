@@ -113,6 +113,13 @@ jobs:
           dist/arivo --version
           python3 tests/http_smoke.py dist/arivo
           (cd dist && sha256sum arivo > arivo.sha256)
+      - name: Test native install, version upgrade and rollback on each architecture
+        run: |
+          export "CC_${ARCH}_unknown_linux_musl=musl-gcc"
+          export "CARGO_TARGET_${ARCH^^}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+          bash tests/build_baseline.sh "$RUNNER_TEMP/arivo-prior"
+          python3 -u tests/lab_upgrade.py "$RUNNER_TEMP/arivo-prior" dist/arivo
+          (cd dist && sha256sum -c arivo.sha256)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: "arivo-linux-${{ matrix.arch }}"

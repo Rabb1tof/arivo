@@ -27,8 +27,10 @@ fetch sig 64
 openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$tmp/json" -sigfile "$tmp/sig"
 grep -qF "\"arch\":\"$arch\"" "$tmp/json"
 sha=$(sed -n 's/^.*"sha256":"\([0-9a-f]\{64\}\)".*$/\1/p' "$tmp/json")
-[ -n "$sha" ]
+archive_sha=$(sed -n 's/^.*"archive_sha256":"\([0-9a-f]\{64\}\)".*$/\1/p' "$tmp/json")
+[ -n "$sha" ] && [ -n "$archive_sha" ] || exit 1
 fetch gz 67108864
+printf '%s  %s\n' "$archive_sha" "$tmp/gz" | sha256sum -c --status -
 (ulimit -f 131072; gzip -dc "$tmp/gz" > "$tmp/arivo")
 printf '%s  %s\n' "$sha" "$tmp/arivo" | sha256sum -c --status -
 chmod 0700 "$tmp/arivo"

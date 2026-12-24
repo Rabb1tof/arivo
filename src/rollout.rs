@@ -190,7 +190,10 @@ impl Rollout {
                     }
                     Ok(status)
                         if status["last"]["time"].as_i64().unwrap_or(0) >= step.since
-                            && status["last"]["state"] == "reverted" =>
+                            && matches!(
+                                status["last"]["state"].as_str(),
+                                Some("reverted" | "rolled_back")
+                            ) =>
                     {
                         ("reverted", "Выполнен откат")
                     }

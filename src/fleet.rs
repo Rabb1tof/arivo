@@ -615,7 +615,13 @@ async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentC
     })
 }
 
-pub async fn join(home: &Path, control: bool, updates: bool, confirm: bool) -> Result<()> {
+pub async fn join(
+    home: &Path,
+    control: bool,
+    updates: bool,
+    confirm: bool,
+    replace: bool,
+) -> Result<()> {
     use std::io::{BufRead, IsTerminal};
     if crate::install::root() && home == Path::new("/var/lib/arivo") {
         let mut c = std::process::Command::new("/usr/sbin/runuser");
@@ -629,18 +635,31 @@ pub async fn join(home: &Path, control: bool, updates: bool, confirm: bool) -> R
         if confirm {
             c.arg("--yes");
         }
+        if replace {
+            c.arg("--replace");
+        }
         ensure!(c.status()?.success(), "Не удалось подключить агента");
         ensure!(
             std::process::Command::new("/usr/bin/systemctl")
-                .args(["enable", "--now", "arivo-agent.service"])
+                .args(["enable", "arivo-agent.service"])
                 .status()?
                 .success(),
             "Не удалось запустить агента"
         );
+        ensure!(
+            std::process::Command::new("/usr/bin/systemctl")
+                .args(["restart", "arivo-agent.service"])
+                .status()?
+                .success(),
+            "Не удалось перезапустить агента"
+        );
         return Ok(());
     }
     let file = home.join("agent.json");
-    ensure!(!file.exists(), "Агент уже настроен");
+    ensure!(
+        replace || !file.exists(),
+        "Агент уже настроен. Для повторной регистрации добавьте --replace"
+    );
     eprint!("Приглашение из раздела «Серверы»: ");
     let mut input = std::io::stdin().lock().lines();
     let line = input.next().context("Требуется приглашение")??;

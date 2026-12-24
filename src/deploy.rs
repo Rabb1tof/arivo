@@ -247,6 +247,14 @@ pub struct Deployment {
     pub runtime: Runtime,
 }
 impl Deployment {
+    fn targets_running(&self, services: &[crate::services::Service]) -> bool {
+        !self.runtime.targets.is_empty()
+            && self
+                .runtime
+                .targets
+                .iter()
+                .all(|id| services.iter().any(|s| &s.id == id && s.running))
+    }
     pub fn exposed(&self) -> Value {
         let mut v = serde_json::to_value(&self.config).unwrap();
         v.as_object_mut().unwrap().remove("env");
@@ -353,7 +361,7 @@ impl Node {
         self.refresh_services().await?;
         Ok(())
     }
-    async fn deploy_locked(&self, config: Config) -> Result<Value> {
+    async fn deploy_locked(&self, config: Config, preview: Option<String>) -> Result<Value> {
         config.validate()?;
         let all = self.deployments().await?;
         check_conflicts(&config, &all)?;
@@ -371,6 +379,7 @@ impl Node {
             .broker
             .run(Task::Deploy {
                 config: Box::new(config),
+                preview,
             })
             .await?;
         let item: Deployment = serde_json::from_value(value)?;
@@ -389,13 +398,7 @@ impl Node {
             let mut list = self.deployments().await?;
             let services = self.services.all.read().await;
             for item in &mut list {
-                if !item.runtime.targets.is_empty() {
-                    item.runtime.running = item
-                        .runtime
-                        .targets
-                        .iter()
-                        .all(|id| services.iter().any(|s| &s.id == id && s.running))
-                }
+                item.runtime.running = item.targets_running(&services);
             }
             return Ok(Value::Array(list.iter().map(Deployment::exposed).collect()));
         }
@@ -451,7 +454,8 @@ impl Node {
                         })
                         .await;
                 }
-                self.deploy_locked(config).await
+                self.deploy_locked(config, data["preview"].as_str().map(str::to_owned))
+                    .await
             }
             "lifecycle" => {
                 let id = text(&data, "id")?;
@@ -530,30 +534,50 @@ impl Node {
         if r.mode == "off" || r.mode == "selected" && !r.branches.iter().any(|b| b == git_branch) {
             return Ok(json!({"updated":0}));
         }
-        let mut all = self.deployments().await?;
-        all.retain(|d| {
-            d.config.project == hook.project
-                && d.config.repo.trim_end_matches(".git") == repo.trim_end_matches(".git")
-        });
-        ensure!(!all.is_empty(), "Репозиторий не совпадает с проектом");
-        let matches = all
+        let all = self.deployments().await?;
+        // Reserve names and the creation quota across the project, even when
+        // some manual instances use other repositories or local files.
+        let project = all.iter().filter(|d| d.config.project == hook.project);
+        let sources = project
+            .clone()
+            .filter(|d| {
+                !d.config.repo.is_empty()
+                    && d.config.repo.trim_end_matches(".git") == repo.trim_end_matches(".git")
+            })
+            .collect::<Vec<_>>();
+        ensure!(!sources.is_empty(), "Репозиторий не совпадает с проектом");
+        let matches = sources
             .iter()
+            .copied()
             .filter(|d| d.config.branch == git_branch)
             .collect::<Vec<_>>();
         let mut updated = 0;
         if !matches.is_empty() {
-            for d in matches {
-                if d.runtime.running && (d.config.automatic || r.watch.contains(&d.config.instance))
-                {
-                    self.deploy_locked(d.config.clone()).await?;
-                    updated += 1;
-                }
+            if self.broker.enabled() {
+                self.refresh_services().await?;
             }
-        } else if all.iter().filter(|d| d.config.automatic).count() < r.max {
-            let base = all
+            for d in matches {
+                if !d.runtime.running
+                    || !(d.config.automatic || r.watch.contains(&d.config.instance))
+                {
+                    continue;
+                }
+                // A service may have been stopped outside Arivo since deployment.
+                if !d.targets_running(&self.services.all.read().await) {
+                    continue;
+                }
+                let mut config = d.config.clone();
+                if d.runtime.revision.get(..12) == Some(config.version.as_str()) {
+                    config.version.clear();
+                }
+                self.deploy_locked(config, None).await?;
+                updated += 1;
+            }
+        } else if project.clone().filter(|d| d.config.automatic).count() < r.max {
+            let base = sources
                 .iter()
                 .find(|d| d.config.instance == "prod")
-                .unwrap_or(&all[0]);
+                .unwrap_or(&sources[0]);
             let mut config = base.config.clone();
             config.instance = git_branch
                 .to_ascii_lowercase()
@@ -562,10 +586,14 @@ impl Node {
                 .take(32)
                 .collect();
             ensure!(
-                slug(&config.instance) && !all.iter().any(|d| d.config.instance == config.instance),
+                slug(&config.instance)
+                    && !project
+                        .clone()
+                        .any(|d| d.config.instance == config.instance),
                 "Конфликт имён инстансов"
             );
             config.automatic = true;
+            config.version.clear();
             config.env.clear();
             config.domains.clear();
             config.bind = 0;
@@ -585,13 +613,43 @@ impl Node {
                         .replace("{instance}", &config.instance),
                 );
             }
-            self.deploy_locked(config).await?;
+            self.deploy_locked(config, None).await?;
             updated = 1;
         }
         Ok(json!({"updated":updated}))
     }
 }
 
+const SIGNATURE_HEADERS: [&str; 4] = [
+    "x-github-event",
+    "x-hub-signature-256",
+    "x-gitlab-event",
+    "x-gitlab-token",
+];
+pub fn forward_push(key: &str, headers: &axum::http::HeaderMap, bytes: &[u8]) -> Value {
+    use base64::Engine;
+    let mut selected = serde_json::Map::new();
+    for k in SIGNATURE_HEADERS {
+        if let Some(value) = headers.get(k).and_then(|v| v.to_str().ok()) {
+            selected.insert(k.into(), json!(value));
+        }
+    }
+    json!({"key":key,"body":base64::engine::general_purpose::STANDARD.encode(bytes),"headers":selected})
+}
+
+impl Node {
+    pub async fn forwarded_push(&self, data: &Value) -> Result<Value> {
+        use base64::Engine;
+        let mut headers = axum::http::HeaderMap::new();
+        for k in SIGNATURE_HEADERS {
+            if let Some(v) = data["headers"][k].as_str() {
+                headers.insert(k, v.parse()?);
+            }
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(text(data, "body")?)?;
+        self.webhook(text(data, "key")?, &headers, &bytes).await
+    }
+}
 /// A Git push is an authenticated hint. Deploy only the branch and repository
 /// already configured by the owner; never run commands taken from the payload.
 pub fn verify_push(
@@ -764,3 +822,6 @@ mod tests {
         assert!(rule.validate().is_ok());
     }
 }
+#[cfg(test)]
+#[path = "../tests/cases/git_push.rs"]
+mod push_tests;
