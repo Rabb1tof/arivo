@@ -11,11 +11,13 @@ COMPOSE = """services:
     image: arivo-test:local
     command: ["/bin/sh", "-ec", "echo ok >/data/ready; exec /bin/busybox httpd -f -p 8900 -h /data"]
     restart: always
+    init: true
     stop_grace_period: 1s
     volumes: ["data:/data"]
     ports: ["8180:8900"]
   worker:
     image: arivo-test:local
+    init: true
     command: ["/bin/busybox", "sleep", "86400"]
     ports: ["8180:9908"]
     stop_grace_period: 1s
@@ -40,7 +42,7 @@ def main():
         dict(project=project, instance="prod", method="compose", service="web",
              source="example.yaml", port=8900, version="1.0", health="/ready", restart="on-failure"),
         dict(project=project, instance="test", method="docker", source="arivo-test:local",
-             start="exec /bin/busybox sleep 3600", version="2.0"),
+             start="trap 'exit 0' TERM; while :; do /bin/busybox sleep 1; done", version="2.0"),
         dict(project=project, instance="exp", method="systemd", source="worker", memory=64, cpu=0.25,
              version="3.0", env={"EXAMPLE": "internal-test-value"}),
     ]
@@ -116,6 +118,11 @@ def main():
         restored = mutate(p, "lifecycle", id=created[2], action="rollback")
         assert restored["version"] == "3.0"
         assert restored["runtime"]["running"]
+        log = p.node("events", {"target": created[2]})
+        assert all(row["target"] == created[2] and row["actor"] == "owner" for row in log)
+        assert "Откат" in log[0]["message"] and "3.0" in log[0]["message"]
+        assert log[0]["outcome"] == "done" and any(row["outcome"] == "failed" for row in log)
+        assert "internal-test-value" not in json.dumps(log)
         print("ok  explicit_native_rollback")
         mutate(p, "lifecycle", id=created[1], action="stop")
         mutate(p, "lifecycle", id=created[1], action="remove")

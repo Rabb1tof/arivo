@@ -40,6 +40,18 @@ impl Machine {
                 let mut buf = vec![0; len as usize];
                 stream.read_exact(&mut buf).await.unwrap();
                 let call: Task = serde_json::from_slice(&buf).unwrap();
+                if let Task::Logs { target } = &call {
+                    assert_eq!(target, "systemd:weather.service");
+                    let ready = br#"{"data":true}"#;
+                    stream.write_u32(ready.len() as u32).await.unwrap();
+                    stream.write_all(ready).await.unwrap();
+                    stream
+                        .write_all("INFO запись удалённой службы\n".as_bytes())
+                        .await
+                        .unwrap();
+                    // Closing this stream simulates the end of one journal source.
+                    continue;
+                }
                 let r = match call {
                     Task::Update {
                         action: Op::Status, ..
@@ -163,6 +175,11 @@ impl Cluster {
 async fn hub_rollback_pauses_both_agents() -> Result<()> {
     let c = Cluster::new(true, false).await?;
     let r = c.plan().await?;
+    assert!(
+        r.call("start-release", json!({"version":TARGET,"ids":["local"]}))
+            .await
+            .is_err()
+    );
     assert!(r.tick().await?);
     assert!(r.tick().await?);
     assert!(!r.tick().await?);
@@ -255,4 +272,125 @@ async fn monitoring_and_update_grants_are_separate() {
     assert!(Fleet::allowed("deploy", true, false));
     assert!(!Fleet::allowed("system-update", true, false));
     assert!(Fleet::allowed("system-update", true, true));
+}
+
+#[tokio::test]
+async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let agent = &c.first;
+    let service = crate::services::Service {
+        id: "systemd:weather.service".into(),
+        name: "weather.service".into(),
+        kind: "systemd".into(),
+        running: true,
+        description: "sample".into(),
+        state: "running".into(),
+        stack: String::new(),
+        managed_by: None,
+        group: Default::default(),
+        policy: Default::default(),
+    };
+    agent.machine.node.services.all.write().await.push(service);
+    let link = c.fleet.link(&agent.id).await?;
+    let mut reader = c.fleet.log(&agent.id, "systemd:weather.service").await?;
+    let row = tokio::time::timeout(Duration::from_secs(5), reader.next())
+        .await?
+        .unwrap();
+    assert_eq!(row.text, "INFO запись удалённой службы\n");
+    assert!(!row.gap && !row.end);
+    let end = tokio::time::timeout(Duration::from_secs(5), reader.next())
+        .await?
+        .unwrap();
+    assert!(end.end);
+    drop(reader);
+    assert!(link.logs.lock().unwrap().is_empty());
+    let mut absent = c.fleet.log(&agent.id, "systemd:missing.service").await?;
+    let result = tokio::time::timeout(Duration::from_secs(5), absent.next())
+        .await?
+        .unwrap();
+    assert!(result.end && result.text.is_empty());
+    drop(absent);
+    assert!(link.logs.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_invitation_record_does_not_expose_database_details_to_a_peer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let fleet = Fleet::new(db.clone());
+    let invitation = random_token(32);
+    db.save(&format!("invite:{}", digest(&invitation)), &"broken")
+        .await?;
+    let error = fleet
+        .enroll(Request::new(Frame {
+            payload: invitation.into_bytes(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(error.message(), "Ошибка связи с узлом");
+    assert_eq!(db.list::<Device>("device:").await?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()> {
+    use crate::notify::{Notifications, Rules, remote_activity};
+    let c = Cluster::new(false, false).await?;
+    let rules: Rules = serde_json::from_value(json!({
+        "routes":{"deploy":["webhook"],"load":["mail"],"urgent":["discord"]},"traffic_gb":1
+    }))?;
+    let mut cursors = std::collections::BTreeMap::new();
+    let db = &c.hub.node.db;
+    for agent in [&c.first, &c.second] {
+        let local = &agent.machine.node;
+        let mut sample = Snapshot {
+            ts: now(),
+            ..Default::default()
+        };
+        sample.host.interface = "ens3".into();
+        local.metrics.latest.send_replace(Arc::new(sample));
+        local.db.audit("deploy", "old release").await?;
+        remote_activity(db, &c.fleet, &agent.id, "example", &rules, &mut cursors).await?;
+    }
+    let first = &c.first.machine.node;
+    first.db.audit("project", "release on A").await?;
+    c.second
+        .machine
+        .node
+        .db
+        .audit("error", "issue on B")
+        .await?;
+    first
+        .db
+        .run(|conn| {
+            conn.execute(
+                "INSERT INTO daily VALUES(?1,'ens3',900000000,100000000)",
+                [now() / 86400 * 86400],
+            )?;
+            Ok(())
+        })
+        .await?;
+    for _ in 0..2 {
+        remote_activity(db, &c.fleet, &c.first.id, "A", &rules, &mut cursors).await?;
+        remote_activity(db, &c.fleet, &c.second.id, "B", &rules, &mut cursors).await?;
+    }
+    let entries = Notifications::default()
+        .call(&c.hub.node, "deliveries", json!({}))
+        .await?;
+    let rows = entries.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (node, channel, needle) in [
+        (&c.first.id, "webhook", "A · release on A"),
+        (&c.first.id, "mail", "A · Лимит трафика"),
+        (&c.second.id, "discord", "B · issue on B"),
+    ] {
+        assert!(rows.iter().any(|d| d["node"] == *node
+            && d["channel"] == channel
+            && d["message"].as_str().unwrap().starts_with(needle)));
+    }
+    assert!(first.db.load::<Value>("channels").await?.is_none());
+    Ok(())
 }

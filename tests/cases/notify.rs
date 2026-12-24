@@ -200,3 +200,136 @@ async fn failed_delivery_can_be_retried_only_on_its_channel() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn every_telegram_command_reads_its_own_source_without_revealing_the_environment()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let mut snap = Snapshot {
+        ts: now(),
+        ..Default::default()
+    };
+    snap.host.name = "lab-server".into();
+    snap.host.interface = "ens3".into();
+    snap.usage.cpu = Some(7.5);
+    for n in 1u64..=6 {
+        snap.services.insert(
+            format!("worker{n}"),
+            crate::metrics::Usage {
+                ram: Some(n * 1048576),
+                ..Default::default()
+            },
+        );
+    }
+    node.metrics.latest.send_replace(Arc::new(snap));
+    let app = crate::deploy::Deployment {
+        config: serde_json::from_value(
+            json!({"project":"api","instance":"prod","method":"systemd","source":"app","env":{"SECRET":"private-fixture"}}),
+        )?,
+        runtime: crate::deploy::Runtime {
+            running: true,
+            ..Default::default()
+        },
+    };
+    db.save("instance:api:prod", &app).await?;
+    db.audit("deploy", "release-27").await?;
+    db.audit("alert", "memory threshold").await?;
+    db.audit("security", "owner login").await?;
+    db.run(|c| {
+        c.execute(
+            "INSERT INTO daily VALUES(?1,'ens3',805306368,268435456)",
+            [now() / 86400 * 86400],
+        )?;
+        Ok(())
+    })
+    .await?;
+    for (command, expected) in [
+        ("/status", "7.5%"),
+        ("/cpu", "CPU"),
+        ("/ram", "ОЗУ"),
+        ("/disk", "диск"),
+        ("/projects", "api:prod · работает"),
+        ("/nodes", "lab-server"),
+        ("/top", "worker6 · 6 МиБ"),
+        ("/traffic", "1.00 ГиБ"),
+        ("/alerts", "memory threshold"),
+        ("/security", "owner login"),
+        ("/deploys", "release-27"),
+        ("/unsupported", "/status"),
+    ] {
+        let reply = telegram_answer(&node, &fleet, command).await?;
+        assert!(reply.contains(expected), "{command}");
+        assert!(!reply.contains("private-fixture"));
+        if command == "/top" {
+            assert_eq!(reply.lines().count(), 5);
+            assert!(reply.starts_with("worker6"));
+            assert!(!reply.contains("worker1"));
+        }
+    }
+    assert!(db.events(Some("project".into()), 10).await?.is_empty());
+    assert_eq!(node.deployments().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn traffic_threshold_deploy_and_login_errors_go_only_to_their_intended_channels_once()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let notify = Notifications::default();
+    let mut snap = Snapshot {
+        ts: now(),
+        ..Default::default()
+    };
+    snap.host.name = "qa".into();
+    snap.host.interface = "eth0".into();
+    node.metrics.latest.send_replace(Arc::new(snap));
+    db.run(|c| {
+        c.execute(
+            "INSERT INTO daily VALUES(?1,'eth0',700000000,300000000)",
+            [now() / 86400 * 86400],
+        )?;
+        Ok(())
+    })
+    .await?;
+    db.audit("deploy", "example version").await?;
+    db.audit("security", "Вход владельца").await?;
+    db.audit("security", "Неудачная попытка входа").await?;
+    db.audit("error", "duplicate urgent event").await?;
+    let rules = Rules {
+        traffic_gb: 1,
+        routes: [
+            ("load".to_string(), vec!["webhook".to_string()]),
+            ("urgent".to_string(), vec!["mail".to_string()]),
+            ("deploy".to_string(), vec!["discord".to_string()]),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let mut cfg = Config::default();
+    cfg.rules.insert("local".into(), rules);
+    let mut states = BTreeMap::new();
+    let mut last = 0;
+    for _ in 0..2 {
+        notify.evaluate(&node, &cfg, &mut states, &mut last).await?;
+    }
+    let deliveries = notify.call(&node, "deliveries", json!({})).await?;
+    let rows = deliveries.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (ch, needle) in [
+        ("webhook", "Лимит трафика"),
+        ("mail", "Неудачная"),
+        ("discord", "example version"),
+    ] {
+        assert!(rows.iter().any(|d| d["channel"] == ch
+            && field(d, "message").contains(needle)
+            && d["node"] == "local"
+            && d["state"] == "waiting"));
+    }
+    assert_eq!(db.events(Some("alert".into()), 20).await?.len(), 1);
+    Ok(())
+}

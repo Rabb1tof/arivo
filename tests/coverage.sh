@@ -39,8 +39,10 @@ root=$PWD
     "$tests"
     python3 "$root/tests/http_smoke.py" "$app"
     python3 "$root/tests/http_scenarios.py" "$app"
+    python3 "$root/tests/agent_scenarios.py" "$app"
 )
 if [[ "${ARIVO_BROWSER_TESTS:-}" == yes ]]; then
+    export ARIVO_UI_COVERAGE="$work/browser"
     node tests/browser.cjs "$app"
 fi
 if [[ "${ARIVO_ACME_TESTS:-}" == yes ]]; then
@@ -49,11 +51,19 @@ fi
 if [[ "${ARIVO_INSTALL_COVERAGE:-}" == yes ]]; then
     bash tests/coverage_services.sh "$app" "$work"
 fi
+if [[ -n "${ARIVO_UI_COVERAGE:-}" ]]; then
+    node tests/ui_coverage.cjs "$ARIVO_UI_COVERAGE" | tee "$out/browser.md"
+fi
 find "$work" -name '*.profraw' -size +0 -print0 | xargs -0 "$llvm/llvm-profdata" merge -sparse -o "$work/coverage.profdata"
 flags=("$tests" -object "$app" -instr-profile="$work/coverage.profdata" --ignore-filename-regex='(/rustc/|/registry/|/target/|build.rs|tests/cases/)')
 "$llvm/llvm-cov" report "${flags[@]}" | tee "$out/summary.txt"
 "$llvm/llvm-cov" export "${flags[@]}" --format=lcov > "$out/coverage.lcov"
 python3 tests/coverage_summary.py "$out/coverage.lcov" | tee "$out/production.md"
+arguments=(--functions)
+if [[ "${ARIVO_INSTALL_COVERAGE:-}" == yes && "${ARIVO_BROWSER_TESTS:-}" == yes && "${ARIVO_ACME_TESTS:-}" == yes ]]; then
+    arguments+=(--require-all)
+fi
+python3 tests/coverage_summary.py "$out/coverage.lcov" "${arguments[@]}" | tee "$out/functions.md"
 "$llvm/llvm-cov" show "${flags[@]}" --format=html --output-dir="$out/report"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
@@ -61,5 +71,11 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         echo 'Source lines reported by LLVM, excluding inline test modules, generated code and the test harness. The actual release binary is also tested in a separate clean installation job.'
         echo
         cat "$out/production.md"
+        echo
+        cat "$out/functions.md"
+        if [[ -f "$out/browser.md" ]]; then
+            echo
+            cat "$out/browser.md"
+        fi
     } >> "$GITHUB_STEP_SUMMARY"
 fi

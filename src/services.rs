@@ -247,7 +247,11 @@ impl Node {
                 .run(Task::Restart { target: id.clone() })
                 .await?;
             self.db
-                .audit("service", format!("Перезапуск · {id}"))
+                .record(
+                    "service",
+                    Some((&id, "owner", "done")),
+                    format!("Перезапуск · {id}"),
+                )
                 .await?;
         } else {
             let _guard = self.services.lock.lock().await;
@@ -275,7 +279,11 @@ impl Node {
             }
             self.db.save("monitored", &policies).await?;
             self.db
-                .audit("service", format!("Настройки наблюдения · {id}"))
+                .record(
+                    "service",
+                    Some((&id, "owner", "done")),
+                    format!("Настройки наблюдения · {id}"),
+                )
                 .await?;
         }
         self.refresh_services().await?;

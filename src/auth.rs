@@ -590,6 +590,66 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn expired_sessions_and_transition_codes_stop_authorizing_requests_and_streams()
+    -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("m.db"))?;
+        let auth = Auth::new(db);
+        let token = random_token(32);
+        let (revoke, rx) = watch::channel(false);
+        let key = digest(&token);
+        let expired = Grant {
+            key: key.clone(),
+            origin: URL.into(),
+            revoked: rx,
+            expires: now() - 1,
+        };
+        {
+            let mut state = auth.inner.lock().await;
+            state.sessions.insert(
+                key,
+                Session {
+                    origin: URL.into(),
+                    expires: expired.expires,
+                    revoked: revoke,
+                },
+            );
+            state.handoff = Some((URL.into(), digest(&token), now() - 1));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(1), expired.ended()).await?;
+        assert!(auth.check(&token, URL).await.is_none());
+        assert_eq!(auth.status(URL).await?["handoff"], false);
+        assert!(
+            auth.handle("handoff", URL, &json!({"code":token}), None)
+                .await
+                .is_err()
+        );
+        assert!(auth.inner.lock().await.sessions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn attempt_limit_expires_and_does_not_consume_a_valid_setup_code() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("m.db"))?;
+        let auth = Auth::new(db.clone());
+        let code = issue(&db, false).await?;
+        let form = json!({"name":"owner","code":code});
+        auth.inner.lock().await.attempts.extend([now(); 16]);
+        assert!(
+            auth.handle("begin", URL, &form, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Слишком много")
+        );
+        assert_eq!(auth.status(URL).await?["activation"], true);
+        auth.inner.lock().await.prune(now() + 61);
+        assert!(auth.handle("begin", URL, &form, None).await?["ticket"].is_string());
+        assert_eq!(auth.status(URL).await?["activation"], false);
+        Ok(())
+    }
+    #[tokio::test]
     async fn expired_setup_cannot_claim_owner() -> Result<()> {
         let d = tempfile::tempdir()?;
         let db = Store::open(&d.path().join("m.db"))?;

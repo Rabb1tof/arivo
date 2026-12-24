@@ -1,6 +1,7 @@
 import { html, icon, number, bytes, stamp, segmented, paint, on } from './components.js';
 import { state, refresh, go } from './client.js';
 import { PlotProbe } from './plot.js';
+import { appendSample, timeline } from './history.js';
 
 const percent = (n) => (n == null ? '—' : number(n) + '%');
 const speed = (n) => (n == null ? '—' : number(n / 125000, 3) + ' Мбит/с');
@@ -116,17 +117,17 @@ export function detailChart(key, points) {
       ${points.length ? [points[0], points.at(-1)].map((p) => html`<span>${stamp(p.ts)}</span>`) : ''}
     </div>`;
 }
-function pathFor(values, width, height, min, max) {
-  const dx = width / Math.max(values.length - 1, 1);
+function pathFor(values, positions, width, height, min, max) {
   let d = '',
     prev = null;
   for (let i = 0; i < values.length; i++) {
     const v = values[i];
-    if (v == null) {
+    if (!Number.isFinite(v)) {
       prev = null;
       continue;
     }
-    const x = values.length === 1 ? width - 2 : i * dx,
+    const x = values.length === 1 ? width - 2 : positions[i] * width,
+      dx = i ? (positions[i] - positions[i - 1]) * width : 0,
       y = height - ((v - min) / (max - min || 1)) * (height - 6) - 3;
     if (prev == null) d += `M${x.toFixed(1)} ${y.toFixed(1)}l0.1 0`;
     else
@@ -135,8 +136,9 @@ function pathFor(values, width, height, min, max) {
   }
   return d;
 }
-export function draw(svg, points, key, mini = false) {
+export function draw(svg, samples, key, mini = false) {
   if (!svg || !series[key]) return;
+  const { points, positions } = timeline(samples);
   const width = mini ? 360 : 900,
     height = mini ? 70 : 260;
   const lines = (key === 'net' ? ['rx', 'tx'] : [key]).map((k) => {
@@ -155,7 +157,7 @@ export function draw(svg, points, key, mini = false) {
     svg,
     html`${!mini ? [0.25, 0.5, 0.75, 1].map((r) => html`<path d="M0 ${r * height}h${width}" stroke="var(--line)" stroke-dasharray="4 4" />`) : ''}
     ${lines.map(({ values, color }, i) => {
-      const d = pathFor(values, width, height, min, max);
+      const d = pathFor(values, positions, width, height, min, max);
       const gradient = `gradient-${key}-${mini ? 'mini' : 'chart'}-${i}`;
       return html`${
           values.length > 1 && values.every(Number.isFinite)
@@ -184,7 +186,8 @@ export function draw(svg, points, key, mini = false) {
     mini,
     min,
     max,
-    stamp: (i) => stamp(points[i].ts, state.range > 3600),
+    positions,
+    stamp: (i) => (points[i].gap ? 'Нет данных' : stamp(points[i].ts, state.range > 3600)),
   });
 }
 export function renderCharts(points, root = document) {
@@ -194,9 +197,5 @@ export function renderCharts(points, root = document) {
   root.querySelectorAll('svg[data-detail]').forEach((svg) => draw(svg, points, svg.dataset.detail));
 }
 export function addPoint(points, p) {
-  if (!p?.ts) return;
-  if (points.at(-1)?.ts === p.ts) points.pop();
-  if (p.ts < (points.at(-1)?.ts || 0)) return;
-  points.push(p);
-  while (points.length > 2160 || points[0]?.ts < p.ts - state.range) points.shift();
+  appendSample(points, p, state.range);
 }

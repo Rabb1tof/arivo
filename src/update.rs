@@ -316,7 +316,9 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
             expected.is_none_or(|v| v == m.version),
             "Версия канала изменилась. Проверьте релиз заново"
         );
-        let newer = semver::Version::parse(&m.version)? > semver::Version::parse(VERSION)?;
+        let newer = semver::Version::parse(&m.version)?
+            .cmp_precedence(&semver::Version::parse(VERSION)?)
+            .is_gt();
         let check = json!({"checked":now(),"available":m.version,"newer":newer});
         write_atomic(
             &root.join("release-check.json"),

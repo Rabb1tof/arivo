@@ -16,6 +16,16 @@ fn earlier(path: &Path) -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn private_addresses_skip_public_renewal_before_account_creation() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    for address in ["127.0.0.1", "10.1.1.1", "192.0.2.1", "::1", "fc00::3"] {
+        let err = renew(home.path(), address.parse()?).await.unwrap_err();
+        assert!(err.to_string().contains("публичный IP"));
+    }
+    assert_eq!(fs::read_dir(home.path())?.count(), 0);
+    Ok(())
+}
+#[tokio::test]
 async fn recent_valid_key_pair_is_reused_offline() -> Result<()> {
     let d = tempfile::tempdir()?;
     let dir = d.path().join("tls");

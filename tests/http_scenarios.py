@@ -198,6 +198,12 @@ class AccessTests(unittest.TestCase):
         self.panel.node("cleanup-run", operation(confirmed="anything"), 400)
         self.assertEqual(self.panel.node("projects"), [])
 
+    def test_security_events_without_privileged_journal_and_invalid_domain(self):
+        view = self.panel.node("security")
+        self.assertFalse(view["sources"])
+        self.assertTrue(any(row["kind"] == "security" for row in view["items"]))
+        self.panel.node("domain-check", operation(domain="bad domain"), expected=400)
+
     def test_domain_change_requires_real_route_and_verified_address(self):
         self.panel.send("panel/access-stage", {"domain": "bad host"}, 400)
         self.panel.send("panel/access-stage", {"domain": "panel.example.org"}, 400)
@@ -223,7 +229,7 @@ class AccessTests(unittest.TestCase):
 
     def test_alert_invalid_settings(self):
         for bad in [{"minutes": 0}, {"thresholds": [0, 0, 101]}, {"routes": {"unknown": []}},
-                    {"routes": {"load": ["nonexistent"]}}, {"hour": 24}, {"minute": 60}]:
+                    {"routes": {"load": ["nonexistent"]}}, {"routes":{"load":["mail","mail"]}}, {"hour": 24}, {"minute": 60}]:
             self.panel.send("panel/rules-set", {"rules": bad}, 400)
         for name, cfg in [("discord", {"secret": "https://wrong.invalid/path"}),
                           ("mail", {"port": 25}), ("telegram", {"address": "-1"}),

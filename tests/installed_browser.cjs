@@ -19,6 +19,7 @@ async function run() {
   const browser = await chromium.launch({ headless: true });
   const project = 'ui' + randomBytes(4).toString('hex');
   const page = await browser.newPage({ viewport: { width: 1366, height: 900 }, locale: 'ru-RU' });
+  const saveCoverage = await require('./ui_coverage.cjs').startCoverage(page, 'installed');
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.setDefaultTimeout(25000);
@@ -79,9 +80,27 @@ async function run() {
     await by('#service-chart svg').waitFor();
     await act('service-metric', 'ram').click();
     await by('#service-chart svg[data-detail=ram]').waitFor();
+    await act('service-metric', 'rd').click();
+    const diskChart = by('#service-chart svg.samplePlot[data-detail=rd]');
+    await diskChart.waitFor();
+    await diskChart.hover();
+    await by('#arivoSample').filter({ hasText: 'Чтение' }).waitFor();
     await nav('services');
     assert.equal(await search.inputValue(), 'weather-api');
     await monitor(false);
+    await act('service-menu', container).click();
+    await act('show-logs', container).click();
+    await by('#log-window .line').filter({ hasText: 'gauge online' }).first().waitFor();
+    await by('#log-level').selectOption('ERROR');
+    assert.equal(await by('#log-window .line').count(), 0);
+    await by('#log-level').selectOption('INFO');
+    await by('#log-window .line').first().waitFor();
+    await by('#bottom').click();
+    await nav('services');
+    await act('service-filter', 'docker').click();
+    await row.waitFor();
+    await act('service-filter', 'all').click();
+    console.log('ok  browser_standalone_log_levels_and_service_filters');
     console.log('ok  browser_toggle_monitoring_without_granting_restart');
     if (hosted) {
       const { execFileSync } = require('node:child_process');
@@ -127,14 +146,29 @@ async function run() {
     await input('project').fill(project);
     await input('source').fill('arivo-test:local');
     await input('version').fill('1.0');
-    await input('start').fill("while :; do echo 'INFO sample online'; /bin/busybox sleep 1; done");
+    await input('start').fill(
+      "trap 'exit 0' TERM; while :; do echo 'INFO sample online <strong>plain text</strong>'; /bin/busybox sleep 1; done",
+    );
     await input('env').fill('STATUS=active');
     await save('prod');
     assert.match(await by('#view').innerText(), /STATUS/);
+    await act('release-history', project + ':prod').click();
+    await by('#release-history').filter({ hasText: 'Развёрнута версия 1.0' }).waitFor();
+    assert.match(await by('#release-history').innerText(), /Владелец/);
+    await page.keyboard.press('Escape');
+    await act('project-metrics', project + ':prod')
+      .first()
+      .click();
+    await by('#project-chart svg').waitFor();
+    await act('app-metric', 'ram').click();
+    await by('#project-chart svg[data-detail=ram]').waitFor();
+    console.log('ok  browser_instance_history_and_memory_graph');
     await act('project-logs', project + ':prod')
       .first()
       .click();
     await by('#log-window .line').filter({ hasText: 'sample online' }).first().waitFor();
+    assert.equal(await by('#log-window strong').count(), 0);
+    assert.ok((await by('#log-window').innerText()).includes('<strong>plain text</strong>'));
     await by('#pauseBtn').click();
     await by('#live').filter({ hasText: 'Пауза' }).waitFor();
     await by('#log-search').fill('missing line');
@@ -152,12 +186,40 @@ async function run() {
     await input('method').selectOption('compose');
     await input('source').fill('example.yaml');
     await input('service').fill('web');
+    await input('port').fill('8900');
     await act('preview').click();
     await by('#map-preview').filter({ hasText: 'Снять публикацию' }).waitFor();
     await save('test');
     console.log('ok  browser_compose_fork_has_port_preview_and_no_inherited_secrets');
+    const host = project + '.arivo.test';
+    await nav('domains');
+    await act('bind').click();
+    await by('dialog [name=id]').selectOption(project + ':test');
+    await by('dialog [name=host]').fill(host);
+    await by('dialog button[type=submit]').click();
+    await act('edit-domain', host).waitFor();
+    await act('edit-domain', host).click();
+    assert.equal(await by('dialog [name=host]').inputValue(), host);
+    assert.equal(await by('dialog [name=id]').inputValue(), project + ':test');
+    await page.keyboard.press('Escape');
+    await act('unlink', host).click();
+    await act('confirm').click();
+    await act('edit-domain', host).waitFor({ state: 'detached' });
+    await nav('projects');
+    await by('button.dName[data-id="' + project + ':test"]').click();
+    await act('edit-project', project + ':test')
+      .first()
+      .click();
+    await input('method').waitFor();
+    assert.equal(await input('method').isDisabled(), true);
+    assert.equal(await input('method').inputValue(), 'compose');
+    assert.equal(await input('domains').inputValue(), '');
+    await act('project', project + ':test').click();
+    await act('fork').waitFor();
+    console.log('ok  browser_attach_edit_and_detach_local_test_domain');
     await act('fork').click();
     await input('instance').fill('nightly');
+    await input('port').fill('');
     await input('method').selectOption('systemd');
     await input('source').fill('worker');
     await input('start').fill('');
@@ -191,7 +253,40 @@ async function run() {
         );
       }
     }
+    await nav('traffic');
+    await by('#traffic-bars').waitFor();
+    await by('#traffic-bars').hover();
+    await by('#arivoSample').filter({ hasText: 'Исходящий' }).waitFor();
+    await act('traffic-period', 'week').click();
+    await by('[data-action=traffic-period][data-id=week][aria-pressed=true]').waitFor();
+    await nav('security');
+    await by('#source-select').selectOption('ssh');
+    await by('#event-query').fill('no-such-source');
+    await by('#security-list').filter({ hasText: 'Нет событий' }).waitFor();
+    await by('#event-query').clear();
+    await by('#source-select').selectOption('security');
+    await by('#security-list .list-row').first().waitFor();
+    console.log('ok  browser_traffic_periods_and_security_source_filters');
+    await nav('projects');
+    const gitProject = by('button[data-action=branches][data-id^="git"][data-id$=":prod"]').first();
+    await gitProject.click();
+    const rule = by('[data-form=rule]');
+    await rule.waitFor();
+    assert.equal(await rule.locator('input[name=rotate]').isChecked(), false);
+    await rule.locator('select[name=mode]').selectOption('selected');
+    await rule.locator('input[name=refs]').fill('dev');
+    await rule.locator('input[name=max]').fill('0');
+    await rule.locator('button[type=submit]').click();
+    await by('#toast').filter({ hasText: 'Правило сохранено' }).waitFor();
+    await nav('projects');
+    await gitProject.click();
+    assert.equal(await rule.locator('select[name=mode]').inputValue(), 'selected');
+    assert.equal(await rule.locator('input[name=max]').inputValue(), '0');
+    assert.equal(await rule.locator('input[name=refs]').inputValue(), 'dev');
+    assert.equal(await rule.locator('.domainExample code').count(), 1);
+    console.log('ok  browser_edit_git_rule_zero_quota_no_secret_replay');
     assert.deepEqual(errors, []);
+    await saveCoverage();
     console.log('ok  browser_stop_and_remove_child_keep_parent');
   } finally {
     await browser.close();

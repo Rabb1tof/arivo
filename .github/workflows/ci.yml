@@ -47,12 +47,13 @@ jobs:
           cargo build --locked
           python3 tests/http_smoke.py target/debug/arivo
           python3 tests/http_scenarios.py target/debug/arivo
+          python3 tests/agent_scenarios.py target/debug/arivo
       - name: Test UI components and workflows
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
           npm run format:check
           npm test
-          npx --no-install playwright install --with-deps chromium --only-shell
+          bash tests/ci_browser.sh
           mkdir -p "$RUNNER_TEMP/screens"
           ARIVO_SCREENSHOTS="$RUNNER_TEMP/screens" npm run test:browser
       - name: Measure coverage from HTTP, browsers, mTLS, ACME and Linux services
@@ -62,6 +63,7 @@ jobs:
           ARIVO_INSTALL_COVERAGE: 'yes'
         run: bash tests/coverage.sh "$RUNNER_TEMP/coverage"
       - name: Save HTML and LCOV reports
+        if: success() || failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: arivo-coverage
@@ -112,6 +114,7 @@ jobs:
           if readelf -d dist/arivo | grep -q NEEDED; then echo 'Dynamic dependency found'; exit 1; fi
           dist/arivo --version
           python3 tests/http_smoke.py dist/arivo
+          python3 tests/load_scenarios.py dist/arivo
           (cd dist && sha256sum arivo > arivo.sha256)
       - name: Test native install, version upgrade and rollback on each architecture
         run: |
@@ -129,7 +132,7 @@ jobs:
 
   install:
     name: Installer, Docker, Compose, systemd and rollback
-    needs: [quality, build]
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -147,7 +150,7 @@ jobs:
       - name: Install browser for live deployment checks
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
-          npx --no-install playwright install --with-deps chromium --only-shell
+          bash tests/ci_browser.sh
           mkdir -p "$RUNNER_TEMP/installed-ui"
       - name: Test the actual artifact on a disposable runner
         env:
@@ -165,7 +168,7 @@ jobs:
 
   release:
     name: Sign and publish a versioned release
-    needs: install
+    needs: [quality, install]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment: release

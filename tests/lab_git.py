@@ -107,6 +107,9 @@ def check_actions(p, url, path):
         first = project_rows()
         assert first["test"]["runtime"]["revision"] == oid
         assert first["test"]["method"] == "docker" and first["test"]["version"] == oid[:12]
+        history = p.node("events", {"target": first["test"]["id"]})
+        assert [x["actor"] for x in history] == ["git", "owner"]
+        assert oid[:12] in history[0]["message"]
         assert first["experimental"] == initial["experimental"] and first["prod"] == initial["prod"]
         print("ok  signed_git_event_updates_only_selected_instance_once")
         rule.update(watch=["experimental", "test"])
@@ -169,8 +172,8 @@ def main():
         (repo / "manual").mkdir()
         (repo / "manual" / "app.sh").write_text("#!/bin/sh\nexec /bin/sleep 1200\n")
         (repo / "Makefile").write_text("all:\n\tfalse\n")
-        (repo / "Dockerfile").write_text("FROM arivo-test:local\nCMD [\"/bin/busybox\",\"sleep\",\"1111\"]\n")
-        (repo / "compose.yaml").write_text("services:\n  api:\n    image: arivo-test:local\n    command: ['/bin/busybox','sleep','1111']\n    stop_grace_period: 1s\n")
+        (repo / "Dockerfile").write_text("FROM arivo-test:local\nCMD [\"/bin/sh\",\"-c\",\"trap 'exit 0' TERM; while :; do /bin/busybox sleep 1; done\"]\n")
+        (repo / "compose.yaml").write_text("services:\n  api:\n    image: arivo-test:local\n    init: true\n    command: ['/bin/busybox','sleep','1111']\n    stop_grace_period: 1s\n")
         run(repo, "git", "add", ".")
         run(repo, "git", "commit", "-m", "start")
         run(folder, "openssl", "req", "-x509", "-nodes", "-days", "1", "-newkey", "rsa:2048",

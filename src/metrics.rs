@@ -551,6 +551,7 @@ async fn compact(db: &Store, ts: i64) -> Result<()> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Point {
     pub ts: i64,
+    pub step: i64,
     #[serde(flatten)]
     pub usage: Usage,
     pub cpu_max: Option<f64>,
@@ -649,6 +650,7 @@ impl Metrics {
                         }
                         q.push_back(Point {
                             ts: s.ts,
+                            step: 10,
                             usage: s.usage.clone(),
                             cpu_max: s.usage.cpu,
                             ram_max: s.usage.ram,
@@ -711,7 +713,16 @@ impl Metrics {
                 GROUP BY (ts/?1) ORDER BY 1 LIMIT 2160")?;
             let points=s.query_map(params![bucket,id,step,start,end],|r|{
                 let integer=|i:usize|r.get::<_,Option<f64>>(i).map(|v|v.map(|n|n.round() as u64));
-                Ok(Point{ts:r.get(0)?,usage:Usage{cpu:r.get(1)?,ram:integer(2)?,disk:integer(3)?,rx:integer(4)?,tx:integer(5)?,rd:integer(6)?,wr:integer(7)?},cpu_max:r.get(8)?,ram_max:integer(9)?})
+                Ok(Point {
+                    ts:r.get(0)?,
+                    step: bucket,
+                    usage: Usage {
+                        cpu: r.get(1)?, ram: integer(2)?, disk:integer(3)?,
+                        rx: integer(4)?, tx:integer(5)?, rd:integer(6)?, wr:integer(7)?
+                    },
+                    cpu_max:r.get(8)?,
+                    ram_max:integer(9)?
+                })
             })?;
             Ok(points.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await?;

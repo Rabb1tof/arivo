@@ -178,6 +178,28 @@ export function header(p, all, tab) {
     </nav>
   </section>`;
 }
+on('release-history', async (id) => {
+  const events = await call('events', { target: id });
+  dialog(
+    'История релизов и действий',
+    events.length
+      ? html`<div class="col" id="release-history">
+          ${events.map(
+            (event) =>
+              html`<div class="list-row">
+                ${badge(event.outcome === 'failed' ? 'alerts' : 'events', event.outcome === 'failed' ? 'gold' : 'blue')}
+                <div class="grow break">
+                  <b>${event.message}</b>
+                  <small>${event.actor === 'git' ? 'Git' : 'Владелец'} · ${stamp(event.ts)}</small>
+                </div>
+                ${status(event.outcome === 'done', 'Готово', 'Ошибка')}
+              </div>`,
+          )}
+        </div>`
+      : empty('Операций пока нет.'),
+  );
+});
+
 function control(p) {
   const id = p.id,
     run = p.runtime.running;
@@ -221,7 +243,7 @@ export async function project(signal) {
           iconButton('edit-project', 'Настройки запуска', 'settings', p.id),
         )}
         <div class="col">
-          ${card('Журнал', button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' }), '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
+          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
           ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${primary('fork', 'Создать инстанс', 'plus', p.id)}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>
@@ -278,7 +300,7 @@ async function metrics(p, top, signal) {
     update(s) {
       if (!s.services[target]) return;
       addPoint(points, { ...s.services[target], ts: s.ts });
-      if ($('#project-chart svg:hover, #project-chart svg:focus')) return;
+      if ($('#project-chart .samplePlot:hover, #project-chart .samplePlot:focus')) return;
       paint('#project-chart', detailChart(key, points));
       draw($('#project-chart svg'), points, key);
     },

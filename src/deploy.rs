@@ -361,7 +361,12 @@ impl Node {
         self.refresh_services().await?;
         Ok(())
     }
-    async fn deploy_locked(&self, config: Config, preview: Option<String>) -> Result<Value> {
+    async fn deploy_locked(
+        &self,
+        config: Config,
+        preview: Option<String>,
+        actor: &'static str,
+    ) -> Result<Value> {
         config.validate()?;
         let all = self.deployments().await?;
         check_conflicts(&config, &all)?;
@@ -372,21 +377,32 @@ impl Node {
                 "Способ уже созданного инстанса закреплён. Создайте новый инстанс"
             );
         }
-        self.db
-            .audit("deploy", format!("{id} · Начало развёртывания"))
-            .await?;
-        let value = self
+        let value = match self
             .broker
             .run(Task::Deploy {
                 config: Box::new(config),
                 preview,
             })
-            .await?;
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                self.db
+                    .record(
+                        "error",
+                        Some((&id, actor, "failed")),
+                        format!("{id} · Развёртывание не выполнено"),
+                    )
+                    .await?;
+                return Err(error);
+            }
+        };
         let item: Deployment = serde_json::from_value(value)?;
         self.persist_deploy(&item).await?;
         self.db
-            .audit(
+            .record(
                 "deploy",
+                Some((&id, actor, "done")),
                 format!("{id} · Развёрнута версия {}", item.config.version),
             )
             .await?;
@@ -454,7 +470,7 @@ impl Node {
                         })
                         .await;
                 }
-                self.deploy_locked(config, data["preview"].as_str().map(str::to_owned))
+                self.deploy_locked(config, data["preview"].as_str().map(str::to_owned), "owner")
                     .await
             }
             "lifecycle" => {
@@ -475,13 +491,33 @@ impl Node {
                         "Нельзя удалить единственный инстанс"
                     );
                 }
-                let result = self
+                let description = match action {
+                    Change::Start => "Запуск",
+                    Change::Stop => "Остановка",
+                    Change::Restart => "Перезапуск",
+                    Change::Remove => "Удаление инстанса",
+                    Change::Rollback => "Откат",
+                };
+                let result = match self
                     .broker
                     .run(Task::Lifecycle {
                         id: id.to_owned(),
                         action,
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.db
+                            .record(
+                                "error",
+                                Some((id, "owner", "failed")),
+                                format!("{id} · {description} · Ошибка"),
+                            )
+                            .await?;
+                        return Err(error);
+                    }
+                };
                 let out = if action == Change::Remove {
                     self.db.delete(&format!("instance:{id}")).await?;
                     self.refresh_services().await?;
@@ -491,8 +527,13 @@ impl Node {
                     self.persist_deploy(&item).await?;
                     item.exposed()
                 };
+                let version = out["version"].as_str().unwrap_or(&item.config.version);
                 self.db
-                    .audit("project", format!("{} · {id}", field(&data, "action")))
+                    .record(
+                        "project",
+                        Some((id, "owner", "done")),
+                        format!("{id} · {description} · {version}"),
+                    )
                     .await?;
                 Ok(out)
             }
@@ -570,7 +611,7 @@ impl Node {
                 if d.runtime.revision.get(..12) == Some(config.version.as_str()) {
                     config.version.clear();
                 }
-                self.deploy_locked(config, None).await?;
+                self.deploy_locked(config, None, "git").await?;
                 updated += 1;
             }
         } else if project.clone().filter(|d| d.config.automatic).count() < r.max {
@@ -613,7 +654,7 @@ impl Node {
                         .replace("{instance}", &config.instance),
                 );
             }
-            self.deploy_locked(config, None).await?;
+            self.deploy_locked(config, None, "git").await?;
             updated = 1;
         }
         Ok(json!({"updated":updated}))

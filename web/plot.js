@@ -1,4 +1,5 @@
 // A single tooltip for all active charts. Reading a sample never calls the server.
+import { closestSample } from './history.js';
 const PlotProbe = (() => {
   let active = null,
     tip,
@@ -32,6 +33,7 @@ const PlotProbe = (() => {
       top = 0,
       bottom = 0,
       bars = false,
+      positions,
       mini = false,
       lines,
       stamp,
@@ -47,7 +49,9 @@ const PlotProbe = (() => {
         width = b.width - left - right,
         height = b.height - top - bottom;
       if (width < 1 || height < 1) return;
-      const i = keyIndex ?? nearest((e.clientX - b.left - left) / width, n, bars);
+      const fraction = keyIndex == null ? (e.clientX - b.left - left) / width : 0;
+      const i =
+        keyIndex ?? (positions ? closestSample(positions, fraction) : nearest(fraction, n, bars));
       if (active === svg && last === i && keyIndex == null) return;
       if (active !== svg) hide();
       active = svg;
@@ -61,7 +65,7 @@ const PlotProbe = (() => {
         rail = part('sampleRail');
       }
       if (!mini) svg.setAttribute('aria-describedby', tip.id);
-      const ratio = bars ? (i + 0.5) / n : n === 1 ? 1 : i / (n - 1),
+      const ratio = positions?.[i] ?? (bars ? (i + 0.5) / n : n === 1 ? 1 : i / (n - 1)),
         x = b.left + left + width * ratio;
       const y0 = b.top + top;
       Object.assign(rail.style, {
@@ -80,7 +84,7 @@ const PlotProbe = (() => {
       lines.forEach(({ label, values, color, format }, k) => {
         const v = values[i],
           y = y0 + height * (1 - clamp((v - min) / (max - min || 1), 0, 1));
-        pos = Math.min(pos, y);
+        if (Number.isFinite(v)) pos = Math.min(pos, y);
         const row = document.createElement('div'),
           dot = document.createElement('i'),
           value = document.createElement('strong');
@@ -88,12 +92,13 @@ const PlotProbe = (() => {
         value.textContent = format(v);
         row.append(dot, label, value);
         tip.append(row);
-        if (!bars) {
+        if (!bars && Number.isFinite(v)) {
           const d = (dots[k] ??= part('sampleDot'));
           Object.assign(d.style, { left: x + 'px', top: y + 'px', background: color });
           d.hidden = false;
         }
       });
+      if (!Number.isFinite(pos)) pos = y0 + height / 2;
       tip.hidden = false;
       const tw = tip.offsetWidth,
         th = tip.offsetHeight;

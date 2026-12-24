@@ -31,12 +31,15 @@ impl Store {
             PRAGMA trusted_schema=OFF;",
         )?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version <= 2, "Database is newer than this binary");
+        ensure!(version <= 3, "Database is newer than this binary");
         if version == 0 {
             c.execute_batch(include_str!("../schema.sql"))?;
         }
         if version < 2 {
             c.execute_batch(include_str!("../migrations/002-deliveries.sql"))?;
+        }
+        if version < 3 {
+            c.execute_batch(include_str!("../migrations/003-project-events.sql"))?;
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(c)),
@@ -96,11 +99,23 @@ impl Store {
     }
 
     pub async fn audit(&self, category: &str, message: impl Into<String>) -> Result<()> {
+        self.record(category, None, message).await
+    }
+
+    pub async fn record(
+        &self,
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        let (target, actor, outcome) = subject.map_or((None, None, None), |(id, who, state)| {
+            (Some(id.to_owned()), Some(who), Some(state))
+        });
         let (kind, what) = (category.to_owned(), message.into());
         self.run(move |c| {
             c.execute(
-                "INSERT INTO events(ts,kind,message) VALUES (?1,?2,?3)",
-                params![now(), kind, what.chars().take(640).collect::<String>()],
+                "INSERT INTO events(ts,kind,message,target,actor,outcome) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![now(),kind,what.chars().take(640).collect::<String>(),target,actor,outcome],
             )?;
             // Event count and age both bound storage, even during an incident.
             if c.last_insert_rowid() % 64 == 0 {
@@ -115,14 +130,31 @@ impl Store {
     }
 
     pub async fn events(&self, kind: Option<String>, count: u32) -> Result<Vec<Value>> {
-        self.run(move|c|{
-            let mut s=c.prepare("SELECT id,ts,kind,message FROM events WHERE (?1 IS NULL OR kind=?1) ORDER BY id DESC LIMIT ?2")?;
-            let rows=s.query_map(params![kind,count.clamp(1,500)],|r|Ok(json!({
-                "id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,
-                "kind":r.get::<_,String>(2)?,"message":r.get::<_,String>(3)?
-            })))?;
+        self.event_list(kind, None, count).await
+    }
+    pub async fn event_list(
+        &self,
+        kind: Option<String>,
+        target: Option<String>,
+        count: u32,
+    ) -> Result<Vec<Value>> {
+        self.run(move |c| {
+            let mut s = c.prepare_cached(
+                "SELECT id,ts,kind,message,target,actor,outcome FROM events
+                WHERE (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR target=?2)
+                ORDER BY id DESC LIMIT ?3",
+            )?;
+            let rows = s.query_map(params![kind, target, count.clamp(1, 500)], |r| {
+                Ok(json!({
+                    "id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,
+                    "kind":r.get::<_,String>(2)?,"message":r.get::<_,String>(3)?,
+                    "target":r.get::<_,Option<String>>(4)?, "actor":r.get::<_,Option<String>>(5)?,
+                    "outcome":r.get::<_,Option<String>>(6)?
+                }))
+            })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
-        }).await
+        })
+        .await
     }
 }
 
@@ -149,6 +181,38 @@ fn put_raw(c: &Connection, key: &str, data: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn upgrade_preserves_legacy_events_and_filters_exact_subjects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("legacy.sqlite");
+        let db = Connection::open(&file)?;
+        db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute_batch(include_str!("../migrations/002-deliveries.sql"))?;
+        db.execute(
+            "INSERT INTO events(ts,kind,message) VALUES(1,'deploy','app:dev')",
+            [],
+        )?;
+        drop(db);
+        let db = Store::open(&file)?;
+        db.record("project", Some(("app:dev", "owner", "done")), "first")
+            .await?;
+        db.record(
+            "project",
+            Some(("app:development", "owner", "done")),
+            "other",
+        )
+        .await?;
+        db.record("deploy", Some(("app:dev", "git", "failed")), "second")
+            .await?;
+        let items = db.event_list(None, Some("app:dev".into()), 20).await?;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["actor"], "git");
+        assert_eq!(items[0]["outcome"], "failed");
+        assert_eq!(items[1]["message"], "first");
+        assert_eq!(db.events(None, 20).await?.len(), 4);
+        assert!(db.events(Some("deploy".into()), 20).await?[1]["target"].is_null());
+        Ok(())
+    }
     #[tokio::test]
     async fn database_survives_restart_and_rejects_future_schema() -> Result<()> {
         let dir = tempfile::tempdir()?;

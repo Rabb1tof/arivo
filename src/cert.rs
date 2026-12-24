@@ -49,6 +49,10 @@ impl Drop for ChallengeGuard {
 }
 
 pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
+    ensure!(
+        crate::install::candidate(ip),
+        "Для выпуска сертификата нужен публичный IP"
+    );
     // When Caddy serves project domains, its explicit HTTP challenge handler
     // can answer for the panel IP without taking those sites offline.
     let webroot = fs::read_to_string("/etc/arivo-caddy/Caddyfile")

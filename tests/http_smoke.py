@@ -53,6 +53,11 @@ class Panel:
         s = self.send("auth/begin", data)
         self.send("auth/begin", data, 400)
         password = secrets.token_urlsafe(24)
+        # Reserve the current step for the immediate sign-in check. Avoid
+        # crossing a step while submitting the previous valid code.
+        remaining = 30 - time.time() % 30
+        if remaining < 1:
+            time.sleep(remaining + .05)
         otp = code_for(s["secret"], -1)
         payload = {"password": password, "ticket": s["ticket"], "otp": otp}
         r = self.send("auth/activate", payload)

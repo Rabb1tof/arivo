@@ -336,6 +336,30 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Security => security().await,
     }
 }
+fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let msg = v["MESSAGE"].as_str()?;
+    let result = match kind {
+        "ssh" if msg.starts_with("Accepted ") => "accepted",
+        "ssh"
+            if (msg.starts_with("Failed ") && msg.contains(" for "))
+                || msg.starts_with("Invalid user ")
+                || msg.contains("authentication failure") =>
+        {
+            "denied"
+        }
+        "firewall" if msg.contains("IN=") && (msg.contains("SRC=") || msg.contains("DPT=")) => {
+            "packet"
+        }
+        _ => return None,
+    };
+    let ts = v["__REALTIME_TIMESTAMP"].as_str()?.parse::<i64>().ok()? / 1_000_000;
+    Some(json!({
+        "ts":ts, "kind":kind, "outcome":result,
+        "message":msg.chars().take(512).collect::<String>()
+    }))
+}
+
 async fn security() -> Result<Value> {
     let mut rows = vec![];
     for (kind, args) in [
@@ -354,34 +378,10 @@ async fn security() -> Result<Value> {
         let Ok(raw) = output(&mut c, 5, 512 * 1024).await else {
             continue;
         };
-        for line in raw.split(|b| *b == b'\n') {
-            let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            let Some(msg) = v["MESSAGE"].as_str() else {
-                continue;
-            };
-            if kind == "ssh"
-                && ![
-                    "Failed ",
-                    "Invalid user",
-                    "Accepted ",
-                    "authentication failure",
-                ]
-                .iter()
-                .any(|k| msg.contains(k))
-            {
-                continue;
-            }
-            let ts = v["__REALTIME_TIMESTAMP"]
-                .as_str()
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or_default()
-                / 1_000_000;
-            rows.push(
-                json!({"ts":ts,"kind":kind,"message":msg.chars().take(512).collect::<String>()}),
-            );
-        }
+        rows.extend(
+            raw.split(|b| *b == b'\n')
+                .filter_map(|line| security_event(kind, line)),
+        );
     }
     Ok(json!(rows))
 }
@@ -389,6 +389,44 @@ async fn security() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn journal_separates_successful_ssh_failed_auth_and_firewall_packets() {
+        let row = |msg: &str| {
+            serde_json::to_vec(&json!({
+                "MESSAGE": msg, "__REALTIME_TIMESTAMP": "1700000000123456"
+            }))
+            .unwrap()
+        };
+        for (msg, outcome) in [
+            (
+                "Accepted publickey for test from 192.0.2.1 port 50000 ssh2",
+                "accepted",
+            ),
+            (
+                "Failed password for demo from 192.0.2.1 port 50001 ssh2",
+                "denied",
+            ),
+            ("Invalid user demo from 192.0.2.1", "denied"),
+            ("pam_unix(sshd:auth): authentication failure", "denied"),
+        ] {
+            let item = security_event("ssh", &row(msg)).unwrap();
+            assert_eq!(item["outcome"], outcome);
+            assert_eq!(item["ts"], 1700000000);
+            assert_eq!(item["message"], msg);
+        }
+        let fw = row("[UFW BLOCK] IN=ens3 SRC=192.0.2.5 DPT=443");
+        assert_eq!(
+            security_event("firewall", &fw).unwrap()["outcome"],
+            "packet"
+        );
+        assert!(security_event("ssh", &fw).is_none());
+        assert!(security_event("firewall", &row("no network fields")).is_none());
+        assert!(security_event("ssh", &row("Failed to start OpenSSH")).is_none());
+        assert!(security_event("ssh", b"malformed").is_none());
+        let long = row(&format!("Accepted publickey for {}", "ю".repeat(900)));
+        let v = security_event("ssh", &long).unwrap();
+        assert_eq!(v["message"].as_str().unwrap().chars().count(), 512);
+    }
     #[test]
     fn broker_accepts_only_named_targets() {
         for value in [

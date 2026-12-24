@@ -347,6 +347,7 @@ impl Fleet {
     pub async fn manage(&self, op: &str, data: Value) -> Result<Value> {
         match op {
             "invite" => {
+                let _guard = self.admission.lock().await;
                 let name = text(&data, "name")?.trim().to_owned();
                 ensure!(
                     !name.is_empty() && name.len() <= 80 && !name.contains(['\r', '\n']),
@@ -407,13 +408,26 @@ impl Fleet {
                 Ok(json!(true))
             }
             "disable-fleet" => {
+                let _guard = self.admission.lock().await;
+                self.db
+                    .run(|c| {
+                        c.execute(
+                            "DELETE FROM kv WHERE k='fleet-address' OR k LIKE 'invite:%'",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
                 if let Some(task) = self.server.lock().await.take() {
-                    task.abort()
+                    task.abort();
+                    let _ = task.await;
                 }
-                self.db.delete("fleet-address").await?;
                 for (_, l) in self.links.write().await.drain() {
                     l.stop.send_replace(true);
                 }
+                self.db
+                    .audit("agent", "Приём подключений отключён, приглашения отозваны")
+                    .await?;
                 Ok(json!(true))
             }
             _ => bail!("Неизвестная операция"),
@@ -506,6 +520,15 @@ impl Service for Fleet {
         let (id, version): (String, String) =
             serde_json::from_slice(&hello.payload).map_err(internal)?;
         let _admit = self.admission.lock().await;
+        if self
+            .db
+            .load::<SocketAddr>("fleet-address")
+            .await
+            .map_err(internal)?
+            .is_none()
+        {
+            return Err(denied());
+        }
         let d = self.device(&id).await.map_err(|_| denied())?;
         if fp != d.fingerprint {
             return Err(denied());
@@ -624,6 +647,10 @@ pub async fn join(
 ) -> Result<()> {
     use std::io::{BufRead, IsTerminal};
     if crate::install::root() && home == Path::new("/var/lib/arivo") {
+        ensure!(
+            std::fs::read_to_string("/etc/arivo/role")?.trim() == "agent",
+            "Эта установка работает как панель. Приглашение нужно принять на узле агента"
+        );
         let mut c = std::process::Command::new("/usr/sbin/runuser");
         c.args(["-u", "arivo", "--", "/usr/local/bin/arivo", "join"]);
         if control {
@@ -707,6 +734,9 @@ pub async fn run_agent(node: Node) -> Result<()> {
         let connected = tokio::time::Instant::now();
         if session(&node, &cfg).await.is_err() {
             eprintln!("Нет связи с панелью. Повтор через {delay} с.")
+        }
+        if node.home.as_path() == Path::new("/var/lib/arivo") {
+            let _ = std::fs::remove_file("/run/arivo/connected");
         }
         if connected.elapsed().as_secs() > 60 {
             delay = 1

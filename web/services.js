@@ -264,7 +264,7 @@ export async function workload(signal) {
       ? (s) => {
           if (!s.services[svc.id]) return;
           addPoint(points, { ts: s.ts, ...s.services[svc.id] });
-          if ($('#service-chart svg:hover, #service-chart svg:focus')) return;
+          if ($('#service-chart .samplePlot:hover, #service-chart .samplePlot:focus')) return;
           paint('#service-chart', detailChart(currentMetric, points));
           draw($('#service-chart svg'), points, currentMetric);
         }
@@ -282,7 +282,7 @@ export async function security(signal) {
     paint(
       '#security-list',
       list.length
-        ? html`${list.map((v) => html`<div class="list-row"><small>${stamp(v.ts)}</small><b>${v.kind === 'security' ? 'Arivo' : v.kind === 'ssh' ? 'SSH' : 'Firewall'}</b><span class="grow">${v.message}</span></div>`)}`
+        ? html`${list.map((v) => html`<div class="list-row"><small>${stamp(v.ts)}</small><b>${v.kind === 'security' ? 'Arivo' : v.kind === 'ssh' ? (v.outcome === 'accepted' ? 'SSH · вход' : v.outcome === 'denied' ? 'SSH · отказ' : 'SSH') : 'Firewall'}</b><span class="grow">${v.message}</span></div>`)}`
         : empty('Нет событий для заданного фильтра.'),
     );
   }

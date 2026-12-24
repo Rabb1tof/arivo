@@ -504,7 +504,9 @@ header {
   display: block;
   position: relative;
   text-align: left;
-  overflow: hidden;
+  /* The sparkline extends through the padding. Keep the card from scrolling
+     by one pixel and closing its tooltip on pointer or keyboard focus. */
+  overflow: clip;
   padding: 18px 19px 0;
   min-height: 166px;
 }

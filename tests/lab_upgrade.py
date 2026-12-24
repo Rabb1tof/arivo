@@ -86,7 +86,9 @@ def main():
         assert root("systemctl", "show", native, "-p", "User", "--value").startswith("arivo-")
         assert root("systemctl", "show", native, "-p", "MemoryMax", "--value") == str(32 * 1024**2)
         publish_fixture(current)
-        status = panel.send("panel/check-release")["release"]
+        check = panel.send("panel/check-release")
+        assert check["nodes"][0]["update_available"]
+        status = check["release"]
         assert status["current"] == prior and status["available"] == target
         panel.send("panel/start-release", {"ids": ["local"], "version": "0.0.0"}, expected=400)
         assert version(INSTALLED) == prior
@@ -109,6 +111,7 @@ def main():
         wait_until(upgraded)
         assert filecmp.cmp(current, INSTALLED, shallow=False)
         check_owner()
+        assert not panel.send("panel/release")["nodes"][0]["update_available"]
         wait_until(lambda: panel.send("panel/release")["plan"]["steps"][0]["state"] == "done")
         print(f"ok  real_upgrade_{platform.machine()} {prior} -> {target} with the same app PID")
         panel.send("panel/save-settings", {"zone": "changed.example.org"})

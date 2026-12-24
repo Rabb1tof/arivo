@@ -217,3 +217,7 @@ impl Access {
         Ok(json!({"code":handoff,"domain":p.pending,"external":manual,"port":self.local_port}))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/access.rs"]
+mod scenarios;

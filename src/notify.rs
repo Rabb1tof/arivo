@@ -138,6 +138,10 @@ impl Rules {
             ensure!(
                 TOPICS.contains(&topic.as_str())
                     && targets.len() <= 4
+                    && targets
+                        .iter()
+                        .enumerate()
+                        .all(|(i, k)| !targets[..i].contains(k))
                     && targets.iter().all(|id| IDS.contains(&id.as_str())),
                 "Неизвестный канал или категория"
             );
@@ -223,6 +227,76 @@ async fn queue(store: &Store, channel: &str, node: &str, message: String) -> Res
             rusqlite::params![now(),channel,node,msg])?;
         tx.commit()?;Ok(())
     }).await
+}
+async fn telegram_answer(node: &Node, fleet: &crate::fleet::Fleet, cmd: &str) -> Result<String> {
+    let s = node.metrics.latest.borrow().clone();
+    let answer = match cmd {
+        "/status" | "/cpu" | "/ram" | "/disk" => summary(&s),
+        "/projects" => node
+            .deployments()
+            .await?
+            .iter()
+            .map(|d| {
+                format!(
+                    "{} · {}",
+                    d.config.id(),
+                    if d.runtime.running {
+                        "работает"
+                    } else {
+                        "остановлен"
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "/nodes" => {
+            let mut lines = vec![summary(&s)];
+            for (_, name, snap) in fleet.snapshots().await? {
+                lines.push(snap.map_or_else(|| format!("{name} · нет связи"), |v| summary(&v)));
+            }
+            lines.join("\n")
+        }
+        "/top" => {
+            let mut v = s.services.iter().collect::<Vec<_>>();
+            v.sort_by_key(|(_, u)| std::cmp::Reverse(u.ram));
+            v.iter()
+                .take(5)
+                .map(|(k, u)| format!("{k} · {} МиБ", u.ram.unwrap_or(0) / 1048576))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        "/traffic" => {
+            let report = node.metrics.traffic(s.host.interface.clone(), 30).await?;
+            let bytes: u64 = report["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["rx"].as_u64().unwrap_or(0) + d["tx"].as_u64().unwrap_or(0))
+                .sum();
+            format!(
+                "{} · {:.2} ГиБ за 30 дней",
+                s.host.interface,
+                bytes as f64 / 1073741824.
+            )
+        }
+        "/alerts" | "/security" | "/deploys" => {
+            let kind = match cmd {
+                "/alerts" => "alert",
+                "/security" => "security",
+                _ => "deploy",
+            };
+            node.db
+                .events(Some(kind.into()), 8)
+                .await?
+                .iter()
+                .map(|e| field(e, "message"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ => "/status /nodes /projects /cpu /ram /disk /top /traffic /security /alerts /deploys"
+            .into(),
+    };
+    Ok(answer)
 }
 impl Notifications {
     fn telegram_url(&self, secret: &str, method: &str) -> String {
@@ -422,74 +496,7 @@ impl Notifications {
                 if !cmd.starts_with('/') {
                     continue;
                 }
-                let s = node.metrics.latest.borrow().clone();
-                let answer = match cmd {
-                    "/status" | "/cpu" | "/ram" | "/disk" => summary(&s),
-                    "/projects" => node
-                        .deployments()
-                        .await?
-                        .iter()
-                        .map(|d| {
-                            format!(
-                                "{} · {}",
-                                d.config.id(),
-                                if d.runtime.running {
-                                    "работает"
-                                } else {
-                                    "остановлен"
-                                }
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    "/nodes" => {
-                        let mut lines = vec![summary(&s)];
-                        for (_, name, snap) in fleet.snapshots().await? {
-                            lines.push(
-                                snap.map_or_else(|| format!("{name} · нет связи"), |v| summary(&v)),
-                            );
-                        }
-                        lines.join("\n")
-                    }
-                    "/top" => {
-                        let mut v = s.services.iter().collect::<Vec<_>>();
-                        v.sort_by_key(|(_, u)| std::cmp::Reverse(u.ram));
-                        v.iter()
-                            .take(5)
-                            .map(|(k, u)| format!("{k} · {} МиБ", u.ram.unwrap_or(0) / 1048576))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    }
-                    "/traffic" => {
-                        let report = node.metrics.traffic(s.host.interface.clone(), 30).await?;
-                        let bytes: u64 = report["data"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|d| d["rx"].as_u64().unwrap_or(0) + d["tx"].as_u64().unwrap_or(0))
-                            .sum();
-                        format!(
-                            "{} · {:.2} ГиБ за 30 дней",
-                            s.host.interface,
-                            bytes as f64 / 1073741824.
-                        )
-                    }
-                    "/alerts" | "/security" | "/deploys" => {
-                        let kind = match cmd {
-                            "/alerts" => "alert",
-                            "/security" => "security",
-                            _ => "deploy",
-                        };
-                        node.db
-                            .events(Some(kind.into()), 8)
-                            .await?
-                            .iter()
-                            .map(|e| field(e, "message"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    }
-                    _ => "/status /nodes /projects /top /traffic /security /alerts /deploys".into(),
-                };
+                let answer = telegram_answer(node, fleet, cmd).await?;
                 queue(
                     &node.db,
                     "telegram",
@@ -511,6 +518,7 @@ impl Notifications {
 
     pub async fn run(self, node: Node, fleet: crate::fleet::Fleet) {
         let mut offline: BTreeMap<String, (i64, bool)> = BTreeMap::new();
+        let mut cursors = BTreeMap::new();
         let mut thresholds: BTreeMap<String, [Threshold; 3]> = BTreeMap::new();
         let mut last_event = node
             .db
@@ -546,6 +554,27 @@ impl Notifications {
                 loop {
                     let _ = self.drain(&node.db, &cfg).await;
                     tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            };
+            let activity = async {
+                loop {
+                    if cfg.rules.keys().any(|k| k != "local")
+                        && let Ok(nodes) = fleet.snapshots().await
+                    {
+                        cursors.retain(|id, _| nodes.iter().any(|n| &n.0 == id));
+                        for (id, name, snapshot) in nodes {
+                            let Some(rules) = cfg.rules.get(&id) else {
+                                continue;
+                            };
+                            if !snapshot.is_some_and(|s| s.ts > now() - 60) {
+                                continue;
+                            }
+                            let _ =
+                                remote_activity(&node.db, &fleet, &id, &name, rules, &mut cursors)
+                                    .await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(60)).await;
                 }
             };
             let evaluate = async {
@@ -594,6 +623,7 @@ impl Notifications {
                 _=telegram=>{},
                 _=deliver=>{},
                 _=evaluate=>{},
+                _=activity=>{},
             }
         }
     }
@@ -628,56 +658,122 @@ impl Notifications {
                     .metrics
                     .traffic(snap.host.interface.clone(), day)
                     .await?;
-                let used: u64 = data["data"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| {
-                        v["rx"].as_u64().unwrap_or_default() + v["tx"].as_u64().unwrap_or_default()
-                    })
-                    .sum();
-                let period = Utc::now().format("%Y-%m").to_string();
-                if used >= r.traffic_gb as u64 * 1_000_000_000
-                    && node.db.load::<String>("traffic-alert").await?.as_ref() != Some(&period)
+                if let Some(alert) =
+                    traffic_alert(&node.db, "local", &snap.host.name, r.traffic_gb, &data).await?
                 {
-                    node.db.save("traffic-alert", &period).await?;
-                    messages.push((
-                        "load",
-                        format!(
-                            "{} · Лимит трафика {} ГБ исчерпан",
-                            snap.host.name, r.traffic_gb
-                        ),
-                    ));
+                    messages.push(alert);
                 }
             }
             let latest = node.db.events(None, 60).await?;
-            for event in latest.iter().rev() {
-                let id = event["id"].as_i64().unwrap_or_default();
-                if id <= *last {
-                    continue;
-                }
-                *last = id;
-                let kind = field(event, "kind");
-                let topic = match kind {
-                    "error" => "urgent",
-                    "security" if field(event, "message").starts_with("Неудачная") => {
-                        "urgent"
-                    }
-                    "deploy" | "project" => "deploy",
-                    _ => continue,
-                };
-                if !messages.iter().any(|(t, _)| *t == topic) {
-                    messages.push((
-                        topic,
-                        format!("{} · {}", snap.host.name, field(event, "message")),
-                    ));
-                }
-            }
+            append_events(&mut messages, &snap.host.name, &latest, last);
             send_messages(&node.db, r, "local", messages).await?;
         }
         Ok(())
     }
 }
+fn append_events(
+    messages: &mut Vec<(&'static str, String)>,
+    name: &str,
+    events: &[Value],
+    cursor: &mut i64,
+) {
+    for event in events.iter().rev() {
+        let id = event["id"].as_i64().unwrap_or_default();
+        if id <= *cursor {
+            continue;
+        }
+        *cursor = id;
+        let topic = match field(event, "kind") {
+            "error" => "urgent",
+            "security" if field(event, "message").starts_with("Неудачная") => "urgent",
+            "deploy" | "project" => "deploy",
+            _ => continue,
+        };
+        if !messages.iter().any(|(t, _)| *t == topic) {
+            messages.push((topic, format!("{name} · {}", field(event, "message"))));
+        }
+    }
+}
+
+async fn traffic_alert(
+    db: &Store,
+    id: &str,
+    name: &str,
+    limit: u32,
+    report: &Value,
+) -> Result<Option<(&'static str, String)>> {
+    let used = report["data"]
+        .as_array()
+        .context("Нет данных трафика")?
+        .iter()
+        .flat_map(|v| [&v["rx"], &v["tx"]])
+        .filter_map(Value::as_u64)
+        .fold(0u64, u64::saturating_add);
+    let period = Utc::now().format("%Y-%m").to_string();
+    let key = if id == "local" {
+        "traffic-alert".to_owned()
+    } else {
+        format!("traffic-alert:{id}")
+    };
+    if limit == 0
+        || used < u64::from(limit) * 1_000_000_000
+        || db.load::<String>(&key).await?.as_ref() == Some(&period)
+    {
+        return Ok(None);
+    }
+    db.save(&key, &period).await?;
+    Ok(Some((
+        "load",
+        format!("{name} · Лимит трафика {limit} ГБ исчерпан"),
+    )))
+}
+
+// The agent has no sender credentials. Fetch only the data needed by this
+// node's routes and keep a separate cursor for each connected server.
+pub(crate) async fn remote_activity(
+    db: &Store,
+    fleet: &crate::fleet::Fleet,
+    id: &str,
+    name: &str,
+    rules: &Rules,
+    cursors: &mut BTreeMap<String, i64>,
+) -> Result<()> {
+    let routed = |topic| {
+        rules
+            .routes
+            .get(topic)
+            .is_some_and(|targets| !targets.is_empty())
+    };
+    let mut messages = vec![];
+    if routed("urgent") || routed("deploy") {
+        let cursor = cursors.get(id).copied();
+        let data = fleet.call(id, "events", &json!({"after":cursor})).await?;
+        let entries = data.as_array().context("Нет событий узла")?;
+        if let Some(last) = cursors.get_mut(id) {
+            append_events(&mut messages, name, entries, last);
+        } else {
+            // Do not announce every old deployment when enabling a channel.
+            let latest = entries
+                .first()
+                .and_then(|v| v["id"].as_i64())
+                .unwrap_or_default();
+            cursors.insert(id.to_owned(), latest);
+        }
+    }
+    if !messages.is_empty() {
+        send_messages(db, rules, id, messages).await?;
+    }
+    if routed("load") && rules.traffic_gb > 0 {
+        let report = fleet
+            .call(id, "traffic", &json!({"days":Utc::now().day()}))
+            .await?;
+        if let Some(alert) = traffic_alert(db, id, name, rules.traffic_gb, &report).await? {
+            send_messages(db, rules, id, vec![alert]).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn send_messages(
     db: &Store,
     r: &Rules,

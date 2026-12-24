@@ -111,7 +111,7 @@ fn directories(path: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(res)
 }
-fn file_candidates(root: &Path, rules: &Policy) -> Result<Vec<Candidate>> {
+fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candidate>> {
     let mut out = vec![];
     for (kind, folder, suffixes) in [
         (0, "archives", &[".log.gz", ".log.old"][..]),
@@ -183,7 +183,7 @@ fn file_candidates(root: &Path, rules: &Policy) -> Result<Vec<Candidate>> {
                     item.config.version.clone(),
                 ));
             } else if age(&fs::symlink_metadata(&rel)?) >= rules.days[2] {
-                let target = Path::new(APPS).join(&instance).join(name);
+                let target = apps.join(&instance).join(name);
                 let mut paths = vec![rel.clone()];
                 if target.is_dir() {
                     paths.push(target)
@@ -214,7 +214,7 @@ fn file_candidates(root: &Path, rules: &Policy) -> Result<Vec<Candidate>> {
                 continue;
             }
             let mut paths = vec![dir.join(&name)];
-            let base = Path::new(APPS).join(&instance);
+            let base = apps.join(&instance);
             for p in [base.join(&name), base.join(format!("{name}.sh"))] {
                 if p.exists() {
                     paths.push(p)
@@ -323,8 +323,10 @@ pub async fn execute(root: &Path, rules: Policy, confirm: Option<String>) -> Res
     guard
         .try_lock()
         .context("Уже выполняется задание на узле")?;
-    let mut items = file_candidates(root, &rules)?;
-    items.extend(images(&rules, root).await?);
+    let mut items = file_candidates(root, Path::new(APPS), &rules)?;
+    if rules.selected[1] {
+        items.extend(images(&rules, root).await?);
+    }
     items.sort_by(|a, b| a.id.cmp(&b.id));
     items.truncate(1000);
     let selected = items
@@ -403,10 +405,12 @@ impl Node {
         }
     }
     pub async fn cleanup_tick(&self) -> Result<()> {
+        self.cleanup_at(now()).await
+    }
+    async fn cleanup_at(&self, ts: i64) -> Result<()> {
         let Some(rules) = self.db.load::<Policy>("cleanup").await? else {
             return Ok(());
         };
-        let ts = now();
         if !rules.due(ts) || self.db.load::<i64>("last_cleanup").await? == Some(ts / 60) {
             return Ok(());
         }
@@ -490,3 +494,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/cleanup.rs"]
+mod scenarios;

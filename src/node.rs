@@ -223,8 +223,13 @@ impl Node {
                 self.db
                     .save(&format!("instance:{}", item.config.id()), &item)
                     .await?;
+                let id = item.config.id();
                 self.db
-                    .audit("domain", format!("Обновлены адреса · {}", item.config.id()))
+                    .record(
+                        "domain",
+                        Some((&id, "owner", "done")),
+                        format!("Обновлены адреса · {id}"),
+                    )
                     .await?;
                 Ok(item.exposed())
             }
@@ -260,11 +265,15 @@ impl Node {
                         .await
                 }
             }
-            "events" => Ok(Value::Array(
-                self.db
-                    .events(data["kind"].as_str().map(str::to_owned), 100)
-                    .await?,
-            )),
+            "events" => {
+                let target = data["target"].as_str().map(str::to_owned);
+                let kind = data["kind"].as_str().map(str::to_owned);
+                let mut events = self.db.event_list(kind, target, 100).await?;
+                if let Some(after) = data["after"].as_i64() {
+                    events.retain(|e| e["id"].as_i64().is_some_and(|id| id > after));
+                }
+                Ok(Value::Array(events))
+            }
             "usage" => {
                 let size =
                     |name: &str| std::fs::metadata(self.home.join(name)).map_or(0, |m| m.len());

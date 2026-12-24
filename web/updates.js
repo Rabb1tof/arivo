@@ -29,14 +29,6 @@ import {
 import { state, panel, mutate, refresh, go } from './client.js';
 
 let data;
-function newer(a, b) {
-  const A = (a || '').split('.').map(Number),
-    B = (b || '').split('.').map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (A[i] !== B[i]) return A[i] > B[i];
-  }
-  return false;
-}
 const name = (n) => (n.local ? 'Панель и локальный агент' : n.name);
 const labels = {
   done: 'Готово',
@@ -51,12 +43,12 @@ const labels = {
 export async function updates(signal) {
   const r = (data = await panel('release', {}, signal)),
     release = r.release;
-  const needsHub = newer(release.available, release.current);
+  const needsHub = r.nodes.some((n) => n.local && n.update_available);
   const steps = r.plan?.steps || [];
-  const pending = steps.some((s) => s.state === 'applying') || steps[0]?.state === 'waiting';
+  const pending = ['waiting', 'applying'].includes(steps.find((s) => s.state !== 'done')?.state);
   const failed = steps.find((s) => ['failed', 'unknown', 'reverted'].includes(s.state));
   const parts = r.nodes.map((n) => {
-    const allowed = n.online && n.updates && newer(release.available, n.version);
+    const allowed = n.online && n.updates && n.update_available;
     const reason = !n.online
       ? 'Нет связи'
       : !n.control
@@ -109,7 +101,7 @@ export async function updates(signal) {
       html`<div>${parts}</div>
         <div class="spread wrap">
           <small>Сначала панель, затем агенты по одному</small>
-          ${button('plan-release', 'Просмотреть план', { kind: 'primary', disabled: pending || !release.configured || !r.nodes.some((n) => n.online && n.updates && newer(release.available, n.version)) })}
+          ${button('plan-release', 'Просмотреть план', { kind: 'primary', disabled: pending || !release.configured || !r.nodes.some((n) => n.online && n.updates && n.update_available) })}
         </div>`,
     )}
     ${

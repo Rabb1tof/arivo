@@ -40,10 +40,12 @@ curl -fsS http://127.0.0.1:8731/healthz
 sudo systemctl start docker
 sudo docker compose version
 if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
-  sudo apt-get update -qq
 (
   cd "$scratch"
-  apt-get download busybox-static
+  if ! apt-get download busybox-static; then
+    sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=2 update -qq
+    apt-get download busybox-static
+  fi
   dpkg-deb -x busybox-static*.deb busy
   mkdir -p image/bin image/tmp
   cp "$(find busy -type f -name busybox -print -quit)" image/bin/busybox

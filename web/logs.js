@@ -109,13 +109,23 @@ export function logView(name, sources, header = '') {
     setStatus('В эфире');
     rows = [];
     show();
-    stops = targets.map((source) =>
+    let remaining = targets.length;
+    stops = targets.map((source, index) =>
       stream(
         'logs/' + encodeURIComponent(source),
         (frame) => {
           if (frame.end) {
-            setStatus('Поток остановлен', 'gold');
-            stop();
+            // A short-lived worker can exit while the main service is still streaming.
+            const last = partial.get(source);
+            if (last) record(source, last);
+            partial.delete(source);
+            stops[index]?.();
+            remaining--;
+            if (remaining === 0) {
+              setStatus('Поток остановлен', 'gold');
+              stop();
+            } else record(source, 'INFO Источник завершил работу.');
+            show();
             return;
           }
           if (frame.gap) {

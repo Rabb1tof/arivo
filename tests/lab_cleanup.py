@@ -11,6 +11,12 @@ def main():
     root("install", "-d", "-m", "0700", path)
     root("touch", "-d", "30 days ago", file, keep)
     rules = panel.node("cleanup-policy")["policy"]
+    rules.update(mode="report", selected=[False, True, False, False])
+    mutate(panel, "save-cleanup", policy=rules)
+    images = panel.node("cleanup-preview")
+    busybox = root("docker", "image", "inspect", "-f", "{{.Id}}", "arivo-test:local")
+    assert not any(i["id"] == busybox for i in images["items"])
+    print("ok  cleanup_preview_excludes_foreign_container_image")
     rules.update(mode="report", selected=[False, False, True, False])
     mutate(panel, "save-cleanup", policy=rules)
     report = panel.node("cleanup-preview")

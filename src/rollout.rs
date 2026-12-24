@@ -33,23 +33,41 @@ pub struct Rollout {
     gate: Arc<Mutex<()>>,
     wake: Arc<tokio::sync::Notify>,
 }
+fn eligible(version: &str, target: &semver::Version) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| v.cmp_precedence(target).is_lt())
+}
+impl Plan {
+    fn active(&self) -> bool {
+        self.steps
+            .iter()
+            .find(|step| step.state != "done")
+            .is_some_and(|s| matches!(s.state.as_str(), "waiting" | "applying"))
+    }
+}
 fn order(nodes: &[Value], ids: &[String], version: &str) -> Result<Plan> {
     let target = semver::Version::parse(version)?;
+    ensure!(
+        ids.iter().all(|id| nodes.iter().any(|n| n["id"] == *id)),
+        "Узел отсутствует в списке"
+    );
     let mut steps = vec![];
     for v in nodes {
         let id = text(v, "id")?;
-        let older = semver::Version::parse(field(v, "version")).is_ok_and(|n| n < target);
+        let older = eligible(field(v, "version"), &target);
         let selected = ids.iter().any(|key| key == id);
         if id == "local" && older {
             ensure!(selected, "Сначала обновите панель")
         }
-        if !selected || !older {
+        if !selected {
             continue;
         }
         ensure!(
             v["online"] == true && v["updates"] == true,
             "Узел недоступен или обновление не разрешено"
         );
+        if !older {
+            continue;
+        }
         let name = if id == "local" {
             "Arivo".to_string()
         } else {
@@ -106,11 +124,18 @@ impl Rollout {
                 .await?;
         }
         let status = self.status().await?;
-        let nodes = self.fleet.nodes(&self.node).await?;
+        let mut nodes = self.fleet.nodes(&self.node).await?;
+        let target = semver::Version::parse(field(&status, "available")).ok();
+        for row in nodes.as_array_mut().context("Нет списка узлов")? {
+            row["update_available"] = json!(
+                target
+                    .as_ref()
+                    .is_some_and(|v| eligible(field(row, "version"), v))
+            );
+        }
         if op == "start-release" {
             ensure!(
-                plan.as_ref()
-                    .is_none_or(|p| !p.steps.iter().any(|s| s.state == "applying")),
+                plan.as_ref().is_none_or(|p| !p.active()),
                 "Обновление в процессе"
             );
             let ids = serde_json::from_value::<Vec<String>>(data["ids"].clone())?;
@@ -231,6 +256,16 @@ impl Rollout {
 mod tests {
     use super::*;
     #[test]
+    fn release_precedence_matches_the_installer_for_prereleases_and_build_metadata() -> Result<()> {
+        let v = semver::Version::parse("1.2.3")?;
+        assert!(eligible("1.2.3-rc.2", &v));
+        assert!(eligible("1.2.2+local", &v));
+        assert!(!eligible("1.2.3+ci.12", &v));
+        assert!(!eligible("invalid", &v));
+        assert!(!eligible("1.3.0", &v));
+        Ok(())
+    }
+    #[test]
     fn hub_precedes_agents_and_observers_cannot_be_upgraded() {
         let mut nodes = vec![
             json!({"id":"edge","name":"edge","version":"0.1.0","online":true,"updates":true}),
@@ -238,7 +273,13 @@ mod tests {
         ];
         assert!(order(&nodes, &["edge".into()], "0.2.0").is_err());
         let keys = ["edge".into(), "local".into()];
-        let p = order(&nodes, &keys, "0.2.0").unwrap();
+        assert!(order(&nodes, &["local".into(), "missing".into()], "0.2.0").is_err());
+        let mut p = order(&nodes, &keys, "0.2.0").unwrap();
+        assert!(p.active());
+        p.steps[0].state = "done".into();
+        assert!(p.active());
+        p.steps[1].state = "reverted".into();
+        assert!(!p.active());
         assert_eq!(p.steps[0].id, "local");
         nodes[0]["updates"] = json!(false);
         assert!(order(&nodes, &keys, "0.2.0").is_err());

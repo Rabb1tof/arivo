@@ -64,6 +64,10 @@ def main():
     mutate(p, "service-restart", id=target, expected=400)
     assert root(*command) == initial
     print("ok  discover_docker_systemd_and_deny_restart")
+    security = p.node("security")
+    assert security["sources"]
+    assert any(event["kind"] == "security" for event in security["items"])
+    print("ok  broker_journal_and_panel_audit_are_available")
     with p.stream() as stream:
         samples = []
         for line in stream:
