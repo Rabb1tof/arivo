@@ -1,0 +1,232 @@
+import {
+  $,
+  html,
+  form,
+  field,
+  on,
+  onForm,
+  button,
+  card,
+  dialog,
+  close,
+  toast,
+  facts,
+  icon,
+  stamp,
+} from './components.js';
+import { state, auth, refresh } from './client.js';
+import { credential, otpField } from './auth.js';
+
+const titles = {
+  password: 'Изменить пароль',
+  'totp-on': 'Включить 2FA',
+  'totp-off': 'Отключить 2FA',
+  'key-add': 'Добавить ключ доступа',
+  'key-remove': 'Удалить ключ доступа',
+};
+const methods = new WeakMap();
+const action = (intent, title, opts = {}) => button('manage-login', title, { id: intent, ...opts });
+
+export async function accountSettings() {
+  const info = await auth('account');
+  const canUseKey = info.passkey && !!window.PublicKeyCredential;
+  const password = info.password ? 'Изменить пароль' : 'Задать пароль';
+  const passwordSection = html`<div class="auth-row">
+    <div class="grow">
+      <strong>${icon('lock', 17)} Пароль</strong
+      ><small>${info.password ? 'Для входа по логину' : 'Вход по паролю не настроен'}</small>
+    </div>
+    ${action('password', password)}
+  </div>`;
+  const factorSection = html`<div class="auth-row">
+    <div class="grow">
+      <strong>${icon('security', 17)} Двухфакторная аутентификация</strong>
+      <small
+        >${!info.password ? 'Сначала задайте пароль.' : info.totp ? 'Включена. После пароля потребуется код из приложения.' : 'При входе по паролю код из приложения не запрашивается.'}</small
+      >
+    </div>
+    ${action(info.totp ? 'totp-off' : 'totp-on', info.totp ? 'Отключить 2FA' : 'Включить 2FA', { disabled: !info.password, kind: info.totp ? '' : 'primary' })}
+  </div>`;
+  const keys = info.keys.map((k) => {
+    const locked = !info.password && !info.keys.some((other) => other.id !== k.id && other.here);
+    return html`<div class="auth-row">
+      <div class="grow break">
+        <strong>${k.name}</strong>
+        <small
+          >${k.origin}${k.here ? ' · Текущий адрес' : ''}${k.created ? ' · ' + stamp(k.created) : ''}</small
+        >
+        ${locked ? html`<small>Перед удалением добавьте другой способ входа для этого адреса.</small>` : ''}
+      </div>
+      ${button('remove-key', 'Удалить', { id: k.id, kind: 'danger', disabled: locked })}
+    </div>`;
+  });
+  return {
+    view: html`<div class="account-settings">
+      <div class="col">
+        ${card(
+          'Вход в панель',
+          html`<div>${passwordSection}${factorSection}</div>
+            <small
+              >После изменения защиты другие сеансы завершатся. Эта вкладка останется
+              открытой.</small
+            >`,
+        )}
+        ${card(
+          'Ключи доступа · ' + info.keys.length,
+          html`<div class="col">
+            <p>
+              Passkey позволяет войти по отпечатку, лицу или PIN устройства. Каждый ключ привязан к
+              адресу панели.
+            </p>
+            ${
+              !canUseKey
+                ? html`<div class="auth-hint">
+                    ${info.passkey ? 'Браузер не поддерживает ключи доступа.' : 'Для добавления ключа откройте домен панели по HTTPS или localhost. На IP доступны пароль и 2FA.'}
+                    ${!info.passkey ? button('go', 'Адреса панели', { id: 'addresses', symbol: 'domains' }) : ''}
+                  </div>`
+                : ''
+            }
+            ${keys.length ? html`<div>${keys}</div>` : ''}
+            ${canUseKey ? html`<div class="actions">${button('add-key', 'Добавить ключ', { symbol: 'plus', disabled: keys.length >= 10 })}</div>` : ''}
+          </div>`,
+        )}
+      </div>
+      <div class="col">
+        ${card(
+          'Владелец',
+          html`${facts([
+              ['Логин', state.owner],
+              ['Текущий адрес', location.origin],
+            ])}
+            <div class="actions">
+              ${button('go', 'Журнал входов', { id: 'security', symbol: 'list' })}${button('sign-out', 'Выйти на всех устройствах', { id: 'all' })}
+            </div>`,
+        )}
+        ${card(
+          'Восстановление',
+          html`<p>Если доступа больше нет, выполните на сервере панели через SSH</p>
+            <code class="break auth-code">sudo arivo setup-code --recover</code
+            ><small>После завершения восстановления прежние способы входа будут заменены.</small>`,
+        )}
+      </div>
+    </div>`,
+  };
+}
+
+async function begin(intent, key_id) {
+  const info = await auth('account');
+  if (state.route !== 'settings') return;
+  const item = key_id ? info.keys.find((k) => k.id === key_id) : null;
+  if (key_id && !item) throw Error('Ключ уже удалён. Обновите список.');
+  const ctx = {
+    intent,
+    key_id,
+    title: intent === 'password' && !info.password ? 'Задать пароль' : titles[intent],
+    item,
+  };
+  if (intent === 'key-add' && info.pair) {
+    await authorize(ctx, { handoff: true });
+    return;
+  }
+  const canVerify = window.PublicKeyCredential && info.keys.some((k) => k.here && k.id !== key_id);
+  if (!canVerify && !info.password)
+    throw Error(
+      'Подтвердите доступ на адресе с действующим ключом или войдите по новому коду перехода.',
+    );
+  const password = field('password', 'Текущий пароль', '', {
+    type: 'password',
+    required: true,
+    autocomplete: 'current-password',
+    maxLength: 256,
+  });
+  dialog(
+    ctx.title,
+    form(
+      'confirm-owner',
+      html`
+        <p>
+          Подтвердите, что это
+          вы.${item ? ' Выбран ключ «' + item.name + '» для ' + item.origin + '.' : ''}
+        </p>
+        ${canVerify ? html`<div class="actions">${button('confirm-key', 'Подтвердить ключом доступа', { symbol: 'lock', kind: 'primary' })}</div>` : ''}
+        ${info.password ? html`${password}${info.totp ? html`${otpField()}<small>Если вы только что вошли, дождитесь следующего кода.</small>` : ''}` : ''}
+      `,
+      info.password ? 'Продолжить' : '',
+    ),
+  );
+  methods.set($('#modal [data-form=confirm-owner]'), ctx);
+}
+on('manage-login', (intent) => begin(intent));
+on('add-key', () => begin('key-add'));
+on('remove-key', (id) => begin('key-remove', id));
+on('confirm-key', async (_, el) => {
+  const ctx = methods.get(el.form);
+  const proof = await auth('account-challenge', { intent: ctx.intent, key_id: ctx.key_id });
+  const key = await credential(proof.options, false);
+  if (el.isConnected) await authorize(ctx, { ticket: proof.ticket, credential: key }, el.form);
+});
+onForm('confirm-owner', async (data, f) => authorize(methods.get(f), data, f));
+
+async function authorize(ctx, proof, previous) {
+  const { intent, key_id, title, item } = ctx;
+  const step = await auth('account-verify', { intent, key_id, ...proof });
+  if ((previous && !previous.isConnected) || state.route !== 'settings') return;
+  let fields, save;
+  if (intent === 'password') {
+    const attrs = {
+      type: 'password',
+      autocomplete: 'new-password',
+      required: true,
+      maxLength: 256,
+    };
+    fields = html`${field('new_password', 'Новый пароль', '', attrs)}${field('repeat', 'Повторите пароль', '', attrs)}
+      <small>От 12 до 256 байт. Используйте длинный уникальный пароль.</small>`;
+    save = 'Сохранить пароль';
+  } else if (intent === 'totp-on') {
+    fields = html`<p>Отсканируйте QR-код в приложении-аутентификаторе и введите полученный код.</p>
+      <img
+        class="factor-qr"
+        width="196"
+        height="196"
+        alt="QR-код для подключения 2FA"
+        src="data:image/svg+xml;base64,${step.qr}"
+      />
+      <details>
+        <summary>Ввести ключ вручную</summary>
+        <code class="break auth-code" data-factor-key>${step.secret}</code>
+      </details>
+      ${otpField()}<small>Не передавайте ключ или QR-код другим людям.</small>`;
+    save = 'Включить 2FA';
+  } else if (intent === 'key-add') {
+    fields = html`${field('label', 'Название устройства', '', { placeholder: 'Например, ноутбук', maxLength: 48 })}
+      <small>Браузер запросит подтверждение для ${location.hostname}.</small>`;
+    save = 'Создать ключ';
+  } else {
+    fields = html`<p>
+      ${item ? 'Удалить «' + item.name + '» для ' + item.origin + '? Этот ключ перестанет открывать панель.' : 'После отключения второго фактора для входа будет достаточно логина и пароля.'}
+    </p>`;
+    save = item ? 'Удалить ключ' : 'Отключить 2FA';
+  }
+  dialog(
+    title,
+    form('save-method', html`${fields}<small>Подтверждение действует 5 минут.</small>`, save),
+  );
+  methods.set($('#modal [data-form=save-method]'), {
+    intent,
+    key_id,
+    ticket: step.ticket,
+    options: step.options,
+  });
+}
+onForm('save-method', async (data, f) => {
+  const { intent, key_id, ticket, options } = methods.get(f);
+  if (intent === 'password' && data.new_password !== data.repeat)
+    throw Error('Пароли не совпадают');
+  if (intent === 'key-add') data.credential = await credential(options, true);
+  if (!f.isConnected) return;
+  const result = await auth('account-save', { ...data, ticket, key_id, confirm: true });
+  if (!f.isConnected) return;
+  close();
+  toast(result.message);
+  refresh();
+});

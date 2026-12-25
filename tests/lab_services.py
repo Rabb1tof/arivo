@@ -1,4 +1,6 @@
 """Run only inside a disposable Arivo validation guest after local installation."""
+import base64
+import gzip
 import json
 import os
 import socket
@@ -48,6 +50,15 @@ def mutate(p, operation, expected=200, **args):
     return p.node(operation, dict(request_id=str(uuid.uuid4()), **args), expected=expected)
 
 
+def snapshot_log(p, target, lines=500):
+    service = target.startswith(("systemd:", "docker:"))
+    op = "service-log-export" if service else "log-export"
+    result = p.node(op, {"target": target, "lines": lines})
+    assert 0 < result["lines"] <= lines
+    assert "request_id" not in result
+    return gzip.decompress(base64.b64decode(result["gzip"], validate=True)).decode()
+
+
 def main():
     p = connect()
     target = "docker:weather-api"
@@ -92,6 +103,16 @@ def main():
         f = next(json.loads(line[5:]) for line in stream if line.startswith(b"data:"))
         assert "gauge online" in f["text"], "docker log did not reach browser"
     print("ok  container_log_subscription")
+    assert "gauge online" in snapshot_log(p, target)
+    assert snapshot_log(p, "systemd:docker.service", 2000)
+    assert snapshot_log(p, "server:journal", 10000)
+    assert "arivo" in snapshot_log(p, "panel:arivo").lower()
+    for action, source in [("service-log-export", "server:journal"),
+                           ("service-log-export", "docker:absent-test-container"),
+                           ("log-export", "systemd:docker.service"),
+                           ("log-export", "build:..:bad")]:
+        p.node(action, {"target": source, "lines": 500}, expected=400)
+    print("ok  export_native_panel_boot_journal_docker_and_systemd_logs")
     mutate(p, "service-config", id=target, restart=True)
     payload = {"id": target, "request_id": str(uuid.uuid4())}
     result = p.node("service-restart", payload)

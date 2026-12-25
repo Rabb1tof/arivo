@@ -1,16 +1,4 @@
-import {
-  $,
-  html,
-  paint,
-  form,
-  field,
-  on,
-  onForm,
-  button,
-  icon,
-  help,
-  toast,
-} from './components.js';
+import { $, html, paint, form, field, on, onForm, button, icon, help } from './components.js';
 import { auth, setSession, signedIn, clearSession } from './client.js';
 let setup, status;
 
@@ -24,7 +12,7 @@ function b64(buffer) {
     .replaceAll('+', '-')
     .replace(/=+$/g, '');
 }
-async function credential(options, create) {
+export async function credential(options, create) {
   // Binary conversion must not mutate the challenge kept for a second attempt.
   const publicKey = structuredClone(options.publicKey);
   if (!window.PublicKeyCredential)
@@ -96,7 +84,7 @@ const passwordField = (create) =>
     maxLength: 256,
     placeholder: create ? 'Не менее 12 символов' : '',
   });
-const otpField = () =>
+export const otpField = () =>
   html`<label class="field"
     >Код из приложения-аутентификатора<input
       name="otp"
@@ -119,8 +107,16 @@ function showCode() {
         html`
           ${loginField()}
           ${location.hostname === '127.0.0.1' ? html`<small>Для входа с ключом доступа откройте <a href="http://localhost:${location.port}/">localhost:${location.port}</a> до ввода кода.</small>` : ''}
-          ${field('code', 'Одноразовый код из SSH', '', { type: 'password', required: true, maxLength: 128, autocomplete: 'off' })}
-          <div class="row soft">${icon('lock', 15)} Код действует 10 минут</div>
+          ${field('code', 'Одноразовый код из SSH', '', { type: 'password', required: true, maxLength: 128, autocomplete: 'one-time-code' })}
+          <div class="row soft">
+            ${icon('lock', 15)} Введите последний код. Он действует 10 минут.
+          </div>
+          <small
+            >Получить новый на сервере можно командой
+            <code
+              >${status.registered ? 'sudo arivo setup-code --recover' : 'sudo arivo setup-code'}</code
+            >. Способ входа вы выберете на следующем шаге.</small
+          >
         `,
         'Продолжить',
       ),
@@ -302,10 +298,5 @@ on('passkey-login', async () => {
       credential: await credential(step.options, false),
     }),
   );
-});
-on('add-key', async () => {
-  const step = await auth('key-add-start');
-  await auth('key-add-finish', { credential: await credential(step.options, true) });
-  toast('Ключ доступа добавлен');
 });
 onForm('handoff', async (data) => finish(await auth('handoff', data)));

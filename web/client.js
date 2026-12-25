@@ -1,3 +1,4 @@
+import { checkBuild } from './reload.js';
 // A session needs both a tab-bound header and an independent HttpOnly cookie.
 // Neither alone grants access, including on another port of the same host.
 const sessionKey = 'arivo-session';
@@ -60,6 +61,7 @@ function headers() {
   };
 }
 async function check(res, sentWith) {
+  checkBuild(res);
   if (res.ok) return;
   if (res.status === 401 && token && token === sentWith) clearSession();
   const data = await res.json().catch(() => ({}));
@@ -83,9 +85,9 @@ export const call = (name, payload = {}, signal, node = state.node) =>
 export const mutate = (name, data = {}, node = state.node) =>
   call(name, { ...data, request_id: crypto.randomUUID() }, undefined, node);
 export const auth = (name, payload = {}) => request('auth/' + name, payload);
-export function stream(resource, receive, disconnected) {
+export function stream(resource, receive, disconnected, node = state.node) {
   const abort = new AbortController();
-  const node = state.node;
+  const selectedNode = state.node;
   const { signal } = abort;
   async function follow() {
     try {
@@ -113,7 +115,7 @@ export function stream(resource, receive, disconnected) {
     } catch (error) {
       if (signal.aborted) return;
       disconnected?.(error);
-      if (token && node === state.node)
+      if (token && selectedNode === state.node)
         setTimeout(() => {
           if (!signal.aborted) follow();
         }, 3000);

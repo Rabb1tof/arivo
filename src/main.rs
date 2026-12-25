@@ -17,6 +17,7 @@ mod logs;
 mod metrics;
 mod node;
 mod notify;
+mod peer;
 mod placement;
 mod rollout;
 mod routes;
@@ -336,7 +337,7 @@ async fn start(args: Cli) -> Result<()> {
                 tokio::spawn(async move {
                     let _ = axum::serve(
                         local,
-                        local_app.into_make_service_with_connect_info::<SocketAddr>(),
+                        local_app.into_make_service_with_connect_info::<peer::Connection>(),
                     )
                     .await;
                 });
@@ -374,7 +375,7 @@ async fn start(args: Cli) -> Result<()> {
             } else {
                 axum_server::bind(listen)
                     .handle(handle)
-                    .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                    .serve(app.into_make_service_with_connect_info::<peer::Connection>())
                     .await
             };
             let _ = stop.send(true);

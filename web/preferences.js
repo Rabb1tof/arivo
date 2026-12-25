@@ -4,6 +4,8 @@ import {
   field,
   on,
   onForm,
+  onChange,
+  toggle,
   button,
   card,
   facts,
@@ -11,7 +13,7 @@ import {
   toast,
   segmented,
 } from './components.js';
-import { panel, call, mutate, refresh, go } from './client.js';
+import { panel, call, mutate, refresh, go, auth, state } from './client.js';
 
 const labels = {
   local: 'Только localhost',
@@ -73,7 +75,40 @@ onForm('lan-alias', async ({ host }) => {
   refresh();
 });
 
+function publicNetwork(addr, password) {
+  const enabled = addr.ip_enabled;
+  const canManage =
+    ['127.0.0.1', 'localhost'].includes(location.hostname) ||
+    addr.domains.includes(location.hostname);
+  return html`<section class="network-info col">
+    <div class="spread wrap">
+      <strong>Публичный IP</strong>
+      ${toggle('public_ip', 'Разрешить вход по IP', enabled, 'public-ip', '', !canManage || (!enabled && !password))}
+    </div>
+    ${enabled ? html`<a class="break" href="${addr.ip_origin}" target="_blank" rel="noopener noreferrer">${addr.ip_origin}</a>` : html`<span class="break">${addr.ip_origin} · вход отключён</span>`}
+    <small
+      >${!canManage ? 'Чтобы не потерять доступ, откройте настройки через подтверждённый домен или localhost.' : !password ? 'Сначала задайте пароль в разделе «Доступ». Ключи доступа не работают на IP.' : 'На IP доступны пароль и 2FA. Домены и локальный вход управляются отдельно.'}</small
+    >
+  </section>`;
+}
+onChange('public-ip', (_, el) => {
+  const enabled = el.checked;
+  el.checked = !enabled;
+  confirmAction(
+    enabled ? 'Разрешить вход по публичному IP?' : 'Отключить вход по публичному IP?',
+    enabled
+      ? 'Форма входа по HTTPS будет доступна всем, у кого есть доступ к IP и порту. Правила сети сохранятся.'
+      : 'Сеансы на публичном IP завершатся. Домены и localhost продолжат работать. Правила сети сохранятся.',
+    enabled ? 'Разрешить' : 'Отключить',
+    async () => {
+      await panel('access-ip', { enabled });
+      toast(enabled ? 'Вход по публичному IP разрешён' : 'Вход по публичному IP отключён');
+      refresh();
+    },
+  );
+});
 function localNetwork(addr, password) {
+  if (addr.ip_origin) return publicNetwork(addr, password);
   const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
   const info = addr.lan;
   if (!info) {
@@ -99,7 +134,7 @@ function localNetwork(addr, password) {
     <div>В локальной сети · ${link(info.address)}</div>
     ${info.alias ? html`<div>Через проброс порта · ${link(info.alias)}</div>` : ''}
     <small
-      >${password ? 'Используйте логин и пароль. Если включена 2FA, потребуется код.' : 'Настроен вход только по ключу. На IP ключ недоступен. Для входа по IP настройте пароль через восстановление доступа.'}</small
+      >${password ? 'Используйте логин и пароль. Если включена 2FA, потребуется код.' : 'Настроен вход только по ключу. На IP ключ недоступен. Добавьте пароль в разделе «Настройки → Доступ».'}</small
     >
     ${local && info.authority_fingerprint ? html`<a href="/lan-ca.crt" download="arivo-lan-ca.crt">Скачать сертификат доверия</a>` : ''}
     <details>
@@ -122,14 +157,13 @@ function localNetwork(addr, password) {
     </details>
   </section>`;
 }
-export async function serverSettings(signal, password) {
-  const [addr, storage] = await Promise.all([
-    panel('access', {}, signal),
-    call('storage', {}, signal),
-  ]);
+export async function addresses(signal) {
+  const [addr, info] = await Promise.all([panel('access', {}, signal), auth('status')]);
+  const password = info.password;
   const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
-  const actions =
-    addr.can_lan && local
+  const actions = addr.ip_origin
+    ? ''
+    : addr.can_lan && local
       ? lanActions(addr, password)
       : addr.tls && !addr.pending
         ? html`<div class="actions">
@@ -146,29 +180,47 @@ export async function serverSettings(signal, password) {
         : !local && addr.local_port && !addr.pending
           ? html`<small>Вход по IP можно изменить через localhost:${addr.local_port}.</small>`
           : '';
-  return html`<div class="split setup">
-    ${card(
-      'Адрес панели',
-      html`${facts([
-          [
-            'Доступ',
-            addr.private && addr.mode === 'domain' ? 'Домены и частный IP' : labels[addr.mode],
-          ],
-          ['Локальный вход', addr.local_port ? 'localhost:' + addr.local_port : '—'],
-        ])}
-        ${localNetwork(addr, password)}${actions}
-        <div class="spread wrap">
-          <span class="break"
-            >${addr.pending ? 'Ждёт подтверждения · ' + addr.pending : addr.domain || 'Домены панели'}</span
-          >
-          ${button('panel-addresses', addr.pending ? 'Проверить домен' : 'Управлять доменами', { symbol: 'domains' })}
-        </div> `,
-      '',
-      'На этом компьютере вход доступен через localhost, удалённо можно использовать SSH-туннель. При смене домена зарегистрируйте новый ключ и подтвердите вход на новом адресе. Доступ агентов настраивается отдельно.',
-    )}
-    <div class="col">
+  return {
+    view: html`<div class="split setup">
       ${card(
-        'История метрик',
+        'Адрес панели',
+        html`${facts([
+            [
+              'Доступ',
+              addr.ip_enabled && addr.mode === 'domain'
+                ? 'Домены и публичный IP'
+                : addr.private && addr.mode === 'domain'
+                  ? 'Домены и частный IP'
+                  : labels[addr.mode],
+            ],
+            ['Локальный вход', addr.local_port ? 'localhost:' + addr.local_port : '—'],
+          ])}
+          ${localNetwork(addr, password)}${actions}
+          <div class="spread wrap">
+            <span class="break"
+              >${addr.pending ? 'Ждёт подтверждения · ' + addr.pending : addr.domain || 'Домены панели'}</span
+            >
+            ${button('panel-addresses', addr.pending ? 'Проверить домен' : 'Управлять доменами', { symbol: 'domains' })}
+          </div> `,
+        '',
+        'На этом компьютере вход доступен через localhost, удалённо можно использовать SSH-туннель. При смене домена зарегистрируйте новый ключ и подтвердите вход на новом адресе. Доступ агентов настраивается отдельно.',
+      )}
+      ${card(
+        'Домены приложений',
+        html`<p>Сохранённые адреса и базовые зоны выбираются для каждого сервера отдельно.</p>
+          <div class="actions">
+            ${button('go', 'Домены', { id: 'domains', symbol: 'domains' })}${button('domain-zones', 'Зоны поддоменов')}
+          </div>`,
+      )}
+    </div>`,
+  };
+}
+export async function metricsSettings(signal) {
+  const storage = await call('storage', {}, signal);
+  return {
+    view: html`<div class="settings-single">
+      ${card(
+        'История метрик · ' + (state.snapshot?.host.name || 'Сервер'),
         html`
           ${segmented(
             'Интервал записи',
@@ -189,9 +241,8 @@ export async function serverSettings(signal, password) {
         '',
         'При записи раз в пять минут минутная детализация сохраняется. В случае внезапной остановки можно потерять до пяти минут истории. События записываются сразу.',
       )}
-      ${card('Домены приложений', html`<div class="actions">${button('go', 'Домены', { id: 'domains', symbol: 'domains' })}${button('domain-zones', 'Зоны поддоменов')}</div>`)}
-    </div>
-  </div>`;
+    </div>`,
+  };
 }
 on('panel-addresses', () => go('domains', 'panel'));
 on('domain-zones', () => go('domains', 'zones'));

@@ -13,6 +13,7 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh } from './client.js';
 import { submitTask } from './deployments.js';
+import { portButton } from './firewall.js';
 import { paint } from './components.js';
 
 function portRequest(f) {
@@ -176,6 +177,7 @@ export function publication(p) {
       ${button('publish-port', p.publish ? 'Изменить порт' : 'Опубликовать порт', { id: p.id, symbol: 'net' })}
       ${p.publish ? button('unpublish-port', 'Закрыть порт', { id: p.id, kind: 'danger' }) : ''}
       ${button('instance-domains', p.domains.length ? 'Настроить домены' : 'Привязать домен', { id: p.id, symbol: 'domains' })}
+      ${p.runtime.running && (p.publish || p.domains.some((d) => !d.endsWith('.test'))) ? portButton(p.id) : ''}
     </div>
   </div>`;
 }

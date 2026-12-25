@@ -48,6 +48,7 @@ jobs:
           python3 tests/http_smoke.py target/debug/arivo
           python3 tests/http_scenarios.py target/debug/arivo
           python3 tests/agent_scenarios.py target/debug/arivo
+          sh tests/ufw.sh
       - name: Test UI components and workflows
         run: |
           npm ci --ignore-scripts --no-fund --no-audit

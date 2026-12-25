@@ -38,7 +38,14 @@ async function run() {
     const by = (s) => page.locator(s);
     page.setDefaultTimeout(7500);
     page.on('pageerror', (err) => consoleErrors.push(err.message));
+    let checkingInvalidCode = false;
     page.on('console', (msg) => {
+      if (
+        checkingInvalidCode &&
+        msg.location().url.endsWith('/api/v1/auth/begin') &&
+        /Failed to load resource.*400/.test(msg.text())
+      )
+        return;
       if (msg.type() === 'error') consoleErrors.push(msg.text().slice(0, 200));
     });
     const shot = async (name) => {
@@ -74,6 +81,15 @@ async function run() {
     await by('[name=code]').waitFor();
     await shot('activation');
     await by('[data-form=begin] [name=name]').fill('owner');
+    await by('[name=code]').fill('expired-fixture');
+    checkingInvalidCode = true;
+    await by('[data-form=begin] button[type=submit]').click();
+    await by('[data-form=begin] [role=alert]')
+      .filter({ hasText: 'sudo arivo setup-code' })
+      .waitFor();
+    assert.equal(await by('[data-form=begin] [name=name]').inputValue(), 'owner');
+    checkingInvalidCode = false;
+    console.log('ok  browser_replaced_setup_code_explains_how_to_get_a_new_code');
     await by('[name=code]').fill(data.code);
     await by('[data-form=begin] button[type=submit]').click();
     await by('[data-action=enroll-mode][data-id=totp]').waitFor();
@@ -281,6 +297,7 @@ async function run() {
     assert.equal(await by('#deploy-form [name=domains]').inputValue(), 'host-075.arivo.test');
     console.log('ok  browser_address_book_without_any_project_and_multiple_zones_in_deployment');
     await nav('settings');
+    await by('.section-links [data-id=addresses]').click();
     await by('[data-action=domain-zones]').click();
     await by('.zone-entry').first().filter({ hasText: 'second.test' }).waitFor();
     await nav('settings');
@@ -343,6 +360,7 @@ async function run() {
     console.log('ok  browser_summary_requires_connected_recipient');
     console.log('ok  browser_alert_routing_traffic_limit_and_redacted_channel_lifecycle');
     await nav('settings');
+    await by('.section-links [data-id=metric-settings]').click();
     await by('[data-action=storage][data-id="5"]').click();
     await by('[data-action=storage][data-id="5"][aria-pressed=true]').waitFor();
     await by('[data-action=go][data-id=updates]').click();
@@ -350,6 +368,7 @@ async function run() {
     await shot('updates');
     console.log('ok  browser_all_sections_and_storage_policy');
     await nav('settings');
+    await by('.section-links [data-id=appearance]').click();
     await by('[data-action=palette][data-id="1"]').click();
     await by('[data-action=palette][data-id="1"][aria-pressed=true]').waitFor();
     await by('[data-action=base][data-id="1"]').click();
@@ -469,15 +488,56 @@ async function run() {
       await by('[data-action=passkey-login]').click();
       await by('.hero').waitFor();
       console.log('ok  browser_passkey_registration_and_login');
+      await nav('settings');
+      assert.ok(await by('[data-action=remove-key]').isDisabled());
+      assert.ok(await by('[data-action=manage-login][data-id=totp-on]').isDisabled());
+      await by('[data-action=add-key]').click();
+      await by('dialog [data-action=confirm-key]').click();
+      await by('[data-form=save-method] [name=label]').fill('Second key');
       await cdp.send('WebAuthn.removeVirtualAuthenticator', firstAuthenticator);
       await newAuthenticator();
-      await nav('settings');
-      await by('[data-action=add-key]').click();
+      await by('[data-form=save-method] button[type=submit]').click();
       await by('#toast').filter({ hasText: 'Ключ доступа добавлен' }).waitFor();
       await by('[data-action=account]').click();
       await by('dialog [data-action=sign-out]').first().click();
       await by('[data-action=passkey-login]').click();
       await by('[data-action=add-key]').waitFor();
+      await by('.auth-row').filter({ hasText: 'Second key' }).waitFor();
+      const byKey = async (input) => {
+        await input.click();
+        await by('dialog [data-action=confirm-key]').click();
+        await by('[data-form=save-method]').waitFor();
+      };
+      const commit = () => by('[data-form=save-method] button[type=submit]').click();
+      await byKey(by('[data-action=remove-key]').first());
+      await commit();
+      await by('[data-action=remove-key]:disabled').waitFor();
+      assert.equal(await by('[data-action=remove-key]').count(), 1);
+      assert.ok(await by('.auth-row').filter({ hasText: 'Second key' }).isVisible());
+      const fresh = randomBytes(20).toString('hex');
+      await byKey(by('[data-action=manage-login][data-id=password]'));
+      await by('dialog [name=new_password]').fill(fresh);
+      await by('dialog [name=repeat]').fill('mismatch');
+      await commit();
+      await by('dialog [role=alert]').filter({ hasText: 'Пароли не совпадают' }).waitFor();
+      await by('dialog [name=repeat]').fill(fresh);
+      await commit();
+      await by('[data-action=manage-login][data-id=totp-on]:enabled').click();
+      await by('dialog [name=password]').fill(fresh);
+      await by('[data-form=confirm-owner] button[type=submit]').click();
+      await by('dialog img.factor-qr').waitFor();
+      const factor = await by('dialog [data-factor-key]').textContent();
+      await by('dialog [name=otp]').fill(totp(factor));
+      await commit();
+      await by('[data-action=manage-login][data-id=totp-off]').waitFor();
+      await shot('account-methods');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await assertNoOverflow(page);
+      await page.setViewportSize({ width: 1440, height: 940 });
+      await byKey(by('[data-action=manage-login][data-id=totp-off]'));
+      await commit();
+      await by('[data-action=manage-login][data-id=totp-on]:enabled').waitFor();
+      console.log('ok  browser_owner_manages_password_totp_and_keys_with_fresh_proof');
       await nav('overview');
       await by('.hero').waitFor();
       assert.deepEqual(consoleErrors, []);

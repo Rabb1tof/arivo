@@ -34,6 +34,7 @@ import { unavailable } from './targets.js';
 import { logView } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { deploying, pending, currentTask, taskBadge, submitDeployment } from './deployments.js';
+import { checkPublication } from './firewall.js';
 import { detailChart, draw, addPoint, rangePicker } from './charts.js';
 
 export const methods = {
@@ -157,7 +158,7 @@ export async function projects(signal) {
     </section>`;
   });
   return {
-    view: html`${heading('Запущено ' + items.filter((i) => i.runtime.running).length + ' из ' + items.length, html`<div class="actions">${state.nodes.length > 1 ? button('go', 'Размещения', { id: 'placement', symbol: 'server' }) : ''}${primary('go', 'Развернуть', 'plus', 'deploy')}</div>`)}
+    view: html`${heading('Запущено ' + items.filter((i) => i.runtime.running).length + ' из ' + items.length, primary('go', 'Развернуть', 'plus', 'deploy'))}
       <div class="col">
         ${newDeployments(items)}${items.length || pending().length ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
       </div>`,
@@ -258,7 +259,9 @@ export async function project(signal) {
             ${job.state === 'running' ? 'Готовим первый релиз. Можно перейти в другой раздел.' : job.message}
           </p>
           <small>${methods[job.method]} · ${stamp(job.started)}</small>
-          <div>${button('go', 'Все проекты', { id: 'projects' })}</div>
+          <div class="actions">
+            ${job.state === 'failed' && ['docker', 'compose'].includes(job.method) ? button('download-source', 'Скачать лог сборки', { id: 'build:' + job.target, symbol: 'download' }) : ''}${button('go', 'Все проекты', { id: 'projects' })}
+          </div>
         </div>`,
       ),
     };
@@ -299,7 +302,7 @@ export async function project(signal) {
         )}
         <div class="col">
           ${card('Доступ к приложению', publication(p))}
-          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
+          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
           ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>
@@ -533,7 +536,9 @@ for (const [action, label, warning] of [
 ])
   on(action, (id) =>
     confirmAction(label + ' ' + id + '?', warning, label, async () => {
-      await mutate('lifecycle', { id, action });
+      const node = state.node;
+      const updated = await mutate('lifecycle', { id, action }, node);
+      if (action === 'start' || action === 'rollback') await checkPublication(updated, node);
       toast('Операция выполнена');
       if (action === 'remove') go('projects');
       else refresh();

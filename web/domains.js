@@ -23,7 +23,7 @@ import {
   tabs,
 } from './components.js';
 import { state, call, mutate, refresh, panel, go } from './client.js';
-import { panelDomains, stagePanel } from './panel-domains.js';
+import { panelDomains, stagePanel, probePanel, failedCheck } from './panel-domains.js';
 import {
   changeCatalog,
   readCatalog,
@@ -588,6 +588,12 @@ on('unlink', (host) => {
 });
 on('verify-domain', async (host, b) => {
   const root = b.closest('.list-row').querySelector('.check-result');
+  const current = state.node;
+  if (
+    !host.endsWith('.test') &&
+    rows.some((r) => r.host === host && r.kind === 'panel' && !r.redirect_to)
+  )
+    return probePanel(host, root);
   root.textContent = 'Проверяем сертификат и ответ сервера…';
   try {
     const r = await mutate('domain-check', { domain: host });
@@ -599,6 +605,12 @@ on('verify-domain', async (host, b) => {
       (r.tls ? 'HTTPS · HTTP ' + r.http_status : 'HTTPS ещё недоступен') +
       (r.http_status === 404 ? ' · По пути / нет страницы. Проверьте адрес приложения.' : '');
   } catch (e) {
-    root.textContent = e.message;
+    failedCheck(
+      root,
+      host,
+      e,
+      rows.some((r) => r.host === host && !r.external),
+      current,
+    );
   }
 });

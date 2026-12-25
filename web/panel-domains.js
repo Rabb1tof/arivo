@@ -1,5 +1,6 @@
 import {
   html,
+  paint,
   field,
   form,
   on,
@@ -13,7 +14,8 @@ import {
   confirmAction,
   dialog,
 } from './components.js';
-import { panel, refresh, go } from './client.js';
+import { panel, refresh, go, mutate, state } from './client.js';
+import { reviewPorts, portButton } from './firewall.js';
 import { chooseName, changeCatalog, parseNames, nameLimit } from './catalog.js';
 function panelNames(addr) {
   const names = addr.domains || (addr.domain ? [addr.domain] : []);
@@ -108,6 +110,64 @@ function localNotice(name) {
     открываете панель. Для каждого имени нужна своя запись или место в строке с тем же IP.</small
   >`;
 }
+function probeButton(domain) {
+  if (domain.endsWith('.test')) return '';
+  return html`<div class="col" data-panel-check>
+    <div class="actions">
+      ${button('probe-panel', 'Проверить DNS и HTTPS', { id: domain, symbol: 'security' })}
+    </div>
+    <small role="status" class="break"></small>
+  </div>`;
+}
+export function failedCheck(root, domain, error, managed, node) {
+  const reason = error.message;
+  const canRetry = managed && !domain.endsWith('.test') && reason.includes('HTTPS пока недоступен');
+  paint(
+    root,
+    html`<span
+        >${reason} ${canRetry ? 'После изменения DNS дождитесь обновления записей.' : ''}</span
+      >
+      ${canRetry && !root.closest('dialog') ? button('retry-https', 'Повторить HTTPS', { id: domain, symbol: 'lock' }) : ''}`,
+  );
+  root.dataset.server = node;
+}
+on('retry-https', (domain, el) => {
+  const node = el.parentElement.dataset.server;
+  if (!node || (node !== state.node && node !== 'local')) return;
+  confirmAction(
+    'Повторить настройку HTTPS?',
+    'Домен ' +
+      domain +
+      '. Arivo проверит DNS и сертификат. Если HTTPS ещё не готов, Caddy перечитает маршруты сервера и повторит выпуск. Повтор доступен раз в 5 минут.',
+    'Проверить и повторить',
+    async () => {
+      const r = await mutate('retry-https', { domain, confirm: true }, node);
+      toast(
+        r.ready
+          ? 'Сертификат уже действует.'
+          : 'Запрос передан Caddy. Проверьте HTTPS через несколько минут.',
+      );
+    },
+    'primary',
+  );
+});
+export async function probePanel(domain, root) {
+  root.textContent = 'Проверяем DNS, сертификат и ответ этой панели…';
+  try {
+    const r = await panel('access-check', { domain });
+    root.textContent =
+      'DNS на сервере → ' +
+      r.addresses.join(', ') +
+      '. По HTTPS ответила эта панель (' +
+      r.connected +
+      '). Если в браузере другой сайт, проверьте его DNS и старые соединения.';
+  } catch (e) {
+    failedCheck(root, domain, e, true, 'local');
+  }
+}
+on('probe-panel', (domain, b) =>
+  probePanel(domain, b.closest('[data-panel-check]').querySelector('[role=status]')),
+);
 export function panelDomains(addr, free) {
   const pending = addr.pending
     ? html`<div class="col">
@@ -117,8 +177,9 @@ export function panelDomains(addr, free) {
             >${addr.pending}</a
           >. Подтверждение сохранит другие домены и локальный вход.
           ${addr.private || addr.mode === 'private' ? 'Вход по частному IP останется включён.' : ''}
+          ${addr.ip_enabled ? 'Вход по публичному IP останется включён. Отключить его можно в настройках адресов.' : ''}
         </p>
-        ${localNotice(addr.pending)}
+        ${localNotice(addr.pending)} ${probeButton(addr.pending)}
         <div class="actions">
           ${location.hostname === addr.pending ? button('access-confirm', 'Подтвердить новый адрес', { kind: 'primary' }) : ''}
           ${button('access-mode', 'Отменить смену', { id: 'cancel' })}
@@ -151,6 +212,7 @@ export function panelDomains(addr, free) {
         >
         <div class="actions">
           ${button('go', 'Настройки входа', { id: 'settings', symbol: 'settings' })}
+          ${addr.managed && [...names, addr.pending].some((d) => d && !d.endsWith('.test')) ? portButton('@panel') : ''}
         </div>
       `,
     )}
@@ -163,6 +225,7 @@ onForm('access-stage', async (data) => {
 });
 export async function stagePanel(domain) {
   const r = await panel('access-stage', { domain });
+  if (!r.external && !r.domain.endsWith('.test')) await reviewPorts('@panel', 'local');
   dialog(
     'Проверьте новый адрес',
     html`<div class="col">
@@ -170,7 +233,7 @@ export async function stagePanel(domain) {
       <a target="_blank" rel="noopener noreferrer" href="https://${r.domain}/#domains/panel"
         >https://${r.domain}</a
       >
-      ${localNotice(r.domain)}
+      ${localNotice(r.domain)} ${probeButton(r.domain)}
       <span>Код перехода действителен 10 минут</span><code class="break">${r.code}</code>
       <p>
         Откройте «Домены → Панель» на новом адресе и подтвердите вход. Не вводите код при
@@ -179,6 +242,8 @@ export async function stagePanel(domain) {
       ${button('close', 'Закрыть')}
     </div>`,
   );
+  const check = document.querySelector('#modal [data-panel-check] [role=status]');
+  if (check) void probePanel(r.domain, check);
   document
     .querySelector('#modal')
     .addEventListener('close', () => go('domains', 'panel'), { once: true });

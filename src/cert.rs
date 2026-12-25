@@ -48,6 +48,13 @@ impl Drop for ChallengeGuard {
     }
 }
 
+pub(crate) fn managed_webroot() -> Option<&'static Path> {
+    fs::read_to_string("/etc/arivo-caddy/Caddyfile")
+        .ok()
+        .filter(|s| s.contains("/run/arivo-challenges"))
+        .map(|_| Path::new("/run/arivo-challenges"))
+}
+
 pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
     ensure!(
         crate::install::candidate(ip),
@@ -55,10 +62,7 @@ pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
     );
     // When Caddy serves project domains, its explicit HTTP challenge handler
     // can answer for the panel IP without taking those sites offline.
-    let webroot = fs::read_to_string("/etc/arivo-caddy/Caddyfile")
-        .ok()
-        .filter(|s| s.contains("/run/arivo-challenges"))
-        .map(|_| Path::new("/run/arivo-challenges"));
+    let webroot = managed_webroot();
     request(
         home,
         ip,
@@ -123,6 +127,11 @@ async fn request(home: &Path, ip: IpAddr, service: Authority<'_>) -> Result<()> 
             Err(_) if service.webroot.is_some() => (None, ChallengeType::Http01),
             Err(_) => bail!("Порты 80 и 443 заняты"),
         },
+    };
+    let port = if challenge == ChallengeType::Http01 {
+        service.http
+    } else {
+        service.tls
     };
     let ids = [Identifier::Ip(ip)];
     let mut order = account
@@ -201,11 +210,15 @@ async fn request(home: &Path, ip: IpAddr, service: Authority<'_>) -> Result<()> 
             }
         }
     }
-    let status = order.poll_ready(&RetryPolicy::default()).await?;
+    let status = order.poll_ready(&RetryPolicy::new().backoff(1.5).timeout(Duration::from_secs(75))).await
+        .with_context(||format!("Проверка IP {ip} не завершена. Проверьте входящий TCP {port} на сервере и у провайдера"))?;
     drop(server);
     ensure!(status == OrderStatus::Ready, "ACME verification failed");
     let private = order.finalize().await?;
-    let chain = order.poll_certificate(&RetryPolicy::default()).await?;
+    let chain = order
+        .poll_certificate(&RetryPolicy::new().timeout(Duration::from_secs(45)))
+        .await
+        .context("Центр сертификации не вернул готовый сертификат")?;
     axum_server::tls_rustls::RustlsConfig::from_pem(
         chain.as_bytes().to_vec(),
         private.as_bytes().to_vec(),

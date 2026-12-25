@@ -4,7 +4,7 @@ use crate::{
     store::Store,
     util::{field, text},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
@@ -16,6 +16,7 @@ pub struct Node {
     pub broker: crate::broker::Client,
     pub services: crate::services::Inventory,
     pub logs: crate::logs::Logs,
+    exports: Arc<tokio::sync::Mutex<()>>,
     pub metrics: Metrics,
     pub jobs: Arc<Semaphore>,
     pub checks: Arc<Semaphore>,
@@ -30,6 +31,7 @@ impl Node {
             broker: crate::broker::Client(broker),
             services: Default::default(),
             logs: Default::default(),
+            exports: Default::default(),
             jobs: Arc::new(Semaphore::new(1)),
             checks: Arc::new(Semaphore::new(1)),
             tasks: Default::default(),
@@ -94,6 +96,7 @@ impl Node {
                 | "security"
                 | "security-summary"
                 | "logs"
+                | "service-log-export"
                 | "projects"
                 | "deployment-tasks"
                 | "git-rule"
@@ -106,6 +109,37 @@ impl Node {
         )
     }
     pub async fn call(&self, action: &str, data: Value) -> Result<Value> {
+        // Log downloads must never enter the idempotency table. Generic exports
+        // require controller rights on both sides of the agent connection.
+        if matches!(action, "log-export" | "service-log-export") {
+            let _slot = self
+                .exports
+                .try_lock()
+                .context("Уже формируется файл журнала. Дождитесь завершения")?;
+            let target = text(&data, "target")?;
+            if action == "service-log-export" {
+                ensure!(
+                    target.starts_with("docker:") || target.starts_with("systemd:"),
+                    "Выберите службу или контейнер"
+                );
+                self.service(target).await?;
+            } else {
+                ensure!(
+                    matches!(target, "server:journal" | "panel:arivo")
+                        || target.starts_with("build:"),
+                    "Выберите системный журнал или сборку"
+                );
+            }
+            let lines = serde_json::from_value(data["lines"].clone())
+                .context("Выберите количество строк")?;
+            return self
+                .broker
+                .run(crate::broker::Task::ExportLogs {
+                    target: target.into(),
+                    lines,
+                })
+                .await;
+        }
         if action == "git-push" {
             return self.forwarded_push(&data).await;
         }
@@ -153,7 +187,7 @@ impl Node {
         tokio::spawn(crate::trace::Trace::current().scope(async move {
             // Only persist validated identifiers, never request bodies, passwords or Git URLs.
             let target = match action.as_str() {
-                "domain-check" => crate::util::hostname(field(&data, "domain"))
+                "domain-check" | "retry-https" => crate::util::hostname(field(&data, "domain"))
                     .ok()
                     .map(str::to_owned),
                 "service-control" | "service-config" | "service-restart" | "bind-domains"
@@ -184,7 +218,9 @@ impl Node {
                             "detect" => "Определение способа запуска",
                             "cleanup-run" => "Очистка диска",
                             "bind-domains" => "Обновление адресов",
+                            "route-firewall" => "Проверка портов UFW",
                             "domain-check" => "Проверка HTTPS",
+                            "retry-https" => "Повторная настройка HTTPS",
                             "update" => "Обновление Arivo",
                             "save-storage" => "Настройка истории метрик",
                             "save-cleanup" => "Расписание очистки",
@@ -253,6 +289,49 @@ impl Node {
                     Ok(json!([]))
                 }
             }
+            "route-firewall" => {
+                let target = text(&data, "target")?;
+                let confirmation = data["confirmation"].as_str().map(str::to_owned);
+                let result = self
+                    .broker
+                    .run(crate::broker::Task::RouteFirewall {
+                        target: target.into(),
+                        confirmation,
+                    })
+                    .await?;
+                if result["applied"] == true {
+                    self.db
+                        .audit(
+                            "network",
+                            format!(
+                                "UFW · {target} · разрешены входящие TCP {} для {}",
+                                result["ports"],
+                                field(&result, "ip")
+                            ),
+                        )
+                        .await?;
+                }
+                Ok(result)
+            }
+            "retry-https" => {
+                let domain = crate::util::hostname(text(&data, "domain")?)?;
+                ensure!(
+                    data["confirm"] == true,
+                    "Подтвердите повторную настройку HTTPS"
+                );
+                let result = self
+                    .broker
+                    .run(crate::broker::Task::RetryHttps {
+                        domain: domain.into(),
+                    })
+                    .await?;
+                if result["ready"] == false {
+                    self.db
+                        .audit("network", format!("Повторно запрошен HTTPS · {domain}"))
+                        .await?;
+                }
+                Ok(result)
+            }
             "domain-check" => {
                 let domain = crate::util::hostname(text(&data, "domain")?)?;
                 if domain.ends_with(".test") {
@@ -262,7 +341,7 @@ impl Node {
                         })
                         .await
                 } else {
-                    crate::routes::diagnose(domain).await
+                    crate::routes::diagnose(domain, false).await
                 }
             }
             "verify-instance" => {

@@ -22,7 +22,6 @@ import {
   empty,
   bytes,
   stamp,
-  tabs,
   status,
   help,
 } from './components.js';
@@ -45,23 +44,13 @@ const channelHelp = {
   mail: 'Письма отправляются через SMTP с TLS на порту 465 или STARTTLS на 587.',
   webhook: 'Укажите HTTPS-адрес. Arivo отправит JSON с полями source, ts и message.',
 };
-const links = () =>
-  tabs(
-    'Интеграции',
-    [
-      ['integrations', 'Подключения'],
-      ['deliveries', 'Журнал доставки'],
-    ],
-    state.route,
-  );
 const pad = (v) => String(v).padStart(2, '0');
 let channels;
 export async function integrations(signal) {
   const res = await panel('channels', { node: state.node }, signal);
   channels = res.channels;
   return {
-    view: html`${links()}
-      <section>
+    view: html` <section>
         ${heading('Каналы', html`<small>Подключено · ${Object.keys(channels).length} из 4</small>`)}
         <div class="connectorgrid">
           ${Object.entries(names).map(([id, name]) => {
@@ -215,7 +204,7 @@ export async function deliveries(signal) {
     cancelled: 'Отменено',
   };
   return {
-    view: html`${links()}${card(
+    view: html`${card(
       'Последние отправки',
       items.length
         ? html`<div>
@@ -273,7 +262,7 @@ export async function alerts(signal) {
       </div>
     </section>`;
   return {
-    view: html`${heading(state.snapshot?.host.name || 'Узел', button('go', 'Интеграции', { id: 'integrations', symbol: 'integrations' }))}
+    view: html`${heading('Правила · ' + (state.snapshot?.host.name || 'Узел'))}
     ${form(
       'rules',
       html`<div class="split setup">

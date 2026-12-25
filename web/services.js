@@ -136,39 +136,41 @@ export async function services(signal) {
       refreshing = false;
     }
   }
-  const controls = segmented(
-    'Показывать',
-    'service-filter',
+  filter = ['selected', 'running', 'systemd', 'docker'].includes(state.id) ? state.id : 'all';
+  const controls = tabs(
+    'Сервисы',
     [
       ['all', 'Все'],
-      ['selected', 'С историей'],
+      ['systemd', 'Службы'],
+      ['docker', 'Контейнеры'],
+      ['selected', 'Мониторинг'],
       ['running', 'Активные'],
-      ['systemd', 'systemd'],
-      ['docker', 'Docker'],
     ],
     filter,
+    'service-filter',
   );
-  const view = html`<section>
-    ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Пока вы смотрите список, панель показывает доступные счётчики всех запущенных служб. История сохраняется только для выбранных служб и проектов Arivo.')}
-    <div class="spread wrap mb">
-      ${controls}<input
-        type="search"
-        class="search"
-        aria-label="Поиск сервиса"
-        placeholder="Поиск сервиса"
-        id="service-query"
-        value="${query}"
-      />
-    </div>
-    <div id="inventory-warning" class="offline mb" ${inventory.warning ? '' : 'hidden'}>
-      ${inventory.warning}
-    </div>
-    <small class="service-info"
-      >Текущая нагрузка отображается автоматически. Значок ${icon('monitor', 15)} отмечает службы с
-      записью истории.</small
-    >
-    <div class="card svcTable" id="service-rows"></div>
-  </section>`;
+  const view = html`<div class="section-links">${controls}</div>
+    <section>
+      ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Пока вы смотрите список, панель показывает доступные счётчики всех запущенных служб. История сохраняется только для выбранных служб и проектов Arivo.')}
+      <div class="spread wrap mb">
+        <input
+          type="search"
+          class="search"
+          aria-label="Поиск сервиса"
+          placeholder="Поиск сервиса"
+          id="service-query"
+          value="${query}"
+        />
+      </div>
+      <div id="inventory-warning" class="offline mb" ${inventory.warning ? '' : 'hidden'}>
+        ${inventory.warning}
+      </div>
+      <small class="service-info"
+        >Текущая нагрузка отображается автоматически. Значок ${icon('monitor', 15)} отмечает службы
+        с записью истории.</small
+      >
+      <div class="card svcTable" id="service-rows"></div>
+    </section>`;
   return {
     view,
     mount() {
@@ -189,14 +191,7 @@ on('sync-services', async () => {
   await call('services', { refresh: true });
   refresh();
 });
-on('service-filter', (id, el) => {
-  filter = id;
-  for (const b of el.parentNode.children) {
-    b.classList.toggle('on', b === el);
-    b.setAttribute('aria-pressed', String(b === el));
-  }
-  renderList();
-});
+on('service-filter', (id) => go('services', id === 'all' ? '' : id));
 on('service-menu', async (id, el) => {
   const s = found(id);
   const open = await openManaged(s);
@@ -207,6 +202,7 @@ on('service-menu', async (id, el) => {
       <div class="spread"><small>${s.kind} · ${s.state}</small>${status(s.running)}</div>
       ${open} ${button('service-view', 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
+      ${button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control })}
       ${settingsButton(s, 'Настройки сервиса')}
       ${inventory.control && !isObserver() ? controlButtons(s) : ''}
       ${s.restart && !s.manage && !isObserver() ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
@@ -372,7 +368,7 @@ export async function security(signal) {
     );
   }
   return {
-    view: html`${heading('Входы и действия', html`<div class="actions">${button('go', 'Логи сервера', { id: 'journal', symbol: 'list' })}${iconButton('retry', 'Обновить', 'rotate')}</div>`, 'Указан адрес подключения к панели. Через туннель или прокси он может быть локальным. Записи SSH и межсетевого экрана поступают из системного журнала за последние сутки.')}
+    view: html`${heading('Входы и действия', iconButton('retry', 'Обновить', 'rotate'), 'Указан адрес подключения к панели. Через туннель или прокси он может быть локальным. Записи SSH и межсетевого экрана поступают из системного журнала за последние сутки.')}
       ${info ? html`<small>За 24 ч в панели · успешных входов ${info.accepted} · отклонено ${info.denied}</small>` : ''}
       ${!sources ? html`<div class="offline">Системный журнал недоступен. Показаны события панели.</div>` : ''}
       <section class="card pad col">

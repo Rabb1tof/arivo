@@ -16,6 +16,8 @@ use tokio::{
     process::Command,
 };
 
+#[path = "download.rs"]
+pub(crate) mod download;
 pub const MAX_PACKET: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -24,6 +26,13 @@ pub enum Task {
     SystemUnits,
     Routes,
     RefreshRoutes,
+    RetryHttps {
+        domain: String,
+    },
+    GatewayPeer {
+        source: u16,
+        destination: u16,
+    },
     PrivateAccess {
         enabled: bool,
         host: Option<std::net::Ipv4Addr>,
@@ -98,6 +107,14 @@ pub enum Task {
     Restart {
         target: String,
     },
+    RouteFirewall {
+        target: String,
+        confirmation: Option<String>,
+    },
+    ExportLogs {
+        target: String,
+        lines: u32,
+    },
     Logs {
         target: String,
     },
@@ -161,7 +178,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
     if let Task::Logs { target } = task {
-        match log_source(&target) {
+        match log_source(&target, None) {
             Ok(mut command) => {
                 let mut child = spawn_capture(&mut command)?;
                 write_packet(socket, b"{\"data\":true}").await?;
@@ -260,36 +277,46 @@ pub(crate) fn restart_target(target: &str) -> Result<(&str, &str)> {
     }
     Ok((kind, id))
 }
-fn log_source(target: &str) -> Result<Command> {
-    if target == "server:journal" {
+fn log_source(target: &str, snapshot: Option<u32>) -> Result<Command> {
+    let lines = snapshot.unwrap_or(100).to_string();
+    let mut cmd = if matches!(target, "server:journal" | "panel:arivo") {
         let mut c = program("/usr/bin/journalctl");
-        c.args([
-            "--no-pager",
-            "--output=short-iso",
-            "--lines=100",
-            "--follow",
-            "--boot",
-        ]);
-        return Ok(c);
-    }
-    let (kind, id) = unit(target)?;
-    if kind == "systemd" {
+        c.args(["--no-pager", "--output=short-iso", "--lines", &lines]);
+        if target == "server:journal" {
+            c.arg("--boot");
+        } else {
+            // The Docker unit runs attached, so systemd also owns the panel's
+            // stdout/stderr across container restarts. Include certificate errors.
+            c.args(["-u", "arivo.service", "-u", "arivo-cert.service"]);
+        }
+        c
+    } else {
+        let (kind, id) = unit(target)?;
+        if kind == "docker" {
+            let mut c = program("/usr/bin/docker");
+            c.args(["logs", "--tail", &lines, "--timestamps"]);
+            if snapshot.is_none() {
+                c.arg("--follow");
+            }
+            c.arg(id);
+            return Ok(c);
+        }
         ensure!(!id.starts_with("arivo-broker@"), "Источник недоступен");
         let mut c = program("/usr/bin/journalctl");
         c.args([
             "--no-pager",
             "--output=short-iso",
-            "--lines=100",
-            "--follow",
+            "--lines",
+            &lines,
             "--unit",
             id,
         ]);
-        Ok(c)
-    } else {
-        let mut c = program("/usr/bin/docker");
-        c.args(["logs", "--tail", "100", "--timestamps", "--follow", id]);
-        Ok(c)
+        c
+    };
+    if snapshot.is_none() {
+        cmd.arg("--follow");
     }
+    Ok(cmd)
 }
 fn spawn_capture(cmd: &mut Command) -> Result<tokio::process::Child> {
     Ok(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?)
@@ -333,7 +360,16 @@ async fn inventory(root: &Path) -> Result<Value> {
 }
 async fn execute(task: Task, root: &Path) -> Result<Value> {
     match task {
+        Task::RouteFirewall {
+            target,
+            confirmation,
+        } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
+        Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
+        Task::GatewayPeer {
+            source,
+            destination,
+        } => Ok(json!(crate::peer::gateway_peer(source, destination))),
         Task::SystemUnits => crate::services::host_units().await,
         Task::Cleanup { rules, confirm } => crate::cleanup::execute(root, rules, confirm).await,
         Task::Update { action, expected } => crate::update::broker(action, expected).await,
@@ -345,6 +381,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::panel(root, &active, &pending, redirect_aliases).await,
         Task::CheckLocalDomain { domain } => crate::routes::diagnose_local(root, &domain).await,
         Task::Routes => crate::routes::routes(root),
+        Task::RetryHttps { domain } => crate::routes::retry_https(root, &domain).await,
         Task::RefreshRoutes => crate::routes::refresh(root).await,
         Task::Bind {
             id,

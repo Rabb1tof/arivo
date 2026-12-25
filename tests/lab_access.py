@@ -11,14 +11,15 @@ from lab_lan import endpoint, Client
 CA = "/var/lib/arivo-caddy/.local/share/caddy/pki/authorities/local/root.crt"
 
 
-def request(host, path, body=None, token=None, expected=200):
+def request(host, path, body=None, token=None, expected=200, source=None, forwarded=None):
     port = int(os.environ.get("TEST_HTTPS", "443"))
     # Always use the actual name for SNI, Host, and Origin. No global DNS override.
     for attempt in range(25):
         try:
             ctx = ssl.create_default_context(cadata=root("cat", CA))
             client = HTTPSConnection(host, timeout=10, context=ctx)
-            client.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5),
+            client.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5,
+                                           source_address=(source, 0) if source else None),
                                           server_hostname=host)
             break
         except (ssl.SSLError, ConnectionRefusedError):
@@ -27,6 +28,8 @@ def request(host, path, body=None, token=None, expected=200):
             time.sleep(.2)
     try:
         headers = {"Content-Type": "application/json", "Origin": "https://" + host, "X-Arivo": "1"}
+        if forwarded:
+            headers.update(forwarded)
         if token:
             headers["Authorization"] = "Bearer " + token
         if body is None:
@@ -57,6 +60,23 @@ def attach(p, host):
     return token
 
 
+def check_audit_ip(p, host):
+    """Two clients through Caddy, plus a local caller pretending to be Caddy."""
+    headers = {"Host": host, "Origin": "https://" + host,
+               "X-Forwarded-Host": host, "X-Forwarded-Proto": "https",
+               "X-Forwarded-For": "203.0.113.99", "X-Arivo": "1", "Content-Type": "application/json"}
+    for i, peer in enumerate(("127.0.0.2", "127.0.0.3", "127.0.0.1")):
+        name = "probe-client-" + str(i)
+        if i < 2:
+            request(host, "auth/login", {"name": name, "password": "invalid-test-value"},
+                    expected=400, source=peer, forwarded=headers)
+        else:
+            p.send("auth/login", {"name": name, "password": "invalid-test-value"}, 400, **headers)
+        entry = next(row for row in p.node("events") if row.get("login") == name)
+        assert entry["ip"] == peer, (peer, entry.get("ip"))
+    print("ok  caddy_audit_uses_actual_peer_rejects_spoofing_and_local_header_injection")
+
+
 def main():
     p = connect()
     first, second = "admin.arivo.test", "panel.arivo.test"
@@ -66,6 +86,7 @@ def main():
     one = attach(p, first)
     assert request(first, "panel/access", {}, one)["domain"] == first
     print("ok  domain_change_requires_verified_origin")
+    check_audit_ip(p, first)
     two = attach(p, second)
     request(second, "panel/access", {}, one, 401)
     request(first, "panel/access", {}, two, 401)

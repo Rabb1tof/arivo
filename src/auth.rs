@@ -19,6 +19,9 @@ use tokio::{
 use totp_rs::{Algorithm, TOTP};
 use webauthn_rs::prelude::*;
 
+#[path = "account.rs"]
+mod account;
+
 const SESSION_SECS: i64 = 12 * 3600;
 const INVALID: &str = "Проверьте данные для входа";
 #[derive(Serialize, Deserialize)]
@@ -34,6 +37,10 @@ struct Owner {
 }
 #[derive(Serialize, Deserialize)]
 struct SavedKey {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    created: i64,
     origin: String,
     key: Passkey,
 }
@@ -59,6 +66,9 @@ struct Challenge {
     auth: PasskeyAuthentication,
 }
 struct Session {
+    change: Option<account::Change>,
+    proof: Option<account::Proof>,
+    pair_until: i64,
     expires: i64,
     origin: String,
     owner: String,
@@ -90,7 +100,7 @@ struct State {
     sessions: HashMap<String, Session>,
     enrollment: Option<Enroll>,
     challenges: HashMap<String, Challenge>,
-    key_add: HashMap<String, (i64, PasskeyRegistration)>,
+    change_failures: std::collections::VecDeque<i64>,
     attempts: std::collections::VecDeque<i64>,
     handoff: Option<(String, String, i64)>,
 }
@@ -98,7 +108,7 @@ impl State {
     fn prune(&mut self, ts: i64) {
         self.sessions.retain(|_, s| s.expires > ts);
         self.challenges.retain(|_, s| s.expires > ts);
-        self.key_add.retain(|_, s| s.0 > ts);
+        self.change_failures.retain(|&t| t > ts - 60);
         if self.enrollment.as_ref().is_some_and(|s| s.expires <= ts) {
             self.enrollment = None;
         }
@@ -110,7 +120,7 @@ impl State {
         }
         self.sessions.clear();
         self.challenges.clear();
-        self.key_add.clear();
+        self.change_failures.clear();
         self.handoff = None;
     }
 }
@@ -353,7 +363,7 @@ impl Auth {
         data: &Value,
         grant: Option<Grant>,
     ) -> Result<Value> {
-        if !action.starts_with("key-add") {
+        if !action.starts_with("account") {
             Trace::user(field(data, "name"));
             Trace::method(match action {
                 "login" if data.get("otp").is_some() => "Пароль и 2FA",
@@ -368,9 +378,9 @@ impl Auth {
             .gate
             .try_acquire()
             .context("Попробуйте ещё раз через несколько секунд")?;
-        if action.starts_with("key-add") {
+        if action.starts_with("account") {
             let g = grant.context(INVALID)?;
-            return self.add_key(action, origin, data, g).await;
+            return self.account(action, origin, data, &g).await;
         }
         {
             let mut s = self.inner.lock().await;
@@ -433,23 +443,20 @@ impl Auth {
                     .run(move |c| {
                         let tx =
                             c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                        let a = get::<Activation>(&tx, "activation")?
-                            .context("Код истёк. Запросите новый через SSH")?;
-                        ensure!(a.expires > now() && secure_eq(&a.hash, &hash), INVALID);
+                        let hint=if get::<Owner>(&tx,"owner")?.is_some(){
+                            "Код восстановления неверен или истёк. Получите новый через SSH командой sudo arivo setup-code --recover."
+                        }else{
+                            "Код неверен, заменён или истёк. Выполните на сервере sudo arivo setup-code и введите последний код."
+                        };
+                        let a = get::<Activation>(&tx, "activation")?.context(hint)?;
+                        ensure!(a.expires > now() && secure_eq(&a.hash, &hash), hint);
                         tx.execute("DELETE FROM kv WHERE k='activation'", [])?;
                         tx.commit()?;
                         Ok(a.recover)
                     })
                     .await?;
                 let id = owner.as_ref().map_or_else(Uuid::new_v4, |o| o.id);
-                let mut bytes = [0u8; 20];
-                OsRng.fill_bytes(&mut bytes);
-                let secret = BASE32_NOPAD.encode(&bytes);
-                let uri = totp(&secret, &name)?.get_url();
-                let qr = qrcode::QrCode::new(uri.as_bytes())?
-                    .render::<qrcode::render::svg::Color>()
-                    .min_dimensions(188, 188)
-                    .build();
+                let (secret, qr) = account::factor(&name)?;
                 let ticket = random_token(32);
                 let registration = web(origin)
                     .ok()
@@ -458,7 +465,7 @@ impl Auth {
                     Some((ccr, s)) => (Some(ccr), Some(s)),
                     None => (None, None),
                 };
-                let result = json!({"ticket":ticket,"secret":secret,"qr":STANDARD.encode(qr),"options":options});
+                let result = json!({"ticket":ticket,"secret":secret,"qr":qr,"options":options});
                 self.inner.lock().await.enrollment = Some(Enroll {
                     ticket: digest(&ticket),
                     expires: now() + 600,
@@ -501,6 +508,8 @@ impl Auth {
                         e.registration.as_ref().context(INVALID)?,
                     )?;
                     new.keys.push(SavedKey {
+                        created: now(),
+                        name: String::new(),
                         origin: origin.into(),
                         key: passkey,
                     })
@@ -634,6 +643,9 @@ impl Auth {
         state.sessions.insert(
             digest(&token),
             Session {
+                change: None,
+                proof: None,
+                pair_until: if action == "handoff" { now() + 120 } else { 0 },
                 expires: now() + SESSION_SECS,
                 owner: owner.name.clone(),
                 cookie_hash: None,
@@ -650,32 +662,6 @@ impl Auth {
             )
             .await?;
         Ok(json!({"token":token,"owner":owner.name,"expires":now()+SESSION_SECS}))
-    }
-    async fn add_key(&self, action: &str, origin: &str, data: &Value, g: Grant) -> Result<Value> {
-        let mut o = self.db.load::<Owner>("owner").await?.context(INVALID)?;
-        ensure!(o.keys.len() < 10, "Достигнут лимит ключей");
-        let w = web(origin)?;
-        let mut s = self.inner.lock().await;
-        ensure!(s.sessions.contains_key(&g.key), INVALID);
-        if action == "key-add-start" {
-            let ids = o.keys.iter().map(|k| k.key.cred_id().clone()).collect();
-            let (options, reg) = w.start_passkey_registration(o.id, &o.name, &o.name, Some(ids))?;
-            s.key_add.insert(g.key, (now() + 120, reg));
-            return Ok(json!({"options":options}));
-        }
-        let (expires, reg) = s.key_add.remove(&g.key).context(INVALID)?;
-        ensure!(expires > now(), INVALID);
-        let k = w.finish_passkey_registration(
-            &serde_json::from_value(data["credential"].clone())?,
-            &reg,
-        )?;
-        o.keys.push(SavedKey {
-            origin: origin.into(),
-            key: k,
-        });
-        self.db.save("owner", &o).await?;
-        self.db.audit("security", "Добавлен ключ доступа").await?;
-        Ok(json!({"ok":true}))
     }
 }
 
@@ -736,6 +722,9 @@ mod tests {
             state.sessions.insert(
                 key,
                 Session {
+                    change: None,
+                    proof: None,
+                    pair_until: 0,
                     origin: URL.into(),
                     owner: "owner".into(),
                     cookie_hash: None,

@@ -223,6 +223,9 @@ class AccessTests(unittest.TestCase):
         self.panel.send("panel/access-stage", {"domain": "bad host"}, 400)
         self.panel.send("panel/access-stage", {"domain": "panel.example.org"}, 400)
         self.panel.send("panel/access-confirm", {}, 400)
+        self.panel.send("panel/access-check", {"domain":"not-staged.example.org"}, 400)
+        self.panel.send("panel/access-ip", {"enabled":True}, 400)
+        self.panel.node("retry-https", operation(domain="example.org"), expected=400)
         self.panel.send("panel/access-mode", {"mode": "private"}, 400)
         self.assertEqual(self.panel.send("panel/access")["mode"], "local")
 
@@ -271,6 +274,84 @@ class AccessTests(unittest.TestCase):
 
 
 class LoginMethods(unittest.TestCase):
+    def test_owner_changes_require_current_proof_and_revoke_other_sessions(self):
+        with serve() as (owner, code, _):
+            outsider = Panel(owner.base)
+            for verb in ("account", "account-verify", "account-challenge", "account-save"):
+                outsider.send("auth/" + verb, {}, 401)
+            setup = owner.send("auth/begin", {"name": "admin", "code": code})
+            old, new = uuid.uuid4().hex, uuid.uuid4().hex
+            owner.token = owner.send("auth/activate", {"method": "password",
+                                     "ticket": setup["ticket"], "password": old})["token"]
+            outsider.token = outsider.send("auth/login", {"name": "admin", "password": old})["token"]
+            self.assertTrue(owner.send("auth/account")["password"])
+            proof = {"intent": "password", "password": old}
+            owner.send("auth/account-verify", {"intent": "password", "handoff": True}, 400)
+            owner.send("auth/account-verify", {"intent": "key-add", "password": old}, 400)
+            owner.send("auth/account-challenge", {"intent": "password"}, 400)
+            draft = owner.send("auth/account-verify", proof)
+            payload = {"new_password": new, "repeat": new, "ticket": draft["ticket"]}
+            outsider.send("auth/account-save", payload, 400)
+            owner.send("auth/account-save", payload | {"repeat": old}, 400)
+            owner.send("auth/account-save", payload | {"new_password": "x", "repeat": "x"}, 400)
+            self.assertTrue(owner.send("auth/account-save", payload)["ok"])
+            owner.send("auth/account-save", payload, 400)
+            self.assertTrue(owner.node("overview")["ts"])
+            outsider.node("overview", expected=401)
+            outsider.token = None
+            outsider.send("auth/login", {"name": "admin", "password": old}, 400)
+            outsider.token = outsider.send("auth/login", {"name": "admin", "password": new})["token"]
+            self.assertTrue(outsider.send("auth/account")["password"])
+            audit = json.dumps(owner.node("security"), ensure_ascii=False)
+            self.assertIn("Пароль владельца изменён", audit)
+            for sensitive in (new, old, draft["ticket"]):
+                self.assertNotIn(sensitive, audit)
+
+    def test_enable_and_disable_totp_verifies_both_old_and_new_factors(self):
+        with serve() as (owner, code, _):
+            password = uuid.uuid4().hex
+            setup = owner.send("auth/begin", {"name": "admin", "code": code})
+            owner.token = owner.send("auth/activate", {"ticket": setup["ticket"],
+                                     "method": "password", "password": password})["token"]
+            proposal = owner.send("auth/account-verify", {"intent": "totp-on", "password": password})
+            self.assertTrue(proposal["qr"])
+            self.assertFalse(owner.send("auth/account")["totp"])
+            ticket = {"ticket": proposal["ticket"]}
+            owner.send("auth/account-save", ticket | {"otp": "bad"}, 400)
+            secret = proposal["secret"]
+            if time.time() % 30 > 28:
+                time.sleep(2)
+            used = code_for(secret, -1)
+            owner.send("auth/account-save", ticket | {"otp": used})
+            self.assertTrue(owner.send("auth/account")["totp"])
+            self.assertNotIn(secret, json.dumps(owner.send("auth/account")))
+            Panel(owner.base).send("auth/login", {"name": "admin", "password": password}, 400)
+            proof = {"intent": "totp-off", "password": password}
+            owner.send("auth/account-verify", proof, 400)
+            owner.send("auth/account-verify", proof | {"otp": used}, 400)
+            current = owner.send("auth/account-verify", proof | {"otp": code_for(secret)})
+            ticket = {"ticket": current["ticket"]}
+            owner.send("auth/account-save", ticket, 400)
+            owner.send("auth/account-save", ticket | {"confirm": True})
+            self.assertFalse(owner.send("auth/account")["totp"])
+            self.assertIn("token", Panel(owner.base).send("auth/login", {"name": "admin", "password": password}))
+            self.assertNotIn(secret, json.dumps(owner.node("security")))
+
+    def test_upgrade_fingerprint_and_cache_policy_match_the_binary(self):
+        with serve() as (owner, _, _):
+            with request.urlopen(request.Request(owner.base + "/healthz", method="HEAD")) as probe:
+                version = probe.getheader("X-Arivo-Version")
+                self.assertIsNone(probe.getheader("X-Arivo-Instance"))
+            with request.urlopen(request.Request(owner.base + "/healthz", method="HEAD",
+                                 headers={"X-Arivo-Probe":"1"})) as probe:
+                self.assertTrue(uuid.UUID(probe.getheader("X-Arivo-Instance")))
+                self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+            with raw(owner, "/api/v1/auth/status", b"{}", {"Origin": owner.base}) as resp:
+                self.assertEqual(resp.getheader("X-Arivo-Version"), version)
+            with request.urlopen(owner.base + "/") as page:
+                self.assertIn(f'name="arivo-release" content="{version}"', page.read().decode())
+                self.assertRegex(page.getheader("Cache-Control"), "no-(cache|store)")
+
     def test_stale_browser_must_refresh_before_consuming_totp(self):
         with serve() as (panel, code, _):
             password, secret = panel.enroll(code)

@@ -1,0 +1,131 @@
+#new-version:not([hidden]) {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 110;
+  display: grid;
+  gap: 12px;
+  width: min(470px, calc(100% - 28px));
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--cta);
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 12px 44px #0005;
+}
+#new-version span {
+  color: var(--soft);
+  line-height: 1.55;
+}
+.section-links {
+  min-width: 0;
+}
+.section-links .switchView {
+  flex-wrap: wrap;
+  row-gap: 12px;
+}
+.account-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+.account-settings .card,
+.account-settings .col,
+.auth-row .grow {
+  min-width: 0;
+}
+.account-settings .card p,
+.auth-hint {
+  line-height: 1.55;
+  color: var(--soft);
+  margin: 0;
+}
+.account-settings .auth-row {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  flex-wrap: wrap;
+  padding: 16px 0;
+}
+.auth-row:first-child {
+  padding-top: 0;
+}
+.auth-row:last-child {
+  padding-bottom: 0;
+}
+.auth-row + .auth-row {
+  border-top: 1px solid var(--line);
+}
+.auth-row strong {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.auth-row strong svg {
+  color: var(--cta);
+  flex: none;
+}
+.auth-row .grow {
+  flex: 1 1 200px;
+}
+.auth-row small {
+  display: block;
+  color: var(--muted);
+  margin-top: 5px;
+}
+.auth-hint {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+}
+.auth-code {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  display: block;
+  font-size: 0.95em;
+  word-break: break-all;
+  user-select: all;
+}
+.factor-qr {
+  max-width: 100%;
+  height: auto;
+  align-self: center;
+  justify-self: center;
+  display: block;
+  margin: auto;
+  background: white;
+  border-radius: 8px;
+}
+.settings-single {
+  max-width: 860px;
+  width: 100%;
+}
+.target-names:empty,
+.target-zones:empty {
+  display: none;
+}
+@media (max-width: 1050px) {
+  .account-settings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 680px) {
+  .section-links .switchView {
+    column-gap: 18px;
+    row-gap: 8px;
+    overflow: visible;
+  }
+  .section-links .switchView button {
+    padding-bottom: 7px;
+    white-space: normal;
+  }
+  .auth-row .btn {
+    max-width: 100%;
+  }
+}

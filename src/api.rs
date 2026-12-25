@@ -170,10 +170,19 @@ async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response 
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let api = req.uri().path().starts_with("/api/");
+    let req_version_probe = req.uri().path() == "/healthz";
+    let identify = req_version_probe
+        && req.method() == axum::http::Method::HEAD
+        && req.headers().get("x-arivo-probe").is_some_and(|v| v == "1");
+    let connection = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<crate::peer::Connection>>();
     let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .map(|e| e.0.ip());
+        .map(|e| e.0.ip())
+        .or_else(|| connection.map(|c| c.0.socket.ip()));
+    let connection = connection.cloned();
     let Some(host) = normalize_host(&mut req) else {
         return error(StatusCode::FORBIDDEN, "Неверный адрес запроса");
     };
@@ -204,7 +213,21 @@ async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response 
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let trace = crate::trace::Trace::from_peer(peer, agent);
+    let audit_ip = if api
+        && let Some(connection) = connection
+        && let Some(port) = s.access.local_port
+        && s.access.panel_domain(&host)
+    {
+        Some(
+            connection
+                .0
+                .client_ip(req.headers(), &host, port, &s.node.broker)
+                .await,
+        )
+    } else {
+        peer
+    };
+    let trace = crate::trace::Trace::from_peer(audit_ip, agent);
     let mut res = trace.scope(next.run(req)).await;
     let h = res.headers_mut();
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
@@ -215,7 +238,17 @@ async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response 
         "same-origin".parse().unwrap(),
     );
     h.insert("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
-    if api {
+    if api || req_version_probe {
+        if identify {
+            h.insert(
+                "x-arivo-instance",
+                header::HeaderValue::from_str(&crate::routes::PROBE).unwrap(),
+            );
+        }
+        h.insert(
+            "x-arivo-version",
+            header::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+        );
         h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     }
     res
@@ -336,6 +369,9 @@ async fn auth_handler(
             "Вкладка открыта до обновления Arivo. Нажмите Ctrl+F5 и войдите снова. Одноразовый код не использован.",
         );
     }
+    if action.starts_with("account") && g.is_none() {
+        return unauthorized();
+    }
     if action == "logout" {
         let Some(g) = g else { return unauthorized() };
         s.auth.logout(&g, data["all"] == true).await;
@@ -423,12 +459,21 @@ async fn panel(
 async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result<Value> {
     let db = &s.node.db;
     match action {
+        "access-check" => {
+            let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;
+            ensure!(
+                !domain.ends_with(".test") && s.access.panel_domain(domain),
+                "Проверьте домен панели"
+            );
+            crate::routes::diagnose(domain, true).await
+        }
         "access-lan" => {
             s.access
                 .change_lan(&s.node, &s.auth, grant, &data, routes(s.clone()))
                 .await
         }
-        "access" | "access-stage" | "access-confirm" | "access-mode" | "access-domain" => {
+        "access" | "access-stage" | "access-confirm" | "access-mode" | "access-domain"
+        | "access-ip" => {
             s.access
                 .change(&s.node, &s.auth, grant, action, &data)
                 .await
@@ -555,7 +600,9 @@ async fn logs(
         }
     }
     let source = if node == "local" {
-        if target != "server:journal" && s.node.service(&target).await.is_err() {
+        if !matches!(target.as_str(), "server:journal" | "panel:arivo")
+            && s.node.service(&target).await.is_err()
+        {
             return error(StatusCode::NOT_FOUND, "Источник недоступен");
         }
         s.node

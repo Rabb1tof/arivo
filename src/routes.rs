@@ -15,6 +15,9 @@ use std::{
     path::Path,
 };
 
+#[path = "firewall.rs"]
+pub(crate) mod firewall;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Route {
     pub host: String,
@@ -85,6 +88,7 @@ pub async fn panel(
     }
     apply(root, &all).await?;
     write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
+    firewall::prune(Path::new("/etc/arivo"), &all).await;
     Ok(json!({"external":occupied}))
 }
 fn list(root: &Path) -> Result<BTreeMap<String, Route>> {
@@ -564,7 +568,9 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
         );
     }
     apply(root, &all).await?;
-    write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)
+    write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
+    firewall::prune(Path::new("/etc/arivo"), &all).await;
+    Ok(())
 }
 
 /// Docker IPs are leases. Reconcile all affected sites in a single Caddy
@@ -669,7 +675,84 @@ pub async fn diagnose_local(root: &Path, domain: &str) -> Result<Value> {
     Ok(json!({"local":true,"addresses":[],"http_status":code,"tls":true}))
 }
 
-pub async fn diagnose(domain: &str) -> Result<Value> {
+// A public, process-local marker for HEAD /healthz. A valid certificate and
+// even a 200 response could be served by an old panel on an unrelated VPS.
+pub(crate) static PROBE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+/// Reprovision Caddy after DNS or firewall propagation. A successful reload
+/// only queues issuance. Never claim that a certificate has been issued here.
+pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
+    hostname(domain)?;
+    let _guard = crate::runtime::lock(root)?;
+    let all = list(root)?;
+    ensure!(
+        !domain.ends_with(".test")
+            && all
+                .get(domain)
+                .is_some_and(|r| r.enabled && !r.external && !r.host.starts_with(':'))
+            && owned_unit()
+            && Path::new("/run/arivo-caddy/admin.sock").exists()
+            && listener_ports()? == (80, 443),
+        "Повтор доступен для активного публичного домена в Caddy этой панели"
+    );
+    let ip = crate::install::local_ip()
+        .filter(|ip| crate::install::candidate(*ip))
+        .context("Проверьте DNS и доступ к серверу за шлюзом вручную")?;
+    let records = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((domain, 443)),
+    )
+    .await
+    .context("Истекло время проверки DNS")?
+    .context("Нет ответа DNS")?
+    .map(|s| s.ip())
+    .collect::<std::collections::BTreeSet<_>>();
+    ensure!(
+        records.len() == 1 && records.contains(&ip),
+        "Для повтора укажите адрес этого сервера {ip} в DNS. Проверьте A, AAAA и настройки внешнего прокси"
+    );
+    // Contact only the local listener, with the original SNI and normal trust.
+    let validated = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(domain, SocketAddr::from((Ipv4Addr::LOCALHOST, 443)))
+        .build()?
+        .head(format!("https://{domain}/"))
+        .send()
+        .await;
+    if validated.is_ok() {
+        return Ok(json!({"ready":true}));
+    }
+    let marker = root.join("last-https-retry");
+    if let Ok(then) = fs::read_to_string(&marker) {
+        ensure!(
+            crate::now().saturating_sub(then.trim().parse::<i64>()?) >= 300,
+            "Повтор уже запрошен. Подождите 5 минут между запросами на этом сервере"
+        );
+    }
+    write_atomic(&marker, crate::now().to_string(), 0o600)?;
+    output(
+        program(PROXY).args([
+            "reload",
+            "--address",
+            "unix//run/arivo-caddy/admin.sock",
+            "--config",
+            FILE,
+            "--adapter",
+            "caddyfile",
+            "--force",
+        ]),
+        25,
+        8192,
+    )
+    .await
+    .context("Caddy не применил маршруты. Проверьте логи службы arivo-caddy")?;
+    Ok(json!({"ready":false}))
+}
+
+pub async fn diagnose(domain: &str, panel: bool) -> Result<Value> {
     hostname(domain)?;
     let resolved = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -691,18 +774,42 @@ pub async fn diagnose(domain: &str) -> Result<Value> {
         .redirect(reqwest::redirect::Policy::none())
         .resolve(domain, SocketAddr::new(*target, 443))
         .build()?;
-    let code = client
-        .head(format!("https://{domain}/"))
+    let path = if panel { "healthz" } else { "" };
+    let response = client
+        .head(format!("https://{domain}/{path}"))
+        .header("x-arivo-probe", "1")
         .send()
         .await
-        .context("HTTPS недоступен. Проверьте сертификат и порт 443")?
-        .status()
-        .as_u16();
+        .with_context(|| {
+            format!(
+                "DNS → {target}. HTTPS пока недоступен. Проверьте A, AAAA, сертификат и TCP 443"
+            )
+        })?;
+    let code = response.status().as_u16();
+    if panel {
+        verify_probe(
+            *target,
+            code,
+            response
+                .headers()
+                .get("x-arivo-instance")
+                .and_then(|v| v.to_str().ok()),
+        )?;
+    }
     ensure!(
         code < 500,
         "Сертификат действует, но приложение вернуло ошибку. Проверьте порт и логи приложения"
     );
-    Ok(json!({"addresses":addresses,"http_status":code,"tls":true}))
+    Ok(
+        json!({"addresses":addresses,"connected":target,"http_status":code,"tls":true,"panel":panel}),
+    )
+}
+fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> Result<()> {
+    ensure!(
+        status == 200 && marker == Some(PROBE.as_str()),
+        "DNS → {target} · HTTP {status}. Ответила другая служба. Проверьте A, AAAA и маршрут прокси. Не вводите код на чужой странице"
+    );
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -762,7 +869,7 @@ mod tests {
             "a:443.test",
             "a.test\n}",
         ] {
-            assert!(diagnose(name).await.is_err(), "{name}");
+            assert!(diagnose(name, false).await.is_err(), "{name}");
             assert!(diagnose_local(dir.path(), name).await.is_err(), "{name}");
         }
         assert!(
@@ -773,6 +880,14 @@ mod tests {
                 .contains("не подключён")
         );
         assert!(diagnose_local(dir.path(), "example.org").await.is_err());
+        for name in ["example.org", "demo.test", "../other"] {
+            assert!(retry_https(dir.path(), name).await.is_err());
+        }
+        let ip = "192.0.2.3".parse()?;
+        assert!(verify_probe(ip, 404, None).is_err());
+        assert!(verify_probe(ip, 200, Some("another-panel")).is_err());
+        assert!(verify_probe(ip, 301, Some(&PROBE)).is_err());
+        verify_probe(ip, 200, Some(&PROBE))?;
         Ok(())
     }
 

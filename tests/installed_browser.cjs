@@ -33,6 +33,18 @@ async function run() {
   const nav = async (id) => {
     await by('#side [data-rail][data-id="' + id + '"]').click();
   };
+  async function saveLogs(pattern, expected) {
+    await by('#save-logs').click();
+    const form = by('[data-form=download-logs]');
+    await form.locator('[name=lines]').selectOption('500');
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      form.locator('button[type=submit]').click(),
+    ]);
+    assert.match(download.suggestedFilename(), pattern);
+    const text = fs.readFileSync(await download.path(), 'utf8');
+    assert.ok(expected.test(text), 'The exported log did not contain the expected test marker');
+  }
   async function save(instance) {
     await by('#deploy-form button[type=submit]').click();
     await Promise.race([
@@ -63,6 +75,7 @@ async function run() {
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
     await nav('settings');
+    await act('go', 'addresses').click();
     await act('lan-toggle', 'on').click();
     await page.keyboard.press('Escape');
     await act('lan-toggle', 'on').click();
@@ -323,9 +336,14 @@ async function run() {
     await by('#live').filter({ hasText: 'Пауза' }).waitFor();
     await by('#log-search').fill('absent-' + project);
     await page.waitForFunction(() => !document.querySelector('#log-window .line'));
+    await saveLogs(/server-journal-.*\.log$/, /\S/);
     await by('#log-search').clear();
     await by('#log-window .line').first().waitFor();
     console.log('ok  browser_server_journal_without_selected_unit');
+    await act('go', 'panel-logs').click();
+    await by('#view').filter({ hasText: 'Панель Arivo' }).waitFor();
+    await saveLogs(/panel-arivo-.*\.log$/, /arivo/i);
+    console.log('ok  browser_export_panel_and_boot_logs_without_live_filter');
     await nav('services');
     const search = by('#service-query');
     await search.fill('weather-api');
@@ -365,6 +383,7 @@ async function run() {
     await by('#log-window .line').filter({ hasText: 'gauge online' }).first().waitFor();
     await by('#log-level').selectOption('ERROR');
     assert.equal(await by('#log-window .line').count(), 0);
+    await saveLogs(/docker-weather-api-.*\.log$/, /gauge online/);
     await by('#log-level').selectOption('INFO');
     await by('#log-window .line').first().waitFor();
     await by('#bottom').click();
@@ -440,6 +459,8 @@ async function run() {
       .first()
       .click();
     await by('#log-window .line').filter({ hasText: 'sample online' }).first().waitFor();
+    await saveLogs(/\.log$/, /sample online/);
+    console.log('ok  browser_download_instance_and_external_container_logs');
     assert.equal(await by('#log-window strong').count(), 0);
     assert.ok((await by('#log-window').innerText()).includes('<strong>plain text</strong>'));
     await by('#pauseBtn').click();

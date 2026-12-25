@@ -13,6 +13,7 @@ import {
   toast,
   close,
   segmented,
+  tabs,
   initActions,
   dialog,
   empty,
@@ -29,14 +30,17 @@ import {
   rememberNode,
 } from './client.js';
 import { showLogin } from './auth.js';
+import { watchBuild } from './reload.js';
 import { initTasks, watchTasks } from './deployments.js';
 import { initChoices } from './choices.js';
 import { applyAppearance, saveAppearance, theme } from './appearance.js';
 import { PlotProbe } from './plot.js';
-import { overview, activity, settings, usage } from './overview.js';
+import { overview, activity, appearance, usage } from './overview.js';
+import { accountSettings } from './account.js';
+import { addresses, metricsSettings } from './preferences.js';
 
 import { services, workload, security } from './services.js';
-import { logs, journal } from './logs.js';
+import { logs, journal, panelLogs } from './logs.js';
 import { projects, project } from './projects.js';
 import { editor } from './editor.js';
 import { domains } from './domains.js';
@@ -68,11 +72,15 @@ const routes = {
   security: ['Безопасность', security],
   logs: ['Логи', logs],
   journal: ['Логи сервера', journal],
+  'panel-logs': ['Логи Arivo', panelLogs],
   overview: ['Обзор', overview],
   monitor: ['Мониторинг', overview],
   events: ['События', activity],
   traffic: ['Сеть', traffic],
-  settings: ['Настройки', settings],
+  settings: ['Настройки', accountSettings],
+  appearance: ['Оформление', appearance],
+  addresses: ['Адреса', addresses],
+  'metric-settings': ['Хранение метрик', metricsSettings],
   usage: ['Нагрузка панели', usage],
 };
 const groups = [
@@ -88,6 +96,10 @@ const parents = {
   monitor: 'overview',
   events: 'overview',
   usage: 'settings',
+  appearance: 'settings',
+  addresses: 'settings',
+  'metric-settings': 'settings',
+  'panel-logs': 'journal',
   updates: 'settings',
   deliveries: 'integrations',
   project: 'projects',
@@ -99,6 +111,47 @@ const parents = {
   logs: 'services',
   workload: 'services',
 };
+const sections = [
+  [
+    'Настройки',
+    [
+      ['settings', 'Доступ'],
+      ['addresses', 'Адреса'],
+      ['appearance', 'Оформление'],
+      ['metric-settings', 'Метрики'],
+      ['updates', 'Обновления'],
+      ['usage', 'Нагрузка'],
+    ],
+  ],
+  [
+    'Проекты',
+    [
+      ['projects', 'Проекты'],
+      ['placement', 'Размещения'],
+    ],
+  ],
+  [
+    'Безопасность и логи',
+    [
+      ['security', 'Входы и действия'],
+      ['journal', 'Логи сервера'],
+      ['panel-logs', 'Логи Arivo'],
+    ],
+  ],
+  [
+    'Уведомления',
+    [
+      ['alerts', 'Оповещения'],
+      ['integrations', 'Интеграции'],
+      ['deliveries', 'Журнал доставки'],
+    ],
+  ],
+];
+function sectionLinks() {
+  const group = sections.find(([, items]) => items.some(([route]) => route === state.route));
+  if (!group) return '';
+  return html`<div class="section-links">${tabs(group[0], group[1], state.route)}</div>`;
+}
 let generation = 0,
   controller,
   stopStream,
@@ -178,7 +231,12 @@ function navigation() {
         </button>
       </div>`,
   );
-  const title = current === 'overview' ? 'Обзор' : routes[state.route][0];
+  const title =
+    current === 'settings'
+      ? 'Настройки'
+      : current === 'overview'
+        ? 'Обзор'
+        : routes[state.route][0];
   const host =
     state.nodes.find((n) => n.id === state.node)?.name || state.snapshot?.host?.name || 'Arivo';
   document.title = title + ' · ' + host + ' · Arivo';
@@ -280,7 +338,7 @@ async function render() {
     paint(
       target,
       html`<div class="offline" role="status" id="connection" hidden></div>
-        ${result.view}`,
+        ${sectionLinks()}${result.view}`,
     );
     dispose = result.dispose;
     target.removeAttribute('aria-busy');
@@ -382,6 +440,7 @@ on('account', () =>
   dialog(
     'Владелец · ' + state.owner,
     html`<div class="col">
+      ${button('go', 'Настройки доступа', { id: 'settings', symbol: 'lock' })}
       ${button('sign-out', 'Выйти')}${button('sign-out', 'Выйти на всех устройствах', { id: 'all', kind: 'danger' })}
     </div>`,
   ),
@@ -405,6 +464,7 @@ onChange('node', async (id) => {
   await start();
 });
 initActions();
+watchBuild();
 initTasks();
 initChoices();
 for (const e of ['pointerover', 'focusin']) $('#side').addEventListener(e, showTip);

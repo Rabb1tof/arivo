@@ -21,7 +21,13 @@ async fn command(cmd: &mut Command, secs: u64) -> Result<String> {
             .to_owned(),
     )
 }
-async fn build(dir: &Path, file: &str, name: &str) -> Result<()> {
+async fn build(
+    dir: &Path,
+    file: &str,
+    name: &str,
+    root: &Path,
+    cfg: &crate::deploy::Config,
+) -> Result<()> {
     let dockerfile = inside(dir, file)?;
     ensure!(dockerfile.is_file() && dir.is_dir(), "Не найден Dockerfile");
     let mut cmd = docker();
@@ -37,10 +43,8 @@ async fn build(dir: &Path, file: &str, name: &str) -> Result<()> {
     ])
     .arg(dockerfile)
     .arg(dir);
-    command(&mut cmd, 600)
-        .await
-        .context("Не удалось собрать Docker-образ")?;
-    Ok(())
+    cmd.env("BUILDKIT_PROGRESS", "plain");
+    crate::broker::download::build(cmd, root, cfg).await
 }
 async fn pinned(image: &str, policy: Pull) -> Result<String> {
     let lookup = || async {
@@ -113,6 +117,8 @@ pub async fn prepare(
                         &cfg.source
                     },
                     &target,
+                    root,
+                    cfg,
                 )
                 .await?;
                 target
@@ -153,7 +159,7 @@ pub async fn prepare(
             item.config.service = plan.selected;
             for (image, context, file) in plan.builds {
                 let dir = inside(path.parent().unwrap(), &context)?;
-                build(&dir, &file, &image).await?;
+                build(&dir, &file, &image, root, &item.config).await?;
             }
             // Pin a private local tag per service/release so a mutable tag cannot
             // turn an application rollback into an upgrade.

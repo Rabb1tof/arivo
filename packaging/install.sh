@@ -17,6 +17,13 @@ lan_host=${6:-}
 mode=${7:-native}
 launcher=${8:-}
 dependencies=${9:-}
+challenge_port=${10:-0}
+ssh_host=${11:-}
+ssh_port=${12:-22}
+arivo_new_acme=''
+arivo_new_https=''
+arivo_open_https=''
+ip_change=''
 [ "$role" = panel ] || [ "$role" = agent ] || exit 1
 [ -f "$source_bin" ] || exit 1
 case "$role:$mode" in panel:native|panel:docker|agent:native) ;; *) exit 2 ;; esac
@@ -53,11 +60,24 @@ fi
 # mode change restores the owner, service definition and original executable.
 backup=''
 created=''
+restore_ip_access() {
+    systemctl disable --now arivo-cert.timer >/dev/null 2>&1 || true
+    arivo_ufw_rollback
+    printf 'ARIVO_LISTEN=127.0.0.1:%s\n' "$port" > "$config"
+    ip_change=''
+    echo 'Настройки HTTPS не применены. Сохраняем закрытый вход через SSH.' >&2
+}
 finish_install() {
     result=$?
     trap - EXIT
     set +e
     if [ "$result" -ne 0 ]; then
+        if [ -n "$ip_change" ];then
+            restore_ip_access
+            if [ -z "$backup" ];then systemctl restart arivo.service;fi
+        else
+            arivo_ufw_rollback
+        fi
         if [ -n "$backup" ]; then
             systemctl stop arivo.service >/dev/null 2>&1
             cp -p "$backup/unit" "$panel_unit"
@@ -225,8 +245,15 @@ if [ ! -f "$config" ]; then
         printf 'ARIVO_LISTEN=127.0.0.1:%s\n' "$port" > "$config"
         if [ -n "$lan_host" ]; then
             printf 'ARIVO_LAN=%s\n' "$lan_host" >> "$config"
-        elif [ -n "$address" ]; then
-            cat > "$system_units/arivo-cert.service" <<UNIT
+        fi
+    else
+        touch "$config"
+    fi
+fi
+# A failed public setup leaves a working loopback listener. Only a verified
+# default config may be retried. Never replace a custom listener or LAN policy.
+if [ "$role" = panel ] && [ -n "$address" ] && [ "$(cat "$config")" = "ARIVO_LISTEN=127.0.0.1:$port" ]; then
+    cat > "$system_units/arivo-cert.service" <<UNIT
 [Unit]
 Description=Renew Arivo IP certificate
 After=network-online.target
@@ -245,11 +272,11 @@ ReadWritePaths=/var/lib/arivo
 ProtectHome=true
 PrivateTmp=true
 ExecStart=/usr/local/bin/arivo certificate $address
-ExecStartPost=-+/bin/systemctl kill --kill-whom=main --signal=HUP arivo.service
+ExecStartPost=-+/bin/sh -c 'if /usr/bin/grep -q "^ARIVO_CERT=" /etc/arivo/panel.env; then /bin/systemctl kill --kill-whom=main --signal=HUP arivo.service; fi'
 LimitCORE=0
 TimeoutStartSec=150
 UNIT
-            cat > "$system_units/arivo-cert.timer" <<'TIMER'
+    cat > "$system_units/arivo-cert.timer" <<'TIMER'
 [Unit]
 Description=Daily Arivo certificate check
 [Timer]
@@ -259,20 +286,24 @@ RandomizedDelaySec=1h
 [Install]
 WantedBy=timers.target
 TIMER
-            chmod 0644 "$system_units/arivo-cert.service" "$system_units/arivo-cert.timer"
-            systemctl daemon-reload
-            if systemctl start arivo-cert.service; then
-                case "$address" in *:*) listen='[::]'; host="[$address]";; *) listen=0.0.0.0; host="$address";; esac
-                printf 'ARIVO_LISTEN=%s:%s\nARIVO_ORIGIN=https://%s:%s\nARIVO_CERT=/var/lib/arivo/tls/cert.pem\nARIVO_KEY=/var/lib/arivo/tls/key.pem\n' "$listen" "$port" "$host" "$port" > "$config"
-                printf 'ARIVO_INTERNAL_PORT=%s\n' "$internal_port" >> "$config"
-                systemctl enable --now arivo-cert.timer
-            else
-                echo 'HTTPS по IP недоступен. Используем закрытый вход через SSH.' >&2
-            fi
-        fi
+    chmod 0644 "$system_units/arivo-cert.service" "$system_units/arivo-cert.timer"
+    systemctl daemon-reload
+    printf 'Публичный адрес панели · https://%s:%s\n' "$address" "$port"
+    if [ "$challenge_port" = 0 ];then
+        echo 'TCP 80 и 443 заняты. Для проверки IP освободите один из портов или используйте домен с существующим прокси.' >&2
+    elif ! arivo_ufw_offer;then
+        echo 'Нет разрешения на изменение UFW или правило не удалось добавить. Остаётся вход через SSH.' >&2
+    elif systemctl start arivo-cert.service;then
+        case "$address" in *:*) listen='[::]'; host="[$address]";; *) listen=0.0.0.0; host="$address";; esac
+        ip_change=yes
+        previous_unit=''
+        printf 'ARIVO_LISTEN=%s:%s\nARIVO_ORIGIN=https://%s:%s\nARIVO_CERT=/var/lib/arivo/tls/cert.pem\nARIVO_KEY=/var/lib/arivo/tls/key.pem\n' "$listen" "$port" "$host" "$port" > "$config"
+        printf 'ARIVO_INTERNAL_PORT=%s\n' "$internal_port" >> "$config"
     else
-        touch "$config"
+        printf 'Сертификат не получен. Проверьте входящий TCP %s для %s и исходящий TCP 443, включая ограничения провайдера.\n' "$challenge_port" "$address" >&2
+        echo 'Подробности: sudo journalctl -u arivo-cert.service -n 20 --no-pager' >&2
     fi
+    if [ -z "$ip_change" ];then arivo_ufw_rollback;fi
 fi
 systemctl daemon-reload
 systemctl enable --now arivo-broker.socket
@@ -288,13 +319,29 @@ else
 fi
 if [ "$role" = agent ]; then echo "Агент запущен."; exit 0; fi
 port=$(sed -n 's/^ARIVO_LISTEN=.*://p' "$config")
+panel_ready() {
+    n=0
+    until "$dest" health --config "$config" 2>/dev/null; do
+        n=$((n+1))
+        [ "$n" -lt 25 ] || return 1
+        sleep 1
+    done
+}
+if [ -n "$ip_change" ];then
+    if ! panel_ready || ! systemctl enable --now arivo-cert.timer;then
+        restore_ip_access
+        systemctl restart arivo.service
+    elif [ -n "$arivo_open_https" ];then
+        if arivo_ufw_add https "$port";then
+            arivo_new_https=yes
+        else
+            restore_ip_access
+            systemctl restart arivo.service
+        fi
+    fi
+fi
+panel_ready || { echo 'Ошибка при запуске. Проверьте journalctl -u arivo.' >&2; exit 1; }
 url=$(sed -n 's/^ARIVO_ORIGIN=//p' "$config")
-n=0
-until "$dest" health --config "$config" 2>/dev/null; do
-    n=$((n+1))
-    [ "$n" -lt 25 ] || { echo 'Ошибка при запуске. Проверьте journalctl -u arivo.' >&2; exit 1; }
-    sleep 1
-done
 if [ "$mode" = native ] && [ "$old_mode" = docker ]; then
     /bin/sh -ec "$launcher" panel-container clean
     rm -f -- "$docker_runner"
@@ -312,16 +359,20 @@ if [ -n "$url" ]; then
 else
     user=$(printf '%s' "${SUDO_USER:-}" 2>/dev/null || true)
     [ -n "$user" ] || user=root
-    host=$(printf '%s' "${SSH_CONNECTION:-}" 2>/dev/null | awk '{print $3}' || true)
+    host=$ssh_host
     [ -n "$host" ] || host=$(hostname -I | awk '{print $1}')
-    printf 'На этом компьютере      http://localhost:%s\n' "$port"
+    if [ -n "$address" ];then
+        printf 'Панель работает на сервере. Публичный HTTPS не включён. Повторить без удаления: sudo arivo install --public-ip %s\n' "$address"
+    fi
+    printf 'На самом сервере      http://localhost:%s\n' "$port"
     if grep -q '^ARIVO_LAN=' "$config"; then
         curl -qfsS --noproxy '*' --max-time 4 "http://127.0.0.1:$port/lan.txt" || printf 'Проверьте доступ командой sudo arivo lan --status\n'
     fi
-    printf '\nДля удалённого входа через SSH при необходимости:\n  ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%s:127.0.0.1:%s %s@%s\n\n' "$port" "$port" "$user" "$host"
+    printf '\nНа своём ПК откройте SSH-туннель и оставьте терминал открытым:\n  ssh -N -p %s -o ExitOnForwardFailure=yes -L 127.0.0.1:%s:127.0.0.1:%s %s@%s\n' "$ssh_port" "$port" "$port" "$user" "$host"
+    printf 'Затем откройте http://localhost:%s в браузере на ПК.\n\n' "$port"
 fi
 if code=$(runuser -u arivo -- "$dest" setup-code 2>/dev/null); then
-    printf 'Код владельца   %s\nСрок действия   10 минут\n' "$code"
+    printf 'Код владельца   %s\nСрок действия   10 минут\nНовый код: sudo arivo setup-code. Действует только последний.\n' "$code"
 else
     echo 'Настройки владельца сохранены.'
 fi

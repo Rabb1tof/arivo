@@ -76,6 +76,42 @@ fn install_mode(requested: Option<&str>, agent: bool) -> Result<String> {
     }
 }
 
+// Keep custom configurations and intentional localhost-only installs intact.
+// An earlier failed IP setup leaves a managed unit and a single loopback entry.
+fn retry_port(env: &str, unit: &str, ip: IpAddr, explicit: bool) -> Option<u16> {
+    let port = env
+        .trim()
+        .strip_prefix("ARIVO_LISTEN=127.0.0.1:")?
+        .parse::<u16>()
+        .ok()?;
+    let managed = unit.starts_with("[Unit]\nDescription=Renew Arivo IP certificate\n")
+        && unit
+            .lines()
+            .any(|l| l == format!("ExecStart=/usr/local/bin/arivo certificate {ip}"));
+    (port >= 1024 && (explicit || managed)).then_some(port)
+}
+
+fn ssh_endpoint(hint: &str) -> Option<(IpAddr, u16)> {
+    let mut fields = hint.split_whitespace().rev();
+    let port = fields.next()?.parse::<u16>().ok()?;
+    let host = fields.next()?.parse().ok()?;
+    (port > 0).then_some((host, port))
+}
+
+fn challenge_port(ip: IpAddr) -> u16 {
+    let bind = if ip.is_ipv4() { "0.0.0.0" } else { "::" };
+    [80, 443]
+        .into_iter()
+        .find(|p| TcpListener::bind((bind, *p)).is_ok())
+        .unwrap_or_else(|| {
+            if crate::cert::managed_webroot().is_some() {
+                80
+            } else {
+                0
+            }
+        })
+}
+
 pub fn install(
     port: u16,
     local: bool,
@@ -88,6 +124,9 @@ pub fn install(
     ensure!(root(), "Для установки нужен sudo");
     ensure!(port >= 1024, "Укажите порт от 1024 до 65535");
     let mode = install_mode(requested, agent)?;
+    if let Some(ip) = public_ip {
+        ensure!(candidate(ip), "Укажите публичный IP сервера");
+    }
     let mut lan =
         if !local && !agent && public_ip.is_none() && crate::lan::private_address().is_some() {
             lan_host.map(|ip| ip.to_string()).unwrap_or("auto".into())
@@ -122,11 +161,31 @@ pub fn install(
             }
         }
     }
-    let ip = if !local && !agent {
+    let mut ip = if !local && !agent && lan.is_empty() {
         public_ip.or_else(local_ip).filter(|ip| candidate(*ip))
     } else {
         None
     };
+    let mut port = port;
+    let config = Path::new("/etc/arivo/panel.env");
+    if let Some(address) = ip
+        && config.try_exists()?
+    {
+        let unit = fs::read_to_string("/etc/systemd/system/arivo-cert.service").unwrap_or_default();
+        if let Some(existing) = retry_port(
+            &fs::read_to_string(config)?,
+            &unit,
+            address,
+            public_ip.is_some(),
+        ) {
+            port = existing;
+            crate::util::print_line(format!(
+                "Повторная настройка HTTPS · {address}, порт {port}. Проекты и владелец сохранятся."
+            ))?;
+        } else {
+            ip = None;
+        }
+    }
     let ip = if ip.is_some() && !accept_acme {
         use std::io::{IsTerminal, Write};
         if std::io::stdin().is_terminal() {
@@ -162,8 +221,24 @@ pub fn install(
         .find(|p| *p != available && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok())
         .unwrap_or_default();
     ensure!(internal != 0, "Нет локального порта для SSH");
+    let endpoint = std::env::var("ARIVO_SSH_HINT")
+        .ok()
+        .and_then(|s| ssh_endpoint(&s))
+        .or_else(|| {
+            std::env::var("SSH_CONNECTION")
+                .ok()
+                .and_then(|s| ssh_endpoint(&s))
+        });
     let status = std::process::Command::new("/bin/sh")
-        .args(["-ec", include_str!("../packaging/install.sh"), "install"])
+        .args([
+            "-ec",
+            concat!(
+                include_str!("../packaging/ufw.sh"),
+                "\n",
+                include_str!("../packaging/install.sh")
+            ),
+            "install",
+        ])
         .arg(std::env::current_exe()?)
         .arg(available.to_string())
         .arg(ip.map(|i| i.to_string()).unwrap_or_default())
@@ -173,6 +248,9 @@ pub fn install(
         .arg(mode)
         .arg(include_str!("../packaging/panel-container.sh"))
         .arg(include_str!("../packaging/docker-install.sh"))
+        .arg(ip.map(challenge_port).unwrap_or_default().to_string())
+        .arg(endpoint.map(|v| v.0.to_string()).unwrap_or_default())
+        .arg(endpoint.map(|v| v.1).unwrap_or(22).to_string())
         .status()?;
     ensure!(status.success(), "Не удалось завершить установку Arivo");
     Ok(())
@@ -207,6 +285,44 @@ pub async fn health(config: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_retry_preserves_custom_port_and_does_not_replace_lan_or_domain() {
+        let plain = "ARIVO_LISTEN=127.0.0.1:18881\n";
+        let unit = "[Unit]\nDescription=Renew Arivo IP certificate\n[Service]\nExecStart=/usr/local/bin/arivo certificate 192.0.2.9\n";
+        let ip = "192.0.2.9".parse().unwrap();
+        assert_eq!(retry_port(plain, unit, ip, false), Some(18881));
+        assert_eq!(retry_port(plain, "", ip, false), None);
+        assert_eq!(
+            retry_port(plain, unit, "192.0.2.10".parse().unwrap(), false),
+            None
+        );
+        assert_eq!(retry_port(plain, "", ip, true), Some(18881));
+        for extra in [
+            "ARIVO_LAN=auto",
+            "ARIVO_ORIGIN=https://panel.example.org",
+            "EXTRA=custom",
+        ] {
+            assert_eq!(retry_port(&format!("{plain}{extra}"), unit, ip, true), None);
+        }
+        assert_eq!(
+            retry_port("ARIVO_LISTEN=127.0.0.1:80", unit, ip, true),
+            None
+        );
+        assert!([0, 80, 443].contains(&challenge_port(ip)));
+    }
+    #[test]
+    fn installer_uses_ssh_server_port_and_rejects_malformed_hints() {
+        let want = Some(("192.0.2.5".parse().unwrap(), 22441));
+        assert_eq!(ssh_endpoint("192.0.2.2 56789 192.0.2.5 22441"), want);
+        assert_eq!(ssh_endpoint("192.0.2.5 22441"), want);
+        assert_eq!(
+            ssh_endpoint("2001:db8::1 22"),
+            Some(("2001:db8::1".parse().unwrap(), 22))
+        );
+        for raw in ["192.0.2.5 0", "host 22", "192.0.2.5 99999", "-p -x", ""] {
+            assert!(ssh_endpoint(raw).is_none());
+        }
+    }
     #[test]
     fn local_reserved_and_documentation_ips_never_trigger_public_ca() {
         for value in [

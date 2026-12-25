@@ -30,6 +30,12 @@ fn add_assets(dir: &Path, out: &Path, entries: &mut Vec<String>) {
         let target = out.join("site").join(&name);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         let mut bytes = fs::read(path).unwrap();
+        if name == "index.html" {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("__ARIVO_RELEASE__", env!("CARGO_PKG_VERSION"))
+                .into_bytes();
+        }
         if gz {
             let mut z = GzEncoder::new(Vec::new(), Compression::best());
             z.write_all(&bytes).unwrap();

@@ -69,6 +69,7 @@ export function eventList(items) {
         <div class="grow break">
           <b>${headline}</b>
           ${why ? html`<div class="audit-reason">${why}</div>` : ''}
+          ${row.kind === 'error' && row.target?.includes(':') && /сборк|собрать Docker|OverlayFS|базовый образ/i.test(why) ? button('download-source', 'Скачать лог последней сборки', { id: 'build:' + row.target, symbol: 'download' }) : ''}
           ${values.length ? html`<small class="audit-meta">${values.join(' · ')}</small>` : security ? html`<small>Данные об источнике не записаны</small>` : ''}
           ${
             external

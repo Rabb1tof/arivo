@@ -41,6 +41,7 @@ async function run() {
     await page.goto(origin + '/#settings');
     await field('code', '[data-form=handoff]').fill('transition');
     await submit('[data-form=handoff]');
+    await act('go', 'addresses').click();
     await act('panel-addresses').click();
     await page.waitForURL(/#domains\/panel$/);
     await act('access-confirm').click();
@@ -82,6 +83,47 @@ async function run() {
     assert.equal(api.commands('panel/access-domain').at(-1).action, 'remove');
     assert.equal(await by('.panel-names a').count(), 1);
     console.log('ok  panel_domains_promote_redirect_and_detach_only_an_alias');
+    api.firewall({ target: '@panel', ports: [80, 443] });
+    await field('domain', '[data-form=access-stage]').fill('new.example.org');
+    await submit('[data-form=access-stage]');
+    const rules = by('.firewall-review');
+    await rules.filter({ hasText: '80, 443' }).waitFor();
+    assert.ok(!api.commands('route-firewall').at(-1).confirmation);
+    await rules.getByRole('button', { name: 'Пропустить' }).click();
+    await by('#modal [data-panel-check]').filter({ hasText: 'ответила эта панель' }).waitFor();
+    await dismiss();
+    await act('probe-panel').click();
+    await by('#view [data-panel-check]').filter({ hasText: '192.0.2.2' }).waitFor();
+    await act('retry-https').click();
+    assert.equal(api.commands('retry-https').length, 0);
+    await confirm();
+    assert.ok(api.commands('retry-https').at(-1).confirm);
+    await act('probe-panel').click();
+    await by('#view [data-panel-check]').filter({ hasText: 'ответила эта панель' }).waitFor();
+    await act('review-ports', '@panel').click();
+    await rules.getByText('Открыть порты').click();
+    await rules.filter({ hasText: 'UFW разрешает' }).waitFor();
+    assert.equal(api.commands('route-firewall').at(-1).confirmation, 'approved-plan');
+    await rules.getByText('Готово').click();
+    api.firewall(null);
+    await act('access-mode', 'cancel').click();
+    await confirm();
+    await nav('settings');
+    await act('go', 'addresses').click();
+    const publicIP = by('[name=public_ip]');
+    assert.ok(await publicIP.isChecked());
+    await publicIP.click();
+    await dismiss();
+    assert.ok(await publicIP.isChecked());
+    assert.equal(api.commands('panel/access-ip').length, 0);
+    for (const enabled of [false, true]) {
+      await publicIP.click();
+      await confirm();
+      assert.equal(await publicIP.isChecked(), enabled);
+      assert.deepEqual(api.commands('panel/access-ip').at(-1), { enabled });
+      assert.equal(await act('panel-addresses').count(), 1);
+    }
+    console.log('ok  browser_domain_firewall_consent_dns_retry_and_independent_public_ip_toggle');
     await nav('overview');
     const shortcut = by('#home-projects tr[data-id="site:prod"] .icon.service-link');
     for (const width of [1380, 2269]) {
@@ -152,7 +194,7 @@ async function run() {
     }
     console.log('ok  browser_recovers_missing_pushes_and_keeps_real_gaps_visible');
     await nav('settings');
-
+    await act('go', 'appearance').click();
     await by('[data-change=word]').uncheck();
     await by('body.noCaption').waitFor();
     await by('[data-change=accent]').fill('#010101');
@@ -499,12 +541,13 @@ async function run() {
     await act('clear-names').click();
     await act('select-free').click();
     await shot('bulk-assignment');
+    const stagedBeforeBulk = api.commands('panel/access-stage').length;
     await by('[data-action=assign-picked]').filter({ hasText: '100' }).waitFor();
     await act('assign-picked').click();
     await field('target').selectOption('@panel');
     await submit();
     await by('dialog [role=alert]').filter({ hasText: 'один домен' }).waitFor();
-    assert.equal(api.commands('panel/access-stage').length, 1);
+    assert.equal(api.commands('panel/access-stage').length, stagedBeforeBulk);
     await field('target').selectOption('site:dev');
     await submit();
     await by('dialog[open]').waitFor({ state: 'hidden' });
@@ -592,6 +635,31 @@ async function run() {
         .waitFor();
     }
     assert.equal(api.commands('logs').length, 3);
+    async function downloadLog(target) {
+      await by('#save-logs').click();
+      await field('lines').selectOption('500');
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        submit('[data-form=download-logs]'),
+      ]);
+      assert.match(download.suggestedFilename(), /^arivo-.*\.log$/);
+      const contents = require('node:fs').readFileSync(await download.path(), 'utf8');
+      assert.equal(contents, 'fixture · ' + target + ' · 500\n');
+    }
+    await downloadLog('docker:weather');
+    await nav('journal');
+    await downloadLog('server:journal');
+    await act('go', 'panel-logs').click();
+    await by('.logCard').waitFor();
+    await downloadLog('panel:arivo');
+    assert.deepEqual(
+      api
+        .commands('log-export')
+        .slice(-2)
+        .map((d) => d.target),
+      ['server:journal', 'panel:arivo'],
+    );
+    console.log('ok  browser_logs_download_snapshots_from_container_host_and_panel');
     await nav('traffic');
     await by('.flowrow').filter({ hasText: 'weather' }).waitFor();
     await act('iface', 'eth1').click();
@@ -736,6 +804,15 @@ async function run() {
     await confirm();
     assert.equal(api.commands('panel/rollback-panel').length, 1);
     console.log('ok  browser_contract_rollout_order_observer_exclusion_retry_and_rollback');
+    api.historicRollout();
+    await nav('settings');
+    await act('go', 'updates').click();
+    await by('.release-state').filter({ hasText: 'Установлена последняя версия' }).waitFor();
+    assert.equal(await by('.release-versions b').innerText(), '0.2.0');
+    assert.doesNotMatch(await by('#view').innerText(), /Обновление (до |завершено · )0\.1\.6/);
+    assert.equal(await act('plan-release').count(), 0);
+    await shot('current-release');
+    console.log('ok  browser_completed_old_plan_hidden_after_cli_upgrade');
     await nav('projects');
     api.setLan({
       wsl: true,
@@ -744,6 +821,7 @@ async function run() {
       fingerprint: 'A'.repeat(64),
     });
     await nav('settings');
+    await act('go', 'addresses').click();
     const net = by('.network-info');
     assert.equal(await net.locator('a').first().getAttribute('href'), 'https://172.20.100.4:8731');
     assert.equal(await net.locator('a').nth(1).getAttribute('href'), 'https://192.168.11.32:8731');
@@ -778,8 +856,14 @@ async function run() {
     await page.reload();
     await by('#save-status').filter({ hasText: 'ещё применяются' }).waitFor();
     assert.ok(await by('#deploy-form button[type=submit]').isDisabled());
+    api.firewall({ target: 'site:dev', ports: [8080] });
     finish();
     await by('#deploy-dock [data-state=done]').filter({ hasText: 'Сохранён порт 8080' }).waitFor();
+    await rules.filter({ hasText: '8080' }).waitFor();
+    await page.keyboard.press('Escape');
+    await rules.waitFor({ state: 'detached' });
+    assert.ok(!api.commands('route-firewall').at(-1).confirmation);
+    api.firewall(null);
     await by('.projectHeader a[href="http://192.168.10.13:8080"]').waitFor();
     assert.equal(api.commands('bind-domains').length, beforeChanges + 1);
     assert.equal(api.commands('preview').length, beforePreviews);
@@ -950,6 +1034,28 @@ async function run() {
     await by('#placement-state').filter({ hasText: 'Исходный инстанс остановлен' }).waitFor();
     assert.equal(api.commands('panel/placement-stop').length, 1);
     console.log('ok  browser_move_requires_data_confirmation_and_separate_source_stop');
+    await nav('overview');
+    await hits(true);
+    api.upgrade('0.2.1');
+    const heartbeat = () =>
+      page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await Promise.all([page.waitForEvent('domcontentloaded'), heartbeat()]);
+    await by('meta[name=arivo-release][content="0.2.1"]').waitFor({ state: 'attached' });
+    await nav('domains');
+    await act('domain-tab', 'panel').click();
+    const draft = field('domain', '[data-form=access-stage]');
+    await draft.fill('do-not-lose.example.org');
+    api.upgrade('0.2.2');
+    await heartbeat();
+    await by('#new-version').filter({ hasText: '0.2.2' }).waitFor();
+    assert.equal(await draft.inputValue(), 'do-not-lose.example.org');
+    await hits(true);
+    await by('#new-version button').click();
+    await by('meta[name=arivo-release][content="0.2.2"]').waitFor({ state: 'attached' });
+    await by('[data-form=access-stage]').waitFor();
+    assert.equal(await draft.inputValue(), '');
+    assert.equal(await by('#new-version').isVisible(), false);
+    console.log('ok  browser_upgrades_reload_clean_tabs_and_protect_dirty_forms');
     api.check();
     await hits();
   } finally {

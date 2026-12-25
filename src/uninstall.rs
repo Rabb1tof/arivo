@@ -606,6 +606,11 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         None
     };
     let apps = inventory(&root.join("instances"))?;
+    let panel_rules = installed
+        && (regular(&config.join("ufw-https"))?
+            || regular(&config.join("ufw-acme"))?
+            || crate::routes::firewall::has_receipts(config));
+    let keep_gateway = keep && !apps.is_empty();
     if !keep {
         preflight(&apps)?;
     }
@@ -615,6 +620,13 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         Objects::discover(&apps).await?
     };
     print_line("Arivo · удаление только с этого сервера")?;
+    if panel_rules {
+        print_line(if keep_gateway {
+            "Будет снято только неизменённое правило UFW панели. Правила сайтов и приложений сохранятся."
+        } else {
+            "Будут сняты только неизменённые правила UFW, добавленные Arivo."
+        })?;
+    }
     if installed {
         print_line(
             "Будут удалены служба, панель или агент, настройки входа, история, ключи и локальные резервные копии Arivo.",
@@ -661,6 +673,27 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         }
     }
 
+    if panel_rules {
+        let report = output(
+            program("/bin/sh").args([
+                "-ec",
+                concat!(
+                    include_str!("../packaging/ufw.sh"),
+                    "\narivo_ufw_remove https\nif [ \"$1\" = purge ];then arivo_ufw_remove acme; arivo_ufw_prune;fi"
+                ),
+                "arivo-ufw",
+                if keep_gateway { "keep" } else { "purge" },
+            ]),
+            30,
+            128 * 1024,
+        )
+        .await
+        .context("Не удалось сверить правила UFW. Проверьте sudo ufw show added")?;
+        let report = String::from_utf8_lossy(&report);
+        if !report.trim().is_empty() {
+            print_line(report.trim())?;
+        }
+    }
     if installed {
         for (name, _) in UNITS {
             remove_unit(name).await?;

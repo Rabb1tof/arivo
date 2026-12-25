@@ -1,7 +1,8 @@
 import { $, html, paint, heading, button, icon, on, toast, select, empty } from './components.js';
 import { state, call, go, stream } from './client.js';
+import { downloadDialog } from './downloads.js';
 
-export function logView(name, sources, header = '') {
+export function logView(name, sources, header = '', node = state.node) {
   let paused = false,
     stops = [],
     rows = [],
@@ -15,6 +16,9 @@ export function logView(name, sources, header = '') {
           <span id="live" class="good">Подключение…</span><small id="line-count"></small>
         </div>
         <div class="actions">
+          <button type="button" class="btn" id="save-logs">
+            ${icon('download', 16)} Скачать логи
+          </button>
           <button type="button" class="btn primary" id="pauseBtn">
             ${icon('pause', 16)} Пауза
           </button>
@@ -149,6 +153,7 @@ export function logView(name, sources, header = '') {
           record(source, 'WARN Соединение прервано. Возможен пропуск строк.');
           show();
         },
+        node,
       ),
     );
   }
@@ -165,6 +170,7 @@ export function logView(name, sources, header = '') {
       box.onscroll = () => {
         follow = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
       };
+      $('#save-logs').onclick = () => downloadDialog(sources, $('#log-source').value, node);
       $('#pauseBtn').onclick = (e) => {
         paused = !paused;
         if (paused) show();
@@ -193,6 +199,20 @@ export function logView(name, sources, header = '') {
 export async function logs() {
   return logView(state.id.split(':')[1] || 'Логи', [state.id]);
 }
+export async function panelLogs(signal) {
+  const info = await call('usage', {}, signal, 'local');
+  if (!info.broker) return { view: empty('Журнал панели доступен после установки Arivo.') };
+  return logView(
+    'Логи Arivo',
+    ['panel:arivo'],
+    heading(
+      'Панель Arivo',
+      button('go', 'Настройки входа', { id: 'settings', symbol: 'lock' }),
+      'Вывод панели и службы сертификатов на основном сервере. В Docker вывод контейнера также поступает в системный журнал.',
+    ),
+    'local',
+  );
+}
 export async function journal(signal) {
   if (state.nodes.some((n) => n.id === state.node && n.control === false))
     return {
@@ -208,7 +228,7 @@ export async function journal(signal) {
     ['server:journal'],
     heading(
       'Системный журнал',
-      button('go', 'Безопасность', { id: 'security', symbol: 'lock' }),
+      button('go', 'Логи служб и контейнеров', { id: 'services', symbol: 'services' }),
       'Последние строки systemd за текущую загрузку и новые события. Чтение останавливается при паузе или скрытии вкладки.',
     ),
   );

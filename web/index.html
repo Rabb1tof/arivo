@@ -2,6 +2,7 @@
 <html lang="ru" data-theme="dark">
   <head>
     <meta charset="utf-8" />
+    <meta name="arivo-release" content="__ARIVO_RELEASE__" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <meta name="color-scheme" content="dark light" />
     <meta name="theme-color" content="#111319" />
@@ -22,6 +23,7 @@
     <link rel="stylesheet" href="/updates.css" />
     <link rel="stylesheet" href="/components.css" />
     <link rel="stylesheet" href="/domains.css" />
+    <link rel="stylesheet" href="/account.css" />
     <script type="module" src="/app.js"></script>
   </head>
   <body class="first-run slim">
@@ -36,6 +38,11 @@
     <dialog id="modal" aria-labelledby="modal-title"></dialog>
     <div id="deploy-dock" role="status" aria-live="polite" hidden></div>
     <div id="toast" role="status"></div>
+    <div id="new-version" role="status" hidden>
+      <strong></strong>
+      <span>На странице есть несохранённые данные. При перезагрузке они исчезнут.</span>
+      <button class="btn primary" type="button">Обновить и сбросить ввод</button>
+    </div>
     <noscript>Для работы Arivo включите JavaScript.</noscript>
   </body>
 </html>

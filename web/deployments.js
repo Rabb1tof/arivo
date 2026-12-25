@@ -1,6 +1,7 @@
 // The server owns a job. Leaving the editor never cancels or resubmits it.
 import { $, html, paint, button, icon, on, stamp } from './components.js';
 import { state, signedIn, request, refresh } from './client.js';
+import { checkPublication, reviewPorts } from './firewall.js';
 
 const tasks = new Map();
 const hidden = new Set();
@@ -9,6 +10,7 @@ let timer,
 const storage = 'arivo-pending-jobs';
 // Retain only job and node identifiers across a reload, never the submitted configuration.
 const restoring = new Map();
+let portChecks = Promise.resolve();
 const list = () => Array.from(tasks.values()).sort((a, b) => b.started - a.started);
 const path = (node, op) => 'nodes/' + encodeURIComponent(node) + '/' + op;
 const isActive = (t) => t.state === 'running';
@@ -75,8 +77,17 @@ function accept(node, task, notify = true) {
   const before = tasks.get(task.id);
   if (before && (before.state === task.state || !isActive(before))) return false;
   if (!before && !isActive(task) && restoring.get(task.id) !== node) return false;
+  const review = before?.review || task.review || restoring.get(task.id) === node;
   restoring.delete(task.id);
-  const next = { ...task, node, completed: isActive(task) ? 0 : Date.now() };
+  const next = { ...task, node, review, completed: isActive(task) ? 0 : Date.now() };
+  // The initiating form is gone after F5. Check the saved route once, even
+  // when the first reply is already terminal, without replaying the deploy.
+  if (review && next.state === 'done' && ['bind-domains', 'deploy'].includes(next.operation)) {
+    const generation = epoch;
+    portChecks = portChecks.then(() =>
+      generation === epoch && signedIn() ? reviewPorts(next.target, node) : undefined,
+    );
+  }
   if (isActive(next)) {
     for (const old of list()) {
       if (old.node === node && old.target === task.target && !isActive(old)) hidden.add(old.id);
@@ -196,6 +207,7 @@ export function observePlacement(plan) {
         id: step.request_id,
         target: plan.instance,
         operation: 'deploy',
+        review: !!(plan.publish || plan.domains.some((name) => !name.endsWith('.test'))),
         method: plan.method,
         started: plan.created,
         state: step.state,
@@ -254,6 +266,10 @@ export async function submitTask(operation, payload, targetConfig, node = state.
             ? 'Обновлено контейнеров · ' + result.updated
             : 'Изменения применены';
     if (tasks.has(id)) accept(node, { ...task, state: 'done', message });
+    if (operation === 'deploy' || operation === 'bind-domains') {
+      draw();
+      await checkPublication(result, node);
+    }
     return result;
   } catch (error) {
     if (tasks.has(id)) {

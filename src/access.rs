@@ -24,9 +24,16 @@ struct Policy {
     // Existing domain-only installations must never acquire LAN access on upgrade.
     #[serde(default)]
     keep_private: bool,
+    // Absent on older domain-only installations. Never expose them on upgrade.
+    #[serde(default)]
+    keep_direct: bool,
 }
 
 impl Policy {
+    fn direct(&self) -> bool {
+        self.mode == "direct" || (self.mode == "domain" && self.keep_direct)
+    }
+
     fn private(&self) -> bool {
         self.mode == "private" || (self.mode == "domain" && self.keep_private)
     }
@@ -54,7 +61,8 @@ impl Policy {
         }
     }
 
-    fn confirm(&mut self) {
+    fn confirm(&mut self, public_listener: bool) {
+        self.keep_direct = public_listener && self.direct();
         self.keep_private = self.private();
         self.mode = "domain".into();
         let name = std::mem::take(&mut self.pending);
@@ -96,8 +104,16 @@ impl Policy {
                         self.aliases.is_empty(),
                         "Сначала выберите другой основной домен"
                     );
-                    self.mode = if self.private() { "private" } else { "local" }.into();
+                    self.mode = if self.direct() {
+                        "direct"
+                    } else if self.private() {
+                        "private"
+                    } else {
+                        "local"
+                    }
+                    .into();
                     self.keep_private = false;
+                    self.keep_direct = false;
                     self.domain.clear();
                 }
                 Ok("Домен панели отключён")
@@ -129,6 +145,7 @@ impl Policy {
 #[derive(Clone)]
 pub struct Access {
     primary: Arc<Vec<String>>,
+    public_ip: Option<String>,
     pub tls: bool,
     lan: Arc<RwLock<Option<crate::lan::Info>>>,
     listener: Arc<std::sync::Mutex<Option<crate::lan::Running>>>,
@@ -168,6 +185,21 @@ impl Access {
             "Укажите --origin для внешнего адреса панели"
         );
         let primary = origins.iter().any(|o| o.starts_with("https://"));
+        let public_ip = origins
+            .iter()
+            .find(|origin| {
+                tls && lan.is_none()
+                    && url::Url::parse(origin)
+                        .ok()
+                        .and_then(|u| {
+                            u.host_str()?
+                                .trim_matches(['[', ']'])
+                                .parse::<IpAddr>()
+                                .ok()
+                        })
+                        .is_some_and(crate::install::candidate)
+            })
+            .cloned();
         let local_port = if tls { internal } else { Some(listen.port()) };
         if let Some(port) = local_port {
             origins.push(format!("http://localhost:{port}"));
@@ -188,6 +220,9 @@ impl Access {
                 .into(),
                 ..Policy::default()
             });
+        if public_ip.is_none() {
+            policy.keep_direct = false;
+        }
         if !tls {
             if lan.is_none() {
                 if policy.mode == "private" {
@@ -204,6 +239,7 @@ impl Access {
             lan: Arc::new(RwLock::new(lan)),
             listener: Default::default(),
             primary: Arc::new(origins),
+            public_ip,
             tls,
             local_port,
             current: Arc::new(RwLock::new(policy)),
@@ -312,7 +348,7 @@ impl Access {
         }
         let p = self.current.read().unwrap();
         p.accepts(host)
-            || (p.mode == "direct" || self.tls && p.private()) && self.origin_unlocked(host)
+            || (p.direct() || self.tls && p.private()) && self.origin_unlocked(host)
             || p.private()
                 && self
                     .lan
@@ -320,6 +356,9 @@ impl Access {
                     .unwrap()
                     .as_ref()
                     .is_some_and(|lan| lan.matches(host))
+    }
+    pub fn panel_domain(&self, host: &str) -> bool {
+        self.current.read().is_ok_and(|p| p.accepts(host))
     }
     pub fn origin(&self, host: &str) -> Option<String> {
         let policy = self.current.read().ok()?;
@@ -354,14 +393,13 @@ impl Access {
                     && lan.matches(host)
                     && matches!(peer,Some(IpAddr::V4(ip)) if ip.is_private());
             }
-            return match p.mode.as_str() {
-                "direct" => true,
-                _ if p.private() => peer.is_some_and(|ip| match ip {
-                    IpAddr::V4(v) => v.is_private() || v.is_loopback(),
-                    IpAddr::V6(v) => v.is_unique_local() || v.is_loopback(),
-                }),
-                _ => false,
-            };
+            return self.origin_unlocked(host)
+                && (p.direct()
+                    || p.private()
+                        && peer.is_some_and(|ip| match ip {
+                            IpAddr::V4(v) => v.is_private() || v.is_loopback(),
+                            IpAddr::V6(v) => v.is_unique_local() || v.is_loopback(),
+                        }));
         }
         let local = self.local_port.is_some_and(|port| {
             host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
@@ -387,9 +425,59 @@ impl Access {
             return Ok(
                 json!({"mode":p.mode,"domain":p.domain,"domains":p.domains(),"redirect_aliases":p.redirect_aliases,
                     "private":p.private(),"pending":p.pending,"local_port":self.local_port,
+                    "ip_origin":self.public_ip,"ip_enabled":self.public_ip.is_some() && p.direct(),
                     "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan_info(),
                     "can_lan":node.broker.enabled() && !self.tls && !self.primary.iter().any(|s|s.starts_with("https://")) && p.pending.is_empty() && matches!(p.mode.as_str(),"local"|"private"|"domain")}),
             );
+        }
+        if op == "access-ip" {
+            let enabled = data["enabled"]
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("Выберите режим доступа"))?;
+            ensure!(
+                self.public_ip.is_some(),
+                "HTTPS по публичному IP не настроен"
+            );
+            let local = self.local_port.is_some_and(|port| {
+                grant.origin == format!("http://localhost:{port}")
+                    || grant.origin == format!("http://127.0.0.1:{port}")
+            });
+            let confirmed = !p.domain.is_empty()
+                && p.domains()
+                    .iter()
+                    .any(|d| grant.origin == format!("https://{d}"));
+            ensure!(
+                local || confirmed,
+                "Измените вход по IP с подтверждённого домена или через localhost"
+            );
+            ensure!(
+                !enabled || auth.status(&grant.origin).await?["password"] == true,
+                "Сначала задайте пароль для входа по IP"
+            );
+            if p.mode == "domain" {
+                p.keep_direct = enabled;
+                if enabled {
+                    p.keep_private = false;
+                }
+            } else {
+                p.mode = if enabled { "direct" } else { "local" }.into();
+            }
+            node.db.save("access", &p).await?;
+            *self.current.write().unwrap() = p;
+            auth.restrict_sessions(|origin| self.active_origin(origin))
+                .await;
+            crate::trace::Trace::reason("Владелец изменил вход по IP с другого адреса панели");
+            node.db
+                .audit(
+                    "security",
+                    if enabled {
+                        "Включён вход по публичному IP"
+                    } else {
+                        "Вход по публичному IP отключён"
+                    },
+                )
+                .await?;
+            return Ok(json!({"ip_enabled":enabled}));
         }
         let previous = p.routes();
         let reason = match op {
@@ -421,7 +509,7 @@ impl Access {
                     status["has_key"] == true || status["password"] == true,
                     "Добавьте ключ доступа для нового домена"
                 );
-                p.confirm();
+                p.confirm(self.public_ip.is_some());
                 "Владелец подтвердил вход на новом домене"
             }
             "access-domain" => p.edit(data, &grant.origin)?,
@@ -433,10 +521,16 @@ impl Access {
                         self.tls || self.lan.read().unwrap().is_some(),
                         "Для частного адреса требуется настроенный TLS"
                     ),
-                    "direct" => ensure!(
-                        self.primary.iter().any(|v| v.starts_with("https://")),
-                        "Внешний HTTPS не настроен"
-                    ),
+                    "direct" => {
+                        ensure!(
+                            self.primary.iter().any(|v| v.starts_with("https://")),
+                            "Внешний HTTPS не настроен"
+                        );
+                        ensure!(
+                            self.public_ip.is_none(),
+                            "Используйте переключатель входа по публичному IP"
+                        );
+                    }
                     "cancel" => ensure!(!p.pending.is_empty(), "Нет домена для подтверждения"),
                     _ => bail!("Неизвестный режим"),
                 }

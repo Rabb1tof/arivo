@@ -79,7 +79,9 @@ export async function updates(signal) {
   const r = (data = await panel('release', {}, signal)),
     release = r.release;
   const needsHub = r.nodes.some((n) => n.local && n.update_available);
-  const steps = r.plan?.steps || [];
+  // An upgrade via the CLI can leave an older, completed UI plan on disk.
+  const completed = r.plan?.steps.every((step) => step.state === 'done');
+  const steps = completed && r.plan.version !== release.current ? [] : r.plan?.steps || [];
   const pending = ['waiting', 'applying'].includes(steps.find((s) => s.state !== 'done')?.state);
   const failed = steps.find((s) => ['failed', 'unknown', 'reverted'].includes(s.state));
   const parts = r.nodes.map((n) => {
@@ -180,7 +182,7 @@ export async function updates(signal) {
     ${
       steps.length
         ? card(
-            'Обновление до ' + r.plan.version,
+            (completed ? 'Обновление завершено · ' : 'Обновление до ') + r.plan.version,
             html`<div>
                 ${steps.map(
                   (s) =>

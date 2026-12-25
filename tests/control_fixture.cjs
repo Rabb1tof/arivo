@@ -149,6 +149,18 @@ async function fixture(page) {
     errors = [];
   let panelNames = [],
     redirectPanel = false;
+  let versionHeader = '0.2.0',
+    directIP = true,
+    firewallPlan = null;
+  const file = ({ target, lines }) => {
+    assert.ok([500, 2000, 10000].includes(lines));
+    return {
+      gzip: require('node:zlib')
+        .gzipSync('fixture · ' + target + ' · ' + lines + '\n')
+        .toString('base64'),
+      truncated: false,
+    };
+  };
   let pending = 'panel.arivo.test',
     daily = true,
     rollout = '',
@@ -293,6 +305,22 @@ async function fixture(page) {
       else if (action === 'unzone') catalog.zones = catalog.zones.filter((n) => !names.includes(n));
       return catalog;
     },
+    'log-export': file,
+    'service-log-export': file,
+    'route-firewall': ({ target, confirmation }) => {
+      if (!firewallPlan) return { state: 'inactive' };
+      assert.equal(target, firewallPlan.target);
+      if (confirmation) assert.equal(confirmation, 'approved-plan');
+      return {
+        state: 'active',
+        key: 'approved-plan',
+        ip: '192.0.2.2',
+        ports: firewallPlan.ports,
+        manual: [],
+        applied: !!confirmation,
+      };
+    },
+    'auth/account': () => ({ password: true, totp: false, keys: [], pair: false, passkey: false }),
     'auth/status': () => ({
       registered: true,
       password: true,
@@ -309,7 +337,11 @@ async function fixture(page) {
           }))
         : nodes,
     'panel/settings': () => ({ zone: 'example.test' }),
+    'retry-https': () => ({ ready: false }),
+    'panel/access-check': () => ({ addresses: ['192.0.2.2'], connected: '192.0.2.2', panel: true }),
     'panel/access': () => ({
+      ip_origin: lan ? undefined : 'https://192.0.2.2:8731',
+      ip_enabled: !lan && directIP,
       tls: !lan,
       direct: lan ? undefined : 'https://192.0.2.2:8731',
       mode: lan ? 'private' : 'domain',
@@ -321,8 +353,9 @@ async function fixture(page) {
       pending,
       lan,
     }),
+    'panel/access-ip': ({ enabled }) => ({ ip_enabled: (directIP = enabled) }),
     'panel/access-stage': ({ domain }) => ({
-      external: true,
+      external: !firewallPlan,
       code: 'test-code',
       domain: (pending = domain),
       port: 8731,
@@ -378,6 +411,16 @@ async function fixture(page) {
     },
     'panel/update-checks': ({ enabled }) => (daily = enabled),
     'panel/release': () => {
+      if (rollout === 'historic')
+        return {
+          nodes: nodes.map((n) => ({ ...n, version: '0.2.0', update_available: false })),
+          release: { ...release, current: '0.2.0', available: '0.2.0' },
+          checks: daily,
+          plan: {
+            version: '0.1.6',
+            steps: [{ id: 'local', name: 'Arivo', state: 'done', message: 'Служба в сети' }],
+          },
+        };
       const plan = rollout
         ? {
             version: '0.2.0',
@@ -388,7 +431,14 @@ async function fixture(page) {
           }
         : null;
       if (rollout === 'applying') rollout = 'reverted';
-      return { nodes, release, checks: daily, plan };
+      return {
+        nodes,
+        release: plan?.steps.every((s) => s.state === 'done')
+          ? { ...release, current: plan.version }
+          : release,
+        checks: daily,
+        plan,
+      };
     },
     'panel/check-release': () => ({ release }),
     'panel/start-release': () => {
@@ -554,12 +604,25 @@ async function fixture(page) {
       errors.push('Unexpected off-site request');
       return route.abort();
     }
+    if (url.pathname === '/healthz')
+      return route.fulfill({
+        status: 200,
+        headers: { 'X-Arivo-Version': versionHeader },
+        body: '',
+      });
     if (!url.pathname.startsWith('/api/v1/')) {
       const file = url.pathname.slice(1) || 'index.html';
       if (!assets.has(file)) {
         errors.push('Missing fixture asset ' + file);
         return route.abort();
       }
+      if (file === 'index.html')
+        return route.fulfill({
+          contentType: 'text/html',
+          body: fs
+            .readFileSync(path.join(root, file), 'utf8')
+            .replace('__ARIVO_RELEASE__', versionHeader),
+        });
       return route.fulfill({ path: path.join(root, file) });
     }
     const parts = url.pathname.slice(8).split('/');
@@ -567,6 +630,11 @@ async function fixture(page) {
     const name = node ? parts[2] : parts.join('/');
     const body = req.postDataJSON() || {};
     calls.push({ name, node, body });
+    if (name === 'panel/access-check' && commands(name).length === 2)
+      return route.fulfill({
+        status: 400,
+        json: { error: 'DNS → 192.0.2.2. HTTPS пока недоступен' },
+      });
     if (name === 'security-summary' && node === 'edge')
       return route.fulfill({ status: 404, json: { error: 'Older agent' } });
     if (name === 'bind-domains' && addressPending) {
@@ -629,6 +697,15 @@ async function fixture(page) {
   };
   return {
     commands,
+    upgrade: (version) => {
+      versionHeader = version;
+    },
+    firewall: (plan) => {
+      firewallPlan = plan;
+    },
+    historicRollout: () => {
+      rollout = 'historic';
+    },
     enablePlacements: () => {
       newBuild = true;
     },

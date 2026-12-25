@@ -20,7 +20,7 @@ import {
   on,
   toast,
 } from './components.js';
-import { state, call, auth, go, refresh } from './client.js';
+import { state, call, go, refresh } from './client.js';
 import { metricCards, detailChart, renderCharts, series, addPoint, rangePicker } from './charts.js';
 import { PlotProbe } from './plot.js';
 import { eventList, securityStrip } from './audit.js';
@@ -152,31 +152,11 @@ export async function activity(signal) {
     view: html`${overviewTabs()}${card('Журнал событий', eventList(items), iconButton('retry', 'Обновить', 'rotate'))}`,
   };
 }
-import { serverSettings } from './preferences.js';
-export async function settings(signal) {
-  const access = await auth('status');
-  const options = await serverSettings(signal, access.password);
+export function appearance() {
   return {
-    view: html`${heading('Общие настройки', html`<div class="actions">${button('go', 'Очистка диска', { id: 'cleanup', symbol: 'cleanup' })}${button('go', 'Обновления', { id: 'updates', symbol: 'rotate' })}${button('go', 'Нагрузка панели', { id: 'usage', symbol: 'monitor' })}</div>`)}
-      <div class="split setup">
-        ${card('Оформление', appearanceSettings(), '', 'Цвета и вид обзора запоминаются в этом браузере. Для каждого сервера можно выбрать свой фон.')}
-        ${card(
-          'Доступ',
-          html`${facts([
-              ['Владелец', state.owner],
-              ['Текущий адрес входа', location.origin],
-              ['Ключ доступа', access.has_key ? 'Настроен' : 'Не добавлен'],
-              [
-                'Второй фактор',
-                access.totp ? 'Настроен' : access.password ? 'Отключён' : 'Вход по ключу',
-              ],
-            ])}
-            <div class="actions">
-              ${access.passkey ? button('add-key', 'Добавить ключ', { symbol: 'lock' }) : ''}${button('sign-out', 'Выйти на всех устройствах', { id: 'all' })}
-            </div>`,
-        )}
-      </div>
-      ${options} `,
+    view: html`<div class="settings-single">
+      ${card('Оформление', appearanceSettings(), '', 'Цвета и вид обзора запоминаются в этом браузере. Для каждого сервера можно выбрать свой фон.')}
+    </div>`,
   };
 }
 function overhead(s) {

@@ -13,7 +13,7 @@ from http_smoke import Panel
 from lab_deploy import COMPOSE, place
 from lab_domains import free_port, fetch_ip
 from lab_access import request as site_request
-from lab_services import require_guest, root, mutate
+from lab_services import require_guest, root, mutate, snapshot_log
 
 
 def run(script):
@@ -69,6 +69,9 @@ def run(script):
         return item["Id"]
 
     initial = inspect()
+    assert "arivo" in snapshot_log(panel, "panel:arivo").lower()
+    assert snapshot_log(panel, "server:journal")
+    print("ok  docker_panel_log_download_uses_host_journal")
     root("sh", str(script), "--local")
     assert inspect() == initial
     print("ok  docker_panel_runs_unprivileged_without_engine_socket_and_preserves_session")

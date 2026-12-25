@@ -32,12 +32,14 @@ arivo_bootstrap() {
     for tool in curl openssl gzip sha256sum base64 install cmp mktemp; do
         command -v "$tool" >/dev/null || { printf 'Не найдена утилита %s.\n' "$tool" >&2; return 1; }
     done
+    # Keep only the server endpoint when sudo removes SSH_CONNECTION.
+    ssh_hint=$(printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NF==4 && $4 ~ /^[0-9]+$/ {print $3, $4; exit}')
     # Elevate once. The download directory and all verified files belong to root.
     if [ "$(id -u)" -ne 0 ]; then
         command -v sudo >/dev/null || { printf 'Запустите установку от root или установите sudo.\n' >&2; return 1; }
-        set -- sudo -- sh -s -- "$channel" "$payload" "$key" "$operation" "$@"
+        set -- sudo -- sh -s -- "$channel" "$payload" "$key" "$operation" "$ssh_hint" "$@"
     else
-        set -- sh -s -- "$channel" "$payload" "$key" "$operation" "$@"
+        set -- sh -s -- "$channel" "$payload" "$key" "$operation" "$ssh_hint" "$@"
     fi
     "$@" <<'ARIVO_INSTALL'
 set -eu
@@ -48,7 +50,8 @@ channel=$1
 payload=$2
 key=$3
 operation=$4
-shift 4
+export ARIVO_SSH_HINT="$5"
+shift 5
 tmp=$(mktemp -d /tmp/arivo.XXXXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 arch=$(uname -m)

@@ -147,7 +147,7 @@ fn legacy_domain_does_not_open_ip_and_confirm_adds_without_replacing_other_names
     )?;
     assert!(!p.private());
     assert!(p.accepts("one.example.org") && p.accepts("two.example.org"));
-    p.confirm();
+    p.confirm(false);
     assert!(!p.private());
     assert_eq!(p.domains(), vec!["one.example.org", "two.example.org"]);
     assert!(!p.accepts("other.example.org"));
@@ -185,7 +185,7 @@ fn legacy_domain_does_not_open_ip_and_confirm_adds_without_replacing_other_names
         pending: "three.example.org".into(),
         ..Default::default()
     };
-    private.confirm();
+    private.confirm(false);
     assert!(private.private());
     private.edit(
         &json!({"action":"remove","domain":"three.example.org"}),
@@ -202,7 +202,7 @@ fn one_hundred_panel_addresses_keep_private_access_and_the_primary() -> Result<(
     };
     for i in 0..100 {
         p.pending = format!("panel-{i}.example.test");
-        p.confirm();
+        p.confirm(false);
     }
     let mut p: Policy = serde_json::from_slice(&serde_json::to_vec(&p)?)?;
     assert_eq!(p.domains().len(), 100);
@@ -216,5 +216,93 @@ fn one_hundred_panel_addresses_keep_private_access_and_the_primary() -> Result<(
     assert!(p.accepts("panel-0.example.test"));
     assert_eq!(p.domains().len(), 100);
     assert!(!p.accepts("panel-100.example.test"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_ip_survives_confirmation_toggle_and_restart_without_reopening_legacy_installs()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = Node::new(
+        Store::open(&dir.path().join("db"))?,
+        dir.path().into(),
+        None,
+    );
+    let auth = Auth::new(node.db.clone());
+    let ip = "93.184.216.34:8731";
+    let origin = format!("https://{ip}");
+    let peer = Some("192.0.2.1".parse()?);
+    let listen = "0.0.0.0:8731".parse()?;
+    let open = || Access::new(&node, listen, Some(origin.clone()), true, Some(8733), None);
+    let base = open().await?;
+    let mut policy = base.current.read().unwrap().clone();
+    assert!(policy.direct());
+    assert!(base.public_ip.is_some());
+    policy.pending = "panel.example.org".into();
+    policy.confirm(true);
+    policy.pending = "other.example.org".into();
+    policy.confirm(true);
+    assert!(policy.direct());
+    node.db.save("access", &policy).await?;
+    let panel = open().await?;
+    assert!(panel.permits(ip, true, peer));
+    assert!(!panel.permits("untrusted.example.org", true, peer));
+    assert!(panel.active_origin(&origin));
+    assert!(panel.permits("localhost:8733", false, None));
+    assert!(panel.permits("other.example.org", false, None));
+    let mut grant = Grant {
+        origin: origin.clone(),
+        owner: "test".into(),
+        expires: crate::now() + 240,
+        key: "fixture".into(),
+        revoked: tokio::sync::watch::channel(false).1,
+    };
+    let disable = json!({"enabled":false});
+    assert!(
+        panel
+            .change(&node, &auth, &grant, "access-ip", &disable)
+            .await
+            .is_err()
+    );
+    grant.origin = "https://panel.example.org".into();
+    panel
+        .change(&node, &auth, &grant, "access-ip", &disable)
+        .await?;
+    let panel = open().await?;
+    assert!(!panel.permits(ip, true, peer));
+    assert!(!panel.active_origin(&origin));
+    assert!(panel.permits("panel.example.org", false, None));
+    assert!(panel.permits("other.example.org", false, None));
+    assert!(panel.permits("localhost:8733", false, None));
+    let enable = json!({"enabled":true});
+    assert!(
+        panel
+            .change(&node, &auth, &grant, "access-ip", &enable)
+            .await
+            .is_err()
+    );
+    node.db
+        .save(
+            "access",
+            &json!({"mode":"domain","domain":"panel.example.org","pending":""}),
+        )
+        .await?;
+    let legacy = open().await?;
+    assert!(!legacy.permits(ip, true, peer));
+    assert_eq!(
+        legacy
+            .change(&node, &auth, &grant, "access", &json!({}))
+            .await?["ip_enabled"],
+        false
+    );
+    policy.edit(
+        &json!({"action":"remove","domain":"other.example.org"}),
+        &origin,
+    )?;
+    policy.edit(
+        &json!({"action":"remove","domain":"panel.example.org"}),
+        &origin,
+    )?;
+    assert!(policy.direct() && policy.domains().is_empty());
     Ok(())
 }
