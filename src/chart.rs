@@ -1,6 +1,6 @@
 //! Small, on-demand indexed PNG. No browser, font paths, external chart service
 //! or background renderer. Blank time spans do not acquire interpolated data.
-use crate::metrics::Point;
+use crate::metrics::{Host, Point, Snapshot};
 use anyhow::{Result, ensure};
 use flate2::{Compression, Crc, write::ZlibEncoder};
 use std::io::Write;
@@ -11,7 +11,7 @@ const X: usize = 78;
 const R: usize = W - 44;
 const Y: usize = 86;
 const B: usize = H - 52;
-const PALETTE: [[u8; 3]; 8] = [
+const PALETTE: [[u8; 3]; 28] = [
     [18, 21, 30],
     [49, 55, 70],
     [157, 168, 190],
@@ -20,12 +20,33 @@ const PALETTE: [[u8; 3]; 8] = [
     [182, 153, 254],
     [255, 137, 71],
     [24, 29, 40],
+    [96, 175, 255],
+    [39, 40, 78],
+    [56, 50, 94],
+    [84, 66, 119],
+    [137, 87, 135],
+    [205, 113, 139],
+    [244, 144, 122],
+    [255, 182, 117],
+    [255, 237, 164],
+    [78, 69, 117],
+    [43, 45, 79],
+    [20, 25, 48],
+    [24, 29, 40],
+    [29, 34, 52],
+    [35, 38, 64],
+    [41, 42, 76],
+    [49, 46, 87],
+    [57, 51, 95],
+    [70, 55, 106],
+    [81, 62, 114],
 ];
 
 struct Canvas(Vec<u8>);
 
 impl Canvas {
     fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, c: u8) {
+        debug_assert!(x + w <= W && y + h <= H);
         for row in y..y + h {
             let at = row * (W + 1) + x + 1;
             self.0[at..at + w].fill(c);
@@ -58,6 +79,16 @@ impl Canvas {
                 'M' => [127, 2, 12, 2, 127],
                 'S' => [38, 73, 73, 73, 50],
                 'K' => [127, 8, 20, 34, 65],
+                'D' => [127, 65, 65, 34, 28],
+                'T' => [1, 1, 127, 1, 1],
+                'N' => [127, 4, 8, 16, 127],
+                'B' => [127, 73, 73, 73, 54],
+                'G' => [62, 65, 73, 73, 122],
+                'L' => [127, 64, 64, 64, 64],
+                'E' => [127, 73, 73, 73, 65],
+                '.' => [0, 96, 96, 0, 0],
+                '-' => [8; 5],
+                '/' => [64, 32, 8, 2, 1],
                 _ => [0; 5],
             };
             for (j, bits) in cols.iter().enumerate() {
@@ -108,34 +139,267 @@ impl Canvas {
     }
 }
 
-/// CPU and memory in percent, up to 24h, from the existing minute history.
-pub fn render(points: &[Point], total: u64, now: i64) -> Result<Vec<u8>> {
+// A compact status card for the private bot menu and connector previews.
+// Rasterize the landscape on a 200 x 50 pixel grid. Only numeric sensor
+// values are placed in the image. Host names and logs stay in the caption.
+pub fn cover(s: &Snapshot, now: i64) -> Result<Vec<u8>> {
+    ensure!(s.ts > 0, "Нет снимка сервера");
+    let mut image = Canvas(vec![0; (W + 1) * H]);
+    let ridge = |x: usize, base: usize, peaks: &[(usize, usize)]| -> usize {
+        peaks
+            .iter()
+            .fold(base, |y, (pos, h)| y.min(h + x.abs_diff(*pos) * 2 / 3))
+    };
+    for x in 0..200usize {
+        let grain = (x * 43 + x * x * 5) % 11;
+        let far = ridge(
+            x,
+            37,
+            &[
+                (86, 20),
+                (102, 17),
+                (114, 21),
+                (124, 25),
+                (163, 29),
+                (183, 16),
+                (197, 21),
+            ],
+        ) + grain / 6;
+        let near = ridge(
+            x,
+            41,
+            &[
+                (73, 18),
+                (86, 26),
+                (96, 28),
+                (111, 33),
+                (178, 33),
+                (187, 26),
+                (199, 20),
+            ],
+        ) + grain / 7;
+        for y in 0..50usize {
+            let hash = (x * 43 + y * 67 + x * y * 13) % 191;
+            let sun = (x as i32 - 147).pow(2) + (y as i32 - 22).pow(2);
+            let mut color = if y >= 38 {
+                // Reflected light in short horizontal streaks.
+                let band = (y * 17 + x / 5 * 7 + x / 5 * y) % 13;
+                let offset = (y * 13 % 9) as i32 - 4;
+                let dx = (x as i32 - 147 - offset).unsigned_abs() as usize;
+                if dx < 5 + band / 2 && y % 3 != 0 {
+                    if dx < 4 { 16 } else { 15 }
+                } else if dx < 15 && band < 8 {
+                    14
+                } else if band < 3 {
+                    12
+                } else {
+                    17 + (y - 38) as u8 / 5
+                }
+            } else if sun < 92 {
+                if y == 26 || y == 30 { 15 } else { 16 }
+            } else if y < 14 && hash < 2 {
+                3
+            } else if y > 13 && (x + y * 14) % 69 < 16 && y % 7 == 1 {
+                14
+            } else {
+                9 + (y / 6) as u8 + u8::from(sun < 310)
+            };
+            if y >= far && y < 38 {
+                color = 17;
+            }
+            if y >= near
+                && (y <= 40 || x < 100 + (y - 41) * 3 || x > 178usize.saturating_sub((y - 41) * 3))
+            {
+                color = 18;
+            }
+            if y >= 39 && (x < 110 + (y - 39) * 2 || x > 174usize.saturating_sub((y - 39) * 2)) {
+                color = 19;
+            }
+            if x < 78 {
+                color = 7;
+            } else if x < 98 {
+                let t = x - 78;
+                let rgb = PALETTE[color as usize];
+                let brightness = (rgb[0] as usize + rgb[1] as usize + rgb[2] as usize) / 3;
+                color = 20 + ((brightness.saturating_sub(24) * t / 20) / 8).min(7) as u8;
+            }
+            image.rect(x * 4, y * 4, 4, 4, color);
+        }
+    }
+    for (x, height) in [
+        (85, 11),
+        (90, 21),
+        (95, 14),
+        (101, 18),
+        (107, 9),
+        (111, 13),
+        (119, 8),
+        (173, 10),
+        (178, 14),
+        (184, 11),
+        (190, 22),
+        (197, 29),
+    ] {
+        for y in 0..height {
+            let w = (y / 3).min(1 + y % 4);
+            let left = (x - w) * 4;
+            let width = ((2 * w + 1) * 4).min(W - left);
+            image.rect(left, (45 - height + y) * 4, width, 4, 0);
+        }
+    }
+    // A small stepped mark keeps the cover recognizable in phone previews.
+    for i in 0..3 {
+        for j in 0..12usize {
+            image.rect(
+                36 + j * 4,
+                42 + i * 14 + (j.abs_diff(5)) * 2,
+                4,
+                8,
+                [3, 6, 2][i],
+            );
+        }
+    }
+    image.text(104, 51, "ARIVO", 6, 3);
+    let minutes = (s.ts / 60 + 180).rem_euclid(1440);
+    image.text(
+        38,
+        135,
+        &format!("{:02}:{:02} MSK", minutes / 60, minutes % 60),
+        2,
+        2,
+    );
+    let online = now.saturating_sub(s.ts) < 60;
+    image.rect(172, 136, 12, 12, if online { 4 } else { 6 });
+    image.text(198, 135, if online { "LIVE" } else { "STALE" }, 2, 3);
+    let ratio = |n: Option<u64>, total: u64| {
+        n.filter(|_| total > 0)
+            .map(|v| 100. * v as f64 / total as f64)
+    };
+    for (i, (key, value, color)) in [
+        ("CPU", s.usage.cpu, 4),
+        ("RAM", ratio(s.usage.ram, s.host.total), 5),
+        ("DISK", ratio(s.usage.disk, s.host.capacity), 8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 38 + i * 253;
+        let measured = value.filter(|n| n.is_finite()).map(|n| n.clamp(0., 100.));
+        let label = measured.map_or_else(|| "--".into(), |v| format!("{v:.1}%"));
+        image.text(x, 221, key, 2, 2);
+        image.text(x, 251, &label, 5, 3);
+        image.rect(x, 301, 213, 7, 1);
+        if let Some(v) = measured {
+            image.rect(x, 301, (v * 2.13).round() as usize, 7, color);
+        }
+    }
+    image.encode()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Series {
+    Cpu,
+    Memory,
+    Disk,
+    Receive,
+    Send,
+}
+impl Series {
+    fn value(self, p: &Point, host: &Host) -> Option<f64> {
+        let ratio = |n: Option<u64>, total: u64| {
+            n.filter(|_| total > 0)
+                .map(|v| 100. * v as f64 / total as f64)
+        };
+        match self {
+            Self::Cpu => p.usage.cpu,
+            Self::Memory => ratio(p.usage.ram, host.total),
+            Self::Disk => ratio(p.usage.disk, host.capacity),
+            Self::Receive => p.usage.rx.map(|v| v as f64 / 125000.),
+            Self::Send => p.usage.tx.map(|v| v as f64 / 125000.),
+        }
+        .filter(|v| v.is_finite() && *v >= 0.)
+    }
+    fn style(self) -> (&'static str, u8) {
+        match self {
+            Self::Cpu => ("CPU", 4),
+            Self::Memory => ("RAM", 5),
+            Self::Disk => ("DISK", 8),
+            Self::Receive => ("IN", 6),
+            Self::Send => ("OUT", 8),
+        }
+    }
+}
+
+pub fn render(points: &[Point], host: &Host, page: &str, now: i64) -> Result<Vec<u8>> {
+    use Series::*;
     ensure!(points.len() <= 1441, "Слишком много измерений");
+    let channels: &[Series] = match page {
+        "/cpu" => &[Cpu],
+        "/ram" => &[Memory],
+        "/disk" => &[Disk],
+        "/traffic" => &[Receive, Send],
+        "/status" => &[Cpu, Memory, Disk],
+        _ => anyhow::bail!("Нет графика для раздела"),
+    };
     let end = now / 60 * 60;
-    let usable = |p: &&Point| {
+    let mut valid = points.iter().filter(|p| {
         p.ts >= end - 86400
             && p.ts <= end
-            && (p.usage.cpu.is_some() || p.usage.ram.is_some() && total > 0)
-    };
-    let mut valid = points.iter().filter(usable);
+            && channels.iter().any(|key| key.value(p, host).is_some())
+    });
     let first = valid
         .next()
         .ok_or_else(|| anyhow::anyhow!("Пока нет измерений"))?;
     ensure!(valid.any(|p| p.ts > first.ts), "Пока мало измерений");
     let start = first.ts.min(end - 600);
+    let data = || points.iter().filter(|p| p.ts >= start && p.ts <= end);
     let mut image = Canvas(vec![0; (W + 1) * H]);
     image.rect(X, Y, R - X, B - Y, 7);
     image.text(30, 28, "ARIVO", 4, 6);
-    image.rect(228, 32, 16, 16, 4);
-    image.text(255, 29, "CPU", 3, 3);
-    image.rect(363, 32, 16, 16, 5);
-    image.text(390, 29, "RAM", 3, 3);
+    let net = page == "/traffic";
+    for (i, key) in channels.iter().enumerate() {
+        let (label, color) = key.style();
+        let x = 202 + i * 136;
+        image.rect(x, 32, 16, 16, color);
+        image.text(x + 26, 29, label, 3, 3);
+    }
+    let peak = data()
+        .flat_map(|p| channels.iter().filter_map(move |key| key.value(p, host)))
+        .fold(0., f64::max);
+    let (upper, scale, unit) = if net {
+        let (factor, label) = if peak < 1. {
+            (1000., "KBIT/S")
+        } else if peak >= 1000. {
+            (0.001, "GBIT/S")
+        } else {
+            (1., "MBIT/S")
+        };
+        let ceiling = ((peak * factor) / 4.).ceil().max(1.) * 4.;
+        (ceiling, factor, label)
+    } else if channels.len() == 1 {
+        ((peak.clamp(1., 100.) / 20.).ceil() * 20., 1., "%")
+    } else {
+        (100., 1., "%")
+    };
+    if net {
+        image.text(495, 32, unit, 2, 2);
+    }
     image.text(R - 35, 32, "MSK", 2, 2);
-    for percent in [0, 25, 50, 75, 100] {
-        let y = B - percent * (B - Y) / 100;
+    for i in 0..=4 {
+        let y = B - i * (B - Y) / 4;
         image.rect(X, y, R - X + 1, 1, 1);
-        let label = format!("{percent}%");
-        image.text(X - label.len() * 12 - 10, y - 7, &label, 2, 2);
+        let value = upper * i as f64 / 4.;
+        let label = if net && value >= 10000. {
+            format!("{:.0}K", value / 1000.)
+        } else if net {
+            format!("{value:.0}")
+        } else {
+            format!("{value:.0}%")
+        };
+        // Large counters must still fit in the left margin.
+        if label.len() <= 5 {
+            image.text(X - label.len() * 12 - 10, y - 7, &label, 2, 2);
+        }
     }
     for tick in 0..=4 {
         let x = X + tick * (R - X) / 4;
@@ -150,23 +414,16 @@ pub fn render(points: &[Point], total: u64, now: i64) -> Result<Vec<u8>> {
             2,
         );
     }
-    for color in [5, 4] {
+    for key in channels.iter().rev() {
+        let (_, color) = key.style();
         let mut prev = None;
-        for p in points.iter().filter(|p| p.ts >= start && p.ts <= end) {
-            let value = if color == 4 {
-                p.usage.cpu
-            } else {
-                p.usage
-                    .ram
-                    .filter(|_| total > 0)
-                    .map(|v| 100. * v as f64 / total as f64)
-            };
-            let Some(v) = value.filter(|v| v.is_finite()) else {
+        for p in data() {
+            let Some(v) = key.value(p, host) else {
                 prev = None;
                 continue;
             };
             let x = X + (p.ts - start) as usize * (R - X) / (end - start) as usize;
-            let y = B - (v.clamp(0., 100.) * (B - Y) as f64 / 100.).round() as usize;
+            let y = B - ((v * scale / upper).clamp(0., 1.) * (B - Y) as f64).round() as usize;
             if let Some((ts, position)) = prev
                 && (1..=90).contains(&(p.ts - ts))
             {
@@ -212,7 +469,15 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let started = std::time::Instant::now();
-        let data = render(&points, 100, now)?;
+        let data = render(
+            &points,
+            &Host {
+                total: 100,
+                ..Default::default()
+            },
+            "/status",
+            now,
+        )?;
         println!(
             "chart render us={} png_bytes={} canvas_bytes={}",
             started.elapsed().as_micros(),
@@ -243,8 +508,129 @@ mod tests {
         if let Some(path) = std::env::var_os("ARIVO_TEST_CHART") {
             std::fs::write(path, data)?;
         }
-        assert!(render(&[], 100, now).is_err());
-        assert!(render(&points[..1], 100, now).is_err());
+        assert!(
+            render(
+                &[],
+                &Host {
+                    total: 100,
+                    ..Default::default()
+                },
+                "/status",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            render(
+                &points[..1],
+                &Host {
+                    total: 100,
+                    ..Default::default()
+                },
+                "/status",
+                now
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn separate_views_are_distinct_small_and_never_fill_missing_intervals() -> Result<()> {
+        use std::collections::BTreeSet;
+        let now = crate::now() / 60 * 60;
+        let host = Host {
+            total: 10_000,
+            capacity: 1_000_000,
+            ..Default::default()
+        };
+        let points = (0..1440)
+            .filter(|i| *i < 660 || *i > 760)
+            .map(|i| {
+                let x = i as f64;
+                Point {
+                    ts: now - (1440 - i) * 60,
+                    step: 60,
+                    usage: Usage {
+                        cpu: Some(
+                            14. + 7. * (x / 33.).sin()
+                                + 4. * (x / 13.).sin()
+                                + 61. * (x / 57.).cos().powi(42),
+                        ),
+                        ram: Some(
+                            (2100. + 430. * (x / 150.).cos() + 90. * (x / 18.).sin() + x * 0.6)
+                                as u64,
+                        ),
+                        disk: Some(70000 + i as u64 * 10 + (i / 400) as u64 * 4900),
+                        rx: Some(
+                            (250000.
+                                + 190000. * (x / 50.).sin()
+                                + 2100000. * (x / 39.).cos().powi(30))
+                                as u64,
+                        ),
+                        tx: Some(
+                            (135000.
+                                + 110000. * (x / 50.).cos()
+                                + 530000. * (x / 71.).sin().powi(22))
+                                as u64,
+                        ),
+                        ..Default::default()
+                    },
+                    cpu_max: None,
+                    ram_max: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut images = BTreeSet::new();
+        for page in ["/start", "/status", "/cpu", "/ram", "/disk", "/traffic"] {
+            let time = std::time::Instant::now();
+            let png = if page == "/start" {
+                let s = Snapshot {
+                    host: host.clone(),
+                    ts: now,
+                    usage: Usage {
+                        cpu: Some(15.7),
+                        ram: Some(2530),
+                        disk: Some(99_000),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                cover(&s, now)?
+            } else {
+                render(&points, &host, page, now)?
+            };
+            println!(
+                "image {page} us={} bytes={}",
+                time.elapsed().as_micros(),
+                png.len()
+            );
+            assert!(png.len() < 64 * 1024);
+            assert!(images.insert(crate::util::digest(&png)));
+            let mut cursor = 8;
+            let mut raw = vec![];
+            while cursor < png.len() {
+                let len = u32::from_be_bytes(png[cursor..cursor + 4].try_into()?) as usize;
+                if &png[cursor + 4..cursor + 8] == b"IDAT" {
+                    flate2::read::ZlibDecoder::new(&png[cursor + 8..cursor + 8 + len])
+                        .read_to_end(&mut raw)?;
+                }
+                cursor += len + 12;
+            }
+            assert_eq!(raw.len(), (W + 1) * H);
+            assert!(raw.iter().all(|v| (*v as usize) < PALETTE.len()));
+            if page != "/start" {
+                assert!(
+                    (Y..=B).all(|y| !matches!(raw[y * (W + 1) + (X + R) / 2 + 1], 4 | 5 | 6 | 8))
+                );
+            }
+            if let Some(dir) = std::env::var_os("ARIVO_TEST_IMAGES") {
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{}.png", &page[1..])),
+                    png,
+                )?;
+            }
+        }
+        assert!(cover(&Snapshot::default(), now).is_err());
         Ok(())
     }
 }

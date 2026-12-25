@@ -214,6 +214,7 @@ async function fixture(page) {
     return resume;
   }
   const commands = (name) => calls.filter((c) => c.name === name).map((c) => c.body);
+  let discord = { enabled: true, has_secret: true, charts: false };
   let bot = {
     enabled: true,
     address: '12345',
@@ -280,12 +281,13 @@ async function fixture(page) {
     'panel/invite': () => ({ code: 'test-invitation', expires: ts + 600, fingerprint: 'fixture' }),
     'panel/revoke': () => true,
     'panel/channel-set': ({ channel, config }) => {
+      if (channel === 'discord') discord = { ...discord, charts: config.charts };
       if (channel === 'telegram')
         bot = { ...bot, delete_commands: config.delete_commands, charts: config.charts };
       return true;
     },
     'panel/channels': () => ({
-      channels: { telegram: bot, webhook: { enabled: true, has_secret: true } },
+      channels: { telegram: bot, discord, webhook: { enabled: true, has_secret: true } },
       rules: { traffic_gb: 5 },
     }),
     'panel/test-channel': () => true,
@@ -294,7 +296,7 @@ async function fixture(page) {
         id: 41,
         channel: 'webhook',
         state: sent ? 'sent' : 'failed',
-        message: 'test message',
+        message: 'Обновление · edge\n\nСервис  site:prod\nСостояние  Доставлено',
         ts,
         tries: sent ? 1 : 3,
       },

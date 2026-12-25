@@ -17,7 +17,7 @@ async fn expect<R: tokio::io::AsyncRead + Unpin>(
     }
     Ok(())
 }
-async fn smtp(secure_start: bool) -> Result<()> {
+async fn smtp(secure_start: bool, accepted: bool) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -67,7 +67,12 @@ async fn smtp(secure_start: bool) -> Result<()> {
             body.push_str(&line);
             ensure!(body.len() < 8192);
         }
-        io.write_all(b"250 Delivered\r\n").await?;
+        io.write_all(if accepted {
+            b"250 Delivered\r\n"
+        } else {
+            b"550 Not accepted\r\n"
+        })
+        .await?;
         let mut end = String::new();
         if io.read_line(&mut end).await.is_ok() && end.starts_with("QUIT") {
             let _ = io.write_all(b"221 Bye\r\n").await;
@@ -88,23 +93,30 @@ async fn smtp(secure_start: bool) -> Result<()> {
         secret: crate::util::random_token(18),
         ..Default::default()
     };
-    tokio::time::timeout(
+    let result = tokio::time::timeout(
         Duration::from_secs(8),
-        notify.deliver("mail", &c, "fixture notification"),
+        notify.deliver("mail", &c, "fixture notification", (now(), 123), None),
     )
-    .await??;
+    .await?;
+    assert_eq!(result.is_ok(), accepted);
     let message = tokio::time::timeout(Duration::from_secs(4), fixture).await???;
+    assert!(
+        message.contains("multipart/alternative")
+            && message.contains("text/plain")
+            && message.contains("text/html")
+    );
+    assert!(message.contains("<arivo-") && message.contains("-123@arivo.invalid>"));
     assert!(message.contains("fixture notification"));
     assert!(!message.contains(&c.secret));
     Ok(())
 }
 #[tokio::test]
 async fn smtp_direct_tls_validates_certificate_and_delivers() -> Result<()> {
-    smtp(true).await
+    smtp(true, true).await
 }
 #[tokio::test]
 async fn smtp_starttls_upgrades_before_authentication() -> Result<()> {
-    smtp(false).await
+    smtp(false, true).await
 }
 
 #[tokio::test]
@@ -249,14 +261,14 @@ async fn every_telegram_command_reads_its_own_source_without_revealing_the_envir
     })
     .await?;
     for (command, expected) in [
-        ("/status", "7.5%"),
+        ("/status", "7,5%"),
         ("/cpu", "CPU"),
         ("/ram", "ОЗУ"),
         ("/disk", "диск"),
-        ("/projects", "api:prod · работает"),
+        ("/projects", "api:prod\nРаботает"),
         ("/nodes", "lab-server"),
-        ("/top", "worker6 · 6 МиБ"),
-        ("/traffic", "1.00 ГиБ"),
+        ("/top", "worker6\n6 МиБ"),
+        ("/traffic", "1 ГиБ"),
         ("/alerts", "memory threshold"),
         ("/security", "owner login"),
         ("/deploys", "release-27"),
@@ -266,8 +278,8 @@ async fn every_telegram_command_reads_its_own_source_without_revealing_the_envir
         assert!(reply.contains(expected), "{command}");
         assert!(!reply.contains("private-fixture"));
         if command == "/top" {
-            assert_eq!(reply.lines().count(), 6);
-            assert_eq!(reply.lines().nth(1), Some("1. worker6 · 6 МиБ"));
+            assert_eq!(reply.matches(" МиБ").count(), 5);
+            assert!(reply.contains("1. worker6\n6 МиБ\n\n2. worker5"));
             assert!(!reply.contains("worker1"));
         }
     }
@@ -422,7 +434,7 @@ async fn telegram_replies_do_not_wait_for_slow_webhook_or_periodic_drain() -> Re
         );
         assert_eq!(reply["chat_id"], "123");
         let text = field(&reply, "text");
-        assert!(text.contains(token) && text.contains("lab <edge> & QA") && text.contains("12.5%"));
+        assert!(text.contains(token) && text.contains("lab <edge> & QA") && text.contains("12,5%"));
         assert_eq!(
             reply["entities"][0]["length"],
             text.lines().next().unwrap().encode_utf16().count()
@@ -462,15 +474,21 @@ async fn telegram_rate_limit_applies_to_new_commands_and_rotation_cancels_pendin
     };
     let mut channel = json!({"channel":"telegram","config":{"enabled":true,"address":"123","secret":"123:local_test_credential"}});
     n.call(&node, "channel-set", channel.clone()).await?;
-    let cfg = db.load::<Config>("channels").await?.unwrap();
+    assert!(
+        db.load::<Config>("channels")
+            .await?
+            .unwrap()
+            .channels
+            .contains_key("telegram")
+    );
     queue(&db, "telegram", "local", "old".into()).await?;
     let before = now();
-    n.drain(&node, &crate::fleet::Fleet::new(db.clone()), &cfg, true)
+    n.drain(&node, &crate::fleet::Fleet::new(db.clone()), "telegram")
         .await?;
     assert!(db.load::<i64>("tg-limited").await?.unwrap() >= before + 33);
     db.run(|c| enqueue(c, "telegram", "local", "private answer", true))
         .await?;
-    n.drain(&node, &crate::fleet::Fleet::new(db.clone()), &cfg, true)
+    n.drain(&node, &crate::fleet::Fleet::new(db.clone()), "telegram")
         .await?;
     let entries = n.call(&node, "deliveries", json!({})).await?;
     assert_eq!(entries[0]["tries"], 0);
@@ -509,9 +527,9 @@ async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -
     let alert = &events_out[0].1;
     let history = telegram::telegram_answer(&node, &fleet, "/alerts").await?;
     for response in [alert, &history] {
-        assert!(response.contains("Проверка HTTPS · site.arivo.test"));
+        assert!(response.contains("Проверка HTTPS\nsite.arivo.test"));
         assert!(response.contains("Установите локальный исполнитель"));
-        assert!(response.contains("alex · 192.0.2.9 · Firefox"));
+        assert!(response.contains("Пользователь  alex\nIP  192.0.2.9\nКлиент  Firefox"));
         assert!(!response.contains("sensitive-value"));
     }
     Ok(())
@@ -678,4 +696,8 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
     worker.abort();
     server.abort();
     Ok(())
+}
+#[tokio::test]
+async fn smtp_rejection_after_data_is_not_treated_as_success() -> Result<()> {
+    smtp(true, false).await
 }

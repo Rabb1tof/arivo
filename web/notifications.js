@@ -38,8 +38,9 @@ const visuals = {
 const topics = { urgent: 'Срочные', load: 'Нагрузка', deploy: 'Деплой', summary: 'Сводка' };
 const channelHelp = {
   telegram:
-    'Укажите токен бота и ID личного чата. Отправьте /start, чтобы открыть меню с кнопками. Команды доступны только для чтения. Бот обновляет одно сообщение, оповещения приходят отдельно.',
-  discord: 'Подключите вебхук текстового канала Discord. Упоминания отключены.',
+    'Укажите токен бота и ID личного чата. Отправьте /start, чтобы открыть меню с кнопками. Команды доступны только для чтения. Команда /start открывает новое меню даже после очистки чата. Кнопки обновляют текущее сообщение. Оповещения приходят отдельно.',
+  discord:
+    'Подключите вебхук текстового канала Discord. Arivo ждёт подтверждения отправки. Упоминания отключены.',
   mail: 'Письма отправляются через SMTP с TLS на порту 465 или STARTTLS на 587.',
   webhook: 'Укажите HTTPS-адрес. Arivo отправит JSON с полями source, ts и message.',
 };
@@ -125,10 +126,22 @@ on('channel', (id) => {
                   >
                 </div>
                 <div class="col">
-                  ${toggle('charts', 'График CPU и ОЗУ в сводке', !!c.charts)}
+                  ${toggle('charts', 'Карточка сервера и графики', !!c.charts)}
                   <small
-                    >До 24 часов истории в /status и ежедневном отчёте. Картинка создаётся на
-                    сервере при отправке.</small
+                    >Обложка в /start и графики за последние сутки в сводке, CPU, памяти, диске и
+                    трафике.</small
+                  >
+                </div>
+              </div>`
+            : ''
+        }
+        ${
+          id === 'discord'
+            ? html`<div class="col telegram-settings">
+                <div class="col">
+                  ${toggle('charts', 'Карточка сервера и графики', !!c.charts)}<small
+                    >Тест отправляет карточку сервера, а ежедневный отчёт — график CPU, памяти и
+                    диска.</small
                   >
                 </div>
               </div>`
@@ -145,8 +158,8 @@ onForm('channel', async (data, f, channel) => {
   const config = { ...data, enabled: true, port: Number(data.port || 0) };
   if (channel === 'telegram') {
     config.delete_commands = f.elements.delete_commands.checked;
-    config.charts = f.elements.charts.checked;
   }
+  if (channel === 'telegram' || channel === 'discord') config.charts = f.elements.charts.checked;
   await panel('channel-set', { channel, config });
   close();
   refresh();
@@ -191,7 +204,16 @@ export async function deliveries(signal) {
                 html`<div class="deliveryrow">
                   ${badge(...visuals[item.channel])}
                   <div class="grow break">
-                    <b>${names[item.channel]}</b> · ${item.message}
+                    ${
+                      item.message.includes('\n')
+                        ? html`<details class="delivery-body">
+                            <summary>
+                              <b>${names[item.channel]}</b> · ${item.message.split('\n')[0]}
+                            </summary>
+                            <div>${item.message.slice(item.message.indexOf('\n') + 1).trim()}</div>
+                          </details>`
+                        : html`<b>${names[item.channel]}</b> · ${item.message}`
+                    }
                     <div class="subtle">${stamp(item.ts)} · попыток ${item.tries}</div>
                   </div>
                   <span

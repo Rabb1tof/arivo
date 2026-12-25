@@ -50,27 +50,28 @@ fn keyboard(cmd: &str) -> Value {
 }
 
 fn telegram_payload(address: &str, text: &str) -> Value {
-    // Use entities, never interpret server names, log text or links as markup.
-    let first = text.lines().next().unwrap_or("");
+    // Telegram offsets are UTF-16 code units, including any emoji.
+    // User-controlled values stay plain text and cannot introduce markup.
     let mut entities = vec![];
-    if !first.is_empty() {
-        entities.push(json!({"type":"bold","offset":0,"length":first.encode_utf16().count()}));
+    let mut offset = 0;
+    for (style, before, body) in messages::lines(text) {
+        let kind = match style {
+            Style::Title | Style::Heading | Style::Value => Some("bold"),
+            Style::Detail => Some("italic"),
+            Style::Text => None,
+        };
+        let length = body.encode_utf16().count();
+        offset += before.encode_utf16().count();
+        if let Some(kind) = kind
+            && length > 0
+            && entities.len() < 80
+        {
+            entities.push(json!({"type":kind,"offset":offset,"length":length}));
+        }
+        offset += length + 1;
     }
     json!({"chat_id":address,"text":text,"entities":entities,"link_preview_options":{"is_disabled":true}})
 }
-
-async fn telegram_response(mut res: reqwest::Response) -> Result<Value> {
-    let mut buf = Vec::new();
-    while let Some(part) = res.chunk().await? {
-        ensure!(
-            buf.len() + part.len() <= 128 * 1024,
-            "Слишком большой ответ Telegram"
-        );
-        buf.extend_from_slice(&part);
-    }
-    Ok(serde_json::from_slice(&buf)?)
-}
-
 fn retry_after(value: &Value) -> i64 {
     value["parameters"]["retry_after"]
         .as_i64()
@@ -85,63 +86,178 @@ pub(super) async fn telegram_answer(
 ) -> Result<String> {
     let s = node.metrics.latest.borrow().clone();
     let host = &s.host.name;
-    let list = |title: &str, rows: Vec<String>| {
-        let body = if rows.is_empty() {
-            "Пока нет данных".into()
-        } else {
-            rows.join("\n")
-        };
-        format!("{title}\n{body}")
-    };
     let answer = match cmd {
-        "/start" => format!("Arivo · {host}\nВыберите раздел. Показатели обновляются в этом сообщении."),
+        "/start" => format!("Arivo · {host}\n\nВыберите раздел ниже."),
         "/status" => summary(&s),
         "/cpu" => {
-            let percent=|v:Option<f64>| v.map_or("—".to_string(),|x|format!("{x:.1}%"));
-            format!("⚙ CPU · {host}\nЗагрузка  {} · {} vCPU\nСредняя нагрузка за 1 / 5 / 15 мин\n{:.2}  /  {:.2}  /  {:.2}\nОжидание ввода-вывода  {}\nSteal  {}",
-                percent(s.usage.cpu), s.host.cores, s.load[0], s.load[1],s.load[2],percent(s.iowait),percent(s.steal))
-        },
-        "/ram" => format!("📊 ОЗУ · {host}\nЗанято  {}\nДоступно  {}\nПодкачка  {}",used(s.usage.ram,s.host.total),
-            s.usage.ram.map_or("—".into(),|ram|size(s.host.total.saturating_sub(ram))),
-            if s.swap_total>0 {used(Some(s.swap),s.swap_total)} else {"выключена".into()}),
-        "/disk" => format!("💾 Системный диск · {host}\nЗанято  {}\nСвободно  {}\nСвободных inode  {}",used(s.usage.disk,s.host.capacity),size(s.free),s.inodes_free),
-        "/projects" => list("📦 Инстансы",node.deployments().await?.iter()
-            .map(|d|format!("{} {} · {}",if d.runtime.running {"🟢"} else {"⚪"},d.config.id(),if d.runtime.running {"работает"}else{"остановлен"})).collect()),
+            let load = s.load.map(|v| format!("{v:.2}").replace('.', ","));
+            format!(
+                "{}\n\nЗагрузка  {}\nЯдер  {}\nОжидание ввода-вывода  {}\nSteal  {}\n\n\
+                 Средняя нагрузка\n1 мин  {}\n5 мин  {}\n15 мин  {}",
+                header(&s, "🟢 Процессор · CPU"),
+                percent(s.usage.cpu),
+                s.host.cores,
+                percent(s.iowait),
+                percent(s.steal),
+                load[0],
+                load[1],
+                load[2]
+            )
+        }
+        "/ram" => {
+            let free = s
+                .usage
+                .ram
+                .map_or("—".into(), |v| size(s.host.total.saturating_sub(v)));
+            let swap = if s.swap_total > 0 {
+                format!(
+                    "Подкачка · {}\nЗанято  {}\nВсего  {}",
+                    fraction(Some(s.swap), s.swap_total),
+                    size(s.swap),
+                    size(s.swap_total)
+                )
+            } else {
+                "Подкачка выключена".to_owned()
+            };
+            format!(
+                "{}\n\nОЗУ · {}\nЗанято  {}\nДоступно  {free}\nВсего  {}\n\n{swap}",
+                header(&s, "🟣 Память"),
+                fraction(s.usage.ram, s.host.total),
+                s.usage.ram.map_or("—".into(), size),
+                size(s.host.total)
+            )
+        }
+        "/disk" => format!(
+            "{}\n\nЗаполнено  {}\nЗанято  {}\nСвободно  {}\nВсего  {}\n\nСвободных inode  {}",
+            header(&s, "💾 Системный диск"),
+            fraction(s.usage.disk, s.host.capacity),
+            s.usage.disk.map_or("—".into(), size),
+            size(s.free),
+            size(s.host.capacity),
+            s.inodes_free
+        ),
+        "/projects" => {
+            let deployments = node.deployments().await?;
+            let active = deployments.iter().filter(|d| d.runtime.running).count();
+            let title = format!(
+                "📦 Инстансы · {host}\nРаботают {active} из {}",
+                deployments.len()
+            );
+            let rows = deployments.iter().map(|d| {
+                let (mark, state) = if d.runtime.running {
+                    ("🟢", "Работает")
+                } else {
+                    ("⚪", "Остановлен")
+                };
+                let version = &d.config.version;
+                let id = d.config.id();
+                if version.is_empty() {
+                    format!("{mark} {id}\n{state}")
+                } else {
+                    format!("{mark} {id}\n{state} · {version}")
+                }
+            });
+            list(&title, rows.collect())
+        }
         "/nodes" => {
-            let mut lines = vec![summary(&s)];
+            let compact = |v: &Snapshot| {
+                let state = if now().saturating_sub(v.ts) >= 60 {
+                    "Данные устарели"
+                } else {
+                    "В сети"
+                };
+                format!(
+                    "{} · {state}\nCPU  {}\nОЗУ  {}\nДиск  {}",
+                    v.host.name,
+                    percent(v.usage.cpu),
+                    fraction(v.usage.ram, v.host.total),
+                    fraction(v.usage.disk, v.host.capacity)
+                )
+            };
+            let mut rows = vec![compact(&s)];
             for (_, name, snap) in fleet.snapshots().await? {
-                lines.push(snap.map_or_else(|| format!("{name} · нет связи"), |v| summary(&v)));
+                rows.push(snap.map_or_else(|| format!("{name}\nНет связи"), |v| compact(&v)));
             }
-            lines.join("\n\n")
+            list("🖥 Серверы", rows)
         }
         "/top" => {
-            let mut rows = s.services.iter().filter_map(|(id,u)|u.ram.map(|ram|(id,ram))).collect::<Vec<_>>();
-            rows.sort_by_key(|(_,ram)|std::cmp::Reverse(*ram));
-            let deployments=node.deployments().await?;
-            list("📈 По использованию ОЗУ · топ 5",rows.into_iter().take(5).enumerate().map(|(index,(id,ram))|{
-                let name = deployments.iter().find(|d|d.runtime.targets.contains(id))
-                    .map(|d|d.config.id()).unwrap_or_else(||id.split_once(':').map_or(id.as_str(),|(_,name)|name).into());
-                format!("{}. {name} · {}",index+1,size(ram))
-            }).collect())
+            let mut rows = s
+                .services
+                .iter()
+                .filter_map(|(id, u)| u.ram.map(|ram| (id, ram)))
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|(_, ram)| std::cmp::Reverse(*ram));
+            let deployments = node.deployments().await?;
+            let top = rows
+                .into_iter()
+                .take(5)
+                .enumerate()
+                .map(|(index, (id, ram))| {
+                    let fallback = id.split_once(':').map_or(id.as_str(), |(_, name)| name);
+                    let name = deployments
+                        .iter()
+                        .find(|d| d.runtime.targets.contains(id))
+                        .map(|d| d.config.id())
+                        .unwrap_or_else(|| fallback.to_owned());
+                    format!("{}. {name}\n{}", index + 1, size(ram))
+                });
+            list(&header(&s, "📊 Топ сервисов по ОЗУ"), top.collect())
         }
         "/traffic" => {
             let report = node.metrics.traffic(s.host.interface.clone(), 30).await?;
-            let total=|key:&str|report["data"].as_array().into_iter().flatten().filter_map(|v|v[key].as_u64()).fold(0u64,u64::saturating_add);
-            let (rx,tx)=(total("rx"),total("tx"));
-            format!("↕ Трафик за 30 дней · {}\n↓ Получено  {}\n↑ Отправлено  {}\nВсего  {}", s.host.interface, size(rx),size(tx),size(rx.saturating_add(tx)))
+            let total = |key: &str| {
+                report["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v[key].as_u64())
+                    .fold(0u64, u64::saturating_add)
+            };
+            let (rx, tx) = (total("rx"), total("tx"));
+            let speed = |bytes: Option<u64>| {
+                bytes.map_or_else(
+                    || "—".into(),
+                    |v| format!("{:.2} Мбит/с", v as f64 / 125000.).replace('.', ","),
+                )
+            };
+            format!(
+                "{}\n\nСейчас · {}\n↓ Входящий  {}\n↑ Исходящий  {}\n\n\
+                 За 30 дней\n↓ Получено  {}\n↑ Отправлено  {}\nВсего  {}",
+                header(&s, "↕ Сетевой трафик"),
+                s.host.interface,
+                speed(s.usage.rx),
+                speed(s.usage.tx),
+                size(rx),
+                size(tx),
+                size(rx.saturating_add(tx))
+            )
         }
         "/alerts" | "/security" | "/deploys" => {
-            let (title, kinds):(_, &[_]) = match cmd {
-                "/alerts" => ("🔔 Оповещения и ошибки", &["alert","error"]),
-                "/security" => ("🔐 Безопасность",&["security","error"]),
-                _ => ("📦 Последние развёртывания",&["deploy","project"]),
+            let (title, kinds): (_, &[_]) = match cmd {
+                "/alerts" => ("🔔 Оповещения и ошибки", &["alert", "error"]),
+                "/security" => ("🔐 Безопасность", &["security", "error"]),
+                _ => ("📦 Развёртывания", &["deploy", "project"]),
             };
-            let mut events=vec![];
-            for kind in kinds {events.extend(node.db.events(Some((*kind).into()),8).await?);}
-            events.sort_by_key(|e|std::cmp::Reverse(e["id"].as_i64()));
-            list(title, events.iter().take(8).map(event_line).collect())
+            let mut events = vec![];
+            for kind in kinds {
+                events.extend(node.db.events(Some((*kind).into()), 8).await?);
+            }
+            events.sort_by_key(|e| std::cmp::Reverse(e["id"].as_i64()));
+            list(
+                &format!("{title}\n{host}"),
+                events.iter().take(8).map(event_line).collect(),
+            )
         }
-        _ => "Arivo · Команды\n\n🖥 Серверы и проекты\n/status — сводка сервера\n/nodes — все серверы\n/projects — инстансы\n/deploys — последние развёртывания\n\n📊 Ресурсы\n/cpu — загрузка процессора\n/ram — память и подкачка\n/disk — место на диске\n/top — топ сервисов по ОЗУ\n/traffic — трафик за 30 дней\n\n🔔 События\n/alerts — оповещения и ошибки\n/security — входы и действия".into(),
+        _ => concat!(
+            "Arivo · Команды\n\n",
+            "Серверы и проекты\n/status — сводка сервера\n/nodes — все серверы\n",
+            "/projects — инстансы\n/deploys — развёртывания\n\n",
+            "Ресурсы\n/cpu — процессор\n/ram — память и подкачка\n",
+            "/disk — место на диске\n/top — топ по памяти\n/traffic — трафик за 30 дней\n\n",
+            "События\n/alerts — оповещения и ошибки\n/security — входы и действия\n\n",
+            "/start — открыть новое меню"
+        )
+        .into(),
     };
     Ok(answer)
 }
@@ -170,72 +286,29 @@ fn command_message(update: &Value, cmd: &str) -> Option<i64> {
         .filter(|id| *id > 0)
 }
 
-async fn chart(node: &Node, fleet: &crate::fleet::Fleet, server: &str) -> Result<Vec<u8>> {
-    let (total, points) = if server == "local" {
-        let total = node.metrics.latest.borrow().host.total;
-        (total, node.metrics.history("host", 86400).await?)
-    } else {
-        let total = fleet
-            .snapshots()
-            .await?
-            .into_iter()
-            .find(|(id, _, _)| id == server)
-            .and_then(|(_, _, s)| s)
-            .context("Нет данных агента")?
-            .host
-            .total;
-        let points = fleet
-            .call(server, "history", &json!({"series":"host","range":86400}))
-            .await?;
-        (total, serde_json::from_value(points)?)
-    };
-    tokio::task::spawn_blocking(move || crate::chart::render(&points, total, now())).await?
-}
-
-// Fixed field names. Caption and keyboard are encoded as Bot API form values.
-// The boundary is random, never derived from a command, address or caption.
 fn photo_request(
     client: &reqwest::Client,
     url: String,
     payload: &Value,
     png: &[u8],
 ) -> reqwest::RequestBuilder {
-    let boundary = format!("arivo-{}", uuid::Uuid::new_v4().simple());
-    let mut body = Vec::with_capacity(png.len() + 4096);
-    let mut part = |name: &str, value: &str| {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            )
-            .as_bytes(),
-        );
-    };
-    part("chat_id", field(payload, "chat_id"));
+    let mut fields = vec![("chat_id", field(payload, "chat_id").to_owned())];
     if let Some(keys) = payload.get("reply_markup") {
-        part("reply_markup", &keys.to_string());
+        fields.push(("reply_markup", keys.to_string()));
     }
     if let Some(id) = payload["message_id"].as_i64() {
-        part("message_id", &id.to_string());
-        part(
+        fields.push(("message_id", id.to_string()));
+        fields.push((
             "media",
-            &json!({"type":"photo","media":"attach://photo","caption":payload["text"],
+            json!({"type":"photo","media":"attach://photo","caption":payload["text"],
             "caption_entities":payload["entities"]})
             .to_string(),
-        );
+        ));
     } else {
-        part("caption", field(payload, "text"));
-        part("caption_entities", &payload["entities"].to_string());
+        fields.push(("caption", field(payload, "text").to_owned()));
+        fields.push(("caption_entities", payload["entities"].to_string()));
     }
-    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"arivo.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
-    body.extend_from_slice(png);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    client
-        .post(url)
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body)
+    media::upload(client, &url, &fields, "photo", png)
 }
 
 impl Notifications {
@@ -314,19 +387,43 @@ impl Notifications {
 
     // The reply has already succeeded. Best-effort cleanup cannot change
     // its delivery state or cause a second reply on a Telegram error.
-    async fn delete_telegram(&self, ch: &Channel, id: i64) {
+    async fn delete_telegram(&self, ch: &Channel, previous: Option<i64>, command: Option<i64>) {
         static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let (op, body) = match (previous, command) {
+            (Some(old), Some(cmd)) if old != cmd => (
+                "deleteMessages",
+                json!({"chat_id":ch.address,"message_ids":[old,cmd]}),
+            ),
+            (Some(id), _) | (_, Some(id)) => (
+                "deleteMessage",
+                json!({"chat_id":ch.address,"message_id":id}),
+            ),
+            _ => return,
+        };
         let Ok(client) = self.client().await else {
             return;
         };
         let req = client
-            .post(self.telegram_url(&ch.secret, "deleteMessage"))
+            .post(self.telegram_url(&ch.secret, op))
             .timeout(Duration::from_secs(3))
-            .json(&json!({"chat_id":ch.address,"message_id":id}));
+            .json(&body);
+        let fallback = command.filter(|_| op == "deleteMessages").map(|id| {
+            client
+                .post(self.telegram_url(&ch.secret, "deleteMessage"))
+                .timeout(Duration::from_secs(3))
+                .json(&json!({"chat_id":ch.address,"message_id":id}))
+        });
         if let Ok(permit) = LIMIT.acquire().await {
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = req.send().await;
+                // An older menu may no longer be deletable. The new incoming
+                // command can still be cleaned up on its own.
+                if let Ok(result) = req.send().await
+                    && result.status() == reqwest::StatusCode::BAD_REQUEST
+                    && let Some(single) = fallback
+                {
+                    let _ = single.send().await;
+                }
             });
         }
     }
@@ -340,15 +437,17 @@ impl Notifications {
         message: &str,
     ) -> Result<Option<i64>> {
         let db = &node.db;
-        let (cmd, clean, summary, menu, last_photo) = db
+        let (cmd, clean, summary, menu, last_photo, fresh) = db
             .run(move |c| {
                 use crate::store::get;
                 let cmd = get::<String>(c, &format!("tg-reply:{id}"))?;
                 let clean = get::<i64>(c, &format!("tg-clean:{id}"))?;
                 let summary = get::<String>(c, &format!("tg-summary:{id}"))?;
                 let menu = get::<i64>(c, "tg-menu")?;
-                let photo = get::<(i64, i64)>(c, "tg-photo")?;
-                Ok((cmd, clean, summary, menu, photo))
+                let photo = get::<Value>(c, "tg-photo")?.unwrap_or(Value::Null);
+                let fresh = cmd.as_deref() == Some("/start")
+                    && get::<bool>(c, &format!("tg-fresh:{id}"))? == Some(true);
+                Ok((cmd, clean, summary, menu, photo, fresh))
             })
             .await?;
         let mut payload = telegram_payload(&ch.address, message);
@@ -356,24 +455,27 @@ impl Notifications {
             payload["reply_markup"] = keyboard(command);
         }
         let mut edit = cmd.as_ref().and(menu);
-        let was_photo = last_photo.is_some_and(|(mid, _)| Some(mid) == edit);
-        let wants_photo = ch.charts && (cmd.as_deref() == Some("/status") || summary.is_some());
-        // Refresh the caption between minute samples without re-uploading a file.
+        let was_photo = edit.is_some() && last_photo[0].as_i64() == edit;
+        let page = cmd.as_deref().unwrap_or("/status");
+        let wants_photo = ch.charts
+            && (summary.is_some()
+                || matches!(
+                    cmd.as_deref(),
+                    Some("/start" | "/status" | "/cpu" | "/ram" | "/disk" | "/traffic")
+                ));
         let minute = now() / 60;
+        // Never reuse another view's image. v0.1.6 had only /status and
+        // persisted just the id and minute, so refresh it on first use.
         let mut reuse =
-            wants_photo && was_photo && last_photo.is_some_and(|(_, time)| time == minute);
+            !fresh && wants_photo && was_photo && last_photo[1] == minute && last_photo[2] == page;
         let mut picture = if wants_photo && !reuse {
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                chart(node, fleet, summary.as_deref().unwrap_or("local")),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
+            media::picture(node, fleet, summary.as_deref().unwrap_or("local"), page).await
         } else {
             None
         };
-        let mut replace = None;
+        // Editing can succeed after a user clears their own chat history.
+        // A typed /start must recreate a visible menu. Inline "Menu" stays in place.
+        let mut replace = if fresh { edit.take() } else { None };
         let client = self.client().await?;
         loop {
             // Telegram can add media to a text menu, but not remove it. Only
@@ -410,7 +512,7 @@ impl Notifications {
             };
             let res = request.send().await?;
             let status = res.status();
-            let response = telegram_response(res).await?;
+            let response = response_body(res).await?;
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 return Ok(Some(retry_after(&response)));
             }
@@ -438,13 +540,22 @@ impl Notifications {
                 status.is_success() && response["ok"] == true,
                 "Telegram не принял сообщение"
             );
+            // A standalone notification may be scheduled by Telegram (id 0).
+            // A menu needs an immediately usable id before it can replace the old one.
+            let mid = edit
+                .or_else(|| response["result"]["message_id"].as_i64())
+                .filter(|v| *v > 0 || (*v == 0 && cmd.is_none()))
+                .context("Telegram не вернул номер сообщения")?;
             if cmd.is_some() && (edit.is_none() || picture.is_some()) {
-                let mid = edit
-                    .or_else(|| response["result"]["message_id"].as_i64())
-                    .filter(|v| *v > 0)
-                    .context("Telegram не вернул номер сообщения")?;
+                if edit.is_none() {
+                    ensure!(
+                        Some(mid) != replace && Some(mid) != clean,
+                        "Telegram не подтвердил новое сообщение"
+                    );
+                }
                 let channel = ch.clone();
                 let photo = picture.is_some();
+                let page = page.to_owned();
                 db.run(move |c| {
                     let tx = c.transaction()?;
                     if crate::store::get::<Config>(&tx, "channels")?.is_some_and(|cfg| {
@@ -454,7 +565,7 @@ impl Notifications {
                     }) {
                         crate::store::put(&tx, "tg-menu", &mid)?;
                         if photo {
-                            crate::store::put(&tx, "tg-photo", &(mid, minute))?;
+                            crate::store::put(&tx, "tg-photo", &(mid, minute, page))?;
                         } else {
                             tx.execute("DELETE FROM kv WHERE k='tg-photo'", [])?;
                         }
@@ -466,16 +577,10 @@ impl Notifications {
             }
             break;
         }
-        if let Some(mid) = replace {
-            self.delete_telegram(ch, mid).await;
-        }
-        if let Some(mid) = clean
-            && ch.delete_commands.unwrap_or(true)
-            && cmd.is_some()
-            && Some(mid) != menu
-        {
-            self.delete_telegram(ch, mid).await;
-        }
+        let incoming = clean.filter(|&mid| {
+            ch.delete_commands.unwrap_or(true) && cmd.is_some() && Some(mid) != menu
+        });
+        self.delete_telegram(ch, replace, incoming).await;
         Ok(None)
     }
 
@@ -497,11 +602,11 @@ impl Notifications {
                 .send()
                 .await?;
             if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let seconds = retry_after(&telegram_response(res).await?);
+                let seconds = retry_after(&response_body(res).await?);
                 tokio::time::sleep(Duration::from_secs(seconds as u64)).await;
                 continue;
             }
-            let response = telegram_response(res.error_for_status()?).await?;
+            let response = response_body(res.error_for_status()?).await?;
             let updates = response["result"]
                 .as_array()
                 .context("Неверный ответ Telegram")?;
@@ -519,12 +624,17 @@ impl Notifications {
                 let Some(cmd) = self.input(&node.db, ch, update).await? else {
                     continue;
                 };
+                let fresh = cmd == "/start"
+                    && update["message"].is_object()
+                    && update.get("callback_query").is_none();
                 let clean = if ch.delete_commands.unwrap_or(true) {
                     command_message(update, cmd)
                 } else {
                     None
                 };
-                let answer=telegram_answer(node,fleet,cmd).await.unwrap_or_else(|_|"Arivo · Не удалось получить данные\nПовторите команду через несколько секунд.".into());
+                let answer = telegram_answer(node, fleet, cmd).await.unwrap_or_else(|_| {
+                    "Arivo · Не удалось получить данные\nПовторите команду через несколько секунд.".into()
+                });
                 // Commit the reply and the polling cursor together. A restart
                 // between two updates must not replay the first command.
                 let channel = ch.clone();
@@ -544,13 +654,14 @@ impl Notifications {
                         enqueue(&tx, "telegram", "local", &answer, true)?;
                         let id=tx.last_insert_rowid();
                         crate::store::put(&tx,&format!("tg-reply:{id}"),&cmd)?;
+                        if fresh {crate::store::put(&tx,&format!("tg-fresh:{id}"),&true)?;}
                         if let Some(mid)=clean {crate::store::put(&tx,&format!("tg-clean:{id}"),&mid)?;}
                         crate::store::put(&tx, "tg-offset", &next)?;
                         tx.commit()?;
                         Ok(())
                     })
                     .await?;
-                self.telegram_ready.notify_one();
+                self.signal("telegram");
                 saved = offset;
             }
             if saved != offset {

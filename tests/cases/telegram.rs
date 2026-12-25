@@ -110,7 +110,7 @@ async fn processed_command_is_deleted_only_after_success_and_never_while_disable
         Ok(())
     })
     .await?;
-    n.drain(&node, &fleet, &cfg, true).await?;
+    n.drain(&node, &fleet, "telegram").await?;
     assert_eq!(calls.try_recv()?.0, "sendMessage");
     assert!(calls.try_recv().is_err());
     let earlier = entries[1]["id"].as_i64().unwrap();
@@ -119,7 +119,7 @@ async fn processed_command_is_deleted_only_after_success_and_never_while_disable
         Ok(())
     })
     .await?;
-    n.drain(&node, &fleet, &cfg, true).await?;
+    n.drain(&node, &fleet, "telegram").await?;
     assert_eq!(calls.try_recv()?.0, "sendMessage");
     let (op, body) = timeout(Duration::from_secs(3), calls.recv())
         .await?
@@ -137,7 +137,7 @@ async fn processed_command_is_deleted_only_after_success_and_never_while_disable
         Ok(())
     })
     .await?;
-    n.drain(&node, &fleet, &cfg, true).await?;
+    n.drain(&node, &fleet, "telegram").await?;
     assert_eq!(calls.try_recv()?.0, "editMessageText");
     assert!(
         timeout(Duration::from_millis(100), calls.recv())
@@ -230,7 +230,7 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
         .routes
         .insert("summary".into(), vec!["telegram".into()]);
     send_messages(&db, &rules, "local", vec![("summary", "Сводка".into())]).await?;
-    n.drain(&node, &fleet, &cfg, true).await?;
+    n.drain(&node, &fleet, "telegram").await?;
     let (op, data) = rx.try_recv()?;
     assert_eq!(op, "sendPhoto");
     assert!(!String::from_utf8_lossy(&data).contains("reply_markup"));
@@ -243,7 +243,7 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
         vec![("summary", "Следующая сводка".into())],
     )
     .await?;
-    n.drain(&node, &fleet, &cfg, true).await?;
+    n.drain(&node, &fleet, "telegram").await?;
     assert_eq!(rx.try_recv()?.0, "sendPhoto");
     let (op, data) = rx.try_recv()?;
     assert_eq!(op, "sendMessage");
@@ -255,6 +255,372 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
         n.call(&node, "deliveries", json!({})).await?[0]["state"],
         "sent"
     );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_alert_requires_ack_and_scheduled_delivery_does_not_replace_menu() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let bot = Notifications {
+        test_origin: Some(format!("http://{}", listener.local_addr()?)),
+        ..Default::default()
+    };
+    let router = Router::new().route(
+        "/botfixture/sendMessage",
+        post(|Json(body): Json<Value>| async move {
+            assert!(body.get("reply_markup").is_none());
+            let result = if body["text"] == "scheduled" {
+                json!({"message_id":0})
+            } else {
+                Value::Null
+            };
+            Json(json!({"ok":true,"result":result}))
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let cfg: Config = serde_json::from_value(json!({"rules":{},"channels":{
+        "telegram":{"enabled":true,"secret":"fixture","address":"123"}
+    }}))?;
+    db.save("channels", &cfg).await?;
+    db.save("tg-menu", &77i64).await?;
+    for (message, state) in [("missing", "waiting"), ("scheduled", "sent")] {
+        queue(&db, "telegram", "local", message.into()).await?;
+        bot.drain(&node, &fleet, "telegram").await?;
+        let all = bot.call(&node, "deliveries", json!({})).await?;
+        assert_eq!(all[0]["state"], state);
+        assert_eq!(db.load::<i64>("tg-menu").await?, Some(77));
+    }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_after_cleared_chat_sends_a_new_menu_before_removing_the_old_one() -> Result<()> {
+    // A previous message can still be editable by the bot even after the
+    // owner has cleared their copy of the conversation.
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (tx, mut rx) = mpsc::channel::<(String, Value)>(32);
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let router = Router::new().fallback(post(move |uri: Uri, Json(body): Json<Value>| {
+        let tx = tx.clone();
+        let counter = sent.clone();
+        async move {
+            let op = uri.path().rsplit('/').next().unwrap();
+            tx.send((op.into(), body)).await.unwrap();
+            if op == "sendMessage" {
+                let i = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // A request without a valid new message ID is not a successful recovery.
+                let id = [0, 201, 202, 203][i];
+                return Json(json!({"ok":true,"result":{"message_id":id,"chat":{"id":123}}}));
+            }
+            Json(json!({"ok":true,"result":true}))
+        }
+    }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let bot = Notifications {
+        test_origin: Some(base),
+        ..Default::default()
+    };
+    let mut cfg: Config = serde_json::from_value(json!({"rules":{},"channels":{
+        "telegram":{"enabled":true,"secret":"fixture","address":"123"}
+    }}))?;
+    db.save("channels", &cfg).await?;
+    db.save("tg-menu", &18i64).await?;
+    // Process one update at a time even with no polling worker in the next process.
+    for i in 1..=3 {
+        if i == 2 {
+            cfg.channels.get_mut("telegram").unwrap().delete_commands = Some(false);
+        }
+        if i == 3 {
+            cfg.channels.get_mut("telegram").unwrap().delete_commands = Some(true);
+        }
+        db.save("channels", &cfg).await?;
+        let cursor = i + 1;
+        let gate = async {
+            while db.load::<i64>("tg-offset").await.unwrap() != Some(cursor) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let single=Router::new().route("/botfixture/getUpdates",post(move ||async move{
+            let text=if i==2{"/start@fixture"}else{"/start"};
+            Json(json!({"ok":true,"result":[{"update_id":i,"message":{
+                "text":text,"message_id":100+i,"from":{"id":123},"chat":{"type":"private","id":123}
+            }}]}))
+        }));
+        let poll_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let poll = Notifications {
+            test_origin: Some(format!("http://{}", poll_listener.local_addr()?)),
+            ..Default::default()
+        };
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(poll_listener, single).await;
+        });
+        tokio::select! {
+            r=poll.telegram(&node,&cfg.channels["telegram"],&fleet)=>r?,
+            r=timeout(Duration::from_secs(3),gate)=>r?
+        }
+        task.abort();
+        if i == 1 {
+            bot.drain(&node, &fleet, "telegram").await?;
+            assert_eq!(rx.try_recv()?.0, "sendMessage");
+            assert!(rx.try_recv().is_err());
+            assert_eq!(db.load::<i64>("tg-menu").await?, Some(18));
+            db.run(|c| {
+                c.execute("UPDATE deliveries SET due=0 WHERE state='waiting'", [])?;
+                Ok(())
+            })
+            .await?;
+        }
+        bot.drain(&node, &fleet, "telegram").await?;
+        let (method, menu) = rx.try_recv()?;
+        assert_eq!(method, "sendMessage");
+        assert!(menu.get("message_id").is_none());
+        assert_eq!(
+            menu["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+            "arivo:/status"
+        );
+        assert_eq!(db.load::<i64>("tg-menu").await?, Some(200 + i));
+        let (cleanup, body) = timeout(Duration::from_secs(3), rx.recv()).await?.unwrap();
+        assert_eq!(body["chat_id"], "123");
+        if i == 2 {
+            assert_eq!(cleanup, "deleteMessage");
+            assert_eq!(body["message_id"], 201);
+        } else {
+            assert_eq!(cleanup, "deleteMessages");
+            assert_eq!(
+                body["message_ids"],
+                json!([if i == 1 { 18 } else { 202 }, 100 + i])
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_metrics_use_separate_pages_and_utf16_safe_headings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let mut snap = super::super::channels::sample(now());
+    snap.services.insert(
+        "docker:frontend".into(),
+        crate::metrics::Usage {
+            ram: Some(485_000_000),
+            ..Default::default()
+        },
+    );
+    snap.services.insert(
+        "systemd:arivo.service".into(),
+        crate::metrics::Usage {
+            ram: Some(6_050_000),
+            ..Default::default()
+        },
+    );
+    node.metrics.latest.send_replace(Arc::new(snap));
+    db.run(|c| {
+        c.execute(
+            "INSERT INTO daily VALUES(?1,'eth0',54127033210,8726971234)",
+            [now() / 86400 * 86400],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let trace = crate::trace::Trace::from_peer(Some("192.0.2.14".parse()?), "Firefox/140");
+    trace
+        .scope(async {
+            crate::trace::Trace::user("owner");
+            crate::trace::Trace::reason("Не удалось найти домен в DNS. Проверьте записи A и AAAA");
+            db.audit("error", "Проверка HTTPS · shop.example.test")
+                .await
+        })
+        .await?;
+    db.audit("deploy", "shop:prod · Развёрнута версия 2.4.0")
+        .await?;
+    let project = crate::deploy::Deployment {
+        config: serde_json::from_value(
+            json!({"project":"shop","instance":"prod","method":"docker","source":"sample:local","version":"2.4.0"}),
+        )?,
+        runtime: crate::deploy::Runtime {
+            running: true,
+            ..Default::default()
+        },
+    };
+    db.save("instance:shop:prod", &project).await?;
+    let mut previews = serde_json::Map::new();
+    for page in [
+        "/start",
+        "/status",
+        "/cpu",
+        "/ram",
+        "/disk",
+        "/traffic",
+        "/alerts",
+        "/top",
+        "/help",
+        "/projects",
+        "/nodes",
+        "/deploys",
+        "/security",
+    ] {
+        let reply = telegram_answer(&node, &fleet, page).await?;
+        let mut payload = telegram_payload("123", &reply);
+        let utf16 = reply.encode_utf16().collect::<Vec<_>>();
+        let mut last = 0;
+        for entity in payload["entities"].as_array().unwrap() {
+            let offset = entity["offset"].as_u64().unwrap() as usize;
+            let len = entity["length"].as_u64().unwrap() as usize;
+            assert!(offset >= last && len > 0);
+            let section = String::from_utf16(&utf16[offset..offset + len])?;
+            assert!(!section.contains('\n'));
+            last = offset + len;
+        }
+        assert!(reply.contains("\n\n") && reply.chars().count() <= 1500);
+        match page {
+            "/ram" => assert!(
+                reply.contains("ОЗУ · 25,3%\nЗанято  ") && reply.contains("\n\nПодкачка · 0%")
+            ),
+            "/traffic" => assert!(reply.contains("16,00 Мбит/с") && reply.contains("За 30 дней")),
+            "/alerts" => assert!(
+                reply.contains("Проверка HTTPS\nshop.example.test\nНе удалось")
+                    && reply.contains("\nIP  192.0.2.14")
+            ),
+            "/status" => {
+                assert!(reply.contains("Процессор · 15,7%") && reply.contains("Память · 25,3%"))
+            }
+            _ => {}
+        }
+        payload.as_object_mut().unwrap().remove("chat_id");
+        payload["reply_markup"] = keyboard(page);
+        previews.insert(page[1..].into(), payload);
+    }
+    let sample = field(&previews["status"], "text");
+    let email = mail_body(sample);
+    let discord = discord_body(sample);
+    if let Some(dir) = std::env::var_os("ARIVO_TEST_IMAGES") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::write(dir.join("sample-email.html"), email)?;
+        std::fs::write(dir.join("sample-discord.txt"), discord)?;
+        std::fs::write(
+            dir.join("sample-menu.json"),
+            serde_json::to_vec_pretty(&previews)?,
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn photo_menu_start_ignores_stale_media_and_switching_metrics_changes_the_image() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    node.metrics
+        .latest
+        .send_replace(Arc::new(super::super::channels::sample(now())));
+    db.run(|c| {
+        for minute in 1..=15i64 {
+            c.execute(
+                "INSERT INTO samples(resolution,ts,series,cpu,ram,disk,rx,tx,elapsed)
+                VALUES (60,?1,'host',?2,9000000,40000000000,?3,800000,60)",
+                rusqlite::params![now() / 60 * 60 - minute * 60, minute * 4, minute * 16000],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (tx, mut rx) = mpsc::channel::<(String, Bytes)>(15);
+    let router = Router::new().fallback(post(move |uri: Uri, body: Bytes| {
+        let tx = tx.clone();
+        async move {
+            let op = uri.path().rsplit('/').next().unwrap();
+            tx.send((op.into(), body)).await.unwrap();
+            if op == "deleteMessages" {
+                return (StatusCode::BAD_REQUEST, Json(json!({"ok":false})));
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"ok":true,"result":{"message_id":88}})),
+            )
+        }
+    }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let ch = Channel {
+        enabled: true,
+        charts: true,
+        address: "123".into(),
+        secret: "fixture".into(),
+        ..Default::default()
+    };
+    let cfg = Config {
+        channels: [("telegram".to_string(), ch.clone())].into(),
+        ..Default::default()
+    };
+    db.save("channels", &cfg).await?;
+    db.save("tg-menu", &55i64).await?;
+    db.save("tg-photo", &(55, now() / 60, "/start")).await?;
+    db.save("tg-reply:7", &"/start").await?;
+    db.save("tg-clean:7", &61i64).await?;
+    db.save("tg-fresh:7", &true).await?;
+    let bot = Notifications {
+        test_origin: Some(base),
+        ..Default::default()
+    };
+    bot.deliver_telegram(&node, &fleet, 7, &ch, "Arivo").await?;
+    let (op, body) = rx.try_recv()?;
+    assert_eq!(op, "sendPhoto");
+    assert!(body.windows(8).any(|s| s == b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(db.load::<i64>("tg-menu").await?, Some(88));
+    let (cleanup, payload) = timeout(Duration::from_secs(2), rx.recv()).await?.unwrap();
+    assert_eq!(cleanup, "deleteMessages");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&payload)?["message_ids"],
+        json!([55, 61])
+    );
+    let (individual, payload) = timeout(Duration::from_secs(2), rx.recv()).await?.unwrap();
+    assert_eq!(individual, "deleteMessage");
+    assert_eq!(serde_json::from_slice::<Value>(&payload)?["message_id"], 61);
+    let mut images = std::collections::BTreeSet::new();
+    for page in ["/status", "/cpu", "/ram", "/disk", "/traffic", "/start"] {
+        db.save("tg-reply:8", &page).await?;
+        let text = telegram_answer(&node, &fleet, page).await?;
+        bot.deliver_telegram(&node, &fleet, 8, &ch, &text).await?;
+        let (op, body) = rx.try_recv()?;
+        assert_eq!(op, "editMessageMedia");
+        let caption = String::from_utf8_lossy(&body);
+        assert!(
+            caption.contains("attach://photo") && caption.contains("name=\"message_id\"\r\n\r\n88")
+        );
+        let start = body
+            .windows(8)
+            .position(|w| w == b"\x89PNG\r\n\x1a\n")
+            .unwrap();
+        let end = body.windows(4).rposition(|w| w == b"IEND").unwrap();
+        assert!(images.insert(crate::util::digest(&body[start..end])));
+        assert_eq!(db.load::<i64>("tg-menu").await?, Some(88));
+    }
+    assert!(rx.try_recv().is_err());
     server.abort();
     Ok(())
 }

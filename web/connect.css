@@ -179,3 +179,14 @@
 .telegram-settings .switch {
   flex-shrink: 0;
 }
+.delivery-body summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.delivery-body > div {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-block: 10px;
+  line-height: 1.55;
+  color: var(--soft);
+}

@@ -613,6 +613,8 @@ async function run() {
     await act('test-channel', 'webhook').click();
     await confirm();
     await by('.deliveryrow').filter({ hasText: 'Ошибка' }).waitFor();
+    await by('.delivery-body summary').click();
+    assert.match(await by('.delivery-body').innerText(), /site:prod/);
     await act('retry-delivery', 'webhook:41').click();
     await by('.deliveryrow').filter({ hasText: 'Отправлено' }).waitFor();
     assert.deepEqual(api.commands('panel/test-channel'), [{ channel: 'webhook', node: 'local' }]);
@@ -635,6 +637,19 @@ async function run() {
     await shot('telegram-preferences');
     await dismiss();
     console.log('ok  browser_telegram_cleanup_and_charts_are_independent_and_keep_token');
+    await act('channel', 'discord').click();
+    assert.equal(await field('delete_commands').count(), 0);
+    assert.equal(await field('charts').isChecked(), false);
+    await field('charts').check();
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await ready();
+    assert.equal(api.commands('panel/channel-set').at(-1).config.charts, true);
+    await act('channel', 'discord').click();
+    assert.equal(await field('charts').isChecked(), true);
+    await shot('discord-settings');
+    await dismiss();
+    console.log('ok  browser_discord_images_are_optional_and_delivery_details_keep_lines');
 
     await nav('settings');
     await act('go', 'updates').click();
