@@ -399,7 +399,14 @@ async function run() {
     await nav('settings');
     await act('go', 'updates').click();
     await by('[data-change=update-checks]').uncheck();
-    await act('check-release').click();
+    // The check triggers a second request and replaces the whole view. Wait
+    // for the new release data before reading labels or measuring the layout.
+    await Promise.all([
+      page.waitForResponse(
+        (response) => response.url().endsWith('/panel/release') && response.ok(),
+      ),
+      act('check-release').click(),
+    ]);
     await ready();
     assert.deepEqual(api.commands('panel/update-checks'), [{ enabled: false }]);
     assert.equal(api.commands('panel/check-release').length, 1);
@@ -410,12 +417,17 @@ async function run() {
     assert.equal(await by('.release-history img').count(), 0);
     await shot('release-available');
     await page.setViewportSize({ width: 390, height: 844 });
-    const versionLabel = await by('.release-versions strong').boundingBox();
-    const updateLabel = await by('.release-state').boundingBox();
-    assert.ok(
-      updateLabel.y >= versionLabel.y + versionLabel.height,
-      'Release status overlaps the version',
-    );
+    await by('.release-state').waitFor();
+    const bounds = await by('.release-hero').evaluate((hero) => {
+      const version = hero.querySelector('.release-versions strong').getBoundingClientRect();
+      const state = hero.querySelector('.release-state').getBoundingClientRect();
+      return {
+        bottom: version.bottom,
+        top: state.top,
+        visible: version.height > 0 && state.height > 0,
+      };
+    });
+    assert.ok(bounds.visible && bounds.top >= bounds.bottom, 'Release status overlaps the version');
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     await page.setViewportSize({ width: 1380, height: 910 });
     await by('[name=target][value=edge]').uncheck();
