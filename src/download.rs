@@ -146,8 +146,17 @@ pub(crate) fn build_message(s: &str) -> bool {
     matches!(s, OVERLAY_ERROR | DISK_ERROR | FETCH_ERROR | BUILD_ERROR)
 }
 
+// Keep diagnostics outside the strict ownership/manifest inventory. Older
+// uninstallers must remain able to inspect the instance after a rollback.
+fn build_file(root: &Path, instance: &str) -> PathBuf {
+    root.join(format!(
+        "{}.build.log",
+        crate::runtime::workload_id(instance)
+    ))
+}
+
 pub(crate) async fn build(cmd: Command, root: &Path, config: &crate::deploy::Config) -> Result<()> {
-    let path = crate::runtime::state_dir(root, &config.id()).join("build.log");
+    let path = build_file(root, &config.id());
     let started = crate::now();
     let mut result = capture(cmd, 600, MAX_BUILD).await?;
     if result.timeout {
@@ -231,7 +240,7 @@ pub(super) async fn export(root: &Path, target: &str, lines: u32) -> Result<Valu
             .context("Укажите проект и инстанс")?;
         ident(project)?;
         ident(id)?;
-        let file = crate::runtime::state_dir(root, instance).join("build.log");
+        let file = build_file(root, instance);
         let bytes=crate::runtime::read_limited(&file,MAX_LOG as u64).context("Для этого инстанса нет журнала сборки. Он появляется после сборки Dockerfile в Arivo 0.2.1 или новее.")?;
         return bundle(&String::from_utf8_lossy(&bytes), lines as usize, false);
     }
@@ -322,10 +331,14 @@ mod tests {
         let failure = build(cmd, root.path(), &cfg).await.unwrap_err();
         assert_eq!(failure.to_string(), OVERLAY_ERROR);
         assert_eq!(
-            fs::metadata(dir.join("build.log"))?.permissions().mode() & 0o777,
+            fs::metadata(build_file(root.path(), &cfg.id()))?
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         let saved = decoded(&export(root.path(), "build:api:prod", 500).await?)?;
+        assert!(fs::read_dir(&dir)?.next().is_none());
         assert!(
             saved.contains("RUN build")
                 && saved.contains(OVERLAY_ERROR)

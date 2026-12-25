@@ -201,6 +201,9 @@ def check_actions(p, url, path):
         assert "snapshot-marker" in saved and "sensitive-fixture" not in saved
         assert project_rows()["test"] == final
         print("ok  failed_git_dockerfile_keeps_previous_instance_and_exports_sanitized_stderr")
+        assert final["id"] in root("arivo", "uninstall", "--dry-run")
+        assert project_rows()["test"] == final
+        print("ok  uninstall_preview_accepts_instances_with_failed_build_logs")
     finally:
         for item in project_rows().values():
             if item["runtime"]["running"]:
