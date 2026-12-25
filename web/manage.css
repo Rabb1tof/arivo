@@ -424,7 +424,12 @@ form .error:not(:empty) {
   gap: 12px;
   flex-wrap: wrap;
 }
+.release-hero .grow {
+  flex: 1 1 170px;
+}
 .release-versions {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -485,6 +490,14 @@ form .error:not(:empty) {
   }
 }
 @media (max-width: 640px) {
+  .release-hero > .row {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr);
+    gap: 5px 12px;
+  }
+  .release-state {
+    grid-column: 2;
+  }
   .release-component {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;

@@ -128,6 +128,23 @@ async function run() {
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Escape');
     assert.equal(await nodeMenu.inputValue(), 'local');
+    await nodeMenu.click();
+    await page.setViewportSize({ width: 1366, height: 840 });
+    await menu.waitFor({ state: 'detached' });
+    await nodeMenu.click();
+    await by('#side [data-rail][data-id=overview]').focus();
+    await menu.waitFor({ state: 'detached' });
+    await nodeMenu.click();
+    await page.evaluate(() => window.scrollBy(0, 120));
+    await menu.waitFor({ state: 'detached' });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.setViewportSize({ width: 1380, height: 910 });
+    await nodeMenu.click();
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await menu.waitFor({ state: 'detached' });
+    await ready();
+    assert.equal(await nodeMenu.inputValue(), 'local');
+    console.log('ok  select_dismisses_on_resize_scroll_focus_change_and_view_replacement');
     await nodeMenu.press('Enter');
     await page.keyboard.type('edge');
     await page.keyboard.press('Enter');
@@ -392,6 +409,15 @@ async function run() {
     await by('.release-changes').first().filter({ hasText: 'Выбор способа установки' }).waitFor();
     assert.equal(await by('.release-history img').count(), 0);
     await shot('release-available');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const versionLabel = await by('.release-versions strong').boundingBox();
+    const updateLabel = await by('.release-state').boundingBox();
+    assert.ok(
+      updateLabel.y >= versionLabel.y + versionLabel.height,
+      'Release status overlaps the version',
+    );
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.setViewportSize({ width: 1380, height: 910 });
     await by('[name=target][value=edge]').uncheck();
     await by('#update-count').filter({ hasText: '· 1' }).waitFor();
     await by('[name=target][value=edge]').check();
