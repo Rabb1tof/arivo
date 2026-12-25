@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Route {
     pub host: String,
     pub instance: String,
@@ -43,7 +43,7 @@ pub async fn panel(root: &Path, active: &str, pending: &str) -> Result<Value> {
         })
         .context("Отсутствует локальный адрес панели")?
         .parse::<u16>()?;
-    let occupied = !managed_listener()?;
+    let occupied = !managed_listener(&all)?;
     all.retain(|_, r| r.instance != "@panel");
     for name in [active, pending].into_iter().filter(|s| !s.is_empty()) {
         hostname(name)?;
@@ -76,7 +76,7 @@ pub fn routes(root: &Path) -> Result<Value> {
     Ok(json!(
         list(root)?
             .into_values()
-            .filter(|r| r.instance != "@panel")
+            .filter(|r| r.instance != "@panel" && !r.host.starts_with(':'))
             .collect::<Vec<_>>()
     ))
 }
@@ -90,25 +90,66 @@ fn upstream(target: &str) -> Result<SocketAddr> {
     );
     Ok(addr)
 }
+fn has_sites(all: &BTreeMap<String, Route>) -> bool {
+    all.values()
+        .any(|r| r.enabled && !r.external && !r.host.starts_with(':'))
+}
+fn check_port(port: u16) -> Result<()> {
+    let (http, https) = listener_ports()?;
+    ensure!(
+        port >= 1024 && port != http && port != https,
+        "Порт {port} зарезервирован, выберите другой"
+    );
+    Ok(())
+}
+/// Check before stopping the old workload. Disabled routes reserve their port
+/// for the next start, just like domains on stopped instances.
+pub fn check_publication(root: &Path, id: &str, port: u16) -> Result<()> {
+    if port == 0 {
+        return Ok(());
+    }
+    check_port(port)?;
+    if let Some(route) = list(root)?.get(&format!(":{port}")) {
+        ensure!(
+            route.instance == id,
+            "Порт {port} закреплён за другим инстансом"
+        );
+        if route.enabled && owned_unit() && Path::new("/run/arivo-caddy/admin.sock").exists() {
+            return Ok(());
+        }
+    }
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).with_context(|| {
+        format!("Порт {port} занят или недоступен. Выберите другой внешний порт")
+    })?;
+    Ok(())
+}
 fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     let (http, https) = listener_ports()?;
     let mut body = format!(
         "{{\n  admin unix//run/arivo-caddy/admin.sock\n  persist_config off\n  http_port {http}\n  https_port {https}\n}}\n"
     );
     for r in all.values().filter(|r| !r.external && r.enabled) {
-        hostname(&r.host)?;
-        let addr = r.target.parse::<SocketAddr>()?;
-        ensure!(
-            addr.ip().is_loopback()
-                || matches!(addr.ip(),std::net::IpAddr::V4(v) if v.is_private()),
-            "Недопустимый адрес проекта"
-        );
-        let tls = if r.host.ends_with(".test") {
-            "  tls internal\n"
+        let addr = upstream(&r.target)?;
+        if let Some(number) = r.host.strip_prefix(':') {
+            let port = number.parse::<u16>()?;
+            check_port(port)?;
+            ensure!(
+                r.instance != "@panel" && port.to_string() == number,
+                "Некорректный адрес HTTP"
+            );
+            body.push_str(&format!("\nhttp://:{port} {{\n"));
         } else {
-            ""
-        };
-        body.push_str(&format!("\n{} {{\n{tls}", r.host));
+            hostname(&r.host)?;
+            body.push_str(&format!("\n{} {{\n", r.host));
+            if r.host.ends_with(".test") {
+                body.push_str("  tls internal\n");
+            }
+        }
+        // Browsers scope cookies by host, not port. Never pass the panel's
+        // session cookie to an app sharing the same IP or hostname.
+        if r.instance != "@panel" {
+            body.push_str("  request_header Cookie \"(^|; *)arivo_[0-9a-f]+=[^;]*\" \"\"\n");
+        }
         if r.paths.is_empty() {
             body.push_str(&format!("  reverse_proxy {addr}\n"));
         } else {
@@ -250,8 +291,8 @@ fn listener_ports() -> Result<(u16, u16)> {
 pub fn owned_unit() -> bool {
     fs::read_to_string(UNIT).is_ok_and(|s| s.starts_with("[Unit]\nDescription=Arivo managed"))
 }
-fn managed_listener() -> Result<bool> {
-    if owned_unit() && Path::new("/run/arivo-caddy/admin.sock").exists() {
+fn managed_listener(all: &BTreeMap<String, Route>) -> Result<bool> {
+    if has_sites(all) && owned_unit() && Path::new("/run/arivo-caddy/admin.sock").exists() {
         return Ok(true);
     }
     let (http, https) = listener_ports()?;
@@ -321,7 +362,8 @@ async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
         return Ok(());
     }
     let mut conf = render(all)?;
-    if let Ok(env) = fs::read_to_string("/etc/arivo/panel.env")
+    if has_sites(all)
+        && let Ok(env) = fs::read_to_string("/etc/arivo/panel.env")
         && let Some(s) = env
             .lines()
             .find_map(|line| line.strip_prefix("ARIVO_ORIGIN="))
@@ -377,14 +419,23 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
     let mut all = list(root)?;
     let id = item.config.id();
     let had = all.values().any(|r| r.instance == id);
-    if !had && item.config.domains.is_empty() {
+    let port = item.config.publish;
+    if !had && item.config.domains.is_empty() && port == 0 {
         return Ok(());
     }
+    let managed = item.config.domains.is_empty() || managed_listener(&all)?;
     all.retain(|_, r| r.instance != id);
-    let managed = managed_listener()?;
-    for host in &item.config.domains {
-        hostname(host)?;
-        ensure!(!all.contains_key(host), "Имя принадлежит другому инстансу");
+    let listener = (port != 0).then(|| format!(":{port}"));
+    for host in item.config.domains.iter().chain(listener.iter()) {
+        let external = if Some(host) == listener.as_ref() {
+            check_port(port)?;
+            ensure!(!all.contains_key(host), "Порт {port} уже используется");
+            false
+        } else {
+            hostname(host)?;
+            ensure!(!all.contains_key(host), "Имя принадлежит другому инстансу");
+            !managed
+        };
         let target = item
             .runtime
             .endpoint
@@ -397,13 +448,77 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
                 instance: id.clone(),
                 target,
                 paths: item.runtime.path_targets.clone(),
-                external: !managed,
+                external,
                 enabled: item.runtime.running,
             },
         );
     }
     apply(root, &all).await?;
     write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)
+}
+
+/// Docker IPs are leases. Reconcile all affected sites in a single Caddy
+/// reload after a reboot or a container restart. Never start a stopped app.
+pub async fn refresh(root: &Path) -> Result<Value> {
+    let before = list(root)?;
+    let mut all = before.clone();
+    let ids = all
+        .values()
+        .filter(|r| r.instance != "@panel")
+        .map(|r| r.instance.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut updates = Vec::new();
+    let mut runtimes = BTreeMap::new();
+    for id in ids {
+        let mut item = crate::runtime::active(root, &id)?;
+        if !item.runtime.running || item.config.method == crate::deploy::Method::Systemd {
+            continue;
+        }
+        let previous = item.runtime.clone();
+        let ready = crate::containers::resolve_endpoints(&mut item)
+            .await
+            .is_ok();
+        for route in all.values_mut().filter(|r| r.instance == id) {
+            // Do not forward to a recycled address while a stack is unavailable.
+            route.enabled = ready;
+            if ready
+                && let Some(target) = &item.runtime.endpoint
+                && (route.target != *target || route.paths != item.runtime.path_targets)
+            {
+                route.target.clone_from(target);
+                route.paths.clone_from(&item.runtime.path_targets);
+            }
+        }
+        if ready {
+            runtimes.insert(id, item.runtime.clone());
+            if item.runtime != previous {
+                updates.push((previous, item));
+            }
+        }
+    }
+    // The usual read-only discovery must not block a deploy while inspecting
+    // Docker. Only commit if the route table and releases are still current.
+    if all != before || !updates.is_empty() {
+        let _lock = crate::runtime::lock(root)?;
+        ensure!(
+            list(root)? == before,
+            "Маршруты изменились во время проверки"
+        );
+        for (previous, item) in &updates {
+            ensure!(
+                crate::runtime::active(root, &item.config.id())?.runtime == *previous,
+                "Релиз изменился во время проверки"
+            );
+        }
+        if all != before {
+            apply(root, &all).await?;
+            write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
+        }
+        for (_, item) in updates {
+            crate::runtime::save(root, &item)?;
+        }
+    }
+    Ok(json!(runtimes))
 }
 
 pub async fn diagnose(domain: &str) -> Result<Value> {
@@ -437,6 +552,46 @@ pub async fn diagnose(domain: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn port_routes_have_no_domain_or_tls_side_effects_and_reserve_stopped_ports() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let host = format!(":{port}");
+        let mut r = Route {
+            instance: "demo:prod".into(),
+            host: host.clone(),
+            target: "172.19.0.2:8080".into(),
+            paths: BTreeMap::from([("/api".into(), "172.19.0.3:5000".into())]),
+            external: false,
+            enabled: true,
+        };
+        let build = |r: &Route| BTreeMap::from([(r.host.clone(), r.clone())]);
+        let active = build(&r);
+        assert!(!has_sites(&active));
+        let out = render(&active)?;
+        assert!(out.contains(&format!("http://:{port} {{")));
+        assert!(out.contains("reverse_proxy 172.19.0.2:8080"));
+        assert!(out.contains("reverse_proxy @path0 172.19.0.3:5000"));
+        assert!(!out.contains("tls internal"));
+        r.enabled = false;
+        let stopped = build(&r);
+        assert!(!render(&stopped)?.contains("reverse_proxy"));
+        fs::write(
+            root.path().join("routes.json"),
+            serde_json::to_vec(&stopped)?,
+        )?;
+        assert_eq!(routes(root.path())?, json!([]));
+        assert!(check_publication(root.path(), "demo:dev", port).is_err());
+        r.enabled = true;
+        for bad in [":0", ":80", ":0443", ":65536", ":8080\n}", ":+8080"] {
+            r.host = bad.into();
+            assert!(render(&build(&r)).is_err());
+        }
+        r.host = host;
+        r.instance = "@panel".into();
+        assert!(render(&build(&r)).is_err());
+        Ok(())
+    }
     #[test]
     fn caddy_only_routes_valid_known_targets() {
         let mut r = Route {

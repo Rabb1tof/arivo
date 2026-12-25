@@ -31,6 +31,16 @@ import { state, call, mutate, go, refresh, stream } from './client.js';
 import { eventList } from './audit.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
+import { serviceLink } from './publication.js';
+
+async function openManaged(s, signal) {
+  if (!s.managed_by || !s.running) return '';
+  const p = (await call('projects', {}, signal)).find((p) => p.id === s.managed_by);
+  const targets = p?.runtime.targets || [];
+  const primary = p?.runtime.primary || (targets.length === 1 ? targets[0] : null);
+  return primary === s.id ? serviceLink(p) : '';
+}
+
 let inventory,
   filter = 'all',
   query = '',
@@ -185,13 +195,15 @@ on('service-filter', (id, el) => {
   }
   renderList();
 });
-on('service-menu', (id) => {
+on('service-menu', async (id, el) => {
   const s = found(id);
+  const open = await openManaged(s);
+  if (!el.isConnected) return;
   dialog(
     s.name,
     html`<div class="col">
       <div class="spread"><small>${s.kind} · ${s.state}</small>${status(s.running)}</div>
-      ${button('service-view', 'Метрики', { id, symbol: 'monitor' })}
+      ${open} ${button('service-view', 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
       ${settingsButton(s, 'Настройки сервиса')}
       ${s.restart && !isObserver() ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
@@ -245,9 +257,12 @@ export async function workload(signal) {
   inventory = await call('services', {}, signal);
   const svc = found(state.id);
   if (!svc) throw Error('Источник больше недоступен');
-  const points = await call('history', { series: svc.id, range: state.range }, signal);
+  const [points, open] = await Promise.all([
+    call('history', { series: svc.id, range: state.range }, signal),
+    openManaged(svc, signal),
+  ]);
   const isLive = svc.running;
-  const view = html`${heading(svc.name, html`<div class="actions">${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}</div>`)}
+  const view = html`${heading(svc.name, html`<div class="actions">${open}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}</div>`)}
     <section class="card pad">
       ${heading(series[currentMetric][0], rangePicker())}
       ${segmented(

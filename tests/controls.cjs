@@ -175,6 +175,9 @@ async function run() {
     await act('choose-detected', 'compose:compose.yaml').click();
     await input('port').fill('8080');
     await input('bind').fill('18080');
+    await input('expose').check();
+    assert.equal(await input('publish').inputValue(), '8080');
+    await input('publish').fill('18088');
     const resume = api.holdPreview();
     await Promise.all([
       page.waitForRequest((req) => req.url().endsWith('/preview')),
@@ -187,6 +190,12 @@ async function run() {
     await input('bind').fill('18080');
     await act('preview').click();
     await by('#map-preview').filter({ hasText: '127.0.0.1:18080' }).waitFor();
+    assert.match(await by('#map-preview').innerText(), /IP:18088/);
+    assert.equal(api.commands('preview').at(-1).config.publish, 18088);
+    await input('expose').uncheck();
+    assert.equal(await by('#map-preview').innerText(), '');
+    assert.equal(await input('publish').isVisible(), false);
+    console.log('ok  browser_public_and_loopback_ports_are_independent_and_invalidate_preview');
     await act('choose-detected', 'systemd:go.mod').click();
     assert.equal(await input('start').inputValue(), 'exec ./server');
     assert.equal(await input('bind').inputValue(), '');
@@ -223,7 +232,21 @@ async function run() {
         .innerText(),
       'next:8000',
     );
+    const open = by('.projectHeader .service-link');
+    assert.equal(await open.getAttribute('href'), 'https://app.example.test');
+    assert.equal(await open.getAttribute('target'), '_blank');
+    assert.equal(await open.getAttribute('rel'), 'noopener noreferrer');
     await by('[data-change=switch-instance]').selectOption('site:dev');
+    await act('publish-port', 'site:dev').waitFor();
+    assert.equal(await open.count(), 0);
+    await act('publish-port', 'site:dev').click();
+    assert.equal(await field('publish').inputValue(), '8080');
+    await dismiss();
+    await act('update-git', 'site:dev').click();
+    assert.match(await by('dialog[open]').innerText(), /ветки dev/);
+    await dismiss();
+    assert.equal(api.commands('deploy').length, 0);
+    console.log('ok  browser_service_domain_and_private_sibling_never_link_to_internal_endpoint');
     await act('redeploy', 'site:dev').click();
     assert.equal(await input('instance').inputValue(), 'dev');
     assert.equal((await input('paths').inputValue()).trim(), '/api api:5000\n/api/v2 next:8000');
@@ -258,6 +281,17 @@ async function run() {
     await nav('services');
     await act('sync-services').click();
     await by('[data-service="docker:weather"]').waitFor();
+    await act('service-menu', 'docker:jobs').click();
+    await by('dialog[open]').waitFor();
+    assert.equal(await by('dialog .service-link').count(), 0);
+    await dismiss();
+    await act('service-menu', 'docker:front').click();
+    assert.equal(await by('dialog .service-link').getAttribute('href'), 'https://app.example.test');
+    await by('dialog [data-action=service-view][data-id="docker:front"]').click();
+    await by('#service-chart').waitFor();
+    assert.equal(await by('#view .service-link').getAttribute('href'), 'https://app.example.test');
+    await nav('services');
+    console.log('ok  browser_only_primary_managed_service_links_to_the_application');
     await act('service-menu', 'docker:weather').click();
     await act('restart-service').click();
     assert.equal(api.commands('service-restart').length, 0);
@@ -364,20 +398,8 @@ async function run() {
     const net = by('.network-info');
     assert.equal(await net.locator('a').first().getAttribute('href'), 'https://172.20.100.4:8731');
     assert.equal(await net.locator('a').nth(1).getAttribute('href'), 'https://192.168.11.32:8731');
-    await net.locator('.wsl-network summary').click();
-    const commands = await net.locator('.wsl-network code').allTextContents();
-    assert.equal(commands.length, 5);
-    assert.ok(commands.every((v) => !v.includes('\n') && !v.includes('0.0.0.0')));
-    assert.ok(
-      commands[1].includes(
-        'listenaddress=192.168.11.32 listenport=8731 connectaddress=172.20.100.4',
-      ),
-    );
-    assert.ok(
-      commands[2].includes('-Profile Private') &&
-        commands[2].endsWith('-RemoteAddress LocalSubnet'),
-    );
-    assert.ok(commands[3].includes('delete v4tov4 listenaddress=192.168.11.32'));
+    assert.match(await net.innerText(), /Через проброс порта/);
+    assert.doesNotMatch(await net.innerText(), /WSL|Windows|Ubuntu|PowerShell|netsh/i);
     assert.equal(await act('access-mode', 'direct').count(), 0);
     await page.setViewportSize({ width: 390, height: 840 });
     assert.ok(
@@ -386,7 +408,7 @@ async function run() {
     await page.setViewportSize({ width: 1380, height: 910 });
     api.setLan(null);
     await nav('projects');
-    console.log('ok  browser_lan_link_and_scoped_wsl_forwarding_with_undo');
+    console.log('ok  browser_lan_links_and_forwarded_alias_are_platform_neutral');
     const job = {
       id: 'test-job',
       state: 'running',

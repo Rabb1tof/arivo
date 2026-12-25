@@ -161,9 +161,9 @@ export async function watchTasks() {
     schedule();
   }
 }
-export async function submitDeployment(payload) {
+export async function submitDeployment(payload, targetConfig = payload.config) {
   const node = state.node,
-    { project, instance, method } = payload.config;
+    { project, instance, method } = targetConfig;
   const id = crypto.randomUUID();
   const target = project + ':' + instance;
   if (deploying(target)) throw Error('Этот инстанс уже разворачивается.');

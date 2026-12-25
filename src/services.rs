@@ -180,6 +180,50 @@ impl Node {
         }
         Ok(())
     }
+    async fn refresh_routes(&self) -> Result<bool> {
+        if !self.broker.enabled() {
+            return Ok(true);
+        }
+        let deployments: Vec<_> = self
+            .deployments()
+            .await?
+            .into_iter()
+            .filter(|d| {
+                d.runtime.running
+                    && d.config.method != crate::deploy::Method::Systemd
+                    && (d.config.publish > 0 || !d.config.domains.is_empty())
+            })
+            .collect();
+        if deployments.is_empty() {
+            return Ok(true);
+        }
+        if self.jobs.available_permits() == 0 {
+            return Ok(false);
+        }
+        let current: BTreeMap<String, crate::deploy::Runtime> =
+            serde_json::from_value(self.broker.run(Task::RefreshRoutes).await?)?;
+        // Never overwrite credentials or a newer release which was edited
+        // while the broker was reading Docker.
+        let mut complete = true;
+        for item in deployments {
+            let id = item.config.id();
+            let Some(runtime) = current.get(&id) else {
+                complete = false;
+                continue;
+            };
+            if *runtime != item.runtime {
+                let Ok(_slot) = self.jobs.try_acquire() else {
+                    return Ok(false);
+                };
+                let mut live = self.deployment(&id).await?;
+                if live.runtime == item.runtime && runtime.release == live.runtime.release {
+                    live.runtime.clone_from(runtime);
+                    self.db.save(&format!("instance:{id}"), &live).await?;
+                }
+            }
+        }
+        Ok(complete)
+    }
     pub async fn discovery(self) {
         use futures_util::StreamExt;
         use inotify::{Inotify, WatchMask};
@@ -189,12 +233,27 @@ impl Node {
             i.watches().add("/sys/fs/cgroup/system.slice", mask).ok()?;
             i.into_event_stream(vec![0u8; 8192]).ok()
         });
+        let mut inspect_docker = true;
+        let mut retry = 0;
         loop {
             if let Err(e) = self.refresh_services().await {
                 eprintln!("Обнаружение служб: {e}")
             }
-            let delay = tokio::time::sleep(Duration::from_secs(120));
+            // Docker can still be starting. During an update the systemd job
+            // also holds the deployment lock until the new panel is healthy.
+            if inspect_docker || retry != 0 {
+                let ready = self.refresh_routes().await.unwrap_or_else(|e| {
+                    if retry == 0 {
+                        eprintln!("Обновление адресов приложений: {e}");
+                    }
+                    false
+                });
+                retry = if ready { 0 } else { (retry * 2).clamp(2, 120) };
+            }
+            let delay =
+                tokio::time::sleep(Duration::from_secs(if retry == 0 { 120 } else { retry }));
             tokio::pin!(delay);
+            inspect_docker = true;
             loop {
                 tokio::select! {
                     _=&mut delay=>break,
@@ -204,7 +263,10 @@ impl Node {
                         if item.name.as_deref().is_some_and(|s|{
                             let name=s.to_string_lossy();
                             (name.ends_with(".service")&&!name.starts_with("arivo-broker@"))||name.starts_with("docker-")
-                        }) {break}
+                        }) {
+                            inspect_docker = item.name.as_deref().is_some_and(|s|s.to_string_lossy().starts_with("docker-"));
+                            break
+                        }
                     }
                 }
             }

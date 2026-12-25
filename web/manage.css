@@ -405,6 +405,58 @@ form .error:not(:empty) {
 #map-preview:empty {
   display: none !important;
 }
+.service-link {
+  text-decoration: none;
+  white-space: nowrap;
+  gap: 8px;
+}
+.service-address {
+  display: flex;
+  gap: 8px 14px;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.service-address a {
+  min-width: 0;
+}
+#creation-fields {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+.instance-vars,
+.var-input {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.instance-vars {
+  justify-content: flex-end;
+}
+.saved-var {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.saved-var[data-change-type='remove'] b {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.var-input {
+  align-items: flex-end;
+}
+.var-input .field {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+#variables {
+  scroll-margin-block: 80px;
+}
 .editor .section-head {
   flex-wrap: wrap;
 }
@@ -547,6 +599,10 @@ form .error:not(:empty) {
   .task-row {
     flex-wrap: wrap;
   }
+}
+#domain-fields {
+  display: grid;
+  gap: 14px;
 }
 #domain-fields,
 .compose-settings {

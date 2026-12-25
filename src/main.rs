@@ -65,7 +65,7 @@ enum Command {
         local: bool,
         #[arg(long)]
         public_ip: Option<std::net::IpAddr>,
-        /// Additional private IP of the host forwarding to this installation (e.g. Windows with WSL).
+        /// Additional private IP of the host forwarding to this installation.
         #[arg(long, conflicts_with_all=["local","public_ip","agent","accept_acme"])]
         lan_host: Option<std::net::Ipv4Addr>,
         #[arg(long)]

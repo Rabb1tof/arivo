@@ -157,6 +157,136 @@ async function run() {
       const id = 'single-' + project + ':prod';
       await act('redeploy', id).waitFor();
       await by('.projectHeader .status').filter({ hasText: 'Работает' }).waitFor();
+      assert.equal(await by('.projectHeader .service-link').count(), 0);
+      const publishPort = process.env.ARIVO_TEST_PORT;
+      assert.match(publishPort, /^\d+$/);
+      await act('publish-port', id).click();
+      const publication = by('[data-form=publication]');
+      assert.equal(await publication.locator('[name=publish]').inputValue(), '8080');
+      await publication.locator('[name=publish]').fill(new URL(origin).port);
+      await publication.locator('button[type=submit]').click();
+      await publication
+        .locator('[role=alert]')
+        .filter({ hasText: new URL(origin).port })
+        .waitFor();
+      await publication.locator('[name=publish]').fill(publishPort);
+      const [published] = await Promise.all([
+        page.waitForResponse((r) => r.url().endsWith('/bind-domains') && r.ok()),
+        publication.locator('button[type=submit]').click(),
+      ]);
+      const publishedApp = await published.json();
+      const serviceLink = by('.projectHeader .service-link');
+      const appUrl = 'http://' + publishedApp.server_ip + ':' + publishPort;
+      assert.notEqual(new URL(appUrl).hostname, publishedApp.runtime.endpoint.split(':')[0]);
+      assert.equal(await serviceLink.getAttribute('href'), appUrl);
+      if (!hosted) {
+        // The private guest is reachable from the host only through the lab's
+        // loopback tunnel. Forward to the real listener, without mocking HTTP.
+        await page.context().route(appUrl + '/**', (route) =>
+          route.continue({
+            url: route
+              .request()
+              .url()
+              .replace(appUrl, 'http://127.0.0.1:' + publishPort),
+          }),
+        );
+      }
+      const [servicePage] = await Promise.all([page.waitForEvent('popup'), serviceLink.click()]);
+      await servicePage.locator('body').filter({ hasText: 'collector-ready' }).waitFor();
+      assert.equal(await servicePage.evaluate(() => window.opener), null);
+      await servicePage.close();
+      await shot('published-project');
+      await by('.projectTabs [data-action=branches]').click();
+      const row = by('.deployment').filter({
+        has: by('[data-action=project][data-id="' + id + '"]'),
+      });
+      assert.equal(await row.locator('.dName small').innerText(), appUrl);
+      assert.equal(await row.locator('.service-link').getAttribute('href'), appUrl);
+      assert.ok(!(await row.innerText()).includes(publishedApp.runtime.endpoint));
+      await shot('instance-address');
+      await row.locator('.dName').click();
+      await act('edit-variables', id).waitFor();
+      console.log('ok  instance_row_matches_service_link_without_docker_address');
+      await page.setViewportSize({ width: 390, height: 844 });
+      assert.ok(await serviceLink.isVisible());
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+      );
+      await shot('published-phone');
+      await page.setViewportSize({ width: 1366, height: 900 });
+      console.log('ok  browser_publish_running_compose_and_open_service_in_new_tab');
+      await act('edit-variables', id).click();
+      const variable = 'SAMPLE_PASSWORD';
+      const saved = input('variable.' + variable);
+      assert.equal(await saved.inputValue(), '');
+      await act('var-remove', variable).click();
+      await by('.saved-var .bad').filter({ hasText: 'удалена' }).waitFor();
+      await act('var-undo', variable).click();
+      await act('var-edit', variable).click();
+      assert.equal(await saved.getAttribute('type'), 'password');
+      await act('var-show', variable).click();
+      assert.equal(await saved.getAttribute('type'), 'text');
+      await act('var-show', variable).click();
+      await saved.fill(randomBytes(24).toString('hex'));
+      await input('env').fill('CUSTOM_FLAG=enabled');
+      await shot('edit-variables');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await saved.scrollIntoViewIfNeeded();
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+      );
+      await shot('variables-phone');
+      await page.setViewportSize({ width: 1366, height: 900 });
+      await act('preview').click();
+      await by('#map-preview')
+        .filter({ hasText: 'IP:' + publishPort })
+        .waitFor();
+      assert.equal(await input('compose.' + variable).count(), 0);
+      await by('#deploy-form button[type=submit]').click();
+      await by('.instance-vars').filter({ hasText: 'CUSTOM_FLAG' }).waitFor();
+      await act('edit-variables', id).click();
+      await act('var-remove', 'CUSTOM_FLAG').click();
+      await act('preview').click();
+      await by('#map-preview')
+        .filter({ hasText: 'IP:' + publishPort })
+        .waitFor();
+      await by('#deploy-form button[type=submit]').click();
+      await by('.instance-vars').filter({ hasText: variable }).waitFor();
+      assert.doesNotMatch(await by('.instance-vars').innerText(), /CUSTOM_FLAG/);
+      assert.equal(await serviceLink.getAttribute('href'), appUrl);
+      console.log('ok  browser_saved_variable_edit_undo_add_and_delete_preserve_publication');
+      for (const dismiss of await by('#deploy-dock [data-action=dismiss-task]').all()) {
+        await dismiss.click();
+      }
+      await act('update-git', id).click();
+      const [update] = await Promise.all([
+        page.waitForRequest((req) => req.url().endsWith('/deploy')),
+        act('confirm').click(),
+      ]);
+      assert.equal(update.postDataJSON().update_id, id);
+      assert.equal(update.postDataJSON().config, undefined);
+      await by('#deploy-dock [data-state=done]').filter({ hasText: id }).first().waitFor();
+      await act('unpublish-port', id).click();
+      await act('confirm').click();
+      await serviceLink.waitFor({ state: 'detached' });
+      await act('auto-git', id).click();
+      const current = by('[data-form=rule]');
+      await current.locator('[name=mode]').selectOption('existing');
+      assert.equal(await current.locator('[name=watch-prod]').isChecked(), true);
+      assert.equal(await current.locator('[name=create]').isVisible(), false);
+      await shot('one-instance');
+      await current.locator('[name=watch-prod]').uncheck();
+      await current.locator('button[type=submit]').click();
+      await current.locator('[role=alert]').filter({ hasText: 'хотя бы один инстанс' }).waitFor();
+      await current.locator('[name=watch-prod]').check();
+      await current.locator('button[type=submit]').click();
+      await by('dialog .domainExample code').nth(1).waitFor();
+      await page.keyboard.press('Escape');
+      await current.locator('.domainExample code').waitFor();
+      assert.equal(await current.locator('[name=mode]').inputValue(), 'existing');
+      assert.equal(await current.locator('.domainExample code').count(), 1);
+      console.log('ok  browser_manual_git_update_and_existing_only_autodeploy_without_creation');
+      await by('.projectTabs [data-action=project]').click();
       await act('stop', id).click();
       await act('confirm').click();
       await act('start', id).waitFor();
@@ -440,14 +570,19 @@ async function run() {
     assert.equal(await rule.locator('input[name=rotate]').isChecked(), false);
     await rule.locator('select[name=mode]').selectOption('selected');
     await rule.locator('input[name=refs]').fill('dev');
-    await rule.locator('input[name=max]').fill('0');
+    const create = rule.locator('input[name=create]');
+    await create.check();
+    await rule.locator('input[name=max]').fill('3');
+    await create.uncheck();
+    assert.equal(await rule.locator('input[name=max]').isVisible(), false);
     await rule.locator('input[name=watch-prod]').check();
     await rule.locator('button[type=submit]').click();
     await by('#toast').filter({ hasText: 'Правило сохранено' }).waitFor();
     await nav('projects');
     await gitProject.click();
     assert.equal(await rule.locator('select[name=mode]').inputValue(), 'selected');
-    assert.equal(await rule.locator('input[name=max]').inputValue(), '0');
+    assert.equal(await create.isChecked(), false);
+    assert.equal(await rule.locator('input[name=max]').isVisible(), false);
     assert.equal(await rule.locator('input[name=refs]').inputValue(), 'dev');
     assert.equal(await rule.locator('input[name=watch-prod]').isChecked(), true);
     assert.equal(await rule.locator('.domainExample code').count(), 1);

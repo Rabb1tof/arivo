@@ -39,9 +39,7 @@ function lanActions(addr, password) {
     ${
       enabled
         ? html`<details class="lan-alias">
-            <summary>
-              ${addr.lan.wsl ? 'Адрес Windows для других устройств' : 'Дополнительный адрес для проброса порта'}
-            </summary>
+            <summary>Дополнительный адрес для проброса порта</summary>
             ${form(
               'lan-alias',
               html`<p>
@@ -101,7 +99,7 @@ function localNetwork(addr, password) {
     >`;
   return html`<section class="network-info col">
     <strong>Вход по IP</strong>
-    <div>${info.wsl ? 'Ubuntu в WSL' : 'В локальной сети'} · ${link(info.address)}</div>
+    <div>В локальной сети · ${link(info.address)}</div>
     ${info.alias ? html`<div>Через проброс порта · ${link(info.alias)}</div>` : ''}
     <small
       >${password ? 'Используйте логин и пароль. Если включена 2FA, потребуется код.' : 'Настроен вход только по ключу. На IP ключ недоступен. Для входа по IP настройте пароль через восстановление доступа.'}</small
@@ -125,43 +123,7 @@ function localNetwork(addr, password) {
         ${local ? html`<a href="/lan.crt" download="arivo-lan.crt">Скачать открытый сертификат</a>` : ''}
       </div>
     </details>
-    ${info.wsl ? windowsNetwork(info, addr.local_port) : ''}
   </section>`;
-}
-function windowsNetwork(info, port) {
-  const guest = info.address.split(':')[0];
-  const host = info.alias?.split(':')[0];
-  const commands = [
-    'netsh interface portproxy show v4tov4',
-    `netsh interface portproxy add v4tov4 listenaddress=${host} listenport=${port} connectaddress=${guest} connectport=${port}`,
-    `New-NetFirewallRule -Name Arivo-WSL-${port} -DisplayName Arivo-WSL-${port} -Profile Private -Direction Inbound -Action Allow -Protocol TCP -LocalAddress ${host} -LocalPort ${port} -RemoteAddress LocalSubnet`,
-    `netsh interface portproxy delete v4tov4 listenaddress=${host} listenport=${port}`,
-    `Remove-NetFirewallRule -Name Arivo-WSL-${port}`,
-  ];
-  return html`<details class="wsl-network">
-    <summary>Как открыть с телефона через Windows</summary>
-    <div class="col">
-      <small
-        >В режиме WSL с NAT нужен проброс на IP Windows в вашей частной сети. IP Ubuntu может
-        измениться после перезапуска WSL.</small
-      >
-      ${
-        !host
-          ? html`<small
-              >Укажите IPv4 Wi-Fi или Ethernet из параметров сети Windows в разделе «Адрес Windows
-              для других устройств» на localhost. Здесь появятся команды проброса на стороне
-              Windows.</small
-            >`
-          : html`<small
-                >В PowerShell от администратора проверьте, что адрес и порт свободны. Применяйте
-                только в доверенной частной сети.</small
-              >
-              ${commands.slice(0, 3).map((line) => html`<code class="break">${line}</code>`)}
-              <small>Чтобы отменить созданные правила на Windows, выполните</small>
-              ${commands.slice(3).map((line) => html`<code class="break">${line}</code>`)}`
-      }
-    </div>
-  </details>`;
 }
 export async function serverSettings(signal, password) {
   const [addr, storage] = await Promise.all([

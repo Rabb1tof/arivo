@@ -1,4 +1,5 @@
 import { $, html, paint, field, select, button, on } from './components.js';
+import { state } from './client.js';
 
 // Keep credentials in the current form. Discard values when its source changes.
 const profiles = new WeakMap();
@@ -34,7 +35,12 @@ export function syncPublicUrl(f) {
   const input = f.elements.namedItem('compose.PUBLIC_URL');
   if (!input || input.dataset.manual || f.savedVars?.includes('PUBLIC_URL')) return;
   const host = f.elements.domains.value.split(',')[0].trim().toLowerCase();
-  input.value = host ? 'https://' + host : '';
+  const server = f.serverIp || (state.node === 'local' ? location.hostname : '');
+  input.value = host
+    ? 'https://' + host
+    : f.elements.expose.checked && f.elements.publish.value && server
+      ? 'http://' + server + ':' + f.elements.publish.value
+      : '';
 }
 export function chooseService(f) {
   const port = f.elements.port;
@@ -100,8 +106,9 @@ export function setProfile(f, info, keep = false) {
       k,
     ),
   );
-  const keys = [...new Set([...required, ...common])];
-  const rest = inputs.filter((k) => !keys.includes(k));
+  const unsaved = (key) => !f.savedVars.includes(key);
+  const keys = [...new Set([...required, ...common])].filter(unsaved);
+  const rest = inputs.filter((k) => unsaved(k) && !keys.includes(k));
   const fields = $('#compose-vars');
   const automatic = keys.filter(
     (key) => !required.includes(key) && (key === 'PUBLIC_URL' || info?.defaults?.[key]),
@@ -111,15 +118,13 @@ export function setProfile(f, info, keep = false) {
     const secret =
       /PASSWORD|SECRET|TOKEN|DATABASE_URL|KEY|CREDENTIAL/.test(key) ||
       (required.includes(key) && !common.includes(key));
-    const saved = f.savedVars?.includes(key);
     return html`<div class="compose-var">
-      ${field('compose.' + key, key, saved ? '' : info.defaults?.[key] || '', {
+      ${field('compose.' + key, key, info.defaults?.[key] || '', {
         type: secret ? 'password' : 'text',
         maxLength: 4096,
         autocomplete: secret ? 'new-password' : 'off',
-        placeholder: saved
-          ? 'Сохранено, оставьте пустым'
-          : key === 'PUBLIC_URL'
+        placeholder:
+          key === 'PUBLIC_URL'
             ? 'https://example.org'
             : required.includes(key)
               ? 'Обязательное значение'

@@ -74,7 +74,7 @@ const list = () =>
               html`<div class="list-row">
                 <div class="grow">
                   <b class="break">${r.host}</b
-                  ><small class="trunc">${r.instance} · ${r.target}</small>
+                  ><small class="trunc">${r.instance} · внутренний адрес ${r.target}</small>
                   ${Object.entries(r.paths || {}).map(([prefix, target]) => html`<small class="break">${prefix} → ${target}</small>`)}
                   ${r.external ? manual(r) : html`<small class="${r.enabled ? 'good' : 'muted'}">${r.enabled ? 'Маршрут включён' : 'Инстанс остановлен'}</small>`}
                   <div class="check-result"></div>

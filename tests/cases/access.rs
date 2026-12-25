@@ -104,7 +104,6 @@ async fn lan_checks_listener_private_peer_exact_host_and_local_recovery() -> Res
     let info = crate::lan::Info {
         address: ip.parse()?,
         alias: Some(host.parse()?),
-        wsl: true,
         fingerprint: "fixture".into(),
         certificate: "public".into(),
         authority: String::new(),

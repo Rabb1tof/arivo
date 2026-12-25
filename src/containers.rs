@@ -174,54 +174,11 @@ async fn owner(name: &str, container: &str) -> Result<()> {
     ensure!(value == name, "Контейнер не принадлежит инстансу");
     Ok(())
 }
-async fn endpoint(container: &str, port: u16, bind: u16) -> Result<Option<String>> {
-    if port == 0 {
-        return Ok(None);
-    }
-    if bind != 0 {
-        return Ok(Some(format!("127.0.0.1:{bind}")));
-    }
-    let value = command(
-        docker().args([
-            "inspect",
-            "--format",
-            "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
-            container,
-        ]),
-        8,
-    )
-    .await?;
-    let ip = value
-        .split_whitespace()
-        .next()
-        .context("Нет адреса контейнера")?
-        .parse::<std::net::Ipv4Addr>()
-        .context("Контейнер не получил сетевой адрес. Проверьте запуск приложения")?;
-    ensure!(ip.is_private(), "Ожидался внутренний адрес контейнера");
-    Ok(Some(format!("{ip}:{port}")))
-}
-async fn compose_container(root: &Path, item: &Deployment, service: &str) -> Result<String> {
-    ident(service)?;
-    let hash = command(compose_cmd(root, item).args(["ps", "--quiet", service]), 10).await?;
-    let id = hash
-        .lines()
-        .next()
-        .with_context(|| format!("Сервис {service} не запущен"))?;
-    ensure!(
-        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Неверный ID контейнера Compose"
-    );
-    let name = command(docker().args(["inspect", "--format", "{{.Name}}", id]), 10).await?;
-    let name = name.trim_start_matches('/');
-    owner(&item.config.runtime(), name).await?;
-    Ok(name.to_string())
-}
-
 pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
     let dir = control_dir(root, item);
     let c = &item.config;
     let name = c.runtime();
-    let target = match c.method {
+    match c.method {
         Method::Docker => {
             let image = fs::read_to_string(dir.join("image"))?;
             let mut cmd = docker();
@@ -273,7 +230,6 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
                 .await
                 .context("Docker не запустил контейнер. Проверьте порт и образ")?;
             item.runtime.targets = vec![format!("docker:{name}")];
-            name
         }
         Method::Compose => {
             command(
@@ -296,28 +252,87 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             .await?;
             ensure!(!names.is_empty(), "Compose не вернул контейнеры");
             item.runtime.targets = names.lines().map(|n| format!("docker:{n}")).collect();
-            let primary = compose_container(root, item, &c.service).await?;
-            let mut others = std::collections::BTreeMap::new();
-            let mut targets = std::collections::BTreeMap::new();
-            for route in &c.paths {
-                if !others.contains_key(&route.service) {
-                    others.insert(
-                        route.service.clone(),
-                        compose_container(root, item, &route.service).await?,
-                    );
-                }
-                let target = endpoint(&others[&route.service], route.port, 0)
-                    .await?
-                    .context("Нет адреса сервиса Compose")?;
-                targets.insert(route.prefix.clone(), target);
-            }
-            item.runtime.path_targets = targets;
-            primary
         }
         _ => bail!("Ожидался контейнер"),
+    }
+    resolve_endpoints(item).await
+}
+
+/// A running container may have obtained a different IP since the last deploy.
+/// Resolve only containers owned by the instance before opening a listener.
+pub async fn resolve_endpoints(item: &mut Deployment) -> Result<()> {
+    // One inspect for the entire stack. Do not query or retain environment values.
+    let mut cmd = docker();
+    cmd.args(["container", "inspect", "--format", r#"{{.Name}}|{{index .Config.Labels "io.arivo.instance"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Running}}|{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}"#]);
+    for target in &item.runtime.targets {
+        cmd.arg(ident(
+            target
+                .strip_prefix("docker:")
+                .context("Ожидался контейнер")?,
+        )?);
+    }
+    let raw = command(&mut cmd, 10).await?;
+    select_endpoints(item, &raw)
+}
+
+fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
+    let c = &item.config;
+    let owner = c.runtime();
+    let mut services = std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let fields = line.split('|').collect::<Vec<_>>();
+        let [name, label, service, running, ips] = fields.as_slice() else {
+            bail!("Некорректный ответ Docker");
+        };
+        let name = ident(name.trim_start_matches('/'))?;
+        ensure!(
+            *label == owner && item.runtime.targets.contains(&format!("docker:{name}")),
+            "Контейнер не принадлежит инстансу"
+        );
+        if *running == "true" {
+            let key = if c.method == Method::Docker {
+                name
+            } else {
+                ident(service)?
+            };
+            ensure!(
+                services.insert(key, (name, *ips)).is_none(),
+                "Найдено несколько контейнеров сервиса"
+            );
+        }
+    }
+    let endpoint = |service: &str, port: u16| -> Result<String> {
+        let (_, ips) = services
+            .get(service)
+            .with_context(|| format!("Сервис {service} не запущен"))?;
+        let ip = ips
+            .split_whitespace()
+            .next()
+            .context("Нет адреса контейнера")?
+            .parse::<std::net::Ipv4Addr>()
+            .context("Проверьте сетевой адрес приложения")?;
+        ensure!(ip.is_private(), "Ожидался внутренний адрес контейнера");
+        Ok(format!("{ip}:{port}"))
     };
-    owner(&c.runtime(), &target).await?;
-    item.runtime.endpoint = endpoint(&target, c.port, c.bind).await?;
+    let primary = if c.method == Method::Docker {
+        &owner
+    } else {
+        &c.service
+    };
+    let (name, _) = services
+        .get(primary.as_str())
+        .context("Основной контейнер не запущен")?;
+    let mut paths = std::collections::BTreeMap::new();
+    for route in &c.paths {
+        paths.insert(route.prefix.clone(), endpoint(&route.service, route.port)?);
+    }
+    item.runtime.endpoint = match (c.port, c.bind) {
+        (0, _) => None,
+        (port, 0) => Some(endpoint(primary, port)?),
+        (_, local) => Some(format!("127.0.0.1:{local}")),
+    };
+    item.runtime.primary = Some(format!("docker:{name}"));
+    item.runtime.path_targets = paths;
     Ok(())
 }
 pub async fn running(item: &Deployment) -> Result<bool> {
@@ -394,4 +409,48 @@ pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn route_discovery_uses_the_owned_service_even_after_address_reuse() -> Result<()> {
+        let mut item = Deployment {
+            config: serde_json::from_value(json!({
+                "project":"site", "instance":"prod", "method":"compose",
+                "source":"compose.yaml", "service":"web", "port":80,
+                "paths":[{"prefix":"/api","service":"api","port":5000}]
+            }))?,
+            runtime: Default::default(),
+        };
+        let owner = item.config.runtime();
+        item.runtime.targets = vec![
+            "docker:front".into(),
+            "docker:backend".into(),
+            "docker:db".into(),
+        ];
+        item.runtime.endpoint = Some("172.19.0.4:80".into());
+        let live = format!(
+            "/db|{owner}|db|true|172.19.0.4\n/backend|{owner}|api|true|172.19.0.2\n/front|{owner}|web|true|172.19.0.3"
+        );
+        select_endpoints(&mut item, &live)?;
+        assert_eq!(item.runtime.primary.as_deref(), Some("docker:front"));
+        assert_eq!(item.runtime.endpoint.as_deref(), Some("172.19.0.3:80"));
+        assert_eq!(item.runtime.path_targets["/api"], "172.19.0.2:5000");
+        let before = item.runtime.clone();
+        for invalid in [
+            live.replace(&owner, "foreign"),
+            live.replace("/front", "/unknown"),
+            live.replace("api|true", "api|false"),
+            live.replace("web|true", "web|false"),
+            live.replace("172.19.0.2", "203.0.113.1"),
+            live.replace("db|true", "web|true"),
+            String::from("/malformed"),
+        ] {
+            assert!(select_endpoints(&mut item, &invalid).is_err());
+            assert!(item.runtime == before);
+        }
+        Ok(())
+    }
 }

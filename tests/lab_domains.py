@@ -1,10 +1,71 @@
 """Caddy end-to-end using a reserved .test name, no public certificate issuance."""
+from http.client import HTTPConnection
 import os
 import socket
 import time
 import uuid
 import subprocess
 from lab_services import connect, root, mutate
+from lab_deploy import place
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("0.0.0.0", 0))
+        return sock.getsockname()[1]
+
+
+def fetch_ip(app, path, host=None, headers=None):
+    connection = HTTPConnection(host or app["server_ip"], app["publish"], timeout=4)
+    try:
+        connection.request("GET", path, headers=headers or {})
+        response = connection.getresponse()
+        assert response.status == 200, (path, response.status)
+        return response.read().decode().strip()
+    finally:
+        connection.close()
+
+
+def assert_closed(port):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                time.sleep(0.1)
+        except ConnectionRefusedError:
+            return
+    raise AssertionError("Listener was not released")
+
+
+def check_native(p, other):
+    place("http-check", """#!/usr/bin/python3
+import os, http.server
+class App(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.headers.get("Cookie", "ready").encode())
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
+""")
+    local = free_port()
+    public = free_port()
+    while public == local:
+        public = free_port()
+    config = dict(project="native" + uuid.uuid4().hex[:6], instance="prod", method="systemd",
+                  source="http-check", port=local, publish=public, health="/probe")
+    native = mutate(p, "deploy", config=config)
+    try:
+        assert native["runtime"]["endpoint"] == "127.0.0.1:" + str(local)
+        assert fetch_ip(native, "/") == "ready"
+        cookies = "app=ok; arivo_" + "a" * 24 + "=hidden; lang=ru"
+        sent = fetch_ip(native, "/api/v1/", headers={"Cookie": cookies})
+        assert "app=ok" in sent and "lang=ru" in sent and "hidden" not in sent
+        for conflict in (local, public):
+            mutate(p, "bind-domains", id=other, publish=conflict, expected=400)
+        print("ok  native_http_listener_reserves_both_ports_and_filters_panel_cookies")
+    finally:
+        mutate(p, "lifecycle", id=native["id"], action="stop")
+    assert_closed(public)
+
 
 def main():
     p = connect()
@@ -16,6 +77,27 @@ def main():
     app = mutate(p, "deploy", config=c)
     key = app["id"]
     try:
+        assert app["publish"] == 0 and not app.get("server_ip")
+        target = app["runtime"]["primary"].split(":", 1)[1]
+        pid = root("docker", "inspect", "-f", "{{.State.Pid}}", target)
+        first = free_port()
+        exposed = mutate(p, "bind-domains", id=key, publish=first)
+        assert exposed["publish"] == first and exposed["runtime"] == app["runtime"]
+        assert fetch_ip(exposed, "/probe") == "verified"
+        assert fetch_ip(exposed, "/probe", "127.0.0.1") == "verified"
+        assert not any(rule["instance"] == key for rule in p.node("domains"))
+        for reserved in (22, 8731, 19080, 19443):
+            mutate(p, "bind-domains", id=key, publish=reserved, expected=400)
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            occupied = busy.getsockname()[1]
+            mutate(p, "bind-domains", id=key, publish=occupied, expected=400)
+            mutate(p, "deploy", config=c | {"publish": occupied}, edit=True, expected=400)
+            assert fetch_ip(exposed, "/probe") == "verified"
+        assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
+        print("ok  publish_running_docker_on_server_ip_without_restart_or_port_takeover")
+        check_native(p, key)
         port = int(os.environ.get("TEST_HTTPS", "443"))
         if port > 1024:
             with socket.socket() as busy:
@@ -25,6 +107,7 @@ def main():
                 mutate(p, "bind-domains", id=key, domains=[host])
                 external = next(x for x in p.node("domains") if x["host"] == host)
                 assert external["external"] and external["enabled"]
+                assert fetch_ip(exposed, "/probe") == "verified"
                 with socket.create_connection(("127.0.0.1", port), timeout=2) as caller:
                     client, _ = busy.accept()
                     caller.shutdown(socket.SHUT_WR)
@@ -46,6 +129,16 @@ def main():
                 break
         assert response.returncode == 0 and response.stdout.strip() == b"verified", response.stderr[:200]
         print("ok  caddy_managed_tls_to_internal_container")
+        second = free_port()
+        exposed = mutate(p, "bind-domains", id=key, publish=second)
+        assert exposed["domains"] == [host] and fetch_ip(exposed, "/probe") == "verified"
+        assert_closed(first)
+        private = mutate(p, "bind-domains", id=key, publish=0)
+        assert private["publish"] == 0 and private["domains"] == [host]
+        assert_closed(second)
+        assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
+        assert subprocess.check_output(response.args, timeout=5).strip() == b"verified"
+        print("ok  change_and_close_ip_listener_preserves_domain_and_application")
         mutate(p, "bind-domains", id=key, domains=[])
         assert all(r["host"] != host for r in p.node("domains"))
         print("ok  detach_domain_without_stopping_application")

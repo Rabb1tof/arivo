@@ -25,7 +25,6 @@ pub struct Info {
     pub address: SocketAddr,
     pub alias: Option<SocketAddr>,
     pub fingerprint: String,
-    pub wsl: bool,
     #[serde(skip)]
     pub certificate: String,
     #[serde(skip)]
@@ -49,9 +48,6 @@ impl Info {
                 "Центр сертификации Arivo, SHA-256   {}\n",
                 self.authority_fingerprint
             ));
-        }
-        if self.wsl {
-            lines.push_str("WSL · с этого ПК используйте localhost или IP Ubuntu. Для других устройств в режиме NAT нужен проброс на Windows. См. «Настройки → Адрес панели».\n");
         }
         lines
     }
@@ -110,11 +106,14 @@ pub struct Endpoint {
     pub tls: RustlsConfig,
 }
 pub fn private_address() -> Option<Ipv4Addr> {
-    if let Some(ip) = install::local_ip() {
-        return match ip {
-            IpAddr::V4(ip) if ip.is_private() => Some(ip),
-            _ => None,
-        };
+    server_address().filter(Ipv4Addr::is_private)
+}
+
+/// Resolve the application server, including isolated LANs without a default
+/// route. The panel itself is still restricted to private addresses.
+pub fn server_address() -> Option<Ipv4Addr> {
+    if let Some(IpAddr::V4(ip)) = install::local_ip() {
+        return Some(ip);
     }
     // A LAN without a default route may still have a reachable Ethernet or Wi-Fi address.
     // Avoid guessing when more than one such interface is configured.
@@ -199,8 +198,6 @@ pub async fn prepare(
         fingerprint: identity.fingerprint,
         authority: identity.authority,
         authority_fingerprint: identity.authority_fingerprint,
-        wsl: fs::read_to_string("/proc/sys/kernel/osrelease")
-            .is_ok_and(|s| s.to_lowercase().contains("microsoft")),
     };
     Ok(Endpoint {
         info,
@@ -399,7 +396,6 @@ mod tests {
         let info = Info {
             address: "10.1.1.4:8731".parse()?,
             alias: Some("192.168.1.10:8731".parse()?),
-            wsl: true,
             certificate: id.cert,
             fingerprint: id.fingerprint,
             authority: id.authority,

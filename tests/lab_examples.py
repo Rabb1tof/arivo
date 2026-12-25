@@ -15,6 +15,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from lab_git import GitEndpoint, run
+from lab_domains import assert_closed, fetch_ip, free_port
 from lab_services import connect, mutate, require_guest, root
 
 SINGLE = """services:
@@ -104,6 +105,48 @@ def domain_get(host, path):
         connection.close()
 
 
+def rotate_addresses(item, domain):
+    """Force an IP change without recreating the app. A new process must repair both routes."""
+    services = [s.split(":", 1)[1] for s in item["runtime"]["targets"] if "-db-" not in s]
+    original = root("docker", "inspect", "-f",
+                    "{{range $n, $_ := .NetworkSettings.Networks}}{{$n}}{{end}}", services[0])
+    assert original.startswith("arivo-") and len(services) == 2
+    before = [root("docker", "inspect", "-f", "{{.State.Pid}}", s) for s in services]
+    network = "move-" + uuid.uuid4().hex[:8]
+    attached, moved = [], []
+    root("docker", "network", "create", network)
+    try:
+        for service in services:
+            root("docker", "network", "connect", network, service)
+            attached.append(service)
+            root("docker", "network", "disconnect", original, service)
+            moved.append(service)
+        root("systemctl", "restart", "arivo")
+        for _ in range(60):
+            try:
+                if fetch_ip(item, "/") == "frontend" and fetch_ip(item, "/api/status") == "upstream":
+                    break
+            except (OSError, AssertionError):
+                pass
+            time.sleep(.25)
+        assert fetch_ip(item, "/") == "frontend" and fetch_ip(item, "/api/status") == "upstream"
+        assert domain_get(domain, "/") == "frontend" and domain_get(domain, "/hubs/ping") == "chat"
+        assert [root("docker", "inspect", "-f", "{{.State.Pid}}", s) for s in services] == before
+        panel = connect()
+        current = next(d for d in panel.node("projects") if d["id"] == item["id"])
+        for key in ("endpoint", "path_targets"):
+            assert current["runtime"][key] != item["runtime"][key]
+        assert current["runtime"]["release"] == item["runtime"]["release"]
+        print("ok  restart_repairs_stale_frontend_and_api_addresses_without_redeployment")
+        return panel
+    finally:
+        for service in moved:
+            root("docker", "network", "connect", original, service)
+        for service in attached:
+            root("docker", "network", "disconnect", network, service)
+        root("docker", "network", "rm", network)
+
+
 def lifecycle(p, base):
     project = "detect" + uuid.uuid4().hex[:6]
     common = {"repo": base + "/collector.git", "branch": "main"}
@@ -125,7 +168,9 @@ def lifecycle(p, base):
     assert not any(row["project"] == project for row in p.node("projects"))
     secret = "test $value #1 " + secrets.token_hex(10)
     single = mutate(
-        p, "deploy", config=config | {"env": {"SAMPLE_PASSWORD": secret}}, preview=preview["hash"]
+        p, "deploy", config=config | {"env": {"SAMPLE_PASSWORD": secret, "SAMPLE_NAME": "old",
+                                            "COMMENT": "preserve", "DROP_ME": "obsolete"}},
+        preview=preview["hash"]
     )
     assert single["service"] == "collector"
     target = single["runtime"]["targets"][0].split(":")[1]
@@ -137,11 +182,38 @@ def lifecycle(p, base):
     env = json.loads(root("docker", "inspect", "-f", "{{json .Config.Env}}", target))
     assert "SAMPLE_PASSWORD=" + secret in env
     root("docker", "exec", target, "/bin/sh", "-ec", "echo persistent >/data/demo")
-    again = mutate(p, "deploy", config=config, edit=True, preview=preview["hash"])
+    exposed = mutate(p, "bind-domains", id=single["id"], publish=free_port())
+    assert fetch_ip(exposed, "/demo") == "persistent"
+    missing = mutate(p, "preview", config=config, edit=True, merge_env=True,
+                     remove_env=["SAMPLE_PASSWORD"])
+    assert missing["missing"] == ["SAMPLE_PASSWORD"]
+    replacement = "new $value = #2 " + secrets.token_hex(8)
+    edit = dict(edit=True, merge_env=True, remove_env=["DROP_ME"],
+                config=config | {"env": {"SAMPLE_PASSWORD": replacement, "ADDED": "yes"}})
+    checked = mutate(p, "preview", **edit)
+    assert not checked["missing"]
+    again = mutate(p, "deploy", **edit, preview=checked["hash"])
+    assert again["publish"] == exposed["publish"] and fetch_ip(again, "/demo") == "persistent"
+    assert set(again["variables"]) == {"SAMPLE_PASSWORD", "SAMPLE_NAME", "COMMENT", "ADDED"}
+    env = json.loads(root("docker", "inspect", "-f", "{{json .Config.Env}}", target))
+    assert "SAMPLE_PASSWORD=" + replacement in env and "SAMPLE_NAME=old" in env
+    assert "COMMENT=preserve" in env and "ADDED=yes" in env
+    assert not any(v.startswith("DROP_ME=") or secret in v for v in env)
+    assert replacement not in json.dumps([checked, again, p.node("projects"), p.node("events")])
+    print("ok  partial_env_edit_updates_container_preserves_other_keys_and_hides_secrets")
     assert again["runtime"]["previous"] == single["runtime"]["release"]
     assert root("docker", "exec", target, "/bin/busybox", "cat", "/data/demo") == "persistent"
     assert secret not in json.dumps([detection, preview, single, again, p.node("events")])
     mutate(p, "lifecycle", id=single["id"], action="stop")
+    assert_closed(exposed["publish"])
+    restored = mutate(p, "lifecycle", id=single["id"], action="start")
+    assert fetch_ip(restored, "/demo") == "persistent"
+    mutate(p, "bind-domains", id=single["id"], publish=0)
+    rolled_back = mutate(p, "lifecycle", id=single["id"], action="rollback")
+    assert rolled_back["publish"] == 0
+    assert_closed(exposed["publish"])
+    mutate(p, "lifecycle", id=single["id"], action="stop")
+    print("ok  compose_stop_start_and_rollback_respect_closed_ports")
     print("ok  single_compose_detect_password_hardening_and_persistence")
 
     common = {"repo": base + "/portal.git", "branch": "main"}
@@ -165,6 +237,7 @@ def lifecycle(p, base):
         service=plan["primary"],
         paths=plan["paths"],
         domains=[domain],
+        publish=free_port(),
     )
     preview = mutate(p, "preview", config=options)
     assert set(preview["missing"]) == {"POSTGRES_PASSWORD", "JWT_SECRET"}
@@ -185,12 +258,20 @@ def lifecycle(p, base):
             assert not any(secret in v or values["JWT_SECRET"] in v for v in env)
         if "-db-" in name:
             assert "PASSWORD=" + secret in env
+    assert "-frontend-" in item["runtime"]["primary"]
+    for path, want in (("/", "frontend"), ("/api/status?from=ip", "upstream"),
+                       ("/hubs/ping", "chat"), ("/apix", "exact")):
+        assert fetch_ip(item, path) == want
+    assert all(not d["host"].startswith(":") for d in p.node("domains"))
+    print("ok  compose_ip_and_port_route_site_api_and_exact_prefixes")
     assert domain_get(domain, "/") == "frontend"
     assert domain_get(domain, "/api/status?from=main") == "upstream"
     assert domain_get(domain, "/hubs/ping") == "chat"
     assert domain_get(domain, "/apix") == "exact"
     assert secret not in json.dumps([item, p.node("domains"), p.node("events")])
+    p = rotate_addresses(item, domain)
     mutate(p, "lifecycle", id=item["id"], action="stop")
+    assert_closed(item["publish"])
     assert not next(r for r in p.node("domains") if r["host"] == domain)["enabled"]
     mutate(p, "lifecycle", id=item["id"], action="remove")
     assert not any(r for r in p.node("domains") if r["host"] == domain)
@@ -207,7 +288,7 @@ def main():
             {
                 "compose.yaml": SINGLE,
                 "compose.port.yaml": "services: {collector: {ports: ['9000:8080']}}",
-                "Dockerfile": 'FROM arivo-test:local\nCMD ["/bin/busybox", "sleep", "3600"]\n',
+                "Dockerfile": 'FROM arivo-test:local\nCMD ["/bin/sh", "-ec", "echo collector-ready >/data/index.html; exec /bin/busybox httpd -f -p 8080 -h /data"]\n',
             },
         )
         repo(
@@ -257,7 +338,7 @@ def main():
                     if os.environ.get("ARIVO_INSTALLED_UI") == "yes":
                         subprocess.run(
                             ["node", "tests/installed_browser.cjs"],
-                            env=os.environ | {"ARIVO_EXAMPLES": url},
+                            env=os.environ | {"ARIVO_EXAMPLES": url, "ARIVO_TEST_PORT": str(free_port())},
                             check=True,
                             timeout=360,
                         )

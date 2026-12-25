@@ -4,7 +4,7 @@ use crate::{
     store::Store,
     util::{field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
@@ -227,33 +227,8 @@ impl Node {
                 }
             }
             "domain-check" => crate::routes::diagnose(text(&data, "domain")?).await,
-            "bind-domains" => {
-                let _slot = self
-                    .jobs
-                    .try_acquire()
-                    .context("На узле выполняется другое задание")?;
-                let id = text(&data, "id")?.to_owned();
-                let domains = serde_json::from_value(data["domains"].clone())?;
-                let item: crate::deploy::Deployment = serde_json::from_value(
-                    self.broker
-                        .run(crate::broker::Task::Bind { id, domains })
-                        .await?,
-                )?;
-                self.db
-                    .save(&format!("instance:{}", item.config.id()), &item)
-                    .await?;
-                let id = item.config.id();
-                self.db
-                    .record(
-                        "domain",
-                        Some((&id, "owner", "done")),
-                        format!("Обновлены адреса · {id}"),
-                    )
-                    .await?;
-                Ok(item.exposed())
-            }
-            "projects" | "preview" | "deploy" | "detect" | "lifecycle" | "git-rule"
-            | "save-rule" => self.project_call(action, data).await,
+            "bind-domains" | "projects" | "preview" | "deploy" | "detect" | "lifecycle"
+            | "git-rule" | "save-rule" => self.project_call(action, data).await,
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
             "save-storage" => {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();

@@ -22,6 +22,7 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 pub enum Task {
     Inventory,
     Routes,
+    RefreshRoutes,
     PrivateAccess {
         enabled: bool,
         host: Option<std::net::Ipv4Addr>,
@@ -41,6 +42,7 @@ pub enum Task {
     Bind {
         id: String,
         domains: Vec<String>,
+        publish: u16,
     },
     Deploy {
         config: Box<crate::deploy::Config>,
@@ -308,7 +310,12 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             crate::routes::panel(root, &active, &pending).await
         }
         Task::Routes => crate::routes::routes(root),
-        Task::Bind { id, domains } => crate::runtime::bind_domains(root, &id, domains).await,
+        Task::RefreshRoutes => crate::routes::refresh(root).await,
+        Task::Bind {
+            id,
+            domains,
+            publish,
+        } => crate::runtime::bind_addresses(root, &id, domains, publish).await,
         Task::Deploy { config, preview } => {
             crate::runtime::deploy(root, *config, preview.as_deref()).await
         }

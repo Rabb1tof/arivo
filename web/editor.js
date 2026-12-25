@@ -34,6 +34,8 @@ import {
 import { state, call, mutate, go, refresh } from './client.js';
 import { methods, header } from './projects.js';
 import { submitDeployment } from './deployments.js';
+import { suggestedPort, publicationHint } from './publication.js';
+import { variableFields, readVariables, removedKeys } from './variables.js';
 import {
   serviceInput,
   setProfile,
@@ -49,12 +51,12 @@ function sourceKey(f) {
   return JSON.stringify(['repo', 'branch', 'directory'].map((k) => f.elements[k].value.trim()));
 }
 function payloadFor(f, config) {
-  const replace = !!f.elements.replace_env?.checked || !!f.elements.env.value.trim();
+  const remove = removedKeys(f);
   return {
     config,
-    edit: state.route === 'edit-project',
-    replace_env: replace,
-    merge_env: !replace && config.method === 'compose' && Object.keys(config.env).length > 0,
+    edit: f.existing,
+    merge_env: f.existing,
+    ...(remove.length ? { remove_env: remove } : {}),
   };
 }
 
@@ -65,20 +67,11 @@ const split = (v) =>
     .filter(Boolean);
 const numberField = (fieldName, label, value, min, max, step = 1) =>
   field(fieldName, label, value || '', { type: 'number', min, max, step, placeholder: 'Не задан' });
-function parseEnv(value) {
-  const entries = [];
-  for (const s of value.split('\n')) {
-    if (!s.trim()) continue;
-    const pos = s.indexOf('=');
-    if (pos < 1) throw Error('Укажите переменные в формате KEY=value');
-    entries.push([s.slice(0, pos).trim(), s.slice(pos + 1)]);
-  }
-  return Object.fromEntries(entries);
-}
 function model(f) {
   const data = Object.fromEntries(new FormData(f));
   const method = f.elements.method.value;
   const repo = (data.repo || '').trim();
+  const env = readVariables(f, data.env);
   return {
     project: data.project.trim(),
     instance: data.instance.trim(),
@@ -91,9 +84,10 @@ function model(f) {
     service: method === 'compose' ? data.service.trim() : '',
     start: method !== 'compose' ? data.start : '',
     build: method === 'systemd' ? data.build : '',
-    env: method === 'compose' ? composeEnv(f, parseEnv(data.env)) : parseEnv(data.env),
+    env: method === 'compose' ? composeEnv(f, env) : env,
     ...(method === 'compose' && data.paths.trim() ? { paths: readPaths(data.paths) } : {}),
     port: Number(data.port),
+    publish: data.expose ? Number(data.publish) : 0,
     bind: method !== 'systemd' ? Number(data.bind) : 0,
     memory: Number(data.memory),
     cpu: Number(data.cpu),
@@ -164,6 +158,16 @@ function sync(f) {
     method === 'systemd' ? 'Локальный порт' : 'Порт контейнера';
   const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
   if ($('#domain-fields').parentNode !== domainSlot) domainSlot.append($('#domain-fields'));
+  const { expose, publish, port, domains, bind } = f.elements;
+  $('#publish-options').hidden = !expose.checked;
+  publish.disabled = !expose.checked;
+  publish.required = expose.checked;
+  port.required = expose.checked || !!domains.value.trim();
+  port.closest('label').hidden = f.dataset.mode === 'simple' && !port.required && !port.value;
+  if (expose.checked && !publish.dataset.manual) {
+    publish.value = suggestedPort(Number(port.value), method, Number(bind.value));
+  }
+  $('#private-note').hidden = port.required;
   syncPublicUrl(f);
   const paths = f.elements.paths.value.trim();
   $('#compose-paths summary').textContent = paths ? 'Изменить маршруты' : 'Добавить путь для API';
@@ -396,6 +400,24 @@ export async function editor(signal) {
           >
         </details>
       </div>
+      <div id="other-domain-slot">
+        <div id="domain-fields">
+          ${field('domains', 'Домены через запятую', fork ? '' : p.domains.join(', '), { placeholder: 'Без домена' })}
+          <div id="domain-hint"></div>
+          ${numberField('port', 'Порт', fork && p.method === 'systemd' ? '' : p.port, 1, 65535)}
+          ${toggle('expose', 'Открыть доступ по IP и порту', edit && !!p.publish)}
+          <div class="col" id="publish-options" hidden>
+            ${numberField('publish', 'Внешний порт сервера', edit ? p.publish : '', 1024, 65535)}
+            <small>${publicationHint}</small>
+          </div>
+          <small id="private-note"
+            >Публичный адрес не задан. Порт можно опубликовать после запуска.</small
+          >
+          <div data-pro data-methods="docker compose">
+            ${numberField('bind', 'Локальный порт сервера · только 127.0.0.1', fork ? '' : p.bind, 1024, 65535)}
+          </div>
+        </div>
+      </div>
       <div data-pro class="col">
         <div data-methods="systemd">${field('build', 'Команда сборки', p.build)}</div>
         <div data-methods="systemd docker">
@@ -418,7 +440,7 @@ export async function editor(signal) {
       ],
       edit ? 'pro' : 'simple',
     ),
-    'В простом режиме достаточно имени и источника. В режиме «Профи» доступны команды, переменные окружения, лимиты, порты и домены. При переключении заполненные поля сохраняются.',
+    'В простом режиме достаточно имени и источника. Для доступа из браузера укажите домен или откройте порт. В «Профи» доступны команды, переменные, локальный порт и лимиты. При переключении заполненные поля сохраняются.',
   );
   const config = card(
     'Ресурсы и запуск',
@@ -435,28 +457,11 @@ export async function editor(signal) {
         ],
         p.restart,
       )}
-      ${field('health', 'Путь проверки HTTP', p.health, { placeholder: '/health' })}
-      ${edit && p.variables.length ? html`<small>Заданы переменные: ${p.variables.join(', ')}</small>${toggle('replace_env', 'Заменить переменные', false)}` : ''}
-      ${area('env', 'Переменные окружения', '', 'LOG_LEVEL=info')}
-      ${fork ? html`<small>Секреты основного инстанса не копируются.</small>` : ''} `,
+      ${field('health', 'Путь проверки HTTP', p.health, { placeholder: '/health' })} `,
     '',
-    'Пустые лимиты отключают дополнительное ограничение. Для Compose лимит применяется к каждому сервису. Укажите по одной переменной KEY=value на строку.',
+    'Пустые лимиты отключают дополнительное ограничение. Для Compose лимит применяется к каждому сервису.',
   );
-  const network = card(
-    'Сеть и домен',
-    html`${numberField('port', 'Порт', fork && p.method === 'systemd' ? '' : p.port, 1, 65535)}
-      <div data-methods="docker compose">
-        ${numberField('bind', 'Порт на VPS · только 127.0.0.1', fork ? '' : p.bind, 1024, 65535)}
-      </div>
-      <div id="other-domain-slot">
-        <div id="domain-fields">
-          ${field('domains', 'Домены через запятую', fork ? '' : p.domains.join(', '), { placeholder: 'Без домена' })}
-          <div id="domain-hint"></div>
-        </div>
-      </div> `,
-    '',
-    'Пустой порт на VPS оставляет сервис в сети Docker. Фоновый процесс можно запустить без порта. При запуске через Compose исходный файл остаётся неизменным.',
-  );
+  const variables = card('Переменные окружения', variableFields(edit ? p.variables : [], fork));
   return {
     view: html`${edit || fork ? header(p, items, edit ? 'edit-project' : 'fork') : ''}
       <form
@@ -467,7 +472,7 @@ export async function editor(signal) {
         data-source="${p.repo ? 'git' : 'ready'}"
       >
         <div class="col">${source}</div>
-        <div data-pro class="col">${config}${network}</div>
+        <div data-pro class="col">${variables}${config}</div>
         <div class="col deploy-bottom">
           <small data-simple id="advanced-note"
             >В «Профи» можно указать порт, команды, переменные и лимиты.</small
@@ -486,6 +491,7 @@ export async function editor(signal) {
       f.elements.method.disabled = edit;
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
+      if (edit && p.publish) f.elements.publish.dataset.manual = 'true';
       if (edit && p.port) f.elements.port.dataset.manual = 'true';
       f.oninput = (e) => {
         if (e.target.closest('[data-pro]')) {
@@ -507,7 +513,7 @@ export async function editor(signal) {
           setProfile(f, suggestions.get(f)?.[f.elements.source.value.trim()]);
         }
         if (name === 'service') chooseService(f);
-        if (['paths', 'port', 'compose.PUBLIC_URL'].includes(name))
+        if (['paths', 'port', 'publish', 'compose.PUBLIC_URL'].includes(name))
           e.target.dataset.manual = 'true';
         if (name === 'port') delete e.target.dataset.suggested;
         sync(f);
@@ -521,6 +527,7 @@ export async function editor(signal) {
         true,
       );
       sync(f);
+      if (edit && state.tab === 'variables') $('#variables').focus();
     },
   };
 }
@@ -552,10 +559,12 @@ onChange('launch-method', (_, el) => {
 });
 async function preview(f) {
   const config = model(f);
-  const result = await mutate('preview', payloadFor(f, config));
-  if (!f.isConnected || JSON.stringify(config) !== JSON.stringify(model(f)))
+  const payload = payloadFor(f, config);
+  const result = await mutate('preview', payload);
+  if (!f.isConnected || JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f))))
     throw Error('Настройки изменились. Проверьте порты заново.');
   if (result.compose) {
+    f.serverIp = result.server_ip;
     const profile = { ...result.compose };
     const detected = suggestions.get(f)?.[config.source];
     if (detected) {
@@ -569,7 +578,15 @@ async function preview(f) {
   if (result.choose_service)
     throw Error('Укажите основной сервис из файла Compose и проверьте настройки.');
   if (result.missing?.length) {
-    f.elements.namedItem('compose.' + result.missing[0])?.focus();
+    const missing = result.missing[0];
+    if (f.savedVars.includes(missing)) {
+      setMode(f, 'pro');
+      $('#variables').focus();
+      throw Error(
+        'Нужна переменная ' + missing + '. Отмените удаление или задайте новое значение.',
+      );
+    }
+    f.elements.namedItem('compose.' + missing)?.focus();
     throw Error('Заполните обязательные переменные · ' + result.missing.join(', '));
   }
   const resolved = model(f);
@@ -577,12 +594,12 @@ async function preview(f) {
     '#map-preview',
     html`<div class="domainExample">
       <b>Изменения при деплое</b>
-      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : html`<small>Публикации портов не заданы.</small>`}
+      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : html`<small>Исходный файл не публикует порты.</small>`}
       <div>
         <span>${result.service}${resolved.port ? ':' + resolved.port : ''}</span
         ><b>${result.bind ? '127.0.0.1:' + result.bind : 'Внутренняя сеть Docker'}</b>
       </div>
-      ${resolved.domains.map(
+      ${[...resolved.domains, ...(resolved.publish ? ['IP:' + resolved.publish] : [])].map(
         (host) =>
           html`<div><span>${host}/</span><code>${resolved.service}:${resolved.port}</code></div>
             ${resolved.paths?.map((r) => html`<div><span>${host}${r.prefix}</span><code>${r.service}:${r.port}</code></div>`)}`,
@@ -592,7 +609,7 @@ async function preview(f) {
   $('#route-summary').hidden = true;
   f.dataset.preview = 'confirmed';
   f.dataset.hash = result.hash;
-  return result.changes.length > 0 || resolved.domains.length > 0;
+  return result.changes.length > 0 || resolved.domains.length > 0 || resolved.publish > 0;
 }
 on('preview', (_, b) => preview(b.form));
 onForm('deploy', async (data, f) => {

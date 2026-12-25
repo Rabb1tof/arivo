@@ -213,14 +213,14 @@ export function dialog(title, content) {
 }
 export const close = () => $('#modal').close();
 let confirmed;
-export function confirmAction(title, message, label, execute) {
+export function confirmAction(title, message, label, execute, kind = 'danger') {
   confirmed = execute;
   dialog(
     title,
     html`<div class="col">
       <p>${message}</p>
       <div class="actions end">
-        ${button('close', 'Отмена')}${button('confirm', label, { kind: 'danger' })}
+        ${button('close', 'Отмена')}${button('confirm', label, { kind })}
       </div>
     </div>`,
   );
@@ -257,6 +257,7 @@ export function initActions() {
     }
   }
   document.addEventListener('click', (e) => {
+    if (e.target.closest('a[href]')) return;
     const b = e.target.closest('[data-action]');
     if (!b || b.disabled) return;
     invoke(commands.get(b.dataset.action), b, b.dataset.id, b, e);

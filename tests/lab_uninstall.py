@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from lab_deploy import COMPOSE, place
+from lab_domains import assert_closed, fetch_ip, free_port
 from lab_services import connect, mutate, require_guest, root
 
 
@@ -75,6 +76,7 @@ def main():
             source=name + ".yaml",
             service="web",
             port=8900,
+            publish=free_port(),
             health="/ready",
             domains=[domain],
         ),
@@ -208,12 +210,14 @@ def main():
     assert root("docker", "exec", web, "/bin/busybox", "cat", "/data/keep") == "yes"
     assert my_site not in root("cat", caddy) and domain in root("cat", caddy)
     assert root("systemctl", "is-active", "arivo-caddy") == "active"
+    assert fetch_ip(app, "/ready") == "ok"
     root("systemctl", "restart", service)
     assert root("systemctl", "is-active", service) == "active"
     print("ok  keep_apps_preserves_pids_volume_restart_and_application_routes")
 
     # The standalone, signed script also works when the local executable is gone.
     root("sh", script, "--yes")
+    assert_closed(app["publish"])
     for item in [
         "/var/lib/arivo-executor",
         state,

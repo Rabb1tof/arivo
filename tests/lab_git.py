@@ -155,6 +155,25 @@ def check_actions(p, url, path):
         assert notify(p, new_hook, url, "feature/over-quota", oid)["updated"] == 0
         assert len(project_rows()) == 4 and project_rows()["prod"] == initial["prod"]
         print("ok  rotated_hook_creates_one_child_without_parent_secrets")
+        only = dict(mode="existing", watch=["test"])
+        for bad in (dict(max=1), dict(watch=[]), dict(watch=["missing"]), dict(branches=["dev"])):
+            mutate(p, "save-rule", project=project, rule=only | bad, expected=400)
+        mutate(p, "save-rule", project=project, rule=only)
+        previous = project_rows()
+        oid = commit(path, "selected only")
+        assert notify(p, new_hook, url, "dev", oid)["updated"] == 1
+        assert notify(p, new_hook, url, "feature/demo", oid)["updated"] == 0
+        assert notify(p, new_hook, url, "new-feature", oid)["updated"] == 0
+        updated = project_rows()
+        assert updated.keys() == previous.keys() and updated["test"]["runtime"]["revision"] == oid
+        assert all(updated[n] == previous[n] for n in updated if n != "test")
+        print("ok  existing_only_rule_ignores_automatic_sibling_and_new_branches")
+        oid = commit(path, "manual")
+        manual = mutate(p, "deploy", update_id=updated["test"]["id"])
+        assert manual["runtime"]["revision"] == oid and manual["version"] == oid[:12]
+        assert manual["runtime"]["previous"] == updated["test"]["runtime"]["release"]
+        assert project_rows() == updated | {"test": manual}
+        print("ok  manual_git_update_reuses_one_instance_without_changing_project_rule")
     finally:
         for item in project_rows().values():
             if item["runtime"]["running"]:

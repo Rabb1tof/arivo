@@ -68,6 +68,9 @@ pub struct Config {
     pub port: u16,
     #[serde(default)]
     pub bind: u16,
+    /// Optional public HTTP listener on the server. Legacy workloads stay private.
+    #[serde(default)]
+    pub publish: u16,
     #[serde(default)]
     pub memory: u32,
     #[serde(default)]
@@ -137,6 +140,39 @@ impl Config {
     pub fn runtime(&self) -> String {
         format!("arivo-{}", &digest(self.id())[..16])
     }
+    fn host_port(&self) -> u16 {
+        if self.method == Method::Systemd {
+            self.port
+        } else {
+            self.bind
+        }
+    }
+    fn edit_variables(&mut self, saved: BTreeMap<String, String>, data: &Value) -> Result<()> {
+        let merge = data["merge_env"] == true;
+        let replace = data["replace_env"] == true;
+        let remove: Vec<String> = match data.get("remove_env") {
+            Some(keys) => serde_json::from_value(keys.clone())
+                .context("Проверьте список удаляемых переменных")?,
+            None => Vec::new(),
+        };
+        ensure!(
+            !(merge && replace) && (remove.is_empty() || merge),
+            "Выберите один режим изменения переменных"
+        );
+        if !replace {
+            let changes = std::mem::replace(&mut self.env, saved);
+            if merge {
+                for key in remove {
+                    ensure!(
+                        !changes.contains_key(&key) && self.env.remove(&key).is_some(),
+                        "Переменная уже изменена или удалена. Обновите страницу"
+                    );
+                }
+                self.env.extend(changes);
+            }
+        }
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             slug(&self.project) && slug(&self.instance),
@@ -174,6 +210,13 @@ impl Config {
             self.bind == 0 || (self.bind >= 1024 && self.port != 0),
             "Для привязки нужен локальный порт от 1024"
         );
+        if self.publish != 0 {
+            ensure!(self.port > 0, "Укажите внутренний HTTP-порт приложения");
+            ensure!(
+                self.publish >= 1024 && self.publish != self.host_port(),
+                "Укажите внешний порт от 1024, отличный от локального порта сервера"
+            );
+        }
         ensure!(
             self.port > 0 || (self.domains.is_empty() && self.health.is_empty()),
             "Домен или проверка HTTP требуют порт"
@@ -281,11 +324,13 @@ impl Config {
             .collect()
     }
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Runtime {
     pub release: String,
     pub previous: Option<String>,
     pub targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub path_targets: BTreeMap<String, String>,
@@ -307,12 +352,25 @@ impl Deployment {
                 .iter()
                 .all(|id| services.iter().any(|s| &s.id == id && s.running))
     }
+    fn update_config(&self) -> Config {
+        let mut config = self.config.clone();
+        if self.runtime.revision.get(..12) == Some(config.version.as_str()) {
+            config.version.clear();
+        }
+        config
+    }
     pub fn exposed(&self) -> Value {
+        self.public_config(&std::cell::OnceCell::new())
+    }
+    fn public_config(&self, address: &std::cell::OnceCell<Option<std::net::Ipv4Addr>>) -> Value {
         let mut v = serde_json::to_value(&self.config).unwrap();
         v.as_object_mut().unwrap().remove("env");
         v["variables"] = json!(self.config.env.keys().collect::<Vec<_>>());
         v["id"] = Value::String(self.config.id());
         v["runtime"] = json!(self.runtime);
+        if self.config.publish != 0 {
+            v["server_ip"] = json!(address.get_or_init(crate::lan::server_address));
+        }
         v
     }
 }
@@ -328,7 +386,7 @@ pub struct Rule {
 impl Rule {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.mode.as_str(), "off" | "all" | "selected") && self.max <= 20,
+            matches!(self.mode.as_str(), "off" | "all" | "selected" | "existing") && self.max <= 20,
             "Проверьте режим и лимит"
         );
         ensure!(
@@ -339,6 +397,15 @@ impl Rule {
             self.branches.iter().all(|s| branch(s)) && self.watch.iter().all(|s| slug(s)),
             "Проверьте ветки и инстансы"
         );
+        if self.mode == "existing" {
+            ensure!(
+                !self.watch.is_empty()
+                    && self.max == 0
+                    && self.pattern.is_empty()
+                    && self.branches.is_empty(),
+                "Выберите существующие инстансы без создания новых"
+            );
+        }
         if !self.pattern.is_empty() {
             ensure!(
                 self.pattern.contains("{instance}"),
@@ -373,13 +440,6 @@ pub enum Change {
 }
 
 fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
-    let addresses = |p: &Config| {
-        if p.method == Method::Systemd {
-            p.port
-        } else {
-            p.bind
-        }
-    };
     for d in all {
         let c = &d.config;
         if c.id() == cfg.id() {
@@ -389,10 +449,13 @@ fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
             !c.domains.iter().any(|d| cfg.domains.contains(d)),
             "Домен уже прикреплён к другому инстансу"
         );
-        ensure!(
-            addresses(cfg) == 0 || addresses(cfg) != addresses(c),
-            "Локальный порт уже используется"
-        );
+        for port in [cfg.host_port(), cfg.publish] {
+            ensure!(
+                port == 0 || (port != c.host_port() && port != c.publish),
+                "Порт {port} уже используется инстансом {}",
+                c.id()
+            );
+        }
     }
     Ok(())
 }
@@ -473,7 +536,11 @@ impl Node {
             for item in &mut list {
                 item.runtime.running = item.targets_running(&services);
             }
-            return Ok(Value::Array(list.iter().map(Deployment::exposed).collect()));
+            drop(services);
+            let address = std::cell::OnceCell::new();
+            return Ok(Value::Array(
+                list.iter().map(|d| d.public_config(&address)).collect(),
+            ));
         }
         if op == "git-rule" {
             let project = text(&data, "project")?;
@@ -502,6 +569,61 @@ impl Node {
                     })
                     .await
             }
+            "bind-domains" => {
+                let id = text(&data, "id")?.to_owned();
+                let mut config = self.deployment(&id).await?.config;
+                ensure!(
+                    data.get("domains").is_some() || data.get("publish").is_some(),
+                    "Укажите домены или внешний порт"
+                );
+                if let Some(domains) = data.get("domains") {
+                    config.domains = serde_json::from_value(domains.clone())?;
+                }
+                if let Some(port) = data.get("publish") {
+                    config.publish =
+                        serde_json::from_value(port.clone()).context("Проверьте внешний порт")?;
+                }
+                config.validate()?;
+                check_conflicts(&config, &self.deployments().await?)?;
+                let item: Deployment = serde_json::from_value(
+                    self.broker
+                        .run(Task::Bind {
+                            id: id.clone(),
+                            domains: config.domains,
+                            publish: config.publish,
+                        })
+                        .await?,
+                )?;
+                self.db.save(&format!("instance:{id}"), &item).await?;
+                let action = if data.get("publish").is_some() {
+                    if config.publish == 0 {
+                        "Доступ по IP закрыт".into()
+                    } else {
+                        format!("Открыт HTTP-порт {}", config.publish)
+                    }
+                } else {
+                    "Обновлены домены".into()
+                };
+                self.db
+                    .record(
+                        "domain",
+                        Some((&id, "owner", "done")),
+                        format!("{id} · {action}"),
+                    )
+                    .await?;
+                Ok(item.exposed())
+            }
+            "deploy" if data.get("update_id").is_some() => {
+                let item = self.deployment(text(&data, "update_id")?).await?;
+                ensure!(!item.config.repo.is_empty(), "Инстанс не связан с Git");
+                self.deploy_locked(
+                    item.update_config(),
+                    None,
+                    "owner",
+                    data["request_id"].as_str(),
+                )
+                .await
+            }
             "deploy" | "preview" => {
                 let mut config: Config = serde_json::from_value(data["config"].clone())?;
                 if let Some(old) = self
@@ -510,18 +632,18 @@ impl Node {
                     .await?
                 {
                     ensure!(data["edit"] == true, "Инстанс уже существует");
-                    if data["replace_env"] != true {
-                        if data["merge_env"] == true {
-                            let mut saved = old.config.env;
-                            saved.append(&mut config.env);
-                            config.env = saved;
-                        } else {
-                            config.env = old.config.env;
-                        }
+                    config.edit_variables(old.config.env, &data)?;
+                    if data["config"].get("publish").is_none() {
+                        config.publish = old.config.publish;
                     }
                     config.automatic = old.config.automatic;
                 } else {
                     ensure!(data["edit"] != true, "Инстанс больше не существует");
+                    ensure!(
+                        data.get("remove_env")
+                            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+                        "Нельзя удалить переменные нового инстанса"
+                    );
                     config.automatic = false;
                 }
                 config.validate()?;
@@ -610,13 +732,19 @@ impl Node {
                 let project = text(&data, "project")?.to_string();
                 let rule: Rule = serde_json::from_value(data["rule"].clone())?;
                 rule.validate()?;
-                ensure!(
-                    self.deployments()
-                        .await?
-                        .iter()
-                        .any(|d| d.config.project == project && !d.config.repo.is_empty()),
-                    "Нужен проект из Git"
-                );
+                let all = self.deployments().await?;
+                let git = all
+                    .iter()
+                    .filter(|d| d.config.project == project && !d.config.repo.is_empty());
+                ensure!(git.clone().next().is_some(), "Нужен проект из Git");
+                if rule.mode == "existing" {
+                    ensure!(
+                        rule.watch
+                            .iter()
+                            .all(|name| git.clone().any(|d| &d.config.instance == name)),
+                        "Выберите инстанс из Git в этом проекте"
+                    );
+                }
                 let key = format!("hook:{project}");
                 let old = self.db.load::<Hook>(&key).await?;
                 let rotate = old.is_none() || data["rotate"] == true;
@@ -668,7 +796,8 @@ impl Node {
             }
             for d in matches {
                 if !d.runtime.running
-                    || !(d.config.automatic || r.watch.contains(&d.config.instance))
+                    || !(r.watch.contains(&d.config.instance)
+                        || (r.mode != "existing" && d.config.automatic))
                 {
                     continue;
                 }
@@ -676,14 +805,13 @@ impl Node {
                 if !d.targets_running(&self.services.all.read().await) {
                     continue;
                 }
-                let mut config = d.config.clone();
-                if d.runtime.revision.get(..12) == Some(config.version.as_str()) {
-                    config.version.clear();
-                }
-                self.deploy_locked(config, None, "git", None).await?;
+                self.deploy_locked(d.update_config(), None, "git", None)
+                    .await?;
                 updated += 1;
             }
-        } else if project.clone().filter(|d| d.config.automatic).count() < r.max {
+        } else if r.mode != "existing"
+            && project.clone().filter(|d| d.config.automatic).count() < r.max
+        {
             let base = sources
                 .iter()
                 .find(|d| d.config.instance == "prod")
@@ -707,11 +835,13 @@ impl Node {
             config.env.clear();
             config.domains.clear();
             config.bind = 0;
+            config.publish = 0;
             config.branch = git_branch.into();
             if config.method == Method::Systemd && config.port > 0 {
                 config.port = (18080..30000)
                     .find(|p| {
-                        !all.iter().any(|x| x.config.port == *p)
+                        !all.iter()
+                            .any(|x| x.config.host_port() == *p || x.config.publish == *p)
                             && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
                     })
                     .context("Нет свободного порта")?;
@@ -859,6 +989,78 @@ mod tests {
     fn config(instance: &str, method: &str, source: &str) -> Config {
         serde_json::from_value(json!({"project":"api","instance":instance,"method":method,"source":source,
             "service":"web","repo":"https://example.org/team/project.git","branch":"dev","start":"./run","port":8080})).unwrap()
+    }
+    #[test]
+    fn legacy_apps_remain_private_and_host_ports_conflict_across_methods() -> Result<()> {
+        let mut web = config("prod", "compose", "compose.yaml");
+        assert_eq!(web.publish, 0);
+        web.publish = 8080;
+        web.validate()?; // Container port 8080 is separate from the host.
+        let mut other = config("test", "docker", "Dockerfile");
+        let all = [Deployment {
+            config: web.clone(),
+            runtime: Default::default(),
+        }];
+        check_conflicts(&web, &all)?;
+        check_conflicts(&other, &all)?;
+        other.bind = 8080;
+        assert!(check_conflicts(&other, &all).is_err());
+        other.publish = 8080;
+        assert!(other.validate().is_err());
+        other.bind = 0;
+        assert!(check_conflicts(&other, &all).is_err());
+        other.method = Method::Systemd;
+        assert!(other.validate().is_err());
+        other.publish = 0;
+        assert!(check_conflicts(&other, &all).is_err());
+        web.publish = 443;
+        assert!(web.validate().is_err());
+        web.publish = 18080;
+        web.port = 0;
+        assert!(web.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn variable_edits_merge_by_name_and_reject_ambiguous_deletion() -> Result<()> {
+        let saved = BTreeMap::from([
+            ("A".into(), "hidden".into()),
+            ("B".into(), "old".into()),
+            ("C".into(), "stale".into()),
+        ]);
+        let mut draft = config("prod", "docker", "Dockerfile");
+        draft.env = BTreeMap::from([("B".into(), "new".into()), ("D".into(), "extra".into())]);
+        let mut updated = draft.clone();
+        updated.edit_variables(saved.clone(), &json!({"merge_env":true,"remove_env":["C"]}))?;
+        assert_eq!(
+            updated.env,
+            BTreeMap::from([
+                ("A".into(), "hidden".into()),
+                ("B".into(), "new".into()),
+                ("D".into(), "extra".into())
+            ])
+        );
+        for invalid in [
+            json!({"merge_env":true,"remove_env":["B"]}),
+            json!({"merge_env":true,"remove_env":["C","C"]}),
+            json!({"merge_env":true,"remove_env":["missing"]}),
+            json!({"merge_env":true,"replace_env":true}),
+            json!({"remove_env":["C"]}),
+            json!({"remove_env":"C"}),
+        ] {
+            assert!(
+                draft
+                    .clone()
+                    .edit_variables(saved.clone(), &invalid)
+                    .is_err()
+            );
+        }
+        let mut old = draft.clone();
+        old.edit_variables(saved.clone(), &json!({}))?;
+        assert_eq!(old.env, saved);
+        draft.edit_variables(saved, &json!({"replace_env":true}))?;
+        assert_eq!(draft.env.len(), 2);
+        Ok(())
     }
     #[test]
     fn same_branch_can_have_three_independent_launch_methods() {

@@ -360,7 +360,7 @@ pub fn preview(bytes: &[u8], cfg: &Config) -> Result<Value> {
     let plan = plan(bytes, cfg, "preview")?;
     Ok(
         json!({"changes":plan.changes,"bind":cfg.bind,"port":cfg.port,"service":selected,
-        "services":names,"compose":hints,"missing":plan.missing,"hash":crate::util::digest(bytes)}),
+        "services":names,"compose":hints,"server_ip":crate::lan::server_address(),"missing":plan.missing,"hash":crate::util::digest(bytes)}),
     )
 }
 

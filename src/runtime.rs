@@ -82,7 +82,7 @@ pub fn active(root: &Path, id: &str) -> Result<Deployment> {
     ensure!(item.config.id() == id, "Неверная цель");
     Ok(item)
 }
-fn save(root: &Path, item: &Deployment) -> Result<()> {
+pub(crate) fn save(root: &Path, item: &Deployment) -> Result<()> {
     let data = serde_json::to_vec(item)?;
     write_atomic(&control_dir(root, item).join("manifest.json"), &data, 0o600)?;
     write_atomic(
@@ -544,6 +544,7 @@ UMask=0077
         output(program("/usr/bin/systemctl").args(args), 60, 8192).await?;
     }
     item.runtime.targets = vec![format!("systemd:{unit}")];
+    item.runtime.primary = item.runtime.targets.first().cloned();
     item.runtime.endpoint = (c.port != 0).then(|| format!("127.0.0.1:{}", c.port));
     Ok(())
 }
@@ -617,6 +618,7 @@ async fn switch(
     mut item: Deployment,
     previous: Option<Deployment>,
 ) -> Result<Deployment> {
+    crate::routes::check_publication(root, &item.config.id(), item.config.publish)?;
     if let Some(old) = previous.as_ref().filter(|o| o.runtime.running) {
         stop(root, old, false)
             .await
@@ -661,6 +663,7 @@ pub async fn deploy(root: &Path, cfg: Config, preview: Option<&str>) -> Result<V
             "Нельзя сменить способ запуска существующего инстанса"
         )
     }
+    crate::routes::check_publication(root, &cfg.id(), cfg.publish)?;
     let (_, _, free, _) = crate::metrics::space(root)?;
     ensure!(
         free > 100 * 1024 * 1024,
@@ -699,11 +702,13 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
                 output(program("/usr/bin/systemctl").arg("daemon-reload"), 15, 4096).await?;
             }
             item.config.domains.clear();
+            item.config.publish = 0;
             crate::routes::update(root, &item).await?;
             fs::remove_file(state_dir(root, id).join("active.json"))?;
             return Ok(json!({"ok":true}));
         }
         Change::Start | Change::Restart => {
+            crate::routes::check_publication(root, id, item.config.publish)?;
             if item.runtime.running {
                 // The manifest describes the last requested state. A service may
                 // have exited, or the owner may have stopped it outside Arivo.
@@ -753,6 +758,13 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
                 rollback.config.id() == id,
                 "Не совпадает идентификатор инстанса"
             );
+            // A rollback must not reopen an HTTP port the owner has since closed.
+            rollback.config.publish = if rollback.config.port == 0 {
+                0
+            } else {
+                item.config.publish
+            };
+            rollback.config.validate()?;
             rollback.runtime.previous = Some(item.runtime.release.clone());
             return Ok(json!(switch(root, rollback, Some(item)).await?));
         }
@@ -762,13 +774,31 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
     save(root, &item)?;
     Ok(json!(item))
 }
-pub async fn bind_domains(root: &Path, id: &str, domains: Vec<String>) -> Result<Value> {
+pub async fn bind_addresses(
+    root: &Path,
+    id: &str,
+    domains: Vec<String>,
+    publish: u16,
+) -> Result<Value> {
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
+    let previous = item.clone();
     item.config.domains = domains;
+    item.config.publish = publish;
     item.config.validate()?;
+    crate::routes::check_publication(root, id, publish)?;
+    if item.runtime.running
+        && item.config.method != Method::Systemd
+        && (publish != 0 || !item.config.domains.is_empty())
+    {
+        crate::containers::resolve_endpoints(&mut item).await?;
+    }
     crate::routes::update(root, &item).await?;
-    save(root, &item)?;
+    if let Err(error) = save(root, &item) {
+        crate::routes::update(root, &previous).await?;
+        save(root, &previous)?;
+        return Err(error);
+    }
     Ok(json!(item))
 }
 

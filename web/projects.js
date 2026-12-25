@@ -31,7 +31,8 @@ import {
 } from './components.js';
 import { state, call, mutate, go, refresh } from './client.js';
 import { logView } from './logs.js';
-import { deploying, pending, currentTask, taskBadge } from './deployments.js';
+import { addresses, publication, serviceLink } from './publication.js';
+import { deploying, pending, currentTask, taskBadge, submitDeployment } from './deployments.js';
 import { detailChart, draw, addPoint, rangePicker } from './charts.js';
 
 export const methods = {
@@ -40,7 +41,7 @@ export const methods = {
   systemd: 'Без Docker · systemd',
 };
 const symbols = { docker: 'projects', compose: 'layers', systemd: 'terminal' };
-const route = (p) => p.domains.join(', ') || p.runtime.endpoint || 'Без домена';
+const route = (p) => addresses(p)[0] || (p.port ? 'Без внешнего адреса' : 'Без HTTP-порта');
 function usage(p, s) {
   const values = p.runtime.targets.map((id) => s?.services?.[id]).filter(Boolean);
   const sum = (k) =>
@@ -74,7 +75,7 @@ export function projectTable(items) {
             <th class="sm-hide">Тип запуска</th>
             <th class="desktop">CPU</th>
             <th class="desktop">ОЗУ</th>
-            <th class="tablet-hide">Домен</th>
+            <th class="tablet-hide">Адрес</th>
             <th style="width:58px" aria-label="Управление"></th>
           </tr>
         </thead>
@@ -96,7 +97,11 @@ export function projectTable(items) {
                 <td class="sm-hide soft">${methods[p.method]}</td>
                 <td class="desktop" data-usage="cpu">—</td>
                 <td class="desktop" data-usage="ram">—</td>
-                <td class="tablet-hide soft" title="${route(p)}">${p.domains[0] || '—'}</td>
+                <td class="tablet-hide soft" title="${route(p)}">
+                  <div class="row">
+                    <span class="trunc">${addresses(p)[0] || '—'}</span>${serviceLink(p, true)}
+                  </div>
+                </td>
                 <td>${iconButton('project', 'Управление ' + p.project, 'more', p.id, 'ghost')}</td>
               </tr>`,
           )}
@@ -131,7 +136,7 @@ function instanceRow(p) {
       >
     </div>
     <div class="actions">
-      ${button('project-logs', 'Логи', { id: p.id, symbol: 'list' })}${iconButton('edit-project', 'Настройки', 'settings', p.id)}${iconButton('project', 'Открыть инстанс', 'more', p.id, 'ghost')}
+      ${serviceLink(p)}${button('project-logs', 'Логи', { id: p.id, symbol: 'list' })}${iconButton('edit-project', 'Настройки', 'settings', p.id)}${iconButton('project', 'Открыть инстанс', 'more', p.id, 'ghost')}
     </div>
   </div>`;
 }
@@ -167,6 +172,7 @@ export function header(p, all, tab) {
         >${deploying(p.id) ? taskBadge() : status(p.runtime.running)}
       </div>
       <div class="actions">
+        ${serviceLink(p)}
         ${select(
           'instance',
           '',
@@ -228,7 +234,7 @@ function control(p) {
   const id = p.id,
     run = p.runtime.running;
   return html`<div class="actions">
-    ${primary('redeploy', 'Обновить', 'cloud', id)}
+    ${p.repo ? primary('update-git', 'Обновить из Git', 'cloud', id) : primary('redeploy', 'Обновить', 'cloud', id)}
     ${run ? button('restart', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     ${button(run ? 'stop' : 'start', run ? 'Остановить' : 'Запустить', { id, symbol: run ? 'pause' : 'play', kind: run ? 'danger' : '' })}
     ${p.runtime.previous ? button('rollback', 'Откатить релиз', { id, symbol: 'events' }) : ''}
@@ -270,22 +276,28 @@ export async function project(signal) {
             ['Источник', p.repo || p.source],
             ['Ветка', p.branch || '—'],
             ['Обновление', stamp(p.runtime.changed)],
-            ['Маршрут', p.runtime.endpoint || 'Без порта'],
+            [p.method === 'systemd' ? 'Порт приложения' : 'Порт контейнера', p.port || 'Не задан'],
             ...(p.paths || []).map((r) => [r.prefix, r.service + ':' + r.port]),
-            ['Домены', p.domains.join(', ') || '—'],
+
             [
               'Лимиты CPU / ОЗУ',
               (p.cpu ? p.cpu + ' vCPU' : 'Без лимита') +
                 ' · ' +
                 (p.memory ? p.memory + ' МиБ' : 'Без лимита'),
             ],
-            ['Переменные', p.variables.join(', ') || '—'],
+            [
+              'Переменные',
+              html`<div class="instance-vars">
+                ${p.variables.length ? html`<span>${p.variables.join(', ')}</span>` : ''}${button('edit-variables', p.variables.length ? 'Изменить' : 'Добавить', { id: p.id })}
+              </div>`,
+            ],
           ])}${control(p)}`,
-          iconButton('edit-project', 'Настройки запуска', 'settings', p.id),
+          iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
         <div class="col">
+          ${card('Доступ к приложению', publication(p))}
           ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
-          ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${primary('fork', 'Создать инстанс', 'plus', p.id)}</div>`)}
+          ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>
       </div>`,
@@ -349,7 +361,10 @@ async function metrics(p, top, signal) {
 }
 function hookInfo(id, secret) {
   return html`<div class="domainExample">
-    <small>Webhook для push</small
+    <small
+      >В настройках репозитория добавьте webhook для событий push. Сервер Git должен иметь доступ к
+      этому адресу.</small
+    ><small>URL для push</small
     ><code class="break">${location.origin}/hooks/${state.node}/${id}</code>
     ${secret ? html`<small>Секрет показывается один раз</small><code class="break">${secret}</code>` : ''}
   </div>`;
@@ -357,68 +372,108 @@ function hookInfo(id, secret) {
 async function branches(p, items, top, signal) {
   const all = items.filter((i) => i.project === p.project);
   const { id, rule: r } = await call('git-rule', { project: p.project }, signal);
+  const git = all.filter((v) => v.repo);
+  const target = p.repo ? p : git[0];
+  const advanced = r.mode === 'all' || r.mode === 'selected';
+  const create = advanced && r.max > 0;
+  const instances = html`<section class="card pad">
+    ${heading('Инстансы проекта', primary('fork', 'Создать инстанс', 'plus', p.id))}${all.map(instanceRow)}
+  </section>`;
+  const automation = target
+    ? card(
+        'Автодеплой из Git',
+        form(
+          'rule',
+          html`
+            ${select(
+              'mode',
+              'Действие при push',
+              [
+                ['off', 'Выключено'],
+                ['existing', 'Обновлять только выбранные инстансы'],
+                ['selected', 'Правило проекта · выбранные ветки'],
+                ['all', 'Правило проекта · все ветки'],
+              ],
+              r.mode,
+              'rule-mode',
+            )}
+            <div class="col" id="rule-fields" ${r.mode === 'off' ? 'hidden' : ''}>
+              <small id="rule-existing" ${advanced ? 'hidden' : ''}
+                >Каждый выбранный инстанс обновится при изменении своей ветки. Новые инстансы не
+                создаются.</small
+              >
+              <div id="branch-list" ${r.mode === 'selected' ? '' : 'hidden'}>
+                ${field('refs', 'Ветки через запятую', r.branches.join(', '))}
+              </div>
+              <div class="col">
+                <h3>Обновлять при push</h3>
+                ${git.map((i) =>
+                  toggle(
+                    'watch-' + i.instance,
+                    i.instance + ' · ' + i.branch + (i.id === p.id ? ' · текущий' : ''),
+                    r.mode === 'off' && !r.watch.length
+                      ? i.id === target.id
+                      : r.watch.includes(i.instance),
+                  ),
+                )}
+              </div>
+              <div class="col" id="rule-advanced" ${advanced ? '' : 'hidden'}>
+                ${git.some((i) => i.automatic) ? html`<small>Правило проекта также обновляет ранее созданные автоматически инстансы подходящих веток.</small>` : ''}
+                ${toggle('create', 'Создавать инстансы для новых веток', create, 'rule-create')}
+                <fieldset class="grid2" id="creation-fields" ${create ? '' : 'hidden disabled'}>
+                  ${field('max', 'Лимит новых инстансов', r.max || 1, { min: 1, max: 20, type: 'number' })}
+                  ${field('pattern', 'Шаблон адреса', r.pattern, { placeholder: '{project}-{instance}.example.org' })}
+                </fieldset>
+              </div>
+              ${id ? html`${hookInfo(id)}${toggle('rotate', 'Выпустить новый секрет', false)}` : html`<small>После сохранения появятся адрес и секрет для настройки webhook в Git.</small>`}
+            </div>
+          `,
+          'Сохранить правило',
+          p.project,
+        ),
+        '',
+        'Правило общее для проекта. Остановленные инстансы остаются выключенными.',
+      )
+    : '';
   return {
-    view: html`${top}
-      <section class="card pad">
-        ${heading('Инстансы проекта', primary('fork', 'Создать инстанс', 'plus', p.id))}${all.map(instanceRow)}
-      </section>
-      ${
-        all.some((v) => v.repo)
-          ? card(
-              'Автодеплой из Git',
-              form(
-                'rule',
-                html`
-                  ${select(
-                    'mode',
-                    'Действие при push',
-                    [
-                      ['off', 'Выключено'],
-                      ['selected', 'Выбранные ветки'],
-                      ['all', 'Все ветки'],
-                    ],
-                    r.mode,
-                    'rule-mode',
-                  )}
-                  <div class="col" id="rule-fields" ${r.mode === 'off' ? 'hidden' : ''}>
-                    <div id="branch-list" ${r.mode === 'selected' ? '' : 'hidden'}>
-                      ${field('refs', 'Ветки через запятую', r.branches.join(', '))}
-                    </div>
-                    <h3>Обновлять эти инстансы</h3>
-                    ${all.filter((v) => v.repo).map((i) => toggle('watch-' + i.instance, i.instance + ' · ' + i.branch, r.watch.includes(i.instance)))}
-                    <div class="grid2">
-                      ${field('max', 'Лимит новых инстансов', r.max, { min: 0, max: 20, type: 'number' })}${field('pattern', 'Шаблон адреса', r.pattern, { placeholder: '{project}-{instance}.example.org' })}
-                    </div>
-                    ${id ? html`${hookInfo(id)}${toggle('rotate', 'Выпустить новый секрет', false)}` : ''}
-                  </div>
-                `,
-                'Сохранить правило',
-                p.project,
-              ),
-              '',
-              '0 запрещает создавать новые инстансы. Остановленные инстансы остаются выключенными.',
-            )
-          : ''
-      }`,
+    view: html`${top}${state.tab === 'git' ? [automation, instances] : [instances, automation]}`,
   };
 }
-onChange('rule-mode', (v) => {
+onChange('rule-mode', (v, el) => {
   $('#rule-fields').hidden = v === 'off';
   $('#branch-list').hidden = v !== 'selected';
+  $('#rule-existing').hidden = v !== 'existing';
+  $('#rule-advanced').hidden = v === 'existing' || v === 'off';
+  if (v === 'off' || v === 'existing') {
+    el.form.elements.create.checked = false;
+    $('#creation-fields').hidden = $('#creation-fields').disabled = true;
+  }
+});
+onChange('rule-create', (_, el) => {
+  $('#creation-fields').hidden = $('#creation-fields').disabled = !el.checked;
 });
 onForm('rule', async (data, f, project) => {
+  const create = !!data.create && ['selected', 'all'].includes(data.mode);
   const rule = {
     mode: data.mode,
-    max: Number(data.max),
-    branches: data.refs
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
-    pattern: data.pattern,
-    watch: Object.keys(data)
-      .filter((x) => x.startsWith('watch-'))
-      .map((k) => k.slice(6)),
+    max: create ? Number(data.max) : 0,
+    branches:
+      data.mode === 'selected'
+        ? data.refs
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [],
+    pattern: create ? data.pattern.trim() : '',
+    watch:
+      data.mode === 'off'
+        ? []
+        : Object.keys(data)
+            .filter((x) => x.startsWith('watch-'))
+            .map((k) => k.slice(6)),
   };
+  if (rule.mode === 'existing' && !rule.watch.length) throw Error('Выберите хотя бы один инстанс.');
+  if (create && !rule.max) throw Error('Укажите лимит новых инстансов от 1 до 20.');
   const r = await mutate('save-rule', { project, rule, rotate: !!data.rotate });
   if (r.secret) {
     dialog('Настройка Git', hookInfo(r.id, r.secret));
@@ -437,6 +492,27 @@ on('app-metric', (id) => {
 for (const k of ['project', 'project-logs', 'project-metrics', 'branches', 'fork', 'edit-project'])
   on(k, (id) => go(k, id));
 on('redeploy', (id) => go('edit-project', id));
+on('edit-variables', (id) => go('edit-project', id, 'variables'));
+on('auto-git', (id) => go('branches', id, 'git'));
+on('update-git', async (id, el) => {
+  const node = state.node;
+  const p = (await call('projects')).find((v) => v.id === id);
+  if (!el.isConnected || node !== state.node || !p?.repo) return;
+  confirmAction(
+    'Обновить ' + id + '?',
+    'Arivo возьмёт последнюю версию из ветки ' +
+      p.branch +
+      ' и запустит её с сохранёнными переменными и адресами. Остальные инстансы не изменятся.',
+    'Обновить из Git',
+    async () => {
+      if (node !== state.node) throw Error('Сервер изменился. Откройте инстанс заново.');
+      close();
+      await submitDeployment({ update_id: id }, p);
+      if (state.node === node && state.id === id) refresh();
+    },
+    'primary',
+  );
+});
 for (const [action, label, warning] of [
   ['restart', 'Перезапустить', 'Текущие подключения могут прерваться.'],
   ['stop', 'Остановить', 'Приложение станет недоступно. Данные и настройки сохранятся.'],

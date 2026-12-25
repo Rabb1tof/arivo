@@ -83,6 +83,7 @@ const app = {
   variables: ['SECRET_NAME'],
   runtime: {
     targets: ['docker:front', 'docker:jobs'],
+    primary: 'docker:front',
     endpoint: '127.0.0.1:8080',
     running: true,
     changed: ts,
@@ -275,7 +276,21 @@ async function fixture(page) {
     usage: () => ({ broker: true }),
     history: () => [{ ts: ts - 60, step: 60, cpu: 6, ram: 512, rd: 100, wr: 125 }],
     events: () => [],
-    services: () => ({ control: true, items: [service], version: 0, warning: '' }),
+    services: () => ({
+      control: true,
+      items: [
+        service,
+        ...['front', 'jobs'].map((name) => ({
+          ...service,
+          name,
+          id: 'docker:' + name,
+          managed_by: 'site:prod',
+          restart: false,
+        })),
+      ],
+      version: 0,
+      warning: '',
+    }),
     'service-restart': () => true,
     domains: () => [external],
     'bind-domains': () => ({}),
