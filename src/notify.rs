@@ -41,12 +41,18 @@ struct Channel {
     delete_commands: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     charts: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chart_hours: Option<u16>,
 }
 impl Channel {
+    fn hours(&self) -> u16 {
+        self.chart_hours.unwrap_or(6)
+    }
+
     fn public(&self) -> Value {
         json!({"enabled":self.enabled,"address":self.address,"has_secret":!self.secret.is_empty(),
             "user":self.user,"server":self.server,"port":self.port,"from":self.from,
-             "delete_commands":self.delete_commands.unwrap_or(true),"charts":self.charts})
+             "delete_commands":self.delete_commands.unwrap_or(true),"charts":self.charts,"chart_hours":self.hours()})
     }
     fn validate(&self, id: &str) -> Result<()> {
         ensure!(
@@ -56,6 +62,10 @@ impl Channel {
         if !self.enabled {
             return Ok(());
         }
+        ensure!(
+            matches!(self.hours(), 1 | 6 | 24 | 168),
+            "Выберите период графика"
+        );
         match id {
             "telegram" => {
                 // Only private chats have command controls.
@@ -138,10 +148,14 @@ impl Default for Rules {
     }
 }
 impl Rules {
-    fn summary_routed(&self) -> bool {
+    fn has_route(&self, topic: &str) -> bool {
         self.routes
-            .get("summary")
-            .is_some_and(|receivers| !receivers.is_empty())
+            .get(topic)
+            .is_some_and(|targets| !targets.is_empty())
+    }
+
+    fn summary_routed(&self) -> bool {
+        self.has_route("summary")
     }
 
     fn validate(&self) -> Result<()> {
@@ -176,6 +190,30 @@ impl Rules {
 struct Config {
     channels: BTreeMap<String, Channel>,
     rules: BTreeMap<String, Rules>,
+}
+impl Config {
+    // Never carry an already-fired alarm across a new routing policy. Other
+    // edits (e.g. the graph range) must not duplicate a live incident.
+    fn same_route(&self, next: &Self, id: &str, topic: &str) -> bool {
+        let (Some(a), Some(b)) = (self.rules.get(id), next.rules.get(id)) else {
+            return false;
+        };
+        if topic == "load" && (a.minutes != b.minutes || a.thresholds != b.thresholds) {
+            return false;
+        }
+        a.routes.get(topic) == b.routes.get(topic)
+            && a.routes.get(topic).into_iter().flatten().all(|key| {
+                match (self.channels.get(key), next.channels.get(key)) {
+                    (Some(a), Some(b)) => {
+                        a.enabled == b.enabled
+                            && a.secret == b.secret
+                            && a.address == b.address
+                            && a.server == b.server
+                    }
+                    _ => false,
+                }
+            })
+    }
 }
 #[derive(Default)]
 struct Threshold {
@@ -290,7 +328,7 @@ fn enqueue(
     c.execute("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state!='waiting' ORDER BY id DESC LIMIT -1 OFFSET 255)",[])?;
     if matches!(channel, "telegram" | "discord") {
         // Metadata is tiny and lives only as long as a delivery can be retried.
-        c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
+        c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-view:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
             AND NOT EXISTS (SELECT 1 FROM deliveries WHERE id=cast(substr(k,instr(k,':')+1) as integer) AND state IN ('waiting','failed'))",[])?;
     }
     let pending: i64 = c.query_row(
@@ -347,6 +385,7 @@ impl Notifications {
         ident(target)?;
         let mut reset_recipient = false;
         let mut reset_bot = false;
+        let old_hours = cfg.channels.get("telegram").map(Channel::hours);
         match action{
             "channels"=>{
                 let channels:serde_json::Map<_,_>=cfg.channels.iter().map(|(id,ch)|(id.clone(),ch.public())).collect();
@@ -411,11 +450,14 @@ impl Notifications {
         let value = cfg.clone();
         db.run(move|c|{
             let tx=c.transaction()?;
+            if old_hours != value.channels.get("telegram").map(Channel::hours) {
+                tx.execute("UPDATE kv SET v=json_remove(v,'$.hours') WHERE k='tg-choice'", [])?;
+            }
             if reset_recipient {
                 tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel=? AND state IN ('waiting','failed')",[&key])?;
                 tx.execute("DELETE FROM kv WHERE k=?",[limit_key(&key)])?;
                 if key=="telegram" {
-                    tx.execute("DELETE FROM kv WHERE k IN ('tg-menu','tg-photo') OR k GLOB 'tg-reply:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*'",[])?;
+                    tx.execute("DELETE FROM kv WHERE k IN ('tg-menu','tg-photo','tg-choice') OR k GLOB 'tg-view:*' OR k GLOB 'tg-reply:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*'",[])?;
                     if reset_bot { tx.execute("DELETE FROM kv WHERE k IN ('tg-offset','tg-limited')",[])?; }
                 }
             }
@@ -646,7 +688,7 @@ impl Notifications {
                     self.deliver_telegram(node, fleet, id, &c, &message).await
                 } else {
                     let picture = if key == "discord" && c.charts {
-                        media::report_picture(node, fleet, id).await
+                        media::report_picture(node, fleet, id, c.hours()).await
                     } else {
                         None
                     };
@@ -722,6 +764,7 @@ impl Notifications {
         let mut offline: BTreeMap<String, (i64, bool)> = BTreeMap::new();
         let mut cursors = BTreeMap::new();
         let mut thresholds: BTreeMap<String, [Threshold; 3]> = BTreeMap::new();
+        let mut previous = Config::default();
         let mut last_event = node
             .db
             .events(None, 1)
@@ -739,8 +782,13 @@ impl Notifications {
                     continue;
                 }
             };
+            thresholds.retain(|id, _| previous.same_route(&cfg, id, "load"));
+            offline.retain(|id, _| previous.same_route(&cfg, id, "urgent"));
+            previous = cfg.clone();
             enabled.send_replace(IDS.map(|id| cfg.channels.get(id).is_some_and(|c| c.enabled)));
             if cfg.channels.is_empty() {
+                thresholds.clear();
+                offline.clear();
                 self.wake.notified().await;
                 continue;
             }
@@ -796,6 +844,7 @@ impl Notifications {
                                     r,
                                     thresholds.entry(id.clone()).or_default(),
                                     &id,
+                                    &name,
                                     &s,
                                     now(),
                                 )
@@ -808,7 +857,7 @@ impl Notifications {
                             } else {
                                 let (start, sent) =
                                     offline.entry(id.clone()).or_insert((now(), false));
-                                if !*sent && now() - *start >= 120 {
+                                if !*sent && r.has_route("urgent") && now() - *start >= 120 {
                                     *sent = true;
                                     vec![("urgent", format!("{name} · Нет связи больше 2 минут"))]
                                 } else {
@@ -849,12 +898,13 @@ impl Notifications {
                     r,
                     states.entry("local".into()).or_default(),
                     "local",
+                    &snap.host.name,
                     &snap,
                     current,
                 )
                 .await?,
             );
-            if r.traffic_gb > 0 {
+            if r.traffic_gb > 0 && r.has_route("load") {
                 let day = Utc::now().day() as i64;
                 let data = node
                     .metrics
@@ -957,12 +1007,7 @@ pub(crate) async fn remote_activity(
     rules: &Rules,
     cursors: &mut BTreeMap<String, i64>,
 ) -> Result<()> {
-    let routed = |topic| {
-        rules
-            .routes
-            .get(topic)
-            .is_some_and(|targets| !targets.is_empty())
-    };
+    let routed = |topic| rules.has_route(topic);
     let mut messages = vec![];
     if routed("urgent") || routed("deploy") {
         let cursor = cursors.get(id).copied();
@@ -1051,6 +1096,7 @@ async fn evaluate_node(
     r: &Rules,
     limits: &mut [Threshold; 3],
     id: &str,
+    name: &str,
     s: &Snapshot,
     current: i64,
 ) -> Result<Vec<(&'static str, String)>> {
@@ -1080,7 +1126,7 @@ async fn evaluate_node(
                     "load",
                     format!(
                         "{msg} · {}\n\n{label}  {}\nПорог  {}%\n\n{}",
-                        s.host.name,
+                        name,
                         percent(values[i]),
                         r.thresholds[i],
                         clock_label(s.ts)
@@ -1098,7 +1144,7 @@ async fn evaluate_node(
         let key = format!("summary:{id}");
         if db.load::<i64>(&key).await? != Some(current / 60) {
             db.save(&key, &(current / 60)).await?;
-            messages.push(("summary", summary(s)))
+            messages.push(("summary", server_summary(s, name)))
         }
     }
     Ok(messages)

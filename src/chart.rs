@@ -1,7 +1,7 @@
 //! Small, on-demand indexed PNG. No browser, font paths, external chart service
 //! or background renderer. Blank time spans do not acquire interpolated data.
 use crate::metrics::{Host, Point, Snapshot};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use flate2::{Compression, Crc, write::ZlibEncoder};
 use std::io::Write;
 
@@ -85,6 +85,7 @@ impl Canvas {
                 'B' => [127, 73, 73, 73, 54],
                 'G' => [62, 65, 73, 73, 122],
                 'L' => [127, 64, 64, 64, 64],
+                'H' => [127, 8, 8, 8, 127],
                 'E' => [127, 73, 73, 73, 65],
                 '.' => [0, 96, 96, 0, 0],
                 '-' => [8; 5],
@@ -330,8 +331,9 @@ impl Series {
     }
 }
 
-pub fn render(points: &[Point], host: &Host, page: &str, now: i64) -> Result<Vec<u8>> {
+pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -> Result<Vec<u8>> {
     use Series::*;
+    ensure!(matches!(hours, 1 | 6 | 24 | 168), "Неподдерживаемый период");
     ensure!(points.len() <= 1441, "Слишком много измерений");
     let channels: &[Series] = match page {
         "/cpu" => &[Cpu],
@@ -341,17 +343,23 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64) -> Result<Vec
         "/status" => &[Cpu, Memory, Disk],
         _ => anyhow::bail!("Нет графика для раздела"),
     };
-    let end = now / 60 * 60;
+    let end = now;
+    let range = i64::from(hours) * 3600;
+    let lower = end - range;
     let mut valid = points.iter().filter(|p| {
-        p.ts >= end - 86400
-            && p.ts <= end
-            && channels.iter().any(|key| key.value(p, host).is_some())
+        p.ts >= lower && p.ts <= end && channels.iter().any(|key| key.value(p, host).is_some())
     });
     let first = valid
         .next()
         .ok_or_else(|| anyhow::anyhow!("Пока нет измерений"))?;
     ensure!(valid.any(|p| p.ts > first.ts), "Пока мало измерений");
-    let start = first.ts.min(end - 600);
+    // On a fresh host show the available part of the selected window. Keep
+    // gaps and the right edge at "now", including downtime after the last sample.
+    let start = if end - first.ts < range * 3 / 4 {
+        first.ts.min(end - 600)
+    } else {
+        lower
+    };
     let data = || points.iter().filter(|p| p.ts >= start && p.ts <= end);
     let mut image = Canvas(vec![0; (W + 1) * H]);
     image.rect(X, Y, R - X, B - Y, 7);
@@ -384,6 +392,12 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64) -> Result<Vec
     if net {
         image.text(495, 32, unit, 2, 2);
     }
+    let duration = if hours == 168 {
+        "7D".into()
+    } else {
+        format!("{hours}H")
+    };
+    image.text(R - 99, 32, &duration, 2, 3);
     image.text(R - 35, 32, "MSK", 2, 2);
     for i in 0..=4 {
         let y = B - i * (B - Y) / 4;
@@ -406,10 +420,23 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64) -> Result<Vec
         image.rect(x, Y, 1, B - Y, 1);
         let ts = start + (end - start) * tick as i64 / 4;
         let minutes = (ts / 60 + 180).rem_euclid(1440);
+        let label = if end - start >= 4 * 86400 {
+            chrono::DateTime::from_timestamp(ts + 10800, 0)
+                .context("Проверьте время графика")?
+                .format("%d.%m")
+                .to_string()
+        } else if end - start > 86400 {
+            chrono::DateTime::from_timestamp(ts + 10800, 0)
+                .context("Проверьте время графика")?
+                .format("%d.%m %H")
+                .to_string()
+        } else {
+            format!("{:02}:{:02}", minutes / 60, minutes % 60)
+        };
         image.text(
-            x - 30,
+            (x - label.len() * 6).min(W - label.len() * 12),
             B + 17,
-            &format!("{:02}:{:02}", minutes / 60, minutes % 60),
+            &label,
             2,
             2,
         );
@@ -424,14 +451,15 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64) -> Result<Vec
             };
             let x = X + (p.ts - start) as usize * (R - X) / (end - start) as usize;
             let y = B - ((v * scale / upper).clamp(0., 1.) * (B - Y) as f64).round() as usize;
-            if let Some((ts, position)) = prev
-                && (1..=90).contains(&(p.ts - ts))
+            let step = p.step.clamp(1, if hours == 168 { 600 } else { 60 });
+            if let Some((ts, prior_step, position)) = prev
+                && (1..=step.max(prior_step) * 3 / 2).contains(&(p.ts - ts))
             {
                 image.line(position, (x, y), color);
             } else {
                 image.rect(x - 1, y - 1, 3, 3, color);
             }
-            prev = Some((p.ts, (x, y)));
+            prev = Some((p.ts, step, (x, y)));
         }
     }
     image.encode()
@@ -442,6 +470,114 @@ mod tests {
     use super::*;
     use crate::metrics::Usage;
     use std::io::Read;
+    fn pixels(png: &[u8]) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut cursor = 8;
+        while cursor < png.len() {
+            let len = u32::from_be_bytes(png[cursor..cursor + 4].try_into()?) as usize;
+            if &png[cursor + 4..cursor + 8] == b"IDAT" {
+                flate2::read::ZlibDecoder::new(&png[cursor + 8..cursor + 8 + len])
+                    .read_to_end(&mut bytes)?;
+            }
+            cursor += len + 12;
+        }
+        ensure!(bytes.len() == (W + 1) * H, "Incorrect PNG size");
+        Ok(bytes)
+    }
+
+    #[test]
+    fn short_history_fills_the_chart_but_does_not_invent_new_measurements() -> Result<()> {
+        let now = 1_800_000_000;
+        for (hours, step, points) in [(6, 60, 30), (168, 600, 4), (168, 600, 250)] {
+            let rows = (1..=points)
+                .rev()
+                .map(|n| Point {
+                    ts: now - n * step,
+                    step,
+                    usage: Usage {
+                        cpu: Some(10.),
+                        ..Default::default()
+                    },
+                    cpu_max: None,
+                    ram_max: None,
+                })
+                .collect::<Vec<_>>();
+            let image = pixels(&render(&rows, &Host::default(), "/cpu", now, hours)?)?;
+            let present = |x: usize| (Y..=B).any(|y| image[y * (W + 1) + x + 1] == 4);
+            assert!(present(X + 2) && present((X + R) / 2));
+            assert!(!present(R));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_period_excludes_older_samples_and_keeps_weekly_buckets_connected() -> Result<()> {
+        let host = Host::default();
+        let end = 1_800_000_000;
+        let point = |ts, step| Point {
+            ts,
+            step,
+            usage: Usage {
+                cpu: Some(20.),
+                ..Default::default()
+            },
+            cpu_max: None,
+            ram_max: None,
+        };
+        for hours in [1u16, 6, 24, 168] {
+            let start = end - i64::from(hours) * 3600;
+            assert!(
+                render(
+                    &[point(start - 1, 60), point(end, 60)],
+                    &host,
+                    "/cpu",
+                    end,
+                    hours
+                )
+                .is_err()
+            );
+            assert!(
+                render(
+                    &[point(start, 60), point(end, 60)],
+                    &host,
+                    "/cpu",
+                    end,
+                    hours
+                )
+                .is_ok()
+            );
+        }
+        assert!(
+            render(
+                &[point(end - 60, 60), point(end, 60)],
+                &host,
+                "/cpu",
+                end,
+                2
+            )
+            .is_err()
+        );
+        let points = (0..=1008)
+            .filter(|i| *i < 483 || *i > 526)
+            .map(|i| point(end - 604800 + i * 600, 600))
+            .collect::<Vec<_>>();
+        let png = render(&points, &host, "/cpu", end, 168)?;
+        let mut raw = Vec::new();
+        let mut pos = 8;
+        while pos < png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into()?) as usize;
+            if &png[pos + 4..pos + 8] == b"IDAT" {
+                flate2::read::ZlibDecoder::new(&png[pos + 8..pos + 8 + len])
+                    .read_to_end(&mut raw)?;
+            }
+            pos += 12 + len;
+        }
+        let pixel = |x: usize| (Y..=B).any(|y| raw[y * (W + 1) + x + 1] == 4);
+        assert!((X + 1..X + 300).all(pixel));
+        assert!(!pixel((X + R) / 2));
+        Ok(())
+    }
+
     #[test]
     fn png_is_bounded_decodable_and_leaves_a_real_gap_blank() -> Result<()> {
         let now = 1_800_000_000;
@@ -477,6 +613,7 @@ mod tests {
             },
             "/status",
             now,
+            24,
         )?;
         println!(
             "chart render us={} png_bytes={} canvas_bytes={}",
@@ -516,7 +653,8 @@ mod tests {
                     ..Default::default()
                 },
                 "/status",
-                now
+                now,
+                24,
             )
             .is_err()
         );
@@ -528,7 +666,8 @@ mod tests {
                     ..Default::default()
                 },
                 "/status",
-                now
+                now,
+                24,
             )
             .is_err()
         );
@@ -597,7 +736,7 @@ mod tests {
                 };
                 cover(&s, now)?
             } else {
-                render(&points, &host, page, now)?
+                render(&points, &host, page, now, 24)?
             };
             println!(
                 "image {page} us={} bytes={}",

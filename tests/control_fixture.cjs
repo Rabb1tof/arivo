@@ -223,7 +223,65 @@ async function fixture(page) {
     charts: false,
   };
   const catalog = { names: ['example.test'], zones: ['example.test'] };
+  let lastPlacement;
+  let polls = 0;
+  let newBuild = false;
   const responses = {
+    'panel/placement-review': ({ mode, config, source, targets, instance }) => {
+      lastPlacement = {
+        id: 'run-' + commands('panel/placement-review').length,
+        created: ts,
+        state: 'review',
+        mode,
+        source,
+        instance: instance || config.project + ':' + config.instance,
+        method: config?.method || 'compose',
+        targets: targets.map((node) => ({
+          node,
+          name: node === 'local' ? 'panel-fixture' : 'Edge',
+          request_id: node + '-job-' + calls.length,
+          state: 'ready',
+          changes: node === 'edge' && config?.method === 'compose' ? 1 : 0,
+        })),
+        variables: config ? Object.keys(config.env).length : 1,
+        domains: config?.domains ?? ['app.example.test'],
+        health: config?.health ?? '/ready',
+        publish: 0,
+      };
+      return lastPlacement;
+    },
+    'panel/placement-start': ({ id }) => {
+      assert.equal(id, lastPlacement.id);
+      polls = 0;
+      lastPlacement.state = 'running';
+      for (const row of lastPlacement.targets) row.state = 'running';
+      return lastPlacement;
+    },
+    'panel/placements': ({ id }) => {
+      if (!id) return lastPlacement ? [lastPlacement] : [];
+      assert.equal(id, lastPlacement.id);
+      if (lastPlacement.state === 'running' && polls++ > 0) {
+        const fail = lastPlacement.mode === 'deploy';
+        lastPlacement.state = fail ? 'partial' : 'done';
+        for (const row of lastPlacement.targets) {
+          row.state = fail && row.node === 'edge' ? 'failed' : 'done';
+          row.message = row.state === 'failed' ? 'Порт занят на Edge' : 'Запуск проверен';
+        }
+      }
+      return lastPlacement;
+    },
+    'panel/placement-stop': ({ id, confirm_stop }) => {
+      assert.equal(id, lastPlacement.id);
+      assert.equal(confirm_stop, true);
+      assert.equal(lastPlacement.state, 'done');
+      lastPlacement.state = 'stopped';
+      return lastPlacement;
+    },
+    deploy: ({ config }, node) => {
+      assert.equal(node, 'edge');
+      assert.equal(config.source, 'weather:one');
+      return { id: config.project + ':' + config.instance, version: '1.0' };
+    },
     'panel/domain-catalog': ({ action, names = [], zones }) => {
       if (action === 'add') {
         catalog.names = [...new Set([...catalog.names, ...names])];
@@ -242,7 +300,14 @@ async function fixture(page) {
       session: { owner: 'qa' },
     }),
     'auth/handoff': () => ({ owner: 'qa', token: 's'.repeat(43) }),
-    'panel/nodes': () => nodes,
+    'panel/nodes': () =>
+      newBuild
+        ? nodes.map((n) => ({
+            ...n,
+            version: '0.2.0',
+            snapshot: { ...n.snapshot, ts: Math.floor(Date.now() / 1000) },
+          }))
+        : nodes,
     'panel/settings': () => ({ zone: 'example.test' }),
     'panel/access': () => ({
       tls: !lan,
@@ -281,9 +346,15 @@ async function fixture(page) {
     'panel/invite': () => ({ code: 'test-invitation', expires: ts + 600, fingerprint: 'fixture' }),
     'panel/revoke': () => true,
     'panel/channel-set': ({ channel, config }) => {
-      if (channel === 'discord') discord = { ...discord, charts: config.charts };
+      if (channel === 'discord')
+        discord = { ...discord, charts: config.charts, chart_hours: config.chart_hours };
       if (channel === 'telegram')
-        bot = { ...bot, delete_commands: config.delete_commands, charts: config.charts };
+        bot = {
+          ...bot,
+          delete_commands: config.delete_commands,
+          charts: config.charts,
+          chart_hours: config.chart_hours,
+        };
       return true;
     },
     'panel/channels': () => ({
@@ -334,7 +405,22 @@ async function fixture(page) {
       const current = nodes.find((n) => n.id === node).snapshot;
       return chartRecovery ? { ...current, ts: chartRecovery.before } : current;
     },
-    projects: () => (longDomain ? [{ ...app, domains: [longDomain] }, projects[1]] : projects),
+    projects: (_, node) => {
+      if (!newBuild)
+        return longDomain ? [{ ...app, domains: [longDomain] }, projects[1]] : projects;
+      const project = node === 'edge' ? 'weather' : 'weather-batch';
+      return [
+        ...projects,
+        {
+          ...app,
+          id: project + ':prod',
+          project,
+          method: 'docker',
+          repo: '',
+          source: project === 'weather' ? 'weather:one' : 'weather:both',
+        },
+      ];
+    },
     'project-version': () => ({
       kind: 'git',
       current: 'a'.repeat(40),
@@ -543,6 +629,9 @@ async function fixture(page) {
   };
   return {
     commands,
+    enablePlacements: () => {
+      newBuild = true;
+    },
     chartGap,
     useLongDomain: (domain) => {
       longDomain = domain;

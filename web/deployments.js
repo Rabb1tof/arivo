@@ -188,11 +188,30 @@ export async function watchTasks() {
     schedule();
   }
 }
-export const submitDeployment = (payload, targetConfig = payload.config) =>
-  submitTask('deploy', payload, targetConfig);
-export async function submitTask(operation, payload, targetConfig) {
-  const node = state.node,
-    { project, instance, method } = targetConfig;
+export function observePlacement(plan) {
+  for (const step of plan.targets) {
+    accept(
+      step.node,
+      {
+        id: step.request_id,
+        target: plan.instance,
+        operation: 'deploy',
+        method: plan.method,
+        started: plan.created,
+        state: step.state,
+        message: step.message,
+      },
+      false,
+    );
+  }
+  rememberJobs();
+  draw();
+  schedule();
+}
+export const submitDeployment = (payload, targetConfig = payload.config, node = state.node) =>
+  submitTask('deploy', payload, targetConfig, node);
+export async function submitTask(operation, payload, targetConfig, node = state.node) {
+  const { project, instance, method } = targetConfig;
   const id = crypto.randomUUID();
   const target = targetConfig.id || project + ':' + instance;
   const active = list().find(

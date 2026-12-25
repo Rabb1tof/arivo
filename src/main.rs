@@ -17,6 +17,7 @@ mod logs;
 mod metrics;
 mod node;
 mod notify;
+mod placement;
 mod rollout;
 mod routes;
 mod runtime;

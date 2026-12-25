@@ -7,6 +7,60 @@ use axum::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
+#[test]
+fn enabling_load_notifications_rearms_only_the_relevant_fleet_alarms() {
+    let mut before = Config::default();
+    before.rules.insert("edge".into(), Rules::default());
+    before.rules.insert("local".into(), Rules::default());
+    let mut active = before.clone();
+    active.channels.insert(
+        "telegram".into(),
+        Channel {
+            enabled: true,
+            secret: "fixture".into(),
+            address: "123".into(),
+            ..Default::default()
+        },
+    );
+    active
+        .rules
+        .get_mut("edge")
+        .unwrap()
+        .routes
+        .insert("load".into(), vec!["telegram".into()]);
+    assert!(!before.same_route(&active, "edge", "load"));
+    assert!(before.same_route(&active, "local", "load"));
+    assert!(before.same_route(&active, "edge", "urgent"));
+    let mut later = active.clone();
+    later.channels.get_mut("telegram").unwrap().chart_hours = Some(24);
+    assert!(active.same_route(&later, "edge", "load"));
+    later.channels.get_mut("telegram").unwrap().address = "234".into();
+    assert!(!active.same_route(&later, "edge", "load"));
+    let mut later = active.clone();
+    later.rules.get_mut("edge").unwrap().thresholds[1] = 7;
+    assert!(!active.same_route(&later, "edge", "load"));
+}
+
+#[test]
+fn chart_range_defaults_to_six_hours_and_rejects_unknown_periods() -> Result<()> {
+    let legacy: Channel = serde_json::from_value(json!({"charts":true}))?;
+    assert_eq!(legacy.public()["chart_hours"], 6);
+    for hours in [0, 1, 2, 6, 24, 48, 168, 169] {
+        let parsed: Channel = serde_json::from_value(json!({
+            "enabled":true, "secret":"https://discord.com/api/webhooks/0/test",
+            "charts":true, "chart_hours":hours
+        }))?;
+        assert_eq!(
+            parsed.validate("discord").is_ok(),
+            matches!(hours, 1 | 6 | 24 | 168)
+        );
+        if parsed.validate("discord").is_ok() {
+            assert_eq!(parsed.public()["chart_hours"], hours);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn sample(ts: i64) -> Snapshot {
     Snapshot {
         ts,

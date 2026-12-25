@@ -36,6 +36,7 @@ import { domainEditor, domainValues } from './domain-fields.js';
 import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from './catalog.js';
 import { methods, header } from './projects.js';
 import { submitDeployment, submitTask, deploying } from './deployments.js';
+import { destinations, syncDestinations, selected, reviewPlacement } from './placements.js';
 import { suggestedPort, publicationHint, checkPort, validatePort } from './publication.js';
 import { variableFields, readVariables, removedKeys } from './variables.js';
 import {
@@ -50,7 +51,10 @@ import {
 
 const suggestions = new WeakMap();
 function sourceKey(f) {
-  return JSON.stringify(['repo', 'branch', 'directory'].map((k) => f.elements[k].value.trim()));
+  return JSON.stringify([
+    f.targetNode,
+    ...['repo', 'branch', 'directory'].map((k) => f.elements[k].value.trim()),
+  ]);
 }
 function payloadFor(f, config) {
   const remove = removedKeys(f);
@@ -257,11 +261,16 @@ on('detect', async (_, el) => {
   el.disabled = true;
   el.textContent = 'Читаем репозиторий…';
   try {
-    r = await mutate('detect', {
-      repo: d.repo.trim(),
-      branch: d.branch.trim(),
-      directory: d.directory.trim(),
-    });
+    const [target] = selected(f);
+    r = await mutate(
+      'detect',
+      {
+        repo: d.repo.trim(),
+        branch: d.branch.trim(),
+        directory: d.directory.trim(),
+      },
+      target,
+    );
   } finally {
     el.disabled = false;
     el.innerHTML = title;
@@ -352,11 +361,13 @@ function resetLaunch(form) {
 export async function editor(signal) {
   const edit = state.route === 'edit-project',
     fork = state.route === 'fork';
-  const [items, book, access] = await Promise.all([
+  const [items, book, access, nodes] = await Promise.all([
     call('projects', {}, signal),
     readCatalog(signal),
     state.node === 'local' ? panel('access', {}, signal) : null,
+    edit ? state.nodes : panel('nodes', {}, signal),
   ]);
+  if (!signal.aborted) state.nodes = nodes;
   const free = inventory(book, items, [], access)
     .filter((r) => r.kind === 'free')
     .map((r) => r.host);
@@ -375,6 +386,7 @@ export async function editor(signal) {
   const source = card(
     edit ? 'Запуск инстанса' : 'Источник и запуск',
     html` <div class="col" id="project-source">
+      ${edit ? '' : destinations(nodes, state.node)}
       ${field('project', 'Название проекта', p.project, { required: true, maxLength: 40, readonly: edit || fork, placeholder: 'my-api' })}
       <div ${edit || fork ? '' : 'data-pro'}>
         ${field('instance', 'Имя инстанса', fork ? 'test' : p.instance, { required: true, readonly: edit, maxLength: 40 })}
@@ -429,9 +441,9 @@ export async function editor(signal) {
       </div>
       <div id="other-domain-slot">
         <div id="domain-fields">
-          ${chooseName(free)}
+          <div class="target-names" id="target-names">${chooseName(free)}</div>
           ${domainEditor('domains', fork ? [] : p.domains, !fork && p.redirect_aliases)}
-          ${chooseZone(book.zones)}
+          <div class="target-zones" id="target-zones">${chooseZone(book.zones)}</div>
           <div id="domain-hint"></div>
           ${numberField('port', 'Порт', fork && p.method === 'systemd' ? '' : p.port, 1, 65535)}
           ${toggle('expose', 'Открыть доступ по IP и порту', edit && !!p.publish)}
@@ -522,6 +534,7 @@ export async function editor(signal) {
       f.elements.method.disabled = edit;
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
+      syncDestinations(f);
       f.projectId = edit ? p.id : '';
       if (edit && p.publish) f.elements.publish.dataset.manual = 'true';
       if (edit && p.port) f.elements.port.dataset.manual = 'true';
@@ -534,6 +547,16 @@ export async function editor(signal) {
             'Вы задали параметры в «Профи». Они сохранятся при запуске.';
         }
         const name = e.target.name;
+        if (name === 'destination' || name === 'additional') {
+          if (name === 'destination') {
+            delete f.serverIp;
+            suggestions.delete(f);
+            $('#detected').replaceChildren();
+            $('#target-names').replaceChildren();
+            $('#target-zones').replaceChildren();
+          }
+          syncDestinations(f);
+        }
         if (['repo', 'branch', 'directory'].includes(name)) {
           $('#detected').replaceChildren();
           suggestions.delete(f);
@@ -584,6 +607,23 @@ export async function editor(signal) {
     },
   };
 }
+onChange('destination', async (id, el) => {
+  const f = el.form;
+  if (!id) return;
+  syncDestinations(f);
+  const [book, items, access] = await Promise.all([
+    readCatalog(undefined, id),
+    call('projects', {}, undefined, id),
+    id === 'local' ? panel('access') : null,
+  ]);
+  if (!f.isConnected || id !== f.targetNode) return;
+  const free = inventory(book, items, [], access)
+    .filter((r) => r.kind === 'free')
+    .map((r) => r.host);
+  paint('#target-names', html`${chooseName(free)}`);
+  paint('#target-zones', html`${chooseZone(book.zones)}`);
+  sync(f);
+});
 function markSelection(f, action, value) {
   for (const b of f.querySelectorAll('[data-action="' + action + '"]')) {
     b.classList.toggle('on', b.dataset.id === value);
@@ -613,8 +653,13 @@ onChange('launch-method', (_, el) => {
 async function preview(f) {
   const config = model(f);
   const payload = payloadFor(f, config);
-  const result = await mutate('preview', payload);
-  if (!f.isConnected || JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f))))
+  const [target] = selected(f);
+  const result = await mutate('preview', payload, target);
+  if (
+    !f.isConnected ||
+    target !== selected(f)[0] ||
+    JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f)))
+  )
     throw Error('Настройки изменились. Проверьте порты заново.');
   if (result.compose) {
     f.serverIp = result.server_ip;
@@ -677,8 +722,13 @@ onForm('deploy', async (data, f) => {
   note.textContent = 'Проверяем настройки…';
   try {
     const draft = model(f);
+    const targets = selected(f);
+    const current = () =>
+      f.isConnected &&
+      node === state.node &&
+      JSON.stringify(targets) === JSON.stringify(selected(f));
     await validatePort(f);
-    if (!f.isConnected || node !== state.node) return;
+    if (!current()) return;
     if (addressesOnly(f, draft)) {
       note.textContent = 'Сохраняем адреса без пересборки приложения…';
       submit.textContent = 'Сохраняем…';
@@ -711,7 +761,7 @@ onForm('deploy', async (data, f) => {
     if (f.elements.method.value === 'compose' && f.dataset.preview !== 'confirmed') {
       note.textContent = 'Проверяем файл Compose. Запуск ещё не начался.';
       submit.textContent = 'Проверяем Compose…';
-      if (await preview(f)) {
+      if ((await preview(f)) && targets.length === 1) {
         note.textContent =
           'Проверьте изменения и нажмите «Подтвердить запуск». Настройки ещё не сохранены.';
         toast('Предпросмотр готов. Подтвердите запуск.');
@@ -721,9 +771,33 @@ onForm('deploy', async (data, f) => {
       if (!f.isConnected || node !== state.node) return;
       submit.textContent = 'Разворачиваем…';
     }
+    if (!current()) return;
+    if (targets.length > 1) {
+      const config = model(f);
+      const automaticUrl = f.elements.namedItem('compose.PUBLIC_URL');
+      if (!config.domains.length && automaticUrl?.value && !automaticUrl.dataset.manual)
+        throw Error('Для нескольких серверов укажите общий домен или задайте PUBLIC_URL вручную.');
+      note.textContent = 'Проверяем все выбранные серверы…';
+      await reviewPlacement({ mode: 'deploy', targets, config }, f);
+      note.hidden = true;
+      return;
+    }
     note.textContent = 'Разворачиваем инстанс. Можно перейти в другой раздел.';
-    const r = await submitDeployment({ ...payloadFor(f, model(f)), preview: f.dataset.hash });
-    if (f.isConnected && node === state.node) go('project', r.id);
+    const config = model(f);
+    const r = await submitDeployment(
+      { ...payloadFor(f, config), preview: f.dataset.hash },
+      config,
+      targets[0],
+    );
+    if (current()) {
+      if (targets[0] === node) go('project', r.id);
+      else
+        window.dispatchEvent(
+          new CustomEvent('task-open', {
+            detail: { node: targets[0], route: 'project', id: r.id },
+          }),
+        );
+    }
   } catch (error) {
     note.hidden = true;
     throw error;
@@ -731,6 +805,7 @@ onForm('deploy', async (data, f) => {
     if (f.isConnected) {
       submit.disabled = false;
       submit.textContent = f.dataset.preview === 'confirmed' ? 'Подтвердить запуск' : original;
+      syncDestinations(f);
       f.removeAttribute('aria-busy');
     }
   }

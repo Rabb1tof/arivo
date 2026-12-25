@@ -265,6 +265,19 @@ impl Node {
                     crate::routes::diagnose(domain).await
                 }
             }
+            "verify-instance" => {
+                let id = text(&data, "id")?.to_owned();
+                let release = text(&data, "release")?.to_owned();
+                let _lock = self.jobs.try_acquire().map_err(|_| self.tasks.busy())?;
+                let item = self.deployment(&id).await?;
+                ensure!(
+                    item.runtime.release == release && item.runtime.running,
+                    "Новый инстанс изменился или остановлен"
+                );
+                self.broker
+                    .run(crate::broker::Task::CheckInstance { id, release })
+                    .await
+            }
             "port-status" | "project-version" | "bind-domains" | "projects" | "preview"
             | "deploy" | "detect" | "lifecycle" | "git-rule" | "save-rule" => {
                 self.project_call(action, data).await

@@ -55,6 +55,8 @@ pub enum Task {
         config: Box<crate::deploy::Config>,
         preview: Option<String>,
         check: Option<String>,
+        #[serde(default)]
+        create: Option<String>,
     },
     PortStatus {
         id: String,
@@ -73,6 +75,12 @@ pub enum Task {
     },
     Preview {
         config: Box<crate::deploy::Config>,
+        #[serde(default)]
+        create: bool,
+    },
+    CheckInstance {
+        id: String,
+        release: String,
     },
     Lifecycle {
         id: String,
@@ -361,9 +369,32 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             config,
             preview,
             check,
-        } => crate::runtime::deploy(root, *config, preview.as_deref(), check.as_deref()).await,
-        Task::Preview { config } => {
-            crate::routes::check_publication(root, &config.id(), config.publish)?;
+            create,
+        } => {
+            crate::runtime::deploy(
+                root,
+                *config,
+                preview.as_deref(),
+                check.as_deref(),
+                create.as_deref(),
+            )
+            .await
+        }
+        Task::CheckInstance { id, release } => {
+            let item = crate::runtime::active(root, &id)?;
+            ensure!(
+                item.runtime.running && item.runtime.release == release,
+                "Новый инстанс уже изменён или остановлен"
+            );
+            crate::runtime::verify_running(&item).await?;
+            Ok(json!(true))
+        }
+        Task::Preview { config, create } => {
+            if create {
+                crate::runtime::check_destination(root, &config)?;
+            } else {
+                crate::routes::check_publication(root, &config.id(), config.publish)?;
+            }
             crate::runtime::preview(&config).await
         }
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,

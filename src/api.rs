@@ -25,6 +25,7 @@ struct Web {
     node: Node,
     auth: Auth,
     notify: crate::notify::Notifications,
+    placements: crate::placement::Placements,
     fleet: crate::fleet::Fleet,
     rollout: crate::rollout::Rollout,
     access: crate::access::Access,
@@ -63,6 +64,7 @@ pub async fn router(
     let rollout = crate::rollout::Rollout::new(node.clone(), fleet.clone());
     tokio::spawn(rollout.clone().run());
     let state = Web {
+        placements: crate::placement::Placements::default(),
         rollout,
         fleet,
         notify,
@@ -433,6 +435,9 @@ async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result
         }
         "channels" | "channel-set" | "rules-set" | "test-channel" | "deliveries"
         | "retry-delivery" => s.notify.call(&s.node, action, data).await,
+        "placement-review" | "placement-start" | "placement-stop" | "placements" => {
+            s.placements.call(&s.node, &s.fleet, action, data).await
+        }
         "rollback-panel" => {
             s.node
                 .broker

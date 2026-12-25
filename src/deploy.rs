@@ -490,6 +490,7 @@ impl Node {
         config: Config,
         preview: Option<String>,
         check: Option<String>,
+        create: Option<String>,
         actor: &'static str,
         request: Option<&str>,
     ) -> Result<Value> {
@@ -510,6 +511,7 @@ impl Node {
                 config: Box::new(config),
                 preview,
                 check,
+                create,
             })
             .await
         {
@@ -740,8 +742,15 @@ impl Node {
                 if config.repo.is_empty() {
                     config.version.clear();
                 }
-                self.deploy_locked(config, None, check, "owner", data["request_id"].as_str())
-                    .await
+                self.deploy_locked(
+                    config,
+                    None,
+                    check,
+                    None,
+                    "owner",
+                    data["request_id"].as_str(),
+                )
+                .await
             }
             "deploy" | "preview" => {
                 let mut config: Config = serde_json::from_value(data["config"].clone())?;
@@ -772,6 +781,7 @@ impl Node {
                         .broker
                         .run(Task::Preview {
                             config: Box::new(config),
+                            create: data["placement"] == true,
                         })
                         .await;
                 }
@@ -779,6 +789,7 @@ impl Node {
                     config,
                     data["preview"].as_str().map(str::to_owned),
                     None,
+                    data["placement_revision"].as_str().map(str::to_owned),
                     "owner",
                     data["request_id"].as_str(),
                 )
@@ -788,6 +799,12 @@ impl Node {
                 let id = text(&data, "id")?;
                 let action: Change = serde_json::from_value(data["action"].clone())?;
                 let item = self.deployment(id).await?;
+                if let Some(old) = data["expected_source"].as_str() {
+                    ensure!(
+                        crate::placement::identity(&item)? == old,
+                        "Исходный инстанс изменился. Остановка отменена"
+                    );
+                }
                 if action == Change::Remove {
                     ensure!(
                         item.config.instance != "prod" && !item.runtime.running,
@@ -926,7 +943,7 @@ impl Node {
                 if !d.targets_running(&self.services.all.read().await) {
                     continue;
                 }
-                self.deploy_locked(d.update_config(), None, None, "git", None)
+                self.deploy_locked(d.update_config(), None, None, None, "git", None)
                     .await?;
                 updated += 1;
             }
@@ -975,7 +992,8 @@ impl Node {
                         .replace("{instance}", &config.instance),
                 );
             }
-            self.deploy_locked(config, None, None, "git", None).await?;
+            self.deploy_locked(config, None, None, None, "git", None)
+                .await?;
             updated = 1;
         }
         Ok(json!({"updated":updated}))

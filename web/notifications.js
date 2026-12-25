@@ -27,6 +27,7 @@ import {
   help,
 } from './components.js';
 import { state, panel, refresh, go } from './client.js';
+import { periods } from './charts.js';
 
 const names = { telegram: 'Telegram', discord: 'Discord', mail: 'Почта', webhook: 'Webhook' };
 const visuals = {
@@ -38,7 +39,7 @@ const visuals = {
 const topics = { urgent: 'Срочные', load: 'Нагрузка', deploy: 'Деплой', summary: 'Сводка' };
 const channelHelp = {
   telegram:
-    'Укажите токен бота и ID личного чата. Отправьте /start, чтобы открыть меню с кнопками. Команды доступны только для чтения. Команда /start открывает новое меню даже после очистки чата. Кнопки обновляют текущее сообщение. Оповещения приходят отдельно.',
+    'Укажите токен бота и ID личного чата. Отправьте /start для входа в меню. В /nodes есть общая сводка и выбор сервера. Команды доступны только для чтения. Команда /start открывает новое меню даже после очистки чата. Кнопки обновляют текущее сообщение. Оповещения приходят отдельно.',
   discord:
     'Подключите вебхук текстового канала Discord. Arivo ждёт подтверждения отправки. Упоминания отключены.',
   mail: 'Письма отправляются через SMTP с TLS на порту 465 или STARTTLS на 587.',
@@ -128,8 +129,8 @@ on('channel', (id) => {
                 <div class="col">
                   ${toggle('charts', 'Карточка сервера и графики', !!c.charts)}
                   <small
-                    >Обложка в /start и графики за последние сутки в сводке, CPU, памяти, диске и
-                    трафике.</small
+                    >Обложка в /start и графики нагрузки. Период для просмотра можно менять кнопками
+                    под графиком. Это не меняет расписание сводок.</small
                   >
                 </div>
               </div>`
@@ -147,6 +148,22 @@ on('channel', (id) => {
               </div>`
             : ''
         }
+        ${
+          ['telegram', 'discord'].includes(id)
+            ? html`<div class="col">
+                ${select(
+                  'chart_hours',
+                  id === 'telegram' ? 'Период графиков по умолчанию' : 'Период графика в сводке',
+                  periods.map(([seconds, title]) => [seconds / 3600, title]),
+                  c.chart_hours || 6,
+                )}
+                <small
+                  >Применяется к сводкам по всем серверам. Если измерений недостаточно, придёт
+                  текст.</small
+                >
+              </div>`
+            : ''
+        }
         ${c.enabled ? html`<div>${button('disconnect', 'Отключить', { kind: 'danger', id })}</div>` : ''}
       `,
       c.enabled ? 'Сохранить' : 'Подключить',
@@ -159,7 +176,10 @@ onForm('channel', async (data, f, channel) => {
   if (channel === 'telegram') {
     config.delete_commands = f.elements.delete_commands.checked;
   }
-  if (channel === 'telegram' || channel === 'discord') config.charts = f.elements.charts.checked;
+  if (channel === 'telegram' || channel === 'discord') {
+    config.charts = f.elements.charts.checked;
+    config.chart_hours = Number(data.chart_hours);
+  }
   await panel('channel-set', { channel, config });
   close();
   refresh();

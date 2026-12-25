@@ -30,6 +30,7 @@ import {
   toast,
 } from './components.js';
 import { state, call, mutate, go, refresh } from './client.js';
+import { unavailable } from './targets.js';
 import { logView } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { deploying, pending, currentTask, taskBadge, submitDeployment } from './deployments.js';
@@ -156,7 +157,7 @@ export async function projects(signal) {
     </section>`;
   });
   return {
-    view: html`${heading('Запущено ' + items.filter((i) => i.runtime.running).length + ' из ' + items.length, primary('go', 'Развернуть', 'plus', 'deploy'))}
+    view: html`${heading('Запущено ' + items.filter((i) => i.runtime.running).length + ' из ' + items.length, html`<div class="actions">${state.nodes.length > 1 ? button('go', 'Размещения', { id: 'placement', symbol: 'server' }) : ''}${primary('go', 'Развернуть', 'plus', 'deploy')}</div>`)}
       <div class="col">
         ${newDeployments(items)}${items.length || pending().length ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
       </div>`,
@@ -292,7 +293,8 @@ export async function project(signal) {
                 ${p.variables.length ? html`<span>${p.variables.join(', ')}</span>` : ''}${button('edit-variables', p.variables.length ? 'Изменить' : 'Добавить', { id: p.id })}
               </div>`,
             ],
-          ])}${control(p)}`,
+          ])}${control(p)}
+          ${state.nodes.length > 1 && !unavailable(state.nodes.find((n) => n.id === state.node)) ? html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>` : ''}`,
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
         <div class="col">

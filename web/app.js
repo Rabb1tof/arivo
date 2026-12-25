@@ -41,6 +41,7 @@ import { projects, project } from './projects.js';
 import { editor } from './editor.js';
 import { domains } from './domains.js';
 import { cleanup } from './cleanup.js';
+import { placements } from './placements.js';
 import { integrations, alerts, deliveries } from './notifications.js';
 import { nodes } from './fleet.js';
 import { traffic } from './traffic.js';
@@ -54,6 +55,7 @@ const routes = {
   cleanup: ['Очистка диска', cleanup],
   domains: ['Домены', domains],
   projects: ['Проекты', projects],
+  placement: ['Размещения', placements],
   project: ['Проект', project],
   deploy: ['Новый проект', editor],
   'edit-project': ['Настройки инстанса', editor],
@@ -89,6 +91,7 @@ const parents = {
   updates: 'settings',
   deliveries: 'integrations',
   project: 'projects',
+  placement: 'projects',
   deploy: 'projects',
   branches: 'projects',
   config: 'projects',
@@ -176,7 +179,8 @@ function navigation() {
       </div>`,
   );
   const title = current === 'overview' ? 'Обзор' : routes[state.route][0];
-  const host = state.snapshot?.host?.name || 'Arivo';
+  const host =
+    state.nodes.find((n) => n.id === state.node)?.name || state.snapshot?.host?.name || 'Arivo';
   document.title = title + ' · ' + host + ' · Arivo';
   const themeSwitch = () =>
     iconButton('theme', 'Сменить тему', theme.theme === 'dark' ? 'sun' : 'moon', '', 'icon');

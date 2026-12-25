@@ -1,6 +1,9 @@
 //! Read-only private Telegram menu. Delivery state and the last menu message
 //! survive a restart and are scoped to one configured bot and recipient.
 use super::*;
+#[path = "bot_scope.rs"]
+mod scope;
+use scope::{Choice, Press};
 
 // Callback data is a small allow-list of read-only views. It cannot name
 // an API operation, identify another chat or carry a target URL.
@@ -79,12 +82,63 @@ fn retry_after(value: &Value) -> i64 {
         .clamp(1, 86400)
 }
 
+#[cfg(test)]
 pub(super) async fn telegram_answer(
     node: &Node,
     fleet: &crate::fleet::Fleet,
     cmd: &str,
 ) -> Result<String> {
-    let s = node.metrics.latest.borrow().clone();
+    answer_for(node, fleet, cmd, &Choice::default()).await
+}
+
+async fn projects_for(
+    node: &Node,
+    fleet: &crate::fleet::Fleet,
+    server: &str,
+) -> Result<Vec<Value>> {
+    if server == "local" {
+        return Ok(node
+            .deployments()
+            .await?
+            .iter()
+            .map(|d| d.exposed())
+            .collect());
+    }
+    Ok(serde_json::from_value(
+        fleet.call(server, "projects", &json!({})).await?,
+    )?)
+}
+
+async fn answer_for(
+    node: &Node,
+    fleet: &crate::fleet::Fleet,
+    cmd: &str,
+    choice: &Choice,
+) -> Result<String> {
+    if cmd == "/nodes" {
+        return choice.overview(node, fleet).await;
+    }
+    let server = choice.server.as_str();
+    let local = server == "local";
+    let s = if local || cmd == "/help" {
+        node.metrics.latest.borrow().clone()
+    } else {
+        let Some((_, name, snap)) = fleet
+            .snapshots()
+            .await?
+            .into_iter()
+            .find(|(id, _, _)| id == server)
+        else {
+            return Ok("Сервер отключён\n\nВыберите другой сервер в /nodes.".into());
+        };
+        let Some(mut snap) = snap.filter(|v| v.ts > 0 && now().saturating_sub(v.ts) < 60) else {
+            return Ok(format!(
+                "Нет связи · {name}\n\nПовторите запрос или выберите другой сервер в /nodes."
+            ));
+        };
+        Arc::make_mut(&mut snap).host.name = name;
+        snap
+    };
     let host = &s.host.name;
     let answer = match cmd {
         "/start" => format!("Arivo · {host}\n\nВыберите раздел ниже."),
@@ -137,20 +191,23 @@ pub(super) async fn telegram_answer(
             s.inodes_free
         ),
         "/projects" => {
-            let deployments = node.deployments().await?;
-            let active = deployments.iter().filter(|d| d.runtime.running).count();
+            let deployments = projects_for(node, fleet, server).await?;
+            let active = deployments
+                .iter()
+                .filter(|d| d["runtime"]["running"] == true)
+                .count();
             let title = format!(
                 "📦 Инстансы · {host}\nРаботают {active} из {}",
                 deployments.len()
             );
             let rows = deployments.iter().map(|d| {
-                let (mark, state) = if d.runtime.running {
+                let (mark, state) = if d["runtime"]["running"] == true {
                     ("🟢", "Работает")
                 } else {
                     ("⚪", "Остановлен")
                 };
-                let version = &d.config.version;
-                let id = d.config.id();
+                let version = field(d, "version");
+                let id = field(d, "id");
                 if version.is_empty() {
                     format!("{mark} {id}\n{state}")
                 } else {
@@ -159,27 +216,6 @@ pub(super) async fn telegram_answer(
             });
             list(&title, rows.collect())
         }
-        "/nodes" => {
-            let compact = |v: &Snapshot| {
-                let state = if now().saturating_sub(v.ts) >= 60 {
-                    "Данные устарели"
-                } else {
-                    "В сети"
-                };
-                format!(
-                    "{} · {state}\nCPU  {}\nОЗУ  {}\nДиск  {}",
-                    v.host.name,
-                    percent(v.usage.cpu),
-                    fraction(v.usage.ram, v.host.total),
-                    fraction(v.usage.disk, v.host.capacity)
-                )
-            };
-            let mut rows = vec![compact(&s)];
-            for (_, name, snap) in fleet.snapshots().await? {
-                rows.push(snap.map_or_else(|| format!("{name}\nНет связи"), |v| compact(&v)));
-            }
-            list("🖥 Серверы", rows)
-        }
         "/top" => {
             let mut rows = s
                 .services
@@ -187,7 +223,7 @@ pub(super) async fn telegram_answer(
                 .filter_map(|(id, u)| u.ram.map(|ram| (id, ram)))
                 .collect::<Vec<_>>();
             rows.sort_by_key(|(_, ram)| std::cmp::Reverse(*ram));
-            let deployments = node.deployments().await?;
+            let deployments = projects_for(node, fleet, server).await?;
             let top = rows
                 .into_iter()
                 .take(5)
@@ -196,15 +232,29 @@ pub(super) async fn telegram_answer(
                     let fallback = id.split_once(':').map_or(id.as_str(), |(_, name)| name);
                     let name = deployments
                         .iter()
-                        .find(|d| d.runtime.targets.contains(id))
-                        .map(|d| d.config.id())
+                        .find(|d| {
+                            d["runtime"]["targets"].as_array().is_some_and(|targets| {
+                                targets.iter().any(|t| t.as_str() == Some(id))
+                            })
+                        })
+                        .map(|d| field(d, "id").to_owned())
                         .unwrap_or_else(|| fallback.to_owned());
                     format!("{}. {name}\n{}", index + 1, size(ram))
                 });
             list(&header(&s, "📊 Топ сервисов по ОЗУ"), top.collect())
         }
         "/traffic" => {
-            let report = node.metrics.traffic(s.host.interface.clone(), 30).await?;
+            let report = if local {
+                node.metrics.traffic(s.host.interface.clone(), 30).await?
+            } else {
+                fleet
+                    .call(
+                        server,
+                        "traffic",
+                        &json!({"days":30,"iface":s.host.interface}),
+                    )
+                    .await?
+            };
             let total = |key: &str| {
                 report["data"]
                     .as_array()
@@ -239,8 +289,20 @@ pub(super) async fn telegram_answer(
                 _ => ("📦 Развёртывания", &["deploy", "project"]),
             };
             let mut events = vec![];
-            for kind in kinds {
-                events.extend(node.db.events(Some((*kind).into()), 8).await?);
+            if local {
+                for kind in kinds {
+                    events.extend(node.db.events(Some((*kind).into()), 8).await?);
+                }
+            } else {
+                let all = fleet.call(server, "events", &json!({})).await?;
+                events.extend(
+                    all.as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|e| kinds.contains(&field(e, "kind")))
+                        .take(8)
+                        .cloned(),
+                );
             }
             events.sort_by_key(|e| std::cmp::Reverse(e["id"].as_i64()));
             list(
@@ -255,7 +317,7 @@ pub(super) async fn telegram_answer(
             "Ресурсы\n/cpu — процессор\n/ram — память и подкачка\n",
             "/disk — место на диске\n/top — топ по памяти\n/traffic — трафик за 30 дней\n\n",
             "События\n/alerts — оповещения и ошибки\n/security — входы и действия\n\n",
-            "/start — открыть новое меню"
+            "/start — открыть новое меню\n/nodes — выбрать сервер для команд"
         )
         .into(),
     };
@@ -320,12 +382,7 @@ impl Notifications {
         format!("https://api.telegram.org/bot{secret}/{method}")
     }
 
-    async fn input(
-        &self,
-        db: &Store,
-        ch: &Channel,
-        update: &Value,
-    ) -> Result<Option<&'static str>> {
+    async fn input(&self, db: &Store, ch: &Channel, update: &Value) -> Result<Option<Press>> {
         let callback = &update["callback_query"];
         let clicked = callback.is_object();
         let m = if clicked {
@@ -347,7 +404,6 @@ impl Notifications {
         {
             return Ok(None);
         }
-        let page = |value: &str| PAGES.iter().find(|(cmd, _)| *cmd == value).map(|p| p.0);
         if !clicked {
             let cmd = field(m, "text")
                 .split_whitespace()
@@ -356,7 +412,9 @@ impl Notifications {
                 .split('@')
                 .next()
                 .unwrap_or("");
-            return Ok(cmd.starts_with('/').then(|| page(cmd).unwrap_or("/help")));
+            return Ok(cmd
+                .starts_with('/')
+                .then(|| Press::Open(scope::known(cmd).unwrap_or("/help"))));
         }
         let id = field(callback, "id");
         if id.is_empty() || id.len() > 128 {
@@ -364,10 +422,7 @@ impl Notifications {
         }
         let menu = db.load::<i64>("tg-menu").await?;
         let valid = menu.is_some() && menu == m["message_id"].as_i64();
-        let command = field(callback, "data")
-            .strip_prefix("arivo:")
-            .and_then(page)
-            .filter(|_| valid);
+        let command = scope::parse(field(callback, "data")).filter(|_| valid);
         let mut ack = json!({"callback_query_id":id});
         if command.is_none() {
             ack["text"] = json!("Откройте актуальное меню командой /start");
@@ -437,7 +492,7 @@ impl Notifications {
         message: &str,
     ) -> Result<Option<i64>> {
         let db = &node.db;
-        let (cmd, clean, summary, menu, last_photo, fresh) = db
+        let (cmd, clean, summary, menu, last_photo, fresh, view) = db
             .run(move |c| {
                 use crate::store::get;
                 let cmd = get::<String>(c, &format!("tg-reply:{id}"))?;
@@ -447,17 +502,23 @@ impl Notifications {
                 let photo = get::<Value>(c, "tg-photo")?.unwrap_or(Value::Null);
                 let fresh = cmd.as_deref() == Some("/start")
                     && get::<bool>(c, &format!("tg-fresh:{id}"))? == Some(true);
-                Ok((cmd, clean, summary, menu, photo, fresh))
+                let view = get::<Choice>(c, &format!("tg-view:{id}"))?.unwrap_or_default();
+                Ok((cmd, clean, summary, menu, photo, fresh, view))
             })
             .await?;
         let mut payload = telegram_payload(&ch.address, message);
         if let Some(command) = &cmd {
-            payload["reply_markup"] = keyboard(command);
+            payload["reply_markup"] = view.keyboard(node, fleet, command, ch).await?;
         }
         let mut edit = cmd.as_ref().and(menu);
         let was_photo = edit.is_some() && last_photo[0].as_i64() == edit;
         let page = cmd.as_deref().unwrap_or("/status");
+        let selected = summary.as_deref().unwrap_or(&view.server);
+        let hours = view.hours(ch);
         let wants_photo = ch.charts
+            && !message.starts_with("Нет связи · ")
+            && !message.starts_with("Сервер отключён")
+            && !message.starts_with("Arivo · Не удалось")
             && (summary.is_some()
                 || matches!(
                     cmd.as_deref(),
@@ -466,10 +527,15 @@ impl Notifications {
         let minute = now() / 60;
         // Never reuse another view's image. v0.1.6 had only /status and
         // persisted just the id and minute, so refresh it on first use.
-        let mut reuse =
-            !fresh && wants_photo && was_photo && last_photo[1] == minute && last_photo[2] == page;
+        let mut reuse = !fresh
+            && wants_photo
+            && was_photo
+            && last_photo[1] == minute
+            && last_photo[2] == page
+            && last_photo[3] == selected
+            && last_photo[4] == hours;
         let mut picture = if wants_photo && !reuse {
-            media::picture(node, fleet, summary.as_deref().unwrap_or("local"), page).await
+            media::picture(node, fleet, selected, page, hours).await
         } else {
             None
         };
@@ -556,6 +622,7 @@ impl Notifications {
                 let channel = ch.clone();
                 let photo = picture.is_some();
                 let page = page.to_owned();
+                let target = selected.to_owned();
                 db.run(move |c| {
                     let tx = c.transaction()?;
                     if crate::store::get::<Config>(&tx, "channels")?.is_some_and(|cfg| {
@@ -565,7 +632,11 @@ impl Notifications {
                     }) {
                         crate::store::put(&tx, "tg-menu", &mid)?;
                         if photo {
-                            crate::store::put(&tx, "tg-photo", &(mid, minute, page))?;
+                            crate::store::put(
+                                &tx,
+                                "tg-photo",
+                                &(mid, minute, page, target, hours),
+                            )?;
                         } else {
                             tx.execute("DELETE FROM kv WHERE k='tg-photo'", [])?;
                         }
@@ -621,9 +692,15 @@ impl Notifications {
                     continue;
                 };
                 offset = next;
-                let Some(cmd) = self.input(&node.db, ch, update).await? else {
+                let Some(press) = self.input(&node.db, ch, update).await? else {
                     continue;
                 };
+                let mut choice = node
+                    .db
+                    .load::<Choice>("tg-choice")
+                    .await?
+                    .unwrap_or_default();
+                let cmd = choice.select(press);
                 let fresh = cmd == "/start"
                     && update["message"].is_object()
                     && update.get("callback_query").is_none();
@@ -632,8 +709,16 @@ impl Notifications {
                 } else {
                     None
                 };
-                let answer = telegram_answer(node, fleet, cmd).await.unwrap_or_else(|_| {
-                    "Arivo · Не удалось получить данные\nПовторите команду через несколько секунд.".into()
+                let answer = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    answer_for(node, fleet, cmd, &choice),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| {
+                    "Arivo · Не удалось получить данные\nПовторите команду через несколько секунд."
+                        .into()
                 });
                 // Commit the reply and the polling cursor together. A restart
                 // between two updates must not replay the first command.
@@ -651,9 +736,11 @@ impl Notifications {
                         );
                         // Do not play back superseded menu pages after an outage.
                         tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel='telegram' AND state IN ('waiting','failed') AND (tries>0 OR due>0) AND EXISTS(SELECT 1 FROM kv WHERE k='tg-reply:'||deliveries.id)",[])?;
-                        enqueue(&tx, "telegram", "local", &answer, true)?;
+                        enqueue(&tx, "telegram", &choice.server, &answer, true)?;
                         let id=tx.last_insert_rowid();
                         crate::store::put(&tx,&format!("tg-reply:{id}"),&cmd)?;
+                        crate::store::put(&tx,"tg-choice",&choice)?;
+                        crate::store::put(&tx,&format!("tg-view:{id}"),&choice)?;
                         if fresh {crate::store::put(&tx,&format!("tg-fresh:{id}"),&true)?;}
                         if let Some(mid)=clean {crate::store::put(&tx,&format!("tg-clean:{id}"),&mid)?;}
                         crate::store::put(&tx, "tg-offset", &next)?;

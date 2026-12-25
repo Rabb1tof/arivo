@@ -35,7 +35,7 @@ export function syncPublicUrl(f) {
   const input = f.elements.namedItem('compose.PUBLIC_URL');
   if (!input || input.dataset.manual || f.savedVars?.includes('PUBLIC_URL')) return;
   const host = f.elements.domains.value.split(',')[0].trim().toLowerCase();
-  const server = f.serverIp || (state.node === 'local' ? location.hostname : '');
+  const server = f.serverIp || ((f.targetNode ?? state.node) === 'local' ? location.hostname : '');
   input.value = host
     ? 'https://' + host
     : f.elements.expose.checked && f.elements.publish.value && server

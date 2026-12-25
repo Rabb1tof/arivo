@@ -34,6 +34,41 @@ def place(name, contents):
     root("chmod", "755", temp)
 
 
+def real_local_placement(p, base):
+    """Run the same placement coordinator as an agent destination with the real broker."""
+    config = base | {"instance": "placement"}
+    request = {"mode": "deploy", "targets": ["local"], "config": config}
+    p.send("panel/placement-review", request | {"targets": ["local", "local"]}, 400)
+    p.send("panel/placement-review", request | {"config": config | {"source": "not-present"}}, 400)
+    plan = p.send("panel/placement-review", request)
+    assert plan["state"] == "review" and "internal-test-value" not in json.dumps(plan)
+    p.send("panel/placement-start", {"id": plan["id"], "config": config | {"memory": 110}}, 400)
+    started = p.send("panel/placement-start", {"id": plan["id"], "config": config})
+    assert started["state"] == "running"
+    instance = plan["instance"]
+    try:
+        for _ in range(150):
+            status = p.send("panel/placements", {"id": plan["id"]})
+            if status["state"] != "running":
+                break
+            time.sleep(.2)
+        assert status["state"] == "done", status
+        assert "internal-test-value" not in json.dumps(p.send("panel/placements"))
+        app = next(row for row in p.node("projects") if row["id"] == instance)
+        assert app["runtime"]["running"] and app["variables"] == ["EXAMPLE"]
+        release = app["runtime"]["release"]
+        assert mutate(p, "verify-instance", id=instance, release=release)
+        mutate(p, "verify-instance", id=instance, release="stale", expected=400)
+        assert p.send("panel/placement-start", {"id": plan["id"], "config": config}) == status
+        p.send("panel/placement-review", request, 400)
+        p.send("panel/placement-stop", {"id": plan["id"], "confirm_stop": True}, 400)
+        print("ok  installed_group_preflight_launch_identity_and_health_check")
+    finally:
+        if any(row["id"] == instance for row in p.node("projects")):
+            mutate(p, "lifecycle", id=instance, action="stop")
+            mutate(p, "lifecycle", id=instance, action="remove")
+
+
 def main():
     p = connect()
     project = "weather" + uuid.uuid4().hex[:6]
@@ -71,6 +106,7 @@ def main():
             assert data["method"] == cfg["method"]
             assert "env" not in data and "internal-test-value" not in json.dumps(data)
             print("ok  deployed_" + cfg["method"])
+        real_local_placement(p, configs[2])
         projects = {row["id"]: row for row in p.node("projects")}
         assert all(projects[k]["runtime"]["running"] for k in created)
         assert len(projects[created[0]]["runtime"]["targets"]) == 2

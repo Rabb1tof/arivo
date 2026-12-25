@@ -393,6 +393,7 @@ async fn stage(
     preview: Option<&str>,
     reviewed: Option<(&Deployment, &str)>,
     images: Option<&crate::versions::Reviewed>,
+    expected_revision: Option<&str>,
 ) -> Result<Deployment> {
     let id = cfg.runtime();
     let dir = state_dir(root, &cfg.id());
@@ -425,6 +426,12 @@ async fn stage(
     let c = &item.config;
     if !c.repo.is_empty() {
         item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id).await?;
+        if let Some(revision) = expected_revision.filter(|s| !s.is_empty()) {
+            ensure!(
+                item.runtime.revision == revision,
+                "Ветка Git изменилась. Сначала обновите исходный инстанс или верните нужную ревизию"
+            );
+        }
         if let Some((old, check)) = reviewed {
             ensure!(
                 crate::versions::git_check(old, &item.runtime.revision) == check,
@@ -623,6 +630,12 @@ async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
         crate::containers::start(root, item).await?
     }
     tokio::time::sleep(Duration::from_millis(650)).await;
+    verify_running(item).await?;
+    item.runtime.running = true;
+    item.runtime.changed = now();
+    Ok(())
+}
+pub async fn verify_running(item: &Deployment) -> Result<()> {
     if item.config.method == Method::Systemd {
         output(
             program("/usr/bin/systemctl").args(["is-active", "--quiet", &native_unit(item)]),
@@ -660,8 +673,6 @@ async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
         }
         ensure!(ready, "Приложение не прошло проверку HTTP");
     }
-    item.runtime.running = true;
-    item.runtime.changed = now();
     Ok(())
 }
 async fn switch(
@@ -700,11 +711,26 @@ async fn switch(
     Ok(item)
 }
 
+pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
+    cfg.validate()?;
+    ensure!(
+        !state_dir(root, &cfg.id()).join("active.json").exists(),
+        "Инстанс уже существует"
+    );
+    if cfg.repo.is_empty() && cfg.method == Method::Systemd {
+        let path = inside(Path::new(SOURCES), &cfg.source)
+            .context("Поместите исполняемый файл в /srv/arivo/sources на целевом сервере")?;
+        ensure!(path.is_file(), "Проверьте файл на целевом сервере");
+    }
+    crate::routes::check_addresses(root, cfg)
+}
+
 pub async fn deploy(
     root: &Path,
     cfg: Config,
     preview: Option<&str>,
     check: Option<&str>,
+    create: Option<&str>,
 ) -> Result<Value> {
     let _lock = lock(root)?;
     cfg.validate()?;
@@ -713,6 +739,9 @@ pub async fn deploy(
     } else {
         None
     };
+    if create.is_some() {
+        ensure!(old.is_none(), "Инстанс уже существует");
+    }
     if let Some(prev) = &old {
         ensure!(
             prev.config.method == cfg.method,
@@ -744,6 +773,7 @@ pub async fn deploy(
         images.as_ref().map(|r| r.hash.as_str()).or(preview),
         reviewed,
         images.as_ref(),
+        create,
     )
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)

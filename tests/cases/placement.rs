@@ -1,0 +1,264 @@
+use super::*;
+use crate::placement::Placements;
+
+fn draft() -> Value {
+    json!({"method":"compose","project":"site","instance":"prod","service":"web",
+         "source":"compose.yaml","port":8080,"memory":144,"env":{"TOKEN":"fixture-private-value"}})
+}
+
+async fn invoke(c: &Cluster, store: &Placements, op: &str, data: Value) -> Result<Value> {
+    let out = store.call(&c.hub.node, &c.fleet, op, data).await?;
+    assert!(!out.to_string().contains("fixture-private-value"));
+    assert!(out.get("fingerprint").is_none() && out.get("config").is_none());
+    Ok(out)
+}
+
+async fn done(c: &Cluster, store: &Placements, id: &Value) -> Result<Value> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let result = invoke(c, store, "placements", json!({"id":id})).await?;
+            if result["state"] != "running" {
+                return Ok::<_, anyhow::Error>(result);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn fleet_deploy_preflights_every_grant_and_binds_the_confirmed_config() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    for targets in [
+        json!([]),
+        json!(["local", "local"]),
+        json!(["local", "unknown"]),
+        json!(vec!["ghost"; 17]),
+    ] {
+        assert!(
+            invoke(
+                &c,
+                &store,
+                "placement-review",
+                json!({"mode":"deploy","targets":targets,"config":draft()})
+            )
+            .await
+            .is_err()
+        );
+    }
+    let mut device = c.fleet.device(&c.first.id).await?;
+    device.control = false;
+    let key = format!("device:{}", device.id);
+    c.hub.node.db.save(&key, &device).await?;
+    let review = json!({"mode":"deploy","targets":["local",device.id],"config":draft()});
+    assert!(
+        invoke(&c, &store, "placement-review", review.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        c.fleet
+            .transfer_source(&device.id, "site:prod")
+            .await
+            .is_err()
+    );
+    device.control = true;
+    c.hub.node.db.save(&key, &device).await?;
+    let plan = invoke(&c, &store, "placement-review", review.clone()).await?;
+    assert_eq!(plan["targets"][1]["changes"], 1);
+    let id = plan["id"].clone();
+    assert!(c.hub.node.deployments().await?.is_empty());
+    assert!(c.first.machine.node.deployments().await?.is_empty());
+    device.control = false;
+    c.hub.node.db.save(&key, &device).await?;
+    let start = json!({"id":id,"config":draft()});
+    assert!(
+        invoke(&c, &store, "placement-start", start.clone())
+            .await
+            .is_err()
+    );
+    device.control = true;
+    c.hub.node.db.save(&key, &device).await?;
+    let mut modified = start.clone();
+    modified["config"]["env"]["TOKEN"] = json!("changed");
+    assert!(
+        invoke(&c, &store, "placement-start", modified)
+            .await
+            .is_err()
+    );
+    let (a, b) = tokio::join!(
+        invoke(&c, &store, "placement-start", start.clone()),
+        invoke(&c, &store, "placement-start", start.clone())
+    );
+    assert_eq!(a?["id"], b?["id"]);
+    let status = done(&c, &store, &id).await?;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(invoke(&c, &store, "placement-start", start).await?, status);
+    for node in [&c.hub.node, &c.first.machine.node] {
+        assert_eq!(node.deployments().await?.len(), 1);
+        assert_eq!(
+            node.deployment("site:prod").await?.config.env["TOKEN"],
+            "fixture-private-value"
+        );
+        assert_eq!(node.tasks.list().len(), 1);
+    }
+    assert!(c.second.machine.node.deployments().await?.is_empty());
+    assert!(
+        invoke(&c, &store, "placement-review", review)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        invoke(&c, &store, "placements", json!({})).await?[0],
+        status
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fleet_partial_failure_keeps_success_and_does_not_stop_any_source() -> Result<()> {
+    let c = Cluster::new(false, true).await?;
+    let store = Placements::default();
+    let review = json!({"mode":"deploy","targets":["local",c.first.id],"config":draft()});
+    let id = invoke(&c, &store, "placement-review", review).await?["id"].clone();
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":id,"config":draft()}),
+    )
+    .await?;
+    let result = done(&c, &store, &id).await?;
+    assert_eq!(result["state"], "partial", "{result}");
+    assert_eq!(result["targets"][0]["state"], "done");
+    assert_eq!(result["targets"][1]["state"], "failed");
+    assert!(
+        invoke(
+            &c,
+            &store,
+            "placement-stop",
+            json!({"id":id,"confirm_stop":true})
+        )
+        .await
+        .is_err()
+    );
+    assert!(c.hub.node.deployment("site:prod").await?.runtime.running);
+    assert!(c.first.machine.node.deployments().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn move_between_agents_never_returns_variables_and_requires_confirmed_healthy_destination()
+-> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let source = c.first.id.clone();
+    let key = "site:prod";
+    let p = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"deploy","targets":[source],"config":draft()}),
+    )
+    .await?;
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":p["id"],"config":draft()}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &p["id"]).await?["state"], "done");
+    let first = &c.first.machine.node;
+    let second = &c.second.machine.node;
+    let original = first.deployment(key).await?;
+    assert!(
+        c.fleet
+            .call(&source, "transfer-source", &json!({"id":key}))
+            .await
+            .is_err()
+    );
+    assert!(
+        first
+            .call(
+                "transfer-source",
+                json!({"id":key,"request_id":uuid::Uuid::new_v4().to_string()})
+            )
+            .await
+            .is_err()
+    );
+    let mut review = json!({"mode":"move","source":source,"targets":[c.second.id],"instance":key});
+    assert!(
+        invoke(&c, &store, "placement-review", review.clone())
+            .await
+            .is_err()
+    );
+    review["data_ready"] = json!(true);
+    for bad in [json!([source]), json!(["local", c.second.id])] {
+        let mut duplicate = review.clone();
+        duplicate["targets"] = bad;
+        assert!(
+            invoke(&c, &store, "placement-review", duplicate)
+                .await
+                .is_err()
+        );
+    }
+    let p = invoke(&c, &store, "placement-review", review).await?;
+    let id = p["id"].clone();
+    let stop = json!({"id":id,"confirm_stop":true});
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    let mut changed = original.clone();
+    changed.config.memory = 256;
+    first.db.save("instance:site:prod", &changed).await?;
+    assert!(
+        invoke(&c, &store, "placement-start", json!({"id":id}))
+            .await
+            .is_err()
+    );
+    assert!(second.deployments().await?.is_empty());
+    first.db.save("instance:site:prod", &original).await?;
+    invoke(&c, &store, "placement-start", json!({"id":id})).await?;
+    let r = done(&c, &store, &id).await?;
+    assert_eq!(r["state"], "done", "{r}");
+    assert_eq!(r["variables"], 1);
+    let dest = second.deployment(key).await?;
+    assert_eq!(original.config.env, dest.config.env);
+    assert_eq!(dest.config.memory, 144);
+    assert!(first.deployment(key).await?.runtime.running);
+    assert!(
+        invoke(&c, &store, "placement-stop", json!({"id":id}))
+            .await
+            .is_err()
+    );
+    let mut stale = dest.clone();
+    stale.runtime.release = "different".into();
+    second.db.save("instance:site:prod", &stale).await?;
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    assert!(first.deployment(key).await?.runtime.running);
+    second.db.save("instance:site:prod", &dest).await?;
+    first.db.save("instance:site:prod", &changed).await?;
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    assert!(first.deployment(key).await?.runtime.running);
+    first.db.save("instance:site:prod", &original).await?;
+    assert_eq!(
+        invoke(&c, &store, "placement-stop", stop.clone()).await?["state"],
+        "stopped"
+    );
+    assert!(!first.deployment(key).await?.runtime.running);
+    assert!(second.deployment(key).await?.runtime.running);
+    assert!(invoke(&c, &store, "placement-stop", stop).await.is_err());
+    Ok(())
+}

@@ -116,6 +116,10 @@ async function run() {
       }),
     );
     api.useLongDomain(undefined);
+    await by('[data-action=range][data-id="21600"][aria-pressed=true]').first().waitFor();
+    await act('range', '3600').first().click();
+    await by('[data-action=range][data-id="3600"][aria-pressed=true]').first().waitFor();
+    console.log('ok  browser_default_graph_period_is_six_hours');
     for (const fail of [false, true]) {
       await nav('projects');
       await nav('overview');
@@ -259,6 +263,14 @@ async function run() {
     assert.match(await by('.audit-row').innerText(), /192\.0\.2\.90.+443/);
     console.log('ok  browser_ssh_firewall_metadata_and_legacy_agent_without_summary');
     await nav('nodes');
+    await by('.fleet-summary').filter({ hasText: 'Вся инфраструктура' }).waitFor();
+    assert.equal(await by('.fleet-value').count(), 4);
+    await shot('infrastructure');
+    await page.waitForResponse((response) => response.url().endsWith('/panel/nodes'), {
+      timeout: 17000,
+    });
+    await by('#fleet-count').filter({ hasText: 'В сети' }).waitFor();
+    console.log('ok  browser_fleet_summary_and_individual_hosts');
     await act('switch-node', 'local').click();
     await by('.hero h2').filter({ hasText: 'panel-fixture' }).waitFor();
     await nav('nodes');
@@ -624,6 +636,8 @@ async function run() {
     await act('channel', 'telegram').click();
     assert.equal(await field('delete_commands').isChecked(), true);
     assert.equal(await field('charts').isChecked(), false);
+    assert.equal(await field('chart_hours').inputValue(), '6');
+    await field('chart_hours').selectOption('168');
     await field('delete_commands').uncheck();
     await field('charts').check();
     await submit();
@@ -634,11 +648,14 @@ async function run() {
     assert.equal(await field('delete_commands').isChecked(), false);
     assert.equal(await field('charts').isChecked(), true);
     await field('delete_commands').check();
+    assert.equal(await field('chart_hours').inputValue(), '168');
     await shot('telegram-preferences');
     await dismiss();
     console.log('ok  browser_telegram_cleanup_and_charts_are_independent_and_keep_token');
     await act('channel', 'discord').click();
     assert.equal(await field('delete_commands').count(), 0);
+    assert.equal(await field('chart_hours').inputValue(), '6');
+    await field('chart_hours').selectOption('24');
     assert.equal(await field('charts').isChecked(), false);
     await field('charts').check();
     await submit();
@@ -647,6 +664,9 @@ async function run() {
     assert.equal(api.commands('panel/channel-set').at(-1).config.charts, true);
     await act('channel', 'discord').click();
     assert.equal(await field('charts').isChecked(), true);
+    assert.equal(await field('chart_hours').inputValue(), '24');
+    assert.equal(api.commands('panel/channel-set').at(-1).config.chart_hours, 24);
+    console.log('ok  browser_telegram_and_discord_default_to_six_hours_and_save_independently');
     await shot('discord-settings');
     await dismiss();
     console.log('ok  browser_discord_images_are_optional_and_delivery_details_keep_lines');
@@ -844,6 +864,92 @@ async function run() {
     await by('#deploy-dock').waitFor({ state: 'hidden' });
     assert.equal(api.commands('deploy').length, 0);
     console.log('ok  browser_completion_during_reload_restores_only_known_job_without_reposting');
+    api.enablePlacements();
+    await nav('projects');
+    await act('go', 'placement').click();
+    await by('#placement-state').filter({ hasText: 'Здесь появятся' }).waitFor();
+    await nav('projects');
+    await act('go', 'deploy').click();
+    await input('destination').waitFor();
+    assert.equal(await input('destination').inputValue(), 'local');
+    assert.equal(
+      await input('destination')
+        .locator('[value=watch]')
+        .evaluate((el) => el.disabled),
+      true,
+    );
+    await input('project').fill('weather');
+    await input('source').fill('weather:one');
+    await input('destination').selectOption('edge');
+    await by('#target-zones select').waitFor();
+    assert.equal(await input('source').inputValue(), 'weather:one');
+    assert.equal(api.commands('panel/domain-catalog').at(-1).node, 'edge');
+    await submit('#deploy-form');
+    await by('[data-action=transfer]').waitFor();
+    assert.equal(api.commands('deploy').length, 1);
+    assert.equal(await by('.nodeSelect').inputValue(), 'edge');
+    console.log('ok  browser_deploy_selected_remote_server_without_losing_draft');
+    await nav('nodes');
+    await act('switch-node', 'local').click();
+    await by('.hero').waitFor();
+    await nav('projects');
+    await act('go', 'deploy').click();
+    await input('project').fill('weather-batch');
+    await input('source').fill('weather:both');
+    await by('.also-deploy summary').click();
+    assert.equal(await by('#deploy-form input[name=additional][value=watch]').isDisabled(), true);
+    await by('#deploy-form [name=additional][value=edge]').check();
+    await by('#deploy-form [type=submit]').filter({ hasText: 'Проверить серверы · 2' }).waitFor();
+    await shot('group-editor');
+    await submit('#deploy-form');
+    await by('[data-form=start-placement]').waitFor();
+    assert.deepEqual(api.commands('panel/placement-review').at(-1).targets, ['local', 'edge']);
+    assert.equal(api.commands('panel/placement-start').length, 0);
+    await shot('group-review');
+    await submit();
+    await by('#placement-state [data-state=running]').first().waitFor();
+    await hits(true);
+    await page.reload();
+    await by('[data-target=edge][data-state=failed]')
+      .filter({ hasText: 'Порт занят на Edge' })
+      .waitFor();
+    await by('[data-target=local][data-state=done]').waitFor();
+    assert.equal(api.commands('panel/placement-start').length, 1);
+    await shot('group-results');
+    await act('go', 'placement').click();
+    await act('placement-detail').click();
+    await act('open-placement', 'local').click();
+    await by('[data-action=transfer]').waitFor();
+    console.log('ok  browser_group_review_partial_failure_and_reload_do_not_duplicate_deploy');
+    await act('transfer').click();
+    await by('dialog [name=additional][value=edge]').check();
+    await submit();
+    assert.equal(api.commands('panel/placement-review').length, 1);
+    await field('data_ready').check();
+    await shot('transfer-confirm');
+    await submit();
+    await by('[data-form=start-placement]').waitFor();
+    const move = api.commands('panel/placement-review').at(-1);
+    assert.deepEqual(move, {
+      source: 'local',
+      instance: 'weather-batch:prod',
+      mode: 'move',
+      targets: ['edge'],
+      data_ready: true,
+    });
+    await submit();
+    await act('stop-source').waitFor();
+    assert.equal(api.commands('panel/placement-stop').length, 0);
+    assert.ok(!JSON.stringify(api.commands('panel/placement-start').at(-1)).includes('config'));
+    await act('stop-source').click();
+    await by('dialog [data-action=confirm]').waitFor();
+    await dismiss();
+    assert.equal(api.commands('panel/placement-stop').length, 0);
+    await act('stop-source').click();
+    await confirm();
+    await by('#placement-state').filter({ hasText: 'Исходный инстанс остановлен' }).waitFor();
+    assert.equal(api.commands('panel/placement-stop').length, 1);
+    console.log('ok  browser_move_requires_data_confirmation_and_separate_source_stop');
     api.check();
     await hits();
   } finally {

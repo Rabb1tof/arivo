@@ -1,5 +1,5 @@
 //! Use the real hub, SQLite, mTLS streams and command dispatcher. Only the
-//! privileged service that swaps the binary is represented by a socket fixture.
+//! privileged executor is represented by a socket fixture.
 use super::*;
 use crate::{broker::Task, rollout::Rollout, update::Op};
 use std::sync::atomic::{AtomicUsize, Ordering as O};
@@ -9,6 +9,8 @@ use tokio::{
 };
 
 const TARGET: &str = "99.0.0";
+#[path = "placement.rs"]
+mod placement;
 struct Machine {
     _dir: tempfile::TempDir,
     node: Node,
@@ -34,6 +36,7 @@ impl Machine {
         let count = upgrades.clone();
         let socket = tokio::spawn(async move {
             let mut last = "idle";
+            let mut active = std::collections::BTreeMap::new();
             while let Ok((mut stream, _)) = listener.accept().await {
                 let len = stream.read_u32().await.unwrap();
                 assert!(len <= 1024 * 1024);
@@ -56,6 +59,53 @@ impl Machine {
                     continue;
                 }
                 let r = match call {
+                    Task::Preview { config, create } => {
+                        assert!(create);
+                        assert!(!active.contains_key(&config.id()));
+                        json!({"changes":[{"service":"api"}],"hash":"a".repeat(64),"missing":[]})
+                    }
+                    Task::Deploy {
+                        config,
+                        create,
+                        preview,
+                        ..
+                    } => {
+                        assert!(create.is_some());
+                        if config.method == crate::deploy::Method::Compose {
+                            assert_eq!(preview, Some("a".repeat(64)));
+                        }
+                        if fail_first {
+                            let packet = br#"{"error":"application unavailable"}"#;
+                            stream.write_u32(packet.len() as u32).await.unwrap();
+                            stream.write_all(packet).await.unwrap();
+                            continue;
+                        }
+                        let k = config.id();
+                        let result = crate::deploy::Deployment {
+                            config: *config,
+                            runtime: crate::deploy::Runtime {
+                                release: uuid::Uuid::new_v4().simple().to_string(),
+                                running: true,
+                                changed: now(),
+                                ..Default::default()
+                            },
+                        };
+                        assert!(active.insert(k, result.clone()).is_none());
+                        json!(result)
+                    }
+                    Task::Inventory | Task::SystemUnits => json!([]),
+                    Task::CheckInstance { id, release } => {
+                        assert_eq!(active[&id].runtime.release, release);
+                        json!(active[&id].runtime.running)
+                    }
+                    Task::Lifecycle {
+                        id,
+                        action: crate::deploy::Change::Stop,
+                    } => {
+                        let item = active.get_mut(&id).unwrap();
+                        item.runtime.running = false;
+                        json!(item)
+                    }
                     Task::Update {
                         action: Op::Status, ..
                     } => {
@@ -433,4 +483,80 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
     }
     assert!(first.db.load::<Value>("channels").await?.is_none());
     Ok(())
+}
+
+#[tokio::test]
+async fn telegram_selected_agent_uses_its_own_metrics_history_projects_traffic_and_events()
+-> Result<()> {
+    use crate::metrics::{Host, Snapshot, Usage};
+    let c = Cluster::new(false, false).await?;
+    let hub = &c.hub.node;
+    let agent = &c.first.machine.node;
+    let local = Snapshot {
+        ts: now(),
+        host: Host {
+            name: "hub-only".into(),
+            cores: 1,
+            ..Default::default()
+        },
+        usage: Usage {
+            cpu: Some(10.),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    hub.metrics.latest.send_replace(Arc::new(local));
+    let remote = Arc::new(Snapshot {
+        ts: now(),
+        host: Host {
+            name: "edge-real".into(),
+            cores: 3,
+            total: 2 << 30,
+            capacity: 16 << 30,
+            interface: "ens0".into(),
+            ..Default::default()
+        },
+        usage: Usage {
+            cpu: Some(50.),
+            ram: Some(1 << 30),
+            disk: Some(3 << 30),
+            ..Default::default()
+        },
+        services: [(
+            "docker:edge-task".to_owned(),
+            Usage {
+                ram: Some(1 << 28),
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    });
+    let edge = &c.first.id;
+    agent.metrics.latest.send_replace(remote.clone());
+    c.fleet.link(edge).await?.last.send_replace(remote);
+    let name = c.fleet.device(edge).await?.name;
+    agent.db.run(|db|{
+        db.execute("INSERT INTO daily VALUES(?1,'ens0',805306368,268435456)",[now()/86400*86400])?;
+        for i in 1..=35 {
+            db.execute("INSERT INTO samples(resolution,ts,series,cpu,ram,disk,elapsed) VALUES (60,?,'host',50,100,200,60)",[now()/60*60-i*60])?;
+        }
+        Ok(())
+    }).await?;
+    let item = crate::deploy::Deployment {
+        config: serde_json::from_value(
+            json!({"project":"edge","instance":"prod","method":"docker","source":"app:edge","env":{"KEY":"edge-env-private"}}),
+        )?,
+        runtime: crate::deploy::Runtime {
+            running: true,
+            targets: vec!["docker:edge-task".into()],
+            ..Default::default()
+        },
+    };
+    agent.db.save("instance:edge:prod", &item).await?;
+    for kind in ["alert", "deploy", "security"] {
+        agent.db.audit(kind, format!("only-edge-{kind}")).await?;
+        hub.db.audit(kind, format!("hub-only-{kind}")).await?;
+    }
+    crate::notify::Notifications::check_connected_bot(hub, &c.fleet, edge, &name).await
 }

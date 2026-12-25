@@ -49,6 +49,9 @@ pub(super) fn clock_label(ts: i64) -> String {
 }
 
 pub(super) fn header(s: &Snapshot, title: &str) -> String {
+    server_heading(s, title, &s.host.name)
+}
+fn server_heading(s: &Snapshot, title: &str, name: &str) -> String {
     let state = if s.ts == 0 {
         "Нет измерений".to_string()
     } else if now().saturating_sub(s.ts) >= 60 {
@@ -56,7 +59,7 @@ pub(super) fn header(s: &Snapshot, title: &str) -> String {
     } else {
         clock_label(s.ts)
     };
-    format!("{title}\n{} · {state}", s.host.name)
+    format!("{title}\n{name} · {state}")
 }
 
 pub(super) fn uptime(seconds: u64) -> String {
@@ -71,6 +74,9 @@ pub(super) fn uptime(seconds: u64) -> String {
 }
 
 pub(super) fn summary(s: &Snapshot) -> String {
+    server_summary(s, &s.host.name)
+}
+pub(super) fn server_summary(s: &Snapshot, name: &str) -> String {
     if s.ts == 0 {
         return "Arivo\nОжидаем первые измерения".into();
     }
@@ -88,7 +94,7 @@ pub(super) fn summary(s: &Snapshot) -> String {
     );
     format!(
         "{}\n\nПроцессор · {cpu}\n{} vCPU\n\nПамять · {ram}\n{memory}\n\nДиск · {disk}\nСвободно  {}\n\nАптайм  {}",
-        header(s, title),
+        server_heading(s, title, name),
         s.host.cores,
         size(s.free),
         uptime(s.uptime)

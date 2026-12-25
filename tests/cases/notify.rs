@@ -138,23 +138,23 @@ async fn summary_schedule_runs_once_per_server_across_restarts() -> Result<()> {
     let mut limits = Default::default();
     let db = Store::open(&file)?;
     assert!(
-        evaluate_node(&db, &r, &mut limits, "local", &s, 899)
+        evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 899)
             .await?
             .is_empty()
     );
-    let messages = evaluate_node(&db, &r, &mut limits, "local", &s, 900).await?;
+    let messages = evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 900).await?;
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, "summary");
     assert!(messages[0].1.contains("lab"));
     drop(db);
     let db = Store::open(&file)?;
     assert!(
-        evaluate_node(&db, &r, &mut limits, "local", &s, 937)
+        evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 937)
             .await?
             .is_empty()
     );
     assert_eq!(
-        evaluate_node(&db, &r, &mut limits, "remote", &s, 937)
+        evaluate_node(&db, &r, &mut limits, "remote", &s.host.name, &s, 937)
             .await?
             .len(),
         1

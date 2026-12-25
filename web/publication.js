@@ -32,13 +32,13 @@ async function probe(f, request) {
       message: 'Внешний и локальный порт сервера должны отличаться.',
       suggestion: suggestedPort(request.preferred, f.elements.method?.value, request.local),
     };
-  return mutate('port-status', request);
+  return mutate('port-status', request, f.targetNode);
 }
 export function checkPort(f) {
   const field = f.elements.publish,
     box = f.querySelector('.port-status');
   const req = portRequest(f);
-  const key = field.disabled ? '' : JSON.stringify(req);
+  const key = field.disabled ? '' : JSON.stringify([f.targetNode, req]);
   if (f.portKey === key) return;
   f.portKey = key;
   clearTimeout(f.portTimer);
@@ -69,8 +69,13 @@ export async function validatePort(f) {
   const input = f.elements.publish;
   if (input.disabled || !input.value) return;
   const request = portRequest(f);
+  const node = f.targetNode;
   const result = await probe(f, request);
-  if (!f.isConnected || JSON.stringify(request) !== JSON.stringify(portRequest(f)))
+  if (
+    !f.isConnected ||
+    f.targetNode !== node ||
+    JSON.stringify(request) !== JSON.stringify(portRequest(f))
+  )
     throw Error('Порт изменился. Проверьте настройки.');
   if (!result.available) {
     input.focus();

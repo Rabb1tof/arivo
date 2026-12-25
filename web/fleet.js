@@ -30,6 +30,33 @@ import {
 } from './components.js';
 import { state, panel, refresh, go } from './client.js';
 
+import { totals, nodeName } from './targets.js';
+
+function infrastructure(list) {
+  const t = totals(list);
+  const rate = (n) => (n == null ? '—' : number(n / 125000, 2) + ' Мбит/с');
+  const stat = (label, symbol, value, note) =>
+    html`<div class="fleet-value">
+      <span>${icon(symbol, 17)}${label}</span><b>${value}</b><small>${note}</small>
+    </div>`;
+  return html`<div class="card pad col fleet-summary">
+      <div class="spread wrap">
+        <h2>Вся инфраструктура</h2>
+        <small
+          >Свежие данные · ${t.online} из ${list.length}
+          ${help('По серверам с измерениями за последнюю минуту. Загрузка CPU учитывает число ядер. Память, диски и скорости сети суммируются.')}
+        </small>
+      </div>
+      <div class="fleet-values">
+        ${stat('Процессор', 'cpu', t.cpu == null ? '—' : number(t.cpu) + '%', t.cores ? t.cores + ' vCPU' : 'Нет данных')}
+        ${stat('ОЗУ', 'ram', bytes(t.ram), t.total ? 'из ' + bytes(t.total) : 'Нет данных')}
+        ${stat('Диск', 'disk', bytes(t.disk), t.capacity ? 'из ' + bytes(t.capacity) : 'Нет данных')}
+        ${stat('Сеть', 'net', '↓ ' + rate(t.rx), '↑ ' + rate(t.tx))}
+      </div>
+    </div>
+    <div class="connectorgrid">${list.map(nodeCard)}</div>`;
+}
+
 function nodeCard(n) {
   const s = n.snapshot;
   const active = state.node === n.id;
@@ -38,7 +65,7 @@ function nodeCard(n) {
       <div class="row">
         ${badge('server', n.local ? 'green' : 'blue')}
         <div class="grow">
-          <h2 class="break">${n.name || s?.host?.name || 'Локальный сервер'}</h2>
+          <h2 class="break">${nodeName(n)}</h2>
           <small
             >${n.local ? 'Панель' : n.control ? 'Управление' : 'Только наблюдение'} ·
             ${n.version || '—'}</small
@@ -68,9 +95,35 @@ function nodeCard(n) {
 export async function nodes(signal) {
   const list = await panel('nodes', {}, signal);
   state.nodes = list;
+  let timer;
+  async function poll() {
+    if (signal.aborted) return;
+    try {
+      if (!document.hidden && !$('#modal').open) {
+        const next = await panel('nodes', {}, signal);
+        if (signal.aborted) return;
+        state.nodes = next;
+        const grid = $('#fleet-content');
+        if (grid && !grid.contains(document.activeElement)) {
+          paint(grid, infrastructure(next));
+          $('#fleet-count').textContent =
+            'В сети · ' + next.filter((n) => n.online).length + ' из ' + next.length;
+        }
+      }
+    } catch {
+      if (!signal.aborted) $('#fleet-count').textContent = 'Не удалось обновить данные';
+    }
+    if (!signal.aborted) timer = setTimeout(poll, 10000);
+  }
   return {
-    view: html`${heading('В сети · ' + list.filter((n) => n.online).length + ' из ' + list.length, html`<div class="actions">${iconButton('retry', 'Обновить', 'rotate')}${primary('invite', 'Добавить сервер', 'plus')}</div>`, 'Агент сам подключается к панели. Если связь прервалась, проекты продолжают работать, а устаревшие команды не отправляются повторно.')}
-      <div class="connectorgrid">${list.map(nodeCard)}</div>
+    mount() {
+      timer = setTimeout(poll, 10000);
+    },
+    dispose() {
+      clearTimeout(timer);
+    },
+    view: html`${heading(html`<span id="fleet-count">В сети · ${list.filter((n) => n.online).length} из ${list.length}</span>`, html`<div class="actions">${iconButton('retry', 'Обновить', 'rotate')}${primary('invite', 'Добавить сервер', 'plus')}</div>`, 'Агент сам подключается к панели. Если связь прервалась, проекты продолжают работать, а устаревшие команды не отправляются повторно.')}
+      <div class="col" id="fleet-content">${infrastructure(list)}</div>
       <div class="actions">
         ${button('stop-fleet', 'Закрыть порт агентов', { symbol: 'lock' })}
       </div>`,
@@ -119,11 +172,11 @@ onForm('invite', async (data) => {
     'Одноразовое приглашение',
     html`<div class="col">
       <p>
-        На дополнительном сервере установите агент из проверенного пакета и введите приглашение по
-        запросу.
+        Выполните команды на дополнительном сервере. Если агент уже установлен, начните со второй
+        команды. Вставьте приглашение по запросу и сверьте отпечаток.
       </p>
       <pre class="fr-cmd">
-sudo ./arivo install --agent
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh -s -- agent
 sudo arivo join${flags}</pre>
       <small>При повторном подключении после отзыва добавьте к команде join флаг --replace.</small>
       <label class="field"

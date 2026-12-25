@@ -1,3 +1,46 @@
+import { totals, unavailable } from '../web/targets.js';
+
+test('fleet totals weight CPU by cores and skip stale, missing and disconnected samples', () => {
+  const snapshot = {
+    ts: 200,
+    host: { cores: 1, total: 16, capacity: 40 },
+    cpu: 10,
+    ram: 4,
+    disk: 20,
+    rx: 10,
+    tx: 0,
+  };
+  const n = { online: true, snapshot };
+  assert.deepEqual(
+    totals(
+      [
+        n,
+        { ...n, snapshot: { ...snapshot, cpu: 50, host: { cores: 3, total: 32, capacity: 80 } } },
+        { ...n, online: false },
+        { ...n, snapshot: { ...snapshot, ts: 150 } },
+        { ...n, snapshot: null },
+      ],
+      210,
+    ),
+    {
+      online: 2,
+      cpu: 40,
+      cores: 4,
+      ram: 8,
+      total: 48,
+      disk: 40,
+      capacity: 120,
+      rx: 20,
+      tx: 0,
+    },
+  );
+  assert.equal(totals([], 210).cpu, null);
+  assert.equal(totals([{ online: true, snapshot: { ts: 200, host: {} } }], 210).ram, null);
+  assert.equal(totals([n], 260).disk, null);
+  assert.equal(unavailable(n), 'Только наблюдение');
+  assert.equal(unavailable({ ...n, local: true }), '');
+  assert.equal(unavailable(null), 'Нет связи');
+});
 import test from 'node:test';
 import { addresses, suggestedPort } from '../web/publication.js';
 import assert from 'node:assert/strict';

@@ -279,7 +279,26 @@ impl Fleet {
         ensure!(!*link.stop.borrow(), "Нет связи с узлом");
         Ok(link)
     }
+    // The full configuration must never be routed to an API caller or
+    // persisted as an operation result. Only the authenticated hub reads it.
+    pub(crate) async fn transfer_source(
+        &self,
+        id: &str,
+        instance: &str,
+    ) -> Result<crate::deploy::Deployment> {
+        ensure!(self.device(id).await?.control, "Агент в режиме наблюдения");
+        let link = self.link(id).await?;
+        let value = link
+            .request("transfer-source", &json!({"id":instance}))
+            .await?;
+        let item: crate::deploy::Deployment =
+            serde_json::from_value(value).context("Не удалось прочитать конфигурацию инстанса")?;
+        ensure!(item.config.id() == instance, "Изменился исходный инстанс");
+        Ok(item)
+    }
+
     pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
+        ensure!(op != "transfer-source", "Недоступная операция");
         let d = self.device(id).await?;
         ensure!(
             Self::allowed(op, d.control, d.updates),
@@ -863,7 +882,15 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                         Ok(mut data)=>{
                             let trace=data.as_object_mut().and_then(|o|o.remove("_arivo_request"))
                               .and_then(|s|serde_json::from_value::<crate::trace::Trace>(s).ok()).unwrap_or_default();
-                            trace.scope(node.call(&f.kind,data)).await
+                            if f.kind=="transfer-source" {
+                                // This frame is checked against the agent's own control grant above.
+                                match node.deployment(crate::util::field(&data,"id")).await {
+                                    Ok(item)=>serde_json::to_value(item).map_err(Into::into),
+                                    Err(e)=>Err(e)
+                                }
+                            }else{
+                                trace.scope(node.call(&f.kind,data)).await
+                            }
                         },
                         Err(e)=>Err(e.into()),
                     };

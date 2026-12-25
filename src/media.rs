@@ -7,6 +7,7 @@ pub(super) async fn picture(
     fleet: &crate::fleet::Fleet,
     server: &str,
     page: &str,
+    hours: u16,
 ) -> Option<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(2), async {
         let snapshot = if server == "local" {
@@ -18,23 +19,25 @@ pub(super) async fn picture(
                 .into_iter()
                 .find(|(id, _, _)| id == server)
                 .and_then(|(_, _, s)| s)
+                .filter(|s| s.ts > 0 && now().saturating_sub(s.ts) < 60)
                 .context("Нет данных агента")?
         };
         if page == "/start" {
             return tokio::task::spawn_blocking(move || crate::chart::cover(&snapshot, now()))
                 .await?;
         }
+        let range = i64::from(hours) * 3600;
         let points = if server == "local" {
-            node.metrics.history("host", 86400).await?
+            node.metrics.history("host", range).await?
         } else {
             let points = fleet
-                .call(server, "history", &json!({"series":"host","range":86400}))
+                .call(server, "history", &json!({"series":"host","range":range}))
                 .await?;
             serde_json::from_value(points)?
         };
         let page = page.to_owned();
         tokio::task::spawn_blocking(move || {
-            crate::chart::render(&points, &snapshot.host, &page, now())
+            crate::chart::render(&points, &snapshot.host, &page, now(), hours)
         })
         .await?
     })
@@ -47,6 +50,7 @@ pub(super) async fn report_picture(
     node: &Node,
     fleet: &crate::fleet::Fleet,
     id: i64,
+    hours: u16,
 ) -> Option<Vec<u8>> {
     let (server, cover) = node
         .db
@@ -58,6 +62,7 @@ pub(super) async fn report_picture(
         fleet,
         &server,
         if cover { "/start" } else { "/status" },
+        hours,
     )
     .await
 }

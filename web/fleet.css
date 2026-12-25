@@ -1,3 +1,112 @@
+.placement-list {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  overflow: hidden;
+}
+.placement-option,
+.placement-result {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 15px;
+}
+.placement-option + [class],
+.placement-result + .placement-result {
+  border-top: 1px solid var(--line);
+}
+.placement-option[hidden] {
+  display: none;
+}
+.placement-option:has(input:checked) {
+  background: color-mix(in srgb, var(--cta) 9%, transparent);
+}
+.placement-option:has(input:disabled) {
+  opacity: 0.62;
+}
+.placement-option input,
+.placement-warning + label input {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--cta);
+}
+.placement-choice {
+  gap: 10px;
+}
+.also-deploy summary {
+  color: var(--soft);
+  cursor: pointer;
+  font-size: 0.92em;
+}
+.also-deploy small {
+  display: block;
+  margin: 10px 0;
+}
+.placement-warning {
+  padding: 14px 16px;
+  line-height: 1.55;
+  border-left: 3px solid var(--cta);
+  background: color-mix(in srgb, var(--cta) 7%, transparent);
+  border-radius: 6px;
+}
+.placement-result {
+  display: grid;
+  grid-template-columns: minmax(155px, 1fr) minmax(0, 2fr) auto;
+}
+.placement-result[data-state='done'] svg {
+  color: var(--graph0);
+}
+.placement-result[data-state='failed'] {
+  color: var(--bad);
+}
+@media (max-width: 670px) {
+  .placement-result {
+    grid-template-columns: 1fr;
+  }
+  .placement-result button {
+    justify-self: start;
+  }
+}
+.fleet-values {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 20px;
+}
+.fleet-value {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.fleet-value span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--soft);
+  font-size: 0.92em;
+}
+.fleet-value b {
+  font-size: clamp(1.05rem, 2vw, 1.52rem);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.fleet-value svg {
+  color: var(--graph0);
+}
+.fleet-value:nth-child(2) svg {
+  color: var(--graph1);
+}
+.fleet-value:nth-child(3) svg {
+  color: var(--graph2);
+}
+.fleet-value:nth-child(4) svg {
+  color: var(--graph3);
+}
+@media (max-width: 980px) {
+  .fleet-values {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px 12px;
+  }
+}
 .brand {
   height: 74px;
 }

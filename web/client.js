@@ -19,7 +19,7 @@ export const state = {
   snapshot: null,
   settings: {},
   mode: 'panorama',
-  range: 3600,
+  range: 21600,
   metric: 'cpu',
   route: 'overview',
   id: '',
@@ -78,9 +78,10 @@ export async function request(path, data = {}, signal) {
   return res.json();
 }
 export const panel = (name, payload = {}, signal) => request('panel/' + name, payload, signal);
-export const call = (name, payload = {}, signal) =>
-  request('nodes/' + encodeURIComponent(state.node) + '/' + name, payload, signal);
-export const mutate = (name, data = {}) => call(name, { ...data, request_id: crypto.randomUUID() });
+export const call = (name, payload = {}, signal, node = state.node) =>
+  request('nodes/' + encodeURIComponent(node) + '/' + name, payload, signal);
+export const mutate = (name, data = {}, node = state.node) =>
+  call(name, { ...data, request_id: crypto.randomUUID() }, undefined, node);
 export const auth = (name, payload = {}) => request('auth/' + name, payload);
 export function stream(resource, receive, disconnected) {
   const abort = new AbortController();

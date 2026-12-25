@@ -7,6 +7,125 @@ use axum::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
+#[tokio::test]
+async fn server_picker_paginates_without_losing_scope_or_showing_local_data_on_disconnect()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    node.metrics
+        .latest
+        .send_replace(Arc::new(super::super::channels::sample(now())));
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let channel = Channel {
+        charts: true,
+        ..Default::default()
+    };
+    let mut choice = Choice::default();
+    for i in 1..=12 {
+        let id = format!("{i:032x}");
+        db.save(&format!("device:{id}"),&json!({"id":id,"name":format!("edge-{i:02}"),"fingerprint":"test","control":true,"updates":false,"created":now()})).await?;
+    }
+    for payload in [
+        "arivo:pick:",
+        "arivo:pick:../../test",
+        "arivo:range:/nodes:6",
+        "arivo:range:/cpu:7",
+        "arivo:range:/cpu:0",
+        "arivo:nodes:-1",
+        "arivo:nodes:999999",
+        "other:/status",
+        "arivo:deploy",
+    ] {
+        assert!(scope::parse(payload).is_none());
+    }
+    let text = choice.overview(&node, &fleet).await?;
+    assert!(
+        text.contains("в сети 1 из 13")
+            && text.contains("16 vCPU")
+            && text.contains("edge-05")
+            && !text.contains("edge-06")
+    );
+    assert_eq!(
+        choice.select(scope::parse("arivo:nodes:1").unwrap()),
+        "/nodes"
+    );
+    let keys = choice.keyboard(&node, &fleet, "/nodes", &channel).await?;
+    assert!(
+        keys.to_string().contains("arivo:nodes:2") && keys.to_string().contains("arivo:nodes:0")
+    );
+    for row in keys["inline_keyboard"].as_array().unwrap() {
+        for button in row.as_array().unwrap() {
+            let value = field(button, "callback_data");
+            assert!(value.len() <= 64 && scope::parse(value).is_some());
+        }
+    }
+    let pick = field(&keys["inline_keyboard"][0][0], "callback_data");
+    assert_eq!(choice.select(scope::parse(pick).unwrap()), "/status");
+    let unavailable = answer_for(&node, &fleet, "/cpu", &choice).await?;
+    assert!(
+        unavailable.contains("Нет связи")
+            && unavailable.contains("edge-06")
+            && !unavailable.contains("north-01")
+    );
+    db.delete(&format!("device:{}", choice.server)).await?;
+    assert!(
+        answer_for(&node, &fleet, "/projects", &choice)
+            .await?
+            .contains("отключён")
+    );
+    assert_eq!(
+        choice.select(scope::parse("arivo:pick:local").unwrap()),
+        "/status"
+    );
+    assert!(
+        answer_for(&node, &fleet, "/cpu", &choice)
+            .await?
+            .contains("north-01")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn chart_menu_choice_survives_reload_and_does_not_change_daily_summary_range() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let mut choice = Choice::default();
+    let mut ch = Channel {
+        charts: true,
+        chart_hours: Some(6),
+        ..Default::default()
+    };
+    assert_eq!(choice.hours(&ch), 6);
+    for cmd in scope::CHARTS {
+        let keys = choice.keyboard(&node, &fleet, cmd, &ch).await?;
+        let buttons = keys["inline_keyboard"][0].as_array().unwrap();
+        assert_eq!(buttons.len(), 4);
+        for (button, hours) in buttons.iter().zip([1u16, 6, 24, 168]) {
+            assert_eq!(
+                choice.select(scope::parse(field(button, "callback_data")).unwrap()),
+                *cmd
+            );
+            assert_eq!(choice.hours(&ch), hours);
+            assert_eq!(ch.hours(), 6);
+        }
+    }
+    choice.server = "agent-kept".into();
+    db.save("tg-choice", &choice).await?;
+    assert_eq!(db.load::<Choice>("tg-choice").await?, Some(choice.clone()));
+    ch.charts = false;
+    assert!(
+        !choice
+            .keyboard(&node, &fleet, "/cpu", &ch)
+            .await?
+            .to_string()
+            .contains("arivo:range:")
+    );
+    Ok(())
+}
+
 #[test]
 fn only_plain_supported_commands_can_be_removed() {
     let incoming = |text: &str| json!({"message":{"message_id":45,"text":text}});
@@ -623,4 +742,61 @@ async fn photo_menu_start_ignores_stale_media_and_switching_metrics_changes_the_
     assert!(rx.try_recv().is_err());
     server.abort();
     Ok(())
+}
+
+impl Notifications {
+    // All helpers in this module are test-only. Exercise the same Telegram page
+    // and chart path with a real mTLS peer furnished by the fleet suite.
+    pub(crate) async fn check_connected_bot(
+        node: &Node,
+        fleet: &crate::fleet::Fleet,
+        server: &str,
+        name: &str,
+    ) -> Result<()> {
+        let mut choice = Choice::default();
+        let ch = Channel {
+            enabled: true,
+            charts: true,
+            ..Default::default()
+        };
+        let all = choice.overview(node, fleet).await?;
+        assert!(all.contains("в сети 2 из 3"), "{all}");
+        assert!(all.contains("40% · 4 vCPU"), "{all}");
+        let keys = choice.keyboard(node, fleet, "/nodes", &ch).await?;
+        let key = format!("arivo:pick:{server}");
+        assert!(keys.to_string().contains(&key));
+        let action = choice.select(scope::parse(&key).unwrap());
+        assert_eq!(action, "/status");
+        for (page, contains) in [
+            ("/start", format!("Arivo · {name}")),
+            ("/status", "Процессор · 50%".to_owned()),
+            ("/cpu", "Загрузка  50%".into()),
+            ("/ram", "Занято  1 ГиБ".into()),
+            ("/disk", "Занято  3 ГиБ".into()),
+            ("/traffic", "1 ГиБ".into()),
+            ("/top", "edge:prod".into()),
+            ("/projects", "edge:prod".into()),
+            ("/alerts", "only-edge-alert".into()),
+            ("/deploys", "only-edge-deploy".into()),
+            ("/security", "only-edge-security".into()),
+        ] {
+            let reply = answer_for(node, fleet, page, &choice).await?;
+            assert!(reply.contains(&contains), "missing {page}");
+            assert!(!reply.contains("hub-only") && !reply.contains("edge-env-private"));
+        }
+        let mut hashes = std::collections::BTreeSet::new();
+        for hours in [1, 6, 24, 168] {
+            let pic = media::picture(node, fleet, &choice.server, "/cpu", hours)
+                .await
+                .context("remote PNG")?;
+            assert!(pic.starts_with(b"\x89PNG"));
+            assert!(hashes.insert(crate::util::digest(&pic)));
+        }
+        assert!(
+            media::picture(node, fleet, "local", "/cpu", 6)
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
 }
