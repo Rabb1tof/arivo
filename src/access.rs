@@ -17,6 +17,113 @@ struct Policy {
     mode: String,
     domain: String,
     pending: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    redirect_aliases: bool,
+    // Existing domain-only installations must never acquire LAN access on upgrade.
+    #[serde(default)]
+    keep_private: bool,
+}
+
+impl Policy {
+    fn private(&self) -> bool {
+        self.mode == "private" || (self.mode == "domain" && self.keep_private)
+    }
+
+    fn accepts(&self, host: &str) -> bool {
+        !host.is_empty()
+            && (host == self.domain
+                || host == self.pending
+                || !self.redirect_aliases && self.aliases.iter().any(|name| name == host))
+    }
+
+    fn domains(&self) -> Vec<String> {
+        std::iter::once(&self.domain)
+            .chain(&self.aliases)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    fn routes(&self) -> Task {
+        Task::PanelDomain {
+            active: self.domains(),
+            pending: self.pending.clone(),
+            redirect_aliases: self.redirect_aliases,
+        }
+    }
+
+    fn confirm(&mut self) {
+        self.keep_private = self.private();
+        self.mode = "domain".into();
+        let name = std::mem::take(&mut self.pending);
+        if self.domain.is_empty() {
+            self.domain = name;
+        } else {
+            self.aliases.push(name);
+        }
+    }
+
+    fn edit(&mut self, data: &Value, origin: &str) -> Result<&'static str> {
+        ensure!(
+            self.pending.is_empty(),
+            "Сначала подтвердите или отмените добавление домена"
+        );
+        let name = hostname(text(data, "domain")?)?;
+        let index = self.aliases.iter().position(|v| v == name);
+        match field(data, "action") {
+            "primary" => {
+                let index =
+                    index.ok_or_else(|| anyhow::anyhow!("Выберите дополнительный домен"))?;
+                ensure!(!self.redirect_aliases, "Сначала отключите перенаправление");
+                std::mem::swap(&mut self.domain, &mut self.aliases[index]);
+                Ok("Изменён основной домен панели")
+            }
+            "remove" => {
+                ensure!(
+                    origin != format!("https://{name}"),
+                    "Откройте настройки по другому адресу панели"
+                );
+                if let Some(i) = index {
+                    self.aliases.remove(i);
+                    if self.aliases.is_empty() {
+                        self.redirect_aliases = false;
+                    }
+                } else {
+                    ensure!(self.domain == name, "Домен не подключён");
+                    ensure!(
+                        self.aliases.is_empty(),
+                        "Сначала выберите другой основной домен"
+                    );
+                    self.mode = if self.private() { "private" } else { "local" }.into();
+                    self.keep_private = false;
+                    self.domain.clear();
+                }
+                Ok("Домен панели отключён")
+            }
+            "redirect" => {
+                ensure!(
+                    self.domain == name && !self.aliases.is_empty(),
+                    "Проверьте основной и дополнительные домены"
+                );
+                let enabled = data["enabled"]
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("Выберите режим перенаправления"))?;
+                ensure!(
+                    !enabled || origin == format!("https://{name}"),
+                    "Включите перенаправление с основного домена"
+                );
+                self.redirect_aliases = enabled;
+                Ok(if enabled {
+                    "Включено перенаправление на основной домен"
+                } else {
+                    "Перенаправление на основной домен отключено"
+                })
+            }
+            _ => bail!("Неизвестное действие с доменом"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -81,8 +188,17 @@ impl Access {
                 .into(),
                 ..Policy::default()
             });
-        if policy.mode == "private" && !tls && lan.is_none() {
-            policy.mode = "local".into();
+        if !tls {
+            if lan.is_none() {
+                if policy.mode == "private" {
+                    policy.mode = "local".into();
+                }
+                policy.keep_private = false;
+            } else if policy.mode == "domain"
+                && std::env::var("ARIVO_LAN_WITH_DOMAINS").as_deref() == Ok("1")
+            {
+                policy.keep_private = true;
+            }
         }
         Ok(Self {
             lan: Arc::new(RwLock::new(lan)),
@@ -132,7 +248,8 @@ impl Access {
         );
         let mut policy = self.current.read().unwrap().clone();
         ensure!(
-            policy.pending.is_empty() && matches!(policy.mode.as_str(), "private" | "local"),
+            policy.pending.is_empty()
+                && matches!(policy.mode.as_str(), "private" | "local" | "domain"),
             "Сначала завершите смену адреса панели"
         );
         let enabled = data["enabled"]
@@ -163,11 +280,16 @@ impl Access {
         node.broker
             .run(Task::PrivateAccess { enabled, host })
             .await?;
-        policy.mode = if enabled { "private" } else { "local" }.into();
+        if policy.mode == "domain" {
+            policy.keep_private = enabled;
+        } else {
+            policy.mode = if enabled { "private" } else { "local" }.into();
+        }
         node.db.save("access", &policy).await?;
         self.start_lan(next, app)?;
         *self.current.write().unwrap() = policy;
-        auth.restrict_sessions(&grant.origin).await;
+        auth.restrict_sessions(|origin| self.active_origin(origin))
+            .await;
         crate::trace::Trace::reason("Изменение подтверждено владельцем через localhost");
         node.db
             .audit(
@@ -181,9 +303,27 @@ impl Access {
             .await?;
         Ok(json!({"lan":self.lan_info()}))
     }
+    fn active_origin(&self, origin: &str) -> bool {
+        let Some((scheme, host)) = origin.split_once("://") else {
+            return false;
+        };
+        if scheme == "http" {
+            return self.permits(host, false, None);
+        }
+        let p = self.current.read().unwrap();
+        p.accepts(host)
+            || (p.mode == "direct" || self.tls && p.private()) && self.origin_unlocked(host)
+            || p.private()
+                && self
+                    .lan
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|lan| lan.matches(host))
+    }
     pub fn origin(&self, host: &str) -> Option<String> {
         let policy = self.current.read().ok()?;
-        if policy.mode == "private"
+        if policy.private()
             && self
                 .lan
                 .read()
@@ -193,7 +333,7 @@ impl Access {
         {
             return Some(format!("https://{host}"));
         }
-        if !host.is_empty() && (host == policy.pending || host == policy.domain) {
+        if policy.accepts(host) {
             return Some(format!("https://{host}"));
         }
         self.primary
@@ -210,13 +350,13 @@ impl Access {
         };
         if tls_listener {
             if let Some(lan) = self.lan.read().unwrap().as_ref() {
-                return p.mode == "private"
+                return p.private()
                     && lan.matches(host)
                     && matches!(peer,Some(IpAddr::V4(ip)) if ip.is_private());
             }
             return match p.mode.as_str() {
                 "direct" => true,
-                "private" => peer.is_some_and(|ip| match ip {
+                _ if p.private() => peer.is_some_and(|ip| match ip {
                     IpAddr::V4(v) => v.is_private() || v.is_loopback(),
                     IpAddr::V6(v) => v.is_unique_local() || v.is_loopback(),
                 }),
@@ -226,9 +366,7 @@ impl Access {
         let local = self.local_port.is_some_and(|port| {
             host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
         });
-        local
-            || (!host.is_empty() && (host == p.pending || host == p.domain))
-            || p.mode == "direct" && self.origin_unlocked(host)
+        local || p.accepts(host) || p.mode == "direct" && self.origin_unlocked(host)
     }
     fn origin_unlocked(&self, host: &str) -> bool {
         self.primary
@@ -247,107 +385,133 @@ impl Access {
         let mut p = self.current.read().unwrap().clone();
         if op == "access" {
             return Ok(
-                json!({"mode":p.mode,"domain":p.domain,"pending":p.pending,"local_port":self.local_port,
-                "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan_info(),
-                    "can_lan":node.broker.enabled() && !self.tls && !self.primary.iter().any(|s|s.starts_with("https://")) && p.pending.is_empty() && matches!(p.mode.as_str(),"local"|"private")}),
+                json!({"mode":p.mode,"domain":p.domain,"domains":p.domains(),"redirect_aliases":p.redirect_aliases,
+                    "private":p.private(),"pending":p.pending,"local_port":self.local_port,
+                    "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan_info(),
+                    "can_lan":node.broker.enabled() && !self.tls && !self.primary.iter().any(|s|s.starts_with("https://")) && p.pending.is_empty() && matches!(p.mode.as_str(),"local"|"private"|"domain")}),
             );
         }
-        let mut handoff = None;
-        let mut manual = false;
-        if op == "access-stage" {
-            let name = hostname(text(data, "domain")?)?.to_string();
-            ensure!(name != p.domain, "Этот домен уже используется");
-            ensure!(self.local_port.is_some(), "Нужен локальный вход для прокси");
-            p.pending = name.clone();
-            let reply = node
-                .broker
-                .run(Task::PanelDomain {
-                    active: p.domain.clone(),
-                    pending: name.clone(),
-                })
-                .await?;
-            manual = reply["external"] == true;
-            handoff = Some(
-                auth.create_handoff(grant, &format!("https://{name}"))
-                    .await?,
-            );
-        } else if op == "access-confirm" {
-            ensure!(
-                !p.pending.is_empty() && grant.origin == format!("https://{}", p.pending),
-                "Сначала войдите на новом домене"
-            );
-            let status = auth.status(&grant.origin).await?;
-            ensure!(
-                status["has_key"] == true || status["password"] == true,
-                "Добавьте ключ доступа для нового домена"
-            );
-            p.domain = std::mem::take(&mut p.pending);
-            p.mode = "domain".into();
-            node.broker
-                .run(Task::PanelDomain {
-                    active: p.domain.clone(),
-                    pending: String::new(),
-                })
-                .await?;
-        } else if op == "access-mode" {
-            let mode = field(data, "mode");
-            match mode {
-                "local" => ensure!(self.local_port.is_some(), "Локальный вход отключён"),
-                "private" => ensure!(
-                    self.tls || self.lan.read().unwrap().is_some(),
-                    "Для частного адреса требуется настроенный TLS"
-                ),
-                "direct" => ensure!(
-                    self.primary.iter().any(|v| v.starts_with("https://")),
-                    "Внешний HTTPS не настроен"
-                ),
-                "cancel" => (),
-                _ => bail!("Неизвестный режим"),
-            }
-            if mode != "cancel" {
-                if mode == "local" || mode == "private" {
-                    ensure!(
-                        grant.origin.starts_with("http://localhost:")
-                            || grant.origin.starts_with("http://127.0.0.1:"),
-                        "Подтвердите переключение в локальном сеансе через SSH"
-                    );
-                }
-                p.mode = mode.into();
-                p.domain.clear();
-            }
-            p.pending.clear();
-            if node.broker.enabled() {
-                node.broker
-                    .run(Task::PanelDomain {
-                        active: p.domain.clone(),
-                        pending: String::new(),
-                    })
-                    .await?;
-            }
-        } else {
-            bail!("Неизвестное действие")
-        }
-        node.db.save("access", &p).await?;
-        *self.current.write().unwrap() = p.clone();
-        crate::trace::Trace::reason(match op {
+        let previous = p.routes();
+        let reason = match op {
             "access-stage" => {
+                let name = hostname(text(data, "domain")?)?;
+                ensure!(self.local_port.is_some(), "Нужен локальный вход для прокси");
+                ensure!(
+                    name != p.domain && !p.aliases.iter().any(|s| s == name),
+                    "Этот домен уже используется"
+                );
+                ensure!(
+                    p.pending.is_empty() || p.pending == name,
+                    "Сначала подтвердите или отмените добавление другого домена"
+                );
+                ensure!(
+                    p.domains().len() < 16,
+                    "Можно подключить до 16 доменов панели"
+                );
+                p.pending = name.into();
                 "Владелец запросил новый адрес панели. До проверки работает прежний адрес"
             }
-            "access-confirm" => "Владелец подтвердил вход на новом домене",
-            _ => match field(data, "mode") {
-                "cancel" => "Владелец отменил смену адреса панели",
-                "local" => "Владелец оставил локальный вход через SSH",
-                "private" => "Владелец ограничил доступ частной сетью",
-                _ => "Владелец разрешил прямой вход по HTTPS",
-            },
-        });
-        node.db
-            .audit("security", "Изменены настройки входа в панель")
-            .await?;
-        if handoff.is_none() {
-            auth.restrict_sessions(&grant.origin).await
+            "access-confirm" => {
+                ensure!(
+                    !p.pending.is_empty() && grant.origin == format!("https://{}", p.pending),
+                    "Сначала войдите на новом домене"
+                );
+                let status = auth.status(&grant.origin).await?;
+                ensure!(
+                    status["has_key"] == true || status["password"] == true,
+                    "Добавьте ключ доступа для нового домена"
+                );
+                p.confirm();
+                "Владелец подтвердил вход на новом домене"
+            }
+            "access-domain" => p.edit(data, &grant.origin)?,
+            "access-mode" => {
+                let mode = field(data, "mode");
+                match mode {
+                    "local" => ensure!(self.local_port.is_some(), "Локальный вход отключён"),
+                    "private" => ensure!(
+                        self.tls || self.lan.read().unwrap().is_some(),
+                        "Для частного адреса требуется настроенный TLS"
+                    ),
+                    "direct" => ensure!(
+                        self.primary.iter().any(|v| v.starts_with("https://")),
+                        "Внешний HTTPS не настроен"
+                    ),
+                    "cancel" => ensure!(!p.pending.is_empty(), "Нет домена для подтверждения"),
+                    _ => bail!("Неизвестный режим"),
+                }
+                if mode != "cancel" {
+                    if mode == "local" || mode == "private" {
+                        ensure!(
+                            grant.origin.starts_with("http://localhost:")
+                                || grant.origin.starts_with("http://127.0.0.1:"),
+                            "Подтвердите переключение в локальном сеансе через SSH"
+                        );
+                    }
+                    p = Policy {
+                        mode: mode.into(),
+                        ..Policy::default()
+                    };
+                }
+                p.pending.clear();
+                match mode {
+                    "cancel" => "Владелец отменил добавление домена",
+                    "local" => "Владелец оставил локальный вход через SSH",
+                    "private" => "Владелец ограничил доступ частной сетью",
+                    _ => "Владелец разрешил прямой вход по HTTPS",
+                }
+            }
+            _ => bail!("Неизвестное действие"),
+        };
+        let managed = node.broker.enabled();
+        ensure!(
+            managed || op == "access-mode",
+            "Установите локальный исполнитель Arivo для этой операции"
+        );
+        let manual = managed && node.broker.run(p.routes()).await?["external"] == true;
+        let result = async {
+            let code = if op == "access-stage" {
+                Some(
+                    auth.create_handoff(grant, &format!("https://{}", p.pending))
+                        .await?,
+                )
+            } else {
+                None
+            };
+            node.db.save("access", &p).await?;
+            Ok::<_, anyhow::Error>(code)
         }
-        Ok(json!({"code":handoff,"domain":p.pending,"external":manual,"port":self.local_port}))
+        .await;
+        let handoff = match result {
+            Ok(code) => code,
+            Err(error) => {
+                if managed {
+                    node.broker.run(previous).await?;
+                }
+                return Err(error);
+            }
+        };
+        *self.current.write().unwrap() = p.clone();
+        if handoff.is_none() {
+            auth.restrict_sessions(|origin| self.active_origin(origin))
+                .await;
+        }
+        crate::trace::Trace::reason(reason);
+        let name = if op == "access-confirm" {
+            grant.origin.strip_prefix("https://").unwrap_or_default()
+        } else {
+            field(data, "domain")
+        };
+        let message = if name.is_empty() || hostname(name).is_err() {
+            "Изменены настройки входа в панель".to_owned()
+        } else {
+            format!("Домен панели · {name}")
+        };
+        node.db.audit("security", message).await?;
+        Ok(
+            json!({"code":handoff,"domain":p.pending,"external":manual,"port":self.local_port,
+            "redirect":if op=="access-confirm" && p.redirect_aliases {Some(p.domain)} else {None}}),
+        )
     }
 }
 

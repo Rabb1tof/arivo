@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendSample, timeline, closestSample } from '../web/history.js';
+import { appendSample, timeline, closestSample, restoreSamples } from '../web/history.js';
 
 test('a late sample cannot replace a newer reading or duplicate its timestamp', () => {
   const values = [];
@@ -68,4 +68,55 @@ test('the chart probe follows elapsed time across mixed resolutions and clamps b
   assert.equal(closestSample(positions, 0.97), 2);
   assert.equal(closestSample(positions, 1.3), 3);
   assert.equal(closestSample([1], 0.2), 0);
+});
+test('reconnect fills only measured points, keeps newer pushes, and preserves a real outage', () => {
+  const points = [
+    { ts: 100, cpu: 1 },
+    { ts: 150, cpu: 3 },
+    { ts: 152, cpu: 4 },
+  ];
+  restoreSamples(
+    points,
+    100,
+    150,
+    [
+      { ts: 1 },
+      { ts: 100, cpu: 5 },
+      { ts: 120, cpu: 2 },
+      { ts: 110, cpu: 2 },
+      { ts: 150, cpu: 9 },
+      { ts: 151, cpu: 8 },
+    ],
+    3600,
+  );
+  assert.deepEqual(
+    points.map((p) => p.ts),
+    [100, 110, 120, 150, 152],
+  );
+  assert.equal(points.at(-2).cpu, 3);
+  assert.equal(points.at(-1).cpu, 4);
+  assert.deepEqual(
+    timeline(points).points.filter((p) => p.gap),
+    [{ ts: 135, from: 120, to: 150, gap: true }],
+  );
+  restoreSamples(points, 120, 150, [{ ts: 130 }, { ts: 140 }], 3600);
+  assert.ok(!timeline(points).points.some((p) => p.gap));
+});
+test('backfill never mixes readings from the same minute or interpolates missing minutes', () => {
+  const points = [
+    { ts: 70, step: 60 },
+    { ts: 255, step: 60 },
+  ];
+  restoreSamples(
+    points,
+    70,
+    255,
+    [60, 120, 240].map((ts) => ({ ts, step: 60 })),
+    21600,
+  );
+  assert.deepEqual(
+    points.map((p) => p.ts),
+    [70, 120, 255],
+  );
+  assert.equal(timeline(points).points.filter((p) => p.gap).length, 1);
 });

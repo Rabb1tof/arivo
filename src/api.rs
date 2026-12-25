@@ -426,7 +426,7 @@ async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result
                 .change_lan(&s.node, &s.auth, grant, &data, routes(s.clone()))
                 .await
         }
-        "access" | "access-stage" | "access-confirm" | "access-mode" => {
+        "access" | "access-stage" | "access-confirm" | "access-mode" | "access-domain" => {
             s.access
                 .change(&s.node, &s.auth, grant, action, &data)
                 .await

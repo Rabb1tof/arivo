@@ -140,3 +140,57 @@ async fn lan_checks_listener_private_peer_exact_host_and_local_recovery() -> Res
     assert!(!access.permits(ip, true, peer));
     Ok(())
 }
+#[test]
+fn legacy_domain_does_not_open_ip_and_confirm_adds_without_replacing_other_names() -> Result<()> {
+    let mut p: Policy = serde_json::from_value(
+        json!({"mode":"domain","domain":"one.example.org","pending":"two.example.org"}),
+    )?;
+    assert!(!p.private());
+    assert!(p.accepts("one.example.org") && p.accepts("two.example.org"));
+    p.confirm();
+    assert!(!p.private());
+    assert_eq!(p.domains(), vec!["one.example.org", "two.example.org"]);
+    assert!(!p.accepts("other.example.org"));
+    assert!(
+        p.edit(
+            &json!({"action":"remove","domain":"one.example.org"}),
+            "https://two.example.org"
+        )
+        .is_err()
+    );
+    assert!(
+        p.edit(
+            &json!({"action":"remove","domain":"two.example.org"}),
+            "https://two.example.org"
+        )
+        .is_err()
+    );
+    assert!(
+        p.edit(
+            &json!({"action":"primary","domain":"missing.example.org"}),
+            "https://one.example.org"
+        )
+        .is_err()
+    );
+    p.pending = "three.example.org".into();
+    assert!(
+        p.edit(
+            &json!({"action":"remove","domain":"two.example.org"}),
+            "https://one.example.org"
+        )
+        .is_err()
+    );
+    let mut private = Policy {
+        mode: "private".into(),
+        pending: "three.example.org".into(),
+        ..Default::default()
+    };
+    private.confirm();
+    assert!(private.private());
+    private.edit(
+        &json!({"action":"remove","domain":"three.example.org"}),
+        "http://localhost:8731",
+    )?;
+    assert!(private.domains().is_empty() && private.private());
+    Ok(())
+}

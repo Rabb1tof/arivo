@@ -65,7 +65,7 @@ pub fn hostname(name: &str) -> Result<&str> {
         name.len() <= 253
             && name.contains('.')
             && !name.ends_with('.')
-            && name.parse::<std::net::IpAddr>().is_err()
+            && matches!(url::Host::parse(name), Ok(url::Host::Domain(host)) if host == name)
             && name.split('.').all(|label| !label.is_empty()
                 && label.len() <= 63
                 && !label.starts_with('-')

@@ -224,7 +224,7 @@ export async function submitTask(operation, payload, targetConfig) {
     const result = await request(path(node, operation), { ...payload, request_id: id });
     const message =
       operation === 'bind-domains'
-        ? result.publish
+        ? payload.publish && result.publish
           ? 'Сохранён порт ' +
             result.publish +
             (result.runtime?.running ? '' : ' · откроется после запуска')

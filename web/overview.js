@@ -126,7 +126,7 @@ export async function overview(signal) {
       renderCharts(points);
     },
     update(next) {
-      addPoint(points, next);
+      addPoint(points, next, signal);
       projectNumbers(projects, next);
       const active = document.activeElement;
       if (

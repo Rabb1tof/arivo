@@ -38,7 +38,7 @@ const visuals = {
 const topics = { urgent: 'Срочные', load: 'Нагрузка', deploy: 'Деплой', summary: 'Сводка' };
 const channelHelp = {
   telegram:
-    'Укажите токен бота и ID вашего личного чата. Команды /status, /nodes, /projects, /cpu, /ram, /disk, /top, /traffic, /security, /alerts и /deploys доступны только для чтения.',
+    'Укажите токен бота и ID личного чата. Отправьте /start, чтобы открыть меню с кнопками. Команды доступны только для чтения. Бот обновляет одно сообщение, оповещения приходят отдельно.',
   discord: 'Подключите вебхук текстового канала Discord. Упоминания отключены.',
   mail: 'Письма отправляются через SMTP с TLS на порту 465 или STARTTLS на 587.',
   webhook: 'Укажите HTTPS-адрес. Arivo отправит JSON с полями source, ts и message.',

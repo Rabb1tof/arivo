@@ -1,7 +1,7 @@
 import { html, icon, number, bytes, stamp, segmented, paint, on } from './components.js';
-import { state, refresh, go } from './client.js';
+import { state, refresh, go, call } from './client.js';
 import { PlotProbe } from './plot.js';
-import { appendSample, timeline } from './history.js';
+import { appendSample, timeline, missingInterval, restoreSamples } from './history.js';
 
 const percent = (n) => (n == null ? '—' : number(n) + '%');
 const speed = (n) => (n == null ? '—' : number(n / 125000, 3) + ' Мбит/с');
@@ -115,7 +115,10 @@ export function detailChart(key, points) {
     </div>
     <div class="history-axis">
       ${points.length ? [points[0], points.at(-1)].map((p) => html`<span>${stamp(p.ts)}</span>`) : ''}
-    </div>`;
+    </div>
+    <small class="history-gap" hidden
+      >На выделенных участках нет измерений. Наведите курсор, чтобы увидеть время перерыва.</small
+    >`;
 }
 function pathFor(values, positions, width, height, min, max) {
   let d = '',
@@ -153,9 +156,13 @@ export function draw(svg, samples, key, mini = false) {
       ? Math.max(0, lowest - (highest - lowest) * 0.16 - highest * 0.001)
       : 0;
   const max = Math.max(min + 1, highest + (highest - min) * 0.12);
+  const gaps = mini ? [] : points.flatMap((p, i) => (p.gap ? [i] : []));
+  const note = svg.closest('.history-plot')?.parentElement.querySelector('.history-gap');
+  if (note) note.hidden = !gaps.length;
   paint(
     svg,
-    html`${!mini ? [0.25, 0.5, 0.75, 1].map((r) => html`<path d="M0 ${r * height}h${width}" stroke="var(--line)" stroke-dasharray="4 4" />`) : ''}
+    html`${gaps.map((i) => html`<rect class="history-pause" x="${width * positions[i - 1]}" width="${width * (positions[i + 1] - positions[i - 1])}" y="0" height="${height}" fill="var(--muted)" opacity=".09" />`)}
+    ${!mini ? [0.25, 0.5, 0.75, 1].map((r) => html`<path d="M0 ${r * height}h${width}" stroke="var(--line)" stroke-dasharray="4 4" />`) : ''}
     ${lines.map(({ values, color }, i) => {
       const d = pathFor(values, positions, width, height, min, max);
       const gradient = `gradient-${key}-${mini ? 'mini' : 'chart'}-${i}`;
@@ -187,7 +194,13 @@ export function draw(svg, samples, key, mini = false) {
     min,
     max,
     positions,
-    stamp: (i) => (points[i].gap ? 'Нет данных' : stamp(points[i].ts, state.range > 3600)),
+    stamp: (i) =>
+      points[i].gap
+        ? 'Нет измерений · ' +
+          stamp(points[i].from, state.range > 3600) +
+          ' — ' +
+          stamp(points[i].to, state.range > 3600)
+        : stamp(points[i].ts, state.range > 3600),
   });
 }
 export function renderCharts(points, root = document) {
@@ -196,6 +209,21 @@ export function renderCharts(points, root = document) {
     .forEach((svg) => draw(svg, points, svg.dataset.plot, true));
   root.querySelectorAll('svg[data-detail]').forEach((svg) => draw(svg, points, svg.dataset.detail));
 }
-export function addPoint(points, p) {
-  appendSample(points, p, state.range);
+export function addPoint(points, p, signal, series = 'host') {
+  const { range } = state;
+  const previous = points.at(-1);
+  appendSample(points, p, range);
+  if (!signal || signal.aborted || !missingInterval(previous, points.at(-1))) return;
+  const span = range <= 3600 ? Math.min(range, Math.max(60, p.ts - previous.ts + 60)) : range;
+  call('history', { series, range: span }, signal)
+    .then((history) => {
+      if (signal.aborted) return;
+      restoreSamples(points, previous.ts, p.ts, history, range);
+    })
+    .catch(() => {
+      /* Keep the gap if no archived samples are available. */
+    })
+    .finally(() => {
+      if (!signal.aborted) renderCharts(points);
+    });
 }

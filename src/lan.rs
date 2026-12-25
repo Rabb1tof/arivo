@@ -252,7 +252,10 @@ const CONFIG: &str = "/etc/arivo/panel.env";
 fn config_text(original: &str, enabled: bool, host: Option<Ipv4Addr>) -> Result<String> {
     local_port(original)?;
     let mut updated = String::new();
-    for line in original.lines().filter(|s| !s.starts_with("ARIVO_LAN=")) {
+    for line in original
+        .lines()
+        .filter(|s| !s.starts_with("ARIVO_LAN=") && !s.starts_with("ARIVO_LAN_WITH_DOMAINS="))
+    {
         updated.push_str(line);
         updated.push('\n');
     }
@@ -313,15 +316,12 @@ pub async fn configure(host: Option<Ipv4Addr>, off: bool, status: bool) -> Resul
     let port = local_port(&original)?;
     if !status {
         let _lock = crate::runtime::lock(Path::new("/var/lib/arivo-executor"))?;
-        let mut updated = String::new();
-        for line in original.lines().filter(|s| !s.starts_with("ARIVO_LAN=")) {
-            updated.push_str(line);
-            updated.push('\n');
-        }
+        let mut updated = config_text(&original, !off, host)?;
         if !off {
-            validate(host)?;
-            let option = host.map(|ip| ip.to_string()).unwrap_or("auto".into());
-            updated.push_str(&format!("ARIVO_LAN={option}\n"));
+            // Older versions kept ARIVO_LAN in panel.env even after an
+            // exclusive switch to a domain. Only an explicit CLI request
+            // can re-enable that listener on an existing domain installation.
+            updated.push_str("ARIVO_LAN_WITH_DOMAINS=1\n");
         }
         if updated != original {
             write_atomic(config, &updated, 0o600)?;

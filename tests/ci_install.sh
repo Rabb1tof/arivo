@@ -122,5 +122,11 @@ echo 'ok  interactive_curl_offers_localhost_only_or_private_https'
 # The minimal panel container runs the statically linked release binary.
 # The coverage executable uses the host's dynamic loader.
 if [[ "${ARIVO_CONTAINER_TEST:-}" == yes ]]; then
+    # Offline guests lose the cache when the previous installation is removed.
+    # Arivo verifies the archive against the pinned checksum before using it.
+    if [[ "${ARIVO_LAB_VM:-}" == yes && "$(hostname)" == arivo-lab-* && -f "$HOME/caddy.tar.gz" ]]; then
+        sudo install -d -m 0700 /var/lib/arivo-executor
+        sudo install -m 0600 "$HOME/caddy.tar.gz" /var/lib/arivo-executor/caddy.tar.gz
+    fi
     python3 -u tests/lab_panel_container.py "$channel/install.sh"
 fi

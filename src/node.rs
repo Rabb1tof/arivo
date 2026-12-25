@@ -151,6 +151,21 @@ impl Node {
         let node = self.clone();
         let action = action.to_owned();
         tokio::spawn(crate::trace::Trace::current().scope(async move {
+            // Only persist validated identifiers, never request bodies, passwords or Git URLs.
+            let target = match action.as_str() {
+                "domain-check" => crate::util::hostname(field(&data, "domain"))
+                    .ok()
+                    .map(str::to_owned),
+                "service-control" | "service-config" | "service-restart" | "bind-domains"
+                | "lifecycle" | "project-version" => {
+                    let id = field(&data, "id");
+                    (id.len() <= 150
+                        && id.split(':').count() <= 2
+                        && id.split(':').all(|part| crate::util::ident(part).is_ok()))
+                    .then(|| id.to_owned())
+                }
+                _ => None,
+            };
             let result = node.dispatch(&action, data).await;
             let record = match &result {
                 Ok(v) => json!({"ok":v}),
@@ -169,10 +184,18 @@ impl Node {
                             "detect" => "Определение способа запуска",
                             "cleanup-run" => "Очистка диска",
                             "bind-domains" => "Обновление адресов",
+                            "domain-check" => "Проверка HTTPS",
+                            "update" => "Обновление Arivo",
+                            "save-storage" => "Настройка истории метрик",
+                            "save-cleanup" => "Расписание очистки",
                             "save-rule" => "Правило автодеплоя",
                             _ => "Операция",
                         };
-                        let _ = node.db.audit("error", format!("{label} · Ошибка")).await;
+                        let message = target.map_or_else(
+                            || format!("{label} · Ошибка"),
+                            |id| format!("{label} · {id}"),
+                        );
+                        let _ = node.db.audit("error", message).await;
                     }
                     json!({"error":e.to_string()})
                 }
@@ -230,7 +253,18 @@ impl Node {
                     Ok(json!([]))
                 }
             }
-            "domain-check" => crate::routes::diagnose(text(&data, "domain")?).await,
+            "domain-check" => {
+                let domain = crate::util::hostname(text(&data, "domain")?)?;
+                if domain.ends_with(".test") {
+                    self.broker
+                        .run(crate::broker::Task::CheckLocalDomain {
+                            domain: domain.into(),
+                        })
+                        .await
+                } else {
+                    crate::routes::diagnose(domain).await
+                }
+            }
             "port-status" | "project-version" | "bind-domains" | "projects" | "preview"
             | "deploy" | "detect" | "lifecycle" | "git-rule" | "save-rule" => {
                 self.project_call(action, data).await

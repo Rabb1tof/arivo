@@ -12,6 +12,7 @@ from urllib import request, error
 from http_smoke import Panel
 from lab_deploy import COMPOSE, place
 from lab_domains import free_port, fetch_ip
+from lab_access import request as site_request
 from lab_services import require_guest, root, mutate
 
 
@@ -91,6 +92,13 @@ def run(script):
         return result
 
     running = pids()
+    names = ["hostapps.arivo.test", "alias.hostapps.arivo.test"]
+    bundle = mutate(panel, "bind-domains", id=bundle["id"], domains=names)
+    for host in names:
+        assert site_request(host, "/ready").strip() == b"ok"
+        assert mutate(panel, "domain-check", domain=host)["local"]
+    assert fetch_ip(bundle, "/ready") == "ok" and pids() == running
+    print("ok  docker_panel_checks_two_https_names_and_preserves_ip_listener")
     root("systemctl", "restart", "arivo.service")
     for _ in range(60):
         try:
@@ -112,6 +120,7 @@ def run(script):
     root("sh", str(script), "panel", "--docker", "--local")
     login()
     assert inspect() != initial and pids() == running
+    assert all(site_request(host, "/ready").strip() == b"ok" for host in names)
     print("ok  native_docker_roundtrip_keeps_credentials_workloads_and_routes")
     root("arivo", "uninstall", "--keep-apps", "--yes")
     assert pids() == running and fetch_ip(bundle, "/ready") == "ok"

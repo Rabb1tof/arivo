@@ -432,6 +432,28 @@ input.search:not([type='checkbox']) {
     gap: 10px;
   }
 }
+.panel-names {
+  border-top: 1px solid var(--rule);
+  padding-top: 18px;
+}
+.panel-names > .col,
+.panel-names > small {
+  margin-top: 12px;
+}
+.panel-names .list-row {
+  flex-wrap: wrap;
+}
+.panel-names .list-row .grow {
+  display: grid;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.panel-names .grow a {
+  justify-self: start;
+}
+.panel-names .row {
+  flex-wrap: nowrap;
+}
 .network-info {
   border-block: 1px solid var(--line);
   padding-block: 16px;

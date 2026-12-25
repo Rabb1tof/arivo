@@ -54,6 +54,94 @@ async function run() {
     await confirm();
     assert.deepEqual(api.commands('panel/access-mode'), [{ mode: 'cancel' }]);
     console.log('ok  browser_contract_confirm_handoff_then_cancel_pending_domain');
+    await by('#toast.show').waitFor({ state: 'hidden' });
+    await shot('panel-names');
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.setViewportSize({ width: 1380, height: 910 });
+    await act('panel-primary', 'other.arivo.test').click();
+    await confirm();
+    assert.equal(api.commands('panel/access-domain').at(-1).action, 'primary');
+    await act('panel-primary', 'panel.arivo.test').click();
+    await confirm();
+    await by('[name=redirect_panel]').click();
+    await confirm();
+    await by('[name=redirect_panel]:checked').waitFor();
+    assert.equal(api.commands('panel/access-domain').at(-1).enabled, true);
+    await by('[name=redirect_panel]').click();
+    await confirm();
+    await act('panel-unlink', 'other.arivo.test').click();
+    await confirm();
+    await act('panel-unlink', 'other.arivo.test').waitFor({ state: 'detached' });
+    assert.equal(api.commands('panel/access-domain').at(-1).action, 'remove');
+    assert.equal(await by('.panel-names a').count(), 1);
+    console.log('ok  panel_domains_promote_redirect_and_detach_only_an_alias');
+    await nav('overview');
+    const shortcut = by('#home-projects tr[data-id="site:prod"] .icon.service-link');
+    for (const width of [1380, 2269]) {
+      await page.setViewportSize({ width, height: width === 2269 ? 1208 : 910 });
+      const box = await shortcut.boundingBox();
+      const svg = await shortcut.locator('svg').boundingBox();
+      assert.equal(box.width, 38);
+      assert.equal(box.height, 38);
+      const offsets = [
+        svg.x + svg.width / 2 - box.x - box.width / 2,
+        svg.y + svg.height / 2 - box.y - box.height / 2,
+      ];
+      assert.ok(
+        offsets.every((n) => Math.abs(n) < 0.6),
+        'service shortcut center offset ' + offsets,
+      );
+      assert.equal(await shortcut.getAttribute('href'), 'https://app.example.test');
+      if (width === 2269) await shot('overview-shortcut');
+    }
+    await page.setViewportSize({ width: 1380, height: 910 });
+    console.log('ok  overview_open_service_icon_centered_at_desktop_and_wide_width');
+    const longDomain = 'www.' + 'service-'.repeat(6) + 'abc.example.test';
+    api.useLongDomain(longDomain);
+    await nav('projects');
+    await nav('overview');
+    assert.equal(await shortcut.getAttribute('href'), 'https://' + longDomain);
+    assert.ok(
+      await shortcut.evaluate((b) => {
+        const rect = b.getBoundingClientRect();
+        const cell = b.closest('td').getBoundingClientRect();
+        return rect.width === 38 && rect.right <= cell.right && rect.left >= cell.left;
+      }),
+    );
+    api.useLongDomain(undefined);
+    for (const fail of [false, true]) {
+      await nav('projects');
+      await nav('overview');
+      await shortcut.waitFor();
+      api.chartGap(fail);
+      const fetch = page.waitForResponse(
+        (r) => r.url().endsWith('/history') && r.request().postDataJSON().series === 'host',
+      );
+      await act('inspect', 'cpu').click();
+      await page.waitForURL(/#monitor$/);
+      await ready();
+      const response = await fetch;
+      assert.equal(response.status(), fail ? 503 : 200);
+      await page.mouse.move(8, 8);
+      const pause = by('#detail .history-gap');
+      await pause.waitFor({ state: 'visible' });
+      await page.waitForFunction(
+        (missing) => {
+          const curve =
+            document.querySelector('#detail path[vector-effect]')?.getAttribute('d') || '';
+          return (
+            document.querySelectorAll('#detail .history-pause').length === missing &&
+            (missing === 2 || (curve.match(/C/g) || []).length >= 5)
+          );
+        },
+        fail ? 2 : 1,
+      );
+      assert.equal(await by('#detail .history-pause').count(), fail ? 2 : 1);
+      if (!fail) await shot('measured-gap');
+    }
+    console.log('ok  browser_recovers_missing_pushes_and_keeps_real_gaps_visible');
+    await nav('settings');
 
     await by('[data-change=word]').uncheck();
     await by('body.noCaption').waitFor();
@@ -271,6 +359,10 @@ async function run() {
     assert.equal(await open.getAttribute('href'), 'https://app.example.test');
     assert.equal(await open.getAttribute('target'), '_blank');
     assert.equal(await open.getAttribute('rel'), 'noopener noreferrer');
+    await act('instance-domains', 'site:prod').click();
+    assert.equal(await field('host').inputValue(), 'app.example.test');
+    assert.equal(await field('alias').inputValue(), 'keep.example.test');
+    await dismiss();
     await by('[data-change=switch-instance]').click();
     await menu.locator('[role=option]').filter({ hasText: 'dev' }).click();
     await act('publish-port', 'site:dev').waitFor();
@@ -314,10 +406,38 @@ async function run() {
     await submit();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     assert.deepEqual(api.commands('bind-domains')[0].domains, [
-      'keep.example.test',
       'shop.example.test',
+      'keep.example.test',
     ]);
     console.log('ok  browser_contract_switch_instance_and_source_preserve_sibling_domain');
+    await act('bind').click();
+    await field('id').selectOption('site:dev');
+    await field('host').fill('Example.test');
+    await act('add-name').click();
+    await field('alias').fill('example.TEST');
+    await submit();
+    await by('dialog [role=alert]').filter({ hasText: 'дважды' }).waitFor();
+    assert.equal(api.commands('bind-domains').length, 1);
+    await field('alias').fill('www.EXAMPLE.test');
+    await act('primary-name').click();
+    await act('add-name').click();
+    await field('alias').last().fill('drop.test');
+    await by('dialog [data-action=drop-name]').last().click();
+    assert.equal(await field('host').inputValue(), 'www.example.test');
+    await field('redirect_aliases').check();
+    assert.equal(await by('dialog [role=alert]').textContent(), '');
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await by('dialog[open]').evaluate((d) => d.scrollWidth <= d.clientWidth + 1));
+    await shot('application-names-mobile');
+    await page.setViewportSize({ width: 1380, height: 910 });
+    await shot('application-names');
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    const savedNames = api.commands('bind-domains').at(-1);
+    assert.deepEqual(savedNames.domains, ['www.example.test', 'example.test']);
+    assert.equal(savedNames.redirect_aliases, true);
+    assert.equal(savedNames.id, 'site:dev');
+    console.log('ok  browser_edit_multiple_domains_reorder_and_reject_duplicates');
 
     await nav('services');
     await act('sync-services').click();

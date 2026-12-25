@@ -32,6 +32,7 @@ import {
   toast,
 } from './components.js';
 import { state, call, mutate, go, refresh } from './client.js';
+import { domainEditor, domainValues } from './domains.js';
 import { methods, header } from './projects.js';
 import { submitDeployment, submitTask, deploying } from './deployments.js';
 import { suggestedPort, publicationHint, checkPort, validatePort } from './publication.js';
@@ -52,19 +53,16 @@ function sourceKey(f) {
 }
 function payloadFor(f, config) {
   const remove = removedKeys(f);
+  // Older agents reject unknown fields on preview and deployment.
+  const { redirect_aliases, ...base } = config;
   return {
-    config,
+    config: redirect_aliases ? config : base,
     edit: f.existing,
     merge_env: f.existing,
     ...(remove.length ? { remove_env: remove } : {}),
   };
 }
 
-const split = (v) =>
-  v
-    .split(',')
-    .map((d) => d.trim().toLowerCase())
-    .filter(Boolean);
 const numberField = (fieldName, label, value, min, max, step = 1) =>
   field(fieldName, label, value || '', { type: 'number', min, max, step, placeholder: 'Не задан' });
 function model(f) {
@@ -92,12 +90,12 @@ function model(f) {
     memory: Number(data.memory),
     cpu: Number(data.cpu),
     restart: data.restart,
-    domains: split(data.domains),
+    ...domainValues(f),
     health: data.health.trim(),
   };
 }
 function settingsOnly(config) {
-  const { publish, domains, ...settings } = config;
+  const { publish, domains, redirect_aliases, ...settings } = config;
   return JSON.stringify(settings);
 }
 function addressesOnly(f, config) {
@@ -107,6 +105,7 @@ function addressesOnly(f, config) {
     !removedKeys(f).length &&
     settingsOnly(f.initial) === settingsOnly(config) &&
     (config.publish !== f.initial.publish ||
+      config.redirect_aliases !== f.initial.redirect_aliases ||
       JSON.stringify(f.initial.domains) !== JSON.stringify(config.domains))
   );
 }
@@ -224,7 +223,7 @@ function sync(f) {
   const host = proposal(f);
   paint(
     '#domain-hint',
-    host && f.elements.domains.value !== host
+    host && !f.elements.domains.value.trim()
       ? html`<button type="button" class="suggest" data-action="use-host" data-id="${host}">
           ${icon('plus', 15)}${host}
         </button>`
@@ -417,7 +416,7 @@ export async function editor(signal) {
       </div>
       <div id="other-domain-slot">
         <div id="domain-fields">
-          ${field('domains', 'Домены через запятую', fork ? '' : p.domains.join(', '), { placeholder: 'Без домена' })}
+          ${domainEditor('domains', fork ? [] : p.domains, !fork && p.redirect_aliases)}
           <div id="domain-hint"></div>
           ${numberField('port', 'Порт', fork && p.method === 'systemd' ? '' : p.port, 1, 65535)}
           ${toggle('expose', 'Открыть доступ по IP и порту', edit && !!p.publish)}
@@ -669,6 +668,8 @@ onForm('deploy', async (data, f) => {
       note.textContent = 'Сохраняем адреса без пересборки приложения…';
       submit.textContent = 'Сохраняем…';
       const changes = { id: f.projectId };
+      if (draft.redirect_aliases !== f.initial.redirect_aliases)
+        changes.redirect_aliases = draft.redirect_aliases;
       if (draft.publish !== f.initial.publish) changes.publish = draft.publish;
       if (JSON.stringify(draft.domains) !== JSON.stringify(f.initial.domains))
         changes.domains = draft.domains;

@@ -514,16 +514,20 @@ impl Batch {
             }
         }
     }
-    async fn save_all(db: &Store, batches: Vec<Self>) -> Result<()> {
+    async fn save_all(
+        db: &Store,
+        batches: Vec<impl std::borrow::Borrow<Self> + Send + 'static>,
+    ) -> Result<()> {
         db.run(move|c|{
             let tx=c.transaction()?;
-            for batch in batches{
+            for item in batches{
+                let batch=item.borrow();
                 let ts=batch.ts;
-                let points=batch.values.into_iter().map(|(key,b)|(
+                let points=batch.values.iter().map(|(key,b)|(
                     key,b.cpu.mean(),b.ram.mean().map(|n|n as i64),b.disk.mean().map(|n|n as i64),
                     b.rx.count(),b.tx.count(),b.rd.count(),b.wr.count(),b.cpu.max,b.ram.max.map(|n|n as i64),b.duration
                 ));
-                let traffic=batch.traffic;
+                let traffic=&batch.traffic;
                 let mut stmt=tx.prepare_cached("INSERT INTO samples VALUES(60,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(resolution,ts,series) DO UPDATE SET
                  cpu=coalesce((cpu*elapsed+excluded.cpu*excluded.elapsed)/(elapsed+excluded.elapsed),excluded.cpu,cpu),
@@ -539,7 +543,7 @@ impl Batch {
                 }
                 let mut net=tx.prepare_cached("INSERT INTO daily VALUES(?1,?2,?3,?4)
                     ON CONFLICT(day,iface) DO UPDATE SET received=received+excluded.received,sent=sent+excluded.sent")?;
-                for (iface,(received,sent)) in traffic{net.execute(params![ts/86400*86400,iface,i64::try_from(received)?,i64::try_from(sent)?])?;}
+                for (iface,(received,sent)) in traffic{net.execute(params![ts/86400*86400,iface,i64::try_from(*received)?,i64::try_from(*sent)?])?;}
             }
             tx.commit()?;Ok(())
         }).await
@@ -585,6 +589,7 @@ pub struct Metrics {
     live_services: watch::Sender<()>,
     pub inventory_version: Arc<AtomicU64>,
     recent: Arc<RwLock<VecDeque<Point>>>,
+    pending: Arc<RwLock<Vec<Arc<Batch>>>>,
     db: Store,
 }
 impl Metrics {
@@ -596,6 +601,7 @@ impl Metrics {
             live_services: watch::channel(()).0,
             inventory_version: Default::default(),
             recent: Default::default(),
+            pending: Default::default(),
             db,
         }
     }
@@ -609,6 +615,12 @@ impl Metrics {
         }
         (rx, interest)
     }
+    async fn flush(&self) -> Result<()> {
+        let mut pending = self.pending.write().await;
+        Batch::save_all(&self.db, pending.clone()).await?;
+        pending.clear();
+        Ok(())
+    }
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut host = info();
         let mut devices = system_disks();
@@ -617,7 +629,6 @@ impl Metrics {
             ..Default::default()
         };
         let mut previous: Option<Raw> = None;
-        let mut queued = Vec::with_capacity(5);
         let mut last_hour = 0;
         let mut first = true;
         loop {
@@ -640,7 +651,12 @@ impl Metrics {
                     let minute = s.ts / 60 * 60;
                     if batch.ts != minute {
                         if !batch.values.is_empty() {
-                            queued.push(batch)
+                            let mut queued = self.pending.write().await;
+                            // A permanently unavailable disk cannot grow the buffer indefinitely.
+                            if queued.len() >= 10 {
+                                queued.remove(0);
+                            }
+                            queued.push(Arc::new(batch));
                         }
                         batch = Batch {
                             ts: minute,
@@ -653,10 +669,10 @@ impl Metrics {
                             .unwrap_or_default()
                             .unwrap_or(1)
                             .clamp(1, 5);
-                        if !queued.is_empty()
-                            && (queued.len() >= interval as usize || last_hour != minute / 3600)
-                            && let Err(e) =
-                                Batch::save_all(&self.db, std::mem::take(&mut queued)).await
+                        let waiting = self.pending.read().await.len();
+                        if waiting > 0
+                            && (waiting >= interval as usize || last_hour != minute / 3600)
+                            && let Err(e) = self.flush().await
                         {
                             eprintln!("metrics flush: {e}");
                             let _ = self
@@ -707,8 +723,8 @@ impl Metrics {
                 _=self.wake.notified()=>{tokio::time::sleep(std::time::Duration::from_millis(350)).await;},
             }
         }
-        queued.push(batch);
-        if let Err(e) = Batch::save_all(&self.db, queued).await {
+        self.pending.write().await.push(Arc::new(batch));
+        if let Err(e) = self.flush().await {
             eprintln!("last flush: {e}")
         }
     }
@@ -738,12 +754,46 @@ impl Metrics {
         } else {
             (60, 60)
         };
+        // Keep the read lock until SQLite returns: a concurrent flush must
+        // never cause a missing minute or count the same completed batch twice.
+        let queued = self.pending.read().await;
+        let pending = queued
+            .iter()
+            .filter(|b| step == 60 && b.ts >= start && b.ts < end)
+            .filter_map(|b| {
+                b.values.get(&id).map(|v| {
+                    json!([
+                        b.ts,
+                        v.cpu.mean(),
+                        v.ram.mean().map(|n| n as i64),
+                        v.disk.mean().map(|n| n as i64),
+                        v.rx.count(),
+                        v.tx.count(),
+                        v.rd.count(),
+                        v.wr.count(),
+                        v.cpu.max,
+                        v.ram.max.map(|n| n as i64),
+                        v.duration
+                    ])
+                })
+            })
+            .collect::<Vec<_>>();
         let mut history=self.db.run(move|c|{
-            let mut s=c.prepare_cached("SELECT (ts/?1)*?1,avg(cpu),avg(ram),avg(disk),
+            let mut s=c.prepare_cached("WITH measured AS (
+              SELECT ts,cpu,ram,disk,rx,tx,rd,wr,cpu_max,ram_max,elapsed FROM samples
+                WHERE series=?2 AND resolution=?3 AND ts>=?4 AND ts<?5
+              UNION ALL
+              SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5,value->>6,value->>7,
+                     value->>8,value->>9,value->>10 FROM json_each(?6)
+            )
+            SELECT (ts/?1)*?1,
+                sum(cpu*elapsed)/sum(elapsed) FILTER (WHERE cpu IS NOT NULL),
+                sum(ram*elapsed)/sum(elapsed) FILTER (WHERE ram IS NOT NULL),
+                sum(disk*elapsed)/sum(elapsed) FILTER (WHERE disk IS NOT NULL),
                 sum(rx)/sum(elapsed),sum(tx)/sum(elapsed),sum(rd)/sum(elapsed),sum(wr)/sum(elapsed),
-                max(cpu_max),max(ram_max) FROM samples WHERE series=?2 AND resolution=?3 AND ts>=?4 AND ts<?5
+                max(cpu_max),max(ram_max) FROM measured
                 GROUP BY (ts/?1) ORDER BY 1 LIMIT 2160")?;
-            let points=s.query_map(params![bucket,id,step,start,end],|r|{
+            let points=s.query_map(params![bucket,id,step,start,end,serde_json::to_string(&pending)?],|r|{
                 let integer=|i:usize|r.get::<_,Option<f64>>(i).map(|v|v.map(|n|n.round() as u64));
                 Ok(Point {
                     ts:r.get(0)?,
@@ -758,6 +808,7 @@ impl Metrics {
             })?;
             Ok(points.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await?;
+        drop(queued);
         history.extend(live);
         Ok(history)
     }
@@ -841,6 +892,92 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pending_minutes_are_visible_before_flush_and_not_duplicated_afterwards() -> Result<()>
+    {
+        let d = tempfile::tempdir()?;
+        let m = Metrics::new(Store::open(&d.path().join("db"))?);
+        let minute = now() / 60 * 60;
+        for i in (1..=5).rev() {
+            let mut batch = Batch {
+                ts: minute - i * 60,
+                ..Default::default()
+            };
+            for key in ["host", "docker:app"] {
+                batch.values.entry(key.to_string()).or_default().push(
+                    &Usage {
+                        cpu: Some(i as f64),
+                        ram: Some(1024),
+                        rx: Some(300),
+                        ..Default::default()
+                    },
+                    60.,
+                );
+            }
+            if i == 5 {
+                Batch::save_all(&m.db, vec![batch]).await?;
+            } else {
+                m.pending.write().await.push(Arc::new(batch));
+            }
+        }
+        let before = m.history("docker:app", 3600).await?;
+        let long = m.history("host", 604800).await?;
+        assert_eq!(before.len(), 5);
+        assert!(before.windows(2).all(|p| p[1].ts - p[0].ts == 60));
+        assert!(
+            before
+                .iter()
+                .all(|p| p.usage.rx == Some(300) && p.usage.tx.is_none())
+        );
+        assert!(m.history("docker:other", 3600).await?.is_empty());
+        assert_eq!(m.history("host", 21600).await?.len(), 5);
+        assert!(long.iter().all(|p| p.step == 600));
+        m.recent.write().await.push_back(Point {
+            ts: minute + 1,
+            step: 10,
+            usage: Usage::default(),
+            cpu_max: None,
+            ram_max: None,
+        });
+        assert_eq!(m.history("host", 3600).await?.len(), 6);
+        m.flush().await?;
+        assert_eq!(json!(m.history("docker:app", 3600).await?), json!(before));
+        assert_eq!(json!(m.history("host", 604800).await?), json!(long));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn failed_flush_retains_completed_measurements_for_retry() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let m = Metrics::new(Store::open(&d.path().join("db"))?);
+        let mut b = Batch {
+            ts: now() / 60 * 60 - 60,
+            ..Default::default()
+        };
+        b.values.entry("host".into()).or_default().push(
+            &Usage {
+                cpu: Some(10.),
+                ..Default::default()
+            },
+            5.,
+        );
+        m.pending.write().await.push(Arc::new(b));
+        m.db.run(|c| {
+            c.execute_batch("PRAGMA query_only=ON")?;
+            Ok(())
+        })
+        .await?;
+        assert!(m.flush().await.is_err());
+        assert_eq!(m.history("host", 3600).await?[0].usage.cpu, Some(10.));
+        m.db.run(|c| {
+            c.execute_batch("PRAGMA query_only=OFF")?;
+            Ok(())
+        })
+        .await?;
+        m.flush().await?;
+        assert!(m.pending.read().await.is_empty());
+        assert_eq!(m.history("host", 3600).await?.len(), 1);
+        Ok(())
+    }
     #[tokio::test]
     async fn restart_in_same_minute_merges_weighted_values_and_missing_counters() -> Result<()> {
         let d = tempfile::tempdir()?;

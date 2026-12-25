@@ -669,7 +669,7 @@ async fn switch(
     mut item: Deployment,
     previous: Option<Deployment>,
 ) -> Result<Deployment> {
-    crate::routes::check_publication(root, &item.config.id(), item.config.publish)?;
+    crate::routes::check_addresses(root, &item.config)?;
     if let Some(old) = previous.as_ref().filter(|o| o.runtime.running) {
         stop(root, old, false)
             .await
@@ -719,7 +719,7 @@ pub async fn deploy(
             "Нельзя сменить способ запуска существующего инстанса"
         )
     }
-    crate::routes::check_publication(root, &cfg.id(), cfg.publish)?;
+    crate::routes::check_addresses(root, &cfg)?;
     let (_, _, free, _) = crate::metrics::space(root)?;
     ensure!(
         free > 100 * 1024 * 1024,
@@ -772,13 +772,14 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
                 output(program("/usr/bin/systemctl").arg("daemon-reload"), 15, 4096).await?;
             }
             item.config.domains.clear();
+            item.config.redirect_aliases = false;
             item.config.publish = 0;
             crate::routes::update(root, &item).await?;
             fs::remove_file(state_dir(root, id).join("active.json"))?;
             return Ok(json!({"ok":true}));
         }
         Change::Start | Change::Restart => {
-            crate::routes::check_publication(root, id, item.config.publish)?;
+            crate::routes::check_addresses(root, &item.config)?;
             if item.runtime.running {
                 // The manifest describes the last requested state. A service may
                 // have exited, or the owner may have stopped it outside Arivo.
@@ -849,14 +850,16 @@ pub async fn bind_addresses(
     id: &str,
     domains: Vec<String>,
     publish: u16,
+    redirect_aliases: bool,
 ) -> Result<Value> {
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
     let previous = item.clone();
     item.config.domains = domains;
+    item.config.redirect_aliases = redirect_aliases;
     item.config.publish = publish;
     item.config.validate()?;
-    crate::routes::check_publication(root, id, publish)?;
+    crate::routes::check_addresses(root, &item.config)?;
     if item.runtime.running
         && item.config.method != Method::Systemd
         && (publish != 0 || !item.config.domains.is_empty())

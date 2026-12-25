@@ -147,6 +147,8 @@ const preview = {
 async function fixture(page) {
   const calls = [],
     errors = [];
+  let panelNames = [],
+    redirectPanel = false;
   let pending = 'panel.arivo.test',
     daily = true,
     rollout = '',
@@ -198,6 +200,11 @@ async function fixture(page) {
       };
     });
   let lan;
+  let chartRecovery;
+  let longDomain;
+  const chartGap = (fail) => {
+    chartRecovery = { before: Math.floor(Date.now() / 1000) - 55, fail };
+  };
   let previewBlocked;
   function holdPreview() {
     let resume;
@@ -219,9 +226,13 @@ async function fixture(page) {
     'panel/settings': () => ({ zone: 'example.test' }),
     'panel/access': () => ({
       tls: !lan,
+      direct: lan ? undefined : 'https://192.0.2.2:8731',
       mode: lan ? 'private' : 'domain',
       local_port: 8731,
       managed: true,
+      domains: lan ? [] : panelNames,
+      domain: lan ? '' : panelNames[0],
+      redirect_aliases: redirectPanel,
       pending,
       lan,
     }),
@@ -231,7 +242,15 @@ async function fixture(page) {
       domain: (pending = domain),
       port: 8731,
     }),
+    'panel/access-domain': ({ action, domain, enabled }) => {
+      if (action === 'primary')
+        panelNames = [domain, ...panelNames.filter((name) => name !== domain)];
+      if (action === 'remove') panelNames = panelNames.filter((name) => name !== domain);
+      if (action === 'redirect') redirectPanel = enabled;
+      return {};
+    },
     'panel/access-confirm': () => {
+      panelNames = [pending, 'other.arivo.test'];
       pending = '';
       return {};
     },
@@ -285,8 +304,11 @@ async function fixture(page) {
     },
     'panel/rollback-panel': () => true,
     storage: () => ({ minutes: 1 }),
-    overview: (_, node) => nodes.find((n) => n.id === node).snapshot,
-    projects: () => projects,
+    overview: (_, node) => {
+      const current = nodes.find((n) => n.id === node).snapshot;
+      return chartRecovery ? { ...current, ts: chartRecovery.before } : current;
+    },
+    projects: () => (longDomain ? [{ ...app, domains: [longDomain] }, projects[1]] : projects),
     'project-version': () => ({
       kind: 'git',
       current: 'a'.repeat(40),
@@ -440,6 +462,22 @@ async function fixture(page) {
       addressPending = null;
       await wait(body);
     }
+    if (name === 'history' && chartRecovery) {
+      const { before, fail } = chartRecovery;
+      if (body.series === 'host') {
+        chartRecovery = undefined;
+        if (fail) return route.fulfill({ status: 503, json: { error: 'History unavailable' } });
+        return route.fulfill({
+          json: [10, 20, 30, 40, 50].map((d) => ({ ts: before + d, step: 10, cpu: 15 + d })),
+        });
+      }
+      return route.fulfill({
+        json: [
+          { ts: before - 60, step: 10, cpu: 8 },
+          { ts: before, step: 10, cpu: 8 },
+        ],
+      });
+    }
     if (name === 'stream' && offline) return route.abort();
     if (name === 'stream')
       return route.fulfill({
@@ -479,6 +517,10 @@ async function fixture(page) {
   };
   return {
     commands,
+    chartGap,
+    useLongDomain: (domain) => {
+      longDomain = domain;
+    },
     holdPreview,
     jobs,
     setLan,

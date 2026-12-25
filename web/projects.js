@@ -353,7 +353,7 @@ async function metrics(p, top, signal) {
     },
     update(s) {
       if (!s.services[target]) return;
-      addPoint(points, { ...s.services[target], ts: s.ts });
+      addPoint(points, { ...s.services[target], ts: s.ts }, signal, target);
       if ($('#project-chart .samplePlot:hover, #project-chart .samplePlot:focus')) return;
       paint('#project-chart', detailChart(key, points));
       draw($('#project-chart svg'), points, key);

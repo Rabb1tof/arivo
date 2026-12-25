@@ -15,17 +15,49 @@ export function appendSample(points, sample, range) {
   while (points.length > 2160 || points[0]?.ts < ts - range) points.shift();
 }
 
+export function missingInterval(left, right) {
+  if (!left || !right || right.ts <= left.ts) return false;
+  const step = Math.max(left.step || 10, right.step || 10);
+  return step >= 60
+    ? Math.floor(right.ts / step) - Math.floor(left.ts / step) > 1
+    : right.ts - left.ts > 15;
+}
+
+// A reconnect may skip pushes while the agent continues recording. Only
+// insert server samples inside the interrupted interval. Later pushes win.
+export function restoreSamples(points, from, to, history, range) {
+  const end = points.at(-1)?.ts;
+  if (!end || end < to || from >= to) return;
+  const readings = new Map(points.map((p) => [p.ts, p]));
+  for (const p of history) {
+    if (p.ts <= from || p.ts >= to || p.ts < end - range || readings.has(p.ts)) continue;
+    if (
+      p.step >= 60 &&
+      (Math.floor(p.ts / p.step) === Math.floor(from / p.step) ||
+        Math.floor(p.ts / p.step) === Math.floor(to / p.step))
+    )
+      continue;
+    readings.set(p.ts, p);
+  }
+  points.splice(
+    0,
+    points.length,
+    ...[...readings.values()].sort((a, b) => a.ts - b.ts).slice(-2160),
+  );
+}
+
 export function timeline(samples) {
   if (!samples.length) return { points: [], positions: [] };
   const points = [];
   let previous;
   for (const sample of samples) {
-    if (previous) {
-      const dt = sample.ts - previous.ts;
-      const step = Math.max(previous.step || 10, sample.step || 10);
-      const lost =
-        step >= 60 ? Math.floor(sample.ts / step) - Math.floor(previous.ts / step) > 1 : dt > 15;
-      if (lost) points.push({ ts: previous.ts + dt / 2, gap: true });
+    if (missingInterval(previous, sample)) {
+      points.push({
+        ts: (previous.ts + sample.ts) / 2,
+        gap: true,
+        from: previous.ts,
+        to: sample.ts,
+      });
     }
     points.push(sample);
     previous = sample;

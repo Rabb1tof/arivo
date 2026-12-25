@@ -20,12 +20,23 @@ pub struct Route {
     pub host: String,
     pub instance: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_to: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paths: BTreeMap<String, String>,
     pub external: bool,
     pub enabled: bool,
 }
-pub async fn panel(root: &Path, active: &str, pending: &str) -> Result<Value> {
+pub async fn panel(
+    root: &Path,
+    active: &[String],
+    pending: &str,
+    redirect_aliases: bool,
+) -> Result<Value> {
+    ensure!(
+        active.len() + usize::from(!pending.is_empty()) <= 16,
+        "Укажите до 16 доменов панели"
+    );
     let lock = fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -45,7 +56,15 @@ pub async fn panel(root: &Path, active: &str, pending: &str) -> Result<Value> {
         .parse::<u16>()?;
     let occupied = !managed_listener(&all)?;
     all.retain(|_, r| r.instance != "@panel");
-    for name in [active, pending].into_iter().filter(|s| !s.is_empty()) {
+    ensure!(
+        !redirect_aliases || (!occupied && active.len() > 1),
+        "Настройте перенаправление во внешнем прокси"
+    );
+    for name in active
+        .iter()
+        .map(String::as_str)
+        .chain((!pending.is_empty()).then_some(pending))
+    {
         hostname(name)?;
         ensure!(!all.contains_key(name), "Домен уже используется проектом");
         all.insert(
@@ -54,6 +73,10 @@ pub async fn panel(root: &Path, active: &str, pending: &str) -> Result<Value> {
                 host: name.to_string(),
                 instance: "@panel".into(),
                 target: format!("127.0.0.1:{port}"),
+                redirect_to: active
+                    .first()
+                    .filter(|first| redirect_aliases && name != pending && name != first.as_str())
+                    .cloned(),
                 paths: BTreeMap::new(),
                 enabled: true,
                 external: occupied,
@@ -123,6 +146,30 @@ pub fn check_publication(root: &Path, id: &str, port: u16) -> Result<()> {
     })?;
     Ok(())
 }
+/// Reserve names for stopped apps and pending panel sign-ins before touching
+/// the current release. A failed edit must not interrupt the old workload.
+pub fn check_addresses(root: &Path, config: &crate::deploy::Config) -> Result<()> {
+    let id = config.id();
+    check_publication(root, &id, config.publish)?;
+    if !config.domains.is_empty() {
+        let routes = list(root)?;
+        for name in &config.domains {
+            if let Some(route) = routes.get(name) {
+                ensure!(route.instance != "@panel", "Домен уже используется панелью");
+                ensure!(
+                    route.instance == id,
+                    "Домен уже прикреплён к другому инстансу"
+                );
+            }
+        }
+        ensure!(
+            !config.redirect_aliases || managed_listener(&routes)?,
+            "Настройте перенаправление во внешнем прокси"
+        );
+    }
+    Ok(())
+}
+
 pub fn port_status(
     root: &Path,
     id: &str,
@@ -172,6 +219,29 @@ fn render(all: &BTreeMap<String, Route>) -> Result<String> {
             if r.host.ends_with(".test") {
                 body.push_str("  tls internal\n");
             }
+        }
+        if let Some(primary) = &r.redirect_to {
+            hostname(primary)?;
+            ensure!(
+                !r.host.starts_with(':')
+                    && primary != &r.host
+                    && all.get(primary).is_some_and(|p| p.instance == r.instance
+                        && p.enabled
+                        && !p.external
+                        && p.redirect_to.is_none()),
+                "Недопустимый основной домен"
+            );
+            // Do not forward authentication requests made by a stale panel tab.
+            if r.instance == "@panel" {
+                body.push_str("  @navigation method GET HEAD\n");
+                body.push_str(&format!(
+                    "  redir @navigation https://{primary}{{uri}} 307\n  respond 405\n"
+                ));
+            } else {
+                body.push_str(&format!("  redir https://{primary}{{uri}} 307\n"));
+            }
+            body.push_str("}\n");
+            continue;
         }
         // Browsers scope cookies by host, not port. Never pass the panel's
         // session cookie to an app sharing the same IP or hostname.
@@ -452,6 +522,10 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
         return Ok(());
     }
     let managed = item.config.domains.is_empty() || managed_listener(&all)?;
+    ensure!(
+        managed || !item.config.redirect_aliases,
+        "Настройте перенаправление во внешнем прокси"
+    );
     all.retain(|_, r| r.instance != id);
     let listener = (port != 0).then(|| format!(":{port}"));
     for host in item.config.domains.iter().chain(listener.iter()) {
@@ -476,6 +550,14 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
                 instance: id.clone(),
                 target,
                 paths: item.runtime.path_targets.clone(),
+                redirect_to: item
+                    .config
+                    .domains
+                    .first()
+                    .filter(|first| {
+                        item.config.redirect_aliases && *first != host && !host.starts_with(':')
+                    })
+                    .cloned(),
                 external,
                 enabled: item.runtime.running,
             },
@@ -549,13 +631,53 @@ pub async fn refresh(root: &Path) -> Result<Value> {
     Ok(json!(runtimes))
 }
 
+/// Only a managed .test route may reach the local Caddy listener. The client
+/// connects to loopback with the real hostname for SNI and never follows a redirect.
+pub async fn diagnose_local(root: &Path, domain: &str) -> Result<Value> {
+    hostname(domain)?;
+    ensure!(domain.ends_with(".test"), "Укажите локальный домен .test");
+    let all = list(root)?;
+    let route = all
+        .get(domain)
+        .context("Домен не подключён на этом сервере")?;
+    ensure!(route.enabled, "Маршрут выключен. Запустите инстанс");
+    ensure!(
+        !route.external && owned_unit(),
+        "HTTPS обслуживает внешний прокси. Проверьте его настройки"
+    );
+    let cert = fs::read("/var/lib/arivo-caddy/.local/share/caddy/pki/authorities/local/root.crt")
+        .context("Локальный сертификат Caddy ещё не готов. Повторите проверку")?;
+    let (_, port) = listener_ports()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .add_root_certificate(reqwest::Certificate::from_pem(&cert)?)
+        .resolve(domain, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .build()?;
+    let response = client
+        .head(format!("https://{domain}:{port}/"))
+        .header(reqwest::header::HOST, domain)
+        .send()
+        .await
+        .context("Нет ответа HTTPS от Caddy. Проверьте локальный сертификат и маршрут")?;
+    let code = response.status().as_u16();
+    ensure!(
+        code < 500,
+        "Сертификат действует, но приложение вернуло ошибку. Проверьте порт и логи приложения"
+    );
+    Ok(json!({"local":true,"addresses":[],"http_status":code,"tls":true}))
+}
+
 pub async fn diagnose(domain: &str) -> Result<Value> {
     hostname(domain)?;
     let resolved = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::net::lookup_host((domain, 443)),
     )
-    .await??;
+    .await
+    .context("DNS не ответил вовремя. Проверьте записи A и AAAA")?
+    .context("Не удалось найти домен в DNS. Проверьте записи A и AAAA")?;
     let addresses = resolved.map(|a| a.ip()).take(10).collect::<Vec<_>>();
     ensure!(!addresses.is_empty(), "Отсутствуют записи DNS");
     // A public certificate check must not become an HTTP client for internal services.
@@ -573,9 +695,14 @@ pub async fn diagnose(domain: &str) -> Result<Value> {
         .head(format!("https://{domain}/"))
         .send()
         .await
-        .ok()
-        .map(|r| r.status().as_u16());
-    Ok(json!({"addresses":addresses,"http_status":code,"tls":code.is_some()}))
+        .context("HTTPS недоступен. Проверьте сертификат и порт 443")?
+        .status()
+        .as_u16();
+    ensure!(
+        code < 500,
+        "Сертификат действует, но приложение вернуло ошибку. Проверьте порт и логи приложения"
+    );
+    Ok(json!({"addresses":addresses,"http_status":code,"tls":true}))
 }
 #[cfg(test)]
 mod tests {
@@ -589,6 +716,7 @@ mod tests {
             instance: "demo:prod".into(),
             host: host.clone(),
             target: "172.19.0.2:8080".into(),
+            redirect_to: None,
             paths: BTreeMap::from([("/api".into(), "172.19.0.3:5000".into())]),
             external: false,
             enabled: true,
@@ -620,12 +748,88 @@ mod tests {
         assert!(render(&build(&r)).is_err());
         Ok(())
     }
+    #[tokio::test]
+    async fn domain_checks_reject_non_dns_names_and_unconfigured_local_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in [
+            "localhost",
+            "127.1",
+            "127.0.0.1",
+            "0x7f.1",
+            "2130706433",
+            "https://app.test",
+            "foo/path.test",
+            "a:443.test",
+            "a.test\n}",
+        ] {
+            assert!(diagnose(name).await.is_err(), "{name}");
+            assert!(diagnose_local(dir.path(), name).await.is_err(), "{name}");
+        }
+        assert!(
+            diagnose_local(dir.path(), "unknown.test")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("не подключён")
+        );
+        assert!(diagnose_local(dir.path(), "example.org").await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_targets_must_be_direct_routes_of_the_same_instance() -> Result<()> {
+        let primary = Route {
+            host: "site.example.org".into(),
+            instance: "site:prod".into(),
+            target: "127.0.0.1:8080".into(),
+            paths: Default::default(),
+            redirect_to: None,
+            enabled: true,
+            external: false,
+        };
+        let alias = Route {
+            host: "www.example.org".into(),
+            redirect_to: Some(primary.host.clone()),
+            ..primary.clone()
+        };
+        let mut routes = BTreeMap::from([
+            (primary.host.clone(), primary.clone()),
+            (alias.host.clone(), alias.clone()),
+        ]);
+        assert!(render(&routes)?.contains("redir https://site.example.org{uri} 307"));
+        for invalid in [
+            Route {
+                instance: "@panel".into(),
+                ..primary.clone()
+            },
+            Route {
+                redirect_to: Some(alias.host.clone()),
+                ..primary.clone()
+            },
+            Route {
+                external: true,
+                ..primary.clone()
+            },
+            Route {
+                enabled: false,
+                ..primary.clone()
+            },
+        ] {
+            routes.insert(primary.host.clone(), invalid);
+            assert!(render(&routes).is_err());
+        }
+        routes.remove(&primary.host);
+        assert!(render(&routes).is_err());
+        Ok(())
+    }
+
     #[test]
     fn caddy_only_routes_valid_known_targets() {
         let mut r = Route {
             instance: "api:prod".into(),
             host: "api.example.org".into(),
             target: "127.0.0.1:19000".into(),
+            redirect_to: None,
             paths: BTreeMap::new(),
             external: false,
             enabled: true,

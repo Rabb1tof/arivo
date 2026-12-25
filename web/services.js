@@ -329,7 +329,12 @@ export async function workload(signal) {
     update: isLive
       ? (s) => {
           if (!s.services[svc.id]) return;
-          addPoint(points, { ts: s.ts, ...s.services[svc.id] });
+          addPoint(
+            points,
+            { ts: s.ts, ...s.services[svc.id] },
+            svc.monitor ? signal : undefined,
+            svc.id,
+          );
           if ($('#service-chart .samplePlot:hover, #service-chart .samplePlot:focus')) return;
           paint('#service-chart', detailChart(currentMetric, points));
           draw($('#service-chart svg'), points, currentMetric);

@@ -421,14 +421,15 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
         .await?;
     let rows = entries.as_array().unwrap();
     assert_eq!(rows.len(), 3);
-    for (node, channel, needle) in [
-        (&c.first.id, "webhook", "A · release on A"),
-        (&c.first.id, "mail", "A · Лимит трафика"),
-        (&c.second.id, "discord", "B · issue on B"),
+    for (node, channel, header, detail) in [
+        (&c.first.id, "webhook", "Развёртывание · A", "release on A"),
+        (&c.first.id, "mail", "A · Лимит трафика", "Лимит трафика"),
+        (&c.second.id, "discord", "Ошибка · B", "issue on B"),
     ] {
         assert!(rows.iter().any(|d| d["node"] == *node
             && d["channel"] == channel
-            && d["message"].as_str().unwrap().starts_with(needle)));
+            && d["message"].as_str().unwrap().starts_with(header)
+            && d["message"].as_str().unwrap().contains(detail)));
     }
     assert!(first.db.load::<Value>("channels").await?.is_none());
     Ok(())

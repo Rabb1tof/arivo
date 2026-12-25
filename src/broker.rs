@@ -29,8 +29,12 @@ pub enum Task {
         host: Option<std::net::Ipv4Addr>,
     },
     PanelDomain {
-        active: String,
+        active: Vec<String>,
         pending: String,
+        redirect_aliases: bool,
+    },
+    CheckLocalDomain {
+        domain: String,
     },
     Update {
         action: crate::update::Op,
@@ -43,6 +47,8 @@ pub enum Task {
     Bind {
         id: String,
         domains: Vec<String>,
+        #[serde(default)]
+        redirect_aliases: bool,
         publish: u16,
     },
     Deploy {
@@ -324,16 +330,20 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Cleanup { rules, confirm } => crate::cleanup::execute(root, rules, confirm).await,
         Task::Update { action, expected } => crate::update::broker(action, expected).await,
         Task::PrivateAccess { enabled, host } => crate::lan::persist(root, enabled, host),
-        Task::PanelDomain { active, pending } => {
-            crate::routes::panel(root, &active, &pending).await
-        }
+        Task::PanelDomain {
+            active,
+            pending,
+            redirect_aliases,
+        } => crate::routes::panel(root, &active, &pending, redirect_aliases).await,
+        Task::CheckLocalDomain { domain } => crate::routes::diagnose_local(root, &domain).await,
         Task::Routes => crate::routes::routes(root),
         Task::RefreshRoutes => crate::routes::refresh(root).await,
         Task::Bind {
             id,
             domains,
             publish,
-        } => crate::runtime::bind_addresses(root, &id, domains, publish).await,
+            redirect_aliases,
+        } => crate::runtime::bind_addresses(root, &id, domains, publish, redirect_aliases).await,
         Task::PortStatus {
             id,
             port,

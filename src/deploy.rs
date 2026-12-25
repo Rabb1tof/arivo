@@ -81,6 +81,8 @@ pub struct Config {
     pub health: String,
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redirect_aliases: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<ServicePath>,
     #[serde(default)]
@@ -280,9 +282,13 @@ impl Config {
                     && !v.contains(['\0', '\r', '\n'])),
             "Проверьте имена и значения переменных"
         );
+        ensure!(self.domains.len() <= 16, "Укажите до 16 доменов");
         ensure!(
-            self.domains.len() <= 16
-                && self.domains.iter().collect::<BTreeSet<_>>().len() == self.domains.len(),
+            !self.redirect_aliases || self.domains.len() >= 2,
+            "Для перенаправления нужны основной и дополнительный домены"
+        );
+        ensure!(
+            self.domains.iter().collect::<BTreeSet<_>>().len() == self.domains.len(),
             "Адреса дублируются"
         );
         ensure!(
@@ -656,11 +662,20 @@ impl Node {
                 let id = text(&data, "id")?.to_owned();
                 let mut config = self.deployment(&id).await?.config;
                 ensure!(
-                    data.get("domains").is_some() || data.get("publish").is_some(),
+                    data.get("domains").is_some()
+                        || data.get("publish").is_some()
+                        || data.get("redirect_aliases").is_some(),
                     "Укажите домены или внешний порт"
                 );
                 if let Some(domains) = data.get("domains") {
                     config.domains = serde_json::from_value(domains.clone())?;
+                    if config.domains.len() < 2 {
+                        config.redirect_aliases = false;
+                    }
+                }
+                if let Some(value) = data.get("redirect_aliases") {
+                    config.redirect_aliases =
+                        value.as_bool().context("Выберите режим перенаправления")?;
                 }
                 if let Some(port) = data.get("publish") {
                     config.publish =
@@ -673,6 +688,7 @@ impl Node {
                         .run(Task::Bind {
                             id: id.clone(),
                             domains: config.domains,
+                            redirect_aliases: config.redirect_aliases,
                             publish: config.publish,
                         })
                         .await?,
@@ -930,6 +946,7 @@ impl Node {
             config.version.clear();
             config.env.clear();
             config.domains.clear();
+            config.redirect_aliases = false;
             config.bind = 0;
             config.publish = 0;
             config.branch = git_branch.into();

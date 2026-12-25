@@ -7,6 +7,7 @@ import uuid
 import subprocess
 from lab_services import connect, root, mutate
 from lab_deploy import place
+from lab_access import request
 
 def free_port():
     with socket.socket() as sock:
@@ -113,6 +114,8 @@ def main():
                 mutate(p, "bind-domains", id=key, domains=[host])
                 external = next(x for x in p.node("domains") if x["host"] == host)
                 assert external["external"] and external["enabled"]
+                mutate(p, "domain-check", domain=host, expected=400)
+                mutate(p, "bind-domains", id=key, domains=[host, "alias.arivo.test"], redirect_aliases=True, expected=400)
                 assert fetch_ip(exposed, "/probe") == "verified"
                 with socket.create_connection(("127.0.0.1", port), timeout=2) as caller:
                     client, _ = busy.accept()
@@ -135,6 +138,32 @@ def main():
                 break
         assert response.returncode == 0 and response.stdout.strip() == b"verified", response.stderr[:200]
         print("ok  caddy_managed_tls_to_internal_container")
+        alias = "www." + host
+        pair = mutate(p, "bind-domains", id=key, domains=[host, alias])
+        assert pair["domains"] == [host, alias] and pair["publish"] == first
+        for name in pair["domains"]:
+            assert request(name, "/probe").strip() == b"verified"
+            check = mutate(p, "domain-check", domain=name)
+            assert check["local"] and check["tls"] and check["http_status"] < 500
+        mutate(p, "domain-check", domain="unregistered.arivo.test", expected=400)
+        mutate(p, "bind-domains", id=key, domains=[host, host], expected=400)
+        p.send("panel/access-stage", {"domain": alias}, expected=400)
+        panel = "reserved.arivo.test"
+        p.send("panel/access-stage", {"domain": panel})
+        mutate(p, "bind-domains", id=key, domains=[panel], expected=400)
+        mutate(p, "deploy", config=c | {"domains": [panel]}, edit=True, expected=400)
+        assert request(alias, "/probe").strip() == b"verified"
+        assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
+        p.send("panel/access-mode", {"mode": "cancel"})
+        print("ok  alias_conflicts_do_not_stop_the_app_or_take_over_panel")
+        updated = mutate(p, "bind-domains", id=key, domains=[alias, host], redirect_aliases=True)
+        assert updated["redirect_aliases"] and updated["domains"][0] == alias
+        assert request(host, "/probe?k=v", expected=307) == "https://" + alias + "/probe?k=v"
+        assert request(alias, "/probe").strip() == "verified".encode()
+        assert fetch_ip(exposed, "/probe") == "verified"
+        single = mutate(p, "bind-domains", id=key, domains=[host])
+        assert not single.get("redirect_aliases") and request(host, "/probe").strip() == b"verified"
+        print("ok  application_aliases_redirect_and_local_certificate_check_without_public_dns")
         second = free_port()
         exposed = mutate(p, "bind-domains", id=key, publish=second)
         assert exposed["domains"] == [host] and fetch_ip(exposed, "/probe") == "verified"

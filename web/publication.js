@@ -141,7 +141,11 @@ export function publication(p) {
             const { hostname, protocol } = new URL(url);
             const label =
               protocol === 'https:'
-                ? 'Домен'
+                ? p.domains[0] === hostname
+                  ? 'Основной домен'
+                  : p.redirect_aliases
+                    ? 'Переход на ' + p.domains[0]
+                    : 'Дополнительный домен'
                 : local(hostname)
                   ? 'На этом компьютере'
                   : ipv4(hostname) || hostname.startsWith('[')
@@ -166,7 +170,7 @@ export function publication(p) {
     <div class="actions">
       ${button('publish-port', p.publish ? 'Изменить порт' : 'Опубликовать порт', { id: p.id, symbol: 'net' })}
       ${p.publish ? button('unpublish-port', 'Закрыть порт', { id: p.id, kind: 'danger' }) : ''}
-      ${button('go', 'Домены', { id: 'domains', symbol: 'domains' })}
+      ${button('instance-domains', p.domains.length ? 'Настроить домены' : 'Привязать домен', { id: p.id, symbol: 'domains' })}
     </div>
   </div>`;
 }

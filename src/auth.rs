@@ -312,9 +312,16 @@ impl Auth {
         state.handoff = Some((origin.to_owned(), digest(&token), now() + 600));
         Ok(token)
     }
-    pub async fn restrict_sessions(&self, origin: &str) {
+    pub async fn restrict_sessions(&self, keep: impl Fn(&str) -> bool) {
         let mut s = self.inner.lock().await;
-        s.sessions.retain(|_, v| v.origin == origin);
+        s.sessions.retain(|_, v| {
+            let active = keep(&v.origin);
+            if !active {
+                v.revoked.send_replace(true);
+            }
+            active
+        });
+        s.challenges.retain(|_, c| keep(&c.origin));
         s.handoff = None;
     }
     pub async fn status(&self, origin: &str) -> Result<Value> {
