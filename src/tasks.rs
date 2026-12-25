@@ -31,12 +31,16 @@ impl Tasks {
         self.start(&cfg.id(), cfg.method, actor, "deploy", request)
     }
     pub fn busy(&self) -> anyhow::Error {
-        if let Some(active) = self.list().iter().find(|t| t.finished.is_none()) {
+        // A read-only check has its own slot. It can run during a deploy, but
+        // is not the reason another write was blocked.
+        if let Some(active) = self
+            .list()
+            .iter()
+            .find(|t| t.finished.is_none() && !matches!(t.operation, "preview" | "project-version"))
+        {
             let label = match active.operation {
-                "preview" => "проверка Compose",
                 "bind-domains" => "настройка доступа",
                 "lifecycle" => "изменение состояния",
-                "project-version" => "проверка версии",
                 "service-control" => "управление сервисом",
                 _ => "развёртывание",
             };
@@ -115,6 +119,18 @@ impl Drop for Running {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn busy_reports_the_blocking_write_and_never_a_concurrent_preview() {
+        let tasks = Tasks::default();
+        let change = tasks.start("shop:prod", Method::Compose, "owner", "bind-domains", None);
+        let _read = tasks.start("docs:dev", Method::Compose, "owner", "preview", None);
+        let message = tasks.busy().to_string();
+        assert!(message.contains("настройка доступа") && message.contains("shop:prod"));
+        assert!(!message.contains("docs:dev"));
+        change.finish(true, "saved");
+        assert!(tasks.busy().to_string().contains("предыдущее задание"));
+    }
+
     #[test]
     fn tasks_are_bounded_redacted_and_disappear_after_completion() {
         let cfg: Config = serde_json::from_value(json!({

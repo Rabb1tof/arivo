@@ -4,6 +4,7 @@ import socket
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from lab_services import connect, root, mutate
 
 COMPOSE = """services:
@@ -116,8 +117,24 @@ def main():
         assert tasks[0]['target']==created[2] and tasks[0]['state']=='failed'
         assert 'internal-test-value' not in json.dumps(tasks)
         print("ok  native_build_failure_keeps_running_version_and_secrets")
-        good = configs[2] | dict(version="3.1")
-        mutate(p, "deploy", config=good, edit=True)
+        good = configs[2] | dict(version="3.1", build="sleep 4")
+        with ThreadPoolExecutor(max_workers=1) as queue:
+            job = queue.submit(mutate, p, "deploy", config=good, edit=True)
+            for _ in range(100):
+                active = [t for t in p.node("deployment-tasks") if t["state"] == "running"]
+                if active or job.done():
+                    break
+                time.sleep(.05)
+            assert active and active[0]["target"] == created[2]
+            blocked = mutate(p, "bind-domains", id=created[0], domains=[], expected=400)
+            assert created[2] in blocked["error"] and "развёртывание" in blocked["error"]
+            assert "internal-test-value" not in json.dumps(blocked)
+            # Availability checks stay usable even when the write slot is busy.
+            check = mutate(p, "port-status", id=created[0], port=8731)
+            assert not check["available"] and str(8731) in check["message"]
+            assert job.result(timeout=150)["version"] == "3.1"
+        assert next(d for d in p.node("projects") if d["id"] == created[0])["runtime"]["release"] == old
+        print("ok  busy_node_names_active_deploy_and_allows_port_check_without_second_change")
         restored = mutate(p, "lifecycle", id=created[2], action="rollback")
         assert restored["version"] == "3.0"
         assert restored["runtime"]["running"]
