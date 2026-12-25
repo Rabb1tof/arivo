@@ -493,6 +493,20 @@ async function run() {
     assert.equal(await act('retry-https').count(), 0);
     await act('verify-domain', 'app.example.test').click();
     await by('.check-result').filter({ hasText: 'HTTPS · HTTP 204' }).waitFor();
+    await page.route(
+      origin + '/api/v1/nodes/local/domain-check',
+      (r) => r.fulfill({ json: { local: true, addresses: [], http_status: 200, tls: true } }),
+      { times: 1 },
+    );
+    await act('verify-domain', 'app.example.test').click();
+    const localCert = by('[data-host="app.example.test"] .check-result');
+    await localCert
+      .filter({ hasText: 'Сертификат на сервере действителен · HTTPS · HTTP 200' })
+      .waitFor();
+    await localCert.locator('[data-action=help]').click();
+    assert.match(await by('.help-popup[role=tooltip]').innerText(), /app\.example\.test.*hosts/);
+    await page.keyboard.press('Escape');
+    console.log('ok  local_domain_certificate_status_and_client_trust_tooltip');
     await act('edit-domain', 'app.example.test').click();
     await field('host').fill('shop.example.test');
     await submit();

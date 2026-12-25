@@ -504,9 +504,13 @@ async function run() {
     await by('dialog button[type=submit]').click();
     await act('edit-domain', aliases[1]).waitFor();
     await act('verify-domain', aliases[0]).click();
-    await by('.check-result')
-      .filter({ hasText: 'Сертификат Caddy на сервере действителен' })
+    const certificate = by('[data-host="' + aliases[0] + '"] .check-result');
+    await certificate
+      .filter({ hasText: /Сертификат на сервере действителен · HTTPS · HTTP [234]\d\d/ })
       .waitFor();
+    await certificate.locator('[data-action=help]').click();
+    assert.ok((await by('.help-popup[role=tooltip]').innerText()).includes(aliases[0]));
+    await page.keyboard.press('Escape');
     await act('edit-domain', host).click();
     assert.equal(await by('dialog [name=host]').inputValue(), host);
     assert.deepEqual(

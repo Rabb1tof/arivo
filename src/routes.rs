@@ -243,10 +243,19 @@ pub fn port_status(
     } else {
         None
     };
+    // A stored config may predate the mode switch. Only a separate proxy
+    // needs a different socket than the instance's own loopback listener.
+    let own_local = if direct.is_none() && !id.is_empty() {
+        crate::runtime::active(root, id)
+            .ok()
+            .map(|d| d.config.host_port())
+    } else {
+        None
+    };
     let probe = |candidate: u16| -> Result<()> {
         ensure!(candidate >= 1024, "Укажите внешний порт от 1024 до 65535");
         ensure!(
-            !reserved.contains(&candidate),
+            !reserved.contains(&candidate) && own_local != Some(candidate),
             "Порт {candidate} уже занят настройками одного из инстансов"
         );
         match &direct {

@@ -210,6 +210,30 @@ async fn owner(name: &str, container: &str) -> Result<()> {
     ensure!(value == name, "Контейнер не принадлежит инстансу");
     Ok(())
 }
+/// Reconcile the current access policy with the immutable release. This
+/// also applies to a stopped deployment and to older rollback manifests.
+/// The original Compose file may have changed. Never re-read it here.
+pub(crate) fn sync_ports(root: &Path, item: &Deployment) -> Result<()> {
+    let c = &item.config;
+    let path = control_dir(root, item).join("compose.json");
+    let mut model: serde_json::Value = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
+    let service = model["services"]
+        .get_mut(&c.service)
+        .and_then(serde_json::Value::as_object_mut)
+        .context("В релизе отсутствует основной сервис Compose")?;
+    let ports = c.mappings();
+    let desired = (!ports.is_empty()).then(|| json!(ports));
+    if service.get("ports") != desired.as_ref() {
+        if let Some(value) = desired {
+            service.insert("ports".into(), value);
+        } else {
+            service.remove("ports");
+        }
+        write_atomic(&path, serde_json::to_vec(&model)?, 0o600)?;
+    }
+    Ok(())
+}
+
 pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
     let dir = control_dir(root, item);
     let c = &item.config;
@@ -267,24 +291,7 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             item.runtime.targets = vec![format!("docker:{name}")];
         }
         Method::Compose => {
-            // Reuse pinned images and named volumes when changing a direct binding.
-            // Never re-read the owner's (possibly changed) Compose source on restart.
-            if c.direct {
-                let path = dir.join("compose.json");
-                let mut model: serde_json::Value =
-                    serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
-                let service = model["services"]
-                    .get_mut(&c.service)
-                    .and_then(serde_json::Value::as_object_mut)
-                    .context("В релизе отсутствует основной сервис Compose")?;
-                let ports = c.mappings();
-                if ports.is_empty() {
-                    service.remove("ports");
-                } else {
-                    service.insert("ports".into(), json!(ports));
-                }
-                write_atomic(&path, serde_json::to_vec(&model)?, 0o600)?;
-            }
+            sync_ports(root, item)?;
             command(
                 compose_cmd(root, item).args([
                     "up",
@@ -467,6 +474,46 @@ pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stopped_compose_and_rollback_cannot_resurrect_a_revoked_public_port() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let mut item = Deployment {
+            config: serde_json::from_value(
+                json!({"project":"a","instance":"prod","method":"compose","service":"web","source":"app.yaml","port":8080,"direct":true,"direct_public":true,"publish":18080}),
+            )?,
+            runtime: Default::default(),
+        };
+        let dir = control_dir(root, &item);
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("compose.json");
+        let saved = json!({"services":{"web":{"image":"web:pinned","volumes":["files:/data"]},"db":{"image":"db:pinned"}}});
+        fs::write(&file, serde_json::to_vec(&saved)?)?;
+        let read =
+            || -> Result<serde_json::Value> { Ok(serde_json::from_slice(&fs::read(&file)?)?) };
+        sync_ports(root, &item)?;
+        assert_eq!(
+            read()?["services"]["web"]["ports"],
+            json!(["0.0.0.0:18080:8080", "127.0.0.1:8080:8080"])
+        );
+        item.config.direct = false;
+        item.config.direct_public = false;
+        item.config.publish = 0;
+        item.config.bind = 8080;
+        sync_ports(root, &item)?;
+        assert_eq!(
+            read()?["services"]["web"]["ports"],
+            json!(["127.0.0.1:8080:8080"])
+        );
+        item.config.bind = 0;
+        sync_ports(root, &item)?;
+        assert_eq!(read()?, saved);
+        item.config.service = "missing".into();
+        assert!(sync_ports(root, &item).is_err());
+        assert_eq!(read()?, saved);
+        Ok(())
+    }
+
     #[test]
     fn route_discovery_uses_the_owned_service_even_after_address_reuse() -> Result<()> {
         let mut item = Deployment {

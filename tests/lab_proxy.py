@@ -148,7 +148,7 @@ def common(panel, project):
     config = dict(project=project, method="systemd", source=project)
     main = mutate(panel, "deploy", config=config | {"instance": "prod"})
     sibling = pids(main)
-    job = mutate(panel, "deploy", config=config | {"instance": "job", "port": free_port()})
+    job = mutate(panel, "deploy", config=config | {"instance": "job"})
     key, target = job["id"], job["runtime"]["primary"]
     first = pids(job)
     assert job["runtime"]["running"]
@@ -180,6 +180,21 @@ def stop_remove(panel, item):
     assert key not in {row["id"] for row in panel.node("projects")}
 
 
+def serve(marker):
+    # A shell with a TERM handler exits promptly as PID 1 on docker stop.
+    return (f"/bin/busybox mkdir -p /tmp/site; echo {marker} >/tmp/site/ready; "
+            f"trap 'exit 0' TERM; /bin/busybox httpd -f -p {PUBLISH} -h /tmp/site & wait")
+
+
+def place_direct_compose(source):
+    place(source, json.dumps({"services": {"web": {
+        "image": "arivo-test:local", "pull_policy": "never", "stop_grace_period": "1s",
+        "command": ["/bin/sh", "-ec", serve("compose")],
+        # A port in the original file is not consent to external publication.
+        "ports": [f"{PUBLISH}:{PUBLISH}"],
+    }}}))
+
+
 def direct_configs(project):
     """Only serve a one-word marker, even during explicit network publication."""
     place(project + ".web", """#!/bin/sh
@@ -189,17 +204,7 @@ echo systemd >"$STATE_DIRECTORY/site/ready"
 exec /usr/bin/python3 -m http.server "$PORT" --bind "$HOST" --directory "$STATE_DIRECTORY/site"
 """)
 
-    def serve(marker):
-        # A shell with a TERM handler exits promptly as PID 1 on docker stop.
-        return (f"/bin/busybox mkdir -p /tmp/site; echo {marker} >/tmp/site/ready; "
-                f"trap 'exit 0' TERM; /bin/busybox httpd -f -p {PUBLISH} -h /tmp/site & wait")
-
-    place(project + ".yaml", json.dumps({"services": {"web": {
-        "image": "arivo-test:local", "pull_policy": "never", "stop_grace_period": "1s",
-        "command": ["/bin/sh", "-ec", serve("compose")],
-        # A port in the original file is not consent to external publication.
-        "ports": [f"{PUBLISH}:{PUBLISH}"],
-    }}}))
+    place_direct_compose(project + ".yaml")
     common = dict(project=project, port=PUBLISH, bind=0, publish=0, health="/ready")
     return [
         dict(**common, instance="native", method="systemd", source=project + ".web"),
@@ -222,16 +227,20 @@ def check_listener(method, guest_ip, port, public):
 
 
 def direct_access(app, guest_ip, *, published=0, port=PUBLISH):
-    method = app["method"]
     assert app["runtime"]["running"] and app["port"] == PUBLISH
     assert app["publish"] == published and bool(app.get("direct_public")) == bool(published)
     assert app["local_port"] == port and app["runtime"]["endpoint"] == f"{LOOPBACK}:{port}"
     expected = {port: LOOPBACK}
     if published:
         expected[published] = "0.0.0.0"
+    check_bindings(app, guest_ip, expected)
+
+
+def check_bindings(app, guest_ip, expected):
+    method = app["method"]
     sockets = list(listeners())
     for number, address in expected.items():
-        check_listener(method, guest_ip, number, number == published)
+        check_listener(method, guest_ip, number, address == "0.0.0.0")
         bound = {addr for proto, addr, p, _ in sockets if proto == "tcp" and p == number}
         # Docker without docker-proxy can implement the mapping with NAT only.
         assert bound == {f"{address}:{number}"} or (method != "systemd" and not bound), bound
@@ -253,19 +262,107 @@ def direct_plan(panel, key, published):
             assert not plan["blockers"] and not plan["restart"]
 
 
-def native_access_errors(panel, app, config):
+def native_access_errors(panel, app, config, guest_ip):
     before = pids(app)
     other = free_port()
     mutate(panel, "bind-domains", id=app["id"], publish=other, direct_public=True, expected=400)
     assert pids(app) == before
     assert_closed(other)
-    # A launcher overriding HOST must not silently expose a local-only deployment.
-    wrong = config | {"instance": "wronghost", "port": other, "start": "exec /usr/bin/env HOST=0.0.0.0 ./app"}
+    # No HTTP health check. Both listeners appear after the initial 650 ms
+    # process check. An empty socket list must not count as a private listener.
+    delayed = config | {"port": other, "health": ""}
+    wrong = delayed | {"instance": "wronghost", "start": "sleep 1.5; exec /usr/bin/env HOST=0.0.0.0 ./app"}
     error = mutate(panel, "deploy", config=wrong, expected=400)["error"]
     assert str(other) in error and "localhost" in error
     assert_closed(other)
     assert not any(row["instance"] == "wronghost" for row in panel.node("projects"))
-    print("ok  native mismatched public port rejected without restart, unsafe HOST override refused")
+    slow = mutate(panel, "deploy", config=delayed | {"instance": "slow", "start": "sleep 1.5; exec ./app"})
+    try:
+        # Check immediately after the API returns, without client-side polling.
+        check_listener("systemd", guest_ip, other, False)
+        mutate(panel, "bind-domains", id=slow["id"], publish=other, direct_public=True)
+        check_listener("systemd", guest_ip, other, True)
+    finally:
+        stop_remove(panel, slow)
+    assert_closed(other)
+    print("ok  delayed native startup without health, wrong port and late wildcard rejected")
+
+
+def change_idle_engine(panel, target):
+    plan = mutate(panel, "proxy-preview", engine=target)
+    assert not plan["routes"] and not plan["restart"] and not plan["blockers"]
+    change = mutate(panel, "proxy-apply", engine=target, key=plan["key"], acknowledged=True)
+    ticket = change["pending"]["ticket"]
+    try:
+        assert not panel.node("proxy")["running"]
+        mutate(panel, "proxy-confirm", ticket=ticket)
+    finally:
+        if (panel.node("proxy").get("pending") or {}).get("ticket") == ticket:
+            mutate(panel, "proxy-cancel", ticket=ticket)
+    state = panel.node("proxy")
+    assert state["engine"] == target and not state["running"] and not state["pending"]
+
+
+def existing_native_port(panel, config, guest_ip):
+    change_idle_engine(panel, "caddy")
+    app = mutate(panel, "deploy", config=config | {"instance": "prior", "env": {"HOST": LOOPBACK}})
+    key, original = app["id"], pids(app)
+    try:
+        assert not app.get("direct")
+        check_listener("systemd", guest_ip, PUBLISH, False)
+        change_idle_engine(panel, "none")
+        assert pids(app) == original
+        # Match the port-status request the browser sends before bind-domains.
+        args = dict(port=PUBLISH, preferred=PUBLISH, local=0)
+        assert mutate(panel, "port-status", id=key, **args)["available"]
+        assert not mutate(panel, "port-status", id=config["project"] + ":prod", **args)["available"]
+        public = mutate(panel, "bind-domains", id=key, publish=PUBLISH, direct_public=True)
+        direct_access(public, guest_ip, published=PUBLISH)
+        local = mutate(panel, "bind-domains", id=key, publish=0)
+        assert local["runtime"]["release"] == app["runtime"]["release"]
+        direct_access(local, guest_ip)
+    finally:
+        stop_remove(panel, app)
+    assert_closed(PUBLISH)
+    print("ok  existing systemd port available to its owner only after switching to none")
+
+
+def closed_compose_port(panel, project, gateway):
+    source = project + "-handoff.yaml"
+    host = "handoff.proxy.test"
+    change_idle_engine(panel, "none")
+    place_direct_compose(source)
+    app = None
+    try:
+        config = dict(project=project, instance="handoff", method="compose", service="web",
+                      source=source, port=PUBLISH, publish=PUBLISH, direct_public=True, health="/ready")
+        app = mutate(panel, "deploy", config=config)
+        key, guest_ip = app["id"], app["server_ip"]
+        assert guest_ip and guest_ip != LOOPBACK
+        with socket.socket() as verify:
+            verify.bind((guest_ip, 0))
+        direct_access(app, guest_ip, published=PUBLISH)
+        mutate(panel, "lifecycle", id=key, action="stop")
+        assert_closed(PUBLISH)
+        closed = mutate(panel, "bind-domains", id=key, publish=0)
+        assert not closed["runtime"]["running"] and not closed.get("direct_public")
+        # Do not restart between unpublishing and switching. The stored Compose
+        # file can still contain the original wildcard mapping at this point.
+        change_idle_engine(panel, "caddy")
+        bound = mutate(panel, "bind-domains", id=key, domains=[host])
+        assert not bound["runtime"]["running"] and not bound.get("direct") and bound["bind"] == PUBLISH
+        started = mutate(panel, "lifecycle", id=key, action="start")
+        assert started["runtime"]["release"] == app["runtime"]["release"] and started["publish"] == 0
+        check_bindings(started, guest_ip, {PUBLISH: LOOPBACK})
+        assert eventually(lambda: gateway.request(host, "/ready"))[1].strip() == b"compose"
+        print("ok  closed Compose publication stayed private across none to Caddy and HTTPS startup")
+    finally:
+        if app:
+            stop_remove(panel, app)
+        root("unlink", "/srv/arivo/sources/" + source)
+    assert_closed(PUBLISH)
+    eventually(lambda: check_engine(panel, "caddy", False))
+    assert not panel.node("domains")
 
 
 def direct_conflict(panel, rival):
@@ -291,7 +388,7 @@ def no_proxy(panel, main, project, guest_ip):
             mutate(panel, "bind-domains", id=key, **change, expected=400)
             mutate(panel, "deploy", config=config | change, edit=True, expected=400)
         if config["method"] == "systemd":
-            native_access_errors(panel, app, config)
+            native_access_errors(panel, app, config, guest_ip)
             mutate(panel, "route-save", host=TCP, kind="tcp", target=key, port=PUBLISH,
                    enabled=True, previous="", expected=400)
             # The explicit bind wins even while the default host port is taken.
@@ -366,6 +463,7 @@ def no_proxy(panel, main, project, guest_ip):
         stop_remove(panel, resumed)
         assert_closed(PUBLISH)
         print(f"ok  none {config['method']} localhost:18080, reservation across stop, restart, opt-in and withdrawal")
+    existing_native_port(panel, configs[0], guest_ip)
     assert not panel.node("domains") and not panel.node("proxy")["routes"]
     assert pids(main) == sibling
     check_engine(panel, "none", False)
@@ -831,6 +929,8 @@ def managed(panel, credentials, project, options):
     eventually(lambda: check_engine(panel, mode, False), 25)
     assert not panel.node("domains")
     print("ok  managed routing, pinned trust, conflicts, pause, revalidation and final cleanup")
+    if cycle:
+        closed_compose_port(panel, project, gateway)
 
 
 def main():

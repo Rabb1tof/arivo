@@ -551,6 +551,10 @@ form .error:not(:empty) {
 input[aria-invalid='true'] {
   border-color: var(--red);
 }
+.warn {
+  color: var(--gold);
+  line-height: 1.55;
+}
 .service-link {
   display: inline-flex;
   align-items: center;

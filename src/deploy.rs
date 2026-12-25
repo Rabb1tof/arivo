@@ -609,8 +609,6 @@ impl Node {
                 if item.config.id() != id {
                     reserved.push(item.config.publish);
                     reserved.push(item.config.host_port());
-                } else if !item.config.direct {
-                    reserved.push(item.config.host_port());
                 }
             }
             if let Some(local) = data["local"].as_u64().and_then(|v| u16::try_from(v).ok()) {

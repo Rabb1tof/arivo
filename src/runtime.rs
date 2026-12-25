@@ -744,6 +744,65 @@ async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
     item.runtime.changed = now();
     Ok(())
 }
+async fn verify_native_port(config: &Config) -> Result<()> {
+    let port = config.port;
+    let unit = config.runtime() + ".service";
+    let bound = format!(":{port}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let raw = output(
+            program("/usr/bin/ss").args(["-H", "-ltnp", "sport", "=", &bound]),
+            3,
+            65536,
+        )
+        .await?;
+        let mut found = false;
+        for row in std::str::from_utf8(&raw)?.lines() {
+            let addr = row
+                .split_ascii_whitespace()
+                .nth(3)
+                .context("Не удалось прочитать адрес TCP")?;
+            if !config.direct_public {
+                ensure!(
+                    addr.starts_with("127.0.0.1:") || addr.starts_with("[::1]:"),
+                    "Служба пытается открыть {port} вне localhost. Проверьте HOST и параметры запуска"
+                );
+            }
+            let expected = if config.direct_public {
+                "0.0.0.0:"
+            } else {
+                "127.0.0.1:"
+            };
+            if addr.starts_with(expected) {
+                let owner = row
+                    .split("pid=")
+                    .skip(1)
+                    .filter_map(|s| s.split_once(',')?.0.parse::<u32>().ok())
+                    .any(|pid| {
+                        fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|groups| {
+                            groups
+                                .lines()
+                                .any(|g| g.split('/').any(|entry| entry == unit))
+                        })
+                    });
+                ensure!(
+                    owner,
+                    "Порт {port} принадлежит другой службе. Проверьте запуск"
+                );
+                found = true;
+            }
+        }
+        if found {
+            return Ok(());
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Служба не открыла порт {port} за 12 секунд. Проверьте поддержку HOST и PORT"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 pub async fn verify_running(item: &Deployment) -> Result<()> {
     if item.config.method == Method::Systemd {
         output(
@@ -755,6 +814,9 @@ pub async fn verify_running(item: &Deployment) -> Result<()> {
         .context("Служба не запустилась")?;
     } else {
         crate::containers::probe(item).await?
+    }
+    if item.config.direct && item.config.method == Method::Systemd && item.config.port > 0 {
+        verify_native_port(&item.config).await?;
     }
     if !item.config.health.is_empty() {
         let endpoint = item
@@ -781,32 +843,6 @@ pub async fn verify_running(item: &Deployment) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(650)).await;
         }
         ensure!(ready, "Приложение не прошло проверку HTTP");
-    }
-    if item.config.direct && item.config.method == Method::Systemd && item.config.port > 0 {
-        let port = item.config.port;
-        let raw = output(
-            program("/usr/bin/ss").args(["-H", "-ltn", "sport", "=", &format!(":{port}")]),
-            6,
-            65536,
-        )
-        .await?;
-        let listeners: Vec<_> = std::str::from_utf8(&raw)?
-            .lines()
-            .filter_map(|row| row.split_ascii_whitespace().nth(3))
-            .collect();
-        if item.config.direct_public {
-            ensure!(
-                listeners.contains(&format!("0.0.0.0:{port}").as_str()),
-                "Служба не открыла порт {port} на IP сервера. Проверьте поддержку HOST и PORT"
-            );
-        } else {
-            ensure!(
-                listeners
-                    .iter()
-                    .all(|addr| addr.starts_with("127.0.0.1:") || addr.starts_with("[::1]:")),
-                "Служба пытается открыть {port} вне localhost. Проверьте HOST и параметры запуска"
-            );
-        }
     }
     Ok(())
 }
@@ -1047,6 +1083,9 @@ pub async fn bind_addresses(
     if item.config.direct {
         if item.runtime.running && (!previous.config.direct || previous.config.publish != publish) {
             return Ok(json!(switch(root, item, Some(previous)).await?));
+        }
+        if !item.runtime.running && item.config.method == Method::Compose {
+            crate::containers::sync_ports(root, &item)?;
         }
         let local = item.config.host_port();
         item.runtime.endpoint = (local != 0).then(|| format!("127.0.0.1:{local}"));

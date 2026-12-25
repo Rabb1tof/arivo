@@ -609,13 +609,15 @@ on('verify-domain', async (host, b) => {
   root.textContent = 'Проверяем сертификат и ответ сервера…';
   try {
     const r = await mutate('domain-check', { domain: host });
-    root.textContent =
-      (r.local
-        ? 'Сертификат на сервере действителен. На устройстве нужны запись в hosts и доверие к локальному центру'
-        : r.addresses.join(', ')) +
+    const status =
+      (r.local ? 'Сертификат на сервере действителен' : r.addresses.join(', ')) +
       ' · ' +
       (r.tls ? 'HTTPS · HTTP ' + r.http_status : 'HTTPS ещё недоступен') +
       (r.http_status === 404 ? ' · По пути / нет страницы. Проверьте адрес приложения.' : '');
+    paint(
+      root,
+      html`${status}${r.local ? help('Для открытия ' + host + ' на своём устройстве добавьте имя в hosts или в локальный DNS и проверьте доверие к локальному центру.', 'Как открыть локальный домен') : ''}`,
+    );
   } catch (e) {
     failedCheck(
       root,
