@@ -41,6 +41,8 @@ async function run() {
       ),
     );
     await page.locator('#side [data-rail][data-id=settings]').click();
+    await page.locator('.section-links [data-id=addresses]').click();
+    await page.locator('.section-links [data-id=addresses][aria-pressed=true]').waitFor();
     const url = await page.locator('.network-info a').first().getAttribute('href');
     assert.equal(url, input.origin);
     console.log('ok  browser_http2_private_https_login_and_refresh');

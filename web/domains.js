@@ -143,7 +143,7 @@ function rowView(r) {
           ? html`${button('assign-name', 'Назначить', { id: r.host })}
             ${book.zones.includes(r.host) ? button('new-subdomain', 'Поддомен', { id: r.host, symbol: 'plus' }) : iconButton('use-zone', 'Использовать как зону', 'domains', r.host)}
             ${!book.zones.includes(r.host) ? iconButton('forget-name', 'Убрать из списка', 'close', r.host) : ''}`
-          : html`${button('verify-domain', 'Проверить HTTPS', { id: r.host, symbol: 'lock', disabled: !r.enabled })}
+          : html`${button('verify-domain', 'Проверить HTTPS', { id: r.host, symbol: 'lock', disabled: !r.enabled && !r.pending })}
             ${
               panelRow
                 ? button('domain-tab', 'Настроить', { id: 'panel', symbol: 'settings' })

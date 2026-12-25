@@ -106,6 +106,10 @@ async function run() {
     assert.equal(api.commands('route-firewall').at(-1).confirmation, 'approved-plan');
     await rules.getByText('Готово').click();
     api.firewall(null);
+    await act('domain-tab', 'all').click();
+    await act('verify-domain', 'new.example.org').click();
+    await by('.check-result').filter({ hasText: 'ответила эта панель' }).waitFor();
+    await act('domain-tab', 'panel').click();
     await act('access-mode', 'cancel').click();
     await confirm();
     await nav('settings');
@@ -124,6 +128,13 @@ async function run() {
       assert.equal(await act('panel-addresses').count(), 1);
     }
     console.log('ok  browser_domain_firewall_consent_dns_retry_and_independent_public_ip_toggle');
+    api.externalProxy(true);
+    await nav('overview');
+    await nav('settings');
+    await act('go', 'addresses').click();
+    await act('access-mode', 'direct').waitFor();
+    assert.equal(await publicIP.count(), 0);
+    api.externalProxy(false);
     await nav('overview');
     const shortcut = by('#home-projects tr[data-id="site:prod"] .icon.service-link');
     for (const width of [1380, 2269]) {
@@ -471,6 +482,9 @@ async function run() {
       }),
     );
     await act('verify-domain', 'app.example.test').click();
+    await by('.check-result').filter({ hasText: 'Внешний прокси недоступен' }).waitFor();
+    assert.equal(await act('retry-https').count(), 0);
+    await act('verify-domain', 'app.example.test').click();
     await by('.check-result').filter({ hasText: 'HTTPS · HTTP 204' }).waitFor();
     await act('edit-domain', 'app.example.test').click();
     await field('host').fill('shop.example.test');
@@ -611,6 +625,11 @@ async function run() {
     assert.equal(await by('#view .service-link').getAttribute('href'), 'https://app.example.test');
     await nav('services');
     console.log('ok  browser_only_primary_managed_service_links_to_the_application');
+    await act('service-menu', 'docker:weather').click();
+    await act('download-source', 'docker:weather').click();
+    await by('[data-form=download-logs]').filter({ hasText: 'docker:weather' }).waitFor();
+    await dismiss();
+    assert.equal(api.commands('service-log-export').length, 0);
     await act('service-menu', 'docker:weather').click();
     await act('restart-service').click();
     assert.equal(api.commands('service-restart').length, 0);

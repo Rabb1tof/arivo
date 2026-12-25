@@ -151,6 +151,7 @@ async function fixture(page) {
     redirectPanel = false;
   let versionHeader = '0.2.0',
     directIP = true,
+    externalProxy = false,
     firewallPlan = null;
   const file = ({ target, lines }) => {
     assert.ok([500, 2000, 10000].includes(lines));
@@ -340,8 +341,8 @@ async function fixture(page) {
     'retry-https': () => ({ ready: false }),
     'panel/access-check': () => ({ addresses: ['192.0.2.2'], connected: '192.0.2.2', panel: true }),
     'panel/access': () => ({
-      ip_origin: lan ? undefined : 'https://192.0.2.2:8731',
-      ip_enabled: !lan && directIP,
+      ip_origin: lan || externalProxy ? undefined : 'https://192.0.2.2:8731',
+      ip_enabled: !lan && !externalProxy && directIP,
       tls: !lan,
       direct: lan ? undefined : 'https://192.0.2.2:8731',
       mode: lan ? 'private' : 'domain',
@@ -630,6 +631,8 @@ async function fixture(page) {
     const name = node ? parts[2] : parts.join('/');
     const body = req.postDataJSON() || {};
     calls.push({ name, node, body });
+    if (name === 'domain-check' && body.domain === external.host && commands(name).length === 1)
+      return route.fulfill({ status: 400, json: { error: 'Внешний прокси недоступен' } });
     if (name === 'panel/access-check' && commands(name).length === 2)
       return route.fulfill({
         status: 400,
@@ -697,6 +700,9 @@ async function fixture(page) {
   };
   return {
     commands,
+    externalProxy: (enabled) => {
+      externalProxy = enabled;
+    },
     upgrade: (version) => {
       versionHeader = version;
     },
