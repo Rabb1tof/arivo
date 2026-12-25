@@ -204,6 +204,21 @@ class AccessTests(unittest.TestCase):
         self.assertTrue(any(row["kind"] == "security" for row in view["items"]))
         self.panel.node("domain-check", operation(domain="bad domain"), expected=400)
 
+    def test_domain_catalog_is_independent_of_routes_and_import_is_atomic(self):
+        names = [f"zone-{i:03}.test" for i in range(100)]
+        route = "panel/domain-catalog"
+        self.panel.send(route, {"node": "unregistered", "action": "add", "names": names}, 400)
+        saved = self.panel.send(route, {"action":"add","names":names,"zones":True})
+        self.assertTrue(set(names) <= set(saved["names"]))
+        self.assertTrue(set(names) <= set(saved["zones"]))
+        self.assertEqual(self.panel.node("domains"), [])
+        self.panel.send(route, {"action":"add","names":["good.test", "https://bad.test"]}, 400)
+        self.assertEqual(self.panel.send(route), saved)
+        self.assertEqual(self.panel.send(route, {"action":"default","names":[names[-1]]})["zones"][0], names[-1])
+        self.panel.send(route, {"action":"unzone","names":names})
+        remaining = self.panel.send(route, {"action":"forget","names":names})
+        self.assertFalse(set(names) & set(remaining["names"]))
+
     def test_domain_change_requires_real_route_and_verified_address(self):
         self.panel.send("panel/access-stage", {"domain": "bad host"}, 400)
         self.panel.send("panel/access-stage", {"domain": "panel.example.org"}, 400)

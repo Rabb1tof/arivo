@@ -19,9 +19,21 @@ import {
   close,
   toast,
   empty,
-  facts,
+  icon,
+  tabs,
 } from './components.js';
-import { state, call, mutate, refresh, panel } from './client.js';
+import { state, call, mutate, refresh, panel, go } from './client.js';
+import { panelDomains, stagePanel } from './panel-domains.js';
+import {
+  changeCatalog,
+  readCatalog,
+  parseNames,
+  inventory,
+  chooseZone,
+  chooseName,
+  nameLimit,
+} from './catalog.js';
+import { domainValues, domainEditor } from './domain-fields.js';
 import { submitTask } from './deployments.js';
 
 let items = [],
@@ -67,162 +79,409 @@ const manual = (r) => {
     </div>
   </details>`;
 };
-const list = () =>
-  html`<section class="card pad">
-    ${
-      routes.length
-        ? routes.map(
-            (r) =>
-              html`<div class="list-row">
-                <div class="grow">
-                  <b class="break"
-                    >${r.enabled ? html`<a href="https://${r.host}" target="_blank" rel="noopener noreferrer">${r.host}</a>` : r.host}</b
-                  >
-                  <small class="break"
-                    >${r.instance} ·
-                    ${r.redirect_to ? 'Перенаправление → ' + r.redirect_to : items.find((p) => p.id === r.instance)?.domains[0] === r.host ? 'Основной домен' : 'Дополнительный домен'}</small
-                  >
-                  ${!r.redirect_to ? html`<small class="trunc">Внутренний адрес ${r.target}</small>` : ''}
-                  ${Object.entries(r.paths || {}).map(([prefix, target]) => html`<small class="break">${prefix} → ${target}</small>`)}
-                  ${r.external ? manual(r) : html`<small class="${r.enabled ? 'good' : 'muted'}">${r.enabled ? 'Маршрут включён' : 'Инстанс остановлен'}</small>`}
-                  <div class="check-result"></div>
-                </div>
-                <div class="actions">
-                  ${button('verify-domain', 'Проверить HTTPS', { id: r.host, symbol: 'lock', disabled: !r.enabled })}
-                  ${iconButton('edit-domain', 'Изменить домен', 'settings', r.host)}
-                  ${iconButton('unlink', 'Отвязать домен', 'close', r.host)}
-                </div>
-              </div>`,
-          )
-        : empty('К этому серверу ещё не привязаны домены.')
-    }
-  </section>`;
-export async function domains(signal) {
-  [items, routes] = await Promise.all([call('projects', {}, signal), call('domains', {}, signal)]);
-  return {
-    view: html`${heading('Маршруты', primary('bind', 'Привязать домен', 'plus'), 'Укажите A или AAAA для сервера. Если на портах 80 и 443 уже работает ваш прокси, используйте готовый маршрут без изменения других сайтов.')}
-    ${list()}
-    ${card('Поддомены по умолчанию', zoneForm(), '', 'Arivo предлагает адрес при создании инстанса. Любой адрес можно изменить или оставить пустым.')} `,
-  };
-}
-export const zoneForm = () =>
-  form(
-    'zone',
-    field('zone', 'Зона поддоменов', state.settings.zone || '', { placeholder: 'example.org' }),
-  );
-onForm('zone', async (data) => {
-  const zone = data.zone.trim().toLowerCase();
-  if (zone && !/^(?:[a-z0-9][a-z0-9-]*\.)+[a-z0-9-]+$/.test(zone))
-    throw Error('Введите доменное имя без схемы и порта.');
-  state.settings = await panel('save-settings', { ...state.settings, zone });
-  toast('Настройки сохранены');
-});
-function suggest(id) {
-  const [name, instance] = id.split(':');
-  return state.settings.zone
-    ? name + (instance === 'prod' ? '' : '-' + instance) + '.' + state.settings.zone
-    : '';
-}
-// Both the deploy form and the route dialog keep the first name as the
-// canonical URL. Comma-separated input still works for pasted lists.
-function aliasField(value) {
-  return html`<div class="alias-row">
-    ${field('alias', 'Дополнительный домен', value, { placeholder: 'www.example.org', maxLength: 253 })}
-    <div class="actions">
-      ${button('primary-name', 'Сделать основным', { kind: 'small' })}
-      ${iconButton('drop-name', 'Убрать домен', 'close')}
+const pageSize = 25;
+let book,
+  access,
+  rows = [],
+  filter = 'all',
+  page = 0,
+  query = '';
+const picked = new Set();
+const categories = [
+  ['all', 'Все'],
+  ['panel', 'Панель'],
+  ['app', 'Приложения'],
+  ['free', 'Свободные'],
+  ['zones', 'Зоны'],
+];
+const local = () => state.node === 'local';
+const count = (type) =>
+  type === 'zones'
+    ? book.zones.length
+    : type === 'panel'
+      ? (access.domains?.length || 0) + Number(!!access.pending)
+      : rows.filter((r) => type === 'all' || r.kind === type).length;
+const canPublish = () => local() && access.managed && access.local_port && !access.pending;
+const apps = () =>
+  state.nodes.find((n) => n.id === state.node)?.control === false
+    ? []
+    : items.filter((p) => p.port);
+const freeNames = () => rows.filter((r) => r.kind === 'free').map((r) => r.host);
+function rowView(r) {
+  const panelRow = r.kind === 'panel';
+  const free = r.kind === 'free';
+  const info = r.pending
+    ? 'Ждёт подтверждения'
+    : r.redirect_to
+      ? 'Переход → ' + r.redirect_to
+      : free
+        ? 'Свободен'
+        : r.primary
+          ? 'Основной домен'
+          : 'Дополнительный домен';
+  const destination = panelRow ? 'Панель Arivo' : free ? 'Назначение не выбрано' : r.instance;
+  return html`<article class="domain-entry list-row" data-host="${r.host}">
+    <div class="domain-identity">
+      ${free ? html`<input type="checkbox" class="domain-check" data-change="select-domain" data-id="${r.host}" aria-label="Выбрать ${r.host}" ${picked.has(r.host) ? 'checked' : ''} />` : html`<span class="domain-kind">${icon(panelRow ? 'settings' : 'layers', 17)}</span>`}
+      <div class="grow">
+        <b class="break"
+          >${r.enabled ? html`<a href="https://${r.host}${panelRow ? '/#domains/panel' : ''}" target="_blank" rel="noopener noreferrer">${r.host}${icon('external', 14)}</a>` : r.host}</b
+        >
+        <small class="break">${info}</small>
+        ${r.external ? manual(r) : ''}
+        <small class="check-result" role="status"></small>
+      </div>
     </div>
-  </div>`;
-}
-export function domainEditor(name, names, redirect = false, external = false) {
-  const agent = state.nodes.find((n) => n.id === state.node);
-  const oldAgent = state.node !== 'local' && /^0\.1\.[0-4](?:$|[-+])/.test(agent?.version);
-  return html`<div class="domain-editor">
-    ${field(name, 'Основной домен', names[0] || '', {
-      placeholder: name === 'host' ? 'example.org' : 'Без домена',
-      required: name === 'host',
-    })}
-    <div class="alias-fields">${names.slice(1).map(aliasField)}</div>
-    <div class="actions">
-      ${button('add-name', 'Добавить домен', { symbol: 'plus', disabled: names.length >= 16 })}
+    <div class="domain-destination">
+      <span class="break">${destination}</span>
+      ${free ? '' : html`<small class="${r.pending ? '' : r.enabled ? 'good' : 'muted'}">${r.pending ? 'Войдите на новом адресе' : r.external ? 'Внешний прокси' : r.enabled ? 'Маршрут включён' : 'Инстанс остановлен'}</small>`}
+      ${r.kind === 'app' && !r.redirect_to ? Object.keys(r.paths || {}).map((prefix) => html`<small class="route-chip">${prefix}</small>`) : ''}
     </div>
-    <div class="domain-redirect" ${names.length < 2 ? 'hidden' : ''}>
+    <div class="actions">
       ${
-        oldAgent
-          ? html`<small>Для перенаправления обновите агент до версии 0.1.5 или новее.</small>`
-          : external
-            ? html`<small>Перенаправление настраивается во внешнем прокси.</small>`
-            : html`${toggle('redirect_aliases', 'Перенаправлять на основной домен', redirect)}
-                <small
-                  >Без перенаправления каждый адрес открывается отдельно. При перенаправлении
-                  сохраняются путь и параметры ссылки.</small
-                >`
+        free
+          ? html`${button('assign-name', 'Назначить', { id: r.host })}
+            ${book.zones.includes(r.host) ? button('new-subdomain', 'Поддомен', { id: r.host, symbol: 'plus' }) : iconButton('use-zone', 'Использовать как зону', 'domains', r.host)}
+            ${!book.zones.includes(r.host) ? iconButton('forget-name', 'Убрать из списка', 'close', r.host) : ''}`
+          : html`${button('verify-domain', 'Проверить HTTPS', { id: r.host, symbol: 'lock', disabled: !r.enabled })}
+            ${
+              panelRow
+                ? button('domain-tab', 'Настроить', { id: 'panel', symbol: 'settings' })
+                : html`${iconButton('edit-domain', 'Изменить домен', 'settings', r.host)}
+                  ${iconButton('unlink', 'Отвязать домен', 'close', r.host)}`
+            }`
       }
     </div>
-  </div>`;
+  </article>`;
 }
-function namesIn(root) {
-  return Array.from(root.querySelectorAll('input[type=text]')).flatMap((input) =>
-    input.value
-      .split(',')
-      .map((name) => name.trim().toLowerCase())
-      .filter(Boolean),
+function matching() {
+  return rows.filter(
+    (r) =>
+      (filter === 'all' || filter === r.kind) &&
+      (r.host + ' ' + (r.instance || '') + (r.kind === 'panel' ? ' панель arivo' : ''))
+        .toLowerCase()
+        .includes(query),
   );
 }
-export function domainValues(f) {
-  const root = f.querySelector('.domain-editor');
-  const domains = namesIn(root);
-  if (new Set(domains).size !== domains.length) throw Error('Один и тот же домен указан дважды.');
-  if (domains.length > 16) throw Error('К одному инстансу можно подключить до 16 доменов.');
-  if (domains.length && !root.querySelector('input').value.trim())
-    throw Error('Укажите основной домен или выберите его из списка.');
+function list() {
+  const found = matching(),
+    start = page * pageSize;
+  const n = found.filter((r) => r.kind === 'free').length;
+  return html`<section class="card pad address-list">
+    <div class="spread wrap address-select">
+      <small
+        >${found.length ? 'Показано ' + (start + 1) + '–' + Math.min(start + pageSize, found.length) + ' из ' + found.length : 'Адресов нет'}</small
+      >
+      <div class="actions">
+        ${n ? button('select-free', n > nameLimit ? 'Выбрать первые ' + nameLimit : 'Выбрать свободные · ' + n, { kind: 'small' }) : ''}
+        ${
+          picked.size
+            ? html`${button('clear-names', 'Сбросить', { kind: 'small' })}
+              ${button('assign-picked', 'Назначить · ' + picked.size, { kind: 'primary' })}`
+            : ''
+        }
+      </div>
+    </div>
+    ${found.length ? found.slice(start, start + pageSize).map(rowView) : empty(query ? 'Совпадений нет.' : 'Здесь пока нет доменов. Добавьте адреса заранее или подключите уже работающий сайт.')}
+    ${
+      found.length > pageSize
+        ? html`<div class="actions end mt">
+            ${button('domain-page', 'Назад', { id: 'prev', disabled: page === 0 })}
+            <small>${page + 1} / ${Math.ceil(found.length / pageSize)}</small>
+            ${button('domain-page', 'Далее', { id: 'next', disabled: start + pageSize >= found.length })}
+          </div>`
+        : ''
+    }
+  </section>`;
+}
+function zoneView() {
+  return html`<div class="domain-panel-layout">
+    ${card(
+      'Зоны поддоменов',
+      html`<p>
+          Выберите зону при создании поддомена или развёртывании. Первая зона используется по
+          умолчанию.
+        </p>
+        <div>
+          ${
+            book.zones.length
+              ? book.zones.map(
+                  (zone, i) =>
+                    html`<div class="list-row zone-entry">
+                      <div class="grow">
+                        <b class="break">${zone}</b
+                        >${!i ? html`<small class="good">По умолчанию</small>` : ''}
+                      </div>
+                      <div class="actions">
+                        ${button('new-subdomain', 'Поддомен', { id: zone, symbol: 'plus' })}
+                        ${i ? button('default-zone', 'По умолчанию', { id: zone }) : ''}
+                        ${iconButton('remove-zone', 'Убрать зону ' + zone, 'close', zone)}
+                      </div>
+                    </div>`,
+                )
+              : empty('Сохранённых зон пока нет.')
+          }
+        </div>`,
+    )}
+    ${card(
+      'Добавить зоны',
+      form(
+        'zone',
+        html`${nameBox('zone', 'Базовые домены', 'example.org\nmy-site.test')}
+          <small
+            >Каждое имя также появится в списке доменов. DNS настраивается у провайдера.</small
+          >`,
+        'Добавить зоны',
+      ),
+    )}
+  </div>`;
+}
+export async function domains(signal) {
+  const node = state.node;
+  const panelPage = state.id === 'panel';
+  const [projects, active, catalog, addr] = await Promise.all([
+    panelPage && !local() ? [] : call('projects', {}, signal),
+    panelPage && !local() ? [] : call('domains', {}, signal),
+    readCatalog(signal, panelPage ? 'local' : node),
+    panel('access', {}, signal),
+  ]);
+  if (signal.aborted) return;
+  items = projects;
+  routes = active;
+  book = catalog;
+  access = addr;
+  rows = inventory(book, items, routes, local() || panelPage ? access : null);
+  picked.clear();
+  page = 0;
+  query = '';
+  filter = categories.some(([k]) => k === state.id) ? state.id : 'all';
+  const controls = html`<div class="actions">
+    ${book.zones.length ? button('new-subdomain', 'Поддомен', { symbol: 'plus' }) : ''}
+    ${apps().length ? button('bind', 'Привязать к приложению', { symbol: 'domains' }) : ''}
+    ${primary('add-domains', 'Добавить домены', 'plus')}
+  </div>`;
   return {
-    domains,
-    redirect_aliases: domains.length > 1 && !!f.elements.redirect_aliases?.checked,
+    view: html`<div class="domain-tabs">
+        ${tabs(
+          'Домены',
+          categories.map(([id, label]) => [id, label + ' · ' + count(id)]),
+          filter,
+          'domain-tab',
+        )}
+      </div>
+      ${
+        panelPage
+          ? panelDomains(addr, local() ? freeNames() : [])
+          : filter === 'zones'
+            ? zoneView()
+            : html` <div class="spread wrap domain-tools">
+                  <input
+                    type="search"
+                    id="domain-query"
+                    placeholder="Найти домен или инстанс"
+                    aria-label="Найти домен или инстанс"
+                  />
+                  ${controls}
+                </div>
+                ${access.pending && local() ? html`<div class="card pad spread wrap"><span>Панель · ${access.pending} ждёт подтверждения</span>${button('domain-tab', 'Проверить адрес', { id: 'panel' })}</div>` : ''}
+                <div id="address-rows">${list()}</div>`
+      }`,
+    mount() {
+      const search = $('#domain-query');
+      if (search)
+        search.oninput = () => {
+          query = search.value.trim().toLowerCase();
+          page = 0;
+          picked.clear();
+          redraw();
+        };
+    },
   };
 }
-function syncNames(root) {
-  const inputs = root.querySelectorAll('input[type=text]');
-  const multiple = inputs.length > 1 || namesIn(root).length > 1;
-  root.querySelector('[data-action=add-name]').disabled = inputs.length >= 16;
-  root.querySelector('.domain-redirect').hidden = !multiple;
-  if (!multiple && root.querySelector('.switch')) root.querySelector('.switch').checked = false;
-  inputs[0].required = inputs[0].name === 'host' || namesIn(root).length > 0;
+function redraw() {
+  paint('#address-rows', list());
 }
-document.addEventListener('input', (e) => {
-  const root = e.target.closest('.domain-editor');
-  if (root) {
-    syncNames(root);
-    const error = root.closest('form[data-form=bind-domain]')?.querySelector('[role=alert]');
-    if (error) error.textContent = '';
+on('domain-tab', (id) => go('domains', id === 'all' ? '' : id));
+on('domain-page', (direction) => {
+  page += direction === 'next' ? 1 : -1;
+  redraw();
+  $('#domain-query').scrollIntoView({ block: 'nearest' });
+});
+onChange('select-domain', (_, input, name) => {
+  if (input.checked && picked.size >= nameLimit) {
+    input.checked = false;
+    throw Error('Выберите до 128 адресов.');
   }
+  if (input.checked) picked.add(name);
+  else picked.delete(name);
+  redraw();
 });
-on('add-name', (_, b) => {
-  const root = b.closest('.domain-editor');
-  const row = document.createElement('div');
-  paint(row, aliasField(''));
-  root.querySelector('.alias-fields').append(row.firstElementChild);
-  syncNames(root);
-  root.querySelector('.alias-row:last-child input').focus();
+on('select-free', () => {
+  picked.clear();
+  for (const r of matching()) if (r.kind === 'free' && picked.size < nameLimit) picked.add(r.host);
+  redraw();
 });
-on('drop-name', (_, b) => {
-  const root = b.closest('.domain-editor');
-  b.closest('.alias-row').remove();
-  root.querySelector('input').dispatchEvent(new Event('input', { bubbles: true }));
-  root.querySelector('[data-action=add-name]').focus();
+on('clear-names', () => {
+  picked.clear();
+  redraw();
 });
-on('primary-name', (_, b) => {
-  const first = b.closest('.domain-editor').querySelector('input');
-  const alias = b.closest('.alias-row').querySelector('input');
-  if (!alias.value.trim()) return alias.focus();
-  [first.value, alias.value] = [alias.value.trim().toLowerCase(), first.value.trim().toLowerCase()];
-  first.dispatchEvent(new Event('input', { bubbles: true }));
-  first.focus();
+function nameBox(name, label, placeholder, initial = '') {
+  return html`<label class="field"
+    ><span>${label}</span>
+    <textarea
+      name="${name}"
+      maxlength="32768"
+      required
+      spellcheck="false"
+      rows="5"
+      placeholder="${placeholder}"
+    >
+${initial}</textarea>
+    <small>До 128 имён за раз. Разделяйте их переносом строки, пробелом или запятой.</small></label
+  >`;
+}
+function destination(selectTarget = false) {
+  return select(
+    'target',
+    'Назначение',
+    [
+      selectTarget ? ['-', 'Выберите назначение'] : ['', 'Оставить свободными'],
+      ...(canPublish() ? [['@panel', 'Панель Arivo']] : []),
+      ...apps().map((p) => [p.id, p.project + ' · ' + p.instance]),
+    ],
+    selectTarget ? '-' : '',
+  );
+}
+function addNames(names) {
+  dialog(
+    names.length ? 'Назначить домены' : 'Добавить домены',
+    form(
+      'save-domains',
+      html`
+        ${nameBox('names', 'Доменные имена', 'example.org\nwww.example.org', names.join('\n'))}
+        ${destination(names.length > 0)}
+        ${toggle('asZones', 'Использовать также как зоны поддоменов', false)}
+        <small
+          >Свободные имена сохраняются без публикации. Для панели подтверждайте адреса по одному.
+          Настройте DNS отдельно.</small
+        >
+      `,
+      names.length ? 'Назначить' : 'Добавить',
+    ),
+  );
+}
+on('add-domains', () => addNames([]));
+on('assign-name', (host) => addNames([host]));
+on('assign-picked', () => addNames([...picked]));
+on('new-subdomain', (base) => {
+  dialog(
+    'Создать поддомен',
+    form(
+      'subdomain',
+      html`
+        <div class="domain-pair">
+          ${field('prefix', 'Поддомен', '', { placeholder: 'app', required: true, maxLength: 190 })}${chooseZone(book.zones, base)}
+        </div>
+        <div class="hostname-preview break" role="status"></div>
+        ${destination()}<small
+          >Нужна запись DNS для поддомена или подходящая запись со звёздочкой.</small
+        >
+      `,
+      'Создать',
+    ),
+  );
+  const f = $('[data-form=subdomain]');
+  f.oninput = () => {
+    f.querySelector('.hostname-preview').textContent =
+      (f.elements.prefix.value.trim().toLowerCase() || 'app') + '.' + f.elements.zone.value;
+  };
+  f.oninput();
 });
+async function assign(names, target, asZones, f) {
+  const node = state.node;
+  if (target === '-') throw Error('Выберите панель или инстанс.');
+  const app = apps().find((p) => p.id === target);
+  const occupied = rows.find(
+    (r) => r.kind !== 'free' && names.includes(r.host) && r.instance !== target,
+  );
+  if (target && occupied)
+    throw Error(occupied.host + ' уже используется. Сначала освободите адрес.');
+  if (target === '@panel' && names.length !== 1)
+    throw Error('Для панели выберите один домен и подтвердите вход на нём.');
+  const next = app ? [...new Set([...app.domains, ...names])] : [];
+  if (next.length > nameLimit) throw Error('У инстанса будет больше 128 доменов.');
+  if (target && target !== '@panel' && !app) throw Error('Инстанс недоступен.');
+  const submit = f.querySelector('[type=submit]');
+  const text = submit.textContent;
+  submit.disabled = true;
+  submit.textContent = 'Сохраняем…';
+  try {
+    await changeCatalog('add', names, asZones, node);
+    if (!f.isConnected || state.node !== node) return;
+    if (target === '@panel') return await stagePanel(names[0]);
+    if (app && next.length !== app.domains.length)
+      await submitTask(
+        'bind-domains',
+        { id: app.id, domains: next, previous_domains: app.domains },
+        app,
+      );
+    if (!f.isConnected || node !== state.node) return;
+    close();
+    toast((app ? 'Адреса ' + app.id : 'Сохранено в списке') + ' · ' + names.length);
+    go('domains', app ? 'app' : asZones ? 'zones' : '');
+  } finally {
+    submit.disabled = false;
+    submit.textContent = text;
+  }
+}
+onForm('save-domains', (data, f) => assign(parseNames(data.names), data.target, !!data.asZones, f));
+onForm('subdomain', (data, f) => {
+  const names = parseNames(data.prefix.trim() + '.' + data.zone);
+  if (names.length !== 1 || !names[0].endsWith('.' + data.zone))
+    throw Error('Укажите один поддомен.');
+  return assign(names, data.target, false, f);
+});
+onForm('zone', async (data) => {
+  await changeCatalog('add', parseNames(data.zone), true);
+  toast('Зоны сохранены');
+  refresh();
+});
+on('use-zone', async (name) => {
+  await changeCatalog('add', [name], true);
+  toast('Зона добавлена');
+  go('domains', 'zones');
+});
+on('default-zone', async (name) => {
+  await changeCatalog('default', [name]);
+  toast('Зона по умолчанию изменена');
+  refresh();
+});
+on('remove-zone', (name) =>
+  confirmAction(
+    'Убрать зону ' + name + '?',
+    'Имена и настроенные маршруты сохранятся.',
+    'Убрать',
+    async () => {
+      await changeCatalog('unzone', [name]);
+      refresh();
+    },
+  ),
+);
+on('forget-name', (name) =>
+  confirmAction(
+    'Убрать ' + name + ' из списка?',
+    'Будет удалено только сохранённое имя в Arivo. Записи DNS сохранятся.',
+    'Убрать',
+    async () => {
+      await changeCatalog('forget', [name]);
+      refresh();
+    },
+  ),
+);
 function routeFields(id, add) {
   const p = items.find((item) => item.id === id);
-  const names = p.domains.length ? [...p.domains] : [suggest(id)];
-  if (add && p.domains.length && names.length < 16) names.push('');
+  const names = p.domains.length ? [...p.domains] : [''];
+  if (add && p.domains.length && names.length < nameLimit) names.push('');
   return domainEditor(
     'host',
     names,
@@ -256,6 +515,7 @@ function edit(host, instance) {
           selected || projects[0].id,
           'host-project',
         )}
+        ${chooseName(freeNames())}
         <div class="route-fields">${routeFields(selected || projects[0].id, !selected)}</div>
         <p>Если порты свободны, Arivo подключит Caddy и запустит выдачу сертификата.</p>
       `,
@@ -267,10 +527,17 @@ function edit(host, instance) {
 on('bind', () => edit(''));
 on('edit-domain', (host) => edit(host));
 on('instance-domains', async (id, b) => {
-  const [projects, addresses] = await Promise.all([call('projects'), call('domains')]);
+  const [projects, addresses, catalog, addr] = await Promise.all([
+    call('projects'),
+    call('domains'),
+    readCatalog(),
+    local() ? panel('access') : null,
+  ]);
   if (!b.isConnected) return;
   items = projects;
   routes = addresses;
+  book = catalog;
+  rows = inventory(book, items, routes, addr);
   edit('', id);
 });
 onChange('host-project', (v, b) => {
@@ -285,7 +552,10 @@ onForm('bind-domain', async ({ id }, f) => {
   button.disabled = true;
   button.textContent = 'Сохраняем адреса…';
   try {
-    await submitTask('bind-domains', { id, ...names }, project);
+    const removed = project.domains.filter((d) => !names.domains.includes(d));
+    if (removed.length) await changeCatalog('add', removed);
+    if (!f.isConnected) return;
+    await submitTask('bind-domains', { id, ...names, previous_domains: project.domains }, project);
   } finally {
     button.disabled = false;
     button.textContent = 'Сохранить';
@@ -304,9 +574,12 @@ on('unlink', (host) => {
       : 'Для этого адреса будет снят маршрут. Инстанс продолжит работу.',
     'Отвязать',
     async () => {
+      const node = state.node;
+      await changeCatalog('add', [host]);
+      if (node !== state.node) return;
       await submitTask(
         'bind-domains',
-        { id: p.id, domains: p.domains.filter((d) => d !== host) },
+        { id: p.id, domains: p.domains.filter((d) => d !== host), previous_domains: p.domains },
         p,
       );
       refresh();
@@ -323,7 +596,8 @@ on('verify-domain', async (host, b) => {
         ? 'Сертификат Caddy на сервере действителен. На устройстве нужны запись в hosts и доверие к локальному центру'
         : r.addresses.join(', ')) +
       ' · ' +
-      (r.tls ? 'HTTPS · HTTP ' + r.http_status : 'HTTPS ещё недоступен');
+      (r.tls ? 'HTTPS · HTTP ' + r.http_status : 'HTTPS ещё недоступен') +
+      (r.http_status === 404 ? ' · По пути / нет страницы. Проверьте адрес приложения.' : '');
   } catch (e) {
     root.textContent = e.message;
   }

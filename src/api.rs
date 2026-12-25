@@ -453,6 +453,23 @@ async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result
                 db.load::<bool>("check-updates").await?.unwrap_or(true)
             ))
         }
+        "domain-catalog" => {
+            ensure!(
+                data.get("node").is_none_or(|v| v.is_string()),
+                "Выберите сервер"
+            );
+            let node = data["node"].as_str().unwrap_or("local").to_owned();
+            if node != "local" {
+                let servers = s.fleet.nodes(&s.node).await?;
+                ensure!(
+                    servers
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|d| d["id"] == node)),
+                    "Сервер не найден"
+                );
+            }
+            crate::catalog::call(db, &node, data).await
+        }
         "settings" => Ok(db
             .load::<Value>("settings")
             .await?

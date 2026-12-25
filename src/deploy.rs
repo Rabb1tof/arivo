@@ -282,7 +282,10 @@ impl Config {
                     && !v.contains(['\0', '\r', '\n'])),
             "Проверьте имена и значения переменных"
         );
-        ensure!(self.domains.len() <= 16, "Укажите до 16 доменов");
+        ensure!(
+            self.domains.len() <= crate::catalog::MAX_DOMAINS,
+            "Укажите до 128 доменов"
+        );
         ensure!(
             !self.redirect_aliases || self.domains.len() >= 2,
             "Для перенаправления нужны основной и дополнительный домены"
@@ -667,6 +670,12 @@ impl Node {
                         || data.get("redirect_aliases").is_some(),
                     "Укажите домены или внешний порт"
                 );
+                if let Some(previous) = data.get("previous_domains") {
+                    ensure!(
+                        *previous == json!(config.domains),
+                        "Домены уже изменились. Обновите список перед сохранением"
+                    );
+                }
                 if let Some(domains) = data.get("domains") {
                     config.domains = serde_json::from_value(domains.clone())?;
                     if config.domains.len() < 2 {

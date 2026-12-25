@@ -146,6 +146,98 @@ pub(super) async fn telegram_answer(
     Ok(answer)
 }
 
+// An incoming /command is disposable only if it is the entire message.
+// The private sender and chat are checked by input() before this is called.
+fn command_message(update: &Value, cmd: &str) -> Option<i64> {
+    let m = &update["message"];
+    let text = field(m, "text").trim();
+    if update.get("callback_query").is_some()
+        || m.get("forward_origin").is_some()
+        || m.get("reply_to_message").is_some()
+        || m["from"]["is_bot"] == true
+    {
+        return None;
+    }
+    let plain = text == cmd
+        || text.split_once('@').is_some_and(|(name, bot)| {
+            name == cmd
+                && !bot.is_empty()
+                && bot.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        });
+    plain
+        .then(|| m["message_id"].as_i64())
+        .flatten()
+        .filter(|id| *id > 0)
+}
+
+async fn chart(node: &Node, fleet: &crate::fleet::Fleet, server: &str) -> Result<Vec<u8>> {
+    let (total, points) = if server == "local" {
+        let total = node.metrics.latest.borrow().host.total;
+        (total, node.metrics.history("host", 86400).await?)
+    } else {
+        let total = fleet
+            .snapshots()
+            .await?
+            .into_iter()
+            .find(|(id, _, _)| id == server)
+            .and_then(|(_, _, s)| s)
+            .context("Нет данных агента")?
+            .host
+            .total;
+        let points = fleet
+            .call(server, "history", &json!({"series":"host","range":86400}))
+            .await?;
+        (total, serde_json::from_value(points)?)
+    };
+    tokio::task::spawn_blocking(move || crate::chart::render(&points, total, now())).await?
+}
+
+// Fixed field names. Caption and keyboard are encoded as Bot API form values.
+// The boundary is random, never derived from a command, address or caption.
+fn photo_request(
+    client: &reqwest::Client,
+    url: String,
+    payload: &Value,
+    png: &[u8],
+) -> reqwest::RequestBuilder {
+    let boundary = format!("arivo-{}", uuid::Uuid::new_v4().simple());
+    let mut body = Vec::with_capacity(png.len() + 4096);
+    let mut part = |name: &str, value: &str| {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    part("chat_id", field(payload, "chat_id"));
+    if let Some(keys) = payload.get("reply_markup") {
+        part("reply_markup", &keys.to_string());
+    }
+    if let Some(id) = payload["message_id"].as_i64() {
+        part("message_id", &id.to_string());
+        part(
+            "media",
+            &json!({"type":"photo","media":"attach://photo","caption":payload["text"],
+            "caption_entities":payload["entities"]})
+            .to_string(),
+        );
+    } else {
+        part("caption", field(payload, "text"));
+        part("caption_entities", &payload["entities"].to_string());
+    }
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"arivo.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+    body.extend_from_slice(png);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    client
+        .post(url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+}
+
 impl Notifications {
     fn telegram_url(&self, secret: &str, method: &str) -> String {
         #[cfg(test)]
@@ -220,52 +312,125 @@ impl Notifications {
         Ok(command)
     }
 
+    // The reply has already succeeded. Best-effort cleanup cannot change
+    // its delivery state or cause a second reply on a Telegram error.
+    async fn delete_telegram(&self, ch: &Channel, id: i64) {
+        static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let Ok(client) = self.client().await else {
+            return;
+        };
+        let req = client
+            .post(self.telegram_url(&ch.secret, "deleteMessage"))
+            .timeout(Duration::from_secs(3))
+            .json(&json!({"chat_id":ch.address,"message_id":id}));
+        if let Ok(permit) = LIMIT.acquire().await {
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = req.send().await;
+            });
+        }
+    }
+
     pub(super) async fn deliver_telegram(
         &self,
-        db: &Store,
+        node: &Node,
+        fleet: &crate::fleet::Fleet,
         id: i64,
         ch: &Channel,
         message: &str,
     ) -> Result<Option<i64>> {
-        let cmd = db.load::<String>(&format!("tg-reply:{id}")).await?;
+        let db = &node.db;
+        let (cmd, clean, summary, menu, last_photo) = db
+            .run(move |c| {
+                use crate::store::get;
+                let cmd = get::<String>(c, &format!("tg-reply:{id}"))?;
+                let clean = get::<i64>(c, &format!("tg-clean:{id}"))?;
+                let summary = get::<String>(c, &format!("tg-summary:{id}"))?;
+                let menu = get::<i64>(c, "tg-menu")?;
+                let photo = get::<(i64, i64)>(c, "tg-photo")?;
+                Ok((cmd, clean, summary, menu, photo))
+            })
+            .await?;
         let mut payload = telegram_payload(&ch.address, message);
-        let mut edit = None;
         if let Some(command) = &cmd {
             payload["reply_markup"] = keyboard(command);
-            edit = db.load::<i64>("tg-menu").await?;
         }
-        // Only a missing or uneditable menu allows creating a replacement.
-        // Network errors and rate limits must not turn every tap into a new message.
+        let mut edit = cmd.as_ref().and(menu);
+        let was_photo = last_photo.is_some_and(|(mid, _)| Some(mid) == edit);
+        let wants_photo = ch.charts && (cmd.as_deref() == Some("/status") || summary.is_some());
+        // Refresh the caption between minute samples without re-uploading a file.
+        let minute = now() / 60;
+        let mut reuse =
+            wants_photo && was_photo && last_photo.is_some_and(|(_, time)| time == minute);
+        let mut picture = if wants_photo && !reuse {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                chart(node, fleet, summary.as_deref().unwrap_or("local")),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+        let mut replace = None;
+        let client = self.client().await?;
         loop {
-            let method = if let Some(menu) = edit {
-                payload["message_id"] = json!(menu);
-                "editMessageText"
+            // Telegram can add media to a text menu, but not remove it. Only
+            // retire the bot's previous chart after a new text menu succeeds.
+            if was_photo && edit.is_some() && picture.is_none() && !reuse {
+                replace = edit.take();
+            }
+            if let Some(mid) = edit {
+                payload["message_id"] = json!(mid);
             } else {
-                "sendMessage"
+                payload.as_object_mut().unwrap().remove("message_id");
+            }
+            let url = |method| self.telegram_url(&ch.secret, method);
+            let request = if let Some(png) = &picture {
+                let method = if edit.is_some() {
+                    "editMessageMedia"
+                } else {
+                    "sendPhoto"
+                };
+                photo_request(client, url(method), &payload, png)
+            } else if reuse {
+                client.post(url("editMessageCaption")).json(&json!({
+                    "chat_id":ch.address,"message_id":edit,"caption":message,
+                    "caption_entities":payload["entities"],"reply_markup":payload["reply_markup"]
+                }))
+            } else {
+                client
+                    .post(url(if edit.is_some() {
+                        "editMessageText"
+                    } else {
+                        "sendMessage"
+                    }))
+                    .json(&payload)
             };
-            let res = self
-                .client()
-                .await?
-                .post(self.telegram_url(&ch.secret, method))
-                .json(&payload)
-                .send()
-                .await?;
+            let res = request.send().await?;
             let status = res.status();
             let response = telegram_response(res).await?;
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 return Ok(Some(retry_after(&response)));
             }
-            if edit.is_some() && status == reqwest::StatusCode::BAD_REQUEST {
+            if status == reqwest::StatusCode::BAD_REQUEST {
                 let reason = field(&response, "description").to_ascii_lowercase();
-                if reason.contains("message is not modified") {
-                    return Ok(None);
+                if edit.is_some() && reason.contains("message is not modified") {
+                    break;
                 }
-                if reason.contains("message to edit not found")
-                    || reason.contains("message can't be edited")
-                    || reason.contains("message can not be edited")
+                if edit.is_some()
+                    && (reason.contains("message to edit not found")
+                        || reason.contains("message can't be edited")
+                        || reason.contains("message can not be edited"))
                 {
-                    payload.as_object_mut().unwrap().remove("message_id");
                     edit = None;
+                    reuse = false;
+                    continue;
+                }
+                if picture.take().is_some() || reuse {
+                    // An unsupported photo must not suppress a text report.
+                    reuse = false;
                     continue;
                 }
             }
@@ -273,26 +438,45 @@ impl Notifications {
                 status.is_success() && response["ok"] == true,
                 "Telegram не принял сообщение"
             );
-            if cmd.is_some() && edit.is_none() {
-                let menu = response["result"]["message_id"]
-                    .as_i64()
+            if cmd.is_some() && (edit.is_none() || picture.is_some()) {
+                let mid = edit
+                    .or_else(|| response["result"]["message_id"].as_i64())
                     .filter(|v| *v > 0)
                     .context("Telegram не вернул номер сообщения")?;
                 let channel = ch.clone();
+                let photo = picture.is_some();
                 db.run(move |c| {
-                    if crate::store::get::<Config>(c, "channels")?.is_some_and(|cfg| {
+                    let tx = c.transaction()?;
+                    if crate::store::get::<Config>(&tx, "channels")?.is_some_and(|cfg| {
                         cfg.channels.get("telegram").is_some_and(|current| {
                             current.address == channel.address && current.secret == channel.secret
                         })
                     }) {
-                        crate::store::put(c, "tg-menu", &menu)?;
+                        crate::store::put(&tx, "tg-menu", &mid)?;
+                        if photo {
+                            crate::store::put(&tx, "tg-photo", &(mid, minute))?;
+                        } else {
+                            tx.execute("DELETE FROM kv WHERE k='tg-photo'", [])?;
+                        }
                     }
+                    tx.commit()?;
                     Ok(())
                 })
                 .await?;
             }
-            return Ok(None);
+            break;
         }
+        if let Some(mid) = replace {
+            self.delete_telegram(ch, mid).await;
+        }
+        if let Some(mid) = clean
+            && ch.delete_commands.unwrap_or(true)
+            && cmd.is_some()
+            && Some(mid) != menu
+        {
+            self.delete_telegram(ch, mid).await;
+        }
+        Ok(None)
     }
 
     pub(super) async fn telegram(
@@ -335,6 +519,11 @@ impl Notifications {
                 let Some(cmd) = self.input(&node.db, ch, update).await? else {
                     continue;
                 };
+                let clean = if ch.delete_commands.unwrap_or(true) {
+                    command_message(update, cmd)
+                } else {
+                    None
+                };
                 let answer=telegram_answer(node,fleet,cmd).await.unwrap_or_else(|_|"Arivo · Не удалось получить данные\nПовторите команду через несколько секунд.".into());
                 // Commit the reply and the polling cursor together. A restart
                 // between two updates must not replay the first command.
@@ -352,9 +541,10 @@ impl Notifications {
                         );
                         // Do not play back superseded menu pages after an outage.
                         tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel='telegram' AND state IN ('waiting','failed') AND (tries>0 OR due>0) AND EXISTS(SELECT 1 FROM kv WHERE k='tg-reply:'||deliveries.id)",[])?;
-                        tx.execute("DELETE FROM kv WHERE k GLOB 'tg-reply:*' AND NOT EXISTS (SELECT 1 FROM deliveries WHERE 'tg-reply:'||id=k AND state IN ('waiting','failed'))",[])?;
                         enqueue(&tx, "telegram", "local", &answer, true)?;
-                        crate::store::put(&tx,&format!("tg-reply:{}",tx.last_insert_rowid()),&cmd)?;
+                        let id=tx.last_insert_rowid();
+                        crate::store::put(&tx,&format!("tg-reply:{id}"),&cmd)?;
+                        if let Some(mid)=clean {crate::store::put(&tx,&format!("tg-clean:{id}"),&mid)?;}
                         crate::store::put(&tx, "tg-offset", &next)?;
                         tx.commit()?;
                         Ok(())
@@ -388,3 +578,7 @@ impl Notifications {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/telegram.rs"]
+mod scenarios;

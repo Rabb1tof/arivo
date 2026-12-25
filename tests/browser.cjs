@@ -203,7 +203,7 @@ async function run() {
     console.log('ok  browser_switch_launch_method_and_keep_draft');
     for (const [pageName, element] of [
       ['nodes', '[data-action=invite]'],
-      ['domains', '[data-action=bind]'],
+      ['domains', '[data-action=add-domains]'],
       ['cleanup', '[data-action=preview-clean]'],
       ['traffic', '#view .card'],
       ['security', '#security-list'],
@@ -241,14 +241,49 @@ async function run() {
     await by('dialog[open]').waitFor({ state: 'hidden' });
     console.log('ok  browser_invite_defaults_to_observation_and_explicitly_closes_listener');
     await nav('domains');
-    await by('[data-action=bind]').click();
-    await by('dialog').filter({ hasText: 'Нужен запущенный проект' }).waitFor();
-    await page.keyboard.press('Escape');
-    await by('[name=zone]').fill('Demo.Test');
+    await by('[data-action=add-domains]').click();
+    const names = Array.from(
+      { length: 100 },
+      (_, i) => 'host-' + String(i).padStart(3, '0') + '.arivo.test',
+    );
+    await by('dialog [name=names]').fill(names.join('\n'));
+    await by('dialog [type=submit]').click();
+    await by('[data-action=domain-tab][data-id=free]').filter({ hasText: '100' }).waitFor();
+    await by('[data-action=domain-tab][data-id=zones]').click();
+    await by('[name=zone]').fill('Demo.Test\nsecond.test');
     await by('[data-form=zone] button[type=submit]').click();
-    await by('#toast').filter({ hasText: 'Настройки сохранены' }).waitFor();
+    await by('#toast').filter({ hasText: 'Зоны сохранены' }).waitFor();
+    await by('[data-action=default-zone][data-id="second.test"]').click();
+    await by('.zone-entry').first().filter({ hasText: 'second.test' }).waitFor();
+    await shot('domain-zones');
+    await by('[data-action=new-subdomain][data-id="demo.test"]').click();
+    assert.equal(await by('dialog [name=zone]').inputValue(), 'demo.test');
+    await by('dialog [name=prefix]').fill('site');
+    await by('dialog [name=zone]').selectOption('second.test');
+    await by('.hostname-preview').filter({ hasText: 'site.second.test' }).waitFor();
+    await by('dialog [type=submit]').click();
+    await by('[data-action=domain-tab][data-id=free]').filter({ hasText: '103' }).waitFor();
+    await by('#domain-query').fill('site.second.test');
+    assert.equal(await by('.domain-entry').count(), 1);
+    await by('#domain-query').fill('');
+    await shot('domain-list');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await assertNoOverflow(page);
+    await shot('domain-list-mobile');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await nav('projects');
+    await by('[data-action=go][data-id=deploy]').click();
+    await by('#deploy-form [name=project]').fill('example');
+    await by('#deploy-form [name=zone]').selectOption('demo.test');
+    await by('[data-action=use-host]').filter({ hasText: 'example.demo.test' }).click();
+    assert.equal(await by('#deploy-form [name=domains]').inputValue(), 'example.demo.test');
+    await by('#deploy-form [name=savedHost]').selectOption('host-075.arivo.test');
+    assert.equal(await by('#deploy-form [name=domains]').inputValue(), 'host-075.arivo.test');
+    console.log('ok  browser_address_book_without_any_project_and_multiple_zones_in_deployment');
     await nav('settings');
-    assert.equal(await by('[name=zone]').inputValue(), 'demo.test');
+    await by('[data-action=domain-zones]').click();
+    await by('.zone-entry').first().filter({ hasText: 'second.test' }).waitFor();
+    await nav('settings');
     await by('[data-action=go][data-id=usage]').click();
     await by('#overhead').waitFor();
     await nav('overview');
@@ -262,6 +297,10 @@ async function run() {
     console.log('ok  browser_default_domain_events_usage_and_delivery_history');
     await by('[data-action=channel][data-id=telegram]').click();
     await by('dialog [name=secret]').waitFor();
+    assert.equal(await by('dialog [name=delete_commands]').isChecked(), true);
+    assert.equal(await by('dialog [name=charts]').isChecked(), false);
+    await by('dialog [name=charts]').check();
+    await shot('telegram-options');
     await page.keyboard.press('Escape');
     await by('[data-action=channel][data-id=webhook]').click();
     const endpoint = 'https://receiver.invalid/fixture-' + randomBytes(8).toString('hex');

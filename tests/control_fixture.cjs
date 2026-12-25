@@ -214,7 +214,26 @@ async function fixture(page) {
     return resume;
   }
   const commands = (name) => calls.filter((c) => c.name === name).map((c) => c.body);
+  let bot = {
+    enabled: true,
+    address: '12345',
+    has_secret: true,
+    delete_commands: true,
+    charts: false,
+  };
+  const catalog = { names: ['example.test'], zones: ['example.test'] };
   const responses = {
+    'panel/domain-catalog': ({ action, names = [], zones }) => {
+      if (action === 'add') {
+        catalog.names = [...new Set([...catalog.names, ...names])];
+        if (zones) catalog.zones = [...new Set([...catalog.zones, ...names])];
+      } else if (action === 'forget')
+        catalog.names = catalog.names.filter((n) => !names.includes(n));
+      else if (action === 'default')
+        catalog.zones = [names[0], ...catalog.zones.filter((n) => !names.includes(n))];
+      else if (action === 'unzone') catalog.zones = catalog.zones.filter((n) => !names.includes(n));
+      return catalog;
+    },
     'auth/status': () => ({
       registered: true,
       password: true,
@@ -260,8 +279,13 @@ async function fixture(page) {
     },
     'panel/invite': () => ({ code: 'test-invitation', expires: ts + 600, fingerprint: 'fixture' }),
     'panel/revoke': () => true,
+    'panel/channel-set': ({ channel, config }) => {
+      if (channel === 'telegram')
+        bot = { ...bot, delete_commands: config.delete_commands, charts: config.charts };
+      return true;
+    },
     'panel/channels': () => ({
-      channels: { webhook: { enabled: true, has_secret: true } },
+      channels: { telegram: bot, webhook: { enabled: true, has_secret: true } },
       rules: { traffic_gb: 5 },
     }),
     'panel/test-channel': () => true,

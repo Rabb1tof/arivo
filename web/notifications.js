@@ -114,6 +114,26 @@ on('channel', (id) => {
             : ''
         }
         ${field('secret', { telegram: 'Токен бота', mail: 'Пароль', discord: 'URL вебхука', webhook: 'HTTPS-адрес' }[id], '', { type: 'password', maxLength: 2048, autocomplete: 'new-password', required: !c.has_secret, placeholder: c.has_secret ? 'Оставьте пустым, чтобы сохранить' : '' })}
+        ${
+          id === 'telegram'
+            ? html`<div class="col telegram-settings">
+                <div class="col">
+                  ${toggle('delete_commands', 'Удалять команды после ответа', c.delete_commands !== false)}
+                  <small
+                    >Только распознанные команды в личном чате. Сообщения с дополнительным текстом
+                    сохраняются.</small
+                  >
+                </div>
+                <div class="col">
+                  ${toggle('charts', 'График CPU и ОЗУ в сводке', !!c.charts)}
+                  <small
+                    >До 24 часов истории в /status и ежедневном отчёте. Картинка создаётся на
+                    сервере при отправке.</small
+                  >
+                </div>
+              </div>`
+            : ''
+        }
         ${c.enabled ? html`<div>${button('disconnect', 'Отключить', { kind: 'danger', id })}</div>` : ''}
       `,
       c.enabled ? 'Сохранить' : 'Подключить',
@@ -123,6 +143,10 @@ on('channel', (id) => {
 });
 onForm('channel', async (data, f, channel) => {
   const config = { ...data, enabled: true, port: Number(data.port || 0) };
+  if (channel === 'telegram') {
+    config.delete_commands = f.elements.delete_commands.checked;
+    config.charts = f.elements.charts.checked;
+  }
   await panel('channel-set', { channel, config });
   close();
   refresh();

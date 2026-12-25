@@ -32,11 +32,16 @@ struct Channel {
     from: String,
     port: u16,
     server: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delete_commands: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    charts: bool,
 }
 impl Channel {
     fn public(&self) -> Value {
         json!({"enabled":self.enabled,"address":self.address,"has_secret":!self.secret.is_empty(),
-            "user":self.user,"server":self.server,"port":self.port,"from":self.from})
+            "user":self.user,"server":self.server,"port":self.port,"from":self.from,
+             "delete_commands":self.delete_commands.unwrap_or(true),"charts":self.charts})
     }
     fn validate(&self, id: &str) -> Result<()> {
         ensure!(
@@ -48,6 +53,7 @@ impl Channel {
         }
         match id {
             "telegram" => {
+                // Only private chats have command controls.
                 let (bot, key) = self
                     .secret
                     .split_once(':')
@@ -302,6 +308,11 @@ fn enqueue(
     command: bool,
 ) -> Result<()> {
     c.execute("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state!='waiting' ORDER BY id DESC LIMIT -1 OFFSET 255)",[])?;
+    if channel == "telegram" {
+        // Metadata is tiny and lives only as long as a delivery can be retried.
+        c.execute("DELETE FROM kv WHERE (k GLOB 'tg-clean:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
+            AND NOT EXISTS (SELECT 1 FROM deliveries WHERE id=cast(substr(k,instr(k,':')+1) as integer) AND state IN ('waiting','failed'))",[])?;
+    }
     let pending: i64 = c.query_row(
         "SELECT count(*) FROM deliveries WHERE state='waiting'",
         [],
@@ -419,7 +430,7 @@ impl Notifications {
             if reset_recipient {
                 tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel=? AND state IN ('waiting','failed')",[&key])?;
                 if key=="telegram" {
-                    tx.execute("DELETE FROM kv WHERE k='tg-menu' OR k GLOB 'tg-reply:*'",[])?;
+                    tx.execute("DELETE FROM kv WHERE k IN ('tg-menu','tg-photo') OR k GLOB 'tg-reply:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-summary:*'",[])?;
                     if reset_bot { tx.execute("DELETE FROM kv WHERE k IN ('tg-offset','tg-limited')",[])?; }
                 }
             }
@@ -505,7 +516,14 @@ impl Notifications {
         ensure!(res.status().is_success(), "Канал не принял сообщение");
         Ok(())
     }
-    async fn drain(&self, db: &Store, cfg: &Config, telegram: bool) -> Result<()> {
+    async fn drain(
+        &self,
+        node: &Node,
+        fleet: &crate::fleet::Fleet,
+        cfg: &Config,
+        telegram: bool,
+    ) -> Result<()> {
+        let db = &node.db;
         let pending=db.run(move|c|{
             if telegram && crate::store::get::<i64>(c,"tg-limited")?.is_some_and(|until|until>now()) {return Ok(vec![]);}
             let mut query=c.prepare("SELECT id,channel,message,tries FROM deliveries
@@ -518,7 +536,7 @@ impl Notifications {
             let state = if let Some(c) = cfg.channels.get(&key).filter(|c| c.enabled) {
                 let send = async {
                     if telegram {
-                        self.deliver_telegram(db, id, c, &message).await
+                        self.deliver_telegram(node, fleet, id, c, &message).await
                     } else {
                         self.deliver(&key, c, &message).await?;
                         Ok(None)
@@ -554,7 +572,13 @@ impl Notifications {
         Ok(())
     }
 
-    async fn deliveries(&self, db: &Store, cfg: &Config, telegram: bool) {
+    async fn deliveries(
+        &self,
+        node: &Node,
+        fleet: &crate::fleet::Fleet,
+        cfg: &Config,
+        telegram: bool,
+    ) {
         if telegram && !cfg.channels.contains_key("telegram") {
             std::future::pending::<()>().await;
         }
@@ -564,7 +588,7 @@ impl Notifications {
             &self.other_ready
         };
         loop {
-            let _ = self.drain(db, cfg, telegram).await;
+            let _ = self.drain(node, fleet, cfg, telegram).await;
             let _ = tokio::time::timeout(Duration::from_secs(3), ready.notified()).await;
         }
     }
@@ -674,8 +698,8 @@ impl Notifications {
             tokio::select! {
                 _=self.wake.notified()=>{},
                 _=telegram=>{},
-                _=self.deliveries(&node.db, &cfg, true)=>{},
-                _=self.deliveries(&node.db, &cfg, false)=>{},
+                _=self.deliveries(&node, &fleet, &cfg, true)=>{},
+                _=self.deliveries(&node, &fleet, &cfg, false)=>{},
                 _=evaluate=>{},
                 _=activity=>{},
             }
@@ -853,7 +877,24 @@ async fn send_messages(
         }
         if let Some(routes) = r.routes.get(topic) {
             for ch in routes {
-                queue(db, ch, id, msg.clone()).await?;
+                if ch == "telegram" && topic == "summary" {
+                    let server = id.to_owned();
+                    let text = msg.clone();
+                    db.run(move |c| {
+                        let tx = c.transaction()?;
+                        enqueue(&tx, "telegram", &server, &text, false)?;
+                        crate::store::put(
+                            &tx,
+                            &format!("tg-summary:{}", tx.last_insert_rowid()),
+                            &server,
+                        )?;
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await?;
+                } else {
+                    queue(db, ch, id, msg.clone()).await?;
+                }
             }
         }
     }
@@ -991,8 +1032,8 @@ mod tests {
         assert_eq!(db.load::<i64>("tg-offset").await?, Some(4));
         queue(&db, "discord", "local", "one".into()).await?;
         queue(&db, "webhook", "local", "two".into()).await?;
-        n.drain(&db, &cfg, true).await?;
-        n.drain(&db, &cfg, false).await?;
+        n.drain(&node, &fleet, &cfg, true).await?;
+        n.drain(&node, &fleet, &cfg, false).await?;
         let private = receive.try_recv()?;
         assert_eq!(private["chat_id"], "100");
         assert_eq!(receive.try_recv()?["allowed_mentions"]["parse"], json!([]));
@@ -1006,7 +1047,7 @@ mod tests {
             Ok(())
         })
         .await?;
-        n.drain(&db, &cfg, false).await?;
+        n.drain(&node, &fleet, &cfg, false).await?;
         assert_eq!(receive.try_recv()?["message"], "two");
         assert_eq!(
             n.call(&node, "deliveries", json!({})).await?[0]["state"],

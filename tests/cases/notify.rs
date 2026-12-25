@@ -86,6 +86,7 @@ async fn smtp(secure_start: bool) -> Result<()> {
         server: "localhost".into(),
         user: "arivo".into(),
         secret: crate::util::random_token(18),
+        ..Default::default()
     };
     tokio::time::timeout(
         Duration::from_secs(8),
@@ -464,11 +465,13 @@ async fn telegram_rate_limit_applies_to_new_commands_and_rotation_cancels_pendin
     let cfg = db.load::<Config>("channels").await?.unwrap();
     queue(&db, "telegram", "local", "old".into()).await?;
     let before = now();
-    n.drain(&db, &cfg, true).await?;
+    n.drain(&node, &crate::fleet::Fleet::new(db.clone()), &cfg, true)
+        .await?;
     assert!(db.load::<i64>("tg-limited").await?.unwrap() >= before + 33);
     db.run(|c| enqueue(c, "telegram", "local", "private answer", true))
         .await?;
-    n.drain(&db, &cfg, true).await?;
+    n.drain(&node, &crate::fleet::Fleet::new(db.clone()), &cfg, true)
+        .await?;
     let entries = n.call(&node, "deliveries", json!({})).await?;
     assert_eq!(entries[0]["tries"], 0);
     assert_eq!(entries[1]["tries"], 1);

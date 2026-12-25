@@ -164,7 +164,7 @@ export async function settings(signal) {
           'Доступ',
           html`${facts([
               ['Владелец', state.owner],
-              ['Адрес панели', location.origin],
+              ['Текущий адрес входа', location.origin],
               ['Ключ доступа', access.has_key ? 'Настроен' : 'Не добавлен'],
               [
                 'Второй фактор',

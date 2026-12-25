@@ -41,13 +41,19 @@ async function run() {
     await page.goto(origin + '/#settings');
     await field('code', '[data-form=handoff]').fill('transition');
     await submit('[data-form=handoff]');
+    await act('panel-addresses').click();
+    await page.waitForURL(/#domains\/panel$/);
     await act('access-confirm').click();
     await act('access-confirm').waitFor({ state: 'detached' });
     assert.equal(api.commands('panel/access-confirm').length, 1);
     await field('domain', '[data-form=access-stage]').fill('New.Example.Test');
     await submit('[data-form=access-stage]');
     await by('dialog').filter({ hasText: '127.0.0.1:8731' }).waitFor();
-    assert.equal(await by('dialog a').getAttribute('href'), 'https://new.example.test/#settings');
+    assert.equal(
+      await by('dialog a').getAttribute('href'),
+      'https://new.example.test/#domains/panel',
+    );
+    assert.match(await by('dialog .local-domain-hint').textContent(), /new.example.test.*hosts/);
     await dismiss();
     await act('access-mode', 'cancel').click();
     assert.equal(api.commands('panel/access-mode').length, 0);
@@ -399,6 +405,17 @@ async function run() {
     console.log('ok  browser_external_proxy_routes_match_path_segments');
     await by('summary.tipSummary').click();
     await by('pre').filter({ hasText: 'proxy_pass http://127.0.0.1:8080' }).waitFor();
+    const domainAnchor = by('.domain-entry[data-host="app.example.test"] b a');
+    assert.ok(
+      await domainAnchor.evaluate((a) => {
+        const icon = a.querySelector('svg').getBoundingClientRect();
+        const bounds = a.getBoundingClientRect();
+        return (
+          icon.left > bounds.left + 30 &&
+          Math.abs(icon.top + icon.height / 2 - bounds.top - bounds.height / 2) < 1
+        );
+      }),
+    );
     await act('verify-domain', 'app.example.test').click();
     await by('.check-result').filter({ hasText: 'HTTPS · HTTP 204' }).waitFor();
     await act('edit-domain', 'app.example.test').click();
@@ -431,6 +448,7 @@ async function run() {
     await shot('application-names-mobile');
     await page.setViewportSize({ width: 1380, height: 910 });
     await shot('application-names');
+    assert.equal(await field('redirect_aliases').isChecked(), true);
     await submit();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     const savedNames = api.commands('bind-domains').at(-1);
@@ -438,6 +456,91 @@ async function run() {
     assert.equal(savedNames.redirect_aliases, true);
     assert.equal(savedNames.id, 'site:dev');
     console.log('ok  browser_edit_multiple_domains_reorder_and_reject_duplicates');
+    await act('edit-domain', 'app.example.test').click();
+    await field('savedHost').selectOption('other.arivo.test');
+    assert.equal(await field('host').inputValue(), 'app.example.test');
+    assert.equal(await field('alias').last().inputValue(), 'other.arivo.test');
+    await dismiss();
+    console.log('ok  browser_selecting_free_domain_preserves_existing_primary');
+    await act('add-domains').click();
+    const group = Array.from(
+      { length: 100 },
+      (_, i) => 'site-' + String(i).padStart(3, '0') + '.example.test',
+    );
+    await field('names').fill(group.join('\n') + '\nSITE-001.EXAMPLE.TEST');
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await act('domain-tab', 'free')
+      .filter({ hasText: /10[1-9]/ })
+      .waitFor();
+    assert.equal(api.commands('bind-domains').length, 2);
+    await act('domain-tab', 'free').click();
+    await by('[data-action=domain-tab][data-id=free][aria-pressed=true]').waitFor();
+    await ready();
+    await by('#domain-query').fill('site-');
+    await by('.address-select').filter({ hasText: 'из 100' }).waitFor();
+    assert.equal(await by('.domain-entry').count(), 25);
+    await act('domain-page', 'next').click();
+    await by('[data-host="site-025.example.test"]').waitFor();
+    await act('domain-page', 'prev').click();
+    await by('[data-host="site-000.example.test"] input').check();
+    await act('clear-names').click();
+    await act('select-free').click();
+    await shot('bulk-assignment');
+    await by('[data-action=assign-picked]').filter({ hasText: '100' }).waitFor();
+    await act('assign-picked').click();
+    await field('target').selectOption('@panel');
+    await submit();
+    await by('dialog [role=alert]').filter({ hasText: 'один домен' }).waitFor();
+    assert.equal(api.commands('panel/access-stage').length, 1);
+    await field('target').selectOption('site:dev');
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await page.waitForURL(/#domains\/app$/);
+    await ready();
+    assert.deepEqual(api.commands('bind-domains').at(-1).domains, group);
+    console.log('ok  browser_import_100_free_names_select_across_pages_and_assign_once');
+    await act('domain-tab', 'all').click();
+    await by('[data-host="site-000.example.test"]').waitFor();
+    await act('assign-name', group[0]).click();
+    await field('target').selectOption('@panel');
+    await submit();
+    await by('dialog a').filter({ hasText: group[0] }).waitFor();
+    assert.equal(api.commands('panel/access-stage').at(-1).domain, group[0]);
+    await dismiss();
+    await act('access-mode', 'cancel').click();
+    await confirm();
+    await act('domain-tab', 'all').click();
+    await by('[data-host="site-000.example.test"]').waitFor();
+    await act('use-zone', group[0]).click();
+    await act('default-zone', group[0]).click();
+    await act('remove-zone', group[0]).click();
+    await confirm();
+    await act('domain-tab', 'all').click();
+    await act('forget-name', group[0]).click();
+    await confirm();
+    await by('[data-host="site-000.example.test"]').waitFor({ state: 'detached' });
+    await by('#domain-query').fill('site-099');
+    assert.equal(await by('.domain-entry').count(), 1);
+    console.log('ok  browser_free_name_panel_handoff_and_zones_without_changing_primary');
+    await nav('projects');
+    await act('edit-project', 'site:prod').click();
+    await input('alias').waitFor();
+    assert.equal(await input('alias').inputValue(), 'keep.example.test');
+    await act('drop-name').click();
+    await by('#deploy-form [type=submit]').filter({ hasText: 'Сохранить адреса' }).click();
+    await page.waitForURL(/#project\/site%3Aprod/);
+    const changedDomains = api.commands('bind-domains').at(-1);
+    assert.deepEqual(changedDomains.previous_domains, ['app.example.test', 'keep.example.test']);
+    assert.deepEqual(changedDomains.domains, ['app.example.test']);
+    assert.deepEqual(
+      api
+        .commands('panel/domain-catalog')
+        .filter((x) => x.action === 'add')
+        .at(-1).names,
+      ['keep.example.test'],
+    );
+    console.log('ok  browser_project_domain_edit_releases_alias_without_redeploy');
 
     await nav('services');
     await act('sync-services').click();
@@ -515,6 +618,23 @@ async function run() {
     assert.deepEqual(api.commands('panel/test-channel'), [{ channel: 'webhook', node: 'local' }]);
     assert.deepEqual(api.commands('panel/retry-delivery'), [{ channel: 'webhook', id: 41 }]);
     console.log('ok  browser_contract_cancel_test_notification_and_retry_a_failed_delivery');
+    await nav('integrations');
+    await act('channel', 'telegram').click();
+    assert.equal(await field('delete_commands').isChecked(), true);
+    assert.equal(await field('charts').isChecked(), false);
+    await field('delete_commands').uncheck();
+    await field('charts').check();
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await ready();
+    assert.equal(api.commands('panel/channel-set').at(-1).config.secret, '');
+    await act('channel', 'telegram').click();
+    assert.equal(await field('delete_commands').isChecked(), false);
+    assert.equal(await field('charts').isChecked(), true);
+    await field('delete_commands').check();
+    await shot('telegram-preferences');
+    await dismiss();
+    console.log('ok  browser_telegram_cleanup_and_charts_are_independent_and_keep_token');
 
     await nav('settings');
     await act('go', 'updates').click();

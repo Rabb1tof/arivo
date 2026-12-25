@@ -1,0 +1,198 @@
+.domain-tabs .switchView {
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: thin;
+}
+.domain-tabs .switchView button {
+  flex-shrink: 0;
+}
+.domain-tools input[type='search'] {
+  flex: 1 1 260px;
+  max-width: 410px;
+}
+.domain-tools .actions {
+  margin-left: auto;
+}
+.domain-panel-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(320px, 2fr);
+  align-items: start;
+  gap: 20px;
+}
+.domain-panel-layout .card,
+.domain-panel-layout .field,
+.domain-panel-layout .col,
+.domain-panel-layout .panel-names {
+  min-width: 0;
+}
+.domain-panel-layout .panel-names {
+  border-top: 0;
+  padding-top: 0;
+}
+.domain-panel-layout .zone-entry {
+  flex-wrap: wrap;
+}
+.zone-entry .grow {
+  min-width: 160px;
+}
+.domain-panel-layout .panel-names .list-row:first-of-type {
+  padding-top: 0;
+}
+.domain-entry.list-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto;
+  gap: 14px 20px;
+  padding-block: 18px;
+}
+.address-select {
+  min-height: 36px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--rule);
+}
+.domain-entry:last-child {
+  padding-bottom: 0;
+}
+.domain-destination,
+.domain-identity {
+  min-width: 0;
+}
+.domain-identity {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.domain-kind,
+.domain-check {
+  flex-shrink: 0;
+  color: var(--muted);
+  width: 18px;
+  height: 18px;
+}
+input.domain-check {
+  appearance: auto;
+  height: 18px;
+  width: 18px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--cta);
+  cursor: pointer;
+}
+.domain-entry .grow b > a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  color: var(--text);
+  text-decoration: none;
+}
+.domain-entry .grow b > a:hover,
+.domain-entry .grow b > a:focus-visible {
+  color: var(--cta);
+}
+.domain-entry .grow b a svg {
+  flex: 0 0 14px;
+  color: var(--muted);
+  vertical-align: middle;
+}
+.domain-entry small,
+.zone-entry small {
+  display: block;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  margin-top: 3px;
+}
+.domain-entry .check-result:empty {
+  display: none;
+}
+.domain-entry .route-chip {
+  display: inline-block;
+  color: var(--soft);
+  font-family: var(--mono);
+  margin-right: 8px;
+}
+.domain-entry details {
+  margin-top: 6px;
+}
+.domain-entry:has(details[open]) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.domain-entry:has(details[open]) .domain-identity {
+  grid-column: 1/-1;
+  align-items: start;
+}
+.domain-pair {
+  display: grid;
+  grid-template-columns: minmax(110px, 2fr) minmax(0, 3fr);
+  gap: 12px;
+}
+.hostname-preview {
+  color: var(--cta);
+  font-family: var(--mono);
+}
+@media (max-width: 1100px) {
+  .domain-panel-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .domain-panel-layout .card:last-child {
+    grid-row: 1;
+  }
+  .domain-entry.list-row,
+  .domain-entry:has(details[open]) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+  }
+  .domain-entry .domain-identity {
+    grid-column: 1/-1;
+  }
+  .domain-destination {
+    padding-left: 32px;
+  }
+}
+@media (max-width: 720px) {
+  .domain-tabs .switchView {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 15px;
+  }
+  .domain-tabs .switchView button {
+    max-width: 100%;
+    padding-block: 8px;
+  }
+  .domain-tools input[type='search'] {
+    max-width: none;
+  }
+  .domain-tools .actions {
+    margin-left: 0;
+  }
+  .domain-entry.list-row,
+  .domain-entry:has(details[open]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .domain-entry > .actions {
+    justify-content: start;
+  }
+  .domain-entry:has(.domain-check) .domain-destination {
+    display: none;
+  }
+  .domain-destination small {
+    display: inline;
+    margin-left: 10px;
+  }
+  .domain-panel-layout {
+    gap: 14px;
+  }
+  .domain-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.local-domain-hint {
+  padding: 12px;
+  background: var(--hover);
+  border-left: 3px solid var(--cta);
+  border-radius: 6px;
+  line-height: 1.55;
+}
+.local-domain-hint code {
+  color: var(--text);
+  font-size: inherit;
+}

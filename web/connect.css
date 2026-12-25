@@ -170,3 +170,12 @@
     padding-inline: 8px;
   }
 }
+.telegram-settings > .col {
+  gap: 6px;
+}
+.telegram-settings .row {
+  flex-wrap: nowrap;
+}
+.telegram-settings .switch {
+  flex-shrink: 0;
+}

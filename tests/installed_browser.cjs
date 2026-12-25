@@ -309,6 +309,9 @@ async function run() {
       assert.equal(await current.locator('.domainExample code').count(), 1);
       console.log('ok  browser_manual_git_update_and_existing_only_autodeploy_without_creation');
       await by('.projectTabs [data-action=project]').click();
+      await act('unpublish-port', id).click();
+      await act('confirm').click();
+      await serviceLink.waitFor({ state: 'detached' });
       await act('stop', id).click();
       await act('confirm').click();
       await act('start', id).waitFor();
@@ -473,9 +476,32 @@ async function run() {
     assert.equal(await by('dialog [name=host]').inputValue(), host);
     assert.equal(await by('dialog [name=id]').inputValue(), project + ':test');
     await page.keyboard.press('Escape');
-    await act('unlink', host).click();
-    await act('confirm').click();
-    await act('edit-domain', host).waitFor({ state: 'detached' });
+    const aliases = ['first.' + host, 'second.' + host];
+    await act('add-domains').click();
+    await by('dialog [name=names]').fill(aliases.join('\n'));
+    await by('dialog [name=target]').selectOption(project + ':test');
+    await by('dialog button[type=submit]').click();
+    await act('edit-domain', aliases[1]).waitFor();
+    await act('verify-domain', aliases[0]).click();
+    await by('.check-result')
+      .filter({ hasText: 'Сертификат Caddy на сервере действителен' })
+      .waitFor();
+    await act('edit-domain', host).click();
+    assert.equal(await by('dialog [name=host]').inputValue(), host);
+    assert.deepEqual(
+      await by('dialog [name=alias]').evaluateAll((inputs) => inputs.map((i) => i.value)),
+      aliases,
+    );
+    await page.keyboard.press('Escape');
+    await shot('installed-domains');
+    for (const address of [...aliases, host]) {
+      await act('unlink', address).click();
+      await act('confirm').click();
+      await act('edit-domain', address).waitFor({ state: 'detached' });
+    }
+    await act('domain-tab', 'free').click();
+    for (const alias of [host, ...aliases]) await act('assign-name', alias).waitFor();
+    console.log('ok  installed_browser_assigns_two_aliases_checks_caddy_and_returns_them_to_pool');
     await nav('projects');
     await by('button.dName[data-id="' + project + ':test"]').click();
     await act('edit-project', project + ':test')

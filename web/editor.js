@@ -31,8 +31,9 @@ import {
   confirmAction,
   toast,
 } from './components.js';
-import { state, call, mutate, go, refresh } from './client.js';
-import { domainEditor, domainValues } from './domains.js';
+import { state, call, mutate, go, refresh, panel } from './client.js';
+import { domainEditor, domainValues } from './domain-fields.js';
+import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from './catalog.js';
 import { methods, header } from './projects.js';
 import { submitDeployment, submitTask, deploying } from './deployments.js';
 import { suggestedPort, publicationHint, checkPort, validatePort } from './publication.js';
@@ -112,7 +113,7 @@ function addressesOnly(f, config) {
 function proposal(f) {
   const prefix = f.elements.project.value.trim(),
     instance = f.elements.instance.value.trim();
-  const zone = state.settings.zone || '';
+  const zone = f.elements.zone?.value || '';
   if (!zone || !prefix) return '';
   return prefix + (instance && instance !== 'prod' ? '-' + instance : '') + '.' + zone;
 }
@@ -223,7 +224,10 @@ function sync(f) {
   const host = proposal(f);
   paint(
     '#domain-hint',
-    host && !f.elements.domains.value.trim()
+    host &&
+      (!f.elements.domains.value.trim() ||
+        (f.elements.domains.value === f.elements.domains.dataset.suggestion &&
+          f.elements.domains.value !== host))
       ? html`<button type="button" class="suggest" data-action="use-host" data-id="${host}">
           ${icon('plus', 15)}${host}
         </button>`
@@ -239,6 +243,8 @@ on('change-detected', (_, b) => {
 on('use-host', (id) => {
   const f = $('#deploy-form');
   f.elements.domains.value = id;
+  f.elements.domains.dataset.suggestion = id;
+  f.elements.domains.dispatchEvent(new Event('input', { bubbles: true }));
   invalidatePreview(f);
   sync(f);
 });
@@ -346,7 +352,14 @@ function resetLaunch(form) {
 export async function editor(signal) {
   const edit = state.route === 'edit-project',
     fork = state.route === 'fork';
-  const items = await call('projects', {}, signal);
+  const [items, book, access] = await Promise.all([
+    call('projects', {}, signal),
+    readCatalog(signal),
+    state.node === 'local' ? panel('access', {}, signal) : null,
+  ]);
+  const free = inventory(book, items, [], access)
+    .filter((r) => r.kind === 'free')
+    .map((r) => r.host);
   let p = items.find((i) => i.id === state.id);
   if ((edit || fork) && !p) throw Error('Базовый инстанс не найден');
   if (fork) p = items.find((v) => v.project === p.project && v.instance === 'prod') || p;
@@ -416,7 +429,9 @@ export async function editor(signal) {
       </div>
       <div id="other-domain-slot">
         <div id="domain-fields">
+          ${chooseName(free)}
           ${domainEditor('domains', fork ? [] : p.domains, !fork && p.redirect_aliases)}
+          ${chooseZone(book.zones)}
           <div id="domain-hint"></div>
           ${numberField('port', 'Порт', fork && p.method === 'systemd' ? '' : p.port, 1, 65535)}
           ${toggle('expose', 'Открыть доступ по IP и порту', edit && !!p.publish)}
@@ -673,6 +688,12 @@ onForm('deploy', async (data, f) => {
       if (draft.publish !== f.initial.publish) changes.publish = draft.publish;
       if (JSON.stringify(draft.domains) !== JSON.stringify(f.initial.domains))
         changes.domains = draft.domains;
+      if (changes.domains) {
+        const removed = f.initial.domains.filter((d) => !draft.domains.includes(d));
+        if (removed.length) await changeCatalog('add', removed);
+        if (!f.isConnected || node !== state.node) return;
+        changes.previous_domains = f.initial.domains;
+      }
       const result = await submitTask('bind-domains', changes, {
         id: f.projectId,
         method: draft.method,

@@ -194,3 +194,27 @@ fn legacy_domain_does_not_open_ip_and_confirm_adds_without_replacing_other_names
     assert!(private.domains().is_empty() && private.private());
     Ok(())
 }
+#[test]
+fn one_hundred_panel_addresses_keep_private_access_and_the_primary() -> Result<()> {
+    let mut p = Policy {
+        mode: "private".into(),
+        ..Default::default()
+    };
+    for i in 0..100 {
+        p.pending = format!("panel-{i}.example.test");
+        p.confirm();
+    }
+    let mut p: Policy = serde_json::from_slice(&serde_json::to_vec(&p)?)?;
+    assert_eq!(p.domains().len(), 100);
+    assert_eq!(p.domain, "panel-0.example.test");
+    assert!(p.private() && p.accepts("panel-99.example.test"));
+    p.edit(
+        &json!({"action":"primary","domain":"panel-99.example.test"}),
+        "http://localhost:8731",
+    )?;
+    assert_eq!(p.domain, "panel-99.example.test");
+    assert!(p.accepts("panel-0.example.test"));
+    assert_eq!(p.domains().len(), 100);
+    assert!(!p.accepts("panel-100.example.test"));
+    Ok(())
+}

@@ -34,8 +34,8 @@ pub async fn panel(
     redirect_aliases: bool,
 ) -> Result<Value> {
     ensure!(
-        active.len() + usize::from(!pending.is_empty()) <= 16,
-        "Укажите до 16 доменов панели"
+        active.len() + usize::from(!pending.is_empty()) <= crate::catalog::MAX_DOMAINS,
+        "Укажите до 128 доменов панели"
     );
     let lock = fs::OpenOptions::new()
         .append(true)

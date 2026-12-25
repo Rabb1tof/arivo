@@ -164,6 +164,26 @@ def main():
         single = mutate(p, "bind-domains", id=key, domains=[host])
         assert not single.get("redirect_aliases") and request(host, "/probe").strip() == b"verified"
         print("ok  application_aliases_redirect_and_local_certificate_check_without_public_dns")
+        addresses = [f"alias-{i:03d}.{host}" for i in range(100)]
+        book = p.send("panel/domain-catalog", {"action": "add", "names": addresses})
+        assert set(addresses) <= set(book["names"])
+        assert [x["host"] for x in p.node("domains") if x["instance"] == key] == [host]
+        assigned = mutate(p, "bind-domains", id=key, domains=[host, *addresses],
+                          previous_domains=[host])
+        assert assigned["domains"] == [host, *addresses] and assigned["publish"] == first
+        stale = mutate(p, "bind-domains", id=key, domains=[host], previous_domains=[host], expected=400)
+        assert "уже изменились" in stale["error"]
+        routes = [x["host"] for x in p.node("domains") if x["instance"] == key]
+        assert sorted(routes) == sorted([host, *addresses])
+        for address in addresses:
+            assert request(address, "/probe").strip() == b"verified"
+        assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
+        assert fetch_ip(assigned, "/probe") == "verified"
+        mutate(p, "bind-domains", id=key, domains=[host], previous_domains=assigned["domains"])
+        assert set(addresses) <= set(p.send("panel/domain-catalog")["names"])
+        assert request(host, "/probe").strip() == b"verified"
+        p.send("panel/domain-catalog", {"action":"forget", "names":addresses})
+        print("ok  one_hundred_tls_addresses_preserve_main_route_pid_and_reject_stale_edits")
         second = free_port()
         exposed = mutate(p, "bind-domains", id=key, publish=second)
         assert exposed["domains"] == [host] and fetch_ip(exposed, "/probe") == "verified"
