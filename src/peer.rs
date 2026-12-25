@@ -125,6 +125,51 @@ pub fn gateway_peer(source: u16, destination: u16) -> bool {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn internal_listener_uses_its_tcp_peer_even_with_a_forged_forwarded_header()
+    -> anyhow::Result<()> {
+        use axum::{Router, extract::ConnectInfo, routing::get};
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let app = Router::new().route(
+            "/",
+            get(
+                move |ConnectInfo(conn): ConnectInfo<Connection>, headers: HeaderMap| async move {
+                    let ip = conn
+                        .client_ip(&headers, "panel.test", address.port(), &Client::default())
+                        .await;
+                    format!("{} {}", conn.socket, ip)
+                },
+            ),
+        );
+        let service = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<Connection>(),
+            )
+            .await
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()?
+            .get(format!("http://{address}/"))
+            .header("X-Forwarded-Host", "panel.test")
+            .header("X-Forwarded-Proto", "https")
+            .header("X-Forwarded-For", "192.0.2.90")
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        service.abort();
+        let (peer, ip) = response.split_once(' ').unwrap();
+        let peer: SocketAddr = peer.parse()?;
+        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+        assert_ne!(peer.port(), 0);
+        assert_eq!(ip, "127.0.0.1");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn audit_uses_only_the_current_client_of_a_verified_gateway_connection() {
         let host = "panel.example.org";
         let peer = Connection::connect_info("127.0.0.1:53211".parse::<SocketAddr>().unwrap());
