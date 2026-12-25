@@ -42,7 +42,11 @@ for operation in install uninstall; do
 } > "$operation.sh"
 chmod 0755 "$operation.sh"
 done
-sha256sum install.sh uninstall.sh release.pub arivo-linux-*.json arivo-linux-*.sig arivo-linux-*.gz > SHA256SUMS
+# A detached changelog keeps the manifest readable by older updaters.
+cp "$here/../CHANGELOG.md" CHANGELOG.md
+openssl pkeyutl -sign -inkey "$key" -rawin -in CHANGELOG.md -out CHANGELOG.sig
+openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in CHANGELOG.md -sigfile CHANGELOG.sig
+sha256sum install.sh uninstall.sh release.pub CHANGELOG.md CHANGELOG.sig arivo-linux-*.json arivo-linux-*.sig arivo-linux-*.gz > SHA256SUMS
 printf 'Packaged version %s (%s). Confirm the public key fingerprint before publishing.\n' "$version" "$arch"
 sha256sum release.pub
 if [ "$channel" != "${channel#https://}" ]; then

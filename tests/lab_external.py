@@ -1,0 +1,216 @@
+"""Black-box checks with real, owner-created containers outside Arivo."""
+import json
+import secrets
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+from lab_domains import free_port
+from lab_services import connect, mutate, require_guest, root
+from lab_deploy import place
+
+
+def build(ref, version, broken=False):
+    with tempfile.TemporaryDirectory() as work:
+        cmd = "exit 12" if broken else "exec /bin/busybox sleep 3600"
+        Path(work, "Dockerfile").write_text(
+            "FROM arivo-test:local\nLABEL sample.release=" + version +
+            ('\nRUN ["/bin/busybox", "rm", "/bin/sh"]' if broken else '') +
+            "\nCMD " + json.dumps(["/bin/sh", "-ec", cmd]) + "\n"
+        )
+        subprocess.run(["sudo", "-n", "docker", "build", "--quiet", "-t", ref, work],
+                       check=True, stdout=subprocess.DEVNULL)
+    return root("docker", "image", "inspect", "-f", "{{.Id}}", ref)
+
+
+def info(name):
+    return json.loads(root("docker", "container", "inspect", name))[0]
+
+
+def run():
+    require_guest()
+    p = connect()
+    prefix = "external" + uuid.uuid4().hex[:6]
+    name = prefix + "-demo"
+    ref = prefix + ":local"
+    volume = prefix + "-store"
+    secret = secrets.token_hex(16)
+
+    def services():
+        return {s["id"]: s for s in p.node("services", {"refresh": True})["items"]}
+
+    def allow(target, enabled=True, expected=200):
+        return mutate(p, "service-config", expected, id=target, manage=enabled)
+
+    def control(target, action, expected=200, **extra):
+        return mutate(p, "service-control", expected, id=target, action=action, **extra)
+
+    def update(target, preview, expected=200, **extra):
+        return control(target, "update", expected, check=preview["check"], **extra)
+
+    unit = prefix + ".service"
+    path = "/run/systemd/system/" + unit
+    subprocess.run(["sudo", "-n", "tee", path], input=b"[Service]\nExecStart=/bin/sleep 1200\n",
+                   stdout=subprocess.DEVNULL, check=True)
+    root("systemctl", "daemon-reload")
+    root("systemctl", "start", unit)
+    try:
+        native = "systemd:" + unit
+        assert not services()[native]["manage"]
+        control(native, "stop", 400)
+        allow(native)
+        control(native, "stop")
+        assert not services()[native]["running"]
+        control(native, "start")
+        assert services()[native]["running"]
+        control(native, "restart")
+        allow(native, False)
+        control(native, "stop", 400)
+        assert root("systemctl", "is-active", unit) == "active"
+        print("ok  external_systemd_inactive_unit_stays_addressable_and_revocable")
+    finally:
+        root("systemctl", "stop", unit)
+        root("unlink", path)
+        root("systemctl", "daemon-reload")
+
+    old = build(ref, "1")
+    target = "docker:" + name
+    port = free_port()
+    root("docker", "run", "-d", "--name", name, "--cap-drop=ALL", "--read-only",
+         "--security-opt=no-new-privileges:true", "-p", f"127.0.0.1:{port}:8080",
+         "--env", "SAMPLE=" + secret, "-v", volume + ":/data", "-v", "/anonymous", ref)
+    try:
+        assert not services()[target]["manage"]
+        assert not any(d["id"] == target for d in p.node("projects"))
+        initial = info(name)
+        control(target, "stop", 400)
+        control(target, "check", 400)
+        assert info(name)["State"]["Pid"] == initial["State"]["Pid"]
+        allow("systemd:arivo.service", expected=400)
+        if "docker:arivo-panel" in services():
+            allow("docker:arivo-panel", expected=400)
+        allow(target)
+        control(target, "stop")
+        assert not info(name)["State"]["Running"]
+        control(target, "start")
+        assert info(name)["State"]["Running"]
+        control(target, "restart")
+        root("docker", "exec", name, "/bin/sh", "-ec",
+             "echo persisted >/data/entry; echo persisted >/anonymous/entry")
+        allow(target, False)
+        control(target, "stop", 400)
+        allow(target)
+        print("ok  external_container_discovery_explicit_management_revocation_and_lifecycle")
+        new = build(ref, "2")
+        preview = control(target, "check")
+        assert preview["available"] and preview["items"][0]["current"] == old
+        assert preview["items"][0]["latest"] == new and info(name)["Id"] == initial["Id"]
+        update(target, preview | {"check": "bad"}, 400)
+        assert info(name)["Id"] == initial["Id"]
+        assert update(target, preview)["updated"] == 1
+        current = info(name)
+        assert current["Id"] != initial["Id"] and current["Image"] == new
+        assert services()[target]["manage"] and current["State"]["Running"]
+        assert "SAMPLE=" + secret in current["Config"]["Env"]
+        assert current["HostConfig"]["ReadonlyRootfs"]
+        assert current["HostConfig"]["CapDrop"] == initial["HostConfig"]["CapDrop"]
+        assert current["NetworkSettings"]["Ports"] == initial["NetworkSettings"]["Ports"]
+        for mount in ("/data/entry", "/anonymous/entry"):
+            assert root("docker", "exec", name, "/bin/busybox", "cat", mount) == "persisted"
+        assert secret not in json.dumps([preview, p.node("events"), services()])
+        print("ok  external_image_check_and_update_keep_ports_environment_and_both_volume_types")
+        broken = build(ref, "3", broken=True)
+        invalid = control(target, "check")
+        assert invalid["items"][0]["latest"] == broken
+        update(target, invalid, 400)
+        assert info(name)["Id"] == current["Id"] and info(name)["State"]["Running"]
+        assert root("docker", "exec", name, "/bin/busybox", "cat", "/data/entry") == "persisted"
+        print("ok  external_failed_image_restores_running_container_and_data")
+        root("docker", "rm", "-fv", name)
+        root("docker", "run", "-d", "--name", name, "arivo-test:local", "/bin/busybox", "sleep", "600")
+        assert not services()[target]["manage"]
+        control(target, "stop", 400)
+        assert info(name)["State"]["Running"]
+        print("ok  reused_external_container_name_does_not_inherit_grant")
+    finally:
+        root("docker", "rm", "-fv", name)
+        root("docker", "volume", "rm", volume)
+
+    with tempfile.TemporaryDirectory() as work:
+        project = prefix + "group"
+        refs = {x: prefix + "-" + x + ":local" for x in ("front", "api")}
+        original = {key: build(image, "1") for key, image in refs.items()}
+        file = Path(work) / "compose.yaml"
+        file.write_text(json.dumps({"services": {
+            name: {"image": ref, "stop_grace_period": "1s"} for name, ref in refs.items()
+        }}))
+        cmd = ["docker", "compose", "-p", project, "-f", str(file)]
+        root(*cmd, "up", "-d", "--pull", "never")
+        try:
+            names = {name: root("docker", "inspect", "-f", "{{.Name}}", root(*cmd, "ps", "-q", name))[1:]
+                     for name in refs}
+            rows = services()
+            front, api = ["docker:" + names[k] for k in ("front", "api")]
+            assert rows[front]["stack"] == rows[api]["stack"] == project
+            allow(front)
+            control(front, "check", 400, project=True)
+            after = {key: build(image, "2") for key, image in refs.items()}
+            peer = info(names["api"])
+            one = control(front, "check")
+            assert len(one["items"]) == 1 and update(front, one)["updated"] == 1
+            assert info(names["front"])["Image"] == after["front"]
+            assert info(names["api"])["Image"] == original["api"]
+            assert info(names["api"])["State"]["Pid"] == peer["State"]["Pid"]
+            print("ok  external_compose_update_one_service_does_not_touch_sibling")
+            allow(api)
+            after["front"] = build(refs["front"], "3")
+            all_rows = control(front, "check", project=True)
+            assert len(all_rows["items"]) == 2 and all(r["available"] for r in all_rows["items"])
+            allow(api, False)
+            update(front, all_rows, 400, project=True)
+            assert info(names["api"])["Id"] == peer["Id"]
+            allow(api)
+            assert update(front, all_rows, project=True)["updated"] == 2
+            for key, container in names.items():
+                c = info(container)
+                assert c["Image"] == after[key]
+                assert c["Config"]["Labels"]["com.docker.compose.service"] == key
+                assert c["NetworkSettings"]["Networks"].get(project + "_default")
+                assert root(*cmd, "ps", "-q", key) == c["Id"]
+            print("ok  external_compose_project_update_requires_every_service_grant")
+        finally:
+            root(*cmd, "down", "-t", "1")
+
+    project = prefix + "-inside"
+    image = project + ":local"
+    build(image, "1")
+    app = mutate(p, "deploy", config=dict(project=project, instance="prod", method="docker", source=image))
+    new = build(image, "2")
+    check = mutate(p, "project-version", id=app["id"])
+    assert check["available"] and check["items"][0]["latest"] == new
+    changed = mutate(p, "deploy", update_id=app["id"], check=check["check"])
+    assert changed["runtime"]["previous"] == app["runtime"]["release"]
+    assert info(changed["runtime"]["primary"].split(":", 1)[1])["Image"] == new
+    restored = mutate(p, "lifecycle", id=app["id"], action="rollback")
+    assert restored["runtime"]["release"] == app["runtime"]["release"]
+    mutate(p, "lifecycle", id=app["id"], action="stop")
+    print("ok  managed_docker_update_uses_reviewed_tag_and_keeps_rollback")
+
+    source = prefix + ".yaml"
+    place(source, json.dumps({"services": {
+        "web": {"image": image, "pull_policy": "never", "stop_grace_period": "1s"}
+    }}))
+    bundle = mutate(p, "deploy", config=dict(project=project, instance="compose", method="compose",
+                                            source=source, service="web"))
+    candidate = build(image, "3")
+    check = mutate(p, "project-version", id=bundle["id"])
+    assert check["available"] and check["items"][0]["latest"] == candidate
+    changed = mutate(p, "deploy", update_id=bundle["id"], check=check["check"])
+    assert changed["runtime"]["previous"] == bundle["runtime"]["release"]
+    assert info(changed["runtime"]["primary"].split(":", 1)[1])["Image"] == candidate
+    mutate(p, "lifecycle", id=bundle["id"], action="stop")
+    print("ok  managed_compose_updates_reviewed_local_images_without_registry_pull")
+
+
+if __name__ == "__main__":
+    run()

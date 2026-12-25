@@ -10,6 +10,10 @@ async function run() {
   try {
     const page = await browser.newPage({ viewport: { width: 1380, height: 910 }, locale: 'ru-RU' });
     const api = await fixture(page);
+    const shot = async (label) => {
+      if (process.env.ARIVO_SCREENSHOTS)
+        await page.screenshot({ path: path.join(process.env.ARIVO_SCREENSHOTS, label + '.png') });
+    };
     const hits = await startCoverage(page, 'controls');
     page.setDefaultTimeout(11000);
     const by = (selector) => page.locator(selector);
@@ -113,7 +117,21 @@ async function run() {
     await by('dialog').filter({ hasText: 'Less overhead' }).waitFor();
     await dismiss();
     await act('rail').click();
-    await by('[data-change=node]').selectOption('edge');
+    const nodeMenu = by('[data-change=node]');
+    await nodeMenu.click();
+    const menu = by('#arivo-choices');
+    await menu.waitFor();
+    assert.equal(await menu.locator('[aria-selected=true]').innerText(), 'panel-fixture');
+    await shot('server-choices');
+    await page.keyboard.press('End');
+    await page.keyboard.press('Home');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Escape');
+    assert.equal(await nodeMenu.inputValue(), 'local');
+    await nodeMenu.press('Enter');
+    await page.keyboard.type('edge');
+    await page.keyboard.press('Enter');
+    console.log('ok  themed_server_list_typeahead_arrows_and_escape');
     await by('.hero h2').filter({ hasText: 'edge-fixture' }).waitFor();
     assert.equal(await by('.security-strip').count(), 0);
     await nav('security');
@@ -236,12 +254,18 @@ async function run() {
     assert.equal(await open.getAttribute('href'), 'https://app.example.test');
     assert.equal(await open.getAttribute('target'), '_blank');
     assert.equal(await open.getAttribute('rel'), 'noopener noreferrer');
-    await by('[data-change=switch-instance]').selectOption('site:dev');
+    await by('[data-change=switch-instance]').click();
+    await menu.locator('[role=option]').filter({ hasText: 'dev' }).click();
     await act('publish-port', 'site:dev').waitFor();
     assert.equal(await open.count(), 0);
     await act('publish-port', 'site:dev').click();
     assert.equal(await field('publish').inputValue(), '8080');
     await dismiss();
+    await act('check-project', 'site:dev').click();
+    await by('#version-review').filter({ hasText: 'ffffffffffff' }).waitFor();
+    assert.match(await by('#version-review').innerText(), /aaaaaaaaaaaa/);
+    await dismiss();
+    assert.equal(api.commands('deploy').length, 0);
     await act('update-git', 'site:dev').click();
     assert.match(await by('dialog[open]').innerText(), /ветки dev/);
     await dismiss();
@@ -365,6 +389,16 @@ async function run() {
     assert.equal(await by('[name=target][value=watch]').isDisabled(), true);
     assert.equal(await by('[name=target][value=watch]').isChecked(), false);
     assert.equal(await by('[name=target][value=local]').isChecked(), true);
+    await by('.release-changes').first().filter({ hasText: 'Выбор способа установки' }).waitFor();
+    assert.equal(await by('.release-history img').count(), 0);
+    await shot('release-available');
+    await by('[name=target][value=edge]').uncheck();
+    await by('#update-count').filter({ hasText: '· 1' }).waitFor();
+    await by('[name=target][value=edge]').check();
+    await by('.release-history summary').click();
+    await by('.release-history').filter({ hasText: 'Первая версия панели' }).waitFor();
+    assert.equal(api.commands('panel/start-release').length, 0);
+    assert.equal(await act('plan-release').innerText(), 'Обновить до 0.2.0');
     await act('plan-release').click();
     await by('dialog').filter({ hasText: 'Панель и локальный агент → Edge' }).waitFor();
     await dismiss();
@@ -380,6 +414,8 @@ async function run() {
     assert.equal(await act('plan-release').isDisabled(), true);
     // Polling observes the simulated failure without a second install request.
     await act('retry-upgrade').click();
+    assert.equal(api.commands('panel/retry-release').length, 0);
+    await confirm();
     await by('#view .good').filter({ hasText: 'Готово' }).first().waitFor();
     assert.equal(api.commands('panel/retry-release').length, 1);
     await act('rollback-panel').click();
@@ -409,6 +445,87 @@ async function run() {
     api.setLan(null);
     await nav('projects');
     console.log('ok  browser_lan_links_and_forwarded_alias_are_platform_neutral');
+
+    await by('button.dName[data-id="site:dev"]').click();
+    await act('redeploy', 'site:dev').click();
+    await input('expose').check();
+    await input('publish').fill('18080');
+    await by('#deploy-form .port-status').filter({ hasText: '18080 занят' }).waitFor();
+    await shot('port-conflict');
+    await act('use-port', '8080').click();
+    assert.equal(await input('publish').inputValue(), '8080');
+    await by('#deploy-form .port-status .good').waitFor();
+    const beforePreviews = api.commands('preview').length;
+    const beforeChanges = api.commands('bind-domains').length;
+    const saving = api.delayAddress();
+    await by('#deploy-form button[type=submit]').filter({ hasText: 'Сохранить адреса' }).click();
+    const finish = await saving;
+    await by('#deploy-dock [data-state=running]').filter({ hasText: 'Сохраняем адреса' }).waitFor();
+    await hits(true);
+    await page.reload();
+    await by('#save-status').filter({ hasText: 'ещё применяются' }).waitFor();
+    assert.ok(await by('#deploy-form button[type=submit]').isDisabled());
+    finish();
+    await by('#deploy-dock [data-state=done]').filter({ hasText: 'Сохранён порт 8080' }).waitFor();
+    await by('.projectHeader a[href="http://192.168.10.13:8080"]').waitFor();
+    assert.equal(api.commands('bind-domains').length, beforeChanges + 1);
+    assert.equal(api.commands('preview').length, beforePreviews);
+    assert.equal(api.commands('deploy').length, 0);
+    await act('dismiss-task').click();
+    api.jobs.splice(0);
+    console.log('ok  port_only_edit_survives_reload_without_compose_preview_or_duplicate_deploy');
+
+    await nav('services');
+    const mailer = 'docker:mailer';
+    await act('service-menu', mailer).click();
+    assert.equal(await act('service-power', mailer).count(), 0);
+    await act('service-config', mailer).click();
+    await field('manage').check();
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await ready();
+    await act('service-menu', mailer).click();
+    await act('service-power', mailer).click();
+    await confirm();
+    await by('[data-service="docker:mailer"]').filter({ hasText: 'Остановлен' }).waitFor();
+    await act('service-menu', mailer).click();
+    await act('service-power', mailer).click();
+    await confirm();
+    await by('[data-service="docker:mailer"]').filter({ hasText: 'Работает' }).waitFor();
+    await act('service-menu', mailer).click();
+    await act('check-container', mailer).click();
+    await by('#version-review').waitFor();
+    assert.equal(await by('.version-row').count(), 1);
+    await dismiss();
+    await act('service-menu', mailer).click();
+    await act('check-stack', mailer).click();
+    await by('#version-review').filter({ hasText: 'worker' }).waitFor();
+    await shot('compose-update');
+    assert.equal(await by('.version-row').count(), 2);
+    assert.equal(api.commands('service-control').filter((c) => c.action === 'update').length, 0);
+    await act('apply-version').click();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await ready();
+    assert.equal(api.commands('service-control').at(-1).check, 'all-checked');
+    assert.equal(api.commands('service-control').at(-1).project, true);
+    for (const button of await by('#deploy-dock [data-action=dismiss-task]').all())
+      await button.click();
+    console.log('ok  browser_managed_external_lifecycle_and_separate_compose_update_review');
+
+    await nav('overview');
+    await hits(true);
+    await page.reload();
+    await by('.hero').waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(await by('#connection').isVisible(), false);
+    api.offline(true);
+    await nav('services');
+    assert.equal(await by('#connection').isVisible(), false);
+    await by('#connection').filter({ hasText: 'Связь с сервером потеряна' }).waitFor();
+    api.offline(false);
+    await by('#connection').waitFor({ state: 'hidden' });
+    console.log('ok  reload_suppresses_transient_stream_failure_but_real_outage_recovers');
+    await nav('projects');
     const job = {
       id: 'test-job',
       state: 'running',

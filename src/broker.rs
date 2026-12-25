@@ -21,6 +21,7 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
     Inventory,
+    SystemUnits,
     Routes,
     RefreshRoutes,
     PrivateAccess {
@@ -47,6 +48,22 @@ pub enum Task {
     Deploy {
         config: Box<crate::deploy::Config>,
         preview: Option<String>,
+        check: Option<String>,
+    },
+    PortStatus {
+        id: String,
+        port: u16,
+        preferred: u16,
+        reserved: Vec<u16>,
+    },
+    ProjectVersion {
+        id: String,
+    },
+    ServiceControl {
+        target: String,
+        operation: crate::external::Operation,
+        project: bool,
+        check: Option<String>,
     },
     Preview {
         config: Box<crate::deploy::Config>,
@@ -205,7 +222,7 @@ fn unit(target: &str) -> Result<(&str, &str)> {
     }
     Ok((kind, id))
 }
-fn restart_target(target: &str) -> Result<(&str, &str)> {
+pub(crate) fn restart_target(target: &str) -> Result<(&str, &str)> {
     let (kind, id) = unit(target)?;
     if kind == "systemd" {
         ensure!(
@@ -280,7 +297,7 @@ async fn pipe_logs(child: &mut tokio::process::Child, sock: &mut UnixStream) -> 
     Ok(())
 }
 
-async fn inventory() -> Result<Value> {
+async fn inventory(root: &Path) -> Result<Value> {
     if !Path::new("/var/run/docker.sock").exists() {
         return Ok(json!([]));
     }
@@ -295,14 +312,15 @@ async fn inventory() -> Result<Value> {
             && cols[0].len() == 64
             && cols[0].bytes().all(|b| b.is_ascii_hexdigit())
         {
-            rows.push(json!({"container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],"stack":cols[4],"service":cols[5]}));
+            rows.push(json!({"container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],"stack":cols[4],"service":cols[5],"manage":crate::external::granted(root,&format!("docker:{}",cols[1]),cols[0])}));
         }
     }
     Ok(Value::Array(rows))
 }
 async fn execute(task: Task, root: &Path) -> Result<Value> {
     match task {
-        Task::Inventory => inventory().await,
+        Task::Inventory => inventory(root).await,
+        Task::SystemUnits => crate::services::host_units().await,
         Task::Cleanup { rules, confirm } => crate::cleanup::execute(root, rules, confirm).await,
         Task::Update { action, expected } => crate::update::broker(action, expected).await,
         Task::PrivateAccess { enabled, host } => crate::lan::persist(root, enabled, host),
@@ -316,10 +334,28 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             domains,
             publish,
         } => crate::runtime::bind_addresses(root, &id, domains, publish).await,
-        Task::Deploy { config, preview } => {
-            crate::runtime::deploy(root, *config, preview.as_deref()).await
+        Task::PortStatus {
+            id,
+            port,
+            preferred,
+            reserved,
+        } => crate::routes::port_status(root, &id, port, preferred, &reserved),
+        Task::ProjectVersion { id } => crate::versions::project(root, &id).await,
+        Task::ServiceControl {
+            target,
+            operation,
+            project,
+            check,
+        } => crate::external::execute(root, &target, operation, project, check.as_deref()).await,
+        Task::Deploy {
+            config,
+            preview,
+            check,
+        } => crate::runtime::deploy(root, *config, preview.as_deref(), check.as_deref()).await,
+        Task::Preview { config } => {
+            crate::routes::check_publication(root, &config.id(), config.publish)?;
+            crate::runtime::preview(&config).await
         }
-        Task::Preview { config } => crate::runtime::preview(&config).await,
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
         Task::Detect {
             repo,

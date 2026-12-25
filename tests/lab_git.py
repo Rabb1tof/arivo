@@ -174,6 +174,21 @@ def check_actions(p, url, path):
         assert manual["runtime"]["previous"] == updated["test"]["runtime"]["release"]
         assert project_rows() == updated | {"test": manual}
         print("ok  manual_git_update_reuses_one_instance_without_changing_project_rule")
+        status = mutate(p, "project-version", id=manual["id"])
+        assert status["kind"] == "git" and not status["available"]
+        assert status["latest"] == status["current"] == oid
+        wanted = commit(path, "pending")
+        status = mutate(p, "project-version", id=manual["id"])
+        assert status["available"] and status["latest"] == wanted
+        assert project_rows()["test"] == manual
+        newer = commit(path, "after confirmation")
+        mutate(p, "deploy", update_id=manual["id"], check=status["check"], expected=400)
+        assert project_rows()["test"] == manual
+        status = mutate(p, "project-version", id=manual["id"])
+        final = mutate(p, "deploy", update_id=manual["id"], check=status["check"])
+        assert final["runtime"]["revision"] == newer
+        assert project_rows()["prod"] == initial["prod"] and len(project_rows()) == 4
+        print("ok  git_preview_checks_head_without_deploy_and_rejects_moved_branch")
     finally:
         for item in project_rows().values():
             if item["runtime"]["running"]:

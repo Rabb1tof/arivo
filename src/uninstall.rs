@@ -532,6 +532,24 @@ async fn remove_gateway(keep: bool, root: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn panel_container(action: &str) -> Result<()> {
+    if regular(&Path::new(CONFIG).join("container-id"))? {
+        output(
+            program("/bin/sh").args([
+                "-ec",
+                include_str!("../packaging/panel-container.sh"),
+                "arivo-panel",
+                action,
+            ]),
+            45,
+            8192,
+        )
+        .await
+        .context("Не удалось проверить контейнер панели. Проверьте Docker и имя arivo-panel")?;
+    }
+    Ok(())
+}
+
 pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     ensure!(crate::install::root(), "Для удаления нужен sudo");
     let root = Path::new(ROOT);
@@ -558,6 +576,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
             "Не найден установленный файл Arivo"
         );
         check_tree(config)?;
+        panel_container("check").await?;
         check_tree(Path::new(HOME))?;
         let uid = account("arivo", HOME)?;
         if regular(&config.join("reader-created"))? {
@@ -646,6 +665,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         for (name, _) in UNITS {
             remove_unit(name).await?;
         }
+        panel_container("clean").await?;
     }
     remove_gateway(keep, root).await?;
     if !keep {

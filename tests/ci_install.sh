@@ -77,6 +77,8 @@ python3 -u tests/lab_access.py
 python3 -u tests/lab_git.py
 python3 -u tests/lab_cleanup.py
 python3 -u tests/lab_examples.py
+python3 -u tests/lab_external.py
+python3 -u tests/lab_registry.py
 "${installer[@]}" sh "$channel/install.sh" panel --local > "$scratch/reinstall"
 grep -q 'Настройки владельца сохранены' "$scratch/reinstall"
 # Sign a test executable that fails its service health check.
@@ -99,8 +101,10 @@ python3 -u tests/lab_uninstall.py "$channel/uninstall.sh"
 
 # Both installer choices must work through a real terminal despite the curl pipe.
 for choice in 2 1; do
-    printf 'invalid\n%s\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh" /dev/null > "$scratch/tty"
+    printf 'invalid\n1\ninvalid\n%s\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh" /dev/null > "$scratch/tty"
+    grep -q 'Способ установки' "$scratch/tty"
     grep -q 'Ваш выбор' "$scratch/tty"
+    test "$(sudo cat /etc/arivo/panel-mode)" = native
     grep -q 'http://localhost:8731' "$scratch/tty"
     if [[ "$choice" == 1 ]]; then
         grep -q 'Панель в локальной сети' "$scratch/tty"
@@ -114,3 +118,9 @@ for choice in 2 1; do
     test ! -e /etc/arivo
 done
 echo 'ok  interactive_curl_offers_localhost_only_or_private_https'
+
+# The minimal panel container runs the statically linked release binary.
+# The coverage executable uses the host's dynamic loader.
+if [[ "${ARIVO_CONTAINER_TEST:-}" == yes ]]; then
+    python3 -u tests/lab_panel_container.py "$channel/install.sh"
+fi

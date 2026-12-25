@@ -58,7 +58,7 @@ def uninstall(channel, role):
         )
         assert proc.returncode == 0, "Signed uninstallation failed at " + flag
         if flag == "--dry-run":
-            assert root("cat", "/etc/arivo/role") == role
+            assert root("cat", "/etc/arivo/role") == ("agent" if role == "agent" else "panel")
             assert root("systemctl", "is-active", "arivo-broker.socket") == "active"
     for path in [
         "/etc/arivo",
@@ -78,13 +78,14 @@ def main():
     assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert not Path("/etc/arivo").exists()
     binary, expected, role = sys.argv[1:4]
-    assert role in ("panel", "agent")
+    assert role in ("panel", "agent", "docker")
     repo = os.environ["GITHUB_REPOSITORY"]
     assert re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repo)
     channel = f"https://github.com/{repo}/releases/latest/download"
     url = channel + "/install.sh"
     check_download(url, expected)
-    command = f"curl -fsSL {url} | sh" + (" -s -- agent" if role == "agent" else "")
+    command = f"curl -fsSL {url} | sh" + {"panel": "", "agent": " -s -- agent",
+                                        "docker": " -s -- --docker"}[role]
     assert command in Path("README.md").read_text()
     # The setup code belongs to this disposable machine. Never put it in job logs.
     proc = subprocess.run(
@@ -97,7 +98,11 @@ def main():
     )
     assert proc.returncode == 0, "Installer failed: " + proc.stderr[-550:]
     assert filecmp.cmp(binary, "/usr/local/bin/arivo", shallow=False)
-    assert root("cat", "/etc/arivo/role") == role
+    assert root("cat", "/etc/arivo/role") == ("agent" if role == "agent" else "panel")
+    if role == "docker":
+        assert root("cat", "/etc/arivo/panel-mode") == "docker"
+        assert root("docker", "exec", "arivo-panel", "/arivo", "--version") == root("arivo", "--version")
+        print("ok  public_docker_panel_runs_signed_binary", platform.machine())
     assert root("cat", "/etc/arivo/channel") == channel
     assert root("cmp", "-s", "/etc/arivo/release.pub", "packaging/release.pub") == ""
     assert root("systemctl", "is-active", "arivo-broker.socket") == "active"
@@ -122,6 +127,12 @@ def main():
         assert access["lan"]["fingerprint"] in proc.stdout
         print("ok  public_private_link_and_fingerprint", platform.machine())
     assert panel.node("overview")["host"]["cores"] > 0
+    if role == "docker":
+        assert panel.node("usage")["broker"]
+        rows = panel.node("services", {"refresh":True})["items"]
+        assert any(row["id"] == "systemd:arivo.service" for row in rows)
+        assert any(row["id"] == "docker:arivo-panel" for row in rows)
+        print("ok  public_docker_panel_uses_host_executor")
     status = panel.send("panel/check-release")["release"]
     assert status["configured"] and status["available"] == status["current"]
     assert "v" + status["current"] == os.environ["GITHUB_REF_NAME"]

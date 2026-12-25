@@ -1,0 +1,297 @@
+//! Compare the running image with its tag without pulling layers. The web
+//! client receives only public identifiers, never Docker inspect documents.
+use crate::{
+    broker::{output, program},
+    deploy::{Deployment, Method},
+    runtime,
+    util::digest,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub async fn docker(args: &[&str], timeout: u64) -> Result<String> {
+    let bytes = output(
+        program("/usr/bin/docker").args(args),
+        timeout,
+        4 * 1024 * 1024,
+    )
+    .await?;
+    Ok(String::from_utf8(bytes)?.trim().to_owned())
+}
+pub async fn inspect(kind: &str, key: &str) -> Result<Value> {
+    let raw = docker(&[kind, "inspect", "--", key], 12).await?;
+    let mut rows: Vec<Value> = serde_json::from_str(&raw)?;
+    ensure!(rows.len() == 1, "Docker не подтвердил объект");
+    Ok(rows.pop().unwrap())
+}
+pub fn image_id(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+pub fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+fn manifest<'a>(v: &'a Value, arch: &str) -> Option<(&'a str, &'a str)> {
+    let rows = v
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(v));
+    rows.iter().find_map(|r| {
+        let desc = &r["Descriptor"];
+        let platform = &desc["platform"];
+        if !platform.is_null() && (platform["os"] != "linux" || platform["architecture"] != arch) {
+            return None;
+        }
+        let sha = field(desc, "digest");
+        let config = ["OCIManifest", "SchemaV2Manifest"]
+            .into_iter()
+            .map(|name| field(&r[name]["config"], "digest"))
+            .find(|v| image_id(v))?;
+        image_id(sha).then_some((sha, config))
+    })
+}
+
+#[derive(Clone, Serialize)]
+pub struct Image {
+    pub name: String,
+    pub image: String,
+    pub current: String,
+    pub latest: String,
+    pub source: &'static str,
+    pub available: bool,
+    #[serde(skip)]
+    config: String,
+}
+impl Image {
+    pub async fn check(
+        name: &str,
+        image: &str,
+        current: &str,
+        platform_digest: &str,
+        local_only: bool,
+    ) -> Result<Self> {
+        ensure!(
+            crate::deploy::image(image) && image_id(current),
+            "У контейнера нет доступной ссылки на образ"
+        );
+        let mut row = Self {
+            name: name.into(),
+            image: image.into(),
+            current: current.into(),
+            latest: current.into(),
+            source: "fixed",
+            available: false,
+            config: String::new(),
+        };
+        if image.contains('@') || image_id(image) || current.strip_prefix("sha256:") == Some(image)
+        {
+            return Ok(row);
+        }
+        let local = inspect("image", image).await.ok();
+        if let Some(tag) = &local {
+            let id = field(tag, "Id");
+            if image_id(id) && id != current {
+                row.latest = id.into();
+                row.source = "local";
+                row.available = true;
+                return Ok(row);
+            }
+        }
+        // A rebuild can remove the old image record while its container
+        // continues running. Compare the tag first using the container ID.
+        let running = inspect("image", current).await.unwrap_or_default();
+        let pulled = running["RepoDigests"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty());
+        if local_only || !pulled || image.ends_with(":local") {
+            row.source = if local.is_some() { "local" } else { "unknown" };
+            return Ok(row);
+        }
+        row.source = "unknown";
+        let Ok(raw) = docker(&["manifest", "inspect", "--verbose", "--", image], 25).await else {
+            return Ok(row);
+        };
+        let response: Value = serde_json::from_str(&raw)?;
+        let Some((latest, config)) = manifest(&response, field(&running, "Architecture")) else {
+            return Ok(row);
+        };
+        row.source = "registry";
+        row.config = config.into();
+        row.available = latest != current
+            && config != current
+            && latest != platform_digest
+            && !running["RepoDigests"].as_array().is_some_and(|ds| {
+                ds.iter().any(|d| {
+                    d.as_str()
+                        .is_some_and(|v| v.ends_with(&format!("@{latest}")))
+                })
+            });
+        if row.available {
+            row.latest = latest.into();
+        }
+        Ok(row)
+    }
+    /// Fetch by the approved immutable digest. Refuse a moved local tag.
+    pub async fn prepare(&self) -> Result<String> {
+        ensure!(self.available, "Уже установлена проверенная версия");
+        if self.source == "registry" {
+            let repo = match self.image.rsplit_once(':') {
+                Some((r, tail)) if !tail.contains('/') => r,
+                _ => &self.image,
+            };
+            let pinned = format!("{repo}@{}", self.latest);
+            docker(&["image", "pull", &pinned], 300)
+                .await
+                .context("Не удалось скачать проверенную версию образа")?;
+            let got = inspect("image", &pinned).await?;
+            let id = field(&got, "Id");
+            ensure!(
+                id == self.latest || id == self.config,
+                "Получен другой образ. Повторите проверку"
+            );
+            docker(&["image", "tag", id, &self.image], 20).await?;
+        }
+        let got = inspect("image", &self.image).await?;
+        let id = field(&got, "Id");
+        ensure!(
+            image_id(id) && (id == self.latest || id == self.config),
+            "Тег образа изменился. Проверьте обновления заново"
+        );
+        Ok(id.to_owned())
+    }
+}
+
+pub fn summary(items: &[Image], scope: &str) -> Value {
+    json!({"kind":"images","items":items,"available":items.iter().any(|r|r.available),
+        "check":digest(json!([scope,items]).to_string())})
+}
+pub fn git_check(item: &Deployment, latest: &str) -> String {
+    digest(
+        json!([
+            item.config.id(),
+            item.runtime.release,
+            item.runtime.revision,
+            latest
+        ])
+        .to_string(),
+    )
+}
+
+async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, String)> {
+    let cfg = &item.config;
+    let dir = runtime::control_dir(root, item);
+    let mut items = Vec::new();
+    let mut hash = String::new();
+    match cfg.method {
+        Method::Docker => {
+            let current = std::fs::read_to_string(dir.join("image"))?;
+            items.push(Image::check(&cfg.instance, &cfg.source, current.trim(), "", false).await?);
+        }
+        Method::Compose => {
+            let bytes = runtime::read_limited(&runtime::compose_path(item)?, 256 * 1024)?;
+            hash = digest(&bytes);
+            let plan = crate::compose::plan(&bytes, cfg, "preview")?;
+            ensure!(
+                plan.builds.is_empty(),
+                "Файл содержит локальную сборку. Обновите инстанс через настройки запуска"
+            );
+            let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("compose.json"))?)?;
+            let services = plan.model["services"]
+                .as_object()
+                .context("Нет сервисов Compose")?;
+            ensure!(
+                saved["services"]
+                    .as_object()
+                    .is_some_and(|s| s.keys().eq(services.keys())),
+                "Состав Compose изменился. Сначала проверьте настройки запуска"
+            );
+            for (name, service) in services {
+                let pin = field(&saved["services"][name], "image");
+                let current = inspect("image", pin).await?;
+                let local_only = matches!(plan.pull.get(name), Some(crate::compose::Pull::Never));
+                items.push(
+                    Image::check(
+                        name,
+                        field(service, "image"),
+                        field(&current, "Id"),
+                        "",
+                        local_only,
+                    )
+                    .await?,
+                );
+            }
+        }
+        Method::Systemd => {
+            bail!("Для локальной службы обновите исходный файл и заново разверните инстанс")
+        }
+    }
+    Ok((items, hash))
+}
+pub async fn project(root: &Path, id: &str) -> Result<Value> {
+    let item = runtime::active(root, id)?;
+    let c = &item.config;
+    if !c.repo.is_empty() {
+        let latest = runtime::git_head(&c.repo, &c.branch).await?;
+        return Ok(
+            json!({"kind":"git","branch":c.branch,"current":item.runtime.revision,
+            "latest":latest,"available":latest!=item.runtime.revision,"check":git_check(&item,&latest)}),
+        );
+    }
+    let (items, hash) = project_images(root, &item).await?;
+    Ok(summary(&items, &format!("{}:{hash}", item.runtime.release)))
+}
+pub struct Reviewed {
+    pub hash: String,
+    pub images: std::collections::BTreeMap<String, String>,
+}
+pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Result<Reviewed> {
+    let (items, hash) = project_images(root, item).await?;
+    let review = summary(&items, &format!("{}:{hash}", item.runtime.release));
+    ensure!(
+        review["check"] == check && review["available"] == true,
+        "Версия изменилась. Проверьте обновления заново"
+    );
+    let mut images = std::collections::BTreeMap::new();
+    for image in items {
+        let id = if image.available {
+            image.prepare().await?
+        } else {
+            image.current
+        };
+        images.insert(image.name, id);
+    }
+    Ok(Reviewed { hash, images })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn registry_manifest_selects_linux_architecture_and_skips_attestations() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let id = format!("sha256:{}", "b".repeat(64));
+        let sample = json!([
+            {"Descriptor":{"digest":digest,"platform":{"architecture":"unknown","os":"unknown"}}},
+            {"Descriptor":{"digest":digest,"platform":{"architecture":"arm64","os":"linux"}},"OCIManifest":{"config":{"digest":id}}},
+            {"Descriptor":{"digest":digest,"platform":{"architecture":"amd64","os":"linux"}},"SchemaV2Manifest":{"config":{"digest":id}}}
+        ]);
+        assert_eq!(
+            manifest(&sample, "arm64"),
+            Some((digest.as_str(), id.as_str()))
+        );
+        assert_eq!(
+            manifest(&sample, "amd64"),
+            Some((digest.as_str(), id.as_str()))
+        );
+        assert_eq!(manifest(&sample, "ppc64le"), None);
+        assert!(!image_id("sha256:truncated"));
+        assert_eq!(
+            manifest(&json!({"Descriptor":{"digest":"bad"}}), "amd64"),
+            None
+        );
+    }
+}

@@ -17,6 +17,8 @@ pub struct Policy {
     pub monitor: bool,
     #[serde(default)]
     pub restart: bool,
+    #[serde(default)]
+    pub manage: bool,
 }
 #[derive(Clone, Serialize, PartialEq)]
 pub struct Service {
@@ -40,7 +42,7 @@ pub struct Inventory {
     pub lock: Arc<Mutex<()>>,
     pub warning: Arc<RwLock<String>>,
 }
-async fn system_units() -> Result<Vec<Service>> {
+pub(crate) async fn host_units() -> Result<Value> {
     let mut cmd = broker::program("/usr/bin/systemctl");
     cmd.args([
         "list-units",
@@ -51,7 +53,16 @@ async fn system_units() -> Result<Vec<Service>> {
         "--output=json",
     ]);
     let raw = broker::output(&mut cmd, 10, 1024 * 1024).await?;
-    let units: Vec<Value> = serde_json::from_slice(&raw)?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+async fn system_units(client: &broker::Client) -> Result<Vec<Service>> {
+    let source = if client.enabled() && !std::path::Path::new("/usr/bin/systemctl").is_file() {
+        client.run(Task::SystemUnits).await?
+    } else {
+        host_units().await?
+    };
+    let units: Vec<Value> = serde_json::from_value(source)?;
     let mut list = vec![];
     for unit in units.into_iter().take(2048) {
         let Some(name) = unit["unit"].as_str() else {
@@ -94,7 +105,8 @@ impl Node {
     pub async fn refresh_services(&self) -> Result<()> {
         let _lock = self.services.lock.lock().await;
         let mut warning = vec![];
-        let mut units = match system_units().await {
+        let mut grants = std::collections::BTreeSet::new();
+        let mut units = match system_units(&self.broker).await {
             Ok(items) => items,
             Err(_) => {
                 warning.push("Нет данных systemd");
@@ -107,6 +119,9 @@ impl Node {
                     for row in rows {
                         let name = text(&row, "name")?;
                         let hash = text(&row, "container")?;
+                        if row["manage"] == true {
+                            grants.insert(format!("docker:{name}"));
+                        }
                         let mut group = PathBuf::from(format!(
                             "/sys/fs/cgroup/system.slice/docker-{hash}.scope"
                         ));
@@ -132,6 +147,28 @@ impl Node {
         }
         let policies: BTreeMap<String, Policy> =
             self.db.load("monitored").await?.unwrap_or_default();
+        // Inactive systemd units can be unloaded. Keep an explicitly granted
+        // service addressable so its owner can start it again.
+        for (target, policy) in &policies {
+            if policy.manage
+                && let Some(name) = target.strip_prefix("systemd:")
+                && !units.iter().any(|s| &s.id == target)
+                && broker::restart_target(target).is_ok()
+            {
+                units.push(Service {
+                    id: target.clone(),
+                    kind: "systemd".into(),
+                    name: name.into(),
+                    description: String::new(),
+                    state: "inactive".into(),
+                    stack: String::new(),
+                    running: false,
+                    managed_by: None,
+                    policy: Policy::default(),
+                    group: PathBuf::new(),
+                });
+            }
+        }
         let managed: BTreeMap<_, _> = self
             .deployments()
             .await?
@@ -147,10 +184,14 @@ impl Node {
         let mut targets = Vec::new();
         for unit in &mut units {
             unit.policy = policies.get(&unit.id).cloned().unwrap_or_default();
+            if unit.kind == "docker" && !grants.contains(&unit.id) {
+                unit.policy.manage = false;
+            }
             if let Some(id) = managed.get(&unit.id) {
                 unit.managed_by = Some(id.clone());
                 unit.policy.monitor = true;
                 unit.policy.restart = false;
+                unit.policy.manage = false;
             }
             if unit.running {
                 targets.push(Target {
@@ -291,8 +332,14 @@ impl Node {
             let list = self.services.all.read().await;
             let warning = self.services.warning.read().await.clone();
             let version = self.metrics.inventory_version.load(Ordering::Acquire);
+            let mut rows = serde_json::to_value(&*list)?;
+            for (row, service) in rows.as_array_mut().unwrap().iter_mut().zip(list.iter()) {
+                row["manageable"] = json!(
+                    service.managed_by.is_none() && broker::restart_target(&service.id).is_ok()
+                );
+            }
             return Ok(
-                json!({"items":*list,"warning":warning,"control":self.broker.enabled(),"version":version}),
+                json!({"items":rows,"warning":warning,"control":self.broker.enabled(),"version":version}),
             );
         }
         let id = text(&data, "id")?.to_owned();
@@ -301,6 +348,66 @@ impl Node {
             service.managed_by.is_none(),
             "Управляйте службой на странице инстанса"
         );
+        if action == "service-control" || (action == "service-restart" && service.policy.manage) {
+            use crate::external::Operation;
+            ensure!(
+                service.policy.manage,
+                "Включите управление в настройках этого сервиса"
+            );
+            let operation: Operation = if action == "service-restart" {
+                Operation::Restart
+            } else {
+                serde_json::from_value(data["action"].clone())?
+            };
+            let project = data["project"] == true;
+            let label = match operation {
+                Operation::Start => "Запуск",
+                Operation::Stop => "Остановка",
+                Operation::Restart => "Перезапуск",
+                Operation::Check => "Проверка обновлений",
+                Operation::Update if project => "Обновление образов проекта Compose",
+                Operation::Update => "Обновление образа",
+                _ => anyhow::bail!("Разрешения меняются в настройках сервиса"),
+            };
+            let _slot = self.jobs.try_acquire().map_err(|_| self.tasks.busy())?;
+            let method = if service.kind == "docker" {
+                crate::deploy::Method::Docker
+            } else {
+                crate::deploy::Method::Systemd
+            };
+            let task = self.tasks.start(
+                &id,
+                method,
+                "owner",
+                "service-control",
+                data["request_id"].as_str(),
+            );
+            let result = self
+                .broker
+                .run(Task::ServiceControl {
+                    target: id.clone(),
+                    operation,
+                    project,
+                    check: data["check"].as_str().map(str::to_owned),
+                })
+                .await;
+            match &result {
+                Ok(_) => task.finish(true, label),
+                Err(error) => task.finish(false, &error.to_string()),
+            }
+            if operation != Operation::Check {
+                self.refresh_services().await?;
+                let outcome = if result.is_ok() { "done" } else { "failed" };
+                self.db
+                    .record(
+                        "service",
+                        Some((&id, "owner", outcome)),
+                        format!("{label} · {id}"),
+                    )
+                    .await?;
+            }
+            return result;
+        }
         if action == "service-restart" {
             ensure!(
                 service.policy.restart,
@@ -324,6 +431,24 @@ impl Node {
             let mut policies: BTreeMap<String, Policy> =
                 self.db.load("monitored").await?.unwrap_or_default();
             let mut policy = policies.get(&id).cloned().unwrap_or_default();
+            if let Some(allowed) = data["manage"].as_bool()
+                && (allowed != policy.manage || allowed != service.policy.manage)
+            {
+                let operation = if allowed {
+                    crate::external::Operation::Grant
+                } else {
+                    crate::external::Operation::Revoke
+                };
+                self.broker
+                    .run(Task::ServiceControl {
+                        target: id.clone(),
+                        operation,
+                        project: false,
+                        check: None,
+                    })
+                    .await?;
+                policy.manage = allowed;
+            }
             if let Some(restart) = data["restart"].as_bool()
                 && restart != policy.restart
             {
@@ -351,7 +476,15 @@ impl Node {
                     "запрещён"
                 }
             );
-            if policy.monitor || policy.restart {
+            let details = format!(
+                "{details}. Управление {}",
+                if policy.manage {
+                    "разрешено"
+                } else {
+                    "запрещено"
+                }
+            );
+            if policy.monitor || policy.restart || policy.manage {
                 policies.insert(id.clone(), policy);
             } else {
                 policies.remove(&id);

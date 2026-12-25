@@ -14,8 +14,21 @@ address=$3
 role=$4
 internal_port=$5
 lan_host=${6:-}
+mode=${7:-native}
+launcher=${8:-}
+dependencies=${9:-}
 [ "$role" = panel ] || [ "$role" = agent ] || exit 1
 [ -f "$source_bin" ] || exit 1
+case "$role:$mode" in panel:native|panel:docker|agent:native) ;; *) exit 2 ;; esac
+if [ -e /etc/arivo/role ] && [ "$(cat /etc/arivo/role)" != "$role" ]; then
+    echo 'На этой машине уже установлена другая роль Arivo.' >&2; exit 1
+fi
+old_mode=native
+if [ -f /etc/arivo/panel-mode ]; then old_mode=$(cat /etc/arivo/panel-mode); fi
+if [ "$mode" = docker ]; then
+    [ -n "$launcher" ] && [ -n "$dependencies" ] || exit 1
+    /bin/sh -ec "$dependencies" docker-install
+fi
 [ "$(df -Pk /var/lib | awk 'END{print $4}')" -ge 102400 ] || { echo 'Требуется 100 МиБ свободного места.' >&2; exit 1; }
 if ! id arivo >/dev/null 2>&1; then
     useradd --system --user-group --home-dir /var/lib/arivo --no-create-home --shell /usr/sbin/nologin arivo
@@ -26,26 +39,75 @@ fi
 install -d -m 0700 -o arivo -g arivo /var/lib/arivo
 install -d -m 0700 /var/lib/arivo-executor /etc/arivo
 install -d -m 0755 /usr/local/bin /srv/arivo /srv/arivo/sources
-if [ -e /etc/arivo/role ] && [ "$(cat /etc/arivo/role)" != "$role" ]; then
-    echo 'На этой машине уже установлена другая роль Arivo.' >&2; exit 1
-fi
-printf '%s\n' "$role" >/etc/arivo/role
 dest=/usr/local/bin/arivo
+system_units=/etc/systemd/system
+panel_unit=$system_units/arivo.service
+docker_runner=/etc/arivo/panel-container
+next=$dest
 if [ ! -e "$dest" ] || ! cmp -s "$source_bin" "$dest"; then
     install -m 0755 "$source_bin" "$dest.next"
-    if [ -e "$dest" ]; then cp -p "$dest" /var/lib/arivo-executor/arivo.previous; fi
-    mv -f "$dest.next" "$dest"
+    next=$dest.next
 fi
-system_units=/etc/systemd/system
-# A repeated bootstrap on the same release should not invalidate the user's
-# session or use up systemd's service start limit.
-previous_unit=''
-if [ "$role" = panel ] && [ -f /etc/arivo/panel.env ] && [ -f "$system_units/arivo.service" ]; then
-    pid=$(systemctl show arivo.service --property=MainPID --value 2>/dev/null || true)
-    if [ -n "$pid" ] && [ "/proc/$pid/exe" -ef "$dest" ] &&
-        "$dest" health --config /etc/arivo/panel.env 2>/dev/null; then
-        previous_unit=$(sha256sum "$system_units/arivo.service")
+
+# Probe Docker while the previous panel is still serving requests. A failed
+# mode change restores the owner, service definition and original executable.
+backup=''
+created=''
+finish_install() {
+    result=$?
+    trap - EXIT
+    set +e
+    if [ "$result" -ne 0 ]; then
+        if [ -n "$backup" ]; then
+            systemctl stop arivo.service >/dev/null 2>&1
+            cp -p "$backup/unit" "$panel_unit"
+            if [ -e "$backup/binary" ]; then install -m 0755 "$backup/binary" "$dest.restore" && mv -f "$dest.restore" "$dest"; fi
+            if [ -e "$backup/runner" ]; then cp -p "$backup/runner" "$docker_runner"; fi
+            printf '%s\n' "$old_mode" >/etc/arivo/panel-mode
+            systemctl daemon-reload && systemctl start arivo.service
+        fi
+        if [ -n "$created" ]; then /bin/sh -ec "$launcher" panel-container clean; fi
     fi
+    if [ -n "$backup" ]; then
+        rm -f -- "$backup/unit" "$backup/binary" "$backup/runner"
+        rmdir "$backup"
+    fi
+    if [ "$next" != "$dest" ]; then rm -f -- "$next"; fi
+    exit "$result"
+}
+trap finish_install EXIT
+if [ "$mode" = docker ]; then
+    if [ ! -e /etc/arivo/container-id ]; then created=yes; fi
+    /bin/sh -ec "$launcher" panel-container prepare "$next"
+elif [ "$old_mode" = docker ]; then
+    /bin/sh -ec "$launcher" panel-container check
+fi
+previous_unit=''
+if [ "$role" = panel ] && [ -f /etc/arivo/panel.env ] && [ -f "$panel_unit" ]; then
+    if [ "$old_mode" != "$mode" ]; then
+        saved=$(mktemp -d /etc/arivo/mode.XXXXXXXX)
+        cp -p "$panel_unit" "$saved/unit"
+        if [ "$next" != "$dest" ]; then cp -p "$dest" "$saved/binary"; fi
+        if [ -e "$docker_runner" ]; then cp -p "$docker_runner" "$saved/runner"; fi
+        backup=$saved
+        systemctl stop arivo.service
+    elif [ "$next" = "$dest" ]; then
+        # A same-version reinstall must not invalidate an owner's active session.
+        if [ "$mode" = docker ]; then
+            pid=$(docker container inspect -f '{{.State.Pid}}' arivo-panel 2>/dev/null || true)
+        else
+            pid=$(systemctl show arivo.service --property=MainPID --value 2>/dev/null || true)
+        fi
+        if [ -n "$pid" ] && [ "/proc/$pid/exe" -ef "$dest" ] &&
+            "$dest" health --config /etc/arivo/panel.env 2>/dev/null; then
+            previous_unit=$(sha256sum "$panel_unit")
+        fi
+    fi
+fi
+printf '%s\n' "$role" >/etc/arivo/role
+if [ "$next" != "$dest" ]; then
+    if [ -e "$dest" ]; then cp -p "$dest" /var/lib/arivo-executor/arivo.previous; fi
+    mv -f "$next" "$dest"
 fi
 cat > "$system_units/arivo-broker.socket" <<'SOCKET'
 [Unit]
@@ -82,6 +144,37 @@ UNIT
 service=arivo
 command=serve
 if [ "$role" = agent ]; then service=arivo-agent; command=agent; fi
+if [ "$mode" = docker ]; then
+    printf '%s\n' "$launcher" > "$docker_runner"
+    chmod 0700 "$docker_runner"
+    cat > "$panel_unit" <<'UNIT'
+[Unit]
+Description=Arivo panel
+Wants=network-online.target docker.service
+Requires=arivo-broker.socket
+After=network-online.target docker.service arivo-broker.socket
+PartOf=docker.service arivo-broker.socket
+[Service]
+Type=exec
+ExecStart=/bin/sh /etc/arivo/panel-container run
+ExecStop=/bin/sh /etc/arivo/panel-container stop
+ExecReload=/bin/kill -HUP $MAINPID
+RuntimeDirectory=arivo-panel
+RuntimeDirectoryMode=0700
+Environment=HOME=/run/arivo-panel
+UMask=0077
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitCORE=0
+[Install]
+WantedBy=multi-user.target
+UNIT
+else
 cat > "$system_units/$service.service" <<UNIT
 [Unit]
 Description=Arivo $role
@@ -124,6 +217,7 @@ LogRateLimitBurst=80
 [Install]
 WantedBy=multi-user.target
 UNIT
+fi
 chmod 0644 "$system_units/arivo-broker.socket" "$system_units/arivo-broker@.service" "$system_units/$service.service"
 config=/etc/arivo/$role.env
 if [ ! -f "$config" ]; then
@@ -201,7 +295,17 @@ until "$dest" health --config "$config" 2>/dev/null; do
     [ "$n" -lt 25 ] || { echo 'Ошибка при запуске. Проверьте journalctl -u arivo.' >&2; exit 1; }
     sleep 1
 done
-printf '\nArivo установлена\n\n'
+if [ "$mode" = native ] && [ "$old_mode" = docker ]; then
+    /bin/sh -ec "$launcher" panel-container clean
+    rm -f -- "$docker_runner"
+fi
+printf '%s\n' "$mode" >/etc/arivo/panel-mode
+printf '\nArivo установлена\n'
+if [ "$mode" = docker ]; then
+    printf 'Панель в Docker · контейнер arivo-panel. Исполнитель работает на сервере.\n\n'
+else
+    printf 'Нативная панель · служба arivo.service.\n\n'
+fi
 if [ -n "$url" ]; then
     printf 'Панель          %s\n' "$url"
     printf 'Для доступа из браузера порт %s должен быть доступен извне.\n' "$port"

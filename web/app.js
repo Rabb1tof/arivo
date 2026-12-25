@@ -29,7 +29,8 @@ import {
   rememberNode,
 } from './client.js';
 import { showLogin } from './auth.js';
-import { watchTasks } from './deployments.js';
+import { initTasks, watchTasks } from './deployments.js';
+import { initChoices } from './choices.js';
 import { applyAppearance, saveAppearance, theme } from './appearance.js';
 import { PlotProbe } from './plot.js';
 import { overview, activity, settings, usage } from './overview.js';
@@ -280,8 +281,11 @@ async function render() {
     dispose = result.dispose;
     target.removeAttribute('aria-busy');
     result.mount?.();
+    let lost;
     const update = (s) => {
       if (here !== generation || !s?.ts) return;
+      clearTimeout(lost);
+      lost = undefined;
       state.snapshot = s;
       const alert = $('#connection');
       const stale = Date.now() / 1000 - s.ts > 35;
@@ -294,14 +298,22 @@ async function render() {
       const source = ['services', 'workload'].includes(state.route)
         ? 'stream?services=1'
         : 'stream';
-      stopStream = stream(source, update, () => {
-        if (here === generation) {
+      const stop = stream(source, update, () => {
+        // A reload closes the old stream before the document goes away.
+        // Allow one reconnect. Repeated failures must not postpone the warning.
+        if (lost || here !== generation || document.hidden) return;
+        lost = setTimeout(() => {
+          if (here !== generation || signal.aborted || document.hidden) return;
           state.online = false;
           const alert = $('#connection');
           alert.hidden = false;
           alert.textContent = 'Связь с сервером потеряна. Переподключение…';
-        }
+        }, 4200);
       });
+      stopStream = () => {
+        clearTimeout(lost);
+        stop();
+      };
     }
   } catch (e) {
     if (signal.aborted || !signedIn()) return;
@@ -332,7 +344,7 @@ async function start() {
 window.addEventListener('task-open', async (e) => {
   reset();
   state.node = e.detail.node;
-  history.replaceState(null, '', '#project/' + encodeURIComponent(e.detail.id));
+  history.replaceState(null, '', '#' + e.detail.route + '/' + encodeURIComponent(e.detail.id));
   await start();
 });
 on('retry', refresh);
@@ -389,6 +401,8 @@ onChange('node', async (id) => {
   await start();
 });
 initActions();
+initTasks();
+initChoices();
 for (const e of ['pointerover', 'focusin']) $('#side').addEventListener(e, showTip);
 for (const e of ['pointerout', 'focusout', 'scroll']) $('#side').addEventListener(e, hideTip);
 window.addEventListener('resize', hideTip);

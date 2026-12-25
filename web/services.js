@@ -32,6 +32,8 @@ import { eventList } from './audit.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
+import { controlButtons } from './versions.js';
+import { submitTask } from './deployments.js';
 
 async function openManaged(s, signal) {
   if (!s.managed_by || !s.running) return '';
@@ -206,7 +208,8 @@ on('service-menu', async (id, el) => {
       ${open} ${button('service-view', 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
       ${settingsButton(s, 'Настройки сервиса')}
-      ${s.restart && !isObserver() ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
+      ${inventory.control && !isObserver() ? controlButtons(s) : ''}
+      ${s.restart && !s.manage && !isObserver() ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     </div>`,
   );
 });
@@ -218,7 +221,19 @@ on('service-config', (id) => {
       'configure-service',
       html`
         ${toggle('monitor', 'Собирать историю нагрузки', s.monitor)}
-        ${toggle('restart', 'Разрешить перезапуск', s.restart, '', '', !inventory.control)}
+        ${
+          s.manageable === false
+            ? html`<small>Управление этой системной службой защищено.</small>`
+            : html`
+                ${toggle('manage', 'Управлять из Arivo', s.manage, 'manage-service', '', !inventory.control)}
+                <small
+                  >${s.kind === 'docker' ? 'Запуск, остановка, перезапуск и обновление образа. Остальные контейнеры останутся под наблюдением.' : 'Запуск, остановка и перезапуск выбранной службы.'}</small
+                >
+                <div id="restart-only" ${s.manage ? 'hidden' : ''}>
+                  ${toggle('restart', 'Разрешить только перезапуск', s.restart, '', '', !inventory.control)}
+                </div>
+              `
+        }
         ${!inventory.control ? html`<small>Для управления и чтения журналов нужен локальный исполнитель.</small>` : ''}
       `,
       'Сохранить',
@@ -226,11 +241,36 @@ on('service-config', (id) => {
     ),
   );
 });
+onChange('manage-service', (_, el) => {
+  $('#restart-only').hidden = el.checked;
+});
+on('service-power', (id) => {
+  const s = found(id);
+  const action = s.running ? 'stop' : 'start';
+  const label = s.running ? 'Остановить' : 'Запустить';
+  const node = state.node;
+  confirmAction(
+    label + ' ' + s.name + '?',
+    s.running
+      ? 'Доступ к сервису прервётся до следующего запуска.'
+      : 'Сервис запустится с текущей конфигурацией.',
+    label,
+    async () => {
+      if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');
+      close();
+      await submitTask('service-control', { id, action }, { id, method: s.kind });
+      if (node === state.node) refresh();
+    },
+    s.running ? 'danger' : 'primary',
+  );
+});
 onForm('configure-service', async (data, f, id) => {
   await mutate('service-config', {
     id,
     monitor: !!data.monitor,
-    ...(inventory.control ? { restart: !!data.restart } : {}),
+    ...(inventory.control && found(id).manageable !== false
+      ? { manage: !!data.manage, restart: !data.manage && !!data.restart }
+      : {}),
   });
   close();
   refresh();
@@ -241,7 +281,13 @@ on('restart-service', (id) =>
     'Активные подключения могут прерваться.',
     'Перезапустить',
     async () => {
-      await mutate('service-restart', { id });
+      if (found(id).manage)
+        await submitTask(
+          'service-control',
+          { id, action: 'restart' },
+          { id, method: found(id).kind },
+        );
+      else await mutate('service-restart', { id });
       toast('Сервис перезапущен');
       refresh();
     },
@@ -262,7 +308,7 @@ export async function workload(signal) {
     openManaged(svc, signal),
   ]);
   const isLive = svc.running;
-  const view = html`${heading(svc.name, html`<div class="actions">${open}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}</div>`)}
+  const view = html`${heading(svc.name, html`<div class="actions">${open}${inventory.control && !isObserver() ? controlButtons(svc) : ''}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}</div>`)}
     <section class="card pad">
       ${heading(series[currentMetric][0], rangePicker())}
       ${segmented(

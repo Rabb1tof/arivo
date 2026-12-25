@@ -222,6 +222,49 @@ async fn clone_git(repo: &str, git_branch: &str, work: &Path, account: &str) -> 
     .await?;
     Ok(String::from_utf8(commit)?.trim().to_owned())
 }
+pub async fn git_head(repo: &str, git_branch: &str) -> Result<String> {
+    check_repo(repo)?;
+    ensure!(branch(git_branch), "Неверное имя ветки");
+    mkdir(Path::new(APPS), 0o711)?;
+    let dir = tempfile::Builder::new()
+        .prefix("version-")
+        .tempdir_in(APPS)?;
+    let account = "arivo-reader";
+    let uid = user(account).await?;
+    std::os::unix::fs::chown(dir.path(), Some(uid), None)?;
+    let reference = format!("refs/heads/{git_branch}");
+    let out = job(
+        account,
+        dir.path(),
+        "/usr/bin/git",
+        &[
+            "-c",
+            "http.followRedirects=false",
+            "ls-remote",
+            "--exit-code",
+            "--refs",
+            "--",
+            repo,
+            &reference,
+        ],
+        25,
+    )
+    .await
+    .context("Не удалось проверить ветку. Проверьте адрес и доступ к репозиторию")?;
+    let raw = String::from_utf8(out)?;
+    let (commit, name) = raw
+        .trim()
+        .split_once('\t')
+        .context("Ветка Git не найдена")?;
+    ensure!(
+        name == reference
+            && matches!(commit.len(), 40 | 64)
+            && commit.bytes().all(|v| v.is_ascii_hexdigit()),
+        "Некорректный ответ Git"
+    );
+    Ok(commit.into())
+}
+
 pub async fn detect(repo: &str, git_branch: &str, directory: &str) -> Result<Value> {
     mkdir(Path::new(APPS), 0o711)?;
     let d = tempfile::Builder::new()
@@ -348,6 +391,8 @@ async fn stage(
     cfg: Config,
     previous: Option<String>,
     preview: Option<&str>,
+    reviewed: Option<(&Deployment, &str)>,
+    images: Option<&crate::versions::Reviewed>,
 ) -> Result<Deployment> {
     let id = cfg.runtime();
     let dir = state_dir(root, &cfg.id());
@@ -380,6 +425,12 @@ async fn stage(
     let c = &item.config;
     if !c.repo.is_empty() {
         item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id).await?;
+        if let Some((old, check)) = reviewed {
+            ensure!(
+                crate::versions::git_check(old, &item.runtime.revision) == check,
+                "Ветка изменилась после проверки. Проверьте обновления заново"
+            );
+        }
     }
     if c.method == Method::Systemd {
         if c.repo.is_empty() {
@@ -423,7 +474,7 @@ async fn stage(
         };
         write_atomic(&meta.join("command"), start, 0o600)?;
     } else {
-        crate::containers::prepare(root, &mut item, preview).await?;
+        crate::containers::prepare(root, &mut item, preview, images).await?;
     }
     if item.config.version.is_empty() {
         item.config.version = if item.runtime.revision.len() >= 12 {
@@ -649,7 +700,12 @@ async fn switch(
     Ok(item)
 }
 
-pub async fn deploy(root: &Path, cfg: Config, preview: Option<&str>) -> Result<Value> {
+pub async fn deploy(
+    root: &Path,
+    cfg: Config,
+    preview: Option<&str>,
+    check: Option<&str>,
+) -> Result<Value> {
     let _lock = lock(root)?;
     cfg.validate()?;
     let old = if state_dir(root, &cfg.id()).join("active.json").is_file() {
@@ -669,11 +725,25 @@ pub async fn deploy(root: &Path, cfg: Config, preview: Option<&str>) -> Result<V
         free > 100 * 1024 * 1024,
         "Для развёртывания нужно 100 МиБ свободного места"
     );
+    let reviewed = if let Some(token) = check {
+        Some((old.as_ref().context("Инстанс больше не существует")?, token))
+    } else {
+        None
+    };
+    let images = if let Some((existing, token)) = reviewed
+        && cfg.repo.is_empty()
+    {
+        Some(crate::versions::prepare_project(root, existing, token).await?)
+    } else {
+        None
+    };
     let item = stage(
         root,
         cfg,
         old.as_ref().map(|p| p.runtime.release.clone()),
-        preview,
+        images.as_ref().map(|r| r.hash.as_str()).or(preview),
+        reviewed,
+        images.as_ref(),
     )
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)

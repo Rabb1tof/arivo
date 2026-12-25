@@ -66,6 +66,26 @@ struct Channel {
     base: String,
     key: VerifyingKey,
 }
+pub fn history(source: &str) -> Vec<Value> {
+    source
+        .split("\n## v")
+        .skip(1)
+        .filter_map(|block| {
+            let (version, text) = block.split_once('\n')?;
+            let version = version.trim();
+            semver::Version::parse(version).ok()?;
+            let changes = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("- "))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(360).collect::<String>())
+                .take(24)
+                .collect::<Vec<_>>();
+            (!changes.is_empty()).then(|| json!({"version":version,"changes":changes}))
+        })
+        .take(24)
+        .collect()
+}
 impl Channel {
     fn load() -> Result<Self> {
         let base = fs::read_to_string("/etc/arivo/channel")
@@ -80,7 +100,10 @@ impl Channel {
         Ok(Self { base, key })
     }
     async fn download(&self, suffix: &str, dest: &Path, limit: u64) -> Result<()> {
-        let file = format!("arivo-linux-{}.{}", std::env::consts::ARCH, suffix);
+        let file = match suffix {
+            "CHANGELOG.md" | "CHANGELOG.sig" => suffix.to_string(),
+            _ => format!("arivo-linux-{}.{}", std::env::consts::ARCH, suffix),
+        };
         if let Some(dir) = self.base.strip_prefix("file://") {
             let source = Path::new(dir).join(file);
             ensure!(
@@ -116,6 +139,22 @@ impl Channel {
         .await
         .context("Не удалось получить релиз")?;
         Ok(())
+    }
+    async fn release_notes(&self, tmp: &Path, version: &str) -> Result<Value> {
+        let file = tmp.join("CHANGELOG.md");
+        let signature = tmp.join("CHANGELOG.sig");
+        self.download("CHANGELOG.md", &file, 128 * 1024).await?;
+        self.download("CHANGELOG.sig", &signature, 64).await?;
+        let bytes = read_limited(&file, 128 * 1024)?;
+        self.key.verify_strict(
+            &bytes,
+            &Signature::from_slice(&read_limited(&signature, 64)?)?,
+        )?;
+        let notes = history(std::str::from_utf8(&bytes)?);
+        notes
+            .into_iter()
+            .find(|row| row["version"] == version)
+            .context("В истории нет этой версии")
     }
     async fn verify(&self, tmp: &Path) -> Result<Manifest> {
         let meta = tmp.join("manifest");
@@ -194,7 +233,7 @@ fn status(root: &Path) -> Result<Value> {
     };
     Ok(
         json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":Path::new("/etc/arivo/channel").is_file(),
-        "rollback":root.join("previous/arivo").is_file(),"last":last}),
+        "rollback":root.join("previous/arivo").is_file(),"last":last,"notes":cached["notes"]}),
     )
 }
 fn report(root: &Path, state: &str, detail: &str) -> Result<()> {
@@ -319,7 +358,19 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
         let newer = semver::Version::parse(&m.version)?
             .cmp_precedence(&semver::Version::parse(VERSION)?)
             .is_gt();
-        let check = json!({"checked":now(),"available":m.version,"newer":newer});
+        // Optional signed notes must never prevent an otherwise verified update.
+        let notes = if newer && op == Op::Check {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                src.release_notes(tmp.path(), &m.version),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+        let check = json!({"checked":now(),"available":m.version,"newer":newer,"notes":notes});
         write_atomic(
             &root.join("release-check.json"),
             serde_json::to_vec(&check)?,

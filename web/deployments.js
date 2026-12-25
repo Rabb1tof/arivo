@@ -12,9 +12,19 @@ const restoring = new Map();
 const list = () => Array.from(tasks.values()).sort((a, b) => b.started - a.started);
 const path = (node, op) => 'nodes/' + encodeURIComponent(node) + '/' + op;
 const isActive = (t) => t.state === 'running';
+const operations = {
+  deploy: 'Развёртывание',
+  'bind-domains': 'Сохраняем адреса',
+  lifecycle: 'Меняем состояние',
+  'service-control': 'Управление сервисом',
+  'project-version': 'Проверяем версию',
+  preview: 'Проверяем Compose',
+};
+const isProject = (t) => !['service-control', 'preview', 'project-version'].includes(t.operation);
 export const deploying = (id) =>
-  list().find((t) => t.node === state.node && t.target === id && isActive(t));
-export const pending = () => list().filter((t) => t.node === state.node && isActive(t));
+  list().find((t) => isProject(t) && t.node === state.node && t.target === id && isActive(t));
+export const pending = () =>
+  list().filter((t) => isProject(t) && t.node === state.node && isActive(t));
 export const currentTask = (id) => list().find((t) => t.node === state.node && t.target === id);
 export const taskBadge = () =>
   html`<span class="task-badge"><i class="task-ring"></i>Развёртывание</span>`;
@@ -41,7 +51,11 @@ function draw() {
     html`${items.slice(0, 4).map((t) => {
       const server = state.nodes.find((n) => n.id === t.node);
       const name = server?.name || server?.snapshot?.host?.name || 'Сервер';
-      const label = isActive(t) ? 'Развёртывание' : t.state === 'done' ? 'Готово' : 'Ошибка деплоя';
+      const label = isActive(t)
+        ? operations[t.operation] || 'Развёртывание'
+        : t.state === 'done'
+          ? 'Готово'
+          : 'Не выполнено';
       return html`<div class="task-notice" data-job="${t.id}" data-state="${t.state}">
         <button class="task-link" type="button" data-action="jump-task" data-id="${t.id}">
           ${isActive(t) ? html`<i class="task-ring"></i>` : icon(t.state === 'done' ? 'check' : 'alerts', 20)}
@@ -63,11 +77,23 @@ function accept(node, task, notify = true) {
   if (!before && !isActive(task) && restoring.get(task.id) !== node) return false;
   restoring.delete(task.id);
   const next = { ...task, node, completed: isActive(task) ? 0 : Date.now() };
+  if (isActive(next)) {
+    for (const old of list()) {
+      if (old.node === node && old.target === task.target && !isActive(old)) hidden.add(old.id);
+    }
+  }
   tasks.set(task.id, next);
   if (
     notify &&
     node === state.node &&
-    ['overview', 'projects', 'project', 'branches'].includes(state.route) &&
+    (['overview', 'projects', 'project', 'branches', 'services', 'workload', 'domains'].includes(
+      state.route,
+    ) ||
+      (state.route === 'edit-project' &&
+        state.id === task.target &&
+        !isActive(task) &&
+        isProject(task) &&
+        !$('#deploy-form')?.dataset.dirty)) &&
     !$('#modal').open
   )
     refresh();
@@ -131,6 +157,7 @@ function schedule() {
           tasks.delete(t.id);
           hidden.delete(t.id);
         }
+      rememberJobs();
       draw();
       schedule();
     },
@@ -161,16 +188,29 @@ export async function watchTasks() {
     schedule();
   }
 }
-export async function submitDeployment(payload, targetConfig = payload.config) {
+export const submitDeployment = (payload, targetConfig = payload.config) =>
+  submitTask('deploy', payload, targetConfig);
+export async function submitTask(operation, payload, targetConfig) {
   const node = state.node,
     { project, instance, method } = targetConfig;
   const id = crypto.randomUUID();
-  const target = project + ':' + instance;
-  if (deploying(target)) throw Error('Этот инстанс уже разворачивается.');
+  const target = targetConfig.id || project + ':' + instance;
+  const active = list().find(
+    (t) =>
+      t.target === target &&
+      t.node === node &&
+      isActive(t) &&
+      !['preview', 'project-version'].includes(t.operation),
+  );
+  if (active)
+    throw Error(
+      (operations[active.operation] || 'Задание') + ' · ' + target + '. Дождитесь завершения.',
+    );
   const task = {
     node,
     id,
     target,
+    operation,
     method,
     started: Math.floor(Date.now() / 1000),
     state: 'running',
@@ -181,9 +221,20 @@ export async function submitDeployment(payload, targetConfig = payload.config) {
   draw();
   schedule();
   try {
-    const result = await request(path(node, 'deploy'), { ...payload, request_id: id });
-    if (tasks.has(id))
-      accept(node, { ...task, state: 'done', message: 'Версия ' + result.version });
+    const result = await request(path(node, operation), { ...payload, request_id: id });
+    const message =
+      operation === 'bind-domains'
+        ? result.publish
+          ? 'Сохранён порт ' +
+            result.publish +
+            (result.runtime?.running ? '' : ' · откроется после запуска')
+          : 'Адреса сохранены'
+        : operation === 'deploy'
+          ? 'Версия ' + result.version
+          : operation === 'service-control' && result.updated != null
+            ? 'Обновлено контейнеров · ' + result.updated
+            : 'Изменения применены';
+    if (tasks.has(id)) accept(node, { ...task, state: 'done', message });
     return result;
   } catch (error) {
     if (tasks.has(id)) {
@@ -201,23 +252,34 @@ export async function submitDeployment(payload, targetConfig = payload.config) {
 }
 on('dismiss-task', (id) => {
   hidden.add(id);
+  rememberJobs();
   draw();
 });
 on('jump-task', (id) => {
   const t = tasks.get(id);
   if (t)
-    window.dispatchEvent(new CustomEvent('task-open', { detail: { node: t.node, id: t.target } }));
+    window.dispatchEvent(
+      new CustomEvent('task-open', {
+        detail: {
+          node: t.node,
+          id: t.target,
+          route: t.operation === 'service-control' ? 'workload' : 'project',
+        },
+      }),
+    );
 });
-window.addEventListener('signed-out', () => {
-  epoch++;
-  clearTimeout(timer);
-  tasks.clear();
-  hidden.clear();
-  restoring.clear();
-  rememberJobs();
-  draw();
-});
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) clearTimeout(timer);
-  else if (signedIn()) void watchTasks();
-});
+export function initTasks() {
+  window.addEventListener('signed-out', () => {
+    epoch++;
+    clearTimeout(timer);
+    tasks.clear();
+    hidden.clear();
+    restoring.clear();
+    rememberJobs();
+    draw();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(timer);
+    else if (signedIn()) void watchTasks();
+  });
+}

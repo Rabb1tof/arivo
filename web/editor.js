@@ -33,8 +33,8 @@ import {
 } from './components.js';
 import { state, call, mutate, go, refresh } from './client.js';
 import { methods, header } from './projects.js';
-import { submitDeployment } from './deployments.js';
-import { suggestedPort, publicationHint } from './publication.js';
+import { submitDeployment, submitTask, deploying } from './deployments.js';
+import { suggestedPort, publicationHint, checkPort, validatePort } from './publication.js';
 import { variableFields, readVariables, removedKeys } from './variables.js';
 import {
   serviceInput,
@@ -95,6 +95,20 @@ function model(f) {
     domains: split(data.domains),
     health: data.health.trim(),
   };
+}
+function settingsOnly(config) {
+  const { publish, domains, ...settings } = config;
+  return JSON.stringify(settings);
+}
+function addressesOnly(f, config) {
+  return (
+    f.existing &&
+    f.initial &&
+    !removedKeys(f).length &&
+    settingsOnly(f.initial) === settingsOnly(config) &&
+    (config.publish !== f.initial.publish ||
+      JSON.stringify(f.initial.domains) !== JSON.stringify(config.domains))
+  );
 }
 function proposal(f) {
   const prefix = f.elements.project.value.trim(),
@@ -168,6 +182,7 @@ function sync(f) {
     publish.value = suggestedPort(Number(port.value), method, Number(bind.value));
   }
   $('#private-note').hidden = port.required;
+  checkPort(f);
   syncPublicUrl(f);
   const paths = f.elements.paths.value.trim();
   $('#compose-paths summary').textContent = paths ? 'Изменить маршруты' : 'Добавить путь для API';
@@ -408,6 +423,7 @@ export async function editor(signal) {
           ${toggle('expose', 'Открыть доступ по IP и порту', edit && !!p.publish)}
           <div class="col" id="publish-options" hidden>
             ${numberField('publish', 'Внешний порт сервера', edit ? p.publish : '', 1024, 65535)}
+            <div class="port-status" role="status"></div>
             <small>${publicationHint}</small>
           </div>
           <small id="private-note"
@@ -477,6 +493,7 @@ export async function editor(signal) {
           <small data-simple id="advanced-note"
             >В «Профи» можно указать порт, команды, переменные и лимиты.</small
           >
+          <div id="save-status" role="status" hidden></div>
           <div class="error" role="alert"></div>
           <div class="actions end">
             ${button('go', 'Отмена', { id: 'projects' })}
@@ -491,9 +508,13 @@ export async function editor(signal) {
       f.elements.method.disabled = edit;
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
+      f.projectId = edit ? p.id : '';
       if (edit && p.publish) f.elements.publish.dataset.manual = 'true';
       if (edit && p.port) f.elements.port.dataset.manual = 'true';
       f.oninput = (e) => {
+        f.dataset.dirty = 'yes';
+        f.querySelector('[role=alert]').textContent = '';
+        $('#save-status').hidden = true;
         if (e.target.closest('[data-pro]')) {
           $('#advanced-note').textContent =
             'Вы задали параметры в «Профи». Они сохранятся при запуске.';
@@ -518,6 +539,14 @@ export async function editor(signal) {
         if (name === 'port') delete e.target.dataset.suggested;
         sync(f);
         invalidatePreview(f);
+        if (edit) {
+          let only = false;
+          try {
+            only = addressesOnly(f, model(f));
+          } catch {}
+          const btn = f.querySelector('[type=submit]');
+          if (!btn.disabled) btn.textContent = only ? 'Сохранить адреса' : 'Обновить инстанс';
+        }
       };
       f.addEventListener(
         'invalid',
@@ -527,6 +556,16 @@ export async function editor(signal) {
         true,
       );
       sync(f);
+      if (edit) {
+        f.initial = model(f);
+        if (deploying(p.id)) {
+          $('#save-status').hidden = false;
+          $('#save-status').textContent =
+            'Изменения ещё применяются. Страница обновится после завершения.';
+          for (const input of f.querySelectorAll('input,textarea,select,button'))
+            input.disabled = true;
+        }
+      }
       if (edit && state.tab === 'variables') $('#variables').focus();
     },
   };
@@ -619,18 +658,53 @@ onForm('deploy', async (data, f) => {
   f.setAttribute('aria-busy', 'true');
   submit.disabled = true;
   submit.textContent = 'Разворачиваем…';
+  const note = $('#save-status');
+  note.hidden = false;
+  note.textContent = 'Проверяем настройки…';
   try {
+    const draft = model(f);
+    await validatePort(f);
+    if (!f.isConnected || node !== state.node) return;
+    if (addressesOnly(f, draft)) {
+      note.textContent = 'Сохраняем адреса без пересборки приложения…';
+      submit.textContent = 'Сохраняем…';
+      const changes = { id: f.projectId };
+      if (draft.publish !== f.initial.publish) changes.publish = draft.publish;
+      if (JSON.stringify(draft.domains) !== JSON.stringify(f.initial.domains))
+        changes.domains = draft.domains;
+      const result = await submitTask('bind-domains', changes, {
+        id: f.projectId,
+        method: draft.method,
+      });
+      if (f.isConnected && node === state.node) {
+        toast(
+          result.publish && !result.runtime.running
+            ? 'Порт откроется при запуске инстанса'
+            : 'Адреса сохранены без пересборки',
+        );
+        go('project', f.projectId);
+      }
+      return;
+    }
     if (f.elements.method.value === 'compose' && f.dataset.preview !== 'confirmed') {
+      note.textContent = 'Проверяем файл Compose. Запуск ещё не начался.';
       submit.textContent = 'Проверяем Compose…';
       if (await preview(f)) {
+        note.textContent =
+          'Проверьте изменения и нажмите «Подтвердить запуск». Настройки ещё не сохранены.';
+        toast('Предпросмотр готов. Подтвердите запуск.');
         $('#map-preview').scrollIntoView({ block: 'nearest' });
         return;
       }
       if (!f.isConnected || node !== state.node) return;
       submit.textContent = 'Разворачиваем…';
     }
+    note.textContent = 'Разворачиваем инстанс. Можно перейти в другой раздел.';
     const r = await submitDeployment({ ...payloadFor(f, model(f)), preview: f.dataset.hash });
     if (f.isConnected && node === state.node) go('project', r.id);
+  } catch (error) {
+    note.hidden = true;
+    throw error;
   } finally {
     if (f.isConnected) {
       submit.disabled = false;

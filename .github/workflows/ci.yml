@@ -155,6 +155,7 @@ jobs:
       - name: Test the actual artifact on a disposable runner
         env:
           ARIVO_INSTALLED_UI: 'yes'
+          ARIVO_CONTAINER_TEST: 'yes'
           ARIVO_SCREENSHOTS: ${{ runner.temp }}/installed-ui
         run: |
           (cd dist && sha256sum -c arivo.sha256 && chmod +x arivo)
@@ -218,11 +219,22 @@ jobs:
             echo "## Arivo ${GITHUB_REF_NAME}"
             echo 'Панель для Linux с systemd и cgroup v2. Поддерживаются x86_64 и ARM64. Docker нужен только для контейнерных приложений.'
             echo
+            echo '### Что нового'
+            grep -Fxq "## $GITHUB_REF_NAME" CHANGELOG.md
+            awk -v heading="## $GITHUB_REF_NAME" '$0 == heading {show=1; next} /^## / && show {exit} show {print}' CHANGELOG.md
+            echo "[История версий](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md)"
+            echo
             echo '### Установка панели'
             echo '```sh'
             echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh"
             echo '```'
-            echo 'Команда выведет адрес панели и одноразовый код владельца на 10 минут. На компьютере с частным IPv4 выберите 1 для localhost и HTTPS по IP или 2 только для localhost и SSH. Перед входом по IP сверьте SHA-256 сертификата.'
+            echo 'Сначала выберите способ установки. Вариант 1 запускает панель нативно, вариант 2 использует Docker сервера и устанавливает недостающие компоненты. Затем выберите доступ через localhost и частную сеть или только через localhost. Установщик выведет адрес и одноразовый код владельца.'
+            echo
+            echo 'Чтобы сразу выбрать контейнер, используйте'
+            echo '```sh'
+            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh -s -- --docker"
+            echo '```'
+            echo 'Панель запускается без привилегий. Исполнитель на сервере управляет приложениями, Docker и systemd. Для перехода к нативной установке передайте --native.'
             echo
             echo '### Обновление'
             echo '```sh'
@@ -274,6 +286,8 @@ jobs:
           - {runner: ubuntu-24.04, arch: x86_64, role: panel}
           - {runner: ubuntu-24.04-arm, arch: aarch64, role: panel}
           - {runner: ubuntu-24.04, arch: x86_64, role: agent}
+          - {runner: ubuntu-24.04, arch: x86_64, role: docker}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, role: docker}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

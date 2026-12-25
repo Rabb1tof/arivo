@@ -16,6 +16,7 @@ pub struct Progress {
     target: String,
     method: Method,
     actor: &'static str,
+    operation: &'static str,
     started: i64,
     finished: Option<i64>,
     state: &'static str,
@@ -27,14 +28,43 @@ pub struct Tasks(Arc<Mutex<VecDeque<Progress>>>);
 
 impl Tasks {
     pub fn begin(&self, cfg: &Config, actor: &'static str, request: Option<&str>) -> Running {
+        self.start(&cfg.id(), cfg.method, actor, "deploy", request)
+    }
+    pub fn busy(&self) -> anyhow::Error {
+        if let Some(active) = self.list().iter().find(|t| t.finished.is_none()) {
+            let label = match active.operation {
+                "preview" => "проверка Compose",
+                "bind-domains" => "настройка доступа",
+                "lifecycle" => "изменение состояния",
+                "project-version" => "проверка версии",
+                "service-control" => "управление сервисом",
+                _ => "развёртывание",
+            };
+            anyhow::anyhow!(
+                "Сейчас выполняется {label} · {}. Дождитесь завершения задания",
+                active.target
+            )
+        } else {
+            anyhow::anyhow!("Сервер завершает предыдущее задание. Повторите через несколько секунд")
+        }
+    }
+    pub fn start(
+        &self,
+        target: &str,
+        method: Method,
+        actor: &'static str,
+        operation: &'static str,
+        request: Option<&str>,
+    ) -> Running {
         let id = request
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut tasks = self.0.lock().unwrap();
         tasks.push_front(Progress {
             id: id.clone(),
-            target: cfg.id(),
-            method: cfg.method,
+            target: target.to_string(),
+            method,
+            operation,
             actor,
             started: now(),
             finished: None,

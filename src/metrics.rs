@@ -159,7 +159,11 @@ fn default_iface() -> String {
     }
     netdev(&read("/proc/net/dev"))
         .into_keys()
-        .next()
+        .min_by_key(|name| {
+            !["en", "eth", "wl"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
         .unwrap_or_default()
 }
 fn disks(s: &str, devices: &[String]) -> (Option<u64>, Option<u64>) {

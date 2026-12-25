@@ -123,7 +123,8 @@ impl Rollout {
                 })
                 .await?;
         }
-        let status = self.status().await?;
+        let mut status = self.status().await?;
+        status["history"] = json!(crate::update::history(include_str!("../CHANGELOG.md")));
         let mut nodes = self.fleet.nodes(&self.node).await?;
         let target = semver::Version::parse(field(&status, "available")).ok();
         for row in nodes.as_array_mut().context("Нет списка узлов")? {

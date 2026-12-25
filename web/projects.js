@@ -234,7 +234,8 @@ function control(p) {
   const id = p.id,
     run = p.runtime.running;
   return html`<div class="actions">
-    ${p.repo ? primary('update-git', 'Обновить из Git', 'cloud', id) : primary('redeploy', 'Обновить', 'cloud', id)}
+    ${p.repo || p.method !== 'systemd' ? primary('check-project', 'Проверить обновления', 'rotate', id) : ''}
+    ${p.repo ? button('update-git', 'Обновить из Git', { symbol: 'cloud', id }) : button('redeploy', 'Обновить', { id, symbol: 'cloud', kind: p.method === 'systemd' ? 'primary' : '' })}
     ${run ? button('restart', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     ${button(run ? 'stop' : 'start', run ? 'Остановить' : 'Запустить', { id, symbol: run ? 'pause' : 'play', kind: run ? 'danger' : '' })}
     ${p.runtime.previous ? button('rollback', 'Откатить релиз', { id, symbol: 'events' }) : ''}

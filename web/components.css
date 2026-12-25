@@ -455,3 +455,52 @@ input.search:not([type='checkbox']) {
   font-size: 0.83rem;
   border-radius: 8px;
 }
+.choice-list {
+  position: fixed;
+  inset: auto;
+  z-index: 1200;
+  margin: 0;
+  padding: 5px;
+  min-width: min(185px, calc(100vw - 20px));
+  max-width: calc(100vw - 20px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  color-scheme: inherit;
+  font: inherit;
+  border-radius: 12px;
+  box-shadow:
+    0 14px 40px #0003,
+    0 4px 8px #0002;
+  outline: 0;
+}
+.choice-list [role='option'] {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  min-height: 38px;
+  padding: 9px 11px;
+  font-size: 0.94rem;
+}
+.choice-list [aria-disabled='true'] {
+  color: var(--muted);
+  cursor: default;
+}
+.choice-list [aria-selected='true'] {
+  color: var(--identity);
+  background: var(--idTint);
+}
+.choice-list [role='option'].focused {
+  box-shadow: inset 0 0 0 1px var(--identity);
+}
+.choice-list [role='option'].focused:not([aria-selected='true']) {
+  background: var(--hover);
+}
+select[aria-expanded='true'] {
+  border-color: var(--identity);
+}

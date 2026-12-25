@@ -36,6 +36,46 @@ pub(crate) fn local_ip() -> Option<IpAddr> {
     s.connect(("192.0.2.1", 443)).ok()?;
     Some(s.local_addr().ok()?.ip())
 }
+fn install_mode(requested: Option<&str>, agent: bool) -> Result<String> {
+    use std::io::{IsTerminal, Write};
+    if agent {
+        return Ok("native".into());
+    }
+    if let Some(mode) = requested {
+        return Ok(mode.into());
+    }
+    if Path::new("/etc/arivo/panel.env").is_file() {
+        let path = Path::new("/etc/arivo/panel-mode");
+        if !path.exists() {
+            return Ok("native".into());
+        }
+        let mode = fs::read_to_string(path)?;
+        ensure!(
+            matches!(mode.trim(), "native" | "docker"),
+            "Проверьте режим установки панели в /etc/arivo/panel-mode"
+        );
+        return Ok(mode.trim().into());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Ok("native".into());
+    }
+    writeln!(
+        std::io::stdout(),
+        "\nКак установить панель Arivo?\n  1. Нативно · служба systemd, Docker для панели не нужен\n  2. В Docker · недостающие Docker Engine, Compose и Buildx будут установлены\nВ обоих режимах исполнитель Arivo запускает приложения на сервере."
+    )?;
+    loop {
+        write!(std::io::stdout(), "Способ установки [1]: ")?;
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "native" => return Ok("native".into()),
+            "2" | "docker" => return Ok("docker".into()),
+            _ => writeln!(std::io::stdout(), "Укажите 1 или 2.")?,
+        }
+    }
+}
+
 pub fn install(
     port: u16,
     local: bool,
@@ -43,9 +83,11 @@ pub fn install(
     agent: bool,
     accept_acme: bool,
     lan_host: Option<Ipv4Addr>,
+    requested: Option<&str>,
 ) -> Result<()> {
     ensure!(root(), "Для установки нужен sudo");
     ensure!(port >= 1024, "Укажите порт от 1024 до 65535");
+    let mode = install_mode(requested, agent)?;
     let mut lan =
         if !local && !agent && public_ip.is_none() && crate::lan::private_address().is_some() {
             lan_host.map(|ip| ip.to_string()).unwrap_or("auto".into())
@@ -54,7 +96,7 @@ pub fn install(
         };
     ensure!(
         lan_host.is_none_or(|ip| ip.is_private() && !lan.is_empty()),
-        "Для --lan-host нужны частные IPv4 хоста и Ubuntu"
+        "Для --lan-host нужны частные IPv4 хоста и сервера"
     );
     if lan == "auto" && !Path::new("/etc/arivo/panel.env").exists() {
         use std::io::{IsTerminal, Write};
@@ -128,6 +170,9 @@ pub fn install(
         .arg(if agent { "agent" } else { "panel" })
         .arg(internal.to_string())
         .arg(lan)
+        .arg(mode)
+        .arg(include_str!("../packaging/panel-container.sh"))
+        .arg(include_str!("../packaging/docker-install.sh"))
         .status()?;
     ensure!(status.success(), "Не удалось завершить установку Arivo");
     Ok(())

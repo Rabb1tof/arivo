@@ -7,6 +7,7 @@ mod cleanup;
 mod compose;
 mod containers;
 mod deploy;
+mod external;
 mod fleet;
 mod install;
 mod lan;
@@ -24,6 +25,7 @@ mod trace;
 mod uninstall;
 mod update;
 mod util;
+mod versions;
 
 use crate::{node::Node, store::Store};
 use anyhow::{Context, Result, ensure};
@@ -72,6 +74,12 @@ enum Command {
         agent: bool,
         #[arg(long)]
         accept_acme: bool,
+        /// Run the panel as an unprivileged container on the server's Docker Engine.
+        #[arg(long, conflicts_with_all=["native","agent"])]
+        docker: bool,
+        /// Run the panel directly as a system service.
+        #[arg(long, conflicts_with_all=["docker","agent"])]
+        native: bool,
     },
     /// Enable private HTTPS for a local panel and show its addresses.
     Lan {
@@ -240,7 +248,18 @@ async fn start(args: Cli) -> Result<()> {
             lan_host,
             agent,
             accept_acme,
-        } => install::install(port, local, public_ip, agent, accept_acme, lan_host)?,
+            docker,
+            native,
+        } => {
+            let mode = if docker {
+                Some("docker")
+            } else if native {
+                Some("native")
+            } else {
+                None
+            };
+            install::install(port, local, public_ip, agent, accept_acme, lan_host, mode)?;
+        }
         Command::Lan { host, off, status } => lan::configure(host, off, status).await?,
         Command::Certificate { ip } => cert::renew(&args.home, ip).await?,
         Command::Health { config } => install::health(&config).await?,

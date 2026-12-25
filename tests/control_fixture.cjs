@@ -113,6 +113,15 @@ const service = {
 const release = {
   current: '0.1.0',
   available: '0.2.0',
+  notes: {
+    version: '0.2.0',
+    changes: [
+      'Выбор способа установки',
+      'Обновление выбранных контейнеров',
+      'Проверка портов <img src=broken>',
+    ],
+  },
+  history: [{ version: '0.1.0', changes: ['Первая версия панели'] }],
   configured: true,
   checked: ts,
   rollback: true,
@@ -155,6 +164,39 @@ async function fixture(page) {
     });
   });
   const jobs = [];
+  let offline = false,
+    addressPending;
+  const externalApp = {
+    ...service,
+    name: 'mailer',
+    id: 'docker:mailer',
+    stack: 'letters',
+    restart: false,
+    manage: false,
+  };
+  const delayAddress = () =>
+    new Promise((resolve) => {
+      addressPending = (data) => {
+        const job = {
+          operation: 'bind-domains',
+          id: data.request_id,
+          target: data.id,
+          method: 'compose',
+          state: 'running',
+          started: Math.floor(Date.now() / 1000),
+        };
+        jobs.push(job);
+        return new Promise((finish) =>
+          resolve(() => {
+            const item = projects.find((p) => p.id === data.id);
+            Object.assign(item, { publish: data.publish, server_ip: '192.168.10.13' });
+            job.state = 'done';
+            job.message = 'Сохранён порт ' + data.publish;
+            finish();
+          }),
+        );
+      };
+    });
   let lan;
   let previewBlocked;
   function holdPreview() {
@@ -245,6 +287,17 @@ async function fixture(page) {
     storage: () => ({ minutes: 1 }),
     overview: (_, node) => nodes.find((n) => n.id === node).snapshot,
     projects: () => projects,
+    'project-version': () => ({
+      kind: 'git',
+      current: 'a'.repeat(40),
+      latest: 'f'.repeat(40),
+      available: true,
+      branch: 'dev',
+      check: 'git-stamp',
+    }),
+    'git-rule': () => ({
+      rule: { mode: 'existing', watch: ['dev'], max: 0, pattern: '', branches: [] },
+    }),
     'deployment-tasks': (_, node) => (node === 'local' ? jobs : []),
     security: () => ({
       sources: true,
@@ -280,6 +333,7 @@ async function fixture(page) {
       control: true,
       items: [
         service,
+        externalApp,
         ...['front', 'jobs'].map((name) => ({
           ...service,
           name,
@@ -291,9 +345,50 @@ async function fixture(page) {
       version: 0,
       warning: '',
     }),
+    'service-config': ({ id, manage }) => {
+      if (id === externalApp.id) externalApp.manage = manage;
+      return { ok: true };
+    },
+    'service-control': ({ action, project }) => {
+      if (action === 'check') {
+        const items = [
+          {
+            name: 'mailer',
+            image: 'mailer:latest',
+            current: 'sha256:' + '1'.repeat(64),
+            latest: 'sha256:' + '2'.repeat(64),
+            source: 'registry',
+            available: true,
+          },
+        ];
+        if (project)
+          items.push({
+            name: 'worker',
+            image: 'worker:latest',
+            current: '3'.repeat(64),
+            latest: '3'.repeat(64),
+            available: false,
+            source: 'registry',
+          });
+        return {
+          items,
+          kind: 'images',
+          available: true,
+          check: project ? 'all-checked' : 'one-checked',
+        };
+      }
+      if (action === 'update') return { updated: 1 };
+      externalApp.running = action !== 'stop';
+      externalApp.state = externalApp.running ? 'running' : 'exited';
+      return { ok: true };
+    },
     'service-restart': () => true,
     domains: () => [external],
-    'bind-domains': () => ({}),
+    'bind-domains': (data) => ({ ...data, runtime: { running: true } }),
+    'port-status': ({ port }) =>
+      port === 18080
+        ? { available: false, message: 'Порт 18080 занят', suggestion: 8080 }
+        : { available: true, port },
     'domain-check': () => ({ addresses: ['192.0.2.1'], http_status: 204, tls: true }),
     detect: () => ({ files: ['compose.yaml', 'Dockerfile', 'package.json', 'go.mod'] }),
     preview: ({ config }) => ({
@@ -340,10 +435,22 @@ async function fixture(page) {
     calls.push({ name, node, body });
     if (name === 'security-summary' && node === 'edge')
       return route.fulfill({ status: 404, json: { error: 'Older agent' } });
+    if (name === 'bind-domains' && addressPending) {
+      const wait = addressPending;
+      addressPending = null;
+      await wait(body);
+    }
+    if (name === 'stream' && offline) return route.abort();
     if (name === 'stream')
       return route.fulfill({
         contentType: 'text/event-stream',
-        body: 'data: ' + JSON.stringify(nodes.find((n) => n.id === node).snapshot) + '\n\n',
+        body:
+          'data: ' +
+          JSON.stringify({
+            ...nodes.find((n) => n.id === node).snapshot,
+            ts: Math.floor(Date.now() / 1000),
+          }) +
+          '\n\n',
       });
     if (name === 'logs') {
       if (!logAttempts++)
@@ -370,6 +477,16 @@ async function fixture(page) {
   const setLan = (info) => {
     lan = info;
   };
-  return { commands, holdPreview, jobs, setLan, check: () => assert.deepEqual(errors, []) };
+  return {
+    commands,
+    holdPreview,
+    jobs,
+    setLan,
+    delayAddress,
+    offline: (value) => {
+      offline = value;
+    },
+    check: () => assert.deepEqual(errors, []),
+  };
 }
 module.exports = { fixture, origin };

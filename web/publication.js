@@ -12,6 +12,77 @@ import {
   confirmAction,
 } from './components.js';
 import { state, call, mutate, refresh } from './client.js';
+import { submitTask } from './deployments.js';
+import { paint } from './components.js';
+
+function portRequest(f) {
+  const c = f.elements;
+  const method = c.method?.value;
+  return {
+    id: f.projectId || f.dataset.id || '',
+    port: Number(c.publish.value),
+    preferred: Number(c.port?.value || f.dataset.internal || 0),
+    local: Number(method === 'systemd' ? c.port?.value : c.bind?.value || 0),
+  };
+}
+async function probe(f, request) {
+  if (request.local && request.port === request.local)
+    return {
+      available: false,
+      message: 'Внешний и локальный порт сервера должны отличаться.',
+      suggestion: suggestedPort(request.preferred, f.elements.method?.value, request.local),
+    };
+  return mutate('port-status', request);
+}
+export function checkPort(f) {
+  const field = f.elements.publish,
+    box = f.querySelector('.port-status');
+  const req = portRequest(f);
+  const key = field.disabled ? '' : JSON.stringify(req);
+  if (f.portKey === key) return;
+  f.portKey = key;
+  clearTimeout(f.portTimer);
+  field.removeAttribute('aria-invalid');
+  box.replaceChildren();
+  if (!key || !field.value || !field.validity.valid) return;
+  box.textContent = 'Проверяем доступность порта…';
+  f.portTimer = setTimeout(async () => {
+    if (!f.isConnected) return;
+    try {
+      const r = await probe(f, req);
+      if (f.portKey !== key || !f.isConnected) return;
+      if (r.available) paint(box, html`<small class="good">Порт ${req.port} доступен</small>`);
+      else {
+        field.setAttribute('aria-invalid', 'true');
+        paint(
+          box,
+          html`<span class="bad">${r.message}</span>
+            ${r.suggestion ? button('use-port', 'Выбрать ' + r.suggestion, { id: r.suggestion }) : ''}`,
+        );
+      }
+    } catch {
+      if (f.portKey === key) box.textContent = 'Перепроверим порт при сохранении.';
+    }
+  }, 320);
+}
+export async function validatePort(f) {
+  const input = f.elements.publish;
+  if (input.disabled || !input.value) return;
+  const request = portRequest(f);
+  const result = await probe(f, request);
+  if (!f.isConnected || JSON.stringify(request) !== JSON.stringify(portRequest(f)))
+    throw Error('Порт изменился. Проверьте настройки.');
+  if (!result.available) {
+    input.focus();
+    throw Error(result.message);
+  }
+}
+on('use-port', (value, b) => {
+  const input = b.form.elements.publish;
+  input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+});
 
 const local = (host) => ['localhost', '127.0.0.1', '[::1]'].includes(host);
 const ipv4 = (host) =>
@@ -115,6 +186,7 @@ on('publish-port', async (id, el) => {
           p.publish || suggestedPort(p.port, p.method, p.bind),
           { type: 'number', min: 1024, max: 65535, required: true },
         )}
+        <div class="port-status" role="status"></div>
         <small>${publicationHint}</small>
         <small
           >Приложение продолжит работать на внутреннем порту ${p.port}. Правила сети и брандмауэра
@@ -125,14 +197,37 @@ on('publish-port', async (id, el) => {
       id,
     ),
   );
+  const f = document.querySelector('[data-form=publication]');
+  f.dataset.internal = p.port;
+  f.dataset.method = p.method;
+  f.oninput = () => checkPort(f);
+  checkPort(f);
 });
 onForm('publication', async (data, f, id) => {
   const publish = Number(data.publish);
-  const updated = await mutate('bind-domains', { id, publish });
-  if (updated.publish !== publish) throw Error('Обновите Arivo на сервере приложения.');
-  close();
-  toast('Опубликован HTTP-порт ' + publish);
-  refresh();
+  const submit = f.querySelector('[type=submit]');
+  const original = submit.textContent;
+  submit.textContent = 'Сохраняем адрес…';
+  submit.disabled = true;
+  try {
+    await validatePort(f);
+    const updated = await submitTask(
+      'bind-domains',
+      { id, publish },
+      { id, method: f.dataset.method },
+    );
+    if (updated.publish !== publish) throw Error('Обновите Arivo на сервере приложения.');
+    if (f.isConnected) close();
+    toast(
+      updated.runtime.running
+        ? 'Опубликован HTTP-порт ' + publish
+        : 'Порт ' + publish + ' откроется при запуске инстанса',
+    );
+    refresh();
+  } finally {
+    submit.textContent = original;
+    submit.disabled = false;
+  }
 });
 on('unpublish-port', (id) =>
   confirmAction(
@@ -140,7 +235,7 @@ on('unpublish-port', (id) =>
     'Ссылки по IP и порту перестанут работать. Приложение и его домены останутся доступными внутри настроенных сетей.',
     'Закрыть порт',
     async () => {
-      await mutate('bind-domains', { id, publish: 0 });
+      await submitTask('bind-domains', { id, publish: 0 }, { id, method: 'HTTP' });
       toast('Порт закрыт');
       refresh();
     },

@@ -6,7 +6,7 @@ out=$(realpath -m "$1")
 target=$(uname -m)-unknown-linux-musl
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cp -r Cargo.lock Cargo.toml schema.sql build.rs packaging src proto migrations web "$work/"
+cp -r Cargo.lock Cargo.toml CHANGELOG.md schema.sql build.rs packaging src proto migrations web "$work/"
 version=$(python3 - "$work" <<'PY'
 from pathlib import Path
 import sys

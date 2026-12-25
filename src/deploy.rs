@@ -480,6 +480,7 @@ impl Node {
         &self,
         config: Config,
         preview: Option<String>,
+        check: Option<String>,
         actor: &'static str,
         request: Option<&str>,
     ) -> Result<Value> {
@@ -499,6 +500,7 @@ impl Node {
             .run(Task::Deploy {
                 config: Box::new(config),
                 preview,
+                check,
             })
             .await
         {
@@ -550,10 +552,91 @@ impl Node {
                 |h| json!({"id":h.id,"rule":h.rule}),
             ));
         }
-        let _slot = self
-            .jobs
-            .try_acquire()
-            .context("На узле выполняется другое задание")?;
+        if op == "port-status" {
+            let port = serde_json::from_value(data["port"].clone())?;
+            let id = field(&data, "id").to_owned();
+            let preferred = data["preferred"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or_default();
+            let mut reserved = vec![];
+            for item in self.deployments().await? {
+                if item.config.id() != id {
+                    reserved.push(item.config.publish);
+                }
+                reserved.push(item.config.host_port());
+            }
+            if let Some(local) = data["local"].as_u64().and_then(|v| u16::try_from(v).ok()) {
+                reserved.push(local);
+            }
+            return self
+                .broker
+                .run(Task::PortStatus {
+                    id,
+                    port,
+                    preferred,
+                    reserved,
+                })
+                .await;
+        }
+        let _slot = if matches!(op, "detect" | "preview" | "project-version") {
+            self.checks
+                .try_acquire()
+                .context("Уже идёт проверка проекта. Дождитесь её завершения")?
+        } else {
+            self.jobs.try_acquire().map_err(|_| self.tasks.busy())?
+        };
+        let request = data["request_id"].as_str();
+        let task = match op {
+            "bind-domains" | "lifecycle" | "project-version" => {
+                let item = self.deployment(text(&data, "id")?).await?;
+                let kind = match op {
+                    "bind-domains" => "bind-domains",
+                    "lifecycle" => "lifecycle",
+                    _ => "project-version",
+                };
+                Some(self.tasks.start(
+                    &item.config.id(),
+                    item.config.method,
+                    "owner",
+                    kind,
+                    request,
+                ))
+            }
+            "preview" if data["edit"] == true => {
+                let cfg: Config = serde_json::from_value(data["config"].clone())?;
+                cfg.validate()?;
+                Some(
+                    self.tasks
+                        .start(&cfg.id(), cfg.method, "owner", "preview", request),
+                )
+            }
+            _ => None,
+        };
+        let result = self.run_project_call(op, data).await;
+        if let Some(task) = task {
+            match &result {
+                Ok(value) => {
+                    let message = match op {
+                        "bind-domains" if value["publish"].as_u64().unwrap_or_default() > 0 => {
+                            format!("Сохранён порт {}", value["publish"])
+                        }
+                        "bind-domains" => "Адреса сохранены".into(),
+                        "preview" => "Предпросмотр готов. Настройки ещё не применены".into(),
+                        "project-version" if value["available"] == true => {
+                            "Доступно обновление".into()
+                        }
+                        "project-version" => "Проверка завершена".into(),
+                        _ => "Состояние инстанса обновлено".into(),
+                    };
+                    task.finish(true, &message);
+                }
+                Err(error) => task.finish(false, &error.to_string()),
+            }
+        }
+        result
+    }
+    async fn run_project_call(&self, op: &str, data: Value) -> Result<Value> {
         match op {
             "detect" => {
                 let repo = text(&data, "repo")?.to_owned();
@@ -613,16 +696,27 @@ impl Node {
                     .await?;
                 Ok(item.exposed())
             }
+            "project-version" => {
+                let item = self.deployment(text(&data, "id")?).await?;
+                self.broker
+                    .run(Task::ProjectVersion {
+                        id: item.config.id(),
+                    })
+                    .await
+            }
             "deploy" if data.get("update_id").is_some() => {
                 let item = self.deployment(text(&data, "update_id")?).await?;
-                ensure!(!item.config.repo.is_empty(), "Инстанс не связан с Git");
-                self.deploy_locked(
-                    item.update_config(),
-                    None,
-                    "owner",
-                    data["request_id"].as_str(),
-                )
-                .await
+                let check = data["check"].as_str().map(str::to_owned);
+                ensure!(
+                    !item.config.repo.is_empty() || check.is_some(),
+                    "Сначала проверьте версии образов"
+                );
+                let mut config = item.update_config();
+                if config.repo.is_empty() {
+                    config.version.clear();
+                }
+                self.deploy_locked(config, None, check, "owner", data["request_id"].as_str())
+                    .await
             }
             "deploy" | "preview" => {
                 let mut config: Config = serde_json::from_value(data["config"].clone())?;
@@ -648,6 +742,7 @@ impl Node {
                 }
                 config.validate()?;
                 if op == "preview" {
+                    check_conflicts(&config, &self.deployments().await?)?;
                     return self
                         .broker
                         .run(Task::Preview {
@@ -658,6 +753,7 @@ impl Node {
                 self.deploy_locked(
                     config,
                     data["preview"].as_str().map(str::to_owned),
+                    None,
                     "owner",
                     data["request_id"].as_str(),
                 )
@@ -805,7 +901,7 @@ impl Node {
                 if !d.targets_running(&self.services.all.read().await) {
                     continue;
                 }
-                self.deploy_locked(d.update_config(), None, "git", None)
+                self.deploy_locked(d.update_config(), None, None, "git", None)
                     .await?;
                 updated += 1;
             }
@@ -853,7 +949,7 @@ impl Node {
                         .replace("{instance}", &config.instance),
                 );
             }
-            self.deploy_locked(config, None, "git", None).await?;
+            self.deploy_locked(config, None, None, "git", None).await?;
             updated = 1;
         }
         Ok(json!({"updated":updated}))

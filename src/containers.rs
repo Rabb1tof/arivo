@@ -88,7 +88,12 @@ fn compose_cmd(root: &Path, item: &Deployment) -> Command {
     ]);
     cmd
 }
-pub async fn prepare(root: &Path, item: &mut Deployment, preview: Option<&str>) -> Result<()> {
+pub async fn prepare(
+    root: &Path,
+    item: &mut Deployment,
+    preview: Option<&str>,
+    reviewed: Option<&crate::versions::Reviewed>,
+) -> Result<()> {
     let cfg = &item.config;
     let dir = control_dir(root, item);
     let name = cfg.runtime();
@@ -112,7 +117,24 @@ pub async fn prepare(root: &Path, item: &mut Deployment, preview: Option<&str>) 
                 .await?;
                 target
             };
-            let id = pinned(&image, Pull::Missing).await?;
+            let id = if let Some(review) = reviewed {
+                review
+                    .images
+                    .get(&cfg.instance)
+                    .context("Проверьте образ заново")?
+                    .clone()
+            } else {
+                pinned(&image, Pull::Missing).await?
+            };
+            if cfg.repo.is_empty() {
+                // Retain a reference for rollback even when the owner rebuilds
+                // the same local tag outside Arivo.
+                command(
+                    docker().args(["image", "tag", &id, &format!("{name}:{tag}")]),
+                    20,
+                )
+                .await?;
+            }
             write_atomic(&dir.join("image"), id, 0o600)?;
         }
         Method::Compose => {
@@ -136,11 +158,19 @@ pub async fn prepare(root: &Path, item: &mut Deployment, preview: Option<&str>) 
             // Pin a private local tag per service/release so a mutable tag cannot
             // turn an application rollback into an upgrade.
             for (service, v) in plan.model["services"].as_object_mut().unwrap() {
-                let id = pinned(
-                    v["image"].as_str().context("Нет образа")?,
-                    plan.pull.get(service).copied().unwrap_or_default(),
-                )
-                .await?;
+                let id = if let Some(review) = reviewed {
+                    review
+                        .images
+                        .get(service)
+                        .context("Проверьте образы заново")?
+                        .clone()
+                } else {
+                    pinned(
+                        v["image"].as_str().context("Нет образа")?,
+                        plan.pull.get(service).copied().unwrap_or_default(),
+                    )
+                    .await?
+                };
                 let local = format!("{name}-{}:{tag}", service.to_lowercase());
                 command(docker().args(["tag", &id, &local]), 30).await?;
                 v["image"] = json!(local);

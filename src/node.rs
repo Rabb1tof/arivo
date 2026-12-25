@@ -18,6 +18,7 @@ pub struct Node {
     pub logs: crate::logs::Logs,
     pub metrics: Metrics,
     pub jobs: Arc<Semaphore>,
+    pub checks: Arc<Semaphore>,
     pub tasks: crate::tasks::Tasks,
 }
 impl Node {
@@ -30,6 +31,7 @@ impl Node {
             services: Default::default(),
             logs: Default::default(),
             jobs: Arc::new(Semaphore::new(1)),
+            checks: Arc::new(Semaphore::new(1)),
             tasks: Default::default(),
         }
     }
@@ -162,6 +164,8 @@ impl Node {
                             "lifecycle" => "Изменение состояния инстанса",
                             "service-config" => "Настройка сервиса",
                             "service-restart" => "Перезапуск сервиса",
+                            "service-control" => "Управление сервисом",
+                            "project-version" => "Проверка версии инстанса",
                             "detect" => "Определение способа запуска",
                             "cleanup-run" => "Очистка диска",
                             "bind-domains" => "Обновление адресов",
@@ -188,7 +192,7 @@ impl Node {
     }
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
         match action {
-            "services" | "service-config" | "service-restart" => {
+            "services" | "service-config" | "service-restart" | "service-control" => {
                 self.service_call(action, data).await
             }
             "security" => self.security().await,
@@ -227,8 +231,10 @@ impl Node {
                 }
             }
             "domain-check" => crate::routes::diagnose(text(&data, "domain")?).await,
-            "bind-domains" | "projects" | "preview" | "deploy" | "detect" | "lifecycle"
-            | "git-rule" | "save-rule" => self.project_call(action, data).await,
+            "port-status" | "project-version" | "bind-domains" | "projects" | "preview"
+            | "deploy" | "detect" | "lifecycle" | "git-rule" | "save-rule" => {
+                self.project_call(action, data).await
+            }
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
             "save-storage" => {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();

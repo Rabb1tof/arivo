@@ -269,6 +269,28 @@ async function run() {
       await act('unpublish-port', id).click();
       await act('confirm').click();
       await serviceLink.waitFor({ state: 'detached' });
+      await act('redeploy', id).click();
+      await input('expose').check();
+      await input('publish').fill(new URL(origin).port);
+      await by('.port-status .bad')
+        .filter({ hasText: new URL(origin).port })
+        .waitFor();
+      await input('publish').fill(publishPort);
+      await by('.port-status .good').waitFor();
+      const observed = [];
+      const capture = (req) => observed.push(new URL(req.url()).pathname.split('/').at(-1));
+      page.on('request', capture);
+      await by('#deploy-form [type=submit]').filter({ hasText: 'Сохранить адреса' }).click();
+      await serviceLink.waitFor();
+      page.off('request', capture);
+      assert.equal(await serviceLink.getAttribute('href'), appUrl);
+      assert.equal(observed.filter((x) => x === 'bind-domains').length, 1);
+      assert.equal(observed.filter((x) => ['deploy', 'preview'].includes(x)).length, 0);
+      await act('check-project', id).click();
+      await by('#version-review').filter({ hasText: 'последнем коммите' }).waitFor();
+      assert.equal(await act('apply-version').count(), 0);
+      await page.keyboard.press('Escape');
+      console.log('ok  installed_editor_updates_port_without_rebuild_and_checks_git_head');
       await act('auto-git', id).click();
       const current = by('[data-form=rule]');
       await current.locator('[name=mode]').selectOption('existing');
@@ -498,7 +520,10 @@ async function run() {
     await by('#deploy-placeholder .task-badge').waitFor();
     await shot('deploying');
     await act('redeploy', project + ':nightly').waitFor();
-    await by('#deploy-dock [data-state=done]').waitFor();
+    await by('#deploy-dock [data-state=done]')
+      .filter({ hasText: project + ':nightly' })
+      .waitFor();
+    assert.equal(await by('#deploy-dock [data-state=done]').count(), 1);
     assert.equal(launches, 1);
     console.log('ok  browser_deployment_survives_navigation_and_refresh_once');
     for (const close of await by('#deploy-dock [data-action=dismiss-task]').all())

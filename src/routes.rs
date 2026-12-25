@@ -123,6 +123,34 @@ pub fn check_publication(root: &Path, id: &str, port: u16) -> Result<()> {
     })?;
     Ok(())
 }
+pub fn port_status(
+    root: &Path,
+    id: &str,
+    port: u16,
+    preferred: u16,
+    reserved: &[u16],
+) -> Result<Value> {
+    let probe = |candidate: u16| -> Result<()> {
+        ensure!(candidate >= 1024, "Укажите внешний порт от 1024 до 65535");
+        ensure!(
+            !reserved.contains(&candidate),
+            "Порт {candidate} уже занят настройками одного из инстансов"
+        );
+        check_publication(root, id, candidate)
+    };
+    match probe(port) {
+        Ok(()) => Ok(json!({"available":true,"port":port})),
+        Err(error) => {
+            let suggestion = [preferred, 8080, 8081, 8082, 8888, 18080, 18081, 18888]
+                .into_iter()
+                .find(|&p| p != port && !matches!(p, 8731 | 8732) && probe(p).is_ok());
+            Ok(
+                json!({"available":false,"port":port,"message":error.to_string(),"suggestion":suggestion}),
+            )
+        }
+    }
+}
+
 fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     let (http, https) = listener_ports()?;
     let mut body = format!(

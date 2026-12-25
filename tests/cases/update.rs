@@ -3,6 +3,37 @@ use crate::util::digest;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
 
+#[tokio::test]
+async fn signed_release_notes_match_version_and_reject_tampering() -> Result<()> {
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    let signing = SigningKey::from_bytes(&rand::random());
+    let channel = Channel {
+        base: format!("file://{}", src.path().display()),
+        key: signing.verifying_key(),
+    };
+    let text =
+        "# History\n\n## v0.2.0\n\n- Update a single service\n\n## v0.1.3\n\n- Port mapping\n";
+    let notes = src.path().join("CHANGELOG.md");
+    fs::write(&notes, text)?;
+    fs::write(
+        src.path().join("CHANGELOG.sig"),
+        signing.sign(text.as_bytes()).to_bytes(),
+    )?;
+    assert_eq!(
+        channel.release_notes(dst.path(), "0.2.0").await?["changes"],
+        json!(["Update a single service"])
+    );
+    assert!(channel.release_notes(dst.path(), "0.2.1").await.is_err());
+    fs::write(&notes, text.replace("single", "different"))?;
+    assert!(channel.release_notes(dst.path(), "0.2.0").await.is_err());
+    assert_eq!(
+        history(include_str!("../../CHANGELOG.md"))[0]["version"],
+        VERSION
+    );
+    Ok(())
+}
+
 fn seal(data: &[u8]) -> Result<(Manifest, Vec<u8>)> {
     let mut z = GzEncoder::new(vec![], Compression::fast());
     z.write_all(data)?;

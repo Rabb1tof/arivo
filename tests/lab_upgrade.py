@@ -100,6 +100,8 @@ def main():
         assert check["nodes"][0]["update_available"]
         status = check["release"]
         assert status["current"] == prior and status["available"] == target
+        assert status["notes"]["version"] == target and status["notes"]["changes"]
+        print("ok  verified_changelog_for_available_release")
         panel.send("panel/start-release", {"ids": ["local"], "version": "0.0.0"}, expected=400)
         assert version(INSTALLED) == prior
         plan = panel.send("panel/start-release", {"ids": ["local"], "version": target})

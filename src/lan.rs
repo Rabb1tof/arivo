@@ -115,6 +115,10 @@ pub fn server_address() -> Option<Ipv4Addr> {
     if let Some(IpAddr::V4(ip)) = install::local_ip() {
         return Some(ip);
     }
+    // The minimal container does not ship the host's 'ip' command.
+    if let Ok(value) = std::env::var("ARIVO_FALLBACK_IPV4") {
+        return value.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private);
+    }
     // A LAN without a default route may still have a reachable Ethernet or Wi-Fi address.
     // Avoid guessing when more than one such interface is configured.
     let output = std::process::Command::new("/usr/sbin/ip")

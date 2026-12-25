@@ -1,34 +1,69 @@
 import {
   $,
   html,
-  paint,
-  form,
-  field,
-  select,
   toggle,
   on,
-  onForm,
   onChange,
   button,
   icon,
   primary,
-  heading,
   card,
-  badge,
   confirmAction,
-  dialog,
-  close,
   toast,
-  empty,
-  bytes,
   stamp,
-  status,
-  facts,
-  help,
 } from './components.js';
-import { state, panel, mutate, refresh, go } from './client.js';
+import { panel, refresh } from './client.js';
 
 let data;
+function changeList(notes) {
+  return html`<ul class="release-changes">
+    ${notes.changes.map((line) => html`<li>${line}</li>`)}
+  </ul>`;
+}
+function history(release) {
+  const entries = release.history || [];
+  const target = release.available || release.current;
+  const notes =
+    release.notes?.version === target ? release.notes : entries.find((s) => s.version === target);
+  const rest = entries.filter((s) => s.version !== target);
+  return html`<section class="card pad col release-history">
+    <div class="spread wrap">
+      <h2>Что нового</h2>
+      <span class="tag">v${target}</span>
+    </div>
+    ${notes ? changeList(notes) : html`<small>Описания этой версии пока нет в канале обновлений.</small>`}
+    ${
+      rest.length
+        ? html`<details>
+            <summary>История версий · ${rest.length}</summary>
+            ${rest.map(
+              (item) =>
+                html`<h3>Arivo ${item.version}</h3>
+                  ${changeList(item)}`,
+            )}
+          </details>`
+        : ''
+    }
+    <a
+      class="release-link"
+      href="https://github.com/Rabb1tof/arivo/releases/tag/v${target}"
+      target="_blank"
+      rel="noopener noreferrer"
+      >О выпуске на GitHub ${icon('external', 15)}</a
+    >
+  </section>`;
+}
+function selected() {
+  return [...document.querySelectorAll('input[name=target]:checked')].map((el) => el.value);
+}
+function selection() {
+  const count = selected().length;
+  const button = $('[data-action=plan-release]');
+  if (!button) return;
+  button.disabled = count === 0 || button.closest('[data-locked]') !== null;
+  $('#update-count').textContent = count ? 'К установке · ' + count : 'Выберите серверы';
+}
+onChange('update-target', selection);
 const name = (n) => (n.local ? 'Панель и локальный агент' : n.name);
 const labels = {
   done: 'Готово',
@@ -48,7 +83,7 @@ export async function updates(signal) {
   const pending = ['waiting', 'applying'].includes(steps.find((s) => s.state !== 'done')?.state);
   const failed = steps.find((s) => ['failed', 'unknown', 'reverted'].includes(s.state));
   const parts = r.nodes.map((n) => {
-    const allowed = n.online && n.updates && n.update_available;
+    const allowed = n.online && n.control !== false && n.updates && n.update_available;
     const reason = !n.online
       ? 'Нет связи'
       : !n.control
@@ -60,50 +95,88 @@ export async function updates(signal) {
             : release.configured
               ? 'Текущая версия'
               : 'Локальная сборка';
-    return html`<label class="list-row"
+    return html`<label class="list-row release-component"
       ><input
         type="checkbox"
         class="switch"
         name="target"
+        data-change="update-target"
         value="${n.id}"
         ${allowed ? 'checked' : ''}
         ${!allowed || pending || (n.local && needsHub) ? 'disabled' : ''}
       />
       <div class="grow">
         <b>${n.name || n.snapshot?.host?.name || 'Arivo'}</b>
-        <div class="subtle">${name(n)}</div>
+        <div class="subtle">${n.local ? name(n) : 'Агент'}</div>
       </div>
       <code>${n.version || '—'}</code
       ><span class="${allowed ? 'good' : 'muted'}">${reason}</span></label
     >`;
   });
-  const result = html`${heading('Arivo ' + release.current, button('check-release', 'Проверить сейчас', { symbol: 'rotate', disabled: !release.configured || pending }))}
-    <section class="card pad col">
-      <div class="spread wrap">
-        <div class="row">
-          <img alt="" src="/panel.svg" width="46" />
-          <div class="grow">
-            <h2>
-              ${release.available ? 'Доступный выпуск · ' + release.available : 'Канал релизов'}
-            </h2>
-            <small
-              >${release.checked ? 'Проверено ' + stamp(release.checked) : release.configured ? 'Подключён' : 'Для обновления установите подписанный пакет'}</small
+  const available = r.nodes.some((n) => n.update_available);
+  const title = pending
+    ? 'Идёт обновление'
+    : !release.configured
+      ? 'Локальная сборка'
+      : !release.available
+        ? 'Проверьте наличие обновлений'
+        : available
+          ? 'Доступно обновление'
+          : 'Установлена последняя версия';
+  const version = release.available || release.current;
+  const result = html`<div class="release-layout">
+      <div class="col">
+        <section class="card pad col release-hero">
+          <div class="row">
+            <img alt="" src="/panel.svg" width="48" height="48" />
+            <div class="grow">
+              <small>Панель Arivo</small>
+              <div class="release-versions">
+                <b>${release.current}</b
+                >${needsHub ? html`<span aria-label="Новая версия">→</span><strong>${version}</strong>` : ''}
+              </div>
+            </div>
+            <span
+              class="release-state ${available ? 'gold' : release.configured ? 'good' : 'muted'}"
+              >${title}</span
             >
           </div>
-        </div>
-        ${toggle('daily', 'Проверять раз в сутки', r.checks, 'update-checks')}
+          <div class="spread wrap">
+            <small
+              >${release.checked ? 'Проверено ' + stamp(release.checked) : release.configured ? 'Ещё не проверяли' : 'Для обновления установите подписанный пакет'}</small
+            >
+            ${button('check-release', 'Проверить обновления', { symbol: 'rotate', disabled: !release.configured || pending })}
+          </div>
+          <div class="release-daily spread wrap">
+            ${toggle('daily', 'Проверять раз в сутки', r.checks, 'update-checks')}
+            <small>Установка только после подтверждения</small>
+          </div>
+          ${release.last?.message ? html`<small class="break">${release.last.message}</small>` : ''}
+        </section>
+        ${card(
+          'Компоненты',
+          html`<div>${parts}</div>
+            ${
+              available
+                ? html`<div
+                    class="spread wrap"
+                    ${pending || !release.configured ? 'data-locked' : ''}
+                  >
+                    <div class="col release-order">
+                      <b id="update-count"></b
+                      ><small
+                        >${r.nodes.length > 1 ? 'Сначала панель, затем агенты по одному' : 'Панель ненадолго перезапустится'}</small
+                      >
+                    </div>
+                    ${button('plan-release', pending ? 'Устанавливаем ' + version + '…' : 'Обновить до ' + version, { kind: 'primary', symbol: 'cloud', disabled: pending || !release.configured })}
+                  </div>`
+                : ''
+            }
+            ${release.rollback ? html`<div class="actions">${button('rollback-panel', 'Вернуть предыдущую версию', { symbol: 'events', disabled: pending })}</div>` : ''}`,
+        )}
       </div>
-      ${release.last?.message ? html`<p>${release.last.message}</p>` : ''}
-      ${release.rollback ? html`<div>${button('rollback-panel', 'Вернуть предыдущую версию', { symbol: 'events', disabled: pending })}</div>` : ''}
-    </section>
-    ${card(
-      'Компоненты',
-      html`<div>${parts}</div>
-        <div class="spread wrap">
-          <small>Сначала панель, затем агенты по одному</small>
-          ${button('plan-release', 'Просмотреть план', { kind: 'primary', disabled: pending || !release.configured || !r.nodes.some((n) => n.online && n.updates && n.update_available) })}
-        </div>`,
-    )}
+      ${history(release)}
+    </div>
     ${
       steps.length
         ? card(
@@ -130,6 +203,7 @@ export async function updates(signal) {
   return {
     view: result,
     mount() {
+      selection();
       if (pending)
         timer = setTimeout(() => {
           if (!$('#modal').open) refresh();
@@ -141,12 +215,22 @@ export async function updates(signal) {
   };
 }
 onChange('update-checks', (_, el) => panel('update-checks', { enabled: el.checked }));
-on('check-release', async () => {
-  await panel('check-release');
-  refresh();
+on('check-release', async (_, el) => {
+  const title = el.innerHTML;
+  el.disabled = true;
+  el.textContent = 'Проверяем…';
+  try {
+    await panel('check-release');
+    if (el.isConnected) refresh();
+  } finally {
+    if (el.isConnected) {
+      el.disabled = false;
+      el.innerHTML = title;
+    }
+  }
 });
 on('plan-release', () => {
-  const ids = [...document.querySelectorAll('input[name=target]:checked')].map((el) => el.value);
+  const ids = selected();
   const names = data.nodes.filter((v) => ids.includes(v.id)).map(name);
   if (!ids.length) throw Error('Выберите узлы для обновления');
   const version = data.release.available;
@@ -154,17 +238,27 @@ on('plan-release', () => {
     'Обновить до ' + version + '?',
     names.join(' → ') +
       '. После проверки подписи служба временно перезапустится. Проекты продолжат работать. При сбое очередь остановится.',
-    'Установить',
+    'Установить ' + version,
     async () => {
       await panel('start-release', { ids, version });
+      toast('Запущено обновление до ' + version);
       refresh();
     },
+    'primary',
   );
 });
-on('retry-upgrade', async () => {
-  await panel('retry-release');
-  refresh();
-});
+on('retry-upgrade', () =>
+  confirmAction(
+    'Продолжить обновление до ' + data.plan.version + '?',
+    'Успешно обновлённые серверы будут пропущены.',
+    'Продолжить',
+    async () => {
+      await panel('retry-release');
+      refresh();
+    },
+    'primary',
+  ),
+);
 on('rollback-panel', () =>
   confirmAction(
     'Вернуть предыдущую версию?',

@@ -92,6 +92,12 @@ def main():
             busy.bind(("127.0.0.1", 0))
             busy.listen()
             occupied = busy.getsockname()[1]
+            check = mutate(p, "port-status", id=key, port=occupied, preferred=8081)
+            assert not check["available"] and str(occupied) in check["message"]
+            assert check["suggestion"] and check["suggestion"] != occupied
+            assert mutate(p, "port-status", id=key, port=check["suggestion"])["available"]
+            assert mutate(p, "port-status", id=key, port=first)["available"]
+            print("ok  busy_loopback_port_reports_conflict_and_offers_free_public_port")
             mutate(p, "bind-domains", id=key, publish=occupied, expected=400)
             mutate(p, "deploy", config=c | {"publish": occupied}, edit=True, expected=400)
             assert fetch_ip(exposed, "/probe") == "verified"
