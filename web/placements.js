@@ -3,6 +3,7 @@
 import {
   $,
   html,
+  help,
   paint,
   form,
   on,
@@ -48,11 +49,10 @@ export function destinations(nodes, current) {
       </select>
     </label>
     <details class="also-deploy">
-      <summary>Добавить серверы</summary>
-      <small
-        >На каждом выбранном сервере будет создан отдельный инстанс с одинаковыми настройками и
-        переменными. Существующие инстансы сохранятся.</small
-      >
+      <summary>
+        <span>Добавить серверы</span>
+        ${help('На каждом выбранном сервере будет создан отдельный инстанс с одинаковыми настройками и переменными. Существующие инстансы сохранятся.', 'Размещение на нескольких серверах')}
+      </summary>
       ${multiple(nodes)}
     </details>
   </div>`;
@@ -80,7 +80,7 @@ export function syncDestinations(f) {
     if (count) submit.textContent = 'Проверить серверы · ' + (count + 1);
     else if (submit.textContent.startsWith('Проверить серверы')) submit.textContent = 'Развернуть';
   }
-  selection.querySelector('summary').textContent = count
+  selection.querySelector('summary span').textContent = count
     ? 'Дополнительные серверы · ' + count
     : 'Добавить серверы';
 }
@@ -107,7 +107,10 @@ export async function reviewPlacement(input, f) {
   const targets = result.targets;
   const data = html`<div class="col">
     <div>
-      <h3 class="break">${result.instance}</h3>
+      <div class="row">
+        <h3 class="break">${result.instance}</h3>
+        ${help(old ? 'Исходный инстанс останется на месте. После запуска проверьте данные, DNS и вебхуки автодеплоя.' : 'Запуски независимы. Если один не удастся, остальные продолжат работу.', 'Порядок запуска')}
+      </div>
       <small
         >${old ? 'Исходный сервер · ' + label(old) : 'Новые инстансы'} · ${result.method}</small
       >
@@ -128,7 +131,6 @@ export async function reviewPlacement(input, f) {
       ['Домены', result.domains.join(', ') || '—'],
       ['Проверка', result.health || 'Состояние процессов'],
     ])}
-    ${old ? html`<p>Исходный инстанс останется на месте. После запуска проверьте данные, DNS и вебхуки автодеплоя.</p>` : html`<p>Запуски независимы. Если один не удастся, остальные продолжат работу.</p>`}
   </div>`;
   dialog(
     'Подтвердите размещение',
@@ -169,13 +171,12 @@ on('transfer', async (id, el) => {
     form(
       'transfer',
       html`
-        <h3 class="break">${id} · ${label(source)}</h3>
-        <p>
-          Выберите один сервер для переноса или несколько для копий. Настройки запуска, адреса и
-          переменные будут переданы выбранным серверам.
-        </p>
+        <div class="row">
+          <h3 class="break">${id} · ${label(source)}</h3>
+          ${help('Выберите один сервер для переноса или несколько для копий. Настройки запуска, адреса и переменные будут переданы выбранным серверам.', 'Как выбрать серверы')}
+        </div>
         ${multiple(candidates)}
-        ${!app.repo && app.method !== 'docker' ? html`<small>Заранее поместите исходный файл ${app.source} в /srv/arivo/sources на каждом сервере.</small>` : ''}
+        ${!app.repo && app.method !== 'docker' ? html`<div class="row"><small class="break">Исходный файл · ${app.source}</small>${help('Заранее поместите исходный файл в /srv/arivo/sources на каждом сервере.', 'Куда поместить исходный файл')}</div>` : ''}
         <div class="placement-warning">
           Содержимое томов, базы данных и локальные файлы не копируются. Проверьте подключения к БД
           и исключите двойную запись. Исходный инстанс продолжит работу.
@@ -236,7 +237,7 @@ function resultCard(plan) {
             </div>`,
         )}
       </div>
-      ${plan.domains.length ? html`<small class="break">Проверьте записи DNS для ${plan.domains.join(', ')}. Arivo не переключает DNS автоматически.</small>` : ''}
+      ${plan.domains.length ? html`<div class="row"><small class="break">DNS · ${plan.domains.join(', ')}</small>${help('Проверьте записи для этих доменов. Arivo не переключает DNS автоматически.', 'Настройки DNS')}</div>` : ''}
       ${
         plan.mode === 'move' && plan.state === 'done'
           ? html`<div class="placement-warning">

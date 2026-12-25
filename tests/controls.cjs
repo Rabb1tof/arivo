@@ -54,7 +54,13 @@ async function run() {
       await by('dialog a').getAttribute('href'),
       'https://new.example.test/#domains/panel',
     );
-    assert.match(await by('dialog .local-domain-hint').textContent(), /new.example.test.*hosts/);
+    await by('dialog .local-domain-hint [data-action=help]').click();
+    assert.match(
+      await by('dialog .help-popup[role=tooltip]').textContent(),
+      /new.example.test.*hosts/,
+    );
+    await page.keyboard.press('Escape');
+    assert.ok(await by('dialog[open]').isVisible());
     await dismiss();
     await act('access-mode', 'cancel').click();
     assert.equal(api.commands('panel/access-mode').length, 0);
@@ -331,7 +337,8 @@ async function run() {
     await field('name').fill('lab');
     await by('dialog [data-action=help]').click();
     await by('.help-popup').filter({ hasText: 'подтвердить управление' }).waitFor();
-    await act('close-help').click();
+    await page.keyboard.press('Escape');
+    assert.ok(await by('dialog[open]').isVisible());
     await by('.help-popup').waitFor({ state: 'detached' });
     assert.equal(await field('name').inputValue(), 'lab');
     await field('control').check();
@@ -688,8 +695,8 @@ async function run() {
 
     await nav('cleanup');
     await act('protection').click();
-    await by('dialog').filter({ hasText: 'резервные копии' }).waitFor();
-    await dismiss();
+    await by('.help-popup[role=tooltip]').filter({ hasText: 'резервные копии' }).waitFor();
+    await page.keyboard.press('Escape');
     await act('preview-clean').click();
     await by('dialog .cleanFile').filter({ hasText: 'previous.log.gz' }).waitFor();
     assert.ok(!(await by('dialog').innerText()).includes('skip.tmp'));

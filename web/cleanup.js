@@ -88,7 +88,12 @@ export async function cleanup(signal) {
                 </div>
               </div>`,
           )}
-          <button class="protect" data-action="protection">
+          <button
+            type="button"
+            class="protect"
+            data-action="protection"
+            data-help="Тома, базы данных, резервные копии, файлы пользователя и образы даже остановленных контейнеров сохраняются. У каждого проекта остаются текущий и два предыдущих рабочих релиза."
+          >
             ${icon('lock', 16)} Что под защитой
           </button>
         </div>`,
@@ -105,15 +110,6 @@ export async function cleanup(signal) {
     ${card('Журнал', info.events.length ? html`<div>${info.events.map((j) => html`<div class="list-row"><span>${j.message}</span><small>${stamp(j.ts)}</small></div>`)}</div>` : empty('История операций появится здесь.'))}`;
   return { view };
 }
-on('protection', () =>
-  dialog(
-    'Под защитой',
-    html`<p>
-      Тома, базы данных, резервные копии, файлы пользователя и образы даже остановленных контейнеров
-      сохраняются. У каждого проекта остаются текущий и два предыдущих рабочих релиза.
-    </p>`,
-  ),
-);
 on('cleanup-config', () => {
   const p = policy;
   dialog(

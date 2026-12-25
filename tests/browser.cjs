@@ -147,6 +147,18 @@ async function run() {
       ),
     );
     console.log('ok  browser_f5_preserves_tab_and_independent_tab_still_requires_login');
+    const adjacent = new URL(data.url);
+    adjacent.port = adjacent.port === '18080' ? '18081' : '18080';
+    adjacent.pathname = '/api/v1/nodes/local/overview';
+    const tabCookies = (await context.cookies()).filter((cookie) =>
+      cookie.name.startsWith('arivo_'),
+    );
+    assert.ok(tabCookies.length > 0 && tabCookies.every((c) => c.httpOnly));
+    assert.ok(
+      !(await context.cookies(adjacent.href)).some((c) => c.name.startsWith('arivo_')),
+      'A direct application on an adjacent port must not receive the panel cookie at an ordinary API path',
+    );
+    console.log('ok  ordinary_api_path_on_sibling_port_does_not_receive_a_panel_cookie');
     await shot('overview');
     await assertNoOverflow(page);
     await by('[data-plot=net]').hover();

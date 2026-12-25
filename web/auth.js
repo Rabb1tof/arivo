@@ -69,8 +69,9 @@ function frame(title, body, step = 0) {
       <div id="firstRunForm">
         <div class="fr-heading">
           <h1>${title}</h1>
-          ${help(step ? 'Код активации действует 10 минут. Получить новый можно на сервере командой arivo setup-code.' : 'Для восстановления доступа используйте локальную команду arivo setup-code --recover на сервере.')}
+          ${help(step ? 'Код активации действует 10 минут. Новый код выдаёт sudo arivo setup-code на сервере. Для восстановления используйте sudo arivo setup-code --recover. Способ входа вы выберете на следующем шаге.' : 'Для восстановления доступа используйте локальную команду arivo setup-code --recover на сервере.')}
         </div>
+        ${location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) ? html`<p class="auth-hint gold" role="alert">Вход по HTTP. Пароль, код и сеанс передаются без шифрования. В недоверенной сети подключитесь через SSH.</p>` : ''}
         ${body}
       </div>
     </div>
@@ -111,12 +112,6 @@ function showCode() {
           <div class="row soft">
             ${icon('lock', 15)} Введите последний код. Он действует 10 минут.
           </div>
-          <small
-            >Получить новый на сервере можно командой
-            <code
-              >${status.registered ? 'sudo arivo setup-code --recover' : 'sudo arivo setup-code'}</code
-            >. Способ входа вы выберете на следующем шаге.</small
-          >
         `,
         'Продолжить',
       ),
@@ -263,9 +258,7 @@ on('enroll-mode', (method) => {
                       </details>
                     </div>
                   </div>`
-                : html`<p class="soft">
-                    Второй фактор отключён. Используйте длинный уникальный пароль.
-                  </p>`
+                : html`<p class="soft">Второй фактор отключён.</p>`
             }
             ${passwordField(true)}
             ${second ? otpField() : field('repeat', 'Повторите пароль', '', { type: 'password', required: true, autocomplete: 'new-password', maxLength: 256 })}

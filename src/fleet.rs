@@ -305,6 +305,29 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if matches!(
+            op,
+            "ports"
+                | "ports-preview"
+                | "ports-apply"
+                | "ports-confirm"
+                | "ports-cancel"
+                | "proxy"
+                | "proxy-ca"
+                | "proxy-preview"
+                | "proxy-apply"
+                | "proxy-confirm"
+                | "proxy-cancel"
+                | "route-save"
+                | "route-delete"
+                | "route-check"
+        ) {
+            ensure!(
+                semver::Version::parse(&link.version)
+                    .is_ok_and(|v| v >= semver::Version::new(0, 3, 0)),
+                "Для управления сетью обновите агент до 0.3.0"
+            );
+        }
         if Node::read_only(op) {
             return link.request(op, data).await;
         }
@@ -944,6 +967,30 @@ mod tests {
             bail!("agent stopped")
         }
         assert_eq!(fleet.call(&id, "overview", &json!({})).await?["ts"], 77);
+        let ports = fleet.call(&id, "ports", &json!({})).await?;
+        assert_eq!(ports["active"], false);
+        assert_eq!(ports["unknown"], json!([]));
+        for op in [
+            "ports-preview",
+            "ports-apply",
+            "ports-confirm",
+            "ports-cancel",
+            "proxy-preview",
+            "proxy-apply",
+            "proxy-confirm",
+            "proxy-cancel",
+            "network-rollback-log",
+        ] {
+            let err = fleet
+                .call(
+                    &id,
+                    op,
+                    &json!({"request_id":uuid::Uuid::new_v4(),"acknowledged":true}),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("режиме наблюдения"), "{op}: {err}");
+        }
         assert!(fleet.call(&id, "deploy", &json!({})).await.is_err());
         assert!(fleet.log(&id, "server:journal").await.is_err());
         let (mut feed, _interest) = fleet.subscribe(&id, true).await?;

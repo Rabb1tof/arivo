@@ -20,6 +20,7 @@ export function html(parts, ...values) {
 export function paint(target, fragment) {
   const root = typeof target === 'string' ? $(target) : target;
   if (!root) return;
+  if (tip && root.contains(tip.button)) hideHelp();
   if (!(fragment instanceof Fragment)) throw new TypeError('Expected an HTML template');
   const template = document.createElement('template');
   if (root.namespaceURI === 'http://www.w3.org/2000/svg') {
@@ -66,18 +67,26 @@ export const iconButton = (action, label, symbol, id = '', kind = 'icon') =>
   </button>`;
 export const submit = (label, kind = 'primary') =>
   html`<button type="submit" class="btn ${kind}">${label}</button>`;
-export const help = (text) =>
+export const help = (text, label = 'Подсказка') =>
   text
     ? html`<button
         type="button"
         class="contextHelp"
-        aria-label="Подсказка"
+        aria-label="${label}"
         data-action="help"
         data-id="${text}"
       >
         ?
       </button>`
     : '';
+// A tap on help must never activate the adjacent form control.
+function withHint(control, hint, label) {
+  return hint
+    ? html`<div class="field-help">
+        ${control}${help(hint, typeof label === 'string' && label ? 'Подсказка · ' + label : undefined)}
+      </div>`
+    : control;
+}
 export const heading = (label, actions = '', hint = '') =>
   html`<div class="section-head">
     <div class="row">
@@ -115,42 +124,58 @@ export function field(
     readonly = false,
   } = {},
 ) {
-  return html`<label class="field"
-    ><span>${label}</span>
-    <input
-      name="${name}"
-      type="${type}"
-      value="${value}"
-      placeholder="${placeholder}"
-      min="${min}"
-      max="${max}"
-      step="${step}"
-      maxlength="${maxLength}"
-      autocomplete="${autocomplete}"
-      ${pattern ? html`pattern="${pattern}"` : ''}
-      ${required ? 'required' : ''}
-      ${readonly ? 'readonly' : ''}
-    />
-    ${hint ? html`<small>${hint}</small>` : ''}</label
-  >`;
+  return withHint(
+    html`<label class="field"
+      ><span>${label}</span>
+      <input
+        name="${name}"
+        type="${type}"
+        value="${value}"
+        placeholder="${placeholder}"
+        min="${min}"
+        max="${max}"
+        step="${step}"
+        maxlength="${maxLength}"
+        autocomplete="${autocomplete}"
+        ${pattern ? html`pattern="${pattern}"` : ''}
+        ${required ? 'required' : ''}
+        ${readonly ? 'readonly' : ''}
+      />
+    </label>`,
+    hint,
+    label,
+  );
 }
-export const area = (name, label, value = '', placeholder = '', rows = 4) =>
-  html`<label class="field"
-    >${label}<textarea
-      spellcheck="false"
-      name="${name}"
-      rows="${rows}"
-      maxlength="16384"
-      placeholder="${placeholder}"
-    >
+export const area = (name, label, value = '', placeholder = '', rows = 4, hint = '') =>
+  withHint(
+    html`<label class="field"
+      ><span>${label}</span
+      ><textarea
+        spellcheck="false"
+        name="${name}"
+        rows="${rows}"
+        maxlength="16384"
+        placeholder="${placeholder}"
+      >
 ${value}</textarea>
-  </label>`;
-export function select(name, label, options, selected, change = '') {
-  return html`<label class="field"
-    >${label}<select name="${name}" data-change="${change}" aria-label="${label || name}">
-      ${options.map(([value, caption]) => html`<option value="${value}" ${String(value) === String(selected) ? 'selected' : ''}>${caption}</option>`)}
-    </select></label
-  >`;
+    </label>`,
+    hint,
+    label,
+  );
+export function select(name, label, options, selected, change = '', hint = '') {
+  return withHint(
+    html`<label class="field"
+      >${hint ? html`<span>${label}</span>` : label}<select
+        name="${name}"
+        data-change="${change}"
+        aria-label="${label || name}"
+      >
+        ${options.map(([value, caption]) => html`<option value="${value}" ${String(value) === String(selected) ? 'selected' : ''}>${caption}</option>`)}
+      </select></label
+    >`,
+    hint,
+    label,
+  );
 }
 export function toggle(name, label, checked, change = '', id = '', disabled = false) {
   return html`<label class="row"
@@ -199,13 +224,15 @@ export function toast(text) {
   box.classList.add('show', 'visible');
   toastTimer = setTimeout(() => box.classList.remove('show', 'visible'), 4400);
 }
-export function dialog(title, content) {
+export function dialog(title, content, hint = '') {
   const d = $('#modal');
+  hideHelp();
+  const dismiss = iconButton('close', 'Закрыть', 'close', '', 'ghost');
   paint(
     d,
     html`<div class="spread mb">
         <h2 id="modal-title">${title}</h2>
-        ${iconButton('close', 'Закрыть', 'close', '', 'ghost')}
+        ${hint ? html`<div class="modal-tools">${dismiss}${help(hint)}</div>` : dismiss}
       </div>
       ${content}`,
   );
@@ -231,7 +258,132 @@ const commands = new Map(),
 export const on = (key, fn) => commands.set(key, fn);
 export const onForm = (key, fn) => forms.set(key, fn);
 export const onChange = (key, fn) => changes.set(key, fn);
+let tip, leaveTimer;
+const hintSelector = '[data-action="help"],button[data-help]';
+
+function hideHelp() {
+  clearTimeout(leaveTimer);
+  if (!tip) return;
+  const { button, bubble, description } = tip;
+  tip = null;
+  if (description) button.setAttribute('aria-describedby', description);
+  else button.removeAttribute('aria-describedby');
+  bubble.remove();
+}
+
+function showHelp(button, pin = false) {
+  clearTimeout(leaveTimer);
+  if (tip?.button === button) {
+    if (pin && tip.pinned) hideHelp();
+    else if (pin) tip.pinned = true;
+    return;
+  }
+  hideHelp();
+  const bubble = document.createElement('div');
+  bubble.id = 'arivo-tooltip';
+  bubble.className = 'help-popup';
+  bubble.setAttribute('role', 'tooltip');
+  bubble.textContent = button.dataset.help || button.dataset.id;
+  // Popovers escape scroll containers and stack above the active dialog.
+  if (bubble.showPopover) bubble.setAttribute('popover', 'manual');
+  (button.closest('dialog[open]') || document.body).append(bubble);
+  bubble.showPopover?.();
+  const description = button.getAttribute('aria-describedby');
+  button.setAttribute('aria-describedby', [description, bubble.id].filter(Boolean).join(' '));
+  tip = { button, bubble, description, pinned: pin };
+  positionHelp();
+}
+
+function positionHelp() {
+  if (!tip) return;
+  const { button, bubble } = tip;
+  const box = button.getBoundingClientRect();
+  // A wrapped toggle label may be taller than its question mark.
+  const row = button.parentElement;
+  if (!row || !button.isConnected) return hideHelp();
+  const line =
+    row.matches('.row') && row.querySelector(':scope > label') ? row.getBoundingClientRect() : box;
+  const view = window.visualViewport;
+  const left = (view?.offsetLeft || 0) + 10,
+    top = (view?.offsetTop || 0) + 10;
+  const right = left + (view?.width || document.documentElement.clientWidth) - 20;
+  const bottom = top + (view?.height || innerHeight) - 20;
+  if (!box.width || box.bottom <= top - 10 || box.top >= bottom + 10) return hideHelp();
+  bubble.style.maxWidth = 'min(23rem, ' + Math.max(1, right - left) + 'px)';
+  bubble.style.maxHeight = 'none';
+  const above = line.top - top - 6,
+    below = bottom - line.bottom - 6;
+  const up = below < bubble.offsetHeight && above > below;
+  bubble.style.maxHeight = Math.max(1, up ? above : below) + 'px';
+  const x = box.left + (box.width - bubble.offsetWidth) / 2;
+  bubble.style.left = Math.max(left, Math.min(x, right - bubble.offsetWidth)) + 'px';
+  bubble.style.top = (up ? line.top - 6 - bubble.offsetHeight : line.bottom + 6) + 'px';
+}
+
+function initHelp() {
+  // Opening a dialog under a stationary mouse can emit pointerover.
+  // Show help only on a real move, keyboard focus or an explicit tap.
+  document.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') return;
+    if (tip?.bubble.contains(e.target)) return clearTimeout(leaveTimer);
+    const b = e.target.closest(hintSelector);
+    if (b) showHelp(b);
+  });
+  document.addEventListener('pointerout', (e) => {
+    if (
+      !tip ||
+      tip.pinned ||
+      e.pointerType === 'touch' ||
+      !(tip.button.contains(e.target) || tip.bubble.contains(e.target))
+    )
+      return;
+    // Let the pointer cross the gap to a long, scrollable tooltip.
+    clearTimeout(leaveTimer);
+    leaveTimer = setTimeout(() => {
+      if (tip && !tip.pinned && !tip.button.matches(':focus-visible')) hideHelp();
+    }, 160);
+  });
+  document.addEventListener('focusin', (e) => {
+    const b = e.target.closest(hintSelector);
+    if (b) showHelp(b);
+    else if (!tip?.bubble.contains(e.target)) hideHelp();
+  });
+  document.addEventListener('focusout', (e) => {
+    if (tip?.button === e.target && !tip.pinned && !tip.bubble.matches(':hover')) hideHelp();
+  });
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (tip && !tip.button.contains(e.target) && !tip.bubble.contains(e.target)) hideHelp();
+    },
+    true,
+  );
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (tip && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        hideHelp();
+      }
+    },
+    true,
+  );
+  document.addEventListener(
+    'scroll',
+    (e) => {
+      if (tip && e.target !== tip.bubble) positionHelp();
+    },
+    true,
+  );
+  document.addEventListener('close', hideHelp, true);
+  for (const event of ['hashchange', 'refresh', 'signed-out', 'blur'])
+    window.addEventListener(event, hideHelp);
+  window.addEventListener('resize', positionHelp);
+  window.visualViewport?.addEventListener('resize', positionHelp);
+}
 export function initActions() {
+  initHelp();
   async function invoke(fn, el, ...args) {
     if (!fn || el.dataset.pending) return;
     const message = el.querySelector('[role=alert]');
@@ -258,6 +410,8 @@ export function initActions() {
   }
   document.addEventListener('click', (e) => {
     if (e.target.closest('a[href]')) return;
+    const hint = e.target.closest(hintSelector);
+    if (hint) return showHelp(hint, true);
     const b = e.target.closest('[data-action]');
     if (!b || b.disabled) return;
     invoke(commands.get(b.dataset.action), b, b.dataset.id, b, e);
@@ -276,21 +430,6 @@ export function initActions() {
     if (confirmed) await confirmed();
     close();
   });
-  on('help', (text) => {
-    if ($('#modal').open) {
-      const pop = document.createElement('dialog');
-      pop.className = 'help-popup';
-      paint(
-        pop,
-        html`<p>${text}</p>
-          <div class="actions end mt">${button('close-help', 'Понятно')}</div>`,
-      );
-      document.body.append(pop);
-      pop.addEventListener('close', () => pop.remove());
-      pop.showModal();
-    } else dialog('Подсказка', html`<p>${text}</p>`);
-  });
-  on('close-help', (_, el) => el.closest('dialog').close());
   $('#modal').addEventListener('close', () => {
     confirmed = undefined;
     $('#modal').replaceChildren();

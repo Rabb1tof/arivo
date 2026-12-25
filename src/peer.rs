@@ -90,12 +90,15 @@ pub fn gateway_peer(source: u16, destination: u16) -> bool {
         io::{BufRead, BufReader},
         os::unix::fs::{FileTypeExt, MetadataExt},
     };
-    let Ok(meta) = fs::symlink_metadata("/run/arivo-caddy/admin.sock") else {
+    let caddy = fs::symlink_metadata("/run/arivo-caddy/admin.sock")
+        .ok()
+        .filter(|m| m.file_type().is_socket() && crate::routes::owned_unit());
+    let traefik = fs::symlink_metadata("/run/arivo-traefik")
+        .ok()
+        .filter(|m| m.is_dir() && crate::traefik::owned_unit());
+    let Some(meta) = caddy.or(traefik).filter(|m| m.uid() != 0) else {
         return false;
     };
-    if !meta.file_type().is_socket() || meta.uid() == 0 || !crate::routes::owned_unit() {
-        return false;
-    }
     let Ok(file) = fs::File::open("/proc/net/tcp") else {
         return false;
     };

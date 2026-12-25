@@ -36,7 +36,7 @@ def run(script):
     finally:
         root("docker", "rm", "-f", foreign)
     cmd = f"curl -fsSL {script.as_uri()} | sh"
-    result = subprocess.run(["script", "-qec", cmd, "/dev/null"], input="invalid\n2\n2\n",
+    result = subprocess.run(["script", "-qec", cmd, "/dev/null"], input="invalid\n2\n1\n2\n",
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, "Interactive Docker installation failed"
     assert "Способ установки" in result.stdout and "Панель в Docker" in result.stdout

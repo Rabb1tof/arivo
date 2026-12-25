@@ -1,5 +1,6 @@
 import {
   html,
+  help,
   form,
   field,
   on,
@@ -15,12 +16,7 @@ import {
 } from './components.js';
 import { panel, call, mutate, refresh, go, auth, state } from './client.js';
 
-const labels = {
-  local: 'Только localhost',
-  private: 'Частная сеть',
-  direct: 'Прямой HTTPS',
-  domain: 'По домену',
-};
+const ipScheme = (addr) => (addr.ip_origin.startsWith('http:') ? 'HTTP' : 'HTTPS');
 function lanActions(addr, password) {
   const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
   if (!addr.can_lan || !local) return '';
@@ -33,20 +29,20 @@ function lanActions(addr, password) {
         kind: enabled ? '' : 'primary',
         disabled: !enabled && !password,
       })}
+      ${help(password ? 'Откройте панель по IP с другого устройства в этой сети. Локальный вход останется доступен.' : 'Для входа по IP нужен пароль. С ключом доступа используйте localhost или домен.', 'Доступ из частной сети')}
     </div>
-    ${!password ? html`<small>Для входа по IP нужен пароль. С ключом доступа используйте localhost или домен.</small>` : ''}
+    ${!password ? html`<small>Для входа по IP нужен пароль.</small>` : ''}
     ${
       enabled
         ? html`<details class="lan-alias">
             <summary>Дополнительный адрес для проброса порта</summary>
             ${form(
               'lan-alias',
-              html`<p>
-                  Если порт пересылается с другой машины, укажите её частный IPv4. Arivo добавит его
-                  в сертификат. Очистите поле, чтобы убрать адрес. При смене адреса понадобится
-                  новый сертификат доверия.
-                </p>
-                ${field('host', 'IPv4 хоста', addr.lan.alias?.split(':')[0] || '', { placeholder: '192.168.1.10', maxLength: 15 })}`,
+              field('host', 'IPv4 хоста', addr.lan.alias?.split(':')[0] || '', {
+                placeholder: '192.168.1.10',
+                maxLength: 15,
+                hint: 'Если порт пересылается с другой машины, укажите её частный IPv4. Arivo добавит его в сертификат. Очистите поле, чтобы убрать адрес. При смене адреса понадобится новый сертификат доверия.',
+              }),
               'Обновить сертификат',
             )}
           </details>`
@@ -75,40 +71,47 @@ onForm('lan-alias', async ({ host }) => {
   refresh();
 });
 
-function publicNetwork(addr, password) {
+function ipNetwork(addr, password) {
   const enabled = addr.ip_enabled;
+  const protocol = ipScheme(addr);
+  const plain = protocol === 'HTTP';
   const canManage =
     ['127.0.0.1', 'localhost'].includes(location.hostname) ||
     addr.domains.includes(location.hostname);
   return html`<section class="network-info col">
     <div class="spread wrap">
-      <strong>Публичный IP</strong>
-      ${toggle('public_ip', 'Разрешить вход по IP', enabled, 'public-ip', '', !canManage || (!enabled && !password))}
+      <div class="row">
+        <strong>${protocol} по IP</strong>
+        ${help('На IP доступны пароль и 2FA. Домены и локальный вход управляются отдельно.', 'Вход по IP')}
+      </div>
+      ${toggle('public_ip', 'Разрешить вход по IP', enabled, 'public-ip', plain ? 'http' : 'https', !canManage || (!enabled && !password))}
     </div>
     ${enabled ? html`<a class="break" href="${addr.ip_origin}" target="_blank" rel="noopener noreferrer">${addr.ip_origin}</a>` : html`<span class="break">${addr.ip_origin} · вход отключён</span>`}
-    <small
-      >${!canManage ? 'Чтобы не потерять доступ, откройте настройки через подтверждённый домен или localhost.' : !password ? 'Сначала задайте пароль в разделе «Доступ». Ключи доступа не работают на IP.' : 'На IP доступны пароль и 2FA. Домены и локальный вход управляются отдельно.'}</small
-    >
+    ${plain ? html`<small class="gold">HTTP не шифрует трафик. В открытой сети используйте SSH-туннель.</small>` : ''}
+    ${!canManage || !password ? html`<small>${!canManage ? 'Чтобы не потерять доступ, откройте настройки через подтверждённый домен или localhost.' : 'Сначала задайте пароль в разделе «Доступ». Ключи доступа не работают на IP.'}</small>` : ''}
   </section>`;
 }
 onChange('public-ip', (_, el) => {
   const enabled = el.checked;
   el.checked = !enabled;
+  const protocol = el.dataset.id === 'http' ? 'HTTP' : 'HTTPS';
   confirmAction(
-    enabled ? 'Разрешить вход по публичному IP?' : 'Отключить вход по публичному IP?',
+    (enabled ? 'Разрешить ' : 'Отключить ') + protocol + ' по IP?',
     enabled
-      ? 'Форма входа по HTTPS будет доступна всем, у кого есть доступ к IP и порту. Правила сети сохранятся.'
-      : 'Сеансы на публичном IP завершатся. Домены и localhost продолжат работать. Правила сети сохранятся.',
+      ? protocol === 'HTTP'
+        ? 'Откроется вход по HTTP без сертификата. Пароль и сеанс доступны для перехвата. Используйте только доверенную сеть.'
+        : 'Форма входа по HTTPS будет доступна всем, у кого есть доступ к IP и порту. Правила сети сохранятся.'
+      : 'Сеансы по IP завершатся. Домены и localhost продолжат работать. Правила сети сохранятся.',
     enabled ? 'Разрешить' : 'Отключить',
     async () => {
       await panel('access-ip', { enabled });
-      toast(enabled ? 'Вход по публичному IP разрешён' : 'Вход по публичному IP отключён');
+      toast(protocol + ' по IP ' + (enabled ? 'разрешён' : 'отключён'));
       refresh();
     },
   );
 });
 function localNetwork(addr, password) {
-  if (addr.ip_origin) return publicNetwork(addr, password);
+  if (addr.ip_origin) return ipNetwork(addr, password);
   const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
   const info = addr.lan;
   if (!info) {
@@ -116,37 +119,35 @@ function localNetwork(addr, password) {
       return html`<a href="${addr.direct}" target="_blank" rel="noopener noreferrer"
         >${addr.direct}</a
       >`;
-    return addr.can_lan && local
-      ? html`<small
-          >Откройте панель по IP с другого устройства в этой сети. Локальный вход останется
-          доступен.</small
-        >`
-      : '';
+    return '';
   }
   if (addr.mode !== 'private' && !addr.private)
-    return html`<small>Управлять входом по IP можно в настройках через localhost.</small>`;
+    return html`<div class="row">
+      <small>Вход по IP выключен</small
+      >${help('Изменить вход по IP можно в настройках через localhost.', 'Настройки входа по IP')}
+    </div>`;
   const link = (address) =>
     html`<a href="https://${address}" target="_blank" rel="noopener noreferrer"
       >https://${address}</a
     >`;
   return html`<section class="network-info col">
-    <strong>Вход по IP</strong>
+    <div class="row">
+      <strong>Вход по IP</strong
+      >${help('Используйте логин и пароль. Если включена 2FA, потребуется код.', 'Как войти по IP')}
+    </div>
     <div>В локальной сети · ${link(info.address)}</div>
     ${info.alias ? html`<div>Через проброс порта · ${link(info.alias)}</div>` : ''}
-    <small
-      >${password ? 'Используйте логин и пароль. Если включена 2FA, потребуется код.' : 'Настроен вход только по ключу. На IP ключ недоступен. Добавьте пароль в разделе «Настройки → Доступ».'}</small
-    >
+    ${!password ? html`<small>Настроен вход только по ключу. На IP ключ недоступен. Добавьте пароль в разделе «Настройки → Доступ».</small>` : ''}
     ${local && info.authority_fingerprint ? html`<a href="/lan-ca.crt" download="arivo-lan-ca.crt">Скачать сертификат доверия</a>` : ''}
     <details>
       <summary>Сертификат HTTPS</summary>
       <div class="col">
         ${
           info.authority_fingerprint
-            ? html`<small
-                  >Скачайте сертификат доверия с localhost. Сверьте его SHA-256 перед импортом в
-                  доверенные центры на своём устройстве. После смены IP загрузите новый
-                  сертификат.</small
-                >
+            ? html`<div class="row">
+                  <small>SHA-256 сертификата доверия</small>
+                  ${help('Скачайте сертификат доверия с localhost. Сверьте его SHA-256 перед импортом в доверенные центры на своём устройстве. После смены IP загрузите новый сертификат.', 'Проверка сертификата доверия')}
+                </div>
                 <code class="break">${info.authority_fingerprint}</code>`
             : ''
         }
@@ -160,6 +161,12 @@ function localNetwork(addr, password) {
 export async function addresses(signal) {
   const [addr, info] = await Promise.all([panel('access', {}, signal), auth('status')]);
   const password = info.password;
+  const labels = {
+    local: 'Только localhost',
+    private: 'Частная сеть',
+    direct: addr.ip_origin ? ipScheme(addr) + ' по IP' : 'Прямой HTTPS',
+    domain: 'По домену',
+  };
   const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
   const actions = addr.ip_origin
     ? ''
@@ -177,9 +184,7 @@ export async function addresses(signal) {
                 button('access-mode', label, { id, kind: addr.mode === id ? 'selected' : '' }),
               )}
           </div>`
-        : !local && addr.local_port && !addr.pending
-          ? html`<small>Вход по IP можно изменить через localhost:${addr.local_port}.</small>`
-          : '';
+        : '';
   return {
     view: html`<div class="split setup">
       ${card(
@@ -188,7 +193,7 @@ export async function addresses(signal) {
             [
               'Доступ',
               addr.ip_enabled && addr.mode === 'domain'
-                ? 'Домены и публичный IP'
+                ? 'Домены и ' + labels.direct
                 : addr.private && addr.mode === 'domain'
                   ? 'Домены и частный IP'
                   : labels[addr.mode],
@@ -203,14 +208,22 @@ export async function addresses(signal) {
             ${button('panel-addresses', addr.pending ? 'Проверить домен' : 'Управлять доменами', { symbol: 'domains' })}
           </div> `,
         '',
-        'На этом компьютере вход доступен через localhost, удалённо можно использовать SSH-туннель. При смене домена зарегистрируйте новый ключ и подтвердите вход на новом адресе. Доступ агентов настраивается отдельно.',
+        (addr.local_port
+          ? 'Локальный вход доступен через localhost:' +
+            addr.local_port +
+            '. Настроить вход по IP можно через localhost. Удалённо можно использовать SSH-туннель. '
+          : '') +
+          'При смене домена зарегистрируйте новый ключ и подтвердите вход на новом адресе. Доступ агентов настраивается отдельно.',
       )}
       ${card(
         'Домены приложений',
-        html`<p>Сохранённые адреса и базовые зоны выбираются для каждого сервера отдельно.</p>
-          <div class="actions">
-            ${button('go', 'Домены', { id: 'domains', symbol: 'domains' })}${button('domain-zones', 'Зоны поддоменов')}
-          </div>`,
+        html`<div class="actions">
+          ${button('go', 'Домены', { id: 'domains', symbol: 'domains' })}${button('domain-zones', 'Зоны поддоменов')}
+          ${button('go', 'Прокси', { id: 'proxy', symbol: 'layers' })}
+          ${button('go', 'Порты', { id: 'ports', symbol: 'net' })}
+        </div>`,
+        '',
+        'Сохранённые адреса и базовые зоны выбираются для каждого сервера отдельно.',
       )}
     </div>`,
   };

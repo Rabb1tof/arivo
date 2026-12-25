@@ -71,6 +71,12 @@ pub struct Config {
     /// Optional public HTTP listener on the server. Legacy workloads stay private.
     #[serde(default)]
     pub publish: u16,
+    /// Recorded by the executor. A node mode change must not change an existing binding on restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
+    /// Explicit consent to an unfiltered listener, independent of a proxied HTTP publication.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_public: bool,
     #[serde(default)]
     pub memory: u32,
     #[serde(default)]
@@ -135,6 +141,16 @@ pub fn check_repo(s: &str) -> Result<()> {
     );
     Ok(())
 }
+impl Method {
+    pub(crate) fn host_port(self, port: u16, bind: u16, direct: bool) -> u16 {
+        match (self, bind, port) {
+            (Method::Systemd, _, _) => port,
+            (_, 0, 1..=1023) if direct => 18000 + port,
+            (_, 0, _) if direct => port,
+            _ => bind,
+        }
+    }
+}
 impl Config {
     pub fn id(&self) -> String {
         format!("{}:{}", self.project, self.instance)
@@ -142,12 +158,19 @@ impl Config {
     pub fn runtime(&self) -> String {
         format!("arivo-{}", &digest(self.id())[..16])
     }
-    fn host_port(&self) -> u16 {
-        if self.method == Method::Systemd {
-            self.port
-        } else {
-            self.bind
+    pub(crate) fn host_port(&self) -> u16 {
+        self.method.host_port(self.port, self.bind, self.direct)
+    }
+    pub(crate) fn mappings(&self) -> Vec<String> {
+        let host = self.host_port();
+        let mut ports = vec![];
+        if self.direct && self.direct_public && self.publish > 0 {
+            ports.push(format!("0.0.0.0:{}:{}", self.publish, self.port));
         }
+        if host > 0 && (ports.is_empty() || host != self.publish) {
+            ports.push(format!("127.0.0.1:{host}:{}", self.port));
+        }
+        ports
     }
     fn edit_variables(&mut self, saved: BTreeMap<String, String>, data: &Value) -> Result<()> {
         let merge = data["merge_env"] == true;
@@ -215,10 +238,18 @@ impl Config {
         if self.publish != 0 {
             ensure!(self.port > 0, "Укажите внутренний HTTP-порт приложения");
             ensure!(
-                self.publish >= 1024 && self.publish != self.host_port(),
+                self.publish >= 1024 && (self.direct_public || self.publish != self.host_port()),
                 "Укажите внешний порт от 1024, отличный от локального порта сервера"
             );
+            ensure!(
+                !self.direct_public || self.method != Method::Systemd || self.publish == self.port,
+                "Без прокси служба использует один порт для localhost и IP сервера"
+            );
         }
+        ensure!(
+            !self.direct_public || self.publish != 0,
+            "Укажите порт для прямого доступа по IP"
+        );
         ensure!(
             self.port > 0 || (self.domains.is_empty() && self.health.is_empty()),
             "Домен или проверка HTTP требуют порт"
@@ -377,6 +408,9 @@ impl Deployment {
         v["variables"] = json!(self.config.env.keys().collect::<Vec<_>>());
         v["id"] = Value::String(self.config.id());
         v["runtime"] = json!(self.runtime);
+        if self.config.direct {
+            v["local_port"] = json!(self.config.host_port());
+        }
         if self.config.publish != 0 {
             v["server_ip"] = json!(address.get_or_init(crate::lan::server_address));
         }
@@ -574,8 +608,10 @@ impl Node {
             for item in self.deployments().await? {
                 if item.config.id() != id {
                     reserved.push(item.config.publish);
+                    reserved.push(item.config.host_port());
+                } else if !item.config.direct {
+                    reserved.push(item.config.host_port());
                 }
-                reserved.push(item.config.host_port());
             }
             if let Some(local) = data["local"].as_u64().and_then(|v| u16::try_from(v).ok()) {
                 reserved.push(local);
@@ -691,6 +727,7 @@ impl Node {
                 if let Some(port) = data.get("publish") {
                     config.publish =
                         serde_json::from_value(port.clone()).context("Проверьте внешний порт")?;
+                    config.direct_public = data["direct_public"] == true;
                 }
                 config.validate()?;
                 check_conflicts(&config, &self.deployments().await?)?;
@@ -701,6 +738,7 @@ impl Node {
                             domains: config.domains,
                             redirect_aliases: config.redirect_aliases,
                             publish: config.publish,
+                            direct_public: config.direct_public,
                         })
                         .await?,
                 )?;
@@ -763,6 +801,7 @@ impl Node {
                     config.edit_variables(old.config.env, &data)?;
                     if data["config"].get("publish").is_none() {
                         config.publish = old.config.publish;
+                        config.direct_public = old.config.direct_public;
                     }
                     config.automatic = old.config.automatic;
                 } else {
@@ -975,15 +1014,21 @@ impl Node {
             config.redirect_aliases = false;
             config.bind = 0;
             config.publish = 0;
+            config.direct_public = false;
             config.branch = git_branch.into();
-            if config.method == Method::Systemd && config.port > 0 {
-                config.port = (18080..30000)
+            if (config.method == Method::Systemd || config.direct) && config.port > 0 {
+                let port = (18080..30000)
                     .find(|p| {
                         !all.iter()
                             .any(|x| x.config.host_port() == *p || x.config.publish == *p)
                             && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
                     })
                     .context("Нет свободного порта")?;
+                if config.method == Method::Systemd {
+                    config.port = port;
+                } else {
+                    config.bind = port;
+                }
             }
             if !r.pattern.is_empty() && config.port > 0 {
                 config.domains.push(

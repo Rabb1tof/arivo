@@ -6,6 +6,10 @@ import {
   form,
   on,
   onForm,
+  onChange,
+  help,
+  toggle,
+  paint,
   dialog,
   close,
   toast,
@@ -14,16 +18,30 @@ import {
 import { state, call, mutate, refresh } from './client.js';
 import { submitTask } from './deployments.js';
 import { portButton } from './firewall.js';
-import { paint } from './components.js';
+export const directPort = (port, bind = 0) => bind || (port && port < 1024 ? 18000 + port : port);
+export const directHint =
+  'В режиме без прокси порт открывается на самом сервере. С другого компьютера используйте SSH-туннель или включите прямой доступ. Для доменов и автоматического HTTPS выберите Caddy или Traefik.';
+export function directRisk(method) {
+  return (
+    'Доступ по IPv4 без прокси. HTTP не шифруется. Любой, кто может подключиться к порту, попадёт в приложение. ' +
+    (method === 'systemd'
+      ? 'Приложение должно поддерживать HOST и PORT.'
+      : 'Docker может открыть порт в обход UFW.')
+  );
+}
+const cookieHint =
+  'Прямое соединение обходит фильтры. На одном имени или IP браузер может отправить cookie панели приложению на другом порту. Для недоверенного приложения используйте отдельное имя или профиль браузера.';
 
 function portRequest(f) {
   const c = f.elements;
-  const method = c.method?.value;
+  const method = c.method?.value || f.dataset.method;
   return {
     id: f.projectId || f.dataset.id || '',
     port: Number(c.publish.value),
     preferred: Number(c.port?.value || f.dataset.internal || 0),
-    local: Number(method === 'systemd' ? c.port?.value : c.bind?.value || 0),
+    local: f.direct
+      ? 0
+      : Number(method === 'systemd' ? c.port?.value || f.dataset.internal : c.bind?.value || 0),
   };
 }
 async function probe(f, request) {
@@ -99,13 +117,17 @@ export function addresses(p, host = location.hostname, here = state.node === 'lo
   const values = p.domains.map((d) => 'https://' + d);
   if (p.publish) {
     const candidates = [
-      here && !local(host) && (ipv4(host) || host.startsWith('[')) && host,
+      here && !local(host) && (ipv4(host) || (!p.direct_public && host.startsWith('['))) && host,
       ipv4(p.server_ip) && p.server_ip,
-      here && host,
+      here && (!p.direct_public || local(host)) && host,
     ];
     for (const name of new Set(candidates.filter(Boolean))) {
       values.push('http://' + name + ':' + p.publish);
     }
+  } else if (p.direct && p.local_port && here && local(host)) {
+    values.push(
+      'http://' + (host === 'localhost' ? '127.0.0.1' : 'localhost') + ':' + p.local_port,
+    );
   } else if (p.bind && here && local(host)) {
     values.push('http://127.0.0.1:' + p.bind);
   }
@@ -136,9 +158,57 @@ export function suggestedPort(port, method, bind) {
 export const publicationHint =
   'Любой, у кого есть доступ к IP и порту сервера, сможет открыть приложение. HTTP не шифрует трафик. Для входа по паролю используйте домен с HTTPS.';
 
-export function publication(p) {
+function directAccess(p, canEdit) {
+  const localPort = p.local_port || p.bind || (p.method === 'systemd' ? p.port : 0);
+  const localLabel = localPort ? 'localhost:' + localPort : '';
+  const published = !!p.direct_public;
+  const url = addresses(p).find((a) => !local(new URL(a).hostname));
+  const openLocal = !published && addresses(p)[0];
+  return html`<div class="col" data-direct-access>
+    <div class="spread wrap">
+      <b>${published ? 'Прямой доступ' : 'Только на сервере'}</b>
+      ${help(directHint + ' ' + cookieHint, 'Как работает прямой доступ')}
+    </div>
+    ${
+      localLabel
+        ? html`<div class="service-address">
+            <small>На сервере</small>
+            ${p.runtime.running && openLocal ? html`<a href="${openLocal}" target="_blank" rel="noopener noreferrer">${localLabel}</a>` : html`<code>${localLabel}</code>`}
+            ${p.runtime.running ? '' : html`<small>Порт зарезервирован до запуска</small>`}
+          </div>`
+        : html`<div class="row">
+            <small>Внутренняя сеть Docker</small>
+            ${canEdit ? button('bind-local', 'Привязать localhost', { id: p.id }) : ''}
+          </div>`
+    }
+    ${
+      published
+        ? html`<div class="service-address">
+            <small>IP сервера</small> ${
+              p.runtime.running && url
+                ? html`<a class="break" href="${url}" target="_blank" rel="noopener noreferrer"
+                    >${url}</a
+                  >`
+                : html`<code
+                    >${url || 'Порт ' + p.publish}${p.runtime.running ? '' : ' · при запуске'}</code
+                  >`
+            }
+          </div>`
+        : ''
+    }
+    ${toggle('direct-access', 'Прямой доступ по IP', published, 'direct-access', p.id, !canEdit)}
+    ${published ? html`<small class="warn">${directRisk(p.method)}</small>` : ''}
+    <div class="actions">
+      ${published && canEdit && p.method !== 'systemd' ? button('publish-port', 'Изменить порт', { id: p.id, symbol: 'net' }) : ''}
+      ${published && canEdit && p.method === 'systemd' ? portButton(p.id) : ''}
+      ${button('go', 'Порты сервера', { id: 'ports', symbol: 'net' })}
+    </div>
+  </div>`;
+}
+export function publication(p, direct = false, canEdit = true) {
   if (!p.port)
     return html`<small>HTTP-порт не указан. Его можно задать в настройках запуска.</small>`;
+  if (direct) return directAccess(p, canEdit);
   const urls = addresses(p);
   return html`<div class="col">
     ${
@@ -182,38 +252,72 @@ export function publication(p) {
   </div>`;
 }
 
-on('publish-port', async (id, el) => {
+on('bind-local', (id) =>
+  confirmAction(
+    'Привязать localhost?',
+    'Arivo перезапустит инстанс с тем же релизом и откроет порт только на этом сервере.',
+    'Привязать',
+    async () => {
+      await submitTask('bind-domains', { id, publish: 0 }, { id, method: 'HTTP' });
+      toast('Локальный порт сохранён');
+      refresh();
+    },
+    'primary',
+  ),
+);
+onChange('direct-access', (_, el, id) => {
+  const enable = el.checked;
+  el.checked = !enable;
+  return enable ? publish(id, el, true) : unpublish(id, true);
+});
+on('publish-port', (id, el) => publish(id, el, !!el.closest('[data-direct-access]')));
+async function publish(id, el, direct) {
   const p = (await call('projects')).find((item) => item.id === id);
   if (!el.isConnected) return;
   if (!p?.port) throw Error('Проверьте порт приложения в настройках запуска.');
+  if (
+    direct &&
+    !!p.publish !==
+      !!el.closest('[data-direct-access]')?.querySelector('[name=direct-access]')?.checked
+  )
+    throw Error('Адрес изменился. Обновите страницу.');
+  const native = direct && p.method === 'systemd';
   dialog(
-    'Доступ по IP · ' + id,
+    (direct ? 'Прямой доступ по IP · ' : 'Доступ по IP · ') + id,
     form(
       'publication',
       html`
         ${field(
           'publish',
           'Внешний порт сервера',
-          p.publish || suggestedPort(p.port, p.method, p.bind),
-          { type: 'number', min: 1024, max: 65535, required: true },
+          p.publish ||
+            (direct ? directPort(p.port, p.bind) : suggestedPort(p.port, p.method, p.bind)),
+          {
+            type: 'number',
+            min: 1024,
+            max: 65535,
+            required: true,
+            readonly: native,
+            hint: native
+              ? 'Служба слушает один порт. Изменить его можно в настройках запуска.'
+              : 'Порт приложения внутри контейнера или службы сохраняется. Правила сети провайдера проверяйте отдельно.',
+          },
         )}
         <div class="port-status" role="status"></div>
-        <small>${publicationHint}</small>
-        <small
-          >Приложение продолжит работать на внутреннем порту ${p.port}. Правила сети и брандмауэра
-          не изменятся.</small
-        >
+        <div class="warn">${direct ? directRisk(p.method) : publicationHint}</div>
+        ${direct ? html`<div class="row"><b>${p.runtime.running ? 'Инстанс перезапустится без пересборки.' : 'Порт откроется при запуске.'}</b>${help(cookieHint, 'Фильтрация и cookie')}</div>` : ''}
       `,
       p.publish ? 'Изменить порт' : 'Опубликовать порт',
       id,
     ),
   );
   const f = document.querySelector('[data-form=publication]');
+  f.direct = direct;
   f.dataset.internal = p.port;
   f.dataset.method = p.method;
   f.oninput = () => checkPort(f);
   checkPort(f);
-});
+}
 onForm('publication', async (data, f, id) => {
   const publish = Number(data.publish);
   const submit = f.querySelector('[type=submit]');
@@ -224,7 +328,7 @@ onForm('publication', async (data, f, id) => {
     await validatePort(f);
     const updated = await submitTask(
       'bind-domains',
-      { id, publish },
+      { id, publish, ...(f.direct ? { direct_public: true } : {}) },
       { id, method: f.dataset.method },
     );
     if (updated.publish !== publish) throw Error('Обновите Arivo на сервере приложения.');
@@ -240,15 +344,18 @@ onForm('publication', async (data, f, id) => {
     submit.disabled = false;
   }
 });
-on('unpublish-port', (id) =>
-  confirmAction(
+on('unpublish-port', (id) => unpublish(id, false));
+function unpublish(id, direct) {
+  return confirmAction(
     'Закрыть порт · ' + id + '?',
-    'Ссылки по IP и порту перестанут работать. Приложение и его домены останутся доступными внутри настроенных сетей.',
+    direct
+      ? 'Подключения с других устройств перестанут работать. Запущенный инстанс перезапустится, локальный порт останется доступен на сервере.'
+      : 'Ссылки по IP и порту перестанут работать. Приложение и его домены останутся доступными внутри настроенных сетей.',
     'Закрыть порт',
     async () => {
       await submitTask('bind-domains', { id, publish: 0 }, { id, method: 'HTTP' });
-      toast('Порт закрыт');
+      toast(direct ? 'Прямой доступ по IP закрыт' : 'Порт закрыт');
       refresh();
     },
-  ),
-);
+  );
+}

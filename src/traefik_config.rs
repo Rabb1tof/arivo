@@ -1,0 +1,396 @@
+//! Only validated addresses, DNS names and path segments reach the File Provider.
+//! The private API is also a generation marker: verify the entire @file namespace.
+use super::*;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::net::{IpAddr, TcpListener, UdpSocket};
+
+pub(super) struct Settings {
+    pub dir: PathBuf,
+    pub preview: bool,
+    pub ip: Option<IpAddr>,
+    pub ports: (u16, u16),
+    pub bridge: SocketAddr,
+    pub secret: String,
+    pub probe: String,
+}
+
+pub(super) struct Config {
+    pub startup: Value,
+    pub rules: Value,
+    pub assets: BTreeMap<String, Vec<u8>>,
+    pub leaves: BTreeMap<String, Vec<u8>>,
+}
+
+impl Config {
+    pub fn render(all: &Routes, certs: &Certificates, settings: &Settings) -> Result<Self> {
+        let (http, https) = settings.ports;
+        let mut config = Self {
+            startup: json!({
+                "global":{"sendAnonymousUsage":false, "checkNewVersion":false},
+                "log":{"level":"ERROR"},
+                "entryPoints":{"control":{"address":format!("127.0.0.1:{API_PORT}")}},
+                "api":{"dashboard":false,"insecure":false},
+                "providers":{"file":{"directory":settings.dir.join("rules"),"watch":true},
+                             "providersThrottleDuration":"100ms"}
+            }),
+            // The File Provider rejects empty maps of named objects. With only
+            // SNI passthrough left, HTTP has just the private control router.
+            rules: json!({"http":{"routers":{}},"tls":{}}),
+            assets: BTreeMap::new(),
+            leaves: BTreeMap::new(),
+        };
+        let mut sites = false;
+        for (index, route) in all
+            .values()
+            .filter(|r| r.enabled && !r.external)
+            .enumerate()
+        {
+            let name = format!("r{index}");
+            let addr = upstream(&route.target)?;
+            if let Some(number) = route.host.strip_prefix(':') {
+                let port = number.parse::<u16>()?;
+                check_port(port)?;
+                ensure!(
+                    !route.tcp
+                        && route.instance != "@panel"
+                        && route.redirect_to.is_none()
+                        && number == port.to_string()
+                        && ![API_PORT, bridge::PORT, http, https].contains(&port),
+                    "Некорректная HTTP-публикация"
+                );
+                let entry = format!("port{port}");
+                config.startup["entryPoints"][&entry] = json!({"address":route.host});
+                config.application(route, &name, &entry, "PathPrefix(`/`)", None, settings)?;
+                continue;
+            }
+
+            let host = hostname(&route.host)?;
+            sites = true;
+            if route.tcp {
+                ensure!(
+                    route.redirect_to.is_none()
+                        && route.paths.is_empty()
+                        && route.instance != "@panel",
+                    "TCP-маршрут не может изменять HTTP"
+                );
+                config.rules["tcp"]["services"][&name] =
+                    json!({"loadBalancer":{"servers":[{"address":addr}]}});
+                config.rules["tcp"]["routers"][&name] = json!({
+                    "entryPoints":["secure"], "service":name,
+                    "rule":format!("HostSNI(`{host}`)"), "tls":{"passthrough":true}
+                });
+                continue;
+            }
+
+            let tls = if let Some((cert, key)) = certs.get(host) {
+                config.certificate(host, cert, key, &settings.dir)?;
+                if !host.ends_with(".test") && !settings.preview {
+                    config.bridge(settings, "transfer-check", "transferred");
+                    config.rules["http"]["routers"][format!("transfer-{name}")] = json!({
+                         "entryPoints":["web"], "service":"bridge", "middlewares":["transfer-check"],
+                         "rule":format!("Host(`{host}`) && PathPrefix(`{}`)",bridge::CHALLENGE)
+                    });
+                }
+                json!({})
+            } else {
+                ensure!(
+                    !host.ends_with(".test"),
+                    "Нет локального сертификата для {host}"
+                );
+                if settings.preview {
+                    json!({})
+                } else {
+                    json!({"certResolver":"arivo"})
+                }
+            };
+            let rule = format!("Host(`{host}`)");
+            let destination = if let Some(primary) = &route.redirect_to {
+                hostname(primary)?;
+                ensure!(
+                    host != primary
+                        && all
+                            .get(primary)
+                            .is_some_and(|p| p.instance == route.instance
+                                && p.enabled
+                                && !p.external
+                                && !p.tcp
+                                && p.redirect_to.is_none()
+                                && p.host == *primary),
+                    "Недопустимый основной домен"
+                );
+                primary
+            } else {
+                host
+            };
+            let kind = if route.instance == "@panel" && route.redirect_to.is_some() {
+                "navigation"
+            } else {
+                "redirect"
+            };
+            let middleware = format!("redirect-{name}");
+            config.bridge(settings, &middleware, &format!("{kind}:{destination}"));
+            config.rules["http"]["routers"][format!("http-{name}")] = json!({
+                "entryPoints":["web"], "rule":rule, "service":"bridge", "middlewares":[middleware]
+            });
+            if route.redirect_to.is_some() {
+                config.rules["http"]["routers"][&name] = json!({
+                    "entryPoints":["secure"], "rule":rule, "service":"bridge",
+                    "middlewares":[middleware], "tls":tls
+                });
+            } else {
+                config.application(route, &name, "secure", &rule, Some(&tls), settings)?;
+            }
+        }
+        if sites {
+            ensure!(
+                ![http, https]
+                    .iter()
+                    .any(|p| [API_PORT, bridge::PORT].contains(p)),
+                "Заняты внутренние порты Traefik"
+            );
+            config.startup["entryPoints"]["web"] = json!({"address":format!(":{http}")});
+            config.startup["entryPoints"]["secure"] =
+                json!({"address":format!(":{https}"), "http3":{"advertisedPort":443}});
+            config.rules["tls"]["options"]["default"] = json!({"sniStrict":true});
+            if let Some(ip) = settings.ip {
+                config.bridge(settings, "challenge", "challenge");
+                config.rules["http"]["routers"]["challenge"] = json!({
+                    "entryPoints":["web"], "service":"bridge", "middlewares":["challenge"],
+                    "rule":format!("Host(`{ip}`) && PathPrefix(`{}`)",bridge::CHALLENGE)
+                });
+            }
+            if !settings.preview {
+                config.acme(&settings.dir)?;
+            }
+        }
+        if settings.preview {
+            config.isolate()?;
+        }
+        config.mark(&settings.probe)?;
+        Ok(config)
+    }
+
+    fn bridge(&mut self, settings: &Settings, name: &str, action: &str) {
+        self.rules["http"]["services"]["bridge"] = json!({
+            "loadBalancer":{"servers":[{"url":format!("http://{}",settings.bridge)}]}
+        });
+        self.rules["http"]["middlewares"][name] = json!({"headers":{"customRequestHeaders":{
+            "X-Arivo-Bridge":settings.secret, "X-Arivo-Action":action, "Cookie":"", "Authorization":""
+        }}});
+    }
+
+    fn application(
+        &mut self,
+        route: &Route,
+        name: &str,
+        entry: &str,
+        rule: &str,
+        tls: Option<&Value>,
+        settings: &Settings,
+    ) -> Result<()> {
+        let app = route.instance != "@panel";
+        self.rules["http"]["middlewares"]["strip"] = json!({"headers":{"customRequestHeaders":{
+            "X-Arivo-Bridge":"", "X-Arivo-Action":""
+        }}});
+        if app {
+            // Never put credentials in the ForwardAuth URL. Auth removes the
+            // private headers and the final strip also covers the panel and
+            // client-supplied values, independently of cookie processing.
+            self.rules["http"]["middlewares"]["authenticate"] = json!({"headers":{"customRequestHeaders":{
+                "X-Arivo-Bridge":settings.secret, "X-Arivo-Action":""
+            }}});
+            self.rules["http"]["middlewares"]["cookies"] = json!({"forwardAuth":{
+                "address":format!("http://{}/cookies",settings.bridge),
+                "authRequestHeaders":["Cookie","X-Arivo-Bridge"],
+                "authResponseHeaders":["Cookie","X-Arivo-Bridge","X-Arivo-Action"],
+                "trustForwardHeader":false, "forwardBody":false
+            }});
+        }
+        // The target receives the original path. Explicit priorities keep nested
+        // prefixes in order regardless of Traefik's rule length heuristics.
+        let targets = std::iter::once(("", &route.target))
+            .chain(route.paths.iter().map(|(p, a)| (p.as_str(), a)));
+        for (i, (path, target)) in targets.enumerate() {
+            let addr = upstream(target)?;
+            let id = format!("{name}-{i}");
+            let predicate = if path.is_empty() {
+                rule.to_string()
+            } else {
+                crate::deploy::validate_prefix(path)?;
+                format!("{rule} && (Path(`{path}`) || PathPrefix(`{path}/`))")
+            };
+            let mut router = json!({"entryPoints":[entry], "rule":predicate,"priority":1 + path.len(), "service":id});
+            router["middlewares"] = if app {
+                json!(["authenticate", "cookies", "strip"])
+            } else {
+                json!(["strip"])
+            };
+            if let Some(tls) = tls {
+                router["tls"] = tls.clone();
+            }
+            self.rules["http"]["routers"][&id] = router;
+            self.rules["http"]["services"][&id] = json!({"loadBalancer":{
+                "servers":[{"url":format!("http://{addr}")}]
+            }});
+        }
+        Ok(())
+    }
+
+    fn certificate(&mut self, host: &str, cert: &Path, key: &Path, dir: &Path) -> Result<()> {
+        let chain = fs::read(cert).with_context(|| format!("Нет сертификата {host}"))?;
+        let private = fs::read(key).with_context(|| format!("Нет ключа для {host}"))?;
+        let leaf = CertificateDer::from_pem_slice(&chain).context("Неверный сертификат")?;
+        let material =
+            PrivateKeyDer::from_pem_slice(&private).context("Неверный ключ сертификата")?;
+        let signer = rustls::crypto::ring::sign::any_supported_type(&material)
+            .context("Неподдерживаемый ключ сертификата")?;
+        rustls::sign::CertifiedKey::new(vec![leaf.clone()], signer)
+            .keys_match()
+            .context("Ключ не соответствует сертификату")?;
+        self.leaves.insert(host.to_owned(), leaf.to_vec());
+        let hash = digest(&chain);
+        let crt = format!("{hash}.crt");
+        let key = format!("{hash}.key");
+        if self.assets.insert(crt.clone(), chain).is_none() {
+            self.assets.insert(key.clone(), private);
+            let files = self.rules["tls"]
+                .as_object_mut()
+                .context("Нет конфигурации TLS")?
+                .entry("certificates")
+                .or_insert_with(|| json!([]));
+            files
+                .as_array_mut()
+                .context("Нет списка сертификатов")?
+                .push(json!({
+                    "certFile":dir.join("tls").join(crt), "keyFile":dir.join("tls").join(key)
+                }));
+        }
+        Ok(())
+    }
+
+    fn acme(&mut self, dir: &Path) -> Result<()> {
+        let mut acme = json!({"storage":ACME,"tlsChallenge":{}});
+        if let Ok(server) = std::env::var("ARIVO_TRAEFIK_CA_SERVER") {
+            ensure!(
+                url::Url::parse(&server)?.scheme() == "https",
+                "Для ACME нужен HTTPS"
+            );
+            acme["caServer"] = json!(server);
+            if let Some(ca) = std::env::var_os("ARIVO_TRAEFIK_CA_CERT") {
+                let pem = fs::read(ca)?;
+                CertificateDer::from_pem_slice(&pem).context("Неверный сертификат CA")?;
+                let name = format!("{}.ca", digest(&pem));
+                acme["caCertificates"] = json!([dir.join("tls").join(&name)]);
+                self.assets.insert(name, pem);
+            }
+        }
+        self.startup["certificatesResolvers"]["arivo"]["acme"] = acme;
+        Ok(())
+    }
+
+    fn mark(&mut self, probe: &str) -> Result<()> {
+        let name = format!(
+            "control-{}",
+            &digest(serde_json::to_vec(&self.rules)?)[..24]
+        );
+        self.rules["http"]["routers"][name] = json!({
+            "entryPoints":["control"], "service":"api@internal",
+            "rule":format!("Path(`/api/rawdata`) && Header(`X-Arivo-Probe`,`{probe}`)")
+        });
+        Ok(())
+    }
+
+    fn isolate(&mut self) -> Result<()> {
+        // Reserve all ports simultaneously, including the HTTP/3 UDP socket.
+        let mut sockets = Vec::new();
+        let mut udp = None;
+        for (name, entry) in self.startup["entryPoints"]
+            .as_object_mut()
+            .context("Нет слушателей")?
+        {
+            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let address = socket.local_addr()?;
+            if name == "secure" {
+                udp = Some(UdpSocket::bind(address)?);
+                entry["http3"]["advertisedPort"] = json!(address.port());
+            }
+            entry["address"] = json!(address);
+            sockets.push(socket);
+        }
+        drop(udp);
+        Ok(())
+    }
+}
+
+pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
+    for (protocol, section, raw) in [
+        ("http", "routers", "routers"),
+        ("http", "services", "services"),
+        ("http", "middlewares", "middlewares"),
+        ("tcp", "routers", "tcpRouters"),
+        ("tcp", "services", "tcpServices"),
+        ("tcp", "middlewares", "tcpMiddlewares"),
+        ("udp", "routers", "udpRouters"),
+        ("udp", "services", "udpServices"),
+    ] {
+        let declared = expected[protocol][section].as_object();
+        let running = actual[raw].as_object();
+        ensure!(
+            declared.map_or(0, |v| v.len())
+                == running.map_or(0, |v| v.keys().filter(|k| k.ends_with("@file")).count()),
+            "Traefik ещё не принял полный набор {raw}"
+        );
+        for (id, spec) in declared.into_iter().flatten() {
+            let item = &actual[raw][format!("{id}@file")];
+            ensure!(
+                item["status"] == "enabled" && item.get("error").is_none(),
+                "Traefik не принял {raw}/{id}"
+            );
+            if section == "routers" {
+                for key in ["entryPoints", "rule", "service", "tls"] {
+                    ensure!(
+                        item[key] == spec[key],
+                        "Traefik не обновил {raw}/{id}, поле {key}"
+                    );
+                }
+                if let Some(priority) = spec.get("priority") {
+                    ensure!(
+                        item["priority"] == *priority,
+                        "Неверный приоритет маршрута {id}"
+                    );
+                }
+                let middleware = spec["middlewares"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| format!("{}@file", m.as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    item["middlewares"]
+                        .as_array()
+                        .map_or(middleware.is_empty(), |v| v == &middleware),
+                    "Traefik не принял обработчики {id}"
+                );
+            } else if section == "services" {
+                ensure!(
+                    item["loadBalancer"]["servers"] == spec["loadBalancer"]["servers"],
+                    "Traefik не обновил адрес {id}"
+                );
+            } else if let Some(auth) = spec.get("forwardAuth") {
+                for key in ["address", "authRequestHeaders", "authResponseHeaders"] {
+                    ensure!(
+                        auth[key] == item["forwardAuth"][key],
+                        "Traefik не обновил фильтр cookies"
+                    );
+                }
+            } else {
+                ensure!(
+                    item["headers"]["customRequestHeaders"]
+                        == spec["headers"]["customRequestHeaders"],
+                    "Traefik не обновил обработчик {id}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

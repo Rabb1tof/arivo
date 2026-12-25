@@ -26,6 +26,10 @@ pub enum Task {
     SystemUnits,
     Routes,
     RefreshRoutes,
+    Network {
+        action: String,
+        data: Value,
+    },
     RetryHttps {
         domain: String,
     },
@@ -59,6 +63,8 @@ pub enum Task {
         #[serde(default)]
         redirect_aliases: bool,
         publish: u16,
+        #[serde(default)]
+        direct_public: bool,
     },
     Deploy {
         config: Box<crate::deploy::Config>,
@@ -366,6 +372,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
+        Task::Network { action, data } => crate::netchange::dispatch(root, &action, data).await,
         Task::GatewayPeer {
             source,
             destination,
@@ -388,7 +395,18 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             domains,
             publish,
             redirect_aliases,
-        } => crate::runtime::bind_addresses(root, &id, domains, publish, redirect_aliases).await,
+            direct_public,
+        } => {
+            crate::runtime::bind_addresses(
+                root,
+                &id,
+                domains,
+                publish,
+                redirect_aliases,
+                direct_public,
+            )
+            .await
+        }
         Task::PortStatus {
             id,
             port,
@@ -426,11 +444,12 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             crate::runtime::verify_running(&item).await?;
             Ok(json!(true))
         }
-        Task::Preview { config, create } => {
+        Task::Preview { mut config, create } => {
+            crate::runtime::configure_access(root, &mut config)?;
             if create {
                 crate::runtime::check_destination(root, &config)?;
             } else {
-                crate::routes::check_publication(root, &config.id(), config.publish)?;
+                crate::routes::check_addresses(root, &config)?;
             }
             crate::runtime::preview(&config).await
         }

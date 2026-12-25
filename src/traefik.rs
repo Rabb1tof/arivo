@@ -1,0 +1,452 @@
+//! Managed Traefik. A private, directory-watched File Provider handles route
+//! changes. Only changes to the startup configuration interrupt connections.
+use crate::{
+    bridge,
+    routes::{Route, check_port, listener_ports, upstream},
+    util::{digest, hostname, random_token, write_atomic},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[path = "proxy_candidate.rs"]
+pub(crate) mod candidate_unit;
+#[path = "traefik_config.rs"]
+mod config;
+#[path = "traefik_system.rs"]
+mod system;
+use config::{Config, Settings, accepted};
+use system::{ACTIVE, PROBE, TOKEN, systemctl};
+pub use system::{check_removal, owned_unit, remove};
+
+pub type Certificates = BTreeMap<String, (PathBuf, PathBuf)>;
+pub const VERSION: &str = "3.8.3";
+pub const PROXY: &str = "/usr/local/lib/arivo/traefik";
+pub const BRIDGE: &str = "/usr/local/lib/arivo/bridge";
+pub const UNIT: &str = "/etc/systemd/system/arivo-traefik.service";
+pub const BRIDGE_UNIT: &str = "/etc/systemd/system/arivo-bridge.service";
+pub const BRIDGE_SOCKET: &str = "/etc/systemd/system/arivo-bridge.socket";
+pub const ACME: &str = "/var/lib/arivo-traefik/acme.json";
+pub const FILE: &str = "/etc/arivo-traefik/active/traefik.yml";
+pub const DYNAMIC: &str = "/etc/arivo-traefik/active/rules/routes.yml";
+type Routes = BTreeMap<String, Route>;
+const API_PORT: u16 = 28732;
+const SERVICE: &str = "arivo-traefik.service";
+
+fn panel_ip() -> Option<IpAddr> {
+    let env = fs::read_to_string("/etc/arivo/panel.env").ok()?;
+    let origin = env.lines().find_map(|s| s.strip_prefix("ARIVO_ORIGIN="))?;
+    url::Url::parse(origin)
+        .ok()?
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .parse()
+        .ok()
+}
+
+fn prior(path: &str) -> Result<Option<Vec<u8>>> {
+    if Path::new(path).try_exists()? {
+        Ok(Some(fs::read(path)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn settings(dir: PathBuf, preview: bool, probe: String, secret: String) -> Result<Settings> {
+    let mut ports = listener_ports()?;
+    // The uninstall CLI may not have the socket-activated broker's overrides.
+    if std::env::var_os("ARIVO_PROXY_HTTP_PORT").is_none()
+        && std::env::var_os("ARIVO_PROXY_HTTPS_PORT").is_none()
+        && let Some(data) = prior(FILE)?
+    {
+        let old: Value = serde_json::from_slice(&data)?;
+        let port = |name: &str| {
+            old["entryPoints"][name]["address"]
+                .as_str()?
+                .strip_prefix(':')?
+                .parse()
+                .ok()
+        };
+        if let (Some(http), Some(https)) = (port("web"), port("secure")) {
+            ports = (http, https);
+        }
+    }
+    Ok(Settings {
+        dir,
+        preview,
+        ip: panel_ip(),
+        ports,
+        bridge: SocketAddr::from((Ipv4Addr::LOCALHOST, bridge::PORT)),
+        secret,
+        probe,
+    })
+}
+
+async fn check_private_ports() -> Result<()> {
+    for port in [API_PORT, bridge::PORT] {
+        if port == bridge::PORT
+            && owned_unit()
+            && systemctl(&["is-active", "--quiet", "arivo-bridge.socket"])
+                .await
+                .is_ok()
+        {
+            continue;
+        }
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| {
+            format!("Локальный порт {port} занят. Проверьте владельца через ss -ltnp")
+        })?;
+    }
+    Ok(())
+}
+
+impl Config {
+    fn assets(&self, base: &Path) -> Result<()> {
+        // Only the root-owned outer directory is traversable on the host. A
+        // read-only bind mount exposes its contents to the DynamicUser, even
+        // after atomic renames, without giving it ownership of configuration.
+        for (name, data) in &self.assets {
+            let path = base.join("tls").join(name);
+            if fs::read(&path).ok().as_ref() != Some(data) {
+                write_atomic(&path, data, 0o444)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn address(&self, name: &str) -> Result<SocketAddr> {
+        let value = self.startup["entryPoints"][name]["address"]
+            .as_str()
+            .context("Нет адреса Traefik")?;
+        let addr = if let Some(port) = value.strip_prefix(':') {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse::<u16>()?))
+        } else {
+            value.parse()?
+        };
+        ensure!(
+            addr.ip().is_loopback(),
+            "Диагностика Traefik доступна только локально"
+        );
+        Ok(addr)
+    }
+
+    async fn confirm(&self, token: &str) -> Result<()> {
+        wait_for(&self.rules, self.address("control")?, token).await?;
+        if !self.leaves.is_empty() {
+            let addr = self.address("secure")?;
+            for (host, der) in &self.leaves {
+                check_certificate(addr, host, der).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Pin the exact supplied leaf, including private .test chains. The request
+// can only reach loopback and uses a deliberately unmatched HTTP Host so it
+// cannot invoke an application. Do not follow redirects or trust system proxies.
+async fn check_certificate(addr: SocketAddr, host: &str, expected: &[u8]) -> Result<()> {
+    ensure!(addr.ip().is_loopback(), "Сертификаты проверяются локально");
+    hostname(host)?;
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(host, addr)
+        .tls_info(true)
+        .danger_accept_invalid_certs(true)
+        .build()?
+        .head(format!("https://{host}:{}/", addr.port()))
+        .header("host", "invalid")
+        .send()
+        .await
+        .with_context(|| format!("Traefik не ответил по TLS для {host}"))?;
+    let leaf = response
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .and_then(|tls| tls.peer_certificate());
+    ensure!(
+        leaf == Some(expected),
+        "Traefik выдаёт другой сертификат для {host}"
+    );
+    Ok(())
+}
+
+fn client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+async fn check_bridge() -> Result<()> {
+    let token = fs::read_to_string(TOKEN)?;
+    let response = client()?
+        .get(format!("http://127.0.0.1:{}/cookies", bridge::PORT))
+        .header("X-Arivo-Bridge", token)
+        .header("Cookie", "arivo_123=hidden; app=preserved")
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("Нет связи с arivo-bridge.socket"))?;
+    ensure!(
+        response.status() == 204
+            && response
+                .headers()
+                .get("Cookie")
+                .is_some_and(|h| h == "app=preserved"),
+        "Помощник Traefik не подтвердил фильтрацию cookies"
+    );
+    Ok(())
+}
+
+async fn wait_for(expected: &Value, addr: SocketAddr, token: &str) -> Result<()> {
+    ensure!(
+        addr.ip().is_loopback(),
+        "Неверный адрес диагностики Traefik"
+    );
+    let client = client()?;
+    let url = format!("http://{addr}/api/rawdata");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let observed = async {
+            let mut response = client
+                .get(&url)
+                .header("X-Arivo-Probe", token)
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                ensure!(
+                    bytes.len() + chunk.len() <= 32 * 1024 * 1024,
+                    "Слишком большой ответ Traefik"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
+            accepted(expected, &serde_json::from_slice(&bytes)?)
+        }
+        .await;
+        if observed.is_ok() || Instant::now() >= deadline {
+            return observed.map_err(|e| anyhow::anyhow!("Traefik не подтвердил маршруты: {e}"));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+pub async fn verify() -> Result<()> {
+    ensure!(
+        owned_unit() && system::inspect().await?,
+        "Служба arivo-traefik не запущена"
+    );
+    let rules = serde_json::from_slice(&fs::read(DYNAMIC)?)?;
+    let token = fs::read_to_string(PROBE)?;
+    wait_for(
+        &rules,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, API_PORT)),
+        &token,
+    )
+    .await?;
+    check_bridge().await
+}
+
+pub async fn stop() -> Result<()> {
+    if owned_unit() {
+        system::inspect().await?;
+        systemctl(&["disable", "--now", SERVICE]).await?;
+        systemctl(&["stop", "arivo-bridge.socket", "arivo-bridge.service"]).await?;
+    }
+    Ok(())
+}
+
+pub async fn resume() -> Result<()> {
+    ensure!(
+        owned_unit(),
+        "Не удалось подтвердить принадлежность Traefik"
+    );
+    system::inspect().await?;
+    system::preflight()?;
+    systemctl(&["enable", "--now", SERVICE]).await?;
+    verify().await
+}
+
+pub async fn retry() -> Result<()> {
+    // Changing only the API router gives the resolver a fresh provider event
+    // without replacing its ACME store or restarting open connections.
+    verify().await?;
+    let before = fs::read(DYNAMIC)?;
+    let mut next: Value = serde_json::from_slice(&before)?;
+    let routers = next["http"]["routers"]
+        .as_object_mut()
+        .context("Нет маршрутов Traefik")?;
+    let name = routers
+        .keys()
+        .find(|k| k.starts_with("control-"))
+        .cloned()
+        .context("Нет правила диагностики")?;
+    let rule = routers.remove(&name).context("Нет правила диагностики")?;
+    routers.insert(format!("control-{}", uuid::Uuid::new_v4().simple()), rule);
+    write_atomic(Path::new(DYNAMIC), serde_json::to_vec(&next)?, 0o444)?;
+    if let Err(error) = verify().await {
+        write_atomic(Path::new(DYNAMIC), before, 0o444)?;
+        verify().await?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// A separate, time-limited unprivileged process. No ACME provider, network
+/// egress, online credentials or writes to the live File Provider.
+pub async fn candidate(root: &Path, all: &Routes, certs: &Certificates) -> Result<()> {
+    if !all.values().any(|r| r.enabled && !r.external) {
+        return Ok(());
+    }
+    if !system::inspect().await? {
+        check_private_ports().await?;
+    }
+    system::preflight()?;
+    system::binary(root).await?;
+    let runtime = candidate_unit::runtime();
+    let temp = tempfile::Builder::new()
+        .prefix("arivo-traefik-")
+        .tempdir_in("/run")?;
+    let base = temp.path().join("active");
+    for path in [&base, &base.join("rules"), &base.join("tls")] {
+        system::directory(path, 0o755)?;
+    }
+    let dir = runtime.join("config");
+    let settings = settings(dir.clone(), true, random_token(32), random_token(32))?;
+    let config = Config::render(all, certs, &settings)?;
+    config.assets(&base)?;
+    write_atomic(
+        &base.join("traefik.yml"),
+        serde_json::to_vec(&config.startup)?,
+        0o444,
+    )?;
+    write_atomic(
+        &base.join("rules/routes.yml"),
+        serde_json::to_vec(&config.rules)?,
+        0o444,
+    )?;
+    candidate_unit::run(
+        &runtime,
+        &base,
+        "config",
+        &[
+            PROXY,
+            &format!("--configFile={}/traefik.yml", dir.display()),
+        ],
+        config.confirm(&settings.probe),
+    )
+    .await
+    .context("Не удалось проверить изолированный Traefik")
+}
+
+struct Snapshot {
+    startup: Option<Vec<u8>>,
+    rules: Option<Vec<u8>>,
+}
+
+impl Snapshot {
+    fn restore(&self, startup: &Path, dynamic: &Path) -> Result<()> {
+        for (path, old) in [(startup, &self.startup), (dynamic, &self.rules)] {
+            if let Some(bytes) = old {
+                write_atomic(path, bytes, 0o444)?;
+            } else if path.try_exists()? {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()> {
+    if !all.values().any(|r| r.enabled && !r.external) {
+        return stop().await;
+    }
+    let running = system::inspect().await?;
+    if !running {
+        check_private_ports().await?;
+    }
+    system::preflight()?;
+    system::binary(root).await?;
+    let (probe, secret) = system::layout()?;
+    let previous = Snapshot {
+        startup: prior(FILE)?,
+        rules: prior(DYNAMIC)?,
+    };
+    let settings = settings("/run/arivo-traefik/config".into(), false, probe, secret)?;
+    let mut config = Config::render(all, certs, &settings)?;
+    if std::env::var_os("ARIVO_TRAEFIK_CA_SERVER").is_none()
+        && config.startup.get("certificatesResolvers").is_some()
+        && let Some(old) = &previous.startup
+    {
+        let old: Value = serde_json::from_slice(old)?;
+        if old["certificatesResolvers"]["arivo"]["acme"]
+            .get("caServer")
+            .is_some()
+        {
+            config.startup["certificatesResolvers"] = old["certificatesResolvers"].clone();
+        }
+    }
+    config.assets(Path::new(ACTIVE))?;
+    system::install_units().await?;
+    let startup = serde_json::to_vec(&config.startup)?;
+    let rules = serde_json::to_vec(&config.rules)?;
+    let changed = previous.startup.as_ref() != Some(&startup);
+    let restart = running && changed;
+    let result = async {
+        if restart {
+            systemctl(&["stop", SERVICE]).await?;
+        }
+        if changed {
+            write_atomic(Path::new(FILE), startup, 0o444)?;
+        }
+        if previous.rules.as_ref() != Some(&rules) {
+            write_atomic(Path::new(DYNAMIC), rules, 0o444)?;
+        }
+        if !running {
+            systemctl(&["enable", "--now", SERVICE]).await?;
+        } else if restart {
+            systemctl(&["start", SERVICE]).await?;
+        }
+        config.confirm(&settings.probe).await?;
+        check_bridge().await
+    }
+    .await;
+    if let Err(error) = result {
+        let restored: Result<()> = async {
+            if !running {
+                stop().await?;
+            } else if restart {
+                systemctl(&["stop", SERVICE]).await?;
+            }
+            previous.restore(Path::new(FILE), Path::new(DYNAMIC))?;
+            if running {
+                if restart {
+                    systemctl(&["start", SERVICE]).await?;
+                } else {
+                    // Await the File Provider's throttled event before checking the restored file.
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
+                verify().await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(rollback) = restored {
+            bail!("Traefik: {error}. Восстановление не подтверждено: {rollback}");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../tests/cases/traefik.rs"]
+mod tests;

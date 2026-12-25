@@ -1,6 +1,7 @@
 import {
   $,
   html,
+  help,
   form,
   field,
   on,
@@ -34,16 +35,17 @@ export async function accountSettings() {
   const passwordSection = html`<div class="auth-row">
     <div class="grow">
       <strong>${icon('lock', 17)} Пароль</strong
-      ><small>${info.password ? 'Для входа по логину' : 'Вход по паролю не настроен'}</small>
+      ><small>${info.password ? 'Вход по логину и паролю' : 'Вход по паролю не настроен'}</small>
     </div>
     ${action('password', password)}
   </div>`;
   const factorSection = html`<div class="auth-row">
     <div class="grow">
-      <strong>${icon('security', 17)} Двухфакторная аутентификация</strong>
-      <small
-        >${!info.password ? 'Сначала задайте пароль.' : info.totp ? 'Включена. После пароля потребуется код из приложения.' : 'При входе по паролю код из приложения не запрашивается.'}</small
-      >
+      <strong
+        >${icon('security', 17)} Двухфакторная аутентификация
+        ${help('Для второго фактора сначала задайте пароль. После его ввода потребуется код из приложения-аутентификатора.', 'Вход с 2FA')}
+      </strong>
+      <small>${!info.password ? 'Требуется пароль' : info.totp ? 'Включена' : 'Выключена'}</small>
     </div>
     ${action(info.totp ? 'totp-off' : 'totp-on', info.totp ? 'Отключить 2FA' : 'Включить 2FA', { disabled: !info.password, kind: info.totp ? '' : 'primary' })}
   </div>`;
@@ -55,7 +57,7 @@ export async function accountSettings() {
         <small
           >${k.origin}${k.here ? ' · Текущий адрес' : ''}${k.created ? ' · ' + stamp(k.created) : ''}</small
         >
-        ${locked ? html`<small>Перед удалением добавьте другой способ входа для этого адреса.</small>` : ''}
+        ${locked ? html`<div class="row"><small>Удаление недоступно</small>${help('Перед удалением добавьте другой способ входа для этого адреса.', 'Почему удаление недоступно')}</div>` : ''}
       </div>
       ${button('remove-key', 'Удалить', { id: k.id, kind: 'danger', disabled: locked })}
     </div>`;
@@ -65,19 +67,13 @@ export async function accountSettings() {
       <div class="col">
         ${card(
           'Вход в панель',
-          html`<div>${passwordSection}${factorSection}</div>
-            <small
-              >После изменения защиты другие сеансы завершатся. Эта вкладка останется
-              открытой.</small
-            >`,
+          html`<div>${passwordSection}${factorSection}</div>`,
+          '',
+          'После изменения защиты другие сеансы завершатся. Эта вкладка останется открытой.',
         )}
         ${card(
           'Ключи доступа · ' + info.keys.length,
           html`<div class="col">
-            <p>
-              Passkey позволяет войти по отпечатку, лицу или PIN устройства. Каждый ключ привязан к
-              адресу панели.
-            </p>
             ${
               !canUseKey
                 ? html`<div class="auth-hint">
@@ -89,6 +85,8 @@ export async function accountSettings() {
             ${keys.length ? html`<div>${keys}</div>` : ''}
             ${canUseKey ? html`<div class="actions">${button('add-key', 'Добавить ключ', { symbol: 'plus', disabled: keys.length >= 10 })}</div>` : ''}
           </div>`,
+          '',
+          'Ключ доступа позволяет войти по отпечатку, лицу или PIN устройства. Каждый ключ привязан к адресу панели.',
         )}
       </div>
       <div class="col">
@@ -104,9 +102,10 @@ export async function accountSettings() {
         )}
         ${card(
           'Восстановление',
-          html`<p>Если доступа больше нет, выполните на сервере панели через SSH</p>
-            <code class="break auth-code">sudo arivo setup-code --recover</code
+          html`<code class="break auth-code">sudo arivo setup-code --recover</code
             ><small>После завершения восстановления прежние способы входа будут заменены.</small>`,
+          '',
+          'Если доступа больше нет, выполните команду через SSH на сервере панели.',
         )}
       </div>
     </div>`,
@@ -138,6 +137,7 @@ async function begin(intent, key_id) {
     required: true,
     autocomplete: 'current-password',
     maxLength: 256,
+    hint: info.totp ? 'Если вы только что вошли, дождитесь следующего кода из приложения.' : '',
   });
   dialog(
     ctx.title,
@@ -149,7 +149,7 @@ async function begin(intent, key_id) {
           вы.${item ? ' Выбран ключ «' + item.name + '» для ' + item.origin + '.' : ''}
         </p>
         ${canVerify ? html`<div class="actions">${button('confirm-key', 'Подтвердить ключом доступа', { symbol: 'lock', kind: 'primary' })}</div>` : ''}
-        ${info.password ? html`${password}${info.totp ? html`${otpField()}<small>Если вы только что вошли, дождитесь следующего кода.</small>` : ''}` : ''}
+        ${info.password ? html`${password}${info.totp ? otpField() : ''}` : ''}
       `,
       info.password ? 'Продолжить' : '',
     ),
@@ -179,11 +179,13 @@ async function authorize(ctx, proof, previous) {
       required: true,
       maxLength: 256,
     };
-    fields = html`${field('new_password', 'Новый пароль', '', attrs)}${field('repeat', 'Повторите пароль', '', attrs)}
-      <small>От 12 до 256 байт. Используйте длинный уникальный пароль.</small>`;
+    fields = html`${field('new_password', 'Новый пароль', '', { ...attrs, hint: 'От 12 до 256 байт. Используйте длинный уникальный пароль.' })}${field('repeat', 'Повторите пароль', '', attrs)}`;
     save = 'Сохранить пароль';
   } else if (intent === 'totp-on') {
-    fields = html`<p>Отсканируйте QR-код в приложении-аутентификаторе и введите полученный код.</p>
+    fields = html`<div class="row">
+        <strong>QR-код для 2FA</strong>
+        ${help('Отсканируйте QR-код в приложении-аутентификаторе и введите полученный код.', 'Подключение 2FA')}
+      </div>
       <img
         class="factor-qr"
         width="196"
@@ -198,8 +200,11 @@ async function authorize(ctx, proof, previous) {
       ${otpField()}<small>Не передавайте ключ или QR-код другим людям.</small>`;
     save = 'Включить 2FA';
   } else if (intent === 'key-add') {
-    fields = html`${field('label', 'Название устройства', '', { placeholder: 'Например, ноутбук', maxLength: 48 })}
-      <small>Браузер запросит подтверждение для ${location.hostname}.</small>`;
+    fields = field('label', 'Название устройства', '', {
+      placeholder: 'Например, ноутбук',
+      maxLength: 48,
+      hint: 'Браузер запросит подтверждение для ' + location.hostname + '.',
+    });
     save = 'Создать ключ';
   } else {
     fields = html`<p>
@@ -207,10 +212,7 @@ async function authorize(ctx, proof, previous) {
     </p>`;
     save = item ? 'Удалить ключ' : 'Отключить 2FA';
   }
-  dialog(
-    title,
-    form('save-method', html`${fields}<small>Подтверждение действует 5 минут.</small>`, save),
-  );
+  dialog(title, form('save-method', fields, save), 'Подтверждение действует 5 минут.');
   methods.set($('#modal [data-form=save-method]'), {
     intent,
     key_id,

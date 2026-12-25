@@ -45,7 +45,7 @@ fn container_id(id: &str) -> Result<&str> {
     );
     Ok(id)
 }
-async fn find(name: &str) -> Result<Value> {
+pub(crate) async fn find(name: &str) -> Result<Value> {
     let item = inspect("container", ident(name)?)
         .await
         .context("Контейнер не найден. Обновите список сервисов")?;
@@ -61,7 +61,7 @@ async fn find(name: &str) -> Result<Value> {
     );
     Ok(item)
 }
-fn allowed(root: &Path, item: &Value) -> Result<()> {
+pub(crate) fn allowed(root: &Path, item: &Value) -> Result<()> {
     let name = field(item, "Name").trim_start_matches('/');
     let target = format!("docker:{name}");
     restart_target(&target)?;
@@ -82,6 +82,7 @@ pub async fn execute(
     let (kind, name) = restart_target(target)?;
     let _guard = runtime::lock(root)?;
     if op == Operation::Revoke {
+        crate::bindings::park(root, target).await?;
         let file = path(root, target);
         if file.exists() {
             fs::remove_file(file)?;
@@ -95,6 +96,9 @@ pub async fn execute(
     };
     let identity = container.as_ref().map(|c| field(c, "Id")).unwrap_or(target);
     if op == Operation::Grant {
+        if !granted(root, target, identity) {
+            crate::bindings::park(root, target).await?;
+        }
         grant(root, target, identity)?;
         return Ok(json!(true));
     }

@@ -1,0 +1,263 @@
+//! Compare Caddy's live HTTP application with the same renderer used to deploy
+//! it. A single admin request covers every listener, host, path and upstream.
+use crate::{
+    broker::{output, program},
+    routes::{self, Route},
+    traefik::candidate_unit,
+    util::write_atomic,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::{Ipv4Addr, TcpListener},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const MAX: usize = 32 * 1024 * 1024;
+type Routes = BTreeMap<String, Route>;
+
+fn active(all: &Routes) -> Result<bool> {
+    let mut routes = all.values().filter(|r| r.enabled && !r.external).peekable();
+    let any = routes.peek().is_some();
+    ensure!(
+        !routes.any(|r| r.tcp),
+        "Для активных маршрутов TCP нужен Traefik"
+    );
+    Ok(any)
+}
+
+async fn adapt(binary: &str, dir: &Path, all: &Routes) -> Result<Value> {
+    if binary == routes::PROXY {
+        let exe = fs::symlink_metadata(binary)?;
+        ensure!(
+            exe.uid() == 0 && exe.is_file() && exe.mode() & 0o022 == 0,
+            "Не удалось подтвердить исполняемый файл Caddy"
+        );
+    }
+    let path = dir.join("Caddyfile");
+    let mut text = routes::render(all)?;
+    // The local renewal/uninstall CLI does not necessarily inherit the
+    // broker's port overrides. Reuse just the validated numeric pair.
+    if std::env::var_os("ARIVO_PROXY_HTTP_PORT").is_none()
+        && std::env::var_os("ARIVO_PROXY_HTTPS_PORT").is_none()
+        && let Ok(old) = fs::read_to_string(routes::FILE)
+        && let Some((head, _)) = old.split_once("\n}\n")
+    {
+        let (http, https) = routes::listener_ports()?;
+        for (key, current) in [("http_port", http), ("https_port", https)] {
+            if let Some(port) = head
+                .lines()
+                .find_map(|s| s.trim().strip_prefix(&format!("{key} ")))
+            {
+                let port = port.parse::<u16>()?;
+                ensure!(port > 0, "Неверный порт Caddy");
+                text = text.replacen(
+                    &format!("  {key} {current}\n"),
+                    &format!("  {key} {port}\n"),
+                    1,
+                );
+            }
+        }
+    }
+    write_atomic(&path, text, 0o600)?;
+    let bytes = output(
+        program(binary)
+            .env("HOME", dir)
+            .current_dir(dir)
+            .args(["adapt", "--adapter", "caddyfile", "--config"])
+            .arg(&path),
+        15,
+        MAX,
+    )
+    .await
+    .context("Caddy отклонил сгенерированные маршруты")?;
+    let mut config: Value = serde_json::from_slice(&bytes)?;
+    let http = config["apps"]["http"].take();
+    ensure!(
+        http["servers"].as_object().is_some_and(|s| !s.is_empty()),
+        "Caddy не создал слушатели"
+    );
+    Ok(http)
+}
+
+fn isolate(mut http: Value, dir: &Path) -> Result<Value> {
+    let mut sockets = Vec::new();
+    let servers = http["servers"]
+        .as_object_mut()
+        .context("Нет HTTP-серверов Caddy")?;
+    for server in servers.values_mut() {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let routes = server["routes"].take();
+        // Copy only the HTTP handlers, never TLS policies, issuers, storage or
+        // live admin settings. No real backend calls are needed for validation.
+        *server = json!({"listen":[socket.local_addr()?],"routes":routes,
+                       "automatic_https":{"disable":true}});
+        sockets.push(socket);
+    }
+    Ok(json!({
+        "admin":{"listen":format!("unix/{}",dir.join("admin.sock").display()),"config":{"persist":false}},
+        "storage":{"module":"file_system","root":dir.join("data")},
+        "apps":{"http":{"servers":servers}}
+    }))
+}
+
+fn listeners(http: &Value) -> Result<BTreeMap<&str, &Value>> {
+    let mut map = BTreeMap::new();
+    let web = format!(":{}", http["http_port"].as_u64().unwrap_or(80));
+    for server in http["servers"]
+        .as_object()
+        .context("Нет HTTP-серверов Caddy")?
+        .values()
+    {
+        let addresses = server["listen"].as_array().context("Нет адреса Caddy")?;
+        ensure!(addresses.len() == 1, "Неожиданный набор слушателей Caddy");
+        let address = addresses[0].as_str().context("Неверный адрес Caddy")?;
+        let routes = &server["routes"];
+        ensure!(
+            routes.as_array().is_some_and(|r| !r.is_empty()),
+            "Caddy не принял маршруты {address}"
+        );
+        // HTTP-01 handlers for the panel IP and transferred certificates
+        // are probed by a request with an unpredictable token before renewal.
+        if address == web
+            && routes.as_array().is_some_and(|items| {
+                items.iter().all(|route| {
+                    route["match"][0]["host"][0].as_str().is_some_and(|host| {
+                        host.trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok()
+                            || (!host.ends_with(".test")
+                                && crate::util::hostname(host).is_ok()
+                                && http["servers"].as_object().is_some_and(|servers| {
+                                    servers.values().any(|site| {
+                                        site["listen"][0] != web
+                                            && site["routes"].as_array().is_some_and(|rules| {
+                                                rules
+                                                    .iter()
+                                                    .any(|rule| rule["match"][0]["host"][0] == host)
+                                            })
+                                    })
+                                }))
+                    }) && route["handle"][0]["routes"][0]["match"][0]["path"][0]
+                        == "/.well-known/acme-challenge/*"
+                })
+            })
+        {
+            continue;
+        }
+        ensure!(
+            map.insert(address, routes).is_none(),
+            "Слушатель Caddy указан дважды"
+        );
+    }
+    Ok(map)
+}
+
+fn accepted(expected: &Value, actual: &Value) -> Result<()> {
+    let expected = listeners(expected)?;
+    let active = listeners(actual)?;
+    ensure!(
+        !expected.is_empty() && active.len() == expected.len(),
+        "Caddy не подтвердил набор слушателей"
+    );
+    for (address, rules) in expected {
+        ensure!(
+            active.get(address) == Some(&rules),
+            "Caddy не подтвердил все маршруты и адреса приложений на {address}"
+        );
+    }
+    Ok(())
+}
+
+async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .unix_socket(socket.to_path_buf())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let result = async {
+            let mut response = client
+                .get("http://localhost/config/apps/http")
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut data = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                ensure!(
+                    data.len() + chunk.len() <= MAX,
+                    "Слишком большой ответ Caddy"
+                );
+                data.extend_from_slice(&chunk);
+            }
+            accepted(expected, &serde_json::from_slice(&data)?)
+        }
+        .await;
+        if result.is_ok() || Instant::now() >= deadline {
+            return result.context("Caddy не подтвердил применение HTTP-маршрутов");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub(crate) async fn verify(all: &Routes) -> Result<()> {
+    if !active(all)? {
+        return Ok(());
+    }
+    let socket = Path::new("/run/arivo-caddy/admin.sock");
+    let meta = fs::symlink_metadata(socket).context("Нет административного сокета Caddy")?;
+    let parent = fs::symlink_metadata(socket.parent().unwrap())?;
+    ensure!(
+        routes::owned_unit()
+            && parent.is_dir()
+            && parent.mode() & 0o077 == 0
+            && meta.file_type().is_socket()
+            && meta.uid() != 0
+            && meta.uid() == parent.uid(),
+        "Не удалось подтвердить принадлежность сокета Caddy"
+    );
+    let temp = tempfile::tempdir()?;
+    let expected = adapt(routes::PROXY, temp.path(), all).await?;
+    confirm(socket, &expected, Duration::from_secs(3)).await
+}
+
+pub(crate) async fn candidate(root: &Path, all: &Routes) -> Result<()> {
+    if !active(all)? {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir_in(root)?;
+    let http = adapt(routes::PROXY, temp.path(), all).await?;
+    let dir = candidate_unit::runtime();
+    let config = isolate(http, &dir)?;
+    let file = temp.path().join("candidate.json");
+    write_atomic(&file, serde_json::to_vec(&config)?, 0o444)?;
+    let mounted = dir.join("candidate.json");
+    candidate_unit::run(
+        &dir,
+        &file,
+        "candidate.json",
+        &[
+            routes::PROXY,
+            "run",
+            "--config",
+            mounted.to_str().context("Нет пути Caddy")?,
+        ],
+        confirm(
+            &dir.join("admin.sock"),
+            &config["apps"]["http"],
+            Duration::from_secs(8),
+        ),
+    )
+    .await
+    .context("Не удалось проверить изолированный Caddy")
+}
+
+#[cfg(test)]
+#[path = "../tests/cases/caddy_probe.rs"]
+mod tests;

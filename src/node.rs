@@ -39,6 +39,9 @@ impl Node {
     }
     pub async fn maintenance_loop(self) {
         loop {
+            if self.sync_rollbacks().await.is_err() {
+                eprintln!("Arivo: отложена запись отката сети в аудит");
+            }
             tokio::time::sleep(std::time::Duration::from_secs(
                 (60 - now().rem_euclid(60)) as u64,
             ))
@@ -84,10 +87,29 @@ impl Node {
             }
         }
     }
+    async fn sync_rollbacks(&self) -> Result<()> {
+        if !self.broker.enabled() {
+            return Ok(());
+        }
+        let task = |data| crate::broker::Task::Network {
+            action: "network-rollback-log".into(),
+            data,
+        };
+        let rows: Vec<crate::netchange::Rollback> =
+            serde_json::from_value(self.broker.run(task(Value::Null)).await?)?;
+        if !rows.is_empty() {
+            let ids = self.db.import_rollbacks(rows).await?;
+            self.broker.run(task(json!(ids))).await?;
+        }
+        Ok(())
+    }
     pub fn read_only(op: &str) -> bool {
         matches!(
             op,
             "overview"
+                | "ports"
+                | "proxy"
+                | "proxy-ca"
                 | "history"
                 | "traffic"
                 | "events"
@@ -219,6 +241,13 @@ impl Node {
                             "cleanup-run" => "Очистка диска",
                             "bind-domains" => "Обновление адресов",
                             "route-firewall" => "Проверка портов UFW",
+                            "ports-apply" | "ports-confirm" | "ports-cancel" | "ports-preview" => {
+                                "Изменение портов"
+                            }
+                            "proxy-apply" | "proxy-confirm" | "proxy-cancel" | "proxy-preview" => {
+                                "Выбор прокси"
+                            }
+                            "route-save" | "route-delete" | "route-check" => "Настройка маршрута",
                             "domain-check" => "Проверка HTTPS",
                             "retry-https" => "Повторная настройка HTTPS",
                             "update" => "Обновление Arivo",
@@ -251,6 +280,49 @@ impl Node {
     }
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
         match action {
+            "proxy" if !self.broker.enabled() => Ok(
+                json!({"managed":false,"engine":"none","running":false,"routes":[],"sites":[],"conflicts":[]}),
+            ),
+            "ports" if !self.broker.enabled() => Ok(
+                json!({"active":false,"listeners":[],"apps":{},"rules":[],"unknown":[],"warnings":[],"reason":"Для просмотра портов установите исполнитель Arivo на сервере."}),
+            ),
+            "ports" | "ports-apply" | "ports-preview" | "ports-confirm" | "ports-cancel"
+            | "proxy" | "proxy-ca" | "proxy-preview" | "proxy-apply" | "proxy-confirm"
+            | "proxy-cancel" | "route-save" | "route-delete" | "route-check" => {
+                let result = self
+                    .broker
+                    .run(crate::broker::Task::Network {
+                        action: action.to_owned(),
+                        data,
+                    })
+                    .await?;
+                if action == "route-save" {
+                    self.db.save("custom-routes", &true).await?;
+                }
+                if matches!(action, "ports-cancel" | "proxy-cancel")
+                    || result["outcome"]["confirmed"] == false
+                {
+                    // The durable outbox is retried by maintenance after any
+                    // broker/SQLite interruption; never repeat the mutation.
+                    let _ = self.sync_rollbacks().await;
+                }
+                if matches!(
+                    action,
+                    "ports-apply"
+                        | "ports-confirm"
+                        | "proxy-apply"
+                        | "proxy-confirm"
+                        | "route-save"
+                        | "route-delete"
+                ) {
+                    let summary = result["summary"]
+                        .as_str()
+                        .or_else(|| result["pending"]["summary"].as_str())
+                        .unwrap_or("Владелец изменил настройки сети");
+                    self.db.audit("network", summary).await?;
+                }
+                Ok(result)
+            }
             "services" | "service-config" | "service-restart" | "service-control" => {
                 self.service_call(action, data).await
             }
@@ -400,6 +472,9 @@ impl Node {
             "events" => {
                 let target = data["target"].as_str().map(str::to_owned);
                 let kind = data["kind"].as_str().map(str::to_owned);
+                if kind.as_deref() == Some("network") {
+                    let _ = self.sync_rollbacks().await;
+                }
                 let mut events = self.db.event_list(kind, target, 100).await?;
                 if let Some(after) = data["after"].as_i64() {
                     events.retain(|e| e["id"].as_i64().is_some_and(|id| id > after));

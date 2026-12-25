@@ -1,4 +1,4 @@
-import { $, html, button, dialog, close, on, toast, confirmAction } from './components.js';
+import { $, html, button, dialog, close, on, toast, confirmAction, help } from './components.js';
 import { state, call, mutate, refresh } from './client.js';
 import { submitDeployment, submitTask } from './deployments.js';
 
@@ -35,7 +35,7 @@ function versionDetails(result) {
           >
         </div>
         <small class="break">${row.image}</small>
-        ${row.source === 'unknown' ? html`<small>Проверьте доступ к реестру с сервера. Этот образ не будет заменён.</small>` : revision(row.current, row.latest)}
+        ${row.source === 'unknown' ? html`<div class="row"><small>Этот образ не будет заменён.</small>${help('Проверьте доступ к реестру с сервера.', 'Проверка образа')}</div>` : revision(row.current, row.latest)}
       </section>`,
   )}`;
 }

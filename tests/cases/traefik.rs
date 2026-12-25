@@ -1,0 +1,675 @@
+use super::*;
+use crate::broker::program;
+use axum::{
+    Router,
+    extract::Request,
+    http::{Method, StatusCode, header},
+};
+use std::net::UdpSocket;
+use tokio::net::TcpListener as Listener;
+
+fn route(host: &str, addr: &str) -> Route {
+    Route {
+        host: host.into(),
+        target: addr.into(),
+        instance: "site:prod".into(),
+        enabled: true,
+        external: false,
+        tcp: false,
+        binding_port: None,
+        paths: BTreeMap::new(),
+        redirect_to: None,
+    }
+}
+
+fn table(items: &[Route]) -> Routes {
+    items.iter().cloned().map(|r| (r.host.clone(), r)).collect()
+}
+
+fn profile(dir: &Path) -> Settings {
+    Settings {
+        dir: dir.into(),
+        preview: false,
+        ip: Some(Ipv4Addr::LOCALHOST.into()),
+        ports: (80, 443),
+        bridge: SocketAddr::from((Ipv4Addr::LOCALHOST, bridge::PORT)),
+        secret: random_token(32),
+        probe: random_token(32),
+    }
+}
+
+#[tokio::test]
+async fn refuses_unowned_services_and_missing_candidate_inputs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let missing = temp.path().join("missing");
+    let runtime = candidate_unit::runtime();
+    assert!(
+        candidate_unit::run(&runtime, &missing, "config", &[PROXY], async { Ok(()) })
+            .await
+            .is_err()
+    );
+    assert!(!runtime.exists());
+    if !crate::install::root() && !owned_unit() {
+        assert!(verify().await.is_err());
+        assert!(resume().await.is_err());
+        assert!(retry().await.is_err());
+        check_removal()?;
+    }
+    let mut routes = Routes::new();
+    routes.insert(
+        "stopped.test".into(),
+        Route {
+            enabled: false,
+            ..route("stopped.test", "127.0.0.1:8080")
+        },
+    );
+    candidate(temp.path(), &routes, &Certificates::new()).await?;
+    Ok(())
+}
+
+fn tls(dir: &Path, names: &[&str]) -> Result<Certificates> {
+    let pair = rcgen::generate_simple_self_signed(
+        names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+    )?;
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    fs::write(&cert, pair.cert.pem())?;
+    fs::write(&key, pair.signing_key.serialize_pem())?;
+    Ok(names
+        .iter()
+        .map(|n| (n.to_string(), (cert.clone(), key.clone())))
+        .collect())
+}
+
+#[test]
+fn tcp_only_has_no_empty_http_maps_or_site_certificates() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut params = profile(dir.path());
+    params.ip = None;
+    let tcp = Route {
+        tcp: true,
+        ..route("tcp.test", "127.0.0.1:8800")
+    };
+    let config = Config::render(&table(&[tcp]), &Certificates::new(), &params)?;
+    let http = &config.rules["http"];
+    assert!(http.get("middlewares").is_none());
+    assert!(http.get("services").is_none());
+    let routers = http["routers"].as_object().unwrap();
+    assert_eq!(routers.len(), 1);
+    assert_eq!(routers.values().next().unwrap()["service"], "api@internal");
+    assert!(config.rules["tls"].get("certificates").is_none());
+    assert_eq!(
+        config.rules["tcp"]["routers"]["r0"]["tls"]["passthrough"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
+fn active_sites_share_https_with_exact_sni_without_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let params = profile(dir.path());
+    let app = route("site.example.org", "172.20.0.3:8080");
+    let tcp = Route {
+        tcp: true,
+        ..route("sni.example.org", "[::1]:8700")
+    };
+    let stopped = Route {
+        enabled: false,
+        ..route("stopped.example.org", "127.0.0.1:8082")
+    };
+    let external = Route {
+        external: true,
+        ..route("external.example.org", "127.0.0.1:8083")
+    };
+    let all = table(&[app.clone(), tcp.clone(), stopped, external]);
+    let config = Config::render(&all, &Certificates::new(), &params)?;
+    assert_eq!(
+        config.startup["api"],
+        json!({"dashboard":false,"insecure":false})
+    );
+    assert_eq!(
+        config.startup["entryPoints"]["control"]["address"],
+        "127.0.0.1:28732"
+    );
+    assert_eq!(
+        config.startup["entryPoints"]["secure"]["http3"]["advertisedPort"],
+        443
+    );
+    assert_eq!(
+        config.startup["certificatesResolvers"]["arivo"]["acme"]["tlsChallenge"],
+        json!({})
+    );
+    assert!(config.startup["providers"].get("docker").is_none());
+    assert_eq!(config.rules["tcp"]["routers"].as_object().unwrap().len(), 1);
+    let matcher = &config.rules["tcp"]["routers"]["r1"];
+    assert_eq!(matcher["entryPoints"], json!(["secure"]));
+    assert_eq!(matcher["rule"], "HostSNI(`sni.example.org`)");
+    assert_eq!(matcher["tls"], json!({"passthrough":true}));
+    assert_eq!(
+        config.rules["tcp"]["services"]["r1"]["loadBalancer"]["servers"],
+        json!([{"address":"[::1]:8700"}])
+    );
+    let http = &config.rules["http"]["routers"]["r0-0"];
+    assert_eq!(http["entryPoints"], matcher["entryPoints"]);
+    assert_eq!(http["tls"]["certResolver"], "arivo");
+    assert!(!config.rules["http"].to_string().contains("sni.example.org"));
+    for absent in [
+        "stopped.example.org",
+        "external.example.org",
+        "proxyProtocol",
+    ] {
+        assert!(!config.rules.to_string().contains(absent));
+    }
+    let only = Config::render(&table(&[tcp]), &Certificates::new(), &params)?;
+    assert_eq!(only.startup, config.startup);
+    assert!(!only.rules.to_string().contains("certResolver"));
+    let ports = Config::render(
+        &table(&[route(":18080", &app.target)]),
+        &Certificates::new(),
+        &params,
+    )?;
+    assert!(ports.startup["entryPoints"].get("secure").is_none());
+    assert!(ports.startup.get("certificatesResolvers").is_none());
+    assert_eq!(
+        ports.startup["entryPoints"]["port18080"]["address"],
+        ":18080"
+    );
+    assert_eq!(
+        ports.rules["http"]["routers"]["r0-0"]["middlewares"],
+        json!(["authenticate", "cookies", "strip"])
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_targets_rules_and_keys_never_reach_the_provider() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let params = profile(dir.path());
+    let render = |item: Route| Config::render(&table(&[item]), &Certificates::new(), &params);
+    for invalid in [
+        ":0",
+        ":18080\n",
+        ":018080",
+        ":28731",
+        ":28732",
+        "site.invalid`) || Host(`x.org",
+        "test.test",
+    ] {
+        assert!(render(route(invalid, "127.0.0.1:9001")).is_err());
+    }
+    let app = route("site.example.org", "127.0.0.1:9001");
+    assert!(
+        render(Route {
+            paths: BTreeMap::from([("/api`)".into(), app.target.clone())]),
+            ..app.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        render(Route {
+            tcp: true,
+            redirect_to: Some("other.example.org".into()),
+            ..app.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        render(Route {
+            tcp: true,
+            host: "*".into(),
+            ..app.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        render(Route {
+            target: "127.0.0.1:80/api".into(),
+            ..app.clone()
+        })
+        .is_err()
+    );
+    let primary = Route {
+        instance: "other:prod".into(),
+        ..route("other.example.org", "127.0.0.1:8000")
+    };
+    let alias = Route {
+        redirect_to: Some(primary.host.clone()),
+        ..app.clone()
+    };
+    assert!(Config::render(&table(&[alias, primary]), &Certificates::new(), &params).is_err());
+    let certs = tls(dir.path(), &[&app.host])?;
+    fs::write(
+        dir.path().join("key.pem"),
+        rcgen::KeyPair::generate()?.serialize_pem(),
+    )?;
+    assert!(Config::render(&table(&[app]), &certs, &params).is_err());
+    Ok(())
+}
+
+#[test]
+fn preview_is_loopback_only_and_does_not_issue_certificates() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut params = profile(dir.path());
+    params.preview = true;
+    let all = table(&[
+        route("site.example.org", "127.0.0.1:8000"),
+        route("local.test", "127.0.0.1:8010"),
+        route(":18080", "127.0.0.1:8020"),
+    ]);
+    let certs = tls(dir.path(), &["local.test"])?;
+    let config = Config::render(&all, &certs, &params)?;
+    assert!(!config.startup.to_string().contains("acme"));
+    assert!(!config.rules.to_string().contains("certResolver"));
+    assert!(!config.rules.to_string().contains("PRIVATE KEY"));
+    fs::create_dir(dir.path().join("tls"))?;
+    config.assets(dir.path())?;
+    assert_eq!(
+        fs::read(
+            config.rules["tls"]["certificates"][0]["keyFile"]
+                .as_str()
+                .unwrap()
+        )?,
+        fs::read(dir.path().join("key.pem"))?
+    );
+    let mut ports = std::collections::BTreeSet::new();
+    for name in ["control", "secure", "web", "port18080"] {
+        let addr = config.address(name)?;
+        assert!(addr.ip().is_loopback() && addr.port() >= 1024);
+        assert!(ports.insert(addr.port()));
+    }
+    assert!(UdpSocket::bind(config.address("secure")?).is_ok());
+    Ok(())
+}
+
+#[test]
+fn partial_or_stale_raw_data_cannot_confirm_a_reload() -> Result<()> {
+    let desired = json!({"http":{
+        "routers":{"site":{"entryPoints":["secure"],"service":"site","rule":"Host(`site.test`)","tls":{},"middlewares":["cookies"]}},
+        "services":{"site":{"loadBalancer":{"servers":[{"url":"http://127.0.0.1:8100"}]}}},
+        "middlewares":{"cookies":{"forwardAuth":{"address":"http://127.0.0.1:28731/check","authResponseHeaders":["Cookie"]}}}
+    }});
+    let mut raw = json!({});
+    for (section, key) in [
+        ("routers", "site"),
+        ("services", "site"),
+        ("middlewares", "cookies"),
+    ] {
+        let id = format!("{key}@file");
+        raw[section][&id] = desired["http"][section][key].clone();
+        raw[section][&id]["status"] = json!("enabled");
+    }
+    raw["routers"]["site@file"]["middlewares"] = json!(["cookies@file"]);
+    accepted(&desired, &raw)?;
+    for (path, value) in [
+        (
+            "/services/site@file/loadBalancer/servers/0/url",
+            json!("http://127.0.0.1:8101"),
+        ),
+        ("/routers/site@file/status", json!("disabled")),
+        ("/routers/site@file/middlewares", json!([])),
+        ("/routers/site@file/rule", json!("Host(`stale.test`)")),
+        (
+            "/middlewares/cookies@file/forwardAuth/authResponseHeaders",
+            json!([]),
+        ),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(accepted(&desired, &bad).is_err(), "{path}");
+    }
+    raw["tcpRouters"]["stale@file"] = json!({"status":"enabled"});
+    assert!(accepted(&desired, &raw).is_err());
+    Ok(())
+}
+
+async fn start(router: Router) -> Result<SocketAddr> {
+    let socket = Listener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = socket.local_addr()?;
+    tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    Ok(address)
+}
+
+fn backend(label: &'static str) -> Router {
+    Router::new().fallback(move |req: Request| async move {
+        if req.headers().contains_key("x-arivo-bridge")
+            || req.headers().contains_key("x-arivo-action")
+        {
+            return "private header leaked".to_owned();
+        }
+        let cookies = req
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        format!("{label} {} {cookies}", req.uri())
+    })
+}
+
+#[tokio::test]
+async fn bridge_rejects_spoofed_headers_and_keeps_app_cookie_values() -> Result<()> {
+    assert!(bridge::serve().await.is_err());
+    let token = random_token(32);
+    let addr = start(bridge::router(token.clone())).await?;
+    let client = client()?;
+    let url = format!("http://{addr}/cookies");
+    assert_eq!(client.get(&url).send().await?.status(), 404);
+    let res = client
+        .get(url)
+        .header("x-arivo-bridge", &token)
+        .header("Cookie", "arivo_bada55=bad; own=123==")
+        .header("Cookie", "  arivo_0f = hidden ; arivo_locale=ru; lang=en")
+        .header("x-forwarded-uri", "/other")
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        res.headers()["cookie"],
+        "own=123==; arivo_locale=ru; lang=en"
+    );
+    let url = format!("http://{addr}/home?q=1");
+    assert_eq!(
+        client
+            .get(&url)
+            .header("x-arivo-action", "redirect:demo.test")
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .header("x-arivo-bridge", &token)
+            .header("x-arivo-action", "redirect:bad.test/x")
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for (method, status) in [(Method::POST, 405), (Method::GET, 307), (Method::HEAD, 307)] {
+        let res = client
+            .request(method, &url)
+            .header("x-arivo-bridge", &token)
+            .header("x-arivo-action", "navigation:panel.test")
+            .header("x-forwarded-method", "GET")
+            .header("x-forwarded-host", "evil.test")
+            .header("x-forwarded-uri", "//evil.test")
+            .send()
+            .await?;
+        assert_eq!(res.status(), status);
+        if status == 307 {
+            assert_eq!(res.headers()["location"], "https://panel.test/home?q=1");
+        }
+    }
+    Ok(())
+}
+
+// The black-box path needs the actual pinned executable, never systemd or root.
+// ARIVO_TEST_TRAEFIK=/absolute/path/to/traefik cargo test traefik_live -- --ignored
+#[tokio::test]
+#[ignore = "requires local Traefik 3.8.3"]
+async fn traefik_live() -> Result<()> {
+    let exe = std::env::var("ARIVO_TEST_TRAEFIK")?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let dynamic = dir.join("rules");
+    fs::create_dir(&dynamic)?;
+    fs::create_dir(dir.join("tls"))?;
+    let mut params = profile(dir);
+    params.preview = true;
+    params.bridge = start(bridge::router(params.secret.clone())).await?;
+    let mut app = route("app.test", &start(backend("app")).await?.to_string());
+    app.paths
+        .insert("/api".into(), start(backend("api")).await?.to_string());
+    app.paths
+        .insert("/api/v2".into(), start(backend("v2")).await?.to_string());
+    let panel = Route {
+        instance: "@panel".into(),
+        ..route("panel.test", &start(backend("panel")).await?.to_string())
+    };
+    let alias = Route {
+        host: "alias.test".into(),
+        redirect_to: Some(panel.host.clone()),
+        ..panel.clone()
+    };
+    let alias_app = Route {
+        host: "web.test".into(),
+        redirect_to: Some(app.host.clone()),
+        ..app.clone()
+    };
+    let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    peer.set_nonblocking(true)?;
+    let tcp = Route {
+        tcp: true,
+        ..route("tcp.test", &peer.local_addr()?.to_string())
+    };
+    let peer_cert = rcgen::generate_simple_self_signed(vec!["tcp.test".into()])?;
+    let peer_tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+        peer_cert.cert.pem().into_bytes(),
+        peer_cert.signing_key.serialize_pem().into_bytes(),
+    )
+    .await?;
+    let tcp_server = tokio::spawn(
+        axum_server::from_tcp_rustls(peer, peer_tls)?.serve(backend("opaque").into_make_service()),
+    );
+    let mut all = table(&[
+        panel,
+        alias,
+        alias_app,
+        tcp,
+        route(":18080", &app.target),
+        app,
+    ]);
+    let hosts = ["panel.test", "alias.test", "web.test", "app.test"];
+    let certs = tls(dir, &hosts)?;
+    let config = Config::render(&all, &certs, &params)?;
+    let secure = config.address("secure")?;
+    let private = config.address("control")?;
+    config.assets(dir)?;
+    let startup = dir.join("traefik.yml");
+    let file = dynamic.join("routes.yml");
+    write_atomic(&startup, serde_json::to_vec(&config.startup)?, 0o600)?;
+    write_atomic(&file, serde_json::to_vec(&config.rules)?, 0o600)?;
+    let log = dir.join("traefik.log");
+    let capture = fs::File::create(&log)?;
+    let mut process = program(&exe)
+        .stdout(capture.try_clone()?)
+        .stderr(capture)
+        .arg(format!("--configFile={}", startup.display()))
+        .spawn()?;
+    let pid = process.id();
+    config.confirm(&params.probe).await?;
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(
+            dir.join("cert.pem"),
+        )?)?)
+        .add_root_certificate(reqwest::Certificate::from_pem(
+            peer_cert.cert.pem().as_bytes(),
+        )?);
+    for name in hosts.into_iter().chain(["tcp.test"]) {
+        builder = builder.resolve(name, secure);
+    }
+    let http = builder.build()?;
+    let url = |host: &str, path: &str| format!("https://{host}:{}{path}", secure.port());
+    assert_eq!(
+        http.get(format!("http://{private}/api/rawdata"))
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("http://{private}/dashboard/"))
+            .header("X-Arivo-Probe", &params.probe)
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("http://{}/api/rawdata", config.address("web")?))
+            .header("X-Arivo-Probe", &params.probe)
+            .send()
+            .await?
+            .status(),
+        404
+    );
+
+    for (path, name) in [
+        ("/api", "api"),
+        ("/apix", "app"),
+        ("/api/v2?a=b&c=d", "v2"),
+        ("/api/v2x", "api"),
+    ] {
+        let response = http
+            .get(url("app.test", path))
+            .header("Cookie", "arivo_aabb=private; app=preserved")
+            .header("X-Forwarded-Uri", "/apix")
+            .header("X-Arivo-Bridge", "caller-value")
+            .header("X-Arivo-Action", "redirect:bad.test")
+            .send()
+            .await?;
+        assert!(response.headers().get("alt-svc").is_some());
+        assert_eq!(
+            response.text().await?,
+            format!("{name} {path} app=preserved")
+        );
+    }
+    let direct = format!("http://{}/", config.address("port18080")?);
+    assert_eq!(
+        http.get(&direct)
+            .header("Host", "panel.test:18080")
+            .header("Cookie", "own=keep; arivo_ab=hidden")
+            .send()
+            .await?
+            .text()
+            .await?,
+        "app / own=keep"
+    );
+    assert_eq!(
+        http.get(&direct)
+            .header("Cookie", "arivo_ab=hidden")
+            .send()
+            .await?
+            .text()
+            .await?,
+        "app / "
+    );
+    assert_eq!(
+        http.get(url("panel.test", "/"))
+            .header("X-Arivo-Bridge", "caller-value")
+            .header("Cookie", "arivo_ab=keep")
+            .send()
+            .await?
+            .text()
+            .await?,
+        "panel / arivo_ab=keep"
+    );
+    for (method, host, status, target) in [
+        (Method::GET, "alias.test", 307, "panel.test"),
+        (Method::HEAD, "alias.test", 307, "panel.test"),
+        (Method::POST, "alias.test", 405, "panel.test"),
+        (Method::POST, "web.test", 307, "app.test"),
+    ] {
+        let path = "/orig%20a?x=b%2Fc&z=2";
+        let res = http
+            .request(method, url(host, path))
+            .header("X-Arivo-Action", "redirect:other.test")
+            .header("X-Forwarded-Host", "other.test")
+            .header("X-Forwarded-Method", "GET")
+            .header("X-Forwarded-Uri", "//other.test")
+            .send()
+            .await?;
+        assert_eq!(res.status(), status);
+        if status == 307 {
+            assert_eq!(res.headers()["location"], format!("https://{target}{path}"));
+        }
+    }
+    assert_eq!(
+        http.get(url("tcp.test", "/"))
+            .header("Host", "panel.test")
+            .send()
+            .await?
+            .text()
+            .await?,
+        "opaque / "
+    );
+    let old = config.rules;
+    let saved = Snapshot {
+        startup: Some(fs::read(&startup)?),
+        rules: Some(fs::read(&file)?),
+    };
+    all.get_mut("app.test").unwrap().target = start(backend("moved")).await?.to_string();
+    let changed = Config::render(&all, &certs, &params)?.rules;
+    write_atomic(&file, serde_json::to_vec(&changed)?, 0o600)?;
+    wait_for(&changed, private, &params.probe).await?;
+    assert_eq!(
+        http.get(url("app.test", "/")).send().await?.text().await?,
+        "moved / "
+    );
+    assert_eq!(process.id(), pid);
+    let mut bad = changed.clone();
+    bad["http"]["routers"]["r0-0"]["rule"] = json!("Host(");
+    write_atomic(&file, serde_json::to_vec(&bad)?, 0o600)?;
+    let mut rejected = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let raw: Value = http
+            .get(format!("http://{private}/api/rawdata"))
+            .header("X-Arivo-Probe", &params.probe)
+            .send()
+            .await?
+            .json()
+            .await?;
+        if raw["routers"]["r0-0@file"]["status"] == "disabled" {
+            assert!(accepted(&bad, &raw).is_err());
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected);
+    saved.restore(&startup, &file)?;
+    wait_for(&old, private, &params.probe).await?;
+    assert_eq!(
+        http.get(url("app.test", "/")).send().await?.text().await?,
+        "app / "
+    );
+    assert_eq!(process.id(), pid);
+    // Removing the final panel domain must not invalidate the TCP rules.
+    params.ip = None;
+    all.retain(|_, r| r.tcp);
+    let tcp_only = Config::render(&all, &certs, &params)?.rules;
+    write_atomic(&file, serde_json::to_vec(&tcp_only)?, 0o600)?;
+    wait_for(&tcp_only, private, &params.probe).await?;
+    assert_eq!(
+        http.get(url("tcp.test", "/")).send().await?.text().await?,
+        "opaque / "
+    );
+    assert!(http.get(url("panel.test", "/")).send().await.is_err());
+    assert_eq!(process.id(), pid);
+    saved.restore(&startup, &file)?;
+    wait_for(&old, private, &params.probe).await?;
+    tcp_server.abort();
+    let _ = tcp_server.await;
+    assert!(
+        http.get(url("tcp.test", "/"))
+            .header("Host", "panel.test")
+            .send()
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        http.get(url("app.test", "/")).send().await?.text().await?,
+        "app / "
+    );
+    process.kill().await?;
+    let text = fs::read_to_string(log)?;
+    assert!(!text.contains(&params.secret) && !text.contains(&params.probe));
+    assert!(!text.to_ascii_lowercase().contains("x-arivo-bridge"));
+    Ok(())
+}

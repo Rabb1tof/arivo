@@ -112,27 +112,158 @@ fn challenge_port(ip: IpAddr) -> u16 {
         })
 }
 
-pub fn install(
-    port: u16,
-    local: bool,
-    public_ip: Option<IpAddr>,
-    agent: bool,
-    accept_acme: bool,
-    lan_host: Option<Ipv4Addr>,
-    requested: Option<&str>,
-) -> Result<()> {
+use crate::gateway::Engine;
+pub struct Options {
+    pub port: u16,
+    pub local: bool,
+    pub public_ip: Option<IpAddr>,
+    pub agent: bool,
+    pub accept_acme: bool,
+    pub lan_host: Option<Ipv4Addr>,
+    pub requested: Option<&'static str>,
+    pub proxy: Option<Engine>,
+    pub http_ip: Option<Ipv4Addr>,
+}
+
+pub fn plain_address(ip: Ipv4Addr) -> Result<()> {
+    ensure!(
+        !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+            && !ip.is_link_local()
+            && ip.octets()[0] != 0
+            && ip.octets()[0] < 224,
+        "Для входа нужен IPv4 сетевого интерфейса сервера"
+    );
+    Ok(())
+}
+fn select_engine(
+    preset: Option<Engine>,
+    interactive: bool,
+    existing: Option<Engine>,
+) -> Result<Engine> {
+    use std::io::{IsTerminal, Write};
+    if let Some(engine) = existing {
+        ensure!(
+            preset.is_none_or(|value| value == engine),
+            "Для смены прокси откройте «Сеть → Прокси». Повторная установка сохраняет текущий режим"
+        );
+        return Ok(engine);
+    }
+    if let Some(engine) = preset {
+        return Ok(engine);
+    }
+    if !interactive || !std::io::stdin().is_terminal() {
+        return Ok(Engine::Caddy);
+    }
+    println!(
+        "\nКак публиковать приложения на этом сервере?\n  1. Caddy · сайты, API и HTTPS. Рекомендуется по умолчанию\n  2. Traefik · автоматический HTTPS и передача TLS по SNI на одном порту 443\n  3. Без прокси · боты и прямые порты приложений. По умолчанию только localhost, доступ по IP включается отдельно\nПрокси загружается при первом маршруте. Чужие службы останутся без изменений."
+    );
+    loop {
+        print!("Прокси [1]: ");
+        std::io::stdout().flush()?;
+        let mut reply = String::new();
+        std::io::stdin().read_line(&mut reply)?;
+        match reply.trim() {
+            "" | "1" => return Ok(Engine::Caddy),
+            "2" => return Ok(Engine::Traefik),
+            "3" => return Ok(Engine::None),
+            _ => println!("Выберите 1, 2 или 3."),
+        }
+    }
+}
+
+fn plain_choice(explicit: Option<Ipv4Addr>, interactive: bool) -> Result<Option<Ipv4Addr>> {
+    use std::io::{IsTerminal, Write};
+    let warn = "HTTP не шифрует пароль, код владельца, сеанс и данные панели. Используйте доверенную сеть или SSH-туннель.";
+    if let Some(ip) = explicit {
+        plain_address(ip)?;
+        eprintln!("{warn}");
+        return Ok(Some(ip));
+    }
+    if !interactive || !std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    let Some(ip) = crate::lan::server_address() else {
+        return Ok(None);
+    };
+    plain_address(ip)?;
+    println!("\n{warn}\nЛокальный вход по SSH сохранится.");
+    print!("Разрешить также вход в панель по HTTP на {ip} без сертификата? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut reply = String::new();
+    std::io::stdin().read_line(&mut reply)?;
+    Ok(matches!(
+        reply.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "да"
+    )
+    .then_some(ip))
+}
+
+pub async fn install(opts: Options) -> Result<()> {
+    let Options {
+        port,
+        local,
+        public_ip,
+        agent,
+        accept_acme,
+        lan_host,
+        requested,
+        proxy,
+        http_ip,
+    } = opts;
     ensure!(root(), "Для установки нужен sudo");
     ensure!(port >= 1024, "Укажите порт от 1024 до 65535");
     let mode = install_mode(requested, agent)?;
+    let executor = Path::new(crate::gateway::ROOT);
+    crate::netchange::guard(executor)?;
+    let retained = crate::uninstall::retained_lock()?;
+    let existing = Path::new("/etc/arivo/role").exists() || retained.is_some();
+    let engine = select_engine(
+        proxy,
+        requested.is_none() && !agent,
+        if existing {
+            Some(crate::gateway::engine(executor)?)
+        } else {
+            None
+        },
+    )?;
+    let plain = engine == Engine::None;
+    ensure!(
+        http_ip.is_none() || plain,
+        "Для HTTP без сертификата укажите --proxy none"
+    );
+    ensure!(
+        !plain || (lan_host.is_none() && public_ip.is_none() && !accept_acme),
+        "В режиме без прокси выберите --local или --http-ip"
+    );
+    let cleartext = if plain && !local && !agent && !existing {
+        plain_choice(http_ip, proxy.is_none() || requested.is_none())?
+    } else {
+        None
+    };
+    if existing && let Some(ip) = http_ip {
+        ensure!(
+            fs::read_to_string("/etc/arivo/panel.env")?
+                .lines()
+                .any(|l| l == format!("ARIVO_HTTP_IP={ip}")),
+            "Повторная установка не меняет адрес доступа"
+        );
+    }
     if let Some(ip) = public_ip {
         ensure!(candidate(ip), "Укажите публичный IP сервера");
     }
-    let mut lan =
-        if !local && !agent && public_ip.is_none() && crate::lan::private_address().is_some() {
-            lan_host.map(|ip| ip.to_string()).unwrap_or("auto".into())
-        } else {
-            String::new()
-        };
+    let mut lan = if !plain
+        && !local
+        && !agent
+        && public_ip.is_none()
+        && crate::lan::private_address().is_some()
+    {
+        lan_host.map(|ip| ip.to_string()).unwrap_or("auto".into())
+    } else {
+        String::new()
+    };
     ensure!(
         lan_host.is_none_or(|ip| ip.is_private() && !lan.is_empty()),
         "Для --lan-host нужны частные IPv4 хоста и сервера"
@@ -161,7 +292,7 @@ pub fn install(
             }
         }
     }
-    let mut ip = if !local && !agent && lan.is_empty() {
+    let mut ip = if !plain && !local && !agent && lan.is_empty() {
         public_ip.or_else(local_ip).filter(|ip| candidate(*ip))
     } else {
         None
@@ -221,6 +352,10 @@ pub fn install(
         .find(|p| *p != available && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok())
         .unwrap_or_default();
     ensure!(internal != 0, "Нет локального порта для SSH");
+    if let Some(ip) = cleartext {
+        TcpListener::bind((ip, available))
+            .context("Не удалось открыть выбранный IP и порт. Укажите адрес интерфейса сервера")?;
+    }
     let endpoint = std::env::var("ARIVO_SSH_HINT")
         .ok()
         .and_then(|s| ssh_endpoint(&s))
@@ -229,7 +364,7 @@ pub fn install(
                 .ok()
                 .and_then(|s| ssh_endpoint(&s))
         });
-    let status = std::process::Command::new("/bin/sh")
+    let status = tokio::process::Command::new("/bin/sh")
         .args([
             "-ec",
             concat!(
@@ -251,8 +386,14 @@ pub fn install(
         .arg(ip.map(challenge_port).unwrap_or_default().to_string())
         .arg(endpoint.map(|v| v.0.to_string()).unwrap_or_default())
         .arg(endpoint.map(|v| v.1).unwrap_or(22).to_string())
-        .status()?;
+        .arg(engine.as_str())
+        .arg(cleartext.map(|ip| ip.to_string()).unwrap_or_default())
+        .status()
+        .await?;
     ensure!(status.success(), "Не удалось завершить установку Arivo");
+    if retained.is_some() {
+        crate::uninstall::finish_reinstall().await?;
+    }
     Ok(())
 }
 pub async fn health(config: &Path) -> Result<()> {
@@ -322,6 +463,27 @@ mod tests {
         for raw in ["192.0.2.5 0", "host 22", "192.0.2.5 99999", "-p -x", ""] {
             assert!(ssh_endpoint(raw).is_none());
         }
+    }
+    #[test]
+    fn proxy_selection_is_per_installation_and_http_requires_a_concrete_ipv4() -> Result<()> {
+        assert_eq!(select_engine(None, false, None)?, Engine::Caddy);
+        assert_eq!(
+            select_engine(None, false, Some(Engine::Traefik))?,
+            Engine::Traefik
+        );
+        assert!(select_engine(Some(Engine::None), false, Some(Engine::Caddy)).is_err());
+        assert!(plain_choice(None, false)?.is_none());
+        assert!(plain_choice(Some("192.0.2.1".parse()?), false)?.is_some());
+        for bad in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "224.0.0.1",
+            "169.254.169.254",
+            "255.255.255.255",
+        ] {
+            assert!(plain_address(bad.parse()?).is_err())
+        }
+        Ok(())
     }
     #[test]
     fn local_reserved_and_documentation_ips_never_trigger_public_ca() {

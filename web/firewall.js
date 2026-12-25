@@ -33,7 +33,7 @@ function ask(plan, target, node) {
                 <b>${plan.ports.join(', ')}</b>?
               </p>
               <div class="col tight">
-                ${plan.ports.map((port) => html`<span><b>${port}</b> · ${port === 80 ? 'Проверка сертификата и переход на HTTPS' : port === 443 ? 'HTTPS для сайтов этого сервера' : 'Доступ к приложению по HTTP без шифрования'}</span>`)}
+                ${plan.ports.map((port) => html`<span><b>${port}</b> · ${port === 80 ? 'Переход на HTTPS и проверка адреса по HTTP' : port === 443 ? 'HTTPS для сайтов и проверка TLS в Traefik' : 'Доступ к приложению по HTTP без шифрования'}</span>`)}
               </div>`
           : ''
       }
@@ -100,6 +100,7 @@ export async function reviewPorts(target, node, automatic = true) {
   }
 }
 export async function checkPublication(app, node) {
+  if (app?.direct_public && app.method !== 'systemd') return;
   if (app?.runtime?.running && (app.publish || app.domains?.some((d) => !d.endsWith('.test'))))
     await reviewPorts(app.id, node);
 }

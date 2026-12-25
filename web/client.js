@@ -3,11 +3,14 @@ import { checkBuild } from './reload.js';
 // Neither alone grants access, including on another port of the same host.
 const sessionKey = 'arivo-session';
 let token = '';
+let scope = '';
+const validScope = (value) => typeof value === 'string' && /^arivo_[0-9a-f]{24}$/.test(value);
 let initialNode = 'local';
 try {
   const saved = JSON.parse(sessionStorage.getItem(sessionKey));
   if (typeof saved?.tab === 'string' && saved.tab.length === 43) {
     token = saved.tab;
+    if (validScope(saved.scope)) scope = saved.scope;
     if (typeof saved.node === 'string') initialNode = saved.node;
   }
 } catch {
@@ -29,14 +32,18 @@ export const state = {
 };
 export function rememberNode() {
   try {
-    if (token) sessionStorage.setItem(sessionKey, JSON.stringify({ tab: token, node: state.node }));
+    if (token)
+      sessionStorage.setItem(sessionKey, JSON.stringify({ tab: token, scope, node: state.node }));
     else sessionStorage.removeItem(sessionKey);
   } catch {
     /* In-memory mode. */
   }
 }
 export function setSession(data) {
-  if (data.token) token = data.token;
+  if (data.token) {
+    token = data.token;
+    scope = validScope(data.scope) ? data.scope : '';
+  }
   state.owner = data.owner;
   rememberNode();
 }
@@ -45,6 +52,7 @@ export function signedIn() {
 }
 export function clearSession(notify = true) {
   token = '';
+  scope = '';
   state.owner = '';
   state.nodes = [];
   state.snapshot = null;
@@ -53,10 +61,14 @@ export function clearSession(notify = true) {
   rememberNode();
   if (notify) window.dispatchEvent(new Event('signed-out'));
 }
+function apiPath(path) {
+  return '/api/v1/' + (scope ? 'tab/' + scope + '/' : '') + path;
+}
 function headers() {
   return {
     'X-Arivo': '1',
     'X-Arivo-Browser': '1',
+    'X-Arivo-Scoped': '1',
     ...(token ? { Authorization: 'Bearer ' + token } : {}),
   };
 }
@@ -69,7 +81,7 @@ async function check(res, sentWith) {
 }
 export async function request(path, data = {}, signal) {
   const sentWith = token;
-  const res = await fetch('/api/v1/' + path, {
+  const res = await fetch(apiPath(path), {
     method: 'POST',
     headers: { ...headers(), 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
@@ -82,8 +94,22 @@ export async function request(path, data = {}, signal) {
 export const panel = (name, payload = {}, signal) => request('panel/' + name, payload, signal);
 export const call = (name, payload = {}, signal, node = state.node) =>
   request('nodes/' + encodeURIComponent(node) + '/' + name, payload, signal);
+// getRandomValues is also available on the explicitly enabled HTTP/IP origin.
+export function requestId() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 15) | 64;
+  b[8] = (b[8] & 63) | 128;
+  const hex = Array.from(b, (v) => v.toString(16).padStart(2, '0')).join('');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join('-');
+}
 export const mutate = (name, data = {}, node = state.node) =>
-  call(name, { ...data, request_id: crypto.randomUUID() }, undefined, node);
+  call(name, { ...data, request_id: requestId() }, undefined, node);
 export const auth = (name, payload = {}) => request('auth/' + name, payload);
 export function stream(resource, receive, disconnected, node = state.node) {
   const abort = new AbortController();
@@ -92,7 +118,7 @@ export function stream(resource, receive, disconnected, node = state.node) {
   async function follow() {
     try {
       const sentWith = token;
-      const res = await fetch('/api/v1/nodes/' + encodeURIComponent(node) + '/' + resource, {
+      const res = await fetch(apiPath('nodes/' + encodeURIComponent(node) + '/' + resource), {
         headers: headers(),
         signal,
         credentials: 'same-origin',

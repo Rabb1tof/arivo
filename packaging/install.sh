@@ -20,6 +20,9 @@ dependencies=${9:-}
 challenge_port=${10:-0}
 ssh_host=${11:-}
 ssh_port=${12:-22}
+proxy=${13:-caddy}
+http_ip=${14:-}
+case "$proxy" in caddy|traefik|none) ;; *) exit 2;; esac
 arivo_new_acme=''
 arivo_new_https=''
 arivo_open_https=''
@@ -240,11 +243,17 @@ UNIT
 fi
 chmod 0644 "$system_units/arivo-broker.socket" "$system_units/arivo-broker@.service" "$system_units/$service.service"
 config=/etc/arivo/$role.env
+gateway=/var/lib/arivo-executor/gateway
+if [ ! -e "$gateway" ];then
+    printf '%s\n' "$proxy" > "$gateway"
+fi
 if [ ! -f "$config" ]; then
     if [ "$role" = panel ]; then
         printf 'ARIVO_LISTEN=127.0.0.1:%s\n' "$port" > "$config"
         if [ -n "$lan_host" ]; then
             printf 'ARIVO_LAN=%s\n' "$lan_host" >> "$config"
+        elif [ -n "$http_ip" ] && [ "$proxy" = none ];then
+            printf 'ARIVO_HTTP_IP=%s\n' "$http_ip" >> "$config"
         fi
     else
         touch "$config"
@@ -348,6 +357,11 @@ if [ "$mode" = native ] && [ "$old_mode" = docker ]; then
 fi
 printf '%s\n' "$mode" >/etc/arivo/panel-mode
 printf '\nArivo установлена\n'
+case "$proxy" in
+    none) echo 'Без прокси. Порт приложения доступен на localhost сервера. Прямой доступ по IP включается отдельно.' ;;
+    caddy) echo 'Прокси сайтов · Caddy, запуск по требованию.' ;;
+    traefik) echo 'Прокси сайтов · Traefik, запуск по требованию.' ;;
+esac
 if [ "$mode" = docker ]; then
     printf 'Панель в Docker · контейнер arivo-panel. Исполнитель работает на сервере.\n\n'
 else
@@ -365,6 +379,28 @@ else
         printf 'Панель работает на сервере. Публичный HTTPS не включён. Повторить без удаления: sudo arivo install --public-ip %s\n' "$address"
     fi
     printf 'На самом сервере      http://localhost:%s\n' "$port"
+    if grep -q '^ARIVO_HTTP_IP=' "$config"; then
+        plain=$(sed -n 's/^ARIVO_HTTP_IP=//p' "$config")
+        printf 'Вход по IP           http://%s:%s\n' "$plain" "$port"
+        echo 'Внимание! HTTP не шифрует пароль и сеанс. В открытой сети войдите через SSH.'
+        if [ -n "$http_ip" ] && command -v ufw >/dev/null 2>&1; then
+            address=$plain
+            arivo_ufw_status=$(LC_ALL=C ufw status verbose 2>/dev/null || true)
+            if printf '%s\n' "$arivo_ufw_status" | grep -q '^Status: active$' &&
+                ! printf '%s\n' "$arivo_ufw_status" | grep -q '^Default: allow (incoming)' &&
+                [ "$(arivo_ufw_needed "$port")" = missing ]; then
+                reply=''
+                if [ -t 0 ];then
+                    printf 'Разрешить в UFW вход по незашифрованному HTTP на %s TCP %s с любого адреса? [y/N] ' "$address" "$port"
+                    IFS= read -r reply || reply=''
+                fi
+                case "$reply" in
+                    y|Y|yes|YES|Да|да) arivo_ufw_add http "$port" || echo 'Проверьте правила UFW' >&2;;
+                    *) echo 'UFW оставлен без изменений. Для доступа используйте SSH.';;
+                esac
+            fi
+        fi
+    fi
     if grep -q '^ARIVO_LAN=' "$config"; then
         curl -qfsS --noproxy '*' --max-time 4 "http://127.0.0.1:$port/lan.txt" || printf 'Проверьте доступ командой sudo arivo lan --status\n'
     fi

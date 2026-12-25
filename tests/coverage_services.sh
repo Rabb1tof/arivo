@@ -9,8 +9,13 @@ sudo chown "$(id -u):$(id -g)" "$cli"
 chmod 1733 "$cli"
 trap 'sudo rm -rf -- "$cli"' EXIT
 export ARIVO_CLI_PROFILE="$cli/cli-%m-%p.profraw"
-app=$(realpath "$1")
 dest=$(realpath "$2")
+# Keep all LLVM counters and use the original ELF for the source map. The
+# unstripped debug symbol table alone exceeds the normal installer budget.
+app="$dest/coverage-app"
+strip --strip-unneeded -o "$app" "$(realpath "$1")"
+test "$(stat -c %s "$app")" -le 67108864
+chmod 0755 "$app"
 for unit in arivo-broker@.service arivo.service; do
     dropin="/run/systemd/system/$unit.d"
     sudo install -d "$dropin"
@@ -18,6 +23,10 @@ for unit in arivo-broker@.service arivo.service; do
         sudo tee "$dropin/coverage.conf" >/dev/null
 done
 ARIVO_INSTALLED_UI=yes bash tests/ci_install.sh "$app"
+[[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
+for mode in none caddy traefik; do
+    bash tests/ci_proxy.sh "$app" "$mode"
+done
 [[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
 mkdir -p "$dest/services"
 sudo find "$cli" -maxdepth 1 -type f -name '*.profraw' -size +0 -print0 |

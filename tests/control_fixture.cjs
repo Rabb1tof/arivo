@@ -511,6 +511,7 @@ async function fixture(page) {
       ],
     }),
     'security-summary': () => ({ accepted: 2, denied: 1 }),
+    proxy: () => ({ engine: 'caddy', running: true, sites: [], routes: [], conflicts: [] }),
     usage: () => ({ broker: true }),
     history: () => [{ ts: ts - 60, step: 60, cpu: 6, ram: 512, rd: 100, wr: 125 }],
     events: () => [],

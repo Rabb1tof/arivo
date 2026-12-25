@@ -1,0 +1,580 @@
+//! Network changes are tentative until a fresh request confirms connectivity.
+//! The rollback runs on this host even if the browser, agent or SSH session dies.
+use crate::{
+    broker::{output, program},
+    util::{text, write_atomic},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+pub(crate) const STATE: &str = "pending-network";
+pub(crate) const EXPECTED: [&str; 2] = ["ufw-v4.next", "ufw-v6.next"];
+const LAST: &str = "network-outcome.json";
+const RECOVERY: &str = "systemd/system/arivo-network-recover.service";
+const TIMEOUT: i64 = 150;
+const AUDIT: &str = "network-rollbacks";
+const BATCH: usize = 32;
+
+// Only these fixed paths are reachable from the broker and recovery CLI.
+struct System<'a> {
+    etc: &'a str,
+    systemctl: &'a str,
+    systemd_run: &'a str,
+    ufw: &'a str,
+}
+
+const SYSTEM: System<'static> = System {
+    etc: "/etc",
+    systemctl: "/usr/bin/systemctl",
+    systemd_run: "/usr/bin/systemd-run",
+    ufw: "/usr/sbin/ufw",
+};
+
+// Other threads can fork while this file is locked. Close-on-exec does not
+// release an inherited descriptor immediately, so explicitly unlock first.
+struct NetworkLock(fs::File);
+impl Drop for NetworkLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+const UNIT: &str = "[Unit]
+Description=Arivo network rollback on startup
+ConditionPathExists=/var/lib/arivo-executor/pending-network/state.json
+After=local-fs.target ufw.service
+Before=arivo.service arivo-agent.service
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=180
+Restart=on-failure
+RestartSec=10s
+ExecStart=/usr/local/bin/arivo network-recover --boot
+[Install]
+WantedBy=multi-user.target
+";
+
+pub(crate) fn guard(root: &Path) -> Result<()> {
+    ensure!(
+        !root.join(STATE).try_exists()?,
+        "Подтвердите или отмените изменение сети перед следующей операцией"
+    );
+    Ok(())
+}
+
+pub fn pending(root: &Path) -> Result<Value> {
+    let dir = root.join(STATE);
+    if !dir.try_exists()? {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&crate::runtime::read_limited(
+        &dir.join("state.json"),
+        65536,
+    )?)?)
+}
+
+pub(crate) fn check_deadline(root: &Path) -> Result<()> {
+    ensure!(
+        pending(root)?["deadline"]
+            .as_i64()
+            .is_some_and(|t| t > crate::now()),
+        "Время подтверждения истекло. Дождитесь автоматического отката"
+    );
+    Ok(())
+}
+
+pub fn outcome(root: &Path) -> Value {
+    let Ok(data) = crate::runtime::read_limited(&root.join(LAST), 8192) else {
+        return Value::Null;
+    };
+    let Ok(mut event) = serde_json::from_slice::<Value>(&data) else {
+        return Value::Null;
+    };
+    if let Some(fields) = event.as_object_mut() {
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "id" | "ok" | "kind" | "confirmed" | "time" | "summary"
+            )
+        });
+        event
+    } else {
+        Value::Null
+    }
+}
+
+// Private broker outbox. Only these fields travel to the local SQLite
+// writer, never an old request body, the confirmation ticket or raw rules.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rollback {
+    pub id: String,
+    pub time: i64,
+    pub summary: String,
+}
+
+fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
+    let dir = root.join(AUDIT);
+    let valid = |id: &str| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit());
+    if !dir.try_exists()? {
+        return Ok(json!([]));
+    }
+    if !ack.is_null() {
+        let ids: Vec<String> = serde_json::from_value(ack)?;
+        ensure!(
+            ids.len() <= BATCH && ids.iter().all(|id| valid(id)),
+            "Неверное подтверждение аудита"
+        );
+        for id in ids {
+            match fs::remove_file(dir.join(id)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => (),
+            }
+        }
+        fs::File::open(dir)?.sync_all()?;
+        return Ok(Value::Null);
+    }
+    let mut batch = Vec::new();
+    for file in fs::read_dir(&dir)? {
+        let file = file?;
+        let name = file.file_name();
+        let Some(id) = name.to_str().filter(|name| valid(name)) else {
+            continue;
+        };
+        let row: Rollback =
+            serde_json::from_slice(&crate::runtime::read_limited(&file.path(), 8192)?)?;
+        ensure!(row.id == id, "Неверная запись отката сети");
+        batch.push(row);
+        if batch.len() == BATCH {
+            break;
+        }
+    }
+    batch.sort_by_key(|row| row.time);
+    Ok(serde_json::to_value(batch)?)
+}
+
+fn timer(id: &str) -> String {
+    format!(
+        "arivo-network-{}",
+        crate::util::digest(id).get(..16).unwrap()
+    )
+}
+
+async fn install_recovery(sys: &System<'_>) -> Result<()> {
+    let path = Path::new(sys.etc).join(RECOVERY);
+    if path.exists() {
+        ensure!(
+            fs::read_to_string(&path)?
+                .starts_with("[Unit]\nDescription=Arivo network rollback on startup\n"),
+            "Найдена чужая служба восстановления сети"
+        );
+    }
+    if fs::read_to_string(&path).ok().as_deref() != Some(UNIT) {
+        write_atomic(&path, UNIT, 0o644)?;
+        output(program(sys.systemctl).arg("daemon-reload"), 25, 4096).await?;
+    }
+    output(
+        program(sys.systemctl).args(["enable", "arivo-network-recover.service"]),
+        25,
+        4096,
+    )
+    .await?;
+    Ok(())
+}
+
+fn receipt_paths(config: &Path) -> Result<Vec<PathBuf>> {
+    if !config.exists() {
+        return Ok(vec![]);
+    }
+    let mut list = Vec::new();
+    for entry in fs::read_dir(config)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("ufw-") && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            ensure!(entry.file_type()?.is_file(), "Некорректная запись UFW");
+            list.push(entry.path());
+        }
+    }
+    Ok(list)
+}
+
+// IPv6 and per-route receipts are optional. Record exactly what existed so
+// a missing file cannot be mistaken for an intentionally absent one.
+fn firewall_stamp(dir: &Path) -> Result<String> {
+    let mut entries = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Неверное имя файла UFW"))?;
+        let limit = if matches!(name.as_str(), "user.rules" | "user6.rules") {
+            16 * 1024 * 1024
+        } else {
+            8192
+        };
+        let bytes = crate::runtime::read_limited(&item.path(), limit)?;
+        entries.push((
+            name,
+            item.metadata()?.mode() & 0o777,
+            crate::util::digest(bytes),
+        ));
+    }
+    entries.sort_unstable();
+    Ok(crate::util::digest(serde_json::to_vec(&entries)?))
+}
+
+fn snapshot_firewall(base: &Path, backup: &Path) -> Result<()> {
+    let cfg = base.join("arivo");
+    let dst = backup.join("ufw");
+    fs::create_dir(&dst)?;
+    for v in ["user.rules", "user6.rules"] {
+        let file = base.join("ufw").join(v);
+        if file.try_exists()? {
+            let meta = fs::symlink_metadata(&file)?;
+            ensure!(meta.is_file(), "Проверьте системные файлы UFW");
+            write_atomic(
+                &dst.join(v),
+                crate::runtime::read_limited(&file, 16 * 1024 * 1024)?,
+                meta.mode() & 0o777,
+            )?;
+        }
+    }
+    ensure!(dst.join("user.rules").is_file(), "UFW не настроен");
+    for file in receipt_paths(&cfg)? {
+        write_atomic(
+            &dst.join(file.file_name().unwrap()),
+            crate::runtime::read_limited(&file, 8192)?,
+            0o600,
+        )?;
+    }
+    write_atomic(&backup.join("ufw.sha256"), firewall_stamp(&dst)?, 0o600)
+}
+fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
+    let src = backup.join("ufw");
+    let expected = crate::runtime::read_limited(&backup.join("ufw.sha256"), 64)
+        .context("Нет контрольной суммы UFW. Текущие правила сохранены")?;
+    ensure!(
+        src.join("user.rules").is_file() && firewall_stamp(&src)?.as_bytes() == expected,
+        "Резервная копия UFW отсутствует или повреждена. Текущие правила сохранены"
+    );
+    let read = |path: &Path| -> Result<String> {
+        Ok(String::from_utf8(crate::runtime::read_limited(
+            path,
+            16 * 1024 * 1024,
+        )?)?)
+    };
+    let mut changes = Vec::new();
+    for (family, name) in ["user.rules", "user6.rules"].into_iter().enumerate() {
+        let goal = backup.join(EXPECTED[family]);
+        if !goal.try_exists()? {
+            continue;
+        }
+        let file = base.join("ufw").join(name);
+        let original = src.join(name);
+        let live = read(&file)?;
+        let restored =
+            crate::ports::rollback_rules(&read(&original)?, &read(&goal)?, &live, family)?;
+        changes.push((file, live, restored, fs::metadata(original)?.mode() & 0o777));
+    }
+    // A revalidation error before the first invocation has nothing to undo.
+    if changes.is_empty() {
+        ensure!(
+            !backup.join("ufw-ready").try_exists()?,
+            "Не найдены сохранённые изменения UFW"
+        );
+        return Ok(false);
+    }
+    let cfg = base.join("arivo");
+    let receipt = backup.join("removed-receipt");
+    let removed = if receipt.try_exists()? {
+        let name = String::from_utf8(crate::runtime::read_limited(&receipt, 256)?)?;
+        let source = receipt_paths(&src)?
+            .into_iter()
+            .find(|f| f.file_name().and_then(|n| n.to_str()) == Some(&name))
+            .context("Не найдена отметка UFW")?;
+        ensure!(cfg.is_dir(), "Не найден каталог отметок UFW");
+        Some((cfg.join(name), crate::runtime::read_limited(&source, 8192)?))
+    } else {
+        None
+    };
+    for (path, observed, data, mode) in changes {
+        ensure!(
+            read(&path)? == observed,
+            "Во время отката изменились правила UFW"
+        );
+        if observed != data {
+            write_atomic(&path, data, mode)?;
+        }
+    }
+    if let Some((path, data)) = removed
+        && !path.try_exists()?
+    {
+        write_atomic(&path, data, 0o600)?;
+    }
+    Ok(true)
+}
+
+/// The caller holds the deployment lock from preview revalidation through
+/// application. No network state is changed before the recovery job is armed.
+pub async fn begin(root: &Path, kind: &str, summary: &str) -> Result<Value> {
+    prepare(root, kind, summary, &SYSTEM).await
+}
+
+async fn prepare(root: &Path, kind: &str, summary: &str, sys: &System<'_>) -> Result<Value> {
+    guard(root)?;
+    ensure!(
+        matches!(kind, "ports" | "proxy"),
+        "Неизвестный тип изменений сети"
+    );
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let scratch = tempfile::Builder::new()
+        .prefix("prepare-network-")
+        .tempdir_in(root)?;
+    fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700))?;
+    if kind == "proxy" {
+        crate::gateway::snapshot(root, scratch.path())?;
+    } else {
+        snapshot_firewall(Path::new(sys.etc), scratch.path())?;
+    }
+    install_recovery(sys).await?;
+    let state = json!({"kind":kind,"ticket":id,"deadline":crate::now()+TIMEOUT,"summary":summary.chars().take(640).collect::<String>()});
+    write_atomic(
+        &scratch.path().join("state.json"),
+        serde_json::to_vec(&state)?,
+        0o600,
+    )?;
+    output(
+        program(sys.systemd_run).args([
+            "--quiet",
+            "--collect",
+            &format!("--on-active={TIMEOUT}s"),
+            "--timer-property=AccuracySec=1s",
+            "--property=Restart=on-failure",
+            "--property=RestartSec=10s",
+            "--unit",
+            &timer(&id),
+            "/usr/local/bin/arivo",
+            "network-recover",
+            "--ticket",
+            &id,
+        ]),
+        15,
+        8192,
+    )
+    .await
+    .context("Не удалось запланировать автоматический откат. Сеть не изменена")?;
+    fs::rename(scratch.path(), root.join(STATE))?;
+    fs::File::open(root)?.sync_all()?;
+    Ok(state)
+}
+
+fn clear(root: &Path, record: &Value) -> Result<()> {
+    write_atomic(&root.join(LAST), serde_json::to_vec(record)?, 0o600)?;
+    let dir = root.join(STATE);
+    let expired = root.join(format!("network-expired-{}", uuid::Uuid::new_v4().simple()));
+    fs::rename(&dir, &expired)?;
+    fs::File::open(root)?.sync_all()?;
+    // Only the private transaction directory created above is removed.
+    if fs::remove_dir_all(expired).is_err() {
+        eprintln!("Arivo: проверьте оставшуюся копию настроек сети");
+    }
+    Ok(())
+}
+
+async fn finish_locked(
+    root: &Path,
+    state: &Value,
+    confirm: bool,
+    reason: &str,
+    sys: &System<'_>,
+) -> Result<Value> {
+    let kind = text(state, "kind")?;
+    if confirm {
+        check_deadline(root)?;
+        if kind == "proxy" {
+            crate::gateway::confirm(root).await?;
+        } else {
+            crate::ports::verify_trial(Path::new(sys.etc), sys.ufw, &root.join(STATE)).await?;
+            check_deadline(root)?;
+        }
+    } else {
+        match kind {
+            "proxy" => crate::gateway::restore(root, &root.join(STATE)).await?,
+            "ports" if restore_firewall(Path::new(sys.etc), &root.join(STATE))? => {
+                output(program(sys.ufw).arg("reload"), 45, 4096)
+                    .await
+                    .context("Не удалось восстановить UFW. Проверьте службу")?;
+                let result = output(
+                    program(sys.ufw)
+                        .env("LC_ALL", "C")
+                        .args(["status", "verbose"]),
+                    10,
+                    1024 * 1024,
+                )
+                .await?;
+                ensure!(
+                    result.starts_with(b"Status: active"),
+                    "После восстановления правил UFW недоступен. Проверьте статус службы"
+                );
+            }
+            "ports" => (),
+            _ => bail!("Неизвестная операция в журнале сети"),
+        }
+    }
+    let summary = format!("{} · {}", reason, text(state, "summary")?);
+    let time = crate::now();
+    let id = crate::util::digest(text(state, "ticket")?)[..32].to_owned();
+    if !confirm {
+        let dir = root.join(AUDIT);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let row = Rollback {
+            id: id.clone(),
+            time,
+            summary: summary.chars().take(640).collect(),
+        };
+        write_atomic(&dir.join(&id), serde_json::to_vec(&row)?, 0o600)?;
+    }
+    let event =
+        json!({"ok":true,"id":id,"kind":kind,"confirmed":confirm,"time":time,"summary":summary});
+    clear(root, &event)?;
+    if let Some(ticket) = state["ticket"].as_str() {
+        // A confirmed change must not leave a timer behind after uninstall.
+        let name = format!("{}.timer", timer(ticket));
+        let _ = output(
+            program(sys.systemctl).args(["stop", "--no-block", &name]),
+            5,
+            4096,
+        )
+        .await;
+    }
+    if !confirm {
+        eprintln!("Arivo: {summary}");
+    }
+    Ok(event)
+}
+
+pub async fn recover(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()> {
+    ensure!(crate::install::root(), "Восстановление сети требует root");
+    recover_pending(root, ticket, boot, &SYSTEM).await
+}
+
+async fn recover_pending(
+    root: &Path,
+    ticket: Option<&str>,
+    boot: bool,
+    sys: &System<'_>,
+) -> Result<()> {
+    let fp = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join("deployment.lock"))?;
+    fp.lock()?;
+    let _lock = NetworkLock(fp);
+    let state = pending(root)?;
+    if state.is_null() || (!boot && ticket != state["ticket"].as_str()) {
+        return Ok(());
+    }
+    finish_locked(
+        root,
+        &state,
+        false,
+        if boot {
+            "Откат после перезагрузки"
+        } else {
+            "Истекло время подтверждения. Сеть восстановлена"
+        },
+        sys,
+    )
+    .await?;
+    Ok(())
+}
+pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
+    operation(root, op, data, &SYSTEM).await
+}
+
+async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Result<Value> {
+    if op == "network-rollback-log" {
+        return rollback_log(root, data);
+    }
+    let ports = matches!(
+        op,
+        "ports" | "ports-apply" | "ports-preview" | "ports-cancel" | "ports-confirm"
+    );
+    let write = !matches!(op, "proxy" | "proxy-ca" | "ports" | "route-check");
+    let _lock = if write {
+        Some(NetworkLock(crate::runtime::lock_raw(root)?))
+    } else {
+        None
+    };
+    if matches!(
+        op,
+        "ports-confirm" | "ports-cancel" | "proxy-confirm" | "proxy-cancel"
+    ) {
+        let current = pending(root)?;
+        ensure!(
+            !current.is_null()
+                && text(&data, "ticket")? == current["ticket"]
+                && current["kind"] == if ports { "ports" } else { "proxy" },
+            "Задание изменилось или уже завершено. Обновите страницу"
+        );
+        let commit = op.ends_with("-confirm");
+        return finish_locked(
+            root,
+            &current,
+            commit,
+            if commit {
+                "Изменения подтверждены"
+            } else {
+                "Владелец отменил изменения"
+            },
+            sys,
+        )
+        .await;
+    }
+    if write {
+        guard(root)?;
+    }
+    let result = if ports {
+        crate::ports::dispatch(root, op, data).await
+    } else {
+        crate::gateway::dispatch(root, op, data).await
+    };
+    match result {
+        Err(err) if matches!(op, "ports-apply" | "proxy-apply") => {
+            let current = pending(root)?;
+            if !current.is_null() {
+                finish_locked(
+                    root,
+                    &current,
+                    false,
+                    "Не удалось применить настройки. Выполнен откат",
+                    sys,
+                )
+                .await
+                .context(
+                    "Ошибка восстановления. Проверьте arivo-network-recover и журнал сервера",
+                )?;
+                bail!("{err}. Прежние настройки восстановлены");
+            }
+            Err(err)
+        }
+        Ok(mut v) if matches!(op, "proxy" | "ports") => {
+            v["outcome"] = outcome(root);
+            Ok(v)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/cases/netchange.rs"]
+mod tests;

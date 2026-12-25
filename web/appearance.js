@@ -1,6 +1,7 @@
 import {
   $,
   html,
+  help,
   paint,
   icon,
   segmented,
@@ -265,12 +266,15 @@ on('choose-image', () => {
             </button>`,
         )}
       </div>
-      <label class="field"
-        >Своё изображение<input
-          type="file"
-          accept="image/png,image/webp,image/jpeg"
-          data-change="upload"
-      /></label>
+      <div class="field-help">
+        <label class="field"
+          ><span>Своё изображение</span
+          ><input
+            type="file"
+            accept="image/png,image/webp,image/jpeg"
+            data-change="upload" /></label
+        >${help('Изображение хранится только в этом браузере. Выберите PNG, WebP или JPEG до 5 МиБ.', 'Требования к изображению')}
+      </div>
       <div class="row wrap">
         ${segmented(
           'Размещение',
@@ -282,7 +286,6 @@ on('choose-image', () => {
           fit,
         )}${image === 'custom' ? html`<button class="btn" data-action="use-current">Применить</button>` : ''}
       </div>
-      <small>Своё изображение хранится в этом браузере. До 5 МиБ.</small>
     </div>`,
   );
   $('#modal').classList.add('landDialog');

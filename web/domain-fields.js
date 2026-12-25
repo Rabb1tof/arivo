@@ -1,4 +1,14 @@
-import { html, field, onChange, on, paint, button, iconButton, toggle } from './components.js';
+import {
+  html,
+  help,
+  field,
+  onChange,
+  on,
+  paint,
+  button,
+  iconButton,
+  toggle,
+} from './components.js';
 import { state } from './client.js';
 import { nameLimit, parseNames } from './catalog.js';
 // Both the deploy form and the route dialog keep the first name as the
@@ -30,11 +40,9 @@ export function domainEditor(name, names, redirect = false, external = false) {
           ? html`<small>Для перенаправления обновите агент до версии 0.1.5 или новее.</small>`
           : external
             ? html`<small>Перенаправление настраивается во внешнем прокси.</small>`
-            : html`${toggle('redirect_aliases', 'Перенаправлять на основной домен', redirect)}
-                <small
-                  >Без перенаправления каждый адрес открывается отдельно. При перенаправлении
-                  сохраняются путь и параметры ссылки.</small
-                >`
+            : html`<div class="row">
+                ${toggle('redirect_aliases', 'Перенаправлять на основной домен', redirect)}${help('Без перенаправления каждый адрес открывается отдельно. При перенаправлении сохраняются путь и параметры ссылки.', 'Как работает перенаправление')}
+              </div>`
       }
     </div>
   </div>`;

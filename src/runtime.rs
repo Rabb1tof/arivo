@@ -32,6 +32,11 @@ pub fn control_dir(root: &Path, item: &Deployment) -> PathBuf {
     state_dir(root, &item.config.id()).join(&item.runtime.release)
 }
 pub(crate) fn lock(root: &Path) -> Result<fs::File> {
+    let fp = lock_raw(root)?;
+    crate::netchange::guard(root)?;
+    Ok(fp)
+}
+pub(crate) fn lock_raw(root: &Path) -> Result<fs::File> {
     let fp = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -81,6 +86,94 @@ pub fn active(root: &Path, id: &str) -> Result<Deployment> {
     )?;
     ensure!(item.config.id() == id, "Неверная цель");
     Ok(item)
+}
+/// Manifests reserve the port while an instance is stopped, even if a controller
+/// has not yet synced its copy of the deployment. Never return credentials.
+pub(crate) struct Reservation {
+    pub owner: String,
+    pub host: u16,
+    pub published: u16,
+    pub running: bool,
+    pub direct_public: bool,
+    pub method: Method,
+}
+pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
+    // Do not materialize environment variables, build scripts or route lists
+    // while determining the owner. Parse only the fields needed for sockets.
+    #[derive(serde::Deserialize)]
+    struct App {
+        project: String,
+        instance: String,
+        method: Method,
+        #[serde(default)]
+        port: u16,
+        #[serde(default)]
+        bind: u16,
+        #[serde(default)]
+        publish: u16,
+        #[serde(default)]
+        direct: bool,
+        #[serde(default)]
+        direct_public: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Status {
+        running: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        config: App,
+        runtime: Status,
+    }
+    let path = root.join("instances");
+    let mut list = Vec::new();
+    if path.exists() {
+        for dir in fs::read_dir(path)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            let path = dir.path().join("active.json");
+            if path.try_exists()? {
+                let d: Manifest = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
+                let cfg = d.config;
+                let owner = format!("{}:{}", cfg.project, cfg.instance);
+                ensure!(
+                    dir.file_name() == workload_id(&owner).as_str(),
+                    "Неверная запись инстанса"
+                );
+                list.push(Reservation {
+                    owner,
+                    method: cfg.method,
+                    host: cfg.method.host_port(cfg.port, cfg.bind, cfg.direct),
+                    published: cfg.publish,
+                    running: d.runtime.running,
+                    direct_public: cfg.direct_public,
+                });
+            }
+        }
+    }
+    Ok(list)
+}
+
+pub fn configure_access(root: &Path, cfg: &mut Config) -> Result<()> {
+    cfg.direct = crate::gateway::engine(root)? == crate::gateway::Engine::None;
+    if cfg.direct {
+        ensure!(
+            cfg.domains.is_empty() && cfg.paths.is_empty(),
+            "Для доменов и маршрутов по пути выберите Caddy или Traefik в «Сеть → Прокси»"
+        );
+        ensure!(
+            cfg.publish == 0 || cfg.direct_public,
+            "Подтвердите прямой доступ по IP без защиты прокси"
+        );
+    } else {
+        ensure!(
+            !cfg.direct_public,
+            "Режим прокси изменён. Проверьте параметры публикации"
+        );
+    }
+    cfg.validate()
 }
 pub(crate) fn save(root: &Path, item: &Deployment) -> Result<()> {
     let data = serde_json::to_vec(item)?;
@@ -510,7 +603,18 @@ fn check_unit(path: &Path) -> Result<()> {
 }
 fn systemd_environment(c: &Config) -> String {
     let mut vars = c.env.clone();
-    if c.port != 0 {
+    if c.direct && c.port != 0 {
+        vars.insert(
+            "HOST".into(),
+            if c.direct_public {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            }
+            .into(),
+        );
+        vars.insert("PORT".into(), c.port.to_string());
+    } else if c.port != 0 {
         vars.entry("PORT".into())
             .or_insert_with(|| c.port.to_string());
     }
@@ -533,8 +637,13 @@ async fn native_start(root: &Path, item: &mut Deployment) -> Result<()> {
     check_unit(&path)?;
     let c = &item.config;
     if c.port != 0 {
-        std::net::TcpListener::bind(("127.0.0.1", c.port))
-            .context("Локальный порт уже занят. Измените порт приложения")?;
+        let host = if c.direct_public {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        std::net::TcpListener::bind((host, c.port))
+            .with_context(|| format!("Порт {} уже занят. Измените порт приложения", c.port))?;
     }
     let cwd = working_dir(item)?;
     let account = c.runtime();
@@ -673,6 +782,32 @@ pub async fn verify_running(item: &Deployment) -> Result<()> {
         }
         ensure!(ready, "Приложение не прошло проверку HTTP");
     }
+    if item.config.direct && item.config.method == Method::Systemd && item.config.port > 0 {
+        let port = item.config.port;
+        let raw = output(
+            program("/usr/bin/ss").args(["-H", "-ltn", "sport", "=", &format!(":{port}")]),
+            6,
+            65536,
+        )
+        .await?;
+        let listeners: Vec<_> = std::str::from_utf8(&raw)?
+            .lines()
+            .filter_map(|row| row.split_ascii_whitespace().nth(3))
+            .collect();
+        if item.config.direct_public {
+            ensure!(
+                listeners.contains(&format!("0.0.0.0:{port}").as_str()),
+                "Служба не открыла порт {port} на IP сервера. Проверьте поддержку HOST и PORT"
+            );
+        } else {
+            ensure!(
+                listeners
+                    .iter()
+                    .all(|addr| addr.starts_with("127.0.0.1:") || addr.starts_with("[::1]:")),
+                "Служба пытается открыть {port} вне localhost. Проверьте HOST и параметры запуска"
+            );
+        }
+    }
     Ok(())
 }
 async fn switch(
@@ -708,6 +843,12 @@ async fn switch(
         }
         return Err(e);
     }
+    if previous
+        .as_ref()
+        .is_some_and(|old| old.config.direct_public && old.config.publish != item.config.publish)
+    {
+        crate::routes::firewall::after_direct_change(root).await;
+    }
     Ok(item)
 }
 
@@ -727,13 +868,13 @@ pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
 
 pub async fn deploy(
     root: &Path,
-    cfg: Config,
+    mut cfg: Config,
     preview: Option<&str>,
     check: Option<&str>,
     create: Option<&str>,
 ) -> Result<Value> {
     let _lock = lock(root)?;
-    cfg.validate()?;
+    configure_access(root, &mut cfg)?;
     let old = if state_dir(root, &cfg.id()).join("active.json").is_file() {
         Some(active(root, &cfg.id())?)
     } else {
@@ -804,8 +945,12 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
             item.config.domains.clear();
             item.config.redirect_aliases = false;
             item.config.publish = 0;
+            item.config.direct_public = false;
             crate::routes::update(root, &item).await?;
             fs::remove_file(state_dir(root, id).join("active.json"))?;
+            if item.config.direct {
+                crate::routes::firewall::after_direct_change(root).await;
+            }
             return Ok(json!({"ok":true}));
         }
         Change::Start | Change::Restart => {
@@ -865,7 +1010,9 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
             } else {
                 item.config.publish
             };
-            rollback.config.validate()?;
+            rollback.config.direct_public =
+                item.config.direct_public && rollback.config.publish != 0;
+            configure_access(root, &mut rollback.config)?;
             rollback.runtime.previous = Some(item.runtime.release.clone());
             return Ok(json!(switch(root, rollback, Some(item)).await?));
         }
@@ -881,6 +1028,7 @@ pub async fn bind_addresses(
     domains: Vec<String>,
     publish: u16,
     redirect_aliases: bool,
+    direct_public: bool,
 ) -> Result<Value> {
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
@@ -888,8 +1036,26 @@ pub async fn bind_addresses(
     item.config.domains = domains;
     item.config.redirect_aliases = redirect_aliases;
     item.config.publish = publish;
-    item.config.validate()?;
+    item.config.direct_public = direct_public;
+    configure_access(root, &mut item.config)?;
+    if previous.config.direct && !item.config.direct && item.config.method != Method::Systemd {
+        // The existing container still owns its explicit loopback port.
+        item.config.bind = previous.config.host_port();
+        item.config.validate()?;
+    }
     crate::routes::check_addresses(root, &item.config)?;
+    if item.config.direct {
+        if item.runtime.running && (!previous.config.direct || previous.config.publish != publish) {
+            return Ok(json!(switch(root, item, Some(previous)).await?));
+        }
+        let local = item.config.host_port();
+        item.runtime.endpoint = (local != 0).then(|| format!("127.0.0.1:{local}"));
+        save(root, &item)?;
+        if previous.config.direct_public && previous.config.publish != publish {
+            crate::routes::firewall::after_direct_change(root).await;
+        }
+        return Ok(json!(item));
+    }
     if item.runtime.running
         && item.config.method != Method::Systemd
         && (publish != 0 || !item.config.domains.is_empty())
@@ -904,6 +1070,10 @@ pub async fn bind_addresses(
     }
     Ok(json!(item))
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/direct.rs"]
+mod direct;
 
 #[cfg(test)]
 mod tests {

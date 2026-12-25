@@ -1,0 +1,318 @@
+//! Per-node port inventory and explicit, reversible UFW changes. The broker
+//! serializes mutations and owns confirmation, cancellation and recovery.
+#[path = "ports_inventory.rs"]
+mod inventory;
+#[path = "ports_ufw.rs"]
+mod ufw;
+
+use crate::{netchange, util::digest};
+use anyhow::{Context, Result, bail, ensure};
+use inventory::Inventory;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, fs, net::IpAddr, path::Path};
+pub(crate) use ufw::rollback_rules;
+use ufw::{Change, Firewall, Plan, Rule, contains, ranges};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Check {
+    source: IpAddr,
+    port: u16,
+    protocol: String,
+    destination: Option<IpAddr>,
+}
+
+// Evaluate only the visible UFW input chain. No network request is sent to
+// either address. A conditional rule must not become an unconditional verdict.
+fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
+    let Check {
+        source,
+        port,
+        protocol,
+        destination,
+    } = query;
+    ensure!(
+        port > 0 && matches!(protocol.as_str(), "tcp" | "udp"),
+        "Проверьте порт и протокол"
+    );
+    let family = usize::from(source.is_ipv6());
+    if let Some(ip) = destination {
+        ensure!(
+            ip.is_ipv6() == source.is_ipv6(),
+            "Укажите адреса одного семейства IP"
+        );
+    }
+    let mut warnings = info.warnings.clone();
+    let mut bound = false;
+    for l in &info.listeners {
+        if l.port == port
+            && l.protocol == protocol
+            && l.family == family
+            && l.ip()
+                .is_some_and(|ip| ip.is_unspecified() || destination.is_none_or(|d| d == ip))
+        {
+            if !l.container.is_empty() {
+                warnings.push("Публикация Docker может обходить входящие правила UFW.".into());
+            }
+            if l.ip().is_some_and(|ip| !ip.is_loopback()) {
+                bound = true;
+            }
+        }
+    }
+    if !bound {
+        warnings.push(
+            "Не обнаружен сетевой слушатель на этом адресе. Проверьте привязку службы.".into(),
+        );
+    }
+    let mut id = None;
+    let mut decision = "unknown";
+    if !fw.reason.is_empty() {
+        warnings.push(fw.reason.clone());
+    } else if source.is_loopback() || source.is_unspecified() {
+        warnings.push("Укажите внешний IP клиента.".into());
+    } else if family == 1 && !fw.ipv6 {
+        warnings.push("UFW не управляет IPv6.".into());
+    } else {
+        decision = &fw.default;
+        for r in &fw.rules {
+            if r.family != family
+                || !r.incoming()
+                || !(r.protocol == protocol || r.protocol == "any")
+            {
+                continue;
+            }
+            if ufw::network(&r.source).is_err()
+                || ufw::network(&r.destination).is_err()
+                || (r.port != "any" && ranges(&r.port).is_err())
+            {
+                decision = "unknown";
+                warnings.push("В цепочке есть правило нестандартного формата.".into());
+                break;
+            }
+            if !r.matches(port, &protocol)
+                || !contains(&r.source, source)
+                || destination.is_some_and(|ip| !contains(&r.destination, ip))
+            {
+                continue;
+            }
+            id = Some(r.id());
+            if r.direction != "in"
+                || r.source_port != "any"
+                || (destination.is_none() && !r.destination.ends_with("/0"))
+            {
+                decision = "unknown";
+                warnings.push(
+                    "Уточните адрес сервера, интерфейс или порт отправителя для этого правила."
+                        .into(),
+                );
+            } else {
+                decision = &r.policy;
+            }
+            break;
+        }
+    }
+    Ok(json!({"decision":decision,"rule":id,"warnings":warnings}))
+}
+
+fn view(fw: &Firewall, info: &Inventory, owner_dir: &Path) -> Result<Value> {
+    let mut data = serde_json::to_value(info)?;
+    data["active"] = json!(fw.active);
+    data["default"] = json!(fw.default);
+    data["ipv6"] = json!(fw.ipv6);
+    data["reason"] = json!(fw.reason);
+    data["unknown"] = json!(fw.unknown);
+    for (row, l) in data["listeners"]
+        .as_array_mut()
+        .context("Нет списка сокетов")?
+        .iter_mut()
+        .zip(&info.listeners)
+    {
+        row["local"] = json!(l.ip().is_some_and(|ip| ip.is_loopback()));
+        row["rules"] = json!(
+            fw.rules
+                .iter()
+                .filter(|r| r.family == l.family
+                    && r.matches(l.port, &l.protocol)
+                    && l.ip()
+                        .is_some_and(|ip| ip.is_unspecified() || contains(&r.destination, ip)))
+                .map(Rule::id)
+                .collect::<Vec<_>>()
+        );
+    }
+    let mut rules = Vec::new();
+    for r in &fw.rules {
+        let mut row = serde_json::to_value(r)?;
+        row["id"] = json!(r.id());
+        row["owner"] = json!(r.owner(owner_dir));
+        row["editable"] = json!(fw.editable(r));
+        rules.push(row);
+    }
+    data["rules"] = Value::Array(rules);
+    Ok(data)
+}
+
+fn overlap(a: &Rule, b: &Rule) -> bool {
+    if !a.incoming()
+        || a.family != b.family
+        || (a.protocol != b.protocol && a.protocol != "any" && b.protocol != "any")
+    {
+        return false;
+    }
+    for (x, y) in [(&a.source, &b.source), (&a.destination, &b.destination)] {
+        if let (Ok((p, _)), Ok((q, _))) = (ufw::network(x), ufw::network(y))
+            && !contains(x, q)
+            && !contains(y, p)
+        {
+            return false;
+        }
+    }
+    match (ranges(&a.port), ranges(&b.port)) {
+        (Ok(offer), Ok(wanted)) => offer
+            .iter()
+            .any(|&(i, j)| wanted.iter().any(|&(a, b)| i <= b && j >= a)),
+        _ => true,
+    }
+}
+
+fn review(fw: &Firewall, info: &Inventory, plan: &Plan, machine: &str) -> Result<Value> {
+    let rules: Vec<_> = plan.old.iter().chain(&plan.new).collect();
+    let mut affected = BTreeSet::new();
+    let mut warnings = info.warnings.clone();
+    for l in &info.listeners {
+        if rules.iter().any(|r| {
+            r.family == l.family
+                && r.matches(l.port, &l.protocol)
+                && l.ip()
+                    .is_none_or(|ip| ip.is_unspecified() || contains(&r.destination, ip))
+        }) {
+            affected.insert(format!(
+                "{} {} · {} · {}",
+                l.protocol.to_uppercase(),
+                l.port,
+                l.address,
+                l.label()
+            ));
+            if !l.container.is_empty() {
+                warnings.push("Docker может публиковать этот порт независимо от UFW.".into());
+            }
+            if l.ip().is_some_and(|ip| ip.is_loopback()) {
+                warnings.push("Локальная служба сама по себе не станет доступна извне.".into());
+            }
+        }
+    }
+    for (port, apps) in &info.apps {
+        if rules.iter().any(|r| r.matches(*port, "tcp")) {
+            for app in apps {
+                affected.insert(format!("TCP {port} · {app}"));
+            }
+        }
+    }
+    if affected.is_empty() {
+        warnings.push(
+            "Служба не найдена. Правило сохранится и после запуска нового приложения.".into(),
+        );
+    }
+    if plan.receipt.is_some() {
+        warnings.push("Автоматическое правило Arivo будет снято с учёта. Ручные правила останутся после удаления панели.".into());
+    }
+    if plan.old.as_ref().is_some_and(|r| !r.profile.is_empty())
+        && plan.new.iter().any(|r| r.profile.is_empty())
+    {
+        warnings.push("Вместо профиля UFW будет записан указанный порт.".into());
+    }
+    let overlap: Vec<_> = fw
+        .rules
+        .iter()
+        .filter(|r| Some(*r) != plan.old.as_ref() && rules.iter().any(|s| overlap(r, s)))
+        .map(Rule::summary)
+        .collect();
+    if !overlap.is_empty() {
+        warnings.push(
+            "Действует первое подходящее правило. Удаление разрешения не гарантирует блокировку."
+                .into(),
+        );
+    }
+    warnings.sort();
+    warnings.dedup();
+    let mut data = json!({"before":plan.old,"after":plan.new,"summary":plan.summary,"affected":affected,"overlap":overlap,"warnings":warnings,"default":fw.default});
+    data["key"] = json!(digest(serde_json::to_vec(&(
+        machine, &fw.raw, fw.ipv6, &data
+    ))?));
+    Ok(data)
+}
+
+pub(crate) async fn verify_trial(etc: &Path, binary: &str, dir: &Path) -> Result<()> {
+    let expected = crate::runtime::read_limited(&dir.join("ufw-ready"), 64)
+        .context("Не все изменения применены. Верните прежние правила")?;
+    let current = ufw::Host { etc, binary }.read().await;
+    ensure!(
+        current.reason.is_empty() && current.fingerprint()?.as_bytes() == expected,
+        "Правила UFW изменились. Подтверждение отменено, проверьте настройки"
+    );
+    Ok(())
+}
+
+pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
+    ensure!(
+        matches!(op, "ports" | "ports-preview" | "ports-apply"),
+        "Неизвестная операция с портами"
+    );
+    let payload = data
+        .as_object()
+        .context("Укажите параметры проверки портов")?;
+    let host = ufw::host();
+    let dir = host.etc.join("arivo");
+    let applying = op == "ports-apply";
+    let allowed = if op == "ports" {
+        &["check"][..]
+    } else {
+        &["change", "key", "acknowledged", "request_id"]
+    };
+    ensure!(
+        payload.keys().all(|key| allowed.contains(&key.as_str())),
+        "Неизвестное поле запроса"
+    );
+    if applying {
+        ensure!(
+            data["acknowledged"] == true && data["key"].is_string(),
+            "Прочитайте предупреждение и подтвердите изменения"
+        );
+    }
+    let (fw, info) = tokio::join!(host.read(), inventory::inspect(root, Path::new("/")));
+    if op == "ports" {
+        if let Some(input) = data.get("check") {
+            return check(
+                &fw,
+                &info,
+                serde_json::from_value(input.clone())
+                    .context("Укажите IP клиента, порт и протокол")?,
+            );
+        }
+        let mut result = view(&fw, &info, &dir)?;
+        result["pending"] = netchange::pending(root)?;
+        result["time"] = json!(crate::now());
+        return Ok(result);
+    }
+    let change: Change = serde_json::from_value(data["change"].clone())
+        .context("Проверьте параметры правила UFW")?;
+    let plan = fw.plan(&change, &dir)?;
+    let server =
+        fs::read_to_string("/etc/machine-id").context("Не удалось определить выбранный сервер")?;
+    let mut result = review(&fw, &info, &plan, &server)?;
+    if applying && data["key"] != result["key"] {
+        bail!("Правила или службы изменились. Проверьте изменения заново");
+    }
+    host.run(&fw, &plan, None).await?;
+    if applying {
+        let pending = netchange::begin(root, "ports", &plan.summary).await?;
+        host.run(&fw, &plan, Some(&root.join(netchange::STATE)))
+            .await?;
+        result["pending"] = pending;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[path = "../tests/cases/ports.rs"]
+pub(crate) mod tests;

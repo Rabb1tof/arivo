@@ -1,7 +1,10 @@
 mod access;
 mod api;
 mod auth;
+mod bindings;
+mod bridge;
 mod broker;
+mod caddy_probe;
 mod catalog;
 mod cert;
 mod chart;
@@ -11,14 +14,18 @@ mod containers;
 mod deploy;
 mod external;
 mod fleet;
+mod gateway;
+mod gateway_tls;
 mod install;
 mod lan;
 mod logs;
 mod metrics;
+mod netchange;
 mod node;
 mod notify;
 mod peer;
 mod placement;
+mod ports;
 mod rollout;
 mod routes;
 mod runtime;
@@ -26,6 +33,7 @@ mod services;
 mod store;
 mod tasks;
 mod trace;
+mod traefik;
 mod uninstall;
 mod update;
 mod util;
@@ -65,6 +73,12 @@ struct Cli {
 enum Command {
     /// Install a verified binary and its systemd units
     Install {
+        /// HTTP gateway for this server, installed only on demand.
+        #[arg(long, value_enum)]
+        proxy: Option<gateway::Engine>,
+        /// Explicitly allow unencrypted HTTP at this host IP (requires --proxy none).
+        #[arg(long, conflicts_with_all=["local","public_ip","accept_acme","agent","lan_host"])]
+        http_ip: Option<std::net::Ipv4Addr>,
         #[arg(long, default_value_t = 8731)]
         port: u16,
         #[arg(long, conflicts_with = "public_ip")]
@@ -146,6 +160,9 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8731", env = "ARIVO_LISTEN")]
         listen: SocketAddr,
+        /// Explicit opt-in for a plain HTTP listener on a specific IPv4 address.
+        #[arg(long, env="ARIVO_HTTP_IP", conflicts_with_all=["lan","origin","cert","internal_port"])]
+        http_ip: Option<std::net::Ipv4Addr>,
         #[arg(long, env = "ARIVO_LAN", conflicts_with_all=["cert","origin","internal_port"])]
         lan: Option<String>,
         #[arg(long, env = "ARIVO_INTERNAL_PORT")]
@@ -167,6 +184,17 @@ enum Command {
     },
     #[command(hide = true)]
     PasswordWorker,
+    #[command(hide = true)]
+    Bridge,
+    #[command(hide = true)]
+    NetworkRecover {
+        #[arg(long, conflicts_with = "ticket")]
+        boot: bool,
+        #[arg(long, required_unless_present = "boot")]
+        ticket: Option<String>,
+    },
+    #[command(hide = true)]
+    GatewayRenew,
     #[command(hide = true)]
     Broker {
         #[arg(long)]
@@ -246,6 +274,8 @@ async fn start(args: Cli) -> Result<()> {
             sampler.await?;
         }
         Command::Install {
+            proxy,
+            http_ip,
             port,
             local,
             public_ip,
@@ -262,8 +292,24 @@ async fn start(args: Cli) -> Result<()> {
             } else {
                 None
             };
-            install::install(port, local, public_ip, agent, accept_acme, lan_host, mode)?;
+            install::install(install::Options {
+                port,
+                local,
+                public_ip,
+                agent,
+                accept_acme,
+                lan_host,
+                requested: mode,
+                proxy,
+                http_ip,
+            })
+            .await?;
         }
+        Command::Bridge => bridge::serve().await?,
+        Command::NetworkRecover { boot, ticket } => {
+            netchange::recover(gateway::ROOT.as_ref(), ticket.as_deref(), boot).await?
+        }
+        Command::GatewayRenew => gateway_tls::renew(gateway::ROOT.as_ref()).await?,
         Command::Lan { host, off, status } => lan::configure(host, off, status).await?,
         Command::Certificate { ip } => cert::renew(&args.home, ip).await?,
         Command::Health { config } => install::health(&config).await?,
@@ -282,6 +328,7 @@ async fn start(args: Cli) -> Result<()> {
             util::print_line(code)?;
         }
         Command::Serve {
+            http_ip,
             listen,
             lan,
             origin,
@@ -320,15 +367,40 @@ async fn start(args: Cli) -> Result<()> {
             } else {
                 None
             };
+            let http_listener = if let Some(ip) = http_ip {
+                install::plain_address(ip)?;
+                ensure!(
+                    listen.ip().is_loopback() && listen.port() >= 1024,
+                    "Оставьте основной вход на localhost"
+                );
+                Some(tokio::net::TcpListener::bind((ip, listen.port())).await?)
+            } else {
+                None
+            };
             let app = api::router(
                 node.clone(),
                 listen,
-                origin,
+                http_ip
+                    .map(|ip| format!("http://{ip}:{}", listen.port()))
+                    .or(origin),
                 cert.is_some(),
                 internal_port,
                 endpoint,
             )
             .await?;
+            if let Some(listener) = http_listener {
+                let expected = listener.local_addr()?.to_string();
+                let external = app
+                    .clone()
+                    .layer(axum::Extension(api::HttpIpListener(expected)));
+                tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        external.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await;
+                });
+            }
             if cert.is_some()
                 && let Some(port) = internal_port
             {

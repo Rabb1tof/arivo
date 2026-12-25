@@ -1,6 +1,7 @@
 import {
   $,
   html,
+  help,
   paint,
   form,
   field,
@@ -35,6 +36,7 @@ import {
 } from './catalog.js';
 import { domainValues, domainEditor } from './domain-fields.js';
 import { submitTask } from './deployments.js';
+import { routeCards, serverProxy, disabledProxy } from './proxy.js';
 
 let items = [],
   routes = [];
@@ -81,6 +83,7 @@ const manual = (r) => {
 };
 const pageSize = 25;
 let book,
+  gateway,
   access,
   rows = [],
   filter = 'all',
@@ -91,19 +94,23 @@ const categories = [
   ['all', 'Все'],
   ['panel', 'Панель'],
   ['app', 'Приложения'],
+  ['routes', 'Маршруты'],
   ['free', 'Свободные'],
   ['zones', 'Зоны'],
 ];
 const local = () => state.node === 'local';
 const count = (type) =>
-  type === 'zones'
-    ? book.zones.length
-    : type === 'panel'
-      ? (access.domains?.length || 0) + Number(!!access.pending)
-      : rows.filter((r) => type === 'all' || r.kind === type).length;
-const canPublish = () => local() && access.managed && access.local_port && !access.pending;
+  type === 'routes'
+    ? gateway?.routes.length || 0
+    : type === 'zones'
+      ? book.zones.length
+      : type === 'panel'
+        ? (access.domains?.length || 0) + Number(!!access.pending)
+        : rows.filter((r) => type === 'all' || r.kind === type).length;
+const canPublish = () =>
+  local() && access.managed && access.local_port && !access.pending && gateway?.engine !== 'none';
 const apps = () =>
-  state.nodes.find((n) => n.id === state.node)?.control === false
+  state.nodes.find((n) => n.id === state.node)?.control === false || gateway?.engine === 'none'
     ? []
     : items.filter((p) => p.port);
 const freeNames = () => rows.filter((r) => r.kind === 'free').map((r) => r.host);
@@ -227,30 +234,33 @@ function zoneView() {
       'Добавить зоны',
       form(
         'zone',
-        html`${nameBox('zone', 'Базовые домены', 'example.org\nmy-site.test')}
-          <small
-            >Каждое имя также появится в списке доменов. DNS настраивается у провайдера.</small
-          >`,
+        html`${nameBox('zone', 'Базовые домены', 'example.org\nmy-site.test')}`,
         'Добавить зоны',
       ),
+      '',
+      'Каждая зона также появится в списке доменов. Настройте DNS у провайдера.',
     )}
   </div>`;
 }
 export async function domains(signal) {
   const node = state.node;
   const panelPage = state.id === 'panel';
-  const [projects, active, catalog, addr] = await Promise.all([
+  const [projects, active, catalog, addr, proxy] = await Promise.all([
     panelPage && !local() ? [] : call('projects', {}, signal),
     panelPage && !local() ? [] : call('domains', {}, signal),
     readCatalog(signal, panelPage ? 'local' : node),
     panel('access', {}, signal),
+    serverProxy(signal, panelPage ? 'local' : node),
   ]);
   if (signal.aborted) return;
   items = projects;
   routes = active;
   book = catalog;
   access = addr;
+  gateway = proxy;
   rows = inventory(book, items, routes, local() || panelPage ? access : null);
+  const occupied = new Set(gateway?.routes.filter((r) => r.enabled).map((r) => r.host));
+  rows = rows.filter((r) => r.kind !== 'free' || !occupied.has(r.host));
   picked.clear();
   page = 0;
   query = '';
@@ -270,21 +280,26 @@ export async function domains(signal) {
         )}
       </div>
       ${
-        panelPage
-          ? panelDomains(addr, local() ? freeNames() : [])
-          : filter === 'zones'
-            ? zoneView()
-            : html` <div class="spread wrap domain-tools">
-                  <input
-                    type="search"
-                    id="domain-query"
-                    placeholder="Найти домен или инстанс"
-                    aria-label="Найти домен или инстанс"
-                  />
-                  ${controls}
-                </div>
-                ${access.pending && local() ? html`<div class="card pad spread wrap"><span>Панель · ${access.pending} ждёт подтверждения</span>${button('domain-tab', 'Проверить адрес', { id: 'panel' })}</div>` : ''}
-                <div id="address-rows">${list()}</div>`
+        filter === 'routes'
+          ? routeCards(gateway, items, freeNames(), signal)
+          : panelPage && gateway?.managed !== false && gateway?.engine === 'none'
+            ? disabledProxy()
+            : panelPage
+              ? panelDomains(addr, local() ? freeNames() : [])
+              : filter === 'zones'
+                ? zoneView()
+                : html` ${gateway?.managed !== false && gateway?.engine === 'none' ? disabledProxy() : ''}
+                    <div class="spread wrap domain-tools">
+                      <input
+                        type="search"
+                        id="domain-query"
+                        placeholder="Найти домен или инстанс"
+                        aria-label="Найти домен или инстанс"
+                      />
+                      ${controls}
+                    </div>
+                    ${access.pending && local() ? html`<div class="card pad spread wrap"><span>Панель · ${access.pending} ждёт подтверждения</span>${button('domain-tab', 'Проверить адрес', { id: 'panel' })}</div>` : ''}
+                    <div id="address-rows">${list()}</div>`
       }`,
     mount() {
       const search = $('#domain-query');
@@ -326,19 +341,20 @@ on('clear-names', () => {
   redraw();
 });
 function nameBox(name, label, placeholder, initial = '') {
-  return html`<label class="field"
-    ><span>${label}</span>
-    <textarea
-      name="${name}"
-      maxlength="32768"
-      required
-      spellcheck="false"
-      rows="5"
-      placeholder="${placeholder}"
-    >
-${initial}</textarea>
-    <small>До 128 имён за раз. Разделяйте их переносом строки, пробелом или запятой.</small></label
-  >`;
+  return html`<div class="field-help">
+    <label class="field"
+      ><span>${label}</span>
+      <textarea
+        name="${name}"
+        maxlength="32768"
+        required
+        spellcheck="false"
+        rows="5"
+        placeholder="${placeholder}"
+      >
+${initial}</textarea></label
+    >${help('Добавьте до 128 имён за раз. Разделяйте их переносом строки, пробелом или запятой.', 'Формат списка доменов')}
+  </div>`;
 }
 function destination(selectTarget = false) {
   return select(
@@ -361,13 +377,10 @@ function addNames(names) {
         ${nameBox('names', 'Доменные имена', 'example.org\nwww.example.org', names.join('\n'))}
         ${destination(names.length > 0)}
         ${toggle('asZones', 'Использовать также как зоны поддоменов', false)}
-        <small
-          >Свободные имена сохраняются без публикации. Для панели подтверждайте адреса по одному.
-          Настройте DNS отдельно.</small
-        >
       `,
       names.length ? 'Назначить' : 'Добавить',
     ),
+    'Свободные имена сохраняются без публикации. Для панели подтверждайте адреса по одному. Настройте DNS отдельно.',
   );
 }
 on('add-domains', () => addNames([]));
@@ -383,12 +396,11 @@ on('new-subdomain', (base) => {
           ${field('prefix', 'Поддомен', '', { placeholder: 'app', required: true, maxLength: 190 })}${chooseZone(book.zones, base)}
         </div>
         <div class="hostname-preview break" role="status"></div>
-        ${destination()}<small
-          >Нужна запись DNS для поддомена или подходящая запись со звёздочкой.</small
-        >
+        ${destination()}
       `,
       'Создать',
     ),
+    'Нужна запись DNS для поддомена или подходящая запись со звёздочкой.',
   );
   const f = $('[data-form=subdomain]');
   f.oninput = () => {
@@ -517,7 +529,7 @@ function edit(host, instance) {
         )}
         ${chooseName(freeNames())}
         <div class="route-fields">${routeFields(selected || projects[0].id, !selected)}</div>
-        <p>Если порты свободны, Arivo подключит Caddy и запустит выдачу сертификата.</p>
+        <p>Если порты свободны, Arivo настроит выбранный прокси и запустит выдачу сертификата.</p>
       `,
       'Сохранить',
       host,
@@ -599,7 +611,7 @@ on('verify-domain', async (host, b) => {
     const r = await mutate('domain-check', { domain: host });
     root.textContent =
       (r.local
-        ? 'Сертификат Caddy на сервере действителен. На устройстве нужны запись в hosts и доверие к локальному центру'
+        ? 'Сертификат на сервере действителен. На устройстве нужны запись в hosts и доверие к локальному центру'
         : r.addresses.join(', ')) +
       ' · ' +
       (r.tls ? 'HTTPS · HTTP ' + r.http_status : 'HTTPS ещё недоступен') +

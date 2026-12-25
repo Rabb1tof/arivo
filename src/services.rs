@@ -235,7 +235,13 @@ impl Node {
                     && (d.config.publish > 0 || !d.config.domains.is_empty())
             })
             .collect();
-        if deployments.is_empty() {
+        if deployments.is_empty()
+            && !self
+                .db
+                .load::<bool>("custom-routes")
+                .await?
+                .unwrap_or(false)
+        {
             return Ok(true);
         }
         if self.jobs.available_permits() == 0 {
@@ -305,7 +311,7 @@ impl Node {
                             let name=s.to_string_lossy();
                             (name.ends_with(".service")&&!name.starts_with("arivo-broker@"))||name.starts_with("docker-")
                         }) {
-                            inspect_docker = item.name.as_deref().is_some_and(|s|s.to_string_lossy().starts_with("docker-"));
+                            inspect_docker = true;
                             break
                         }
                     }

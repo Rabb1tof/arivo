@@ -15,11 +15,14 @@ arivo_bootstrap() {
         -h|--help)
             printf '%s\n' 'Arivo · Linux x86_64 / ARM64' \
                 'Панель: sh install.sh [panel] [--native | --docker] [--local | --lan-host 192.168.1.10] [--port 8731]' \
-                'Агент:  sh install.sh agent'
+                'Прокси сайтов: --proxy caddy | --proxy traefik | --proxy none' \
+                'Для HTTP без шифрования: --proxy none --http-ip 192.168.1.10 (пароль и сеанс открыты для сети)' \
+                'Только через SSH: --proxy none --local' \
+                'Агент:  sh install.sh agent [--proxy caddy|traefik|none]'
             return 0 ;;
         panel) shift ;;
         agent|--agent) shift; set -- --agent "$@" ;;
-        ''|--native|--docker|--local|--lan-host|--lan-host=*|--port|--port=*|--public-ip|--public-ip=*|--accept-acme) ;;
+        ''|--native|--docker|--local|--lan-host|--lan-host=*|--port|--port=*|--public-ip|--public-ip=*|--accept-acme|--proxy|--proxy=*|--http-ip|--http-ip=*) ;;
         *) printf 'Неизвестный параметр. Используйте panel или agent.\n' >&2; return 2 ;;
     esac
     fi

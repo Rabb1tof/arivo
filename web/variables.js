@@ -1,4 +1,4 @@
-import { html, on, button, field, area } from './components.js';
+import { html, on, button, field, area, help } from './components.js';
 
 function savedVariable(key) {
   return html`<div class="saved-var" data-key="${key}">
@@ -24,18 +24,22 @@ export function variableFields(keys, fork) {
   return html`<div id="variables" class="col" tabindex="-1">
     ${
       keys.length
-        ? html`<small
-              >Сохранённые значения скрыты. Меняйте только нужные переменные. Остальные сохранятся
-              при обновлении.</small
-            >
+        ? html`<div class="row">
+              <strong>Сохранённые переменные · ${keys.length}</strong>
+              ${help('Сохранённые значения скрыты. Меняйте только нужные переменные. Остальные сохранятся при обновлении.', 'Изменение переменных')}
+            </div>
             ${keys.map(savedVariable)}`
         : ''
     }
-    ${area('env', keys.length ? 'Добавить переменные' : 'Переменные окружения', '', 'LOG_LEVEL=info', 3)}
-    <small
-      >По одной переменной KEY=value на строку. Изменения применятся при обновлении инстанса.</small
-    >
-    ${fork ? html`<small>Секреты основного инстанса не копируются.</small>` : ''}
+    ${area(
+      'env',
+      keys.length ? 'Добавить переменные' : 'Переменные окружения',
+      '',
+      'LOG_LEVEL=info',
+      3,
+      'По одной переменной KEY=value на строку. Изменения применятся при обновлении инстанса.' +
+        (fork ? ' Секреты основного инстанса не копируются.' : ''),
+    )}
   </div>`;
 }
 

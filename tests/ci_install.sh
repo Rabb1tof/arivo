@@ -69,6 +69,7 @@ printf '%s\n' '[Service]' 'Environment=ARIVO_PROXY_HTTP_PORT=19080 ARIVO_PROXY_H
   sudo tee /run/systemd/system/arivo-broker@.service.d/listeners.conf >/dev/null
 sudo systemctl daemon-reload
 python3 -u tests/lab_services.py
+python3 -u tests/lab_ports.py
 python3 -u tests/lab_monitoring.py
 python3 -u tests/lab_stream.py
 python3 -u tests/lab_deploy.py
@@ -101,7 +102,8 @@ python3 -u tests/lab_uninstall.py "$channel/uninstall.sh"
 
 # Both installer choices must work through a real terminal despite the curl pipe.
 for choice in 2 1; do
-    printf 'invalid\n1\ninvalid\n%s\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh" /dev/null > "$scratch/tty"
+    printf 'invalid\n1\ninvalid\n1\ninvalid\n%s\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh" /dev/null > "$scratch/tty"
+    grep -q 'Прокси сайтов · Caddy' "$scratch/tty"
     grep -q 'Способ установки' "$scratch/tty"
     grep -q 'Ваш выбор' "$scratch/tty"
     test "$(sudo cat /etc/arivo/panel-mode)" = native

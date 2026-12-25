@@ -34,6 +34,8 @@ struct Web {
 }
 #[derive(Clone, Copy)]
 pub struct TlsListener;
+#[derive(Clone)]
+pub struct HttpIpListener(pub String);
 
 pub async fn router(
     node: Node,
@@ -80,8 +82,27 @@ pub async fn router(
     }
     Ok(app)
 }
+#[derive(serde::Deserialize)]
+struct Operation {
+    action: String,
+}
+#[derive(serde::Deserialize)]
+struct NodeOperation {
+    node: String,
+    action: String,
+}
+#[derive(serde::Deserialize)]
+struct Server {
+    node: String,
+}
+#[derive(serde::Deserialize)]
+struct Log {
+    node: String,
+    target: String,
+}
+
 fn routes(state: Web) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route(
             "/hooks/{node}/{key}",
             post(webhook).layer(DefaultBodyLimit::max(512 * 1024)),
@@ -89,12 +110,21 @@ fn routes(state: Web) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/lan.txt", get(lan_info))
         .route("/lan.crt", get(lan_cert))
-        .route("/lan-ca.crt", get(lan_cert))
-        .route("/api/v1/auth/{action}", post(auth_handler))
-        .route("/api/v1/nodes/{node}/{action}", post(call))
-        .route("/api/v1/nodes/{node}/stream", get(stream))
-        .route("/api/v1/nodes/{node}/logs/{target}", get(logs))
-        .route("/api/v1/panel/{action}", post(panel))
+        .route("/lan-ca.crt", get(lan_cert));
+    // Browser tabs scope cookies to their own API directory. CLI clients
+    // and older tabs retain the original endpoints and authentication.
+    for prefix in ["/api/v1", "/api/v1/tab/{scope}"] {
+        router = router
+            .route(&format!("{prefix}/auth/{{action}}"), post(auth_handler))
+            .route(&format!("{prefix}/nodes/{{node}}/{{action}}"), post(call))
+            .route(&format!("{prefix}/nodes/{{node}}/stream"), get(stream))
+            .route(
+                &format!("{prefix}/nodes/{{node}}/logs/{{target}}"),
+                get(logs),
+            )
+            .route(&format!("{prefix}/panel/{{action}}"), post(panel));
+    }
+    router
         .fallback(get(static_file))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), secure))
@@ -186,7 +216,14 @@ async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response 
     let Some(host) = normalize_host(&mut req) else {
         return error(StatusCode::FORBIDDEN, "Неверный адрес запроса");
     };
-    if req.uri().path() != "/healthz"
+    if let Some(listener) = req.extensions().get::<HttpIpListener>() {
+        if host != listener.0 || !s.access.http_permits(&host) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "Вход по HTTP для этого адреса отключён",
+            );
+        }
+    } else if req.uri().path() != "/healthz"
         && !s
             .access
             .permits(&host, req.extensions().get::<TlsListener>().is_some(), peer)
@@ -207,6 +244,15 @@ async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response 
             || req.headers().get("x-arivo").and_then(|v| v.to_str().ok()) != Some("1"))
     {
         return error(StatusCode::FORBIDDEN, "Недопустимый источник запроса");
+    }
+    if let Some(path) = req.uri().path().strip_prefix("/api/v1/tab/") {
+        let expected = bearer(req.headers()).map(Auth::cookie_name);
+        if expected
+            .as_deref()
+            .is_none_or(|name| path.split_once('/').is_none_or(|(scope, _)| scope != name))
+        {
+            return unauthorized();
+        }
     }
     let agent = req
         .headers()
@@ -303,12 +349,15 @@ fn json_result(result: Result<Value>) -> Response {
 fn unauthorized() -> Response {
     error(StatusCode::UNAUTHORIZED, "Требуется вход")
 }
-async fn grant(s: &Web, h: &HeaderMap) -> Option<Grant> {
-    let token = h
-        .get(header::AUTHORIZATION)?
+fn bearer(h: &HeaderMap) -> Option<&str> {
+    h.get(header::AUTHORIZATION)?
         .to_str()
         .ok()?
-        .strip_prefix("Bearer ")?;
+        .strip_prefix("Bearer ")
+        .filter(|v| v.len() == 43)
+}
+async fn grant(s: &Web, h: &HeaderMap) -> Option<Grant> {
+    let token = bearer(h)?;
     let cookies = h
         .get_all(header::COOKIE)
         .iter()
@@ -319,7 +368,7 @@ async fn grant(s: &Web, h: &HeaderMap) -> Option<Grant> {
     crate::trace::Trace::user(&grant.owner);
     Some(grant)
 }
-fn session_cookie(response: &mut Response, token: &str, value: &str, origin: &str) {
+fn session_cookie(response: &mut Response, token: &str, value: &str, origin: &str, scoped: bool) {
     let secure = if origin.starts_with("https://") {
         "; Secure"
     } else {
@@ -327,14 +376,23 @@ fn session_cookie(response: &mut Response, token: &str, value: &str, origin: &st
     };
     let age = if value.is_empty() { "; Max-Age=0" } else { "" };
     let name = Auth::cookie_name(token);
-    let cookie = format!("{name}={value}; HttpOnly; SameSite=Strict; Path=/api/v1/{secure}{age}");
+    // Cookie paths are not a security boundary. This only prevents ordinary
+    // API requests to sibling ports from carrying the cookie. The unrelated
+    // tab bearer and exact origin are still mandatory, including on SSE.
+    let scope = if scoped {
+        format!("tab/{name}/")
+    } else {
+        String::new()
+    };
+    let cookie =
+        format!("{name}={value}; HttpOnly; SameSite=Strict; Path=/api/v1/{scope}{secure}{age}");
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie.parse().expect("ASCII cookie"));
 }
 async fn auth_handler(
     State(s): State<Web>,
-    Path(action): Path<String>,
+    Path(Operation { action }): Path<Operation>,
     h: HeaderMap,
     Json(data): Json<Value>,
 ) -> Response {
@@ -351,6 +409,7 @@ async fn auth_handler(
         }));
     }
     let browser = h.get("x-arivo-browser").is_some_and(|v| v == "1");
+    let scoped = h.get("x-arivo-scoped").is_some_and(|v| v == "1");
     // The pre-0.1.1 browser keeps its token only in memory. An open tab
     // can survive an upgrade. Reject that form before consuming a TOTP,
     // a setup code or a WebAuthn challenge. Non-browser API clients still
@@ -388,13 +447,8 @@ async fn auth_handler(
             )
             .await;
         let mut response = Json(json!({"ok":true})).into_response();
-        if browser
-            && let Some(token) = h
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "))
-        {
-            session_cookie(&mut response, token, "", &origin);
+        if browser && let Some(token) = bearer(&h) {
+            session_cookie(&mut response, token, "", &origin, scoped);
         }
         return response;
     }
@@ -406,15 +460,19 @@ async fn auth_handler(
         let Ok(value) = s.auth.bind_browser(token).await else {
             return unauthorized();
         };
-        let mut response = Json(info).into_response();
-        session_cookie(&mut response, token, &value, &origin);
+        let mut payload = info.clone();
+        if scoped {
+            payload["scope"] = json!(Auth::cookie_name(token));
+        }
+        let mut response = Json(payload).into_response();
+        session_cookie(&mut response, token, &value, &origin, scoped);
         return response;
     }
     json_result(result)
 }
 async fn call(
     State(s): State<Web>,
-    Path((node, action)): Path<(String, String)>,
+    Path(NodeOperation { node, action }): Path<NodeOperation>,
     h: HeaderMap,
     Json(data): Json<Value>,
 ) -> Response {
@@ -447,7 +505,7 @@ async fn call(
 }
 async fn panel(
     State(s): State<Web>,
-    Path(action): Path<String>,
+    Path(Operation { action }): Path<Operation>,
     h: HeaderMap,
     Json(data): Json<Value>,
 ) -> Response {
@@ -539,7 +597,7 @@ async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result
 }
 async fn stream(
     State(s): State<Web>,
-    Path(node): Path<String>,
+    Path(Server { node }): Path<Server>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     h: HeaderMap,
 ) -> Response {
@@ -578,7 +636,7 @@ async fn stream(
 }
 async fn logs(
     State(s): State<Web>,
-    Path((node, target)): Path<(String, String)>,
+    Path(Log { node, target }): Path<Log>,
     h: HeaderMap,
 ) -> Response {
     let Some(g) = grant(&s, &h).await else {

@@ -1,4 +1,4 @@
-import { html, icon, number, bytes, stamp, segmented, paint, on } from './components.js';
+import { html, icon, number, bytes, stamp, segmented, paint, on, help } from './components.js';
 import { state, refresh, go, call } from './client.js';
 import { PlotProbe } from './plot.js';
 import { appendSample, timeline, missingInterval, restoreSamples } from './history.js';
@@ -117,7 +117,8 @@ export function detailChart(key, points) {
       ${points.length ? [points[0], points.at(-1)].map((p) => html`<span>${stamp(p.ts)}</span>`) : ''}
     </div>
     <small class="history-gap" hidden
-      >На выделенных участках нет измерений. Наведите курсор, чтобы увидеть время перерыва.</small
+      >Есть пропуски в измерениях
+      ${help('На выделенных участках нет измерений. Наведите курсор на график, чтобы увидеть время перерыва.', 'Пропуски в измерениях')}</small
     >`;
 }
 function pathFor(values, positions, width, height, min, max) {

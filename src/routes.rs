@@ -29,6 +29,10 @@ pub struct Route {
     pub paths: BTreeMap<String, String>,
     pub external: bool,
     pub enabled: bool,
+    #[serde(default)]
+    pub tcp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_port: Option<u16>,
 }
 pub async fn panel(
     root: &Path,
@@ -40,11 +44,10 @@ pub async fn panel(
         active.len() + usize::from(!pending.is_empty()) <= crate::catalog::MAX_DOMAINS,
         "Укажите до 128 доменов панели"
     );
-    let lock = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(root.join("deployment.lock"))?;
-    lock.try_lock().context("Уже выполняется задание")?;
+    let _guard = crate::runtime::lock(root)?;
+    if !active.is_empty() || !pending.is_empty() {
+        crate::gateway::required(root)?;
+    }
     let mut all = list(root)?;
     let config = fs::read_to_string("/etc/arivo/panel.env")?;
     let port = config
@@ -69,7 +72,7 @@ pub async fn panel(
         .chain((!pending.is_empty()).then_some(pending))
     {
         hostname(name)?;
-        ensure!(!all.contains_key(name), "Домен уже используется проектом");
+        crate::bindings::conflicts(&all, name, "@panel")?;
         all.insert(
             name.to_string(),
             Route {
@@ -81,6 +84,8 @@ pub async fn panel(
                     .filter(|first| redirect_aliases && name != pending && name != first.as_str())
                     .cloned(),
                 paths: BTreeMap::new(),
+                tcp: false,
+                binding_port: None,
                 enabled: true,
                 external: occupied,
             },
@@ -91,7 +96,7 @@ pub async fn panel(
     firewall::prune(Path::new("/etc/arivo"), &all).await;
     Ok(json!({"external":occupied}))
 }
-fn list(root: &Path) -> Result<BTreeMap<String, Route>> {
+pub(crate) fn list(root: &Path) -> Result<BTreeMap<String, Route>> {
     let p = root.join("routes.json");
     if p.exists() {
         Ok(serde_json::from_slice(&fs::read(p)?)?)
@@ -103,11 +108,11 @@ pub fn routes(root: &Path) -> Result<Value> {
     Ok(json!(
         list(root)?
             .into_values()
-            .filter(|r| r.instance != "@panel" && !r.host.starts_with(':'))
+            .filter(|r| !r.instance.starts_with('@') && !r.host.starts_with(':'))
             .collect::<Vec<_>>()
     ))
 }
-fn upstream(target: &str) -> Result<SocketAddr> {
+pub(crate) fn upstream(target: &str) -> Result<SocketAddr> {
     let addr = target.parse::<SocketAddr>()?;
     ensure!(
         addr.port() != 0
@@ -117,14 +122,14 @@ fn upstream(target: &str) -> Result<SocketAddr> {
     );
     Ok(addr)
 }
-fn has_sites(all: &BTreeMap<String, Route>) -> bool {
+pub(crate) fn has_sites(all: &BTreeMap<String, Route>) -> bool {
     all.values()
         .any(|r| r.enabled && !r.external && !r.host.starts_with(':'))
 }
-fn check_port(port: u16) -> Result<()> {
+pub(crate) fn check_port(port: u16) -> Result<()> {
     let (http, https) = listener_ports()?;
     ensure!(
-        port >= 1024 && port != http && port != https,
+        port >= 1024 && port != http && port != https && !matches!(port, 28731 | 28732),
         "Порт {port} зарезервирован, выберите другой"
     );
     Ok(())
@@ -141,7 +146,7 @@ pub fn check_publication(root: &Path, id: &str, port: u16) -> Result<()> {
             route.instance == id,
             "Порт {port} закреплён за другим инстансом"
         );
-        if route.enabled && owned_unit() && Path::new("/run/arivo-caddy/admin.sock").exists() {
+        if route.enabled && crate::gateway::running(crate::gateway::engine(root)?) {
             return Ok(());
         }
     }
@@ -150,21 +155,73 @@ pub fn check_publication(root: &Path, id: &str, port: u16) -> Result<()> {
     })?;
     Ok(())
 }
+fn check_direct(
+    all: &[crate::runtime::Reservation],
+    id: &str,
+    local: u16,
+    public: u16,
+) -> Result<()> {
+    let bindings = [
+        (local, Ipv4Addr::LOCALHOST),
+        (public, Ipv4Addr::UNSPECIFIED),
+    ];
+    for (port, addr) in bindings {
+        if port == 0 || (addr.is_loopback() && port == public) {
+            continue;
+        }
+        check_port(port)?;
+        ensure!(
+            !matches!(port, 8731..=8733),
+            "Порт {port} зарезервирован для Arivo"
+        );
+        let mut own = false;
+        for r in all {
+            if r.host == port || r.published == port {
+                ensure!(
+                    r.owner == id,
+                    "Порт {port} уже используется инстансом {}",
+                    r.owner
+                );
+                own = r.running;
+            }
+        }
+        if !own {
+            TcpListener::bind((addr, port)).with_context(|| {
+                format!("Порт {port} занят или недоступен. Выберите другой порт")
+            })?;
+        }
+    }
+    Ok(())
+}
 /// Reserve names for stopped apps and pending panel sign-ins before touching
 /// the current release. A failed edit must not interrupt the old workload.
 pub fn check_addresses(root: &Path, config: &crate::deploy::Config) -> Result<()> {
     let id = config.id();
+    if crate::gateway::engine(root)? == crate::gateway::Engine::None {
+        ensure!(
+            config.domains.is_empty() && (config.publish == 0 || config.direct_public),
+            "Для доменов и HTTP-маршрутов включите Caddy или Traefik"
+        );
+        if config.host_port() == 0 && config.publish == 0 {
+            return Ok(());
+        }
+        return check_direct(
+            &crate::runtime::reservations(root)?,
+            &id,
+            config.host_port(),
+            config.publish,
+        );
+    }
+    ensure!(
+        !config.direct_public,
+        "Сначала отключите прямой доступ по IP"
+    );
     check_publication(root, &id, config.publish)?;
     if !config.domains.is_empty() {
+        crate::gateway::required(root)?;
         let routes = list(root)?;
-        for name in &config.domains {
-            if let Some(route) = routes.get(name) {
-                ensure!(route.instance != "@panel", "Домен уже используется панелью");
-                ensure!(
-                    route.instance == id,
-                    "Домен уже прикреплён к другому инстансу"
-                );
-            }
+        for host in &config.domains {
+            crate::bindings::conflicts(&routes, host, &id)?;
         }
         ensure!(
             !config.redirect_aliases || managed_listener(&routes)?,
@@ -181,13 +238,21 @@ pub fn port_status(
     preferred: u16,
     reserved: &[u16],
 ) -> Result<Value> {
+    let direct = if crate::gateway::engine(root)? == crate::gateway::Engine::None {
+        Some(crate::runtime::reservations(root)?)
+    } else {
+        None
+    };
     let probe = |candidate: u16| -> Result<()> {
         ensure!(candidate >= 1024, "Укажите внешний порт от 1024 до 65535");
         ensure!(
             !reserved.contains(&candidate),
             "Порт {candidate} уже занят настройками одного из инстансов"
         );
-        check_publication(root, id, candidate)
+        match &direct {
+            Some(reserved) => check_direct(reserved, id, 0, candidate),
+            None => check_publication(root, id, candidate),
+        }
     };
     match probe(port) {
         Ok(()) => Ok(json!({"available":true,"port":port})),
@@ -202,12 +267,17 @@ pub fn port_status(
     }
 }
 
-fn render(all: &BTreeMap<String, Route>) -> Result<String> {
+pub(crate) fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     let (http, https) = listener_ports()?;
     let mut body = format!(
         "{{\n  admin unix//run/arivo-caddy/admin.sock\n  persist_config off\n  http_port {http}\n  https_port {https}\n}}\n"
     );
     for r in all.values().filter(|r| !r.external && r.enabled) {
+        ensure!(
+            !r.tcp,
+            "Сначала отключите правило TCP по SNI для {}",
+            r.host
+        );
         let addr = upstream(&r.target)?;
         if let Some(number) = r.host.strip_prefix(':') {
             let port = number.parse::<u16>()?;
@@ -273,9 +343,9 @@ fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     }
     Ok(body)
 }
-const PROXY: &str = "/usr/local/lib/arivo/caddy";
-const FILE: &str = "/etc/arivo-caddy/Caddyfile";
-const UNIT: &str = "/etc/systemd/system/arivo-caddy.service";
+pub(crate) const PROXY: &str = "/usr/local/lib/arivo/caddy";
+pub(crate) const FILE: &str = "/etc/arivo-caddy/Caddyfile";
+pub(crate) const UNIT: &str = "/etc/systemd/system/arivo-caddy.service";
 const UNIT_TEXT:&str="[Unit]
 Description=Arivo managed HTTPS gateway
 Wants=network-online.target
@@ -285,6 +355,7 @@ Type=notify
 ExecStart=/usr/local/lib/arivo/caddy run --config /etc/arivo-caddy/Caddyfile --adapter caddyfile
 ExecReload=/usr/local/lib/arivo/caddy reload --config /etc/arivo-caddy/Caddyfile --adapter caddyfile --address unix//run/arivo-caddy/admin.sock
 DynamicUser=yes
+BindReadOnlyPaths=-/var/lib/arivo-executor/served:/run/arivo-shared-tls
 StateDirectory=arivo-caddy
 RuntimeDirectory=arivo-caddy
 RuntimeDirectoryMode=0700
@@ -301,9 +372,104 @@ UMask=0077
 WantedBy=multi-user.target
 ";
 
-async fn provision(root: &Path) -> Result<()> {
+pub(crate) fn exact_caddy_unit() -> bool {
+    // Managed 0.2 installations predate the read-only certificate mount.
+    trusted_file(Path::new(UNIT)).unwrap_or_default()
+        && fs::read_to_string(UNIT).is_ok_and(|s| {
+            s == UNIT_TEXT
+                || s == UNIT_TEXT.replace(
+                    "BindReadOnlyPaths=-/var/lib/arivo-executor/served:/run/arivo-shared-tls\n",
+                    "",
+                )
+        })
+}
+
+pub(crate) fn file_hash(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut sha = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut sha)?;
+    Ok(data_encoding::HEXLOWER.encode(&sha.finalize()))
+}
+
+// Configurations and binaries live in fixed, privileged directories. Reject
+// redirected parents and dangling links even when the expected file is absent.
+pub(crate) fn trusted_file(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path.parent().context("Нет каталога прокси")?;
+    let dir = parent.symlink_metadata()?;
+    // SAFETY: geteuid has no arguments. The installing executor runs as root.
+    let uid = unsafe { libc::geteuid() };
+    ensure!(
+        dir.is_dir()
+            && dir.uid() == uid
+            && dir.mode() & 0o022 == 0
+            && parent.canonicalize()? == parent,
+        "Недоверенный каталог {}",
+        parent.display()
+    );
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+        "Недоверенный файл {}",
+        path.display()
+    );
+    Ok(true)
+}
+
+fn binary_stamp(path: &Path) -> Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.symlink_metadata()?;
+    ensure!(meta.is_file(), "Проверьте файл прокси");
+    Ok(serde_json::to_vec(&(
+        meta.dev(),
+        meta.ino(),
+        file_hash(path)?,
+    ))?)
+}
+
+// A candidate may never get as far as creating a unit. Record precisely the
+// inode we publish, before linking it into place without replacing another file.
+pub(crate) fn publish_binary(root: &Path, source: &Path, path: &Path) -> Result<()> {
+    ensure!(
+        trusted_file(source)? && !trusted_file(path)?,
+        "Файл прокси уже существует"
+    );
+    let receipt = root.join(format!(
+        "{}.installed",
+        path.file_name()
+            .context("Нет имени прокси")?
+            .to_string_lossy()
+    ));
+    write_atomic(&receipt, binary_stamp(source)?, 0o600)?;
+    fs::hard_link(source, path)?;
+    fs::File::open(path.parent().context("Нет каталога прокси")?)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn recorded_binary(root: &Path, path: &Path) -> Result<bool> {
+    let receipt = root.join(format!(
+        "{}.installed",
+        path.file_name()
+            .context("Нет имени прокси")?
+            .to_string_lossy()
+    ));
+    Ok(trusted_file(&receipt)?
+        && trusted_file(path)?
+        && crate::runtime::read_limited(&receipt, 256)? == binary_stamp(path)?)
+}
+
+pub(crate) async fn provision(root: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if Path::new(PROXY).is_file() {
+    let dest = Path::new(PROXY);
+    if dest.try_exists()? || dest.is_symlink() {
+        ensure!(
+            trusted_file(dest)? && (exact_caddy_unit() || recorded_binary(root, dest)?),
+            "Файл Caddy не принадлежит Arivo"
+        );
         return Ok(());
     }
     let (arch, checksum) = match std::env::consts::ARCH {
@@ -345,16 +511,16 @@ async fn provision(root: &Path) -> Result<()> {
         .context("Не удалось получить Caddy. Проверьте подключение к GitHub")?;
         fs::rename(tmp, &archive)?;
     }
-    use sha2::{Digest, Sha256};
-    let mut sum = Sha256::new();
-    std::io::copy(&mut fs::File::open(&archive)?, &mut sum)?;
-    if data_encoding::HEXLOWER.encode(&sum.finalize()) != checksum {
+    if file_hash(&archive)? != checksum {
         fs::remove_file(&archive)?;
         bail!("Неверная контрольная сумма Caddy")
     }
     let dir = Path::new(PROXY).parent().unwrap();
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    if !dir.try_exists()? {
+        fs::create_dir(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    }
+    ensure!(!trusted_file(dest)?, "Файл Caddy уже существует");
     let tmp = tempfile::Builder::new().prefix("proxy-").tempdir_in(dir)?;
     output(
         program("/usr/bin/tar")
@@ -369,13 +535,44 @@ async fn provision(root: &Path) -> Result<()> {
     .await?;
     let binary = tmp.path().join("caddy");
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
-    fs::rename(binary, PROXY)?;
+    publish_binary(root, &binary, dest)?;
     fs::remove_file(archive)?;
     Ok(())
 }
 // Local listen ports can differ from public ports behind a forwarding device.
 // Only the administrator of the socket-activated service can override them.
-fn listener_ports() -> Result<(u16, u16)> {
+pub(crate) fn listener_ports() -> Result<(u16, u16)> {
+    // Recovery, timer and removal commands do not run in the broker's
+    // environment. Reuse the validated listener pair on this installation.
+    if std::env::var_os("ARIVO_PROXY_HTTP_PORT").is_none()
+        && std::env::var_os("ARIVO_PROXY_HTTPS_PORT").is_none()
+    {
+        let state = Path::new(crate::gateway::ROOT);
+        if let Ok(raw) = fs::read(state.join("pending-network/ports"))
+            && let Ok((http, https)) = serde_json::from_slice::<(u16, u16)>(&raw)
+            && http > 0
+            && https > 0
+            && http != https
+        {
+            return Ok((http, https));
+        }
+        if owned_unit()
+            && let Ok(config) = fs::read_to_string(FILE)
+            && let Some((head, _)) = config.split_once("\n}\n")
+        {
+            let value = |key: &str| {
+                head.lines()
+                    .find_map(|s| s.trim().strip_prefix(key)?.parse::<u16>().ok())
+            };
+            if let (Some(http), Some(https)) = (value("http_port "), value("https_port "))
+                && http > 0
+                && https > 0
+                && http != https
+            {
+                return Ok((http, https));
+            }
+        }
+    }
     let read = |name: &str, default: u16| -> Result<u16> {
         Ok(match std::env::var(name) {
             Ok(s) => s.parse()?,
@@ -393,8 +590,14 @@ fn listener_ports() -> Result<(u16, u16)> {
 pub fn owned_unit() -> bool {
     fs::read_to_string(UNIT).is_ok_and(|s| s.starts_with("[Unit]\nDescription=Arivo managed"))
 }
-fn managed_listener(all: &BTreeMap<String, Route>) -> Result<bool> {
-    if has_sites(all) && owned_unit() && Path::new("/run/arivo-caddy/admin.sock").exists() {
+pub(crate) fn managed_listener(all: &BTreeMap<String, Route>) -> Result<bool> {
+    if all.values().any(|r| r.external && !r.host.starts_with(':')) {
+        return Ok(false);
+    }
+    if has_sites(all)
+        && (crate::gateway::running(crate::gateway::Engine::Caddy)
+            || crate::gateway::running(crate::gateway::Engine::Traefik))
+    {
         return Ok(true);
     }
     let (http, https) = listener_ports()?;
@@ -415,6 +618,16 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
     if !routes.values().any(|r| !r.external && r.enabled) {
         return Ok(false);
     }
+    let engine = crate::gateway::engine(root)?;
+    if engine == crate::gateway::Engine::Traefik {
+        crate::gateway::apply(root, engine, &routes).await?;
+        write_atomic(
+            &root.join("routes.json"),
+            serde_json::to_vec(&routes)?,
+            0o600,
+        )?;
+        return Ok(true);
+    }
     let path = Path::new(FILE);
     let old = fs::read_to_string(path)?;
     let (header, _) = old
@@ -424,7 +637,10 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
         header.contains("admin unix//run/arivo-caddy/admin.sock"),
         "Файл Caddy не принадлежит Arivo"
     );
-    let rendered = render(&routes)?;
+    let rendered = rendered(
+        &routes,
+        &crate::gateway_tls::certificates(root, engine, &routes)?,
+    )?;
     let (_, sites) = rendered
         .split_once("\n}\n")
         .context("Нет конфигурации сайтов")?;
@@ -450,7 +666,42 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
+pub(crate) async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
+    crate::gateway::apply(root, crate::gateway::engine(root)?, all).await
+}
+
+fn rendered(all: &BTreeMap<String, Route>, certs: &crate::traefik::Certificates) -> Result<String> {
+    let mut conf = render(all)?;
+    for (name, (cert, key)) in certs {
+        let crt = cert.file_name().unwrap().to_string_lossy();
+        let private = key.file_name().unwrap().to_string_lossy();
+        let heading = format!("\n{name} {{\n");
+        let from = if name.ends_with(".test") {
+            format!("{heading}  tls internal\n")
+        } else {
+            heading.clone()
+        };
+        ensure!(conf.contains(&from), "Не найден маршрут для сертификата");
+        conf = conf.replacen(
+            &from,
+            &format!(
+                "{heading}  tls /run/arivo-shared-tls/{crt} /run/arivo-shared-tls/{private}\n"
+            ),
+            1,
+        );
+        if !name.ends_with(".test") {
+            let root = crate::gateway_tls::TRANSFER_WEBROOT;
+            conf.push_str(&format!("\nhttp://{name} {{\n  handle_path /.well-known/acme-challenge/* {{\n    root * {root}\n    file_server\n  }}\n  handle {{\n    redir https://{name}{{uri}} 308\n  }}\n}}\n"));
+        }
+    }
+    Ok(conf)
+}
+
+pub(crate) async fn apply_caddy(
+    root: &Path,
+    all: &BTreeMap<String, Route>,
+    certs: &crate::traefik::Certificates,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if !all.values().any(|r| r.enabled && !r.external) {
         if owned_unit() {
@@ -463,7 +714,7 @@ async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
         }
         return Ok(());
     }
-    let mut conf = render(all)?;
+    let mut conf = rendered(all, certs)?;
     if has_sites(all)
         && let Ok(env) = fs::read_to_string("/etc/arivo/panel.env")
         && let Some(s) = env
@@ -483,9 +734,24 @@ async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755))?;
     let old = fs::read(path).ok();
+    let previous_unit = fs::read_to_string(UNIT).ok();
+    let update_unit = !certs.is_empty()
+        && owned_unit()
+        && previous_unit
+            .as_ref()
+            .is_some_and(|s| !s.contains("BindReadOnlyPaths="));
+    ensure!(
+        !path.is_symlink() && (!path.exists() || owned_unit()),
+        "Caddyfile принадлежит другой установке"
+    );
+    if old.as_deref() == Some(conf.as_bytes())
+        && crate::gateway::running(crate::gateway::Engine::Caddy)
+    {
+        return crate::caddy_probe::verify(all).await;
+    }
     write_atomic(path, conf, 0o644)?;
     let result = async {
-        if !Path::new(UNIT).exists() {
+        if !Path::new(UNIT).exists() || update_unit {
             write_atomic(Path::new(UNIT), UNIT_TEXT, 0o644)?;
             output(program("/usr/bin/systemctl").arg("daemon-reload"), 20, 4096).await?;
         } else {
@@ -501,27 +767,66 @@ async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
         )
         .await?;
         output(
-            program("/usr/bin/systemctl").args(["reload-or-restart", "arivo-caddy.service"]),
+            program("/usr/bin/systemctl").args([
+                if update_unit {
+                    "restart"
+                } else {
+                    "reload-or-restart"
+                },
+                "arivo-caddy.service",
+            ]),
             45,
             4096,
         )
         .await
         .context("Не удалось применить маршруты Caddy")?;
+        crate::caddy_probe::verify(all).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    if result.is_err()
-        && let Some(old) = old
-    {
-        write_atomic(path, old, 0o644)?;
+    if result.is_err() {
+        if let Some(old) = old {
+            write_atomic(path, old, 0o644)?;
+            if let Some(prior) = previous_unit
+                && update_unit
+            {
+                write_atomic(Path::new(UNIT), prior, 0o644)?;
+                let _ = output(program("/usr/bin/systemctl").arg("daemon-reload"), 25, 4096).await;
+            }
+            if owned_unit() {
+                let _ = output(
+                    program("/usr/bin/systemctl")
+                        .args(["reload-or-restart", "arivo-caddy.service"]),
+                    25,
+                    4096,
+                )
+                .await;
+            }
+        } else {
+            if owned_unit() {
+                let _ = output(
+                    program("/usr/bin/systemctl").args(["disable", "--now", "arivo-caddy.service"]),
+                    25,
+                    4096,
+                )
+                .await;
+            }
+            fs::remove_file(path)?;
+        }
     }
     result
 }
 pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
     let mut all = list(root)?;
     let id = item.config.id();
-    let had = all.values().any(|r| r.instance == id);
-    let port = item.config.publish;
+    let had = all.values().any(|r| {
+        r.instance == id || crate::bindings::custom(r) && r.instance.ends_with(&format!(":{id}"))
+    });
+    let port = if item.config.direct_public {
+        0
+    } else {
+        item.config.publish
+    };
     if !had && item.config.domains.is_empty() && port == 0 {
         return Ok(());
     }
@@ -531,6 +836,7 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
         "Настройте перенаправление во внешнем прокси"
     );
     all.retain(|_, r| r.instance != id);
+    crate::bindings::refresh(root, &mut all, Some(item)).await;
     let listener = (port != 0).then(|| format!(":{port}"));
     for host in item.config.domains.iter().chain(listener.iter()) {
         let external = if Some(host) == listener.as_ref() {
@@ -563,6 +869,8 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
                     })
                     .cloned(),
                 external,
+                tcp: false,
+                binding_port: None,
                 enabled: item.runtime.running,
             },
         );
@@ -580,7 +888,7 @@ pub async fn refresh(root: &Path) -> Result<Value> {
     let mut all = before.clone();
     let ids = all
         .values()
-        .filter(|r| r.instance != "@panel")
+        .filter(|r| !r.instance.starts_with('@'))
         .map(|r| r.instance.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let mut updates = Vec::new();
@@ -612,6 +920,7 @@ pub async fn refresh(root: &Path) -> Result<Value> {
             }
         }
     }
+    crate::bindings::refresh(root, &mut all, None).await;
     // The usual read-only discovery must not block a deploy while inspecting
     // Docker. Only commit if the route table and releases are still current.
     if all != before || !updates.is_empty() {
@@ -648,11 +957,10 @@ pub async fn diagnose_local(root: &Path, domain: &str) -> Result<Value> {
         .context("Домен не подключён на этом сервере")?;
     ensure!(route.enabled, "Маршрут выключен. Запустите инстанс");
     ensure!(
-        !route.external && owned_unit(),
+        !route.external && !route.tcp && crate::gateway::running(crate::gateway::engine(root)?),
         "HTTPS обслуживает внешний прокси. Проверьте его настройки"
     );
-    let cert = fs::read("/var/lib/arivo-caddy/.local/share/caddy/pki/authorities/local/root.crt")
-        .context("Локальный сертификат Caddy ещё не готов. Повторите проверку")?;
+    let cert = crate::gateway_tls::authority(root)?.into_bytes();
     let (_, port) = listener_ports()?;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -666,7 +974,7 @@ pub async fn diagnose_local(root: &Path, domain: &str) -> Result<Value> {
         .header(reqwest::header::HOST, domain)
         .send()
         .await
-        .context("Нет ответа HTTPS от Caddy. Проверьте локальный сертификат и маршрут")?;
+        .context("Нет ответа HTTPS от прокси. Проверьте локальный сертификат и маршрут")?;
     let code = response.status().as_u16();
     ensure!(
         code < 500,
@@ -686,15 +994,16 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
     hostname(domain)?;
     let _guard = crate::runtime::lock(root)?;
     let all = list(root)?;
+    let engine = crate::gateway::engine(root)?;
     ensure!(
         !domain.ends_with(".test")
             && all
                 .get(domain)
                 .is_some_and(|r| r.enabled && !r.external && !r.host.starts_with(':'))
-            && owned_unit()
-            && Path::new("/run/arivo-caddy/admin.sock").exists()
+            && crate::gateway::running(engine)
+            && !all[domain].tcp
             && listener_ports()? == (80, 443),
-        "Повтор доступен для активного публичного домена в Caddy этой панели"
+        "Повтор доступен для активного публичного домена под управлением Arivo"
     );
     let ip = crate::install::local_ip()
         .filter(|ip| crate::install::candidate(*ip))
@@ -733,6 +1042,10 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
         );
     }
     write_atomic(&marker, crate::now().to_string(), 0o600)?;
+    if engine == crate::gateway::Engine::Traefik {
+        crate::traefik::retry().await?;
+        return Ok(json!({"ready":false}));
+    }
     output(
         program(PROXY).args([
             "reload",
@@ -826,6 +1139,8 @@ mod tests {
             redirect_to: None,
             paths: BTreeMap::from([("/api".into(), "172.19.0.3:5000".into())]),
             external: false,
+            tcp: false,
+            binding_port: None,
             enabled: true,
         };
         let build = |r: &Route| BTreeMap::from([(r.host.clone(), r.clone())]);
@@ -899,6 +1214,8 @@ mod tests {
             target: "127.0.0.1:8080".into(),
             paths: Default::default(),
             redirect_to: None,
+            tcp: false,
+            binding_port: None,
             enabled: true,
             external: false,
         };
@@ -947,6 +1264,8 @@ mod tests {
             redirect_to: None,
             paths: BTreeMap::new(),
             external: false,
+            tcp: false,
+            binding_port: None,
             enabled: true,
         };
         let build = |r: Route| render(&BTreeMap::from([(r.host.clone(), r)]));

@@ -31,6 +31,8 @@ import {
 } from './client.js';
 import { showLogin } from './auth.js';
 import { watchBuild } from './reload.js';
+import { ports } from './ports.js';
+import { proxy } from './proxy.js';
 import { initTasks, watchTasks } from './deployments.js';
 import { initChoices } from './choices.js';
 import { applyAppearance, saveAppearance, theme } from './appearance.js';
@@ -77,6 +79,8 @@ const routes = {
   monitor: ['Мониторинг', overview],
   events: ['События', activity],
   traffic: ['Сеть', traffic],
+  ports: ['Порты', ports],
+  proxy: ['Прокси', proxy],
   settings: ['Настройки', accountSettings],
   appearance: ['Оформление', appearance],
   addresses: ['Адреса', addresses],
@@ -90,6 +94,8 @@ const groups = [
   ['alerts', 'integrations', 'settings'],
 ];
 const parents = {
+  ports: 'traffic',
+  proxy: 'traffic',
   'edit-project': 'projects',
   'project-logs': 'projects',
   'project-metrics': 'projects',
@@ -112,6 +118,14 @@ const parents = {
   workload: 'services',
 };
 const sections = [
+  [
+    'Сеть',
+    [
+      ['traffic', 'Трафик'],
+      ['ports', 'Порты'],
+      ['proxy', 'Прокси'],
+    ],
+  ],
   [
     'Настройки',
     [

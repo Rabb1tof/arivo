@@ -341,6 +341,9 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
         .create(true)
         .open(root.join("deployment.lock"))?;
     lock.try_lock().context("Уже выполняется задание на узле")?;
+    if matches!(op, Op::Apply | Op::Rollback) {
+        crate::netchange::guard(root)?;
+    }
     let tmp = tempfile::Builder::new()
         .prefix("update-")
         .tempdir_in(root)?;

@@ -18,6 +18,18 @@ fn earlier(path: &Path) -> Result<()> {
 #[tokio::test]
 async fn private_addresses_skip_public_renewal_before_account_creation() -> Result<()> {
     let home = tempfile::tempdir()?;
+    assert!(
+        renew_import(
+            home.path(),
+            "site.test",
+            home.path(),
+            80,
+            "https://127.0.0.1:1",
+            None
+        )
+        .await
+        .is_err()
+    );
     for address in ["127.0.0.1", "10.1.1.1", "192.0.2.1", "::1", "fc00::3"] {
         let err = renew(home.path(), address.parse()?).await.unwrap_err();
         assert!(err.to_string().contains("публичный IP"));

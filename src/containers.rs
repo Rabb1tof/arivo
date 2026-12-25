@@ -254,9 +254,8 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             if c.cpu > 0. {
                 cmd.arg("--cpus").arg(c.cpu.to_string());
             }
-            if c.bind > 0 {
-                cmd.arg("--publish")
-                    .arg(format!("127.0.0.1:{}:{}", c.bind, c.port));
+            for binding in c.mappings() {
+                cmd.arg("--publish").arg(binding);
             }
             cmd.arg(image);
             if !c.start.is_empty() {
@@ -268,6 +267,24 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             item.runtime.targets = vec![format!("docker:{name}")];
         }
         Method::Compose => {
+            // Reuse pinned images and named volumes when changing a direct binding.
+            // Never re-read the owner's (possibly changed) Compose source on restart.
+            if c.direct {
+                let path = dir.join("compose.json");
+                let mut model: serde_json::Value =
+                    serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
+                let service = model["services"]
+                    .get_mut(&c.service)
+                    .and_then(serde_json::Value::as_object_mut)
+                    .context("В релизе отсутствует основной сервис Compose")?;
+                let ports = c.mappings();
+                if ports.is_empty() {
+                    service.remove("ports");
+                } else {
+                    service.insert("ports".into(), json!(ports));
+                }
+                write_atomic(&path, serde_json::to_vec(&model)?, 0o600)?;
+            }
             command(
                 compose_cmd(root, item).args([
                     "up",
@@ -362,7 +379,7 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
     for route in &c.paths {
         paths.insert(route.prefix.clone(), endpoint(&route.service, route.port)?);
     }
-    item.runtime.endpoint = match (c.port, c.bind) {
+    item.runtime.endpoint = match (c.port, c.host_port()) {
         (0, _) => None,
         (port, 0) => Some(endpoint(primary, port)?),
         (_, local) => Some(format!("127.0.0.1:{local}")),

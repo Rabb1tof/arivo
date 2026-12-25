@@ -1,0 +1,140 @@
+.gateway-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+.gateway-main h2 small {
+  font-size: 0.76em;
+  font-weight: 400;
+}
+.proxy-screen p,
+.proxy-options small,
+.proxy-callout small,
+.extra-route small,
+.proxy-ca small,
+.gateway-stats small {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.55;
+  display: block;
+}
+.proxy-pending,
+#proxy-deadline {
+  border-color: var(--cta);
+  color: var(--cta);
+}
+.proxy-pending p {
+  color: var(--text);
+}
+.proxy-options,
+.proxy-ca {
+  display: grid;
+  gap: 12px;
+}
+.proxy-ca {
+  justify-items: start;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.proxy-ca code {
+  max-width: 100%;
+  font-size: 12px;
+}
+.engine-option,
+.extra-route,
+.proxy-callout {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.engine-option,
+.proxy-callout {
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+}
+.engine-option:hover:not(:disabled) {
+  border-color: var(--soft);
+}
+.engine-option[aria-pressed='true'] {
+  border-color: var(--cta);
+  background: color-mix(in srgb, var(--cta) 7%, var(--panel));
+  opacity: 1;
+}
+.engine-option i {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+}
+.engine-option[aria-pressed='true'] i {
+  background: var(--cta);
+  border-color: var(--cta);
+  color: #101319;
+}
+.engine-option svg,
+.proxy-callout svg {
+  flex: none;
+}
+.gateway-symbol {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--cta) 12%, transparent);
+  color: var(--cta);
+}
+.gateway-stats {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.gateway-stats b {
+  font-size: 24px;
+}
+.proxy-options small,
+.extra-route small,
+.proxy-callout small {
+  margin-top: 5px;
+}
+.extra-route,
+.proxy-callout {
+  flex-wrap: wrap;
+}
+.extra-route + .extra-route {
+  padding-top: 18px;
+  margin-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.proxy-callout .grow,
+.extra-route .grow {
+  min-width: 0;
+  flex: 1 1 210px;
+}
+.proxy-options .grow,
+.gateway-split > *,
+.proxy-screen,
+.gateway-split .card {
+  min-width: 0;
+}
+@media (max-width: 980px) {
+  .gateway-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .engine-option {
+    padding: 14px;
+    gap: 12px;
+  }
+  .gateway-stats small {
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+}

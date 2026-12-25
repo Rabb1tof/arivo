@@ -22,7 +22,11 @@ const HOME: &str = "/var/lib/arivo";
 const SYSTEM: &str = "/etc/systemd/system";
 const BINARY: &str = "/usr/local/bin/arivo";
 const RETAINED: &str = "/var/lib/arivo-executor/kept-apps";
-const UNITS: [(&str, &str); 6] = [
+const UNITS: [(&str, &str); 7] = [
+    (
+        "arivo-network-recover.service",
+        "Description=Arivo network rollback on startup",
+    ),
     (
         "arivo-cert.timer",
         "Description=Daily Arivo certificate check",
@@ -358,7 +362,7 @@ fn remove_file(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn check_tree(path: &Path) -> Result<()> {
+pub(crate) fn check_tree(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
@@ -383,7 +387,7 @@ fn check_tree(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn purge_tree(path: &Path) -> Result<()> {
+pub(crate) fn purge_tree(path: &Path) -> Result<()> {
     check_tree(path)?;
     if path.try_exists()? {
         fs::remove_dir_all(path)?;
@@ -468,6 +472,36 @@ fn preflight(apps: &BTreeMap<String, App>) -> Result<()> {
     Ok(())
 }
 fn check_gateway() -> Result<()> {
+    crate::traefik::check_removal()?;
+    for (name, desc) in [
+        (
+            crate::gateway_tls::SERVICE,
+            "Description=Arivo managed gateway certificate renewal",
+        ),
+        (
+            crate::gateway_tls::TIMER,
+            "Description=Arivo gateway certificate renewal schedule",
+        ),
+    ] {
+        unit_owned(Path::new(name), desc)?;
+    }
+    let helper = Path::new(crate::gateway_tls::RENEW_BIN);
+    if regular(helper)? {
+        root_directory(
+            helper
+                .parent()
+                .context("Нет каталога помощника продления")?,
+        )?;
+        let receipt = Path::new(ROOT).join("renew.sha256");
+        ensure!(
+            regular(&receipt)?
+                && [helper, receipt.as_path()].into_iter().all(|path| {
+                    fs::symlink_metadata(path).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+                })
+                && fs::read_to_string(receipt)? == crate::util::digest(fs::read(helper)?),
+            "Не удалось подтвердить принадлежность помощника продления"
+        );
+    }
     if !crate::routes::owned_unit() {
         return Ok(());
     }
@@ -500,11 +534,77 @@ fn check_gateway() -> Result<()> {
     }
     check_tree(Path::new("/var/lib/private/arivo-caddy"))
 }
-async fn remove_gateway(keep: bool, root: &Path) -> Result<()> {
-    if !crate::routes::owned_unit() {
+
+// Keep the helper and its receipt until installation has succeeded and
+// systemd has switched back to the installed executable.
+pub(crate) fn retained_lock() -> Result<Option<fs::File>> {
+    let marker = Path::new(RETAINED);
+    if !regular(marker)? {
+        return Ok(None);
+    }
+    let root = Path::new(ROOT);
+    root_directory(root)?;
+    let lock = crate::runtime::lock(root)?;
+    let meta = fs::symlink_metadata(marker)?;
+    ensure!(
+        meta.is_file()
+            && meta.uid() == 0
+            && meta.mode() & 0o077 == 0
+            && fs::read_to_string(marker)?.trim() == "Arivo",
+        "Не удалось подтвердить отметку сохранённых приложений"
+    );
+    check_gateway()?;
+    Ok(Some(lock))
+}
+
+pub(crate) async fn finish_reinstall() -> Result<()> {
+    use crate::gateway_tls::{RENEW_BIN, SERVICE, TIMER, schedule};
+    let helper = Path::new(RENEW_BIN);
+    if regular(helper)? || regular(Path::new(SERVICE))? || regular(Path::new(TIMER))? {
+        check_gateway()?;
+        schedule(false)
+            .await
+            .context("Не удалось вернуть штатную службу продления")?;
+    }
+    remove_file(helper)?;
+    remove_file(&Path::new(ROOT).join("renew.sha256"))?;
+    remove_file(Path::new(RETAINED))
+}
+
+// A rejected candidate can leave a verified binary before any service exists.
+// Never infer ownership from a filename or remove a replaced executable.
+fn remove_candidate(root: &Path, binary: &Path, unit: &Path) -> Result<()> {
+    if unit.is_symlink() || unit.try_exists()? || !binary.try_exists()? || binary.is_symlink() {
         return Ok(());
     }
+    if crate::routes::recorded_binary(root, binary)? {
+        fs::remove_file(binary)?;
+    }
+    Ok(())
+}
+
+async fn remove_gateway(keep: bool, root: &Path) -> Result<()> {
+    remove_candidate(
+        root,
+        Path::new(crate::routes::PROXY),
+        Path::new(crate::routes::UNIT),
+    )?;
+    remove_candidate(
+        root,
+        Path::new(crate::traefik::PROXY),
+        Path::new(crate::traefik::UNIT),
+    )?;
     if keep && crate::routes::preserve_apps(root).await? {
+        if Path::new(crate::gateway_tls::SERVICE).is_file() {
+            crate::gateway_tls::schedule(true).await?;
+        }
+        return Ok(());
+    }
+    remove_unit("arivo-gateway-renew.timer").await?;
+    remove_unit("arivo-gateway-renew.service").await?;
+    remove_file(Path::new(crate::gateway_tls::RENEW_BIN))?;
+    crate::traefik::remove().await?;
+    if !crate::routes::owned_unit() {
         return Ok(());
     }
     remove_unit("arivo-caddy.service").await?;
@@ -562,6 +662,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         return Ok(());
     }
     root_directory(root)?;
+    crate::netchange::guard(root)?;
     check_tree(root)?;
     check_gateway()?;
     if installed {
@@ -605,12 +706,18 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     } else {
         None
     };
+    crate::netchange::guard(root)?;
     let apps = inventory(&root.join("instances"))?;
     let panel_rules = installed
         && (regular(&config.join("ufw-https"))?
+            || regular(&config.join("ufw-http"))?
             || regular(&config.join("ufw-acme"))?
             || crate::routes::firewall::has_receipts(config));
-    let keep_gateway = keep && !apps.is_empty();
+    let keep_gateway = keep
+        && (!apps.is_empty()
+            || crate::routes::list(root)?
+                .values()
+                .any(crate::bindings::custom));
     if !keep {
         preflight(&apps)?;
     }
@@ -679,7 +786,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
                 "-ec",
                 concat!(
                     include_str!("../packaging/ufw.sh"),
-                    "\narivo_ufw_remove https\nif [ \"$1\" = purge ];then arivo_ufw_remove acme; arivo_ufw_prune;fi"
+                    "\narivo_ufw_remove https\narivo_ufw_remove http\nif [ \"$1\" = purge ];then arivo_ufw_remove acme; arivo_ufw_prune;fi"
                 ),
                 "arivo-ufw",
                 if keep_gateway { "keep" } else { "purge" },
@@ -723,13 +830,24 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
             remove_user("arivo-reader", "/nonexistent").await?;
         }
     }
-    if keep && !apps.is_empty() {
+    if keep_gateway {
         write_atomic(Path::new(RETAINED), "Arivo\n", 0o600)?;
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             if !matches!(
                 entry.file_name().to_str(),
-                Some("instances" | "routes.json" | "kept-apps")
+                Some(
+                    "instances"
+                        | "routes.json"
+                        | "kept-apps"
+                        | "gateway"
+                        | "gateway-ca"
+                        | "gateway-local"
+                        | "gateway-public"
+                        | "served"
+                        | "renew.sha256"
+                        | "management"
+                )
             ) {
                 if entry.file_type()?.is_dir() {
                     purge_tree(&entry.path())?;
@@ -759,6 +877,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn only_manifest_derived_names_and_private_tags_are_owned() -> Result<()> {
@@ -798,6 +917,35 @@ mod tests {
         model["services"]["web"]["image"] = json!(format!("{key}-web:abcdef012345"));
         model["services"]["web"]["labels"]["io.arivo.instance"] = json!("another");
         assert!(app.compose_assets(&key, release, &model).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_only_the_recorded_candidate_without_a_unit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        let stage = root.join("stage");
+        let dest = root.join("traefik");
+        let unit = root.join("arivo-traefik.service");
+        write_atomic(&stage, "signed executable", 0o755)?;
+        crate::routes::publish_binary(root, &stage, &dest)?;
+        assert!(crate::routes::publish_binary(root, &stage, &dest).is_err());
+        fs::write(&unit, "installed")?;
+        remove_candidate(root, &dest, &unit)?;
+        assert!(dest.exists());
+        fs::remove_file(&unit)?;
+        remove_candidate(root, &dest, &unit)?;
+        assert!(!dest.exists());
+
+        crate::routes::publish_binary(root, &stage, &dest)?;
+        write_atomic(&dest, "signed executable", 0o755)?;
+        remove_candidate(root, &dest, &unit)?;
+        assert_eq!(fs::read_to_string(&dest)?, "signed executable");
+        fs::remove_file(&dest)?;
+        std::os::unix::fs::symlink(&stage, &dest)?;
+        remove_candidate(root, &dest, &unit)?;
+        assert!(dest.is_symlink() && stage.exists());
         Ok(())
     }
 

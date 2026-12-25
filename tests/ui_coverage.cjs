@@ -27,10 +27,9 @@ async function startCoverage(page, suite) {
       if (!script.url) continue;
       const location = new URL(script.url);
       const file = location.pathname.slice(1);
-      const app =
-        suite === 'controls'
-          ? location.origin === 'https://panel.arivo.test'
-          : ['localhost', '127.0.0.1'].includes(location.hostname);
+      const app = ['controls', 'ports', 'proxy'].includes(suite)
+        ? location.origin === 'https://panel.arivo.test'
+        : ['localhost', '127.0.0.1'].includes(location.hostname);
       if (!app || !modules.includes(file)) continue;
       const code = source(file);
       if (script.source && code !== script.source.replaceAll('\r\n', '\n'))
@@ -62,7 +61,9 @@ async function startCoverage(page, suite) {
 
 function report(dir, liveOnly) {
   const data = {};
-  const suites = liveOnly ? ['browser', 'installed'] : ['browser', 'installed', 'controls'];
+  const suites = liveOnly
+    ? ['browser', 'installed']
+    : ['browser', 'installed', 'controls', 'ports', 'proxy'];
   const sourceVersion = version();
   for (const suite of suites) {
     const file = path.join(dir, suite + '.json');

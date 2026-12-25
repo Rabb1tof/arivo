@@ -1,6 +1,7 @@
 import {
   $,
   html,
+  help,
   paint,
   heading,
   button,
@@ -95,7 +96,7 @@ function renderList() {
                   html`<div><small>${text}</small><span data-value="${key}">—</span></div>`,
               )}
               <div class="svcActions">
-                ${s.monitor ? html`<span class="good" title="Запись истории включена">${icon('monitor', 16)}</span>` : ''}${status(s.running, 'Работает', s.state === 'failed' ? 'Ошибка' : 'Остановлен')}
+                ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${status(s.running, 'Работает', s.state === 'failed' ? 'Ошибка' : 'Остановлен')}
                 ${iconButton('service-menu', 'Действия · ' + s.name, 'more', s.id, 'ghost')}
               </div>
             </article>`,
@@ -151,7 +152,7 @@ export async function services(signal) {
   );
   const view = html`<div class="section-links">${controls}</div>
     <section>
-      ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Пока вы смотрите список, панель показывает доступные счётчики всех запущенных служб. История сохраняется только для выбранных служб и проектов Arivo.')}
+      ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Текущая нагрузка отображается автоматически для запущенных служб. Значок монитора отмечает запись истории. История сохраняется только для выбранных служб и проектов Arivo.')}
       <div class="spread wrap mb">
         <input
           type="search"
@@ -165,10 +166,6 @@ export async function services(signal) {
       <div id="inventory-warning" class="offline mb" ${inventory.warning ? '' : 'hidden'}>
         ${inventory.warning}
       </div>
-      <small class="service-info"
-        >Текущая нагрузка отображается автоматически. Значок ${icon('monitor', 15)} отмечает службы
-        с записью истории.</small
-      >
       <div class="card svcTable" id="service-rows"></div>
     </section>`;
   return {
@@ -221,10 +218,10 @@ on('service-config', (id) => {
           s.manageable === false
             ? html`<small>Управление этой системной службой защищено.</small>`
             : html`
-                ${toggle('manage', 'Управлять из Arivo', s.manage, 'manage-service', '', !inventory.control)}
-                <small
-                  >${s.kind === 'docker' ? 'Запуск, остановка, перезапуск и обновление образа. Остальные контейнеры останутся под наблюдением.' : 'Запуск, остановка и перезапуск выбранной службы.'}</small
-                >
+                <div class="row">
+                  ${toggle('manage', 'Управлять из Arivo', s.manage, 'manage-service', '', !inventory.control)}
+                  ${help(s.kind === 'docker' ? 'Запуск, остановка, перезапуск и обновление образа. Остальные контейнеры останутся под наблюдением.' : 'Запуск, остановка и перезапуск выбранной службы.', 'Возможности управления')}
+                </div>
                 <div id="restart-only" ${s.manage ? 'hidden' : ''}>
                   ${toggle('restart', 'Разрешить только перезапуск', s.restart, '', '', !inventory.control)}
                 </div>

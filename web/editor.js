@@ -36,8 +36,17 @@ import { domainEditor, domainValues } from './domain-fields.js';
 import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from './catalog.js';
 import { methods, header } from './projects.js';
 import { submitDeployment, submitTask, deploying } from './deployments.js';
+import { serverProxy } from './proxy.js';
 import { destinations, syncDestinations, selected, reviewPlacement } from './placements.js';
-import { suggestedPort, publicationHint, checkPort, validatePort } from './publication.js';
+import {
+  suggestedPort,
+  publicationHint,
+  directHint,
+  directRisk,
+  directPort,
+  checkPort,
+  validatePort,
+} from './publication.js';
 import { variableFields, readVariables, removedKeys } from './variables.js';
 import {
   serviceInput,
@@ -88,19 +97,22 @@ function model(f) {
     start: method !== 'compose' ? data.start : '',
     build: method === 'systemd' ? data.build : '',
     env: method === 'compose' ? composeEnv(f, env) : env,
-    ...(method === 'compose' && data.paths.trim() ? { paths: readPaths(data.paths) } : {}),
+    ...(!f.direct && method === 'compose' && data.paths.trim()
+      ? { paths: readPaths(data.paths) }
+      : {}),
     port: Number(data.port),
     publish: data.expose ? Number(data.publish) : 0,
+    ...(f.direct && data.expose ? { direct_public: true } : {}),
     bind: method !== 'systemd' ? Number(data.bind) : 0,
     memory: Number(data.memory),
     cpu: Number(data.cpu),
     restart: data.restart,
-    ...domainValues(f),
+    ...(f.direct ? { domains: [], redirect_aliases: false } : domainValues(f)),
     health: data.health.trim(),
   };
 }
 function settingsOnly(config) {
-  const { publish, domains, redirect_aliases, ...settings } = config;
+  const { publish, direct_public, domains, redirect_aliases, ...settings } = config;
   return JSON.stringify(settings);
 }
 function addressesOnly(f, config) {
@@ -129,7 +141,7 @@ function sync(f) {
   f.elements.repo.required = git;
   f.querySelector('[data-git]').hidden = !git || !f.elements.repo.value.trim();
   $('#detect-hint').textContent = 'Ветка ' + (f.elements.branch.value || 'main');
-  $('#source-hint').textContent = git
+  f.elements.source.closest('.field-help').querySelector('[data-action=help]').dataset.id = git
     ? method === 'docker'
       ? 'Если файл называется Dockerfile, поле можно оставить пустым.'
       : method === 'compose'
@@ -173,25 +185,58 @@ function sync(f) {
           ? 'target/release/app'
           : 'my-app';
   f.elements.port.closest('label').querySelector('span').textContent =
-    method === 'systemd' ? 'Локальный порт' : 'Порт контейнера';
+    method === 'systemd' ? (f.direct ? 'Порт приложения' : 'Локальный порт') : 'Порт контейнера';
   const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
   if ($('#domain-fields').parentNode !== domainSlot) domainSlot.append($('#domain-fields'));
   const { expose, publish, port, domains, bind } = f.elements;
-  $('#publish-options').hidden = !expose.checked;
-  publish.disabled = !expose.checked;
-  publish.required = expose.checked;
-  port.required = expose.checked || !!domains.value.trim();
-  port.closest('label').hidden = f.dataset.mode === 'simple' && !port.required && !port.value;
-  if (expose.checked && !publish.dataset.manual) {
-    publish.value = suggestedPort(Number(port.value), method, Number(bind.value));
+  for (const name of [
+    '#target-names',
+    '#domain-fields .domain-editor',
+    '#target-zones',
+    '#domain-hint',
+    '#compose-paths',
+  ]) {
+    $(name).hidden = !!f.direct;
   }
-  $('#private-note').hidden = port.required;
+  $('#no-proxy-note').hidden = !f.direct;
+  const publishing = expose.checked;
+  const native = f.direct && method === 'systemd';
+  publish.readOnly = !!native;
+  port.min = method === 'systemd' ? '1024' : '1';
+  $('#publication-risk').textContent = f.direct ? directRisk(method) : publicationHint;
+  $('#direct-restart').hidden =
+    !f.direct ||
+    !f.existing ||
+    !f.initial ||
+    f.initial.publish === (publishing ? Number(publish.value) : 0);
+  $('#publish-options').hidden = !publishing;
+  publish.disabled = !publishing;
+  publish.required = publishing;
+  port.required = publishing || (!f.direct && !!domains.value.trim());
+  $('#launch-port').hidden =
+    !f.direct && f.dataset.mode === 'simple' && !port.required && !port.value;
+  const localPort = directPort(Number(port.value), method === 'systemd' ? 0 : Number(bind.value));
+  if (publishing && (native || !publish.dataset.manual)) {
+    publish.value = native
+      ? port.value
+      : f.direct
+        ? localPort || ''
+        : suggestedPort(Number(port.value), method, Number(bind.value));
+  }
+  if (f.direct) {
+    const external = publishing ? Number(publish.value) : 0;
+    $('#direct-status').textContent = localPort
+      ? external
+        ? 'localhost:' + localPort + ' · IP:' + external
+        : 'Только localhost:' + localPort
+      : 'Без прокси · порт не задан';
+  }
   checkPort(f);
   syncPublicUrl(f);
   const paths = f.elements.paths.value.trim();
   $('#compose-paths summary').textContent = paths ? 'Изменить маршруты' : 'Добавить путь для API';
   const summary = $('#route-summary');
-  summary.hidden = !paths || !!f.dataset.preview;
+  summary.hidden = !!f.direct || !paths || !!f.dataset.preview;
   if (paths)
     paint(
       summary,
@@ -361,14 +406,15 @@ function resetLaunch(form) {
 export async function editor(signal) {
   const edit = state.route === 'edit-project',
     fork = state.route === 'fork';
-  const [items, book, access, nodes] = await Promise.all([
+  const [items, book, access, nodes, gateway] = await Promise.all([
     call('projects', {}, signal),
     readCatalog(signal),
     state.node === 'local' ? panel('access', {}, signal) : null,
     edit ? state.nodes : panel('nodes', {}, signal),
+    serverProxy(signal),
   ]);
   if (!signal.aborted) state.nodes = nodes;
-  const free = inventory(book, items, [], access)
+  const free = inventory(book, items, gateway?.routes.filter((r) => r.enabled) || [], access)
     .filter((r) => r.kind === 'free')
     .map((r) => r.host);
   let p = items.find((i) => i.id === state.id);
@@ -420,8 +466,7 @@ export async function editor(signal) {
       </div>
       <div class="col choose-options">
         ${select('method', 'Способ запуска', Object.entries(methods), p.method, 'launch-method')}
-        ${field('source', 'Источник', p.source)}
-        <small id="source-hint"></small>
+        ${field('source', 'Источник', p.source, { hint: 'Укажите источник для запуска.' })}
       </div>
       <div data-methods="compose" class="col compose-settings">
         <div id="compose-target" class="choose-options">${serviceInput(p.service)}</div>
@@ -432,31 +477,34 @@ export async function editor(signal) {
         <div id="route-summary" class="domainExample" hidden></div>
         <details id="compose-paths">
           <summary>Маршруты по домену</summary>
-          ${area('paths', 'Путь, сервис и порт', writePaths(p.paths), '/api api:5000', 3)}
-          <small
-            >Один путь на строку. Префикс передаётся приложению. Остальные запросы получит основной
-            сервис.</small
-          >
+          ${area('paths', 'Путь, сервис и порт', writePaths(p.paths), '/api api:5000', 3, 'Один путь на строку. Префикс передаётся приложению. Остальные запросы получит основной сервис.')}
         </details>
       </div>
       <div id="other-domain-slot">
         <div id="domain-fields">
+          <div id="no-proxy-note" class="row" hidden>
+            <b id="direct-status"></b
+            >${help(directHint + ' Укажите внутренний порт для приложения. Бот может работать без порта. Порты контейнера ниже 1024 получают на сервере номер 18000 плюс номер порта.', 'Порты без прокси')}
+          </div>
           <div class="target-names" id="target-names">${chooseName(free)}</div>
           ${domainEditor('domains', fork ? [] : p.domains, !fork && p.redirect_aliases)}
           <div class="target-zones" id="target-zones">${chooseZone(book.zones)}</div>
           <div id="domain-hint"></div>
-          ${numberField('port', 'Порт', fork && p.method === 'systemd' ? '' : p.port, 1, 65535)}
+          <div id="launch-port">
+            ${field('port', 'Порт', (fork && p.method === 'systemd' ? '' : p.port) || '', { type: 'number', min: 1, max: 65535, placeholder: 'Не задан', hint: 'В Docker укажите порт, который слушает приложение внутри контейнера. Для systemd укажите порт сервиса и используйте HOST и PORT. Внешние порты из Compose автоматически не открываются.' })}
+          </div>
           ${toggle('expose', 'Открыть доступ по IP и порту', edit && !!p.publish)}
           <div class="col" id="publish-options" hidden>
             ${numberField('publish', 'Внешний порт сервера', edit ? p.publish : '', 1024, 65535)}
             <div class="port-status" role="status"></div>
-            <small>${publicationHint}</small>
+            <div class="row">
+              <small class="warn" id="publication-risk"></small
+              >${help('На одном IP или имени браузер может отправить cookie панели на другой порт. Для недоверенного приложения используйте отдельное имя или профиль браузера. Для защищённого доступа подключите домен с HTTPS.', 'Риски прямого доступа')}
+            </div>
           </div>
-          <small id="private-note"
-            >Публичный адрес не задан. Порт можно опубликовать после запуска.</small
-          >
+          <small id="direct-restart" hidden>Изменение прямого доступа перезапустит инстанс.</small>
           <div data-pro data-methods="docker compose">
-            ${numberField('bind', 'Локальный порт сервера · только 127.0.0.1', fork ? '' : p.bind, 1024, 65535)}
+            ${field('bind', 'Локальный порт сервера', fork ? '' : p.bind || '', { type: 'number', min: 1024, max: 65535, placeholder: 'По умолчанию', hint: 'Этот порт доступен через 127.0.0.1 на сервере. В режиме без прокси он заменяет автоматически выбранный. Если указать тот же порт для прямого доступа по IP, он будет доступен на всех интерфейсах.' })}
           </div>
         </div>
       </div>
@@ -482,7 +530,7 @@ export async function editor(signal) {
       ],
       edit ? 'pro' : 'simple',
     ),
-    'В простом режиме достаточно имени и источника. Для доступа из браузера укажите домен или откройте порт. В «Профи» доступны команды, переменные, локальный порт и лимиты. При переключении заполненные поля сохраняются.',
+    'В простом режиме задайте имя и источник. Для сайта укажите порт. По умолчанию прямой доступ по IP закрыт. В «Профи» доступны команды, переменные, локальный порт и лимиты. При переключении заполненные поля сохраняются.',
   );
   const config = card(
     'Ресурсы и запуск',
@@ -516,9 +564,7 @@ export async function editor(signal) {
         <div class="col">${source}</div>
         <div data-pro class="col">${variables}${config}</div>
         <div class="col deploy-bottom">
-          <small data-simple id="advanced-note"
-            >В «Профи» можно указать порт, команды, переменные и лимиты.</small
-          >
+          <small data-simple id="advanced-note"></small>
           <div id="save-status" role="status" hidden></div>
           <div class="error" role="alert"></div>
           <div class="actions end">
@@ -531,6 +577,7 @@ export async function editor(signal) {
       </form>`,
     mount() {
       const f = $('#deploy-form');
+      f.direct = gateway?.engine === 'none' && gateway.managed !== false;
       f.elements.method.disabled = edit;
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
@@ -549,6 +596,8 @@ export async function editor(signal) {
         const name = e.target.name;
         if (name === 'destination' || name === 'additional') {
           if (name === 'destination') {
+            f.elements.expose.checked = false;
+            delete f.elements.publish.dataset.manual;
             delete f.serverIp;
             suggestions.delete(f);
             $('#detected').replaceChildren();
@@ -611,13 +660,15 @@ onChange('destination', async (id, el) => {
   const f = el.form;
   if (!id) return;
   syncDestinations(f);
-  const [book, items, access] = await Promise.all([
+  const [book, items, access, gateway] = await Promise.all([
     readCatalog(undefined, id),
     call('projects', {}, undefined, id),
     id === 'local' ? panel('access') : null,
+    serverProxy(undefined, id),
   ]);
   if (!f.isConnected || id !== f.targetNode) return;
-  const free = inventory(book, items, [], access)
+  f.direct = gateway?.engine === 'none' && gateway.managed !== false;
+  const free = inventory(book, items, gateway?.routes.filter((r) => r.enabled) || [], access)
     .filter((r) => r.kind === 'free')
     .map((r) => r.host);
   paint('#target-names', html`${chooseName(free)}`);
@@ -695,9 +746,14 @@ async function preview(f) {
       ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : html`<small>Исходный файл не публикует порты.</small>`}
       <div>
         <span>${result.service}${resolved.port ? ':' + resolved.port : ''}</span
-        ><b>${result.bind ? '127.0.0.1:' + result.bind : 'Внутренняя сеть Docker'}</b>
+        ><b
+          >${resolved.direct_public ? 'IP сервера:' + resolved.publish : result.bind ? '127.0.0.1:' + result.bind : 'Внутренняя сеть Docker'}</b
+        >
       </div>
-      ${[...resolved.domains, ...(resolved.publish ? ['IP:' + resolved.publish] : [])].map(
+      ${[
+        ...resolved.domains,
+        ...(resolved.publish && !resolved.direct_public ? ['IP:' + resolved.publish] : []),
+      ].map(
         (host) =>
           html`<div><span>${host}/</span><code>${resolved.service}:${resolved.port}</code></div>
             ${resolved.paths?.map((r) => html`<div><span>${host}${r.prefix}</span><code>${r.service}:${r.port}</code></div>`)}`,
@@ -735,7 +791,10 @@ onForm('deploy', async (data, f) => {
       const changes = { id: f.projectId };
       if (draft.redirect_aliases !== f.initial.redirect_aliases)
         changes.redirect_aliases = draft.redirect_aliases;
-      if (draft.publish !== f.initial.publish) changes.publish = draft.publish;
+      if (draft.publish !== f.initial.publish) {
+        changes.publish = draft.publish;
+        if (draft.direct_public) changes.direct_public = true;
+      }
       if (JSON.stringify(draft.domains) !== JSON.stringify(f.initial.domains))
         changes.domains = draft.domains;
       if (changes.domains) {

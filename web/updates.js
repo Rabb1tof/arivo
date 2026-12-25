@@ -1,6 +1,7 @@
 import {
   $,
   html,
+  help,
   toggle,
   on,
   onChange,
@@ -151,7 +152,7 @@ export async function updates(signal) {
           </div>
           <div class="release-daily spread wrap">
             ${toggle('daily', 'Проверять раз в сутки', r.checks, 'update-checks')}
-            <small>Установка только после подтверждения</small>
+            ${help('Ежедневная проверка не устанавливает обновления. Установка начнётся только после вашего подтверждения.', 'Проверка обновлений')}
           </div>
           ${release.last?.message ? html`<small class="break">${release.last.message}</small>` : ''}
         </section>

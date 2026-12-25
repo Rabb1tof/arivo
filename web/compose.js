@@ -34,7 +34,7 @@ export const writePaths = (paths = []) =>
 export function syncPublicUrl(f) {
   const input = f.elements.namedItem('compose.PUBLIC_URL');
   if (!input || input.dataset.manual || f.savedVars?.includes('PUBLIC_URL')) return;
-  const host = f.elements.domains.value.split(',')[0].trim().toLowerCase();
+  const host = f.direct ? '' : f.elements.domains.value.split(',')[0].trim().toLowerCase();
   const server = f.serverIp || ((f.targetNode ?? state.node) === 'local' ? location.hostname : '');
   input.value = host
     ? 'https://' + host
@@ -57,15 +57,15 @@ export function chooseService(f) {
   }
   const paths = f.elements.paths;
   if (!paths.dataset.manual && f.dataset.mode && !f.existing) {
-    paths.value = service === info?.primary ? writePaths(info?.paths) : '';
+    paths.value = !f.direct && service === info?.primary ? writePaths(info?.paths) : '';
   }
   const note = $('#compose-port');
   note.hidden = !ports.length;
   note.textContent =
     ports.length > 1
-      ? 'Порты контейнера · ' + ports.join(', ') + '. Выберите нужный в «Профи».'
+      ? 'Порты контейнера · ' + ports.join(', ') + '. Выберите нужный порт.'
       : ports.length
-        ? 'Порт контейнера · ' + ports[0] + '. Внешние порты не публикуются автоматически.'
+        ? 'Порт контейнера · ' + ports[0]
         : '';
   syncPublicUrl(f);
 }

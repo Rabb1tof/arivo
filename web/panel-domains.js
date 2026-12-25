@@ -1,5 +1,6 @@
 import {
   html,
+  help,
   paint,
   field,
   form,
@@ -50,15 +51,13 @@ function panelNames(addr) {
     )}
     ${
       change && names.length > 1
-        ? html`<div class="col">
+        ? html`<div class="row">
             ${toggle('redirect_panel', 'Перенаправлять на основной домен', redirects, 'panel-redirect', primary, !redirects && location.hostname !== primary)}
-            <small
-              >${!redirects && location.hostname !== primary ? 'Для включения откройте настройки на основном домене.' : 'Ссылки сохранят путь и параметры. Доступ по IP и через localhost не изменится.'}</small
-            >
+            ${help(!redirects && location.hostname !== primary ? 'Для включения откройте настройки на основном домене.' : 'Ссылки сохранят путь и параметры. Доступ по IP и через localhost не изменится.', 'Перенаправление доменов панели')}
           </div>`
         : ''
     }
-    ${!names.length && !addr.pending ? html`<small>Можно подключить до 128 адресов. Подтвердите вход на каждом новом домене.</small>` : ''}
+    ${!names.length && !addr.pending ? html`<small>Нет подключённых доменов</small>` : ''}
   </section>`;
 }
 on('panel-primary', (domain) =>
@@ -105,10 +104,10 @@ onChange('panel-redirect', (_, input, domain) => {
 
 function localNotice(name) {
   if (!name.endsWith('.test')) return '';
-  return html`<small class="local-domain-hint"
-    >Локальный адрес. Добавьте <code class="break">${name}</code> в hosts на устройстве, с которого
-    открываете панель. Для каждого имени нужна своя запись или место в строке с тем же IP.</small
-  >`;
+  return html`<div class="local-domain-hint row">
+    <small>Локальный адрес</small
+    >${help('Добавьте ' + name + ' в hosts на устройстве, с которого открываете панель. Для каждого имени нужна своя запись или место в строке с тем же IP.', 'Настройка локального адреса')}
+  </div>`;
 }
 function probeButton(domain) {
   if (domain.endsWith('.test')) return '';
@@ -138,14 +137,14 @@ on('retry-https', (domain, el) => {
     'Повторить настройку HTTPS?',
     'Домен ' +
       domain +
-      '. Arivo проверит DNS и сертификат. Если HTTPS ещё не готов, Caddy перечитает маршруты сервера и повторит выпуск. Повтор доступен раз в 5 минут.',
+      '. Arivo проверит DNS и сертификат. Если HTTPS ещё не готов, Arivo запросит повторную попытку у прокси. Повтор доступен раз в 5 минут.',
     'Проверить и повторить',
     async () => {
       const r = await mutate('retry-https', { domain, confirm: true }, node);
       toast(
         r.ready
           ? 'Сертификат уже действует.'
-          : 'Запрос передан Caddy. Проверьте HTTPS через несколько минут.',
+          : 'Запрос передан прокси. Проверьте HTTPS через несколько минут.',
       );
     },
     'primary',
@@ -177,7 +176,7 @@ export function panelDomains(addr, free) {
             >${addr.pending}</a
           >. Подтверждение сохранит другие домены и локальный вход.
           ${addr.private || addr.mode === 'private' ? 'Вход по частному IP останется включён.' : ''}
-          ${addr.ip_enabled ? 'Вход по публичному IP останется включён. Отключить его можно в настройках адресов.' : ''}
+          ${addr.ip_enabled ? 'Вход по IP останется включён. Отключить его можно в настройках адресов.' : ''}
         </p>
         ${localNotice(addr.pending)} ${probeButton(addr.pending)}
         <div class="actions">
@@ -189,7 +188,7 @@ export function panelDomains(addr, free) {
   const names = addr.domains || [];
   const more = addr.managed && addr.local_port && names.length < nameLimit;
   return html`<div class="domain-panel-layout">
-    ${card('Домены панели', html`${panelNames(addr)}`, html`<small>${names.length} из ${nameLimit}</small>`)}
+    ${card('Домены панели', html`${panelNames(addr)}`, html`<small>${names.length} из ${nameLimit}</small>`, 'Можно подключить до 128 имён. Подтвердите вход на каждом новом домене. Включённый доступ по IP и localhost сохранятся.')}
     ${card(
       addr.pending ? 'Проверка адреса' : 'Подключить домен',
       html`
@@ -206,10 +205,6 @@ export function panelDomains(addr, free) {
                 >${names.length >= nameLimit ? 'Подключено 128 доменов. Освободите одно из имён.' : 'Для домена нужны локальный вход и исполнитель Arivo.'}</small
               >`
         }
-        <small
-          >Новый адрес подтверждается отдельно. Действующие домены, частный IP и localhost
-          сохранятся.</small
-        >
         <div class="actions">
           ${button('go', 'Настройки входа', { id: 'settings', symbol: 'settings' })}
           ${addr.managed && [...names, addr.pending].some((d) => d && !d.endsWith('.test')) ? portButton('@panel') : ''}

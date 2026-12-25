@@ -1,6 +1,6 @@
 // The server owns a job. Leaving the editor never cancels or resubmits it.
 import { $, html, paint, button, icon, on, stamp } from './components.js';
-import { state, signedIn, request, refresh } from './client.js';
+import { state, signedIn, request, refresh, requestId } from './client.js';
 import { checkPublication, reviewPorts } from './firewall.js';
 
 const tasks = new Map();
@@ -224,7 +224,7 @@ export const submitDeployment = (payload, targetConfig = payload.config, node = 
   submitTask('deploy', payload, targetConfig, node);
 export async function submitTask(operation, payload, targetConfig, node = state.node) {
   const { project, instance, method } = targetConfig;
-  const id = crypto.randomUUID();
+  const id = requestId();
   const target = targetConfig.id || project + ':' + instance;
   const active = list().find(
     (t) =>

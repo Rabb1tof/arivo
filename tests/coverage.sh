@@ -37,6 +37,10 @@ root=$PWD
 (
     cd "$work"
     "$tests"
+    if [[ -n "${ARIVO_PROXY_CACHE:-}" ]];then
+        ARIVO_TEST_CADDY="$ARIVO_PROXY_CACHE/caddy" ARIVO_TEST_TRAEFIK="$ARIVO_PROXY_CACHE/traefik" \
+            "$tests" --ignored --test-threads=1 caddy_live traefik_live
+    fi
     python3 "$root/tests/http_smoke.py" "$app"
     python3 "$root/tests/http_scenarios.py" "$app"
     python3 "$root/tests/agent_scenarios.py" "$app"
@@ -45,6 +49,9 @@ if [[ "${ARIVO_BROWSER_TESTS:-}" == yes ]]; then
     export ARIVO_UI_COVERAGE="$work/browser"
     node tests/browser.cjs "$app"
     node tests/controls.cjs
+    node tests/ports.cjs
+    node tests/proxy.cjs
+    node tests/tooltips.cjs
 fi
 if [[ "${ARIVO_ACME_TESTS:-}" == yes ]]; then
     bash tests/acme.sh

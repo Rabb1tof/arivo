@@ -454,6 +454,33 @@ class LoginMethods(unittest.TestCase):
                 self.assertIn("Max-Age=0",r.getheader('Set-Cookie'))
             p.node('overview',expected=401,**headers)
 
+    def test_scoped_browser_path_is_bound_to_the_tab_and_cleared_on_logout(self):
+        with serve() as (p,code,_):
+            step=p.send("auth/begin",{"name":"owner","code":code})
+            body=json.dumps({"ticket":step["ticket"],"method":"password","password":uuid.uuid4().hex}).encode()
+            client={"X-Arivo-Browser":"1","X-Arivo-Scoped":"1"}
+            with raw(p,"/api/v1/auth/activate",body,client) as r:
+                self.assertEqual(r.status,200)
+                cookie=r.getheader("Set-Cookie")
+                issued=json.load(r)
+                p.token=issued["token"]
+                prefix="/api/v1/tab/"+issued["scope"]+"/"
+                self.assertNotIn(p.token,prefix)
+                self.assertIn("Path="+prefix,cookie)
+            client["Cookie"]=cookie.split(";")[0]
+            with raw(p,prefix+"nodes/local/overview",b"{}",client) as r:
+                self.assertEqual(200,r.status)
+            with raw(p,"/api/v1/tab/other/nodes/local/overview",b"{}",client) as r:
+                self.assertEqual(401,r.status)
+            with raw(p,prefix+"nodes/local/overview",b"{}",client,session=False) as r:
+                self.assertEqual(401,r.status)
+            with raw(p,prefix+"auth/logout",b"{}",client) as r:
+                self.assertEqual(200,r.status)
+                self.assertIn("Max-Age=0",r.getheader("Set-Cookie"))
+                self.assertIn("Path="+prefix,r.getheader("Set-Cookie"))
+            with raw(p,prefix+"nodes/local/overview",b"{}",client) as r:
+                self.assertEqual(401,r.status)
+
     def test_daily_summary_cannot_outlive_the_last_connected_destination(self):
         with serve() as (p,code,_):
             p.enroll(code)

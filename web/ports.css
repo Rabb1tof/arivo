@@ -1,0 +1,77 @@
+.port-panel #port-query {
+  max-width: 20rem;
+}
+.port-panel #port-tabs {
+  min-width: 0;
+  max-width: 100%;
+}
+.port-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(8rem, auto);
+  align-items: center;
+  gap: 18px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+.port-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.port-row > .btn,
+.port-row > .actions {
+  justify-self: end;
+}
+.port-detail {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.port-detail > div > small,
+[data-form='port-apply'] details small {
+  display: block;
+}
+.port-pending,
+.port-warning {
+  border: 1px solid color-mix(in srgb, var(--gold), transparent 50%);
+  background: color-mix(in srgb, var(--gold) 5%, var(--panel));
+}
+.port-warning {
+  border-radius: 12px;
+  padding: 16px;
+  display: grid;
+  gap: 10px;
+}
+.port-warning input[type='checkbox'] {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  accent-color: var(--cta);
+}
+.port-warning label,
+[data-form='port-apply'] summary {
+  cursor: pointer;
+}
+@media (max-width: 860px) {
+  .port-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px;
+  }
+  .port-row > :nth-child(3) {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+  .port-panel #port-query {
+    max-width: none;
+  }
+}
+@media (max-width: 560px) {
+  .port-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .port-row > .actions {
+    width: 100%;
+  }
+}

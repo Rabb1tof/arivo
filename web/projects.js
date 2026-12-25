@@ -33,6 +33,7 @@ import { state, call, mutate, go, refresh } from './client.js';
 import { unavailable } from './targets.js';
 import { logView } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
+import { serverProxy } from './proxy.js';
 import { deploying, pending, currentTask, taskBadge, submitDeployment } from './deployments.js';
 import { checkPublication } from './firewall.js';
 import { detailChart, draw, addPoint, rangePicker } from './charts.js';
@@ -43,7 +44,13 @@ export const methods = {
   systemd: 'Без Docker · systemd',
 };
 const symbols = { docker: 'projects', compose: 'layers', systemd: 'terminal' };
-const route = (p) => addresses(p)[0] || (p.port ? 'Без внешнего адреса' : 'Без HTTP-порта');
+const route = (p) =>
+  addresses(p)[0] ||
+  (p.direct && p.local_port && !p.publish
+    ? 'localhost:' + p.local_port + ' · на сервере'
+    : p.port
+      ? 'Без внешнего адреса'
+      : 'Без HTTP-порта');
 function usage(p, s) {
   const values = p.runtime.targets.map((id) => s?.services?.[id]).filter(Boolean);
   const sum = (k) =>
@@ -270,6 +277,7 @@ export async function project(signal) {
   if (state.route === 'project-logs') return logView(p.project, p.runtime.targets, top);
   if (state.route === 'branches') return branches(p, all, top, signal);
   if (state.route === 'project-metrics') return metrics(p, top, signal);
+  const gateway = await serverProxy(signal);
   return {
     view: html`${top}
       <div class="split setup">
@@ -301,7 +309,7 @@ export async function project(signal) {
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
         <div class="col">
-          ${card('Доступ к приложению', publication(p))}
+          ${card('Доступ к приложению', publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !unavailable(state.nodes.find((n) => n.id === state.node))))}
           ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
           ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
@@ -367,11 +375,11 @@ async function metrics(p, top, signal) {
 }
 function hookInfo(id, secret) {
   return html`<div class="domainExample">
-    <small
-      >В настройках репозитория добавьте webhook для событий push. Сервер Git должен иметь доступ к
-      этому адресу.</small
-    ><small>URL для push</small
-    ><code class="break">${location.origin}/hooks/${state.node}/${id}</code>
+    <div class="row">
+      <small>URL для push</small
+      >${help('В настройках репозитория добавьте webhook для событий push. Сервер Git должен иметь доступ к этому адресу.', 'Как подключить Git')}
+    </div>
+    <code class="break">${location.origin}/hooks/${state.node}/${id}</code>
     ${secret ? html`<small>Секрет показывается один раз</small><code class="break">${secret}</code>` : ''}
   </div>`;
 }
@@ -402,12 +410,9 @@ async function branches(p, items, top, signal) {
               ],
               r.mode,
               'rule-mode',
+              'Выбранные инстансы обновляются при изменении своей ветки. Чтобы создавать новые инстансы, выберите правило проекта и включите создание для новых веток.',
             )}
             <div class="col" id="rule-fields" ${r.mode === 'off' ? 'hidden' : ''}>
-              <small id="rule-existing" ${advanced ? 'hidden' : ''}
-                >Каждый выбранный инстанс обновится при изменении своей ветки. Новые инстансы не
-                создаются.</small
-              >
               <div id="branch-list" ${r.mode === 'selected' ? '' : 'hidden'}>
                 ${field('refs', 'Ветки через запятую', r.branches.join(', '))}
               </div>
@@ -431,14 +436,14 @@ async function branches(p, items, top, signal) {
                   ${field('pattern', 'Шаблон адреса', r.pattern, { placeholder: '{project}-{instance}.example.org' })}
                 </fieldset>
               </div>
-              ${id ? html`${hookInfo(id)}${toggle('rotate', 'Выпустить новый секрет', false)}` : html`<small>После сохранения появятся адрес и секрет для настройки webhook в Git.</small>`}
+              ${id ? html`${hookInfo(id)}${toggle('rotate', 'Выпустить новый секрет', false)}` : ''}
             </div>
           `,
           'Сохранить правило',
           p.project,
         ),
         '',
-        'Правило общее для проекта. Остановленные инстансы остаются выключенными.',
+        'Правило общее для проекта на этом сервере. После сохранения появятся адрес и секрет для настройки webhook в Git. Остановленные инстансы остаются выключенными.',
       )
     : '';
   return {
@@ -448,7 +453,6 @@ async function branches(p, items, top, signal) {
 onChange('rule-mode', (v, el) => {
   $('#rule-fields').hidden = v === 'off';
   $('#branch-list').hidden = v !== 'selected';
-  $('#rule-existing').hidden = v !== 'existing';
   $('#rule-advanced').hidden = v === 'existing' || v === 'off';
   if (v === 'off' || v === 'existing') {
     el.form.elements.create.checked = false;

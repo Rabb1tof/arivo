@@ -60,7 +60,7 @@ export async function integrations(signal) {
                 <div class="row">
                   ${badge(...visuals[id])}
                   <h2>${name}</h2>
-                  ${help(channelHelp[id])}
+                  ${help(channelHelp[id], 'Подсказка · ' + name)}
                 </div>
                 ${status(enabled, 'Подключён', 'Отключён')}
               </div>
@@ -108,19 +108,13 @@ on('channel', (id) => {
         ${
           id === 'telegram'
             ? html`<div class="col telegram-settings">
-                <div class="col">
+                <div class="row">
                   ${toggle('delete_commands', 'Удалять команды после ответа', c.delete_commands !== false)}
-                  <small
-                    >Только распознанные команды в личном чате. Сообщения с дополнительным текстом
-                    сохраняются.</small
-                  >
+                  ${help('Удаляются только распознанные команды в личном чате. Сообщения с дополнительным текстом сохраняются.', 'Удаление команд')}
                 </div>
-                <div class="col">
+                <div class="row">
                   ${toggle('charts', 'Карточка сервера и графики', !!c.charts)}
-                  <small
-                    >Обложка в /start и графики нагрузки. Период для просмотра можно менять кнопками
-                    под графиком. Это не меняет расписание сводок.</small
-                  >
+                  ${help('Обложка в /start и графики нагрузки. Кнопки под графиком меняют период просмотра. Расписание сводок остаётся прежним.', 'Графики Telegram')}
                 </div>
               </div>`
             : ''
@@ -128,11 +122,9 @@ on('channel', (id) => {
         ${
           id === 'discord'
             ? html`<div class="col telegram-settings">
-                <div class="col">
-                  ${toggle('charts', 'Карточка сервера и графики', !!c.charts)}<small
-                    >Тест отправляет карточку сервера, а ежедневный отчёт — график CPU, памяти и
-                    диска.</small
-                  >
+                <div class="row">
+                  ${toggle('charts', 'Карточка сервера и графики', !!c.charts)}
+                  ${help('В тестовом сообщении придёт карточка сервера. В ежедневном отчёте будет график CPU, памяти и диска.', 'Графики Discord')}
                 </div>
               </div>`
             : ''
@@ -145,11 +137,9 @@ on('channel', (id) => {
                   id === 'telegram' ? 'Период графиков по умолчанию' : 'Период графика в сводке',
                   periods.map(([seconds, title]) => [seconds / 3600, title]),
                   c.chart_hours || 6,
+                  '',
+                  'Применяется к сводкам по всем серверам. Если измерений недостаточно, придёт текст.',
                 )}
-                <small
-                  >Применяется к сводкам по всем серверам. Если измерений недостаточно, придёт
-                  текст.</small
-                >
               </div>`
             : ''
         }
@@ -280,9 +270,10 @@ export async function alerts(signal) {
           ${card(
             'Ежедневная сводка',
             html`${toggle('daily', 'Отправлять по расписанию', r.daily, 'daily-toggle')}
-              <small id="summary-reason"
-                >${active.length ? 'Выберите получателя в разделе «Сводка».' : 'Сначала подключите канал в разделе «Интеграции».'}</small
-              >
+              <small id="summary-reason" class="row"
+                >${active.length ? 'Получатель не выбран' : 'Каналы не подключены'}
+                ${help(active.length ? 'Выберите получателя в разделе «Сводка».' : 'Сначала подключите канал в разделе «Интеграции».', 'Как включить сводку')}
+              </small>
               ${field('at', 'Время · МСК', pad(r.hour) + ':' + pad(r.minute), { type: 'time', required: true })}`,
           )}
         </div>

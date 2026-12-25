@@ -359,7 +359,7 @@ pub fn preview(bytes: &[u8], cfg: &Config) -> Result<Value> {
     };
     let plan = plan(bytes, cfg, "preview")?;
     Ok(
-        json!({"changes":plan.changes,"bind":cfg.bind,"port":cfg.port,"service":selected,
+        json!({"changes":plan.changes,"bind":cfg.host_port(),"port":cfg.port,"service":selected,
         "services":names,"compose":hints,"server_ip":crate::lan::server_address(),"missing":plan.missing,"hash":crate::util::digest(bytes)}),
     )
 }
@@ -619,11 +619,9 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             if !cfg.restart.is_empty() {
                 obj.insert("restart".into(), json!(cfg.restart));
             }
-            if cfg.bind != 0 {
-                obj.insert(
-                    "ports".into(),
-                    json!([format!("127.0.0.1:{}:{}", cfg.bind, cfg.port)]),
-                );
+            let ports = cfg.mappings();
+            if !ports.is_empty() {
+                obj.insert("ports".into(), json!(ports));
             }
             if !cfg.env.is_empty() {
                 let mut env = serde_json::Map::new();

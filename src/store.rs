@@ -105,6 +105,31 @@ impl Store {
         self.record(category, None, message).await
     }
 
+    // Persist the recovery time and system actor. The request discovering
+    // these events may come from a different owner session or an observer.
+    pub(crate) async fn import_rollbacks(
+        &self,
+        rows: Vec<crate::netchange::Rollback>,
+    ) -> Result<Vec<String>> {
+        self.run(move|c|{
+            let tx=c.transaction()?;
+            let mut ids=Vec::new();
+            for row in rows {
+                tx.execute(
+                    "INSERT INTO events(ts,kind,message,target,actor,outcome,method)
+                     SELECT ?1,'network',?2,?3,'system','done','Восстановление сети'
+                     WHERE NOT EXISTS (SELECT 1 FROM events WHERE target=?3 AND kind='network' AND actor='system')",
+                    params![row.time,row.summary,format!("network-rollback:{}",row.id)]
+                )?;
+                ids.push(row.id);
+            }
+            tx.execute("DELETE FROM events WHERE id<=(SELECT max(id) FROM events)-4096 OR ts<?1",
+                [now()-90*86400])?;
+            tx.commit()?;
+            Ok(ids)
+        }).await
+    }
+
     pub async fn record(
         &self,
         category: &str,

@@ -358,12 +358,12 @@ async function run() {
       await by('dialog button[type=submit]').click();
       await by('dialog[open]').waitFor({ state: 'hidden' });
       await row
-        .locator('[title="Запись истории включена"]')
+        .locator('[aria-label="Запись истории включена"]')
         .waitFor({ state: enabled ? 'visible' : 'hidden' });
     }
     await row.locator('[data-value=ram]').filter({ hasText: /[0-9]/ }).waitFor();
     await row.locator('[data-value=cpu]').filter({ hasText: /%/ }).waitFor();
-    assert.equal(await row.locator('[title="Запись истории включена"]').count(), 0);
+    assert.equal(await row.locator('[aria-label="Запись истории включена"]').count(), 0);
     console.log('ok  browser_live_metrics_for_unselected_container');
     await monitor(true);
     await act('service-view', container).click();

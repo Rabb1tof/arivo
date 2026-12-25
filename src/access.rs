@@ -167,10 +167,21 @@ impl Access {
         if !listen.ip().is_unspecified() {
             origins.push(format!("{scheme}://{listen}"))
         }
+        let mut plain = None;
         if let Some(s) = external {
             let url = url::Url::parse(&s)?;
+            if url.scheme() == "http"
+                && !tls
+                && lan.is_none()
+                && listen.ip().is_loopback()
+                && url.port() == Some(listen.port())
+                && let Some(url::Host::Ipv4(ip)) = url.host()
+            {
+                crate::install::plain_address(ip)?;
+                plain = Some(url.origin().ascii_serialization());
+            }
             ensure!(
-                url.scheme() == "https"
+                (url.scheme() == "https" || plain.is_some())
                     && url.path() == "/"
                     && url.query().is_none()
                     && url.fragment().is_none()
@@ -184,7 +195,7 @@ impl Access {
             !origins.is_empty(),
             "Укажите --origin для внешнего адреса панели"
         );
-        let primary = origins.iter().any(|o| o.starts_with("https://"));
+        let primary = plain.is_some() || origins.iter().any(|o| o.starts_with("https://"));
         let public_ip = origins
             .iter()
             .find(|origin| {
@@ -199,7 +210,8 @@ impl Access {
                         })
                         .is_some_and(crate::install::candidate)
             })
-            .cloned();
+            .cloned()
+            .or(plain);
         let local_port = if tls { internal } else { Some(listen.port()) };
         if let Some(port) = local_port {
             origins.push(format!("http://localhost:{port}"));
@@ -274,6 +286,7 @@ impl Access {
         ensure!(
             node.broker.enabled()
                 && !self.tls
+                && self.public_ip.is_none()
                 && !self.primary.iter().any(|o| o.starts_with("https://")),
             "Локальный HTTPS доступен при установке панели как службы на localhost"
         );
@@ -344,7 +357,7 @@ impl Access {
             return false;
         };
         if scheme == "http" {
-            return self.permits(host, false, None);
+            return self.permits(host, false, None) || self.http_permits(host);
         }
         let p = self.current.read().unwrap();
         p.accepts(host)
@@ -359,6 +372,13 @@ impl Access {
     }
     pub fn panel_domain(&self, host: &str) -> bool {
         self.current.read().is_ok_and(|p| p.accepts(host))
+    }
+    pub fn http_permits(&self, host: &str) -> bool {
+        self.public_ip
+            .as_deref()
+            .and_then(|v| v.strip_prefix("http://"))
+            == Some(host)
+            && self.current.read().is_ok_and(|p| p.direct())
     }
     pub fn origin(&self, host: &str) -> Option<String> {
         let policy = self.current.read().ok()?;
@@ -427,17 +447,14 @@ impl Access {
                     "private":p.private(),"pending":p.pending,"local_port":self.local_port,
                     "ip_origin":self.public_ip,"ip_enabled":self.public_ip.is_some() && p.direct(),
                     "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan_info(),
-                    "can_lan":node.broker.enabled() && !self.tls && !self.primary.iter().any(|s|s.starts_with("https://")) && p.pending.is_empty() && matches!(p.mode.as_str(),"local"|"private"|"domain")}),
+                    "can_lan":node.broker.enabled() && self.public_ip.is_none() && !self.tls && !self.primary.iter().any(|s|s.starts_with("https://")) && p.pending.is_empty() && matches!(p.mode.as_str(),"local"|"private"|"domain")}),
             );
         }
         if op == "access-ip" {
             let enabled = data["enabled"]
                 .as_bool()
                 .ok_or_else(|| anyhow::anyhow!("Выберите режим доступа"))?;
-            ensure!(
-                self.public_ip.is_some(),
-                "HTTPS по публичному IP не настроен"
-            );
+            ensure!(self.public_ip.is_some(), "Вход по IP не настроен");
             let local = self.local_port.is_some_and(|port| {
                 grant.origin == format!("http://localhost:{port}")
                     || grant.origin == format!("http://127.0.0.1:{port}")
@@ -471,9 +488,9 @@ impl Access {
                 .audit(
                     "security",
                     if enabled {
-                        "Включён вход по публичному IP"
+                        "Включён вход по IP"
                     } else {
-                        "Вход по публичному IP отключён"
+                        "Вход по IP отключён"
                     },
                 )
                 .await?;
@@ -528,7 +545,7 @@ impl Access {
                         );
                         ensure!(
                             self.public_ip.is_none(),
-                            "Используйте переключатель входа по публичному IP"
+                            "Используйте переключатель входа по IP"
                         );
                     }
                     "cancel" => ensure!(!p.pending.is_empty(), "Нет домена для подтверждения"),

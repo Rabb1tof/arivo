@@ -1,0 +1,91 @@
+//! Both engines use a disposable systemd unit with a separate user, storage
+//! and a hard lifetime limit, even if the initiating broker is killed.
+use crate::broker::{output, program};
+use anyhow::{Context, Result, ensure};
+use std::path::{Path, PathBuf};
+
+pub(crate) fn runtime() -> PathBuf {
+    Path::new("/run").join(format!(
+        "arivo-check-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ))
+}
+
+pub(crate) async fn run(
+    dir: &Path,
+    source: &Path,
+    mount: &str,
+    command: &[&str],
+    confirm: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let name = dir
+        .file_name()
+        .and_then(|v| v.to_str())
+        .context("Нет имени проверочной службы")?;
+    ensure!(
+        dir.parent() == Some(Path::new("/run"))
+            && name.starts_with("arivo-check-")
+            && !source.is_symlink()
+            && source.try_exists()?
+            && !dir.is_symlink()
+            && !dir.try_exists()?,
+        "Нет изолированного каталога проверки"
+    );
+    let unit = format!("{name}.service");
+    output(
+        program("/usr/bin/systemd-run")
+            .args([
+                "--quiet",
+                "--collect",
+                "--service-type=exec",
+                "--unit",
+                &unit,
+                "-p",
+                "DynamicUser=yes",
+                "-p",
+                "NoNewPrivileges=yes",
+                "-p",
+                "CapabilityBoundingSet=",
+                "-p",
+                "ProtectSystem=strict",
+                "-p",
+                "ProtectHome=yes",
+                "-p",
+                "PrivateTmp=yes",
+                "-p",
+                "PrivateDevices=yes",
+                "-p",
+                "IPAddressDeny=any",
+                "-p",
+                "IPAddressAllow=localhost",
+                "-p",
+                "RuntimeMaxSec=45",
+                "-p",
+                "RuntimeDirectoryMode=0700",
+                "-p",
+                &format!("RuntimeDirectory={name}"),
+                "-p",
+                &format!(
+                    "BindReadOnlyPaths={}:{}",
+                    source.display(),
+                    dir.join(mount).display()
+                ),
+                &format!("--setenv=HOME={}", dir.display()),
+            ])
+            .args(command),
+        15,
+        2048,
+    )
+    .await
+    .context("Не удалось запустить изолированный прокси")?;
+    let result = confirm.await;
+    let stopped = output(
+        program("/usr/bin/systemctl").args(["stop", &unit]),
+        20,
+        2048,
+    )
+    .await;
+    result?;
+    stopped.context("Не удалось остановить изолированный прокси")?;
+    Ok(())
+}

@@ -526,3 +526,69 @@ input.search:not([type='checkbox']) {
 select[aria-expanded='true'] {
   border-color: var(--identity);
 }
+
+.modal-tools {
+  display: flex;
+  align-items: center;
+  flex-direction: row-reverse;
+  flex-shrink: 0;
+  gap: 6px;
+}
+.field-help {
+  position: relative;
+  min-width: 0;
+}
+.field-help:has(> label[hidden]) {
+  display: none;
+}
+.field-help > .field > span {
+  padding-inline-end: 34px;
+}
+.field-help > .contextHelp {
+  position: absolute;
+  inset-block-start: -6px;
+  inset-inline-end: 0;
+}
+.contextHelp {
+  flex: none;
+  vertical-align: middle;
+  -webkit-tap-highlight-color: transparent;
+}
+.svcActions button[data-help] {
+  width: 26px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  flex: none;
+}
+.svcActions button[data-help]:hover {
+  background: var(--hover);
+}
+.contextHelp[aria-describedby] {
+  background: var(--hover);
+  color: var(--text);
+}
+.help-popup {
+  position: fixed;
+  inset: auto;
+  z-index: 1250;
+  margin: 0;
+  width: max-content;
+  max-width: calc(100vw - 20px);
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow:
+    0 8px 30px #0003,
+    0 2px 6px #0002;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: pre-line;
+  text-align: start;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
