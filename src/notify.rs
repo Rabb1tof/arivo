@@ -931,12 +931,11 @@ impl Notifications {
                 traffic_alert(&node.db, "local", &snap.host.name, r, &data).await?;
             }
             let alerts = send_messages(&node.db, r, "local", messages).await;
-            let latest = node
-                .db
-                .event_list(None, None, 100, Some(last.after()))
-                .await?;
-            last.deliver(&node.db, r, "local", &snap.host.name, &latest)
-                .await?;
+            for after in last.offsets() {
+                let page = node.db.event_list(None, None, 100, Some(after)).await?;
+                last.deliver(&node.db, r, "local", &snap.host.name, after, &page)
+                    .await?;
+            }
             alerts?;
         }
         Ok(())
@@ -957,8 +956,14 @@ impl EventCursor {
         }
     }
 
-    fn after(&self) -> i64 {
-        self.channels.values().copied().min().unwrap_or(self.latest)
+    // Usually one query. A channel that missed an entire page gets its own
+    // catch-up query instead of parking every other channel on that page.
+    fn offsets(&self) -> std::collections::BTreeSet<i64> {
+        self.channels
+            .values()
+            .copied()
+            .chain([self.latest])
+            .collect()
     }
 
     async fn deliver(
@@ -967,6 +972,7 @@ impl EventCursor {
         rules: &Rules,
         id: &str,
         name: &str,
+        after: i64,
         events: &[Value],
     ) -> Result<()> {
         let routed = |channel: &str, topic: &str| {
@@ -985,7 +991,7 @@ impl EventCursor {
                 continue;
             }
             let cursor = self.channels.entry(channel.into()).or_insert(self.latest);
-            if top <= *cursor {
+            if *cursor < after || top <= *cursor {
                 continue;
             }
             // Even when every row needs its own delivery, a batch must fit
@@ -1169,13 +1175,16 @@ pub(crate) async fn remote_activity(
 ) -> Result<()> {
     let routed = |topic| rules.has_route(topic);
     if routed("urgent") || routed("deploy") {
-        let cursor = cursors.get(id).map(EventCursor::after);
-        let data = fleet.call(id, "events", &json!({"after":cursor})).await?;
-        let entries = data.as_array().context("Нет событий узла")?;
         if let Some(last) = cursors.get_mut(id) {
-            last.deliver(db, rules, id, name, entries).await?;
+            for after in last.offsets() {
+                let data = fleet.call(id, "events", &json!({"after":after})).await?;
+                let entries = data.as_array().context("Нет событий узла")?;
+                last.deliver(db, rules, id, name, after, entries).await?;
+            }
         } else {
             // Do not announce every old deployment when enabling a channel.
+            let data = fleet.call(id, "events", &json!({})).await?;
+            let entries = data.as_array().context("Нет событий узла")?;
             let latest = entries
                 .first()
                 .and_then(|v| v["id"].as_i64())
@@ -1549,18 +1558,30 @@ mod delivery_regressions {
         }
         let mut cursor = EventCursor::new(0);
         cursor
-            .deliver(&db, &rules, "local", "box", v.as_array().unwrap())
+            .deliver(&db, &rules, "local", "box", 0, v.as_array().unwrap())
             .await?;
-        assert_eq!(cursor.after(), 0);
+        assert_eq!(cursor.offsets(), [0, 100].into());
+        db.audit("error", "second page").await?;
+        let next = node.call("events", json!({"after":100})).await?;
+        cursor
+            .deliver(&db, &rules, "local", "box", 100, next.as_array().unwrap())
+            .await?;
+        assert_eq!(cursor.offsets(), [0, 102].into());
+        assert_eq!(cursor.channels["mail"], 102);
+        assert_eq!(cursor.channels["webhook"], 0);
         db.run(|c| {
             c.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
             Ok(())
         })
         .await?;
         cursor
-            .deliver(&db, &rules, "local", "box", v.as_array().unwrap())
+            .deliver(&db, &rules, "local", "box", 0, v.as_array().unwrap())
             .await?;
-        assert_eq!(cursor.after(), 100);
+        assert_eq!(cursor.offsets(), [100, 102].into());
+        cursor
+            .deliver(&db, &rules, "local", "box", 100, next.as_array().unwrap())
+            .await?;
+        assert_eq!(cursor.offsets(), [102].into());
         let counts=db.run(|c| Ok(c.query_row(
             "SELECT count(*),count(DISTINCT channel) FROM deliveries WHERE message LIKE '%first important failure%'",
             [],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))
