@@ -1,0 +1,805 @@
+import { logView } from './logs.js';
+import { detailChart, draw } from './charts.js';
+import {
+  $,
+  html,
+  paint,
+  select,
+  field,
+  form,
+  toggle,
+  card,
+  dialog,
+  close,
+  on,
+  onChange,
+  onForm,
+  button,
+  primary,
+  icon,
+  iconButton,
+  stamp,
+  facts,
+  confirmAction,
+  toast,
+  empty,
+  bytes,
+} from './components.js';
+import { state, panel, call, mutate, refresh, go, clearSession, signedIn } from './client.js';
+import { nodeName } from './targets.js';
+
+const roles = { viewer: 'Наблюдатель', operator: 'Оператор', owner: 'Владелец' };
+const zones = {
+  servers: 'Серверы',
+  applications: 'Приложения',
+  services: 'Сервисы',
+  network: 'Сеть',
+  panel: 'Панель',
+  updates: 'Обновления',
+  logs: 'Журналы',
+  access: 'Управление доступом',
+  integrations: 'Интеграции',
+  backup: 'Резервные копии',
+  automation: 'Задания',
+};
+const rights = { read: 'Чтение', change: 'Изменения', install: 'Установка', delete: 'Удаление' };
+const modes = { deny: 'Запрещено', ask: 'С подтверждением', allow: 'Сразу' };
+const title = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
+export const isRestricted = () => !!state.member && state.access?.role !== 'owner';
+export const roleLabel = () => roles[state.access?.role] || roles.owner;
+
+export function teamEntry() {
+  if (!state.accessVersion || isRestricted()) return '';
+  return card(
+    'Пользователи и роли',
+    html`<p class="soft">Пригласите человека и выберите, какие серверы и проекты ему доступны.</p>
+      ${button('members', 'Управлять пользователями', { symbol: 'security' })}`,
+  );
+}
+
+export function automationEntry() {
+  if (!state.accessVersion || state.member) return '';
+  return html`<div class="card pad spread wrap">
+    <div>
+      <h2>API и MCP</h2>
+      <small>Ключи для автоматизации и подключения AI-клиентов</small>
+    </div>
+    ${button('manage-api', 'Настроить доступ', { symbol: 'lock' })}
+  </div>`;
+}
+
+const contexts = new WeakMap();
+const context = () => contexts.get($('#delegation'));
+const labelFor = (row) =>
+  row.role
+    ? (row.pending ? 'Ожидает входа · ' : '') + roles[row.role]
+    : row.expired
+      ? 'Срок истёк'
+      : row.expires
+        ? 'До ' + stamp(row.expires)
+        : 'Без ограничения срока';
+
+async function directory(type) {
+  const api = type === 'api-keys';
+  const identity = state.owner,
+    current = state.node;
+  const [result, definitions] = await Promise.all([
+    panel(type, { action: 'list' }),
+    api ? null : panel('operations'),
+  ]);
+  if (state.owner !== identity || current !== state.node) return;
+  const list = api ? result.keys : result.members;
+  const rows = list.map(
+    (row, i) =>
+      html`<article class="grant-row">
+        <div class="spread wrap">
+          <b class="break">${row.name}</b><small>${labelFor(row)}</small>
+        </div>
+        <small class="break"
+          >${row.role === 'owner' ? 'Управление установкой' : row.policy.targets.map((t) => [title(t.node), t.project, t.instance].filter(Boolean).join(' / ')).join(', ')}</small
+        >
+        <small>${row.policy.zones.map((z) => zones[z] || z).join(' · ')}</small>
+        ${
+          state.member === row.id
+            ? ''
+            : html`<div class="actions">
+                ${button('grant-edit', 'Изменить', { id: i })}
+                ${api ? button('grant-rotate', 'Заменить ключ', { id: i }) : row.pending ? button('grant-rotate', 'Новый код', { id: i }) : ''}
+                ${button('grant-revoke', 'Отозвать', { id: i, kind: 'danger' })}
+              </div>`
+        }
+      </article>`,
+  );
+  dialog(
+    api ? 'API и MCP' : 'Пользователи и роли',
+    html`<div id="delegation" class="col">
+      ${
+        api
+          ? html` <div class="grant-row">
+              <b>Подключение клиента</b>
+              <small
+                >Для MCP передайте адрес и ключ в настройках клиента. Используйте HTTPS или
+                локальное подключение. Не вставляйте ключ в переписку.</small
+              >
+              <code class="break">${location.origin}/api/v1/mcp</code>
+              <details>
+                <summary>Прямой доступ к API</summary>
+                <p>Передавайте ключ в заголовке <code>Authorization: Bearer &lt;ключ&gt;</code>.</p>
+                <code class="break">GET /api/v1/openapi.json</code><br />
+                <code class="break">GET /api/v1/control/capabilities</code>
+                <p>
+                  Для изменения передайте уникальный UUID в <code>request_id</code>. Повторяйте
+                  запрос с тем же номером только для получения результата.
+                </p>
+              </details>
+            </div>`
+          : html`<div class="grant-row">
+              <b>${result.owner}</b><small>Владелец установки · защищён от удаления</small>
+            </div>`
+      }
+      ${primary('grant-new', api ? 'Создать ключ' : 'Пригласить пользователя', 'plus')}
+      ${rows.length ? rows : html`<small>${api ? 'Ключей пока нет.' : 'Приглашений пока нет.'}</small>`}
+    </div>`,
+  );
+  contexts.set($('#delegation'), { list, type, api, ops: (definitions || result).operations });
+}
+on('members', () => directory('team'));
+on('manage-api', () => directory('api-keys'));
+const choices = (key, items, selected) =>
+  html`<div class="grant-choices">
+    ${items.map(
+      ([id, label]) =>
+        html`<label>
+          <input
+            type="checkbox"
+            name="${key}"
+            value="${id}"
+            ${selected.includes(id) ? 'checked' : ''}
+          /><span class="break">${label}</span>
+        </label>`,
+    )}
+  </div>`;
+
+function ruleRow(ops, rule = {}) {
+  return html`<div class="grant-row" data-rule>
+    ${select(
+      'rule_node',
+      'Сервер',
+      state.nodes.map((n) => [n.id, nodeName(n)]),
+      rule.node || state.node,
+    )}
+    ${select(
+      'rule_operation',
+      'Действие',
+      ops.map((o) => [o.scope + '.' + o.name, (zones[o.zone] || o.zone) + ' · ' + o.title]),
+      rule.operation,
+    )}
+    ${field('rule_target', 'Только инстанс, если нужно', rule.resource, { placeholder: 'shop:prod' })}
+    <div class="spread wrap">
+      ${select('rule_mode', 'Разрешение', Object.entries(modes), rule.mode || 'deny')}
+      ${button('drop-rule', 'Убрать')}
+    </div>
+  </div>`;
+}
+
+function editGrant(ctx, row) {
+  const { api, ops } = ctx;
+  const p = row?.policy || {};
+  const selected = p.targets || [{ node: state.node }];
+  const known = [...new Set(ops.map((o) => o.zone))].map((k) => [k, zones[k] || k]);
+  const allNodes = state.nodes.map((n) => [
+    n.id,
+    nodeName(n) + (!n.control ? ' · наблюдение' : ''),
+  ]);
+
+  dialog(
+    row ? 'Изменить права' : api ? 'Создать ключ API' : 'Пригласить пользователя',
+    form(
+      'access-policy',
+      html`
+        ${field('name', api ? 'Название ключа' : 'Логин', row?.name, { required: true, readonly: !!row && !api, maxLength: 64, placeholder: api ? 'Помощник по инфраструктуре' : 'alex' })}
+        ${
+          api
+            ? ''
+            : select(
+                'role',
+                'Роль',
+                Object.entries(roles).filter(([id]) => id !== 'owner' || !state.member),
+                row?.role || 'viewer',
+                'grant-role',
+              )
+        }
+        <div class="col" data-scoped>
+          <fieldset>
+            <legend>Где разрешён доступ</legend>
+            ${choices(
+              'nodes',
+              allNodes,
+              selected.map((t) => t.node),
+            )}
+            <small
+              >Выбранные серверы. Для ограничения до проекта или инстанса заполните поля
+              ниже.</small
+            >
+            <div class="grid2">
+              ${field('project', 'Проект', selected[0]?.project, { placeholder: 'Все проекты' })}
+              ${field('instance', 'Инстанс', selected[0]?.instance, { placeholder: 'Все инстансы' })}
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Зоны доступа</legend>
+            <div class="actions">
+              ${button('grant-zones', 'Выбрать все зоны')}${button('grant-none', 'Очистить')}
+            </div>
+            ${choices('zones', known, p.zones || ['applications'])}
+          </fieldset>
+          <fieldset data-writes>
+            <legend>Что можно делать</legend>
+            ${choices('rights', Object.entries(rights), p.rights || ['read'])}
+            ${select('mode', 'Как применять изменения', Object.entries(modes), p.mode || 'ask')}
+            ${button('grant-full', 'Полный доступ', { symbol: 'lock' })}
+            <small
+              >Только для выбранных целей. Обязательные подтверждения и ограничения агентов
+              сохраняются.</small
+            >
+            <details ${p.rules?.length || p.templates?.length ? 'open' : ''}>
+              <summary>Ограничения отдельных действий</summary>
+              ${field('template_ids', 'Разрешённые шаблоны через запятую', p.templates?.join(', '), { placeholder: 'uptime-kuma, n8n' })}
+              <small>Если список заполнен, устанавливать можно только эти шаблоны.</small>
+              <div data-rules>${p.rules?.map((r) => ruleRow(ops, r))}</div>
+              ${button('add-rule', 'Добавить правило', { symbol: 'plus' })}
+            </details>
+          </fieldset>
+          <small data-viewer
+            >Наблюдатель только читает данные. Доступ к логам задаётся зоной «Журналы».</small
+          >
+          ${
+            api
+              ? html`
+                  ${field('expires', 'Действует до', row?.expires ? new Date((row.expires - new Date(row.expires * 1000).getTimezoneOffset() * 60) * 1000).toISOString().slice(0, 16) : '', { type: 'datetime-local' })}
+                  ${toggle('full_spec', 'Передать полную спецификацию через MCP и API', p.full_spec)}
+                  <small
+                    >Клиент сможет прочитать описание всех функций. Права на операции выдаются
+                    отдельно.</small
+                  >
+                `
+              : ''
+          }
+          <div class="grant-review" role="status" data-review></div>
+        </div>
+        ${
+          api
+            ? ''
+            : html`<div data-ownership hidden>
+                ${toggle('confirm_owner', 'Дать управление всеми серверами, пользователями и настройками', false)}
+                <small
+                  >Основная учётная запись и выпуск ключей API останутся у владельца
+                  установки.</small
+                >
+              </div>`
+        }
+      `,
+      row ? 'Сохранить права' : api ? 'Создать ключ' : 'Получить приглашение',
+    ),
+  );
+  const f = $('[data-form=access-policy]');
+  contexts.set(f, { ...ctx, row });
+  f.oninput = () => summarize(f);
+  summarize(f);
+  (row ? f.querySelector('[name=nodes]') : f.elements.name).focus();
+}
+function summarize(f) {
+  const data = new FormData(f);
+  const role = data.get('role');
+  const viewer = role === 'viewer';
+  f.querySelector('[data-scoped]').hidden = role === 'owner';
+  const ownership = f.querySelector('[data-ownership]');
+  if (ownership) ownership.hidden = role !== 'owner';
+  f.querySelector('[data-writes]').hidden = viewer;
+  f.querySelector('[data-viewer]').hidden = !viewer;
+  const zonesChosen = data.getAll('zones');
+  const actions = viewer ? ['read'] : data.getAll('rights');
+  paint(
+    f.querySelector('[data-review]'),
+    html`<b>Итог</b>
+      <span
+        >${data.getAll('nodes').map(title).join(', ') || 'Сервер не выбран'} ·
+        ${data.get('project') || 'Все проекты'} ${data.get('instance')}</span
+      >
+      <span>Зон · ${zonesChosen.length} из ${f.querySelectorAll('[name=zones]').length}</span>
+      <span
+        >${actions.map((k) => rights[k]).join(', ') || 'Нет разрешений'}${actions.some((v) => v !== 'read') ? ' · ' + modes[data.get('mode')] : ''}</span
+      > `,
+  );
+}
+on('grant-new', () => editGrant(context()));
+on('grant-edit', (id) => editGrant(context(), context().list[id]));
+on('grant-zones', (_, b) => {
+  for (const el of b.form.querySelectorAll('[name=zones]')) el.checked = true;
+  summarize(b.form);
+});
+on('grant-none', (_, b) => {
+  for (const el of b.form.querySelectorAll('[name=zones]')) el.checked = false;
+  summarize(b.form);
+});
+on('grant-full', (_, b) => {
+  const f = b.form;
+  for (const el of f.querySelectorAll('[name=zones],[name=rights]')) el.checked = true;
+  f.elements.mode.value = 'allow';
+  summarize(f);
+});
+on('add-rule', (_, b) => {
+  const box = document.createElement('div');
+  paint(box, ruleRow(contexts.get(b.form).ops));
+  b.form.querySelector('[data-rules]').append(box.firstElementChild);
+});
+on('drop-rule', (_, b) => b.closest('[data-rule]').remove());
+
+function secretResult(type, result) {
+  const api = type === 'api-keys';
+  dialog(
+    api ? 'Ключ создан' : 'Приглашение готово',
+    html`<div class="col">
+      <p>
+        ${api ? 'Скопируйте ключ сейчас. Повторно он не показывается. Сохраните его в защищённых настройках клиента.' : 'Передайте участнику адрес панели, логин и одноразовый код по защищённому каналу. Срок действия — 24 часа.'}
+      </p>
+      ${
+        api
+          ? ''
+          : facts([
+              ['Адрес панели', location.origin],
+              ['Логин', result.member.name],
+            ])
+      }
+      <label class="field"
+        ><span>${api ? 'Ключ API' : 'Код приглашения'}</span
+        ><textarea rows="3" readonly id="new-access" spellcheck="false">
+${api ? result.token : result.code}</textarea>
+      </label>
+      <div class="actions">
+        ${button('copy-access', 'Скопировать')}${primary('close', 'Готово')}
+      </div>
+    </div>`,
+  );
+  $('#new-access').select();
+}
+on('copy-access', async () => {
+  const text = $('#new-access');
+  text.select();
+  if (!navigator.clipboard) throw Error('Скопируйте выделенное значение.');
+  await navigator.clipboard.writeText(text.value);
+  toast('Скопировано');
+});
+onForm('access-policy', async (d, f) => {
+  const { row, api, type } = contexts.get(f);
+  const values = new FormData(f);
+  const project = d.project.trim(),
+    instance = d.instance.trim();
+  if (instance && !project && d.role !== 'owner') throw Error('Для инстанса укажите проект.');
+  const policy = {
+    targets: values.getAll('nodes').map((node) => ({ node, project, instance })),
+    zones: values.getAll('zones'),
+    rights: values.getAll('rights'),
+    mode: d.mode,
+    full_spec: !!d.full_spec,
+    templates: (d.template_ids || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    rules: [...f.querySelectorAll('[data-rule]')].map((box) => {
+      const val = (k) => box.querySelector('[name=rule_' + k + ']').value.trim();
+      return {
+        node: val('node'),
+        operation: val('operation'),
+        resource: val('target'),
+        mode: val('mode'),
+      };
+    }),
+  };
+  const result = await panel(type, {
+    action: row ? 'edit' : api ? 'create' : 'invite',
+    id: row?.id,
+    name: d.name.trim(),
+    role: d.role,
+    confirm_owner: !!d.confirm_owner,
+    policy,
+    expires: d.expires ? Math.floor(new Date(d.expires).getTime() / 1000) : 0,
+  });
+  if (!f.isConnected) return;
+  if (row) {
+    toast('Права сохранены');
+    await directory(type);
+  } else secretResult(type, result);
+});
+on('grant-rotate', (id) => {
+  const { type, list, api } = context(),
+    row = list[id];
+  confirmAction(
+    api ? 'Заменить ключ?' : 'Выдать новый код?',
+    html`<p>Прежний ${api ? 'ключ' : 'код'} для «${row.name}» перестанет действовать.</p>`,
+    'Заменить',
+    async () => {
+      secretResult(type, await panel(type, { id: row.id, action: api ? 'rotate' : 'reinvite' }));
+    },
+  );
+});
+on('grant-revoke', (id) => {
+  const { type, list, api } = context(),
+    row = list[id];
+  confirmAction(
+    'Отозвать доступ?',
+    html`<p class="break">
+      ${row.name} · ${api ? 'Ключ перестанет работать.' : 'Сеансы пользователя завершатся.'}
+    </p>`,
+    'Отозвать',
+    async () => {
+      await panel(type, { id: row.id, action: 'revoke' });
+      await directory(type);
+    },
+  );
+});
+
+export function memberSettings() {
+  return {
+    view: html`<div class="settings-single col">
+      ${teamEntry()}
+      ${card(
+        'Мой доступ',
+        html`<div class="col">
+          ${facts([
+            ['Логин', state.owner],
+            ['Роль', roleLabel()],
+          ])}
+          ${form(
+            'change-member-password',
+            html` ${field('password', 'Текущий пароль', '', { type: 'password', required: true, autocomplete: 'current-password' })}
+              ${field('new_password', 'Новый пароль', '', { type: 'password', placeholder: 'От 12 символов', required: true, autocomplete: 'new-password' })}
+              <small>После смены пароля войдите заново.</small>`,
+            'Изменить пароль',
+          )}
+        </div>`,
+      )}
+      ${button('sign-out', 'Выйти')}
+    </div>`,
+  };
+}
+onForm('change-member-password', async (data) => {
+  await panel('team', { action: 'password', ...data });
+  clearSession();
+});
+
+const can = (name, id = '') => {
+  const policy = state.access.policy;
+  const op = 'node.' + name;
+  if (!policy.operations.includes(op)) return false;
+  const rules = policy.rules.filter((r) => r.node === state.node && r.operation === op);
+  const rule = rules.find((r) => r.resource && r.resource === id) || rules.find((r) => !r.resource);
+  return rule
+    ? rule.mode !== 'deny'
+    : !['deploy', 'lifecycle'].includes(name) || policy.mode !== 'deny';
+};
+
+export async function memberPage(signal) {
+  const node = state.node;
+  const apps = can('projects') ? await call('projects', {}, signal) : [];
+  const p = apps.find((row) => row.id === state.id);
+  if (p && state.route === 'project-logs' && can('service-log-export', p.id))
+    return logView(
+      p.id,
+      p.runtime.targets,
+      html`<div class="actions">
+        ${button('go', 'Назад к проектам', { id: 'overview' })}<b>${p.id}</b>
+      </div>`,
+    );
+  if (p && state.route === 'project-metrics' && can('history', p.id)) {
+    const target = p.runtime.targets.includes(state.tab) ? state.tab : p.runtime.targets[0];
+    const points = target ? await call('history', { series: target, range: 21600 }, signal) : [];
+    return {
+      view: html`<div class="col">
+        ${button('go', 'Назад к проектам', { id: 'overview' })}
+        ${card(
+          p.id,
+          html`<div class="col">
+            ${select(
+              'member-service',
+              'Сервис',
+              p.runtime.targets.map((s) => [s, s]),
+              target,
+              'member-target',
+            )}
+            <small>Последние 6 часов</small>
+            <div id="member-cpu">${detailChart('cpu', points)}</div>
+            <div id="member-ram">${detailChart('ram', points)}</div>
+          </div>`,
+        )}
+      </div>`,
+      mount() {
+        draw($('#member-cpu svg'), points, 'cpu');
+        draw($('#member-ram svg'), points, 'ram');
+      },
+    };
+  }
+  const whole = state.access.policy.targets.some((t) => t.node === node && !t.project);
+  const overview = whole && can('overview') ? await call('overview', {}, signal) : null;
+  return {
+    view: html`<div class="col">
+      <div class="spread wrap">
+        <h2>${roleLabel()} · ${state.owner}</h2>
+        ${select(
+          'member-node',
+          'Сервер',
+          state.nodes.map((n) => [n.id, nodeName(n)]),
+          state.node,
+          'node',
+        )}
+      </div>
+      ${
+        overview
+          ? card(
+              'Состояние сервера',
+              facts([
+                ['CPU', Math.round(overview.cpu) + '%'],
+                ['Память', bytes(overview.ram)],
+                ['Свободно на диске', bytes(overview.free)],
+              ]),
+            )
+          : ''
+      }
+      ${can('deploy') ? button('member-install', 'Развернуть образ', { kind: 'primary', symbol: 'plus' }) : ''}
+      ${
+        apps.length
+          ? apps.map((row) =>
+              card(
+                row.id,
+                html`<div class="col">
+                  ${facts([
+                    ['Состояние', row.runtime.running ? 'Запущен' : 'Остановлен'],
+                    ['Версия', row.version || '—'],
+                  ])}
+                  <div class="actions">
+                    ${row.runtime.targets.length && can('history', row.id) ? button('member-metrics', 'Метрики', { id: row.id }) : ''}
+                    ${row.runtime.targets.length && can('service-log-export', row.id) ? button('member-logs', 'Логи', { id: row.id }) : ''}
+                    ${
+                      can('lifecycle', row.id)
+                        ? html` ${button('member-lifecycle', row.runtime.running ? 'Перезапустить' : 'Запустить', { id: row.id + '|' + (row.runtime.running ? 'restart' : 'start') })}
+                          ${row.runtime.running ? button('member-lifecycle', 'Остановить', { id: row.id + '|stop' }) : ''}`
+                        : ''
+                    }
+                  </div>
+                </div>`,
+              ),
+            )
+          : empty('На этом сервере нет доступных проектов.')
+      }
+      <div class="actions">
+        ${button('retry', 'Обновить', { symbol: 'rotate' })}${button('go', 'Мой доступ', { id: 'settings' })}
+      </div>
+    </div>`,
+  };
+}
+on('member-logs', (id) => go('project-logs', id));
+on('member-metrics', (id) => go('project-metrics', id));
+onChange('member-target', (id) => go('project-metrics', state.id, id));
+function afterAction(reply) {
+  if (reply.state === 'pending')
+    toast('Запрос отправлен владельцу. Решение появится в уведомлениях.');
+  else toast('Операция выполнена');
+  refreshBell();
+  refresh();
+}
+on('member-lifecycle', (value, b) => {
+  const [id, action] = value.split('|');
+  confirmAction(
+    b.textContent + '?',
+    html`<p>${title(state.node)} · ${id}</p>`,
+    b.textContent,
+    async () => {
+      afterAction(await mutate('lifecycle', { id, action }));
+    },
+  );
+});
+on('member-install', () => {
+  const t = state.access.policy.targets.find((t) => t.node === state.node);
+  dialog(
+    'Развернуть образ',
+    form(
+      'member-deploy',
+      html`<small>${title(state.node)}</small>
+        ${field('project', 'Проект', t?.project, { required: true })}
+        ${field('instance', 'Инстанс', t?.instance || 'prod', { required: true })}
+        ${field('source', 'Docker-образ', '', { required: true, placeholder: 'nginx:alpine' })}
+        <small>Без публикации порта и без доступа к файлам сервера.</small>`,
+      'Развернуть',
+    ),
+  );
+});
+onForm('member-deploy', async (data) => {
+  const result = await mutate('deploy', { config: { ...data, method: 'docker' } });
+  close();
+  afterAction(result);
+});
+
+let badgeCount = 0,
+  decisionCount = 0,
+  timer,
+  generation = 0;
+const messageState = {
+  pending: 'Ожидает решения',
+  running: 'Выполняется',
+  rejected: 'Отклонено',
+  done: 'Выполнено',
+  failed: 'Ошибка',
+  unknown: 'Проверьте результат',
+  expired: 'Срок истёк',
+};
+export function bell() {
+  if (!state.accessVersion) return '';
+  return html`<button
+    type="button"
+    class="icon notice-bell"
+    data-action="inbox"
+    aria-label="Уведомления"
+  >
+    ${icon('alerts', 19)}<span class="notice-number" hidden></span>
+  </button>`;
+}
+function updateBadges() {
+  for (const button of document.querySelectorAll('.notice-bell')) {
+    const count = button.querySelector('span');
+    count.hidden = !badgeCount && !decisionCount;
+    count.textContent = badgeCount > 99 ? '99+' : badgeCount || '!';
+    button.setAttribute(
+      'aria-label',
+      'Уведомления · непрочитанных ' + badgeCount + ' · требуют решения ' + decisionCount,
+    );
+  }
+}
+function remember(result) {
+  badgeCount = result.unread;
+  decisionCount = result.decisions;
+  updateBadges();
+}
+export async function refreshBell() {
+  clearTimeout(timer);
+  const seq = ++generation;
+  if (!signedIn() || !state.accessVersion) return;
+  try {
+    if (!document.hidden) {
+      const result = await panel('inbox', { action: 'list', summary: true });
+      if (seq === generation) remember(result);
+    }
+  } catch {
+    /* The inbox is also available on demand. */
+  }
+  if (seq === generation && signedIn()) timer = setTimeout(refreshBell, 60000);
+}
+window.addEventListener('signed-out', () => {
+  clearTimeout(timer);
+  generation++;
+  badgeCount = decisionCount = 0;
+});
+window.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshBell();
+});
+const names = {
+  project: 'Проект',
+  instance: 'Инстанс',
+  method: 'Запуск',
+  service: 'Сервис',
+  template: 'Шаблон',
+  port: 'Порт',
+  publish: 'Публикация',
+  domains: 'Домены',
+  version: 'Версия',
+  action: 'Действие',
+  target: 'Цель',
+  delete_data: 'Удалить данные',
+  minutes: 'Минуты',
+  variables: 'Переменных',
+  source: 'Источник',
+  start: 'Запуск',
+  build: 'Сборка',
+  update_id: 'Инстанс',
+  revision: 'Коммит',
+  channel: 'Канал',
+  enabled: 'Включено',
+  branch: 'Ветка',
+};
+let lastInbox;
+async function inbox(filter = 'all', change = {}) {
+  const seq = ++generation;
+  clearTimeout(timer);
+  const r = await panel('inbox', change);
+  if (seq !== generation || !signedIn()) return;
+  remember(r);
+  timer = setTimeout(refreshBell, 60000);
+  lastInbox = r;
+  const list = r.items.filter(
+    (row) => filter === 'all' || (filter === 'pending' ? row.can_decide : row.kind === 'update'),
+  );
+  dialog(
+    'Уведомления',
+    html`<div class="col" id="inbox">
+      <div class="actions">
+        ${[
+          ['all', 'Все'],
+          ['pending', 'Требуют решения · ' + r.decisions],
+          ['update', 'Обновления'],
+        ].map(([key, label]) =>
+          button('inbox', label, { id: key, kind: filter === key ? 'primary' : '' }),
+        )}
+      </div>
+      ${r.unread ? button('read-all', 'Прочитать всё', { id: filter }) : ''}
+      ${
+        list.length
+          ? list.map(
+              (row) =>
+                html`<article class="notice-item grant-row ${row.read ? '' : 'unread'}">
+                  <small
+                    >${stamp(row.created)} ${row.actor ? '· ' + row.actor : ''}
+                    ${row.node ? '· ' + title(row.node) : ''}</small
+                  >
+                  <b class="break">${row.title}</b>
+                  ${row.resource ? html`<code>${row.resource}</code>` : ''}
+                  <div class="spread wrap">
+                    <small
+                      >${messageState[row.state] || ''}
+                      ${row.resolved_by ? ' · ' + row.resolved_by : ''}</small
+                    >
+                    ${row.can_decide ? button('review-op', 'Проверить план', { id: row.operation_id, kind: 'primary' }) : row.read ? '' : button('read-notice', 'Прочитано', { id: row.id })}
+                  </div>
+                </article>`,
+            )
+          : empty('Здесь пока нет уведомлений.')
+      }
+    </div>`,
+  );
+}
+on('inbox', (filter) => inbox(filter || 'all'));
+on('read-all', (filter) => inbox(filter, { action: 'read-all' }));
+on('read-notice', (id) => inbox('all', { action: 'read', id }));
+on('review-op', (id) => {
+  const row = lastInbox.items.find((r) => r.operation_id === id);
+  if (!row?.can_decide) return;
+  const values = Object.entries(row.summary || {}).map(([k, v]) => [
+    names[k.replace('config.', '')] || k,
+    typeof v === 'string' ? v : JSON.stringify(v),
+  ]);
+  dialog(
+    'Проверить план',
+    html`<div class="col">
+      <b>${row.title}</b>
+      ${facts([['Запросил', row.actor], ['Сервер', title(row.node)], ['Подтвердить до', stamp(row.expires)], ...values])}
+      <small>${impact(row)}</small>
+      <div class="actions">
+        ${button('decide-no', 'Отклонить', { id })}${primary('decide-yes', 'Подтвердить один раз', 'check', id)}
+      </div>
+    </div>`,
+  );
+});
+function impact(row) {
+  if (row.operation === 'node.remove-instance')
+    return row.summary.delete_data
+      ? 'Инстанс и связанные данные будут удалены. Проверьте копию перед подтверждением.'
+      : 'Инстанс будет удалён с сохранением постоянных данных.';
+  if (row.operation === 'node.save-storage')
+    return 'Изменится интервал записи истории метрик. Сервисы продолжат работать.';
+  if (/proxy|ports|network|access-|route-/.test(row.operation))
+    return 'Может измениться доступ по сети. Проверьте доступ по SSH и условия отката.';
+  if (/deploy|lifecycle|service-|release|system-update|rollback/.test(row.operation))
+    return 'Возможен перезапуск или простой. Для изменения данных заранее проверьте резервную копию.';
+  return 'Разрешение действует один раз и только для этого запроса.';
+}
+async function decide(id, approve) {
+  const buttons = $('#modal').querySelectorAll('[data-action^=decide-]');
+  buttons.forEach((b) => (b.disabled = true));
+  try {
+    await panel('decision', { id, approve });
+    await inbox('pending');
+  } finally {
+    buttons.forEach((b) => (b.disabled = false));
+  }
+}
+on('decide-no', (id) => decide(id, false));
+on('decide-yes', (id) => decide(id, true));
+export { updateBadges };

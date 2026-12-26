@@ -23,7 +23,7 @@ async function run() {
   const action = (a, id) =>
     by('[data-action="' + a + '"]' + (id ? '[data-id="' + id + '"]' : '')).first();
   const input = (n) => by('#deploy-form [name="' + n + '"]');
-  const nav = (id) => by('#side [data-rail][data-id="' + id + '"]').click();
+  const nav = (id) => require('./navigate.cjs')(page, id);
   const submit = (root = 'dialog') => by(root + ' button[type=submit]').click();
   const shot = async (label) => {
     if (process.env.ARIVO_SCREENSHOTS) {

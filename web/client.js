@@ -108,6 +108,9 @@ export function setSession(data) {
     scope = validScope(data.scope) ? data.scope : '';
   }
   state.owner = data.owner;
+  state.member = data.member || '';
+  state.accessVersion = data.access_version || 0;
+  state.access = null;
   rememberNode();
 }
 export function signedIn() {
@@ -119,6 +122,9 @@ export function clearSession(notify = true) {
   token = '';
   scope = '';
   state.owner = '';
+  state.member = '';
+  state.accessVersion = 0;
+  state.access = null;
   state.nodes = [];
   state.snapshot = null;
   state.settings = {};

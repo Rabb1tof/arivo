@@ -17,6 +17,7 @@ import {
 } from './components.js';
 import { state, auth, refresh } from './client.js';
 import { credential, otpField } from './auth.js';
+import { teamEntry, memberSettings } from './delegation.js';
 
 const titles = {
   password: 'Изменить пароль',
@@ -29,6 +30,7 @@ const methods = new WeakMap();
 const action = (intent, title, opts = {}) => button('manage-login', title, { id: intent, ...opts });
 
 export async function accountSettings() {
+  if (state.member) return memberSettings();
   const info = await auth('account');
   const canUseKey = info.passkey && !!window.PublicKeyCredential;
   const password = info.password ? 'Изменить пароль' : 'Задать пароль';
@@ -90,6 +92,7 @@ export async function accountSettings() {
         )}
       </div>
       <div class="col">
+        ${teamEntry()}
         ${card(
           'Владелец',
           html`${facts([

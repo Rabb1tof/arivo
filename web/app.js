@@ -31,6 +31,14 @@ import {
   startupRead,
 } from './client.js';
 import { showLogin } from './auth.js';
+import {
+  bell,
+  refreshBell,
+  memberPage,
+  isRestricted,
+  roleLabel,
+  updateBadges,
+} from './delegation.js';
 import { watchBuild } from './reload.js';
 import { ports } from './ports.js';
 import { proxy } from './proxy.js';
@@ -60,7 +68,7 @@ const routes = {
   integrations: ['Интеграции', integrations],
   alerts: ['Оповещения', alerts],
   deliveries: ['Журнал доставки', deliveries],
-  cleanup: ['Очистка диска', cleanup],
+  cleanup: ['Обслуживание', cleanup],
   domains: ['Домены', domains],
   projects: ['Проекты', projects],
   placement: ['Размещения', placements],
@@ -80,7 +88,7 @@ const routes = {
   'panel-logs': ['Логи Arivo', panelLogs],
   overview: ['Обзор', overview],
   monitor: ['Мониторинг', overview],
-  events: ['События', activity],
+  events: ['Журнал', activity],
   traffic: ['Сеть', traffic],
   ports: ['Порты', ports],
   proxy: ['Прокси', proxy],
@@ -91,26 +99,29 @@ const routes = {
   usage: ['Нагрузка панели', usage],
 };
 const groups = [
-  ['nodes'],
-  ['overview', 'projects', 'services', 'domains', 'cleanup'],
-  ['traffic', 'security', 'journal'],
-  ['alerts', 'integrations', 'settings'],
+  ['overview', 'projects', 'services'],
+  ['traffic', 'cleanup', 'events'],
+  ['integrations', 'settings'],
 ];
 const parents = {
+  nodes: 'overview',
+  domains: 'traffic',
+  security: 'events',
+  alerts: 'integrations',
   ports: 'traffic',
   proxy: 'traffic',
   'edit-project': 'projects',
   'project-logs': 'projects',
   'project-metrics': 'projects',
   monitor: 'overview',
-  events: 'overview',
+  journal: 'events',
   usage: 'settings',
   appearance: 'settings',
   addresses: 'settings',
   'metric-settings': 'settings',
-  'panel-logs': 'journal',
-  updates: 'settings',
-  deliveries: 'integrations',
+  'panel-logs': 'events',
+  updates: 'cleanup',
+  deliveries: 'events',
   project: 'projects',
   placement: 'projects',
   deploy: 'projects',
@@ -126,6 +137,7 @@ const sections = [
     'Сеть',
     [
       ['traffic', 'Трафик'],
+      ['domains', 'Домены и HTTPS'],
       ['ports', 'Порты'],
       ['proxy', 'Прокси'],
     ],
@@ -137,7 +149,6 @@ const sections = [
       ['addresses', 'Адреса'],
       ['appearance', 'Оформление'],
       ['metric-settings', 'Метрики'],
-      ['updates', 'Обновления'],
       ['usage', 'Нагрузка'],
     ],
   ],
@@ -149,11 +160,20 @@ const sections = [
     ],
   ],
   [
-    'Безопасность и логи',
+    'Журнал',
     [
+      ['events', 'События'],
       ['security', 'Входы и действия'],
       ['journal', 'Логи сервера'],
       ['panel-logs', 'Логи Arivo'],
+      ['deliveries', 'Доставка'],
+    ],
+  ],
+  [
+    'Обслуживание',
+    [
+      ['cleanup', 'Диски и очистка'],
+      ['updates', 'Обновления'],
     ],
   ],
   [
@@ -161,11 +181,11 @@ const sections = [
     [
       ['alerts', 'Оповещения'],
       ['integrations', 'Интеграции'],
-      ['deliveries', 'Журнал доставки'],
     ],
   ],
 ];
 function sectionLinks() {
+  if (isRestricted()) return '';
   const group = sections.find(([, items]) => items.some(([route]) => route === state.route));
   if (!group) return '';
   return html`<div class="section-links">${tabs(group[0], group[1], state.route)}</div>`;
@@ -227,7 +247,7 @@ function navigation() {
     html`<div class="brand">
         ${mark()}${railButton()}${iconButton('menu', 'Закрыть меню', 'close', '', 'ghost ml mobnav')}
       </div>
-      ${groups.map((keys, i) =>
+      ${(isRestricted() ? [['overview', 'settings']] : groups).map((keys, i) =>
         keys.some((k) => routes[k])
           ? html`<div class="navgroup">
               ${keys.map(item)}
@@ -247,7 +267,7 @@ function navigation() {
         </button>
         <button class="profile" data-action="account" title="Открыть профиль">
           <div class="avatar">${state.owner.charAt(0).toUpperCase()}</div>
-          <div class="trunc">${state.owner}<br /><small>Владелец</small></div>
+          <div class="trunc">${state.owner}<br /><small>${roleLabel()}</small></div>
         </button>
       </div>`,
   );
@@ -273,24 +293,29 @@ function navigation() {
     state.mode,
     'mode',
   );
-  const nodeLink = html`<button class="miniNode" data-action="go" data-id="nodes">
+  const nodeLink = html`<button
+    class="miniNode"
+    data-action="go"
+    data-id="${isRestricted() ? 'overview' : 'nodes'}"
+  >
     ${icon('server', 16)}<span class="trunc">${host}</span>
   </button>`;
   paint(
     '#head',
     html`<div class="mobilebar">
         <div class="row">${iconButton('menu', 'Меню', 'list', '', 'ghost mobnav')}${mark()}</div>
-        <div class="row">${nodeLink}${themeSwitch()}</div>
+        <div class="row">${nodeLink}${bell()}${themeSwitch()}</div>
       </div>
       <div class="pagebar">
         <div class="row headleft">
           <h1>${title}</h1>
         </div>
         <div class="row headright">
-          ${state.route === 'overview' ? mode : nodeLink}${themeSwitch()}
+          ${state.route === 'overview' && !isRestricted() ? mode : ''}${nodeLink}${bell()}${themeSwitch()}
         </div>
       </div>`,
   );
+  updateBadges();
 }
 let tip;
 function hideTip() {
@@ -353,6 +378,11 @@ async function render() {
   const route = parts[0] || 'overview';
   if (['panorama', 'compact'].includes(route)) state.mode = route;
   state.route = Object.hasOwn(routes, route) ? route : 'overview';
+  if (
+    isRestricted() &&
+    !['overview', 'settings', 'project-metrics', 'project-logs'].includes(state.route)
+  )
+    state.route = 'overview';
   state.id = parts[1] || '';
   state.tab = parts[2] || '';
   applyAppearance();
@@ -360,7 +390,9 @@ async function render() {
   const target = $('#view');
   target.setAttribute('aria-busy', 'true');
   try {
-    const result = await routes[state.route][1](signal);
+    const result = await (
+      isRestricted() && state.route !== 'settings' ? memberPage : routes[state.route][1]
+    )(signal);
     if (here !== generation || !signedIn()) return;
     paint(
       target,
@@ -436,10 +468,15 @@ async function start() {
   let loading = true;
   try {
     const activePage = () => loading && here === generation && signedIn();
-    const [nodes, settings] = await Promise.all([
-      startupRead('panel/nodes', activePage),
-      startupRead('panel/settings', activePage),
-    ]);
+    const access = state.member ? await startupRead('panel/my-access', activePage) : null;
+    if (!activePage()) return;
+    state.access = access;
+    const [nodes, settings] = isRestricted()
+      ? [access.nodes, {}]
+      : await Promise.all([
+          startupRead('panel/nodes', activePage),
+          startupRead('panel/settings', activePage),
+        ]);
     if (here !== generation || !signedIn()) return;
     state.nodes = nodes;
     state.settings = settings;
@@ -447,15 +484,16 @@ async function start() {
     if (!active) {
       // A stale task link must never open the same project on another server.
       history.replaceState(null, '', '#overview');
-      active = nodes.find((n) => n.local);
+      active = nodes.find((n) => n.local) || nodes[0];
       if (!active) throw Error('Сервер недоступен');
     }
     state.node = active.id;
     rememberNode();
     state.snapshot = active.snapshot;
-    await watchTasks();
+    if (!isRestricted()) await watchTasks();
     if (here !== generation || !signedIn()) return;
     bootstrapped = true;
+    refreshBell();
     await render();
   } catch (e) {
     if (here !== generation || !signedIn()) return;
@@ -508,7 +546,7 @@ on('about', () =>
 );
 on('account', () =>
   dialog(
-    'Владелец · ' + state.owner,
+    roleLabel() + ' · ' + state.owner,
     html`<div class="col">
       ${button('go', 'Настройки доступа', { id: 'settings', symbol: 'lock' })}
       ${button('sign-out', 'Выйти')}${button('sign-out', 'Выйти на всех устройствах', { id: 'all', kind: 'danger' })}
