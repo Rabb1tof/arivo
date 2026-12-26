@@ -167,6 +167,19 @@ export async function proxy(signal) {
     mount() {
       session = ctx;
       ctx.root = $('.proxy-screen');
+      document.addEventListener(
+        'visibilitychange',
+        () => {
+          if (
+            !document.hidden &&
+            ctx.info?.pending?.kind === 'proxy' &&
+            !ctx.job &&
+            session === ctx
+          )
+            void inspect(ctx, start(ctx, {}));
+        },
+        { signal },
+      );
       const marker = proxyTransition(node);
       const job = start(ctx, marker ? { ...marker, restored: true } : {});
       void inspect(ctx, job);
@@ -387,11 +400,6 @@ function show(ctx, job, info, error = '') {
   ctx.tick = setInterval(tick, 1000);
   tick();
 }
-document.addEventListener('visibilitychange', () => {
-  const ctx = session;
-  if (!document.hidden && ctx?.info?.pending?.kind === 'proxy' && !ctx.job && !ctx.signal.aborted)
-    void inspect(ctx, start(ctx, {}));
-});
 async function probe(ctx) {
   const timeout = AbortSignal.timeout(ctx.local ? 5000 : 15000);
   const info = await serverProxy(
