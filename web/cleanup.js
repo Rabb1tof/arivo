@@ -162,8 +162,11 @@ onForm('clean', async (data) => {
   close();
   refresh();
 });
-on('preview-clean', async () => {
-  report = await call('cleanup-preview');
+on('preview-clean', async (_, buttonEl) => {
+  const node = state.node;
+  const preview = await call('cleanup-preview');
+  if (!buttonEl.isConnected || node !== state.node) return;
+  report = { ...preview, node };
   $('#available-clean').textContent = 'Можно освободить до ' + bytes(report.bytes);
   const items = report.items.filter((i) => policy.selected[i.kind]);
   dialog(
@@ -199,7 +202,9 @@ on('remove-files', () =>
     'Удаление ' + report.count + ' объектов необратимо. Список будет проверен повторно.',
     'Удалить',
     async () => {
-      const result = await mutate('cleanup-run', { confirmed: report.confirmed });
+      if (state.node !== report.node)
+        throw Error('Сервер изменился. Откройте предпросмотр заново.');
+      const result = await mutate('cleanup-run', { confirmed: report.confirmed }, report.node);
       toast('Удалено объектов: ' + result.count);
       refresh();
     },

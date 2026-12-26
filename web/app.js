@@ -403,26 +403,44 @@ async function render() {
   }
 }
 async function start() {
+  const here = generation;
   try {
     const [nodes, settings] = await Promise.all([panel('nodes'), panel('settings')]);
+    if (here !== generation || !signedIn()) return;
     state.nodes = nodes;
     state.settings = settings;
-    const active = nodes.find((n) => n.id === state.node) || nodes[0];
+    let active = nodes.find((n) => n.id === state.node);
+    if (!active) {
+      // A stale task link must never open the same project on another server.
+      history.replaceState(null, '', '#overview');
+      active = nodes.find((n) => n.local);
+      if (!active) throw Error('Сервер недоступен');
+    }
     state.node = active.id;
     rememberNode();
     state.snapshot = active.snapshot;
     await watchTasks();
-    await render();
+    if (here === generation && signedIn()) await render();
   } catch (e) {
-    if (signedIn()) paint('#view', empty(e.message, button('retry-start', 'Повторить')));
+    if (here !== generation || !signedIn()) return;
+    $('#view').removeAttribute('aria-busy');
+    paint('#view', empty(e.message, button('retry-start', 'Повторить')));
   }
 }
-window.addEventListener('task-open', async (e) => {
+function openNode(id, hash = '#overview') {
   reset();
-  state.node = e.detail.node;
-  history.replaceState(null, '', '#' + e.detail.route + '/' + encodeURIComponent(e.detail.id));
-  await start();
-});
+  if ($('#modal').open) close();
+  const view = $('#view');
+  view.replaceChildren();
+  view.setAttribute('aria-busy', 'true');
+  state.node = id;
+  state.snapshot = null;
+  history.replaceState(null, '', hash);
+  return start();
+}
+window.addEventListener('task-open', ({ detail }) =>
+  openNode(detail.node, '#' + detail.route + '/' + encodeURIComponent(detail.id)),
+);
 on('retry', refresh);
 on('retry-start', start);
 on('go', (page) => go(page));
@@ -463,20 +481,8 @@ on('sign-out', async (what) => {
   await auth('logout', { all: what === 'all' });
   clearSession();
 });
-on('switch-node', async (id) => {
-  reset();
-  state.node = id;
-  state.snapshot = null;
-  history.replaceState(null, '', '#overview');
-  await start();
-});
-onChange('node', async (id) => {
-  reset();
-  state.node = id;
-  state.snapshot = null;
-  history.replaceState(null, '', '#overview');
-  await start();
-});
+on('switch-node', (id) => openNode(id));
+onChange('node', (id) => openNode(id));
 initActions();
 watchBuild();
 initTasks();
