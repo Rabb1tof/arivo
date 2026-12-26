@@ -233,7 +233,8 @@ module.exports = async function sessionControls(browser) {
     });
     await go('traffic/eth0/hour');
     await by('.readings').filter({ hasText: '8 Мбит/с' }).waitFor();
-    await by('#traffic-bars').focus();
+    // A delayed scroll from focus would dismiss the tooltip after Home.
+    await by('#traffic-bars').evaluate((plot) => plot.focus({ preventScroll: true }));
     await page.keyboard.press('Home');
     await by('#arivoSample').filter({ hasText: '20% периода' }).waitFor();
     assert.match(await by('#arivoSample').innerText(), /8 Мбит\/с/);

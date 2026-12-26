@@ -171,6 +171,7 @@ function sectionLinks() {
   return html`<div class="section-links">${tabs(group[0], group[1], state.route)}</div>`;
 }
 let generation = 0,
+  bootstrapped = false,
   refreshPending = false,
   controller,
   stopStream,
@@ -327,7 +328,9 @@ function reset() {
   document.body.classList.remove('open');
 }
 async function render() {
-  if (!signedIn()) return;
+  // A tab can become visible before startup reads finish. Let start() render
+  // the latest hash once, without invalidating the in-flight node request.
+  if (!signedIn() || !bootstrapped) return;
   reset();
   if ($('#modal').open) close();
   // Going back can revisit an older history entry after a server change.
@@ -428,6 +431,7 @@ async function render() {
   }
 }
 async function start() {
+  bootstrapped = false;
   const here = generation;
   let loading = true;
   try {
@@ -450,7 +454,9 @@ async function start() {
     rememberNode();
     state.snapshot = active.snapshot;
     await watchTasks();
-    if (here === generation && signedIn()) await render();
+    if (here !== generation || !signedIn()) return;
+    bootstrapped = true;
+    await render();
   } catch (e) {
     if (here !== generation || !signedIn()) return;
     $('#view').removeAttribute('aria-busy');
@@ -517,7 +523,7 @@ on('switch-node', (id) => openNode(id));
 onChange('node', (id) => openNode(id));
 initActions();
 watchBuild();
-initTasks();
+initTasks(() => bootstrapped);
 initChoices();
 for (const e of ['pointerover', 'focusin']) $('#side').addEventListener(e, showTip);
 for (const e of ['pointerout', 'focusout', 'scroll']) $('#side').addEventListener(e, hideTip);

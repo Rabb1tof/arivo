@@ -302,7 +302,7 @@ on('jump-task', (id) => {
       }),
     );
 });
-export function initTasks() {
+export function initTasks(isReady) {
   window.addEventListener('signed-out', () => {
     epoch++;
     clearTimeout(timer);
@@ -314,6 +314,6 @@ export function initTasks() {
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) clearTimeout(timer);
-    else if (signedIn()) void watchTasks(state.route === 'edit-project');
+    else if (signedIn() && isReady()) void watchTasks(state.route === 'edit-project');
   });
 }

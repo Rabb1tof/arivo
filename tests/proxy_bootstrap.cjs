@@ -28,9 +28,13 @@ module.exports = async function proxyBootstrap(browser) {
       },
       { host: origin, op },
     );
+    const nodes = Promise.withResolvers();
     for (const path of Object.keys(attempts))
-      await page.route(origin + '/api/v1/' + path, (route) => {
-        if (++attempts[path] > 1) return route.fallback();
+      await page.route(origin + '/api/v1/' + path, async (route) => {
+        if (++attempts[path] > 1) {
+          if (path === 'panel/nodes') await nodes.promise;
+          return route.fallback();
+        }
         if (path === 'auth/status') return route.abort('connectionreset');
         return route.fulfill({
           status: path === 'panel/nodes' ? 502 : 404,
@@ -49,12 +53,28 @@ module.exports = async function proxyBootstrap(browser) {
         },
       }),
     );
+    const retryNodes = page.waitForRequest(
+      (r) => r.url() === origin + '/api/v1/panel/nodes' && attempts['panel/nodes'] === 1,
+    );
     await page.goto(origin + '/?switch#proxy');
     await page.getByText('Восстанавливаем связь с панелью…', { exact: true }).waitFor();
+    await retryNodes;
+    // The owner checks another tab while the panel is still loading its nodes.
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const premature = await page.locator('.nodeSelect').count();
+    nodes.resolve();
+    assert.equal(premature, 0, 'An unfinished bootstrap must not render an empty server list');
     await page.locator('.proxy-pending [data-action=keep-switch]').waitFor();
     assert.deepEqual(attempts, { 'auth/status': 2, 'panel/nodes': 2, 'panel/settings': 2 });
+    assert.equal(api.commands('deployment-tasks').length, 1, 'Only start() restores the jobs');
     for (const action of ['proxy-apply', 'proxy-confirm', 'proxy-cancel', 'auth/login'])
       assert.equal(api.commands(action).length, 0);
+    console.log('ok  proxy_bootstrap_tab_return_keeps_inflight_node_retry_and_pending_trial');
     // The failed bootstrap is terminal. A late gateway failure on a sibling
     // request must not replace the retry button with another loading screen.
     let unblock;
