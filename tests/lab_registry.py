@@ -1,4 +1,5 @@
 """A mutable registry tag behind TLS. This fixture never contacts a public hub."""
+import base64
 import gzip
 import hashlib
 import io
@@ -15,6 +16,8 @@ from pathlib import Path
 
 from lab_domains import free_port
 from lab_services import connect, mutate, require_guest, root
+from lab_remove_instance import remove
+from lab_git import GitEndpoint, commit, run as git
 
 
 def digest(blob):
@@ -56,6 +59,14 @@ class Registry(BaseHTTPRequestHandler):
         pass
 
     def send(self):
+        if self.server.password:
+            auth = "Basic " + base64.b64encode(("reader:" + self.server.password).encode()).decode()
+            if self.headers.get("Authorization") != auth:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Private registry"')
+                self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
+                self.end_headers()
+                return
         if self.path.rstrip("/") == "/v2":
             self.send_response(200)
             self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
@@ -85,6 +96,39 @@ class Registry(BaseHTTPRequestHandler):
     do_GET = do_HEAD = send
 
 
+def private_stack(panel, folder, context, registry, tag, access, name):
+    """Fetch a private Compose recipe and its image with independent grants."""
+    project_dir = Path(folder) / "stack.git"
+    project_dir.mkdir()
+    git(project_dir, "git", "init", "-b", "main")
+    git(project_dir, "git", "config", "user.name", "Integration test")
+    git(project_dir, "git", "config", "user.email", "test@example.invalid")
+    (project_dir / "compose.yaml").write_text(f"services:\n  web:\n    image: {tag}\n    pull_policy: always\n")
+    commit(project_dir, "private stack")
+    with ThreadingHTTPServer(("127.0.0.1", 0), GitEndpoint) as remote:
+        remote.base, remote.access = folder, uuid.uuid4().hex
+        remote.repo = f"https://127.0.0.1:{remote.server_port}/stack.git"
+        remote.socket = context.wrap_socket(remote.socket, server_side=True)
+        worker = threading.Thread(target=remote.serve_forever, daemon=True)
+        worker.start()
+        try:
+            git_id = mutate(panel, "source-access", action="save", scope="once", project=name, kind="git",
+                            target=remote.repo, login="reader", secret=remote.access)["id"]
+            cfg = dict(project=name, instance="stack", method="compose", repo=remote.repo, branch="main",
+                       source="compose.yaml", service="web",
+                       connections={"git":git_id,"registries":{registry:access}})
+            preview = mutate(panel, "preview", config=cfg)
+            assert preview["images"] == {"web":tag}
+            live = mutate(panel,"deploy",config=cfg,preview=preview["hash"])
+            assert live["runtime"]["running"] and "git" not in live["connections"]
+            assert remote.access not in json.dumps([preview, live])
+            remove(panel, live, True)
+            print("ok  private_git_compose_and_registry_with_distinct_access")
+        finally:
+            remote.shutdown()
+            worker.join()
+
+
 def run():
     require_guest()
     panel = connect()
@@ -97,6 +141,7 @@ def run():
     directory = "/etc/docker/certs.d/" + registry
     with tempfile.TemporaryDirectory() as loc, ThreadingHTTPServer(("127.0.0.1", port), Registry) as server:
         server.blobs, versions = snapshots()
+        server.password = uuid.uuid4().hex
         server.version, server.unavailable, server.layer_reads = versions[0], False, 0
         server.layers = {layer["digest"] for v in versions for layer in json.loads(v)["layers"]}
         key, crt = Path(loc, "key"), Path(loc, "crt")
@@ -114,6 +159,25 @@ def run():
         root("install", "-m", "644", str(crt), directory + "/ca.crt")
         root("update-ca-certificates")
         try:
+            grant = mutate(panel, "source-access", action="save", kind="registry", scope="project",
+                           project=name, target=registry, login="reader", secret=server.password)
+            assert server.password not in json.dumps(grant)
+            mutate(panel, "source-access", action="image", image=tag, project=name, expected=400)
+            checked = mutate(panel, "source-access", action="image", image=tag, project=name, id=grant["id"])
+            assert checked["digest"] == digest(versions[0]) and server.layer_reads == 0
+            app = mutate(panel, "deploy", config=dict(project=name, instance="prod", method="docker", source=tag,
+                         connections={"registries": {registry: grant["id"]}}))
+            assert app["runtime"]["running"] and server.password not in json.dumps(app)
+            private_stack(panel, loc, ctx, registry, tag, grant["id"], name)
+            server.version = versions[1]
+            updates = mutate(panel,"project-version",id=app["id"])
+            assert updates["available"]
+            updated = mutate(panel, "deploy", update_id=app["id"], check=updates["check"])
+            remove(panel, updated, True)
+            assert grant["id"] not in json.dumps(mutate(panel,"source-access",action="list"))
+            print("ok  private_registry_no_anonymous_access_checked_download_update_and_revoke")
+            server.password = None
+            server.version = versions[0]
             root("docker", "pull", tag)
             container = root("docker", "run", "--name", name, "-d", tag)
             try:

@@ -163,6 +163,13 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.panel.node("usage")["subscribers"], 0)
 
     def test_request_size_and_malformed_json(self):
+        body = json.dumps(operation(config=dict(project="size", instance="dev", method="compose",
+                                                source="compose.yaml", compose_yaml="#"+"x"*262144))).encode()
+        with raw(self.panel, "/api/v1/nodes/local/preview", body) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("256", json.load(r)["error"])
+        with raw(self.panel, "/api/v1/nodes/local/preview", b"{}"+b" "*1048576) as r:
+            self.assertEqual(r.status, 413)
         with raw(self.panel, "/api/v1/panel/settings", b"[]"+b" "*65536) as r:
             self.assertEqual(r.status, 413)
         with raw(self.panel, "/api/v1/panel/settings", b"{") as r:
@@ -423,7 +430,7 @@ class LoginMethods(unittest.TestCase):
             with request.urlopen(request.Request(owner.base + "/healthz", method="HEAD",
                                  headers={"X-Arivo-Probe":"1"})) as probe:
                 self.assertTrue(uuid.UUID(probe.getheader("X-Arivo-Instance")))
-                self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+                self.assertRegex(version, r"^\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?$")
             with raw(owner, "/api/v1/auth/status", b"{}", {"Origin": owner.base}) as resp:
                 self.assertEqual(resp.getheader("X-Arivo-Version"), version)
             with request.urlopen(owner.base + "/") as page:

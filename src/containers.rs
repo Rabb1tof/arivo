@@ -42,12 +42,24 @@ async fn build(
         name,
         "-f",
     ])
-    .arg(dockerfile)
+    .arg(&dockerfile)
     .arg(dir);
     cmd.env("BUILDKIT_PROGRESS", "plain");
+    let auth = crate::connections::registry::Auth::from_config(root, cfg)?;
+    if auth.enabled() {
+        for base in crate::connections::registry::bases(&read_limited(&dockerfile, 256 * 1024)?) {
+            crate::connections::registry::verify_private(&auth, cfg, &base, "Dockerfile · FROM")
+                .await?;
+        }
+    }
+    auth.apply(&mut cmd);
     crate::broker::download::build(cmd, root, cfg).await
 }
-async fn pinned(image: &str, policy: Pull) -> Result<String> {
+async fn pinned(
+    image: &str,
+    policy: Pull,
+    auth: &crate::connections::registry::Auth,
+) -> Result<String> {
     let lookup = || async {
         command(
             docker().args(["image", "inspect", "--format", "{{.Id}}", image]),
@@ -67,9 +79,14 @@ async fn pinned(image: &str, policy: Pull) -> Result<String> {
                 policy != Pull::Never,
                 "Образ отсутствует, а pull_policy запрещает загрузку"
             );
-            command(docker().args(["pull", image]), 300)
+            command(auth.apply(&mut docker()).args(["pull", image]), 300)
                 .await
-                .context("Образ недоступен. Проверьте адрес и тег")?;
+                .with_context(|| {
+                    format!(
+                        "Не удалось скачать {image}. Проверьте тег и доступ к {}",
+                        crate::connections::registry::host(image)
+                    )
+                })?;
             lookup().await?
         }
     };
@@ -152,6 +169,7 @@ pub async fn prepare(
 ) -> Result<()> {
     let cfg = &item.config;
     let dir = control_dir(root, item);
+    let auth = crate::connections::registry::Auth::from_config(root, cfg)?;
     let name = cfg.runtime();
     let tag = &item.runtime.release[..12];
     write_atomic(&dir.join("env"), cfg.env_text(), 0o600)?;
@@ -182,7 +200,9 @@ pub async fn prepare(
                     .context("Проверьте образ заново")?
                     .clone()
             } else {
-                pinned(&image, Pull::Missing).await?
+                crate::connections::registry::verify_private(&auth, cfg, &image, &cfg.instance)
+                    .await?;
+                pinned(&image, Pull::Missing, &auth).await?
             };
             if cfg.repo.is_empty() {
                 // Retain a reference for rollback even when the owner rebuilds
@@ -202,6 +222,19 @@ pub async fn prepare(
                 "Файл Compose изменился. Откройте предпросмотр заново"
             );
             let mut plan = crate::compose::plan(&source, cfg, tag)?;
+            if auth.enabled() {
+                for (service, entry) in plan.model["services"]
+                    .as_object()
+                    .context("Нет сервисов Compose")?
+                {
+                    if let Some(raw) = entry["image"].as_str()
+                        && !matches!(plan.pull.get(service), Some(Pull::Never))
+                    {
+                        crate::connections::registry::verify_private(&auth, cfg, raw, service)
+                            .await?;
+                    }
+                }
+            }
             ensure!(
                 plan.missing.is_empty(),
                 "Заполните обязательные переменные Compose: {}",
@@ -234,6 +267,7 @@ pub async fn prepare(
                     pinned(
                         v["image"].as_str().context("Нет образа")?,
                         plan.pull.get(service).copied().unwrap_or_default(),
+                        &auth,
                     )
                     .await?
                 };

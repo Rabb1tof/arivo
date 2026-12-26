@@ -243,7 +243,7 @@ async function run() {
     await by('#deploy-form[data-mode=simple]').waitFor();
     assert.equal(await by('[name=memory]').isVisible(), false);
     assert.equal(await by('[name=instance]').inputValue(), 'prod');
-    await by('[name=method]').selectOption('systemd');
+    await by('[data-action=source-kind][data-id=systemd]').click();
     await by('[name=project]').fill('test');
     await by('[name=source]').fill('worker');
     await shot('simple-project');
@@ -255,7 +255,7 @@ async function run() {
     assert.equal(await by('[name=memory]').inputValue(), '128');
     console.log('ok  browser_simple_and_pro_editor_preserve_draft');
     assert.equal(await by('[name=build]').isVisible(), true);
-    await by('[name=method]').selectOption('compose');
+    await by('[data-action=source-kind][data-id=compose]').click();
     assert.equal(await by('[name=service]').isVisible(), true);
     await by('[name=project]').fill('test');
     await by('.contextHelp').first().click();

@@ -1,5 +1,6 @@
 //! Compare the running image with its tag without pulling layers. The web
 //! client receives only public identifiers, never Docker inspect documents.
+use crate::connections::registry::Auth;
 use crate::{
     broker::{output, program},
     deploy::{Deployment, Method},
@@ -74,6 +75,25 @@ impl Image {
         platform_digest: &str,
         local_only: bool,
     ) -> Result<Self> {
+        Self::with_access(
+            name,
+            image,
+            current,
+            platform_digest,
+            local_only,
+            &Auth::default(),
+        )
+        .await
+    }
+
+    async fn with_access(
+        name: &str,
+        image: &str,
+        current: &str,
+        platform_digest: &str,
+        local_only: bool,
+        auth: &Auth,
+    ) -> Result<Self> {
         ensure!(
             crate::deploy::image(image) && image_id(current),
             "У контейнера нет доступной ссылки на образ"
@@ -112,7 +132,13 @@ impl Image {
             return Ok(row);
         }
         row.source = "unknown";
-        let Ok(raw) = docker(&["manifest", "inspect", "--verbose", "--", image], 25).await else {
+        let Ok(raw) = auth
+            .run(&["manifest", "inspect", "--verbose", "--", image], 25)
+            .await
+        else {
+            if auth.enabled() {
+                bail!("Не удалось проверить образ {image}. Проверьте тег, сеть и доступ к реестру");
+            }
             return Ok(row);
         };
         let response: Value = serde_json::from_str(&raw)?;
@@ -137,6 +163,9 @@ impl Image {
     }
     /// Fetch by the approved immutable digest. Refuse a moved local tag.
     pub async fn prepare(&self) -> Result<String> {
+        self.prepare_with(&Auth::default()).await
+    }
+    async fn prepare_with(&self, auth: &Auth) -> Result<String> {
         ensure!(self.available, "Уже установлена проверенная версия");
         if self.source == "registry" {
             let repo = match self.image.rsplit_once(':') {
@@ -144,7 +173,7 @@ impl Image {
                 _ => &self.image,
             };
             let pinned = format!("{repo}@{}", self.latest);
-            docker(&["image", "pull", &pinned], 300)
+            auth.run(&["image", "pull", &pinned], 300)
                 .await
                 .context("Не удалось скачать проверенную версию образа")?;
             let got = inspect("image", &pinned).await?;
@@ -183,13 +212,17 @@ pub fn git_check(item: &Deployment, latest: &str) -> String {
 
 async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, String)> {
     let cfg = &item.config;
+    let auth = Auth::from_config(root, cfg)?;
     let dir = runtime::control_dir(root, item);
     let mut items = Vec::new();
     let mut hash = String::new();
     match cfg.method {
         Method::Docker => {
             let current = std::fs::read_to_string(dir.join("image"))?;
-            items.push(Image::check(&cfg.instance, &cfg.source, current.trim(), "", false).await?);
+            items.push(
+                Image::with_access(&cfg.instance, &cfg.source, current.trim(), "", false, &auth)
+                    .await?,
+            );
         }
         Method::Compose => {
             let bytes = runtime::compose_source(item)?;
@@ -214,12 +247,13 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
                 let current = inspect("image", pin).await?;
                 let local_only = matches!(plan.pull.get(name), Some(crate::compose::Pull::Never));
                 items.push(
-                    Image::check(
+                    Image::with_access(
                         name,
                         field(service, "image"),
                         field(&current, "Id"),
                         "",
                         local_only,
+                        &auth,
                     )
                     .await?,
                 );
@@ -238,7 +272,8 @@ pub async fn project(root: &Path, id: &str) -> Result<Value> {
         let latest = if c.template == "plainstats" {
             crate::templates::PLAINSTATS_COMMIT.to_owned()
         } else {
-            runtime::git_head(&c.repo, &c.branch).await?
+            let auth = crate::connections::git_for(root, &c.connections.git, &c.project, &c.repo)?;
+            runtime::git_head(&c.repo, &c.branch, auth.as_ref()).await?
         };
         return Ok(
             json!({"kind":"git","branch":c.branch,"current":item.runtime.revision,
@@ -260,9 +295,10 @@ pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Res
         "Версия изменилась. Проверьте обновления заново"
     );
     let mut images = std::collections::BTreeMap::new();
+    let auth = Auth::from_config(root, &item.config)?;
     for image in items {
         let id = if image.available {
-            image.prepare().await?
+            image.prepare_with(&auth).await?
         } else {
             image.current
         };

@@ -576,7 +576,48 @@ async function fixture(page) {
         ? { available: false, message: 'Порт 18080 занят', suggestion: 8080 }
         : { available: true, port },
     'domain-check': () => ({ addresses: ['192.0.2.1'], http_status: 204, tls: true }),
+    'source-access': (body) => {
+      if (body.action === 'save')
+        return {
+          id: (body.scope === 'once' ? 'once-' : '') + body.id,
+          label: body.target,
+          kind: body.kind,
+          target: body.target,
+          temporary: body.scope === 'once',
+          public_key: body.generate ? 'ssh-ed25519 sample-public-key' : '',
+        };
+      if (body.action === 'list')
+        return [
+          {
+            kind: 'git',
+            id: 'profile-1',
+            provider: 'gitea',
+            label: 'Team',
+            base: 'https://forge.example/git/',
+            target: 'https://forge.example/git/',
+          },
+        ];
+      if (body.action === 'repositories')
+        return {
+          repositories: [
+            { name: 'team/app', repo: 'https://forge.example/git/team/app.git', branch: 'stable' },
+          ],
+        };
+      if (body.action === 'refs')
+        return { items: [{ kind: 'tag', value: 'v1.0', sha: '1'.repeat(40) }] };
+      if (body.action === 'image')
+        return {
+          digest: 'sha256:' + '1'.repeat(64),
+          architecture: 'amd64',
+          platform_verified: true,
+        };
+      return { ok: true };
+    },
     detect: () => ({ files: ['compose.yaml', 'Dockerfile', 'package.json', 'go.mod'] }),
+    'source-files': ({ directory }) => ({
+      entries: directory ? [{ name: 'compose.yaml', file: true }] : [{ name: 'shop', file: false }],
+      truncated: false,
+    }),
     preview: ({ config }) => ({
       hash: 'file-fingerprint',
       service: 'web',

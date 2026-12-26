@@ -27,6 +27,7 @@ import {
 } from './components.js';
 import { state, panel, refresh, go } from './client.js';
 import { periods } from './charts.js';
+import { sourceManager } from './connections.js';
 
 const names = { telegram: 'Telegram', discord: 'Discord', mail: 'Почта', webhook: 'Webhook' };
 const visuals = {
@@ -75,7 +76,8 @@ export async function integrations(signal) {
       <div class="card pad spread wrap">
         <h2>Правила для ${state.snapshot?.host?.name}</h2>
         ${primary('go', 'Оповещения', 'alerts', 'alerts')}
-      </div>`,
+      </div>
+      ${sourceManager()}`,
   };
 }
 on('channel', (id) => {

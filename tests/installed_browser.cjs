@@ -493,7 +493,7 @@ async function run() {
     await act('editor-mode', 'pro').click();
     assert.equal(await input('method').inputValue(), 'docker');
     assert.equal(await input('env').inputValue(), '');
-    await input('method').selectOption('compose');
+    await act('source-kind', 'compose').click();
     await input('source').fill('example.yaml');
     await input('service').fill('web');
     await input('port').fill('8900');
@@ -558,7 +558,7 @@ async function run() {
     await act('editor-mode', 'pro').click();
     await input('instance').fill('nightly');
     await input('port').fill('');
-    await input('method').selectOption('systemd');
+    await act('source-kind', 'systemd').click();
     await input('source').fill('worker');
     await input('start').fill('');
     await input('build').fill('sleep 12');

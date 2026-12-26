@@ -86,6 +86,15 @@ impl Node {
                 (60 - now().rem_euclid(60)) as u64,
             ))
             .await;
+            if self.broker.enabled() {
+                let _ = self
+                    .broker
+                    .run(crate::broker::Task::SourceAccess {
+                        action: "expire".into(),
+                        data: Value::Null,
+                    })
+                    .await;
+            }
             if self.broker.enabled()
                 && !self.home.join("agent.json").exists()
                 && self
@@ -174,6 +183,20 @@ impl Node {
         )
     }
     pub async fn call(&self, action: &str, data: Value) -> Result<Value> {
+        if action == "source-access" {
+            let operation = text(&data, "action")?.to_owned();
+            let _slot = self
+                .checks
+                .try_acquire()
+                .context("Идёт проверка проекта. Повторите после её завершения")?;
+            return self
+                .broker
+                .run(crate::broker::Task::SourceAccess {
+                    action: operation,
+                    data,
+                })
+                .await;
+        }
         // A newly generated QR code contains a secret. Do not cache it in operations.
         if action == "template-telegram" {
             return crate::templates::telegram_link(&data);
@@ -586,10 +609,9 @@ impl Node {
                     .await
             }
             "templates" => crate::templates::list(),
-            "port-status" | "project-version" | "bind-domains" | "projects" | "preview"
-            | "deploy" | "detect" | "lifecycle" | "remove-instance" | "git-rule" | "save-rule" => {
-                self.project_call(action, data).await
-            }
+            "source-files" | "port-status" | "project-version" | "bind-domains" | "projects"
+            | "preview" | "deploy" | "detect" | "lifecycle" | "remove-instance" | "git-rule"
+            | "save-rule" => self.project_call(action, data).await,
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
             "save-storage" => {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();

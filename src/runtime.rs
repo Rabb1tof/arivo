@@ -272,7 +272,27 @@ pub async fn job(
     args: &[&str],
     seconds: u64,
 ) -> Result<Vec<u8>> {
+    run_job(user, work, bin, args, seconds, None).await
+}
+async fn run_job(
+    user: &str,
+    work: &Path,
+    bin: &str,
+    args: &[&str],
+    seconds: u64,
+    access: Option<&crate::connections::Credential>,
+) -> Result<Vec<u8>> {
     let mut cmd = program("/usr/bin/systemd-run");
+    let _credentials = if let Some(c) = access {
+        // The systemd manager cannot read a broker service's PrivateTmp.
+        let dir = tempfile::Builder::new()
+            .prefix("arivo-git-")
+            .tempdir_in("/run")?;
+        crate::connections::git::provision(&mut cmd, dir.path(), c)?;
+        Some(dir)
+    } else {
+        None
+    };
     cmd.args([
         "--collect",
         "--quiet",
@@ -315,50 +335,124 @@ pub async fn job(
     .arg(format!("--setenv=HOME={}", work.display()))
     .arg(format!("--property=ReadWritePaths={}", work.display()))
     .arg(format!("--property=RuntimeMaxSec={seconds}"))
-    .arg("--")
-    .arg(bin)
-    .args(args);
-    output(&mut cmd, seconds + 5, 4 * 1024 * 1024).await
+    .arg("--");
+    if access.is_some_and(|c| c.has_ca()) {
+        // Transient systemd-run units do not expand %d in --setenv. Resolve
+        // the private credential directory in the unit, with all user input
+        // passed as distinct arguments and no shell interpolation.
+        cmd.args([
+            "/bin/sh",
+            "-ec",
+            r#"export GIT_SSL_CAINFO="$CREDENTIALS_DIRECTORY/ca"; exec /usr/bin/git "$@""#,
+            "arivo",
+        ]);
+    } else {
+        cmd.arg(bin);
+    }
+    cmd.args(args);
+    if bin == "/usr/bin/git" {
+        crate::connections::checked_output(&mut cmd, seconds + 5, true).await
+    } else {
+        output(&mut cmd, seconds + 5, 4 * 1024 * 1024).await
+    }
 }
-async fn clone_git(repo: &str, git_branch: &str, work: &Path, account: &str) -> Result<String> {
+async fn clone_git(
+    repo: &str,
+    git_branch: &str,
+    work: &Path,
+    account: &str,
+    access: Option<&crate::connections::Credential>,
+) -> Result<String> {
     check_repo(repo)?;
     ensure!(branch(git_branch), "Неверное имя ветки");
-    job(
-        account,
-        work,
-        "/usr/bin/git",
-        &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "http.followRedirects=false",
-            "clone",
-            "--no-tags",
-            "--depth=1",
-            "--single-branch",
-            "--branch",
-            git_branch,
-            "--",
-            repo,
-            "repo",
-        ],
-        150,
-    )
-    .await
-    .context("Git не смог загрузить репозиторий. Проверьте ветку, доступ и наличие Git на VPS")?;
-    let commit = job(
-        account,
-        work,
-        "/usr/bin/git",
-        &["-C", "repo", "rev-parse", "HEAD"],
-        8,
-    )
-    .await?;
-    Ok(String::from_utf8(commit)?.trim().to_owned())
+    // A pin can be a full object ID. Avoid an implicit fallback to the default
+    // branch or an unreviewed full clone when a server disallows SHA fetches.
+    if commit_id(git_branch) {
+        git_job(account, work, &["init", "--quiet", "repo"], 12, None).await?;
+        git_job(
+            account,
+            work,
+            &[
+                "-C",
+                "repo",
+                "fetch",
+                "--no-tags",
+                "--depth=1",
+                "--",
+                repo,
+                git_branch,
+            ],
+            150,
+            access,
+        )
+        .await?;
+        git_job(
+            account,
+            work,
+            &["-C", "repo", "checkout", "--detach", "FETCH_HEAD"],
+            25,
+            None,
+        )
+        .await?;
+    } else {
+        git_job(
+            account,
+            work,
+            &[
+                "clone",
+                "--no-tags",
+                "--depth=1",
+                "--single-branch",
+                "--branch",
+                git_branch,
+                "--",
+                repo,
+                "repo",
+            ],
+            150,
+            access,
+        )
+        .await?;
+    }
+    let head = git_job(account, work, &["-C", "repo", "rev-parse", "HEAD"], 8, None).await?;
+    let revision = String::from_utf8(head)?.trim().to_owned();
+    ensure!(
+        commit_id(&revision)
+            && (!commit_id(git_branch) || revision.eq_ignore_ascii_case(git_branch)),
+        "Git не подтвердил нужную ревизию"
+    );
+    Ok(revision)
 }
-pub async fn git_head(repo: &str, git_branch: &str) -> Result<String> {
+
+fn commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|v| v.is_ascii_hexdigit())
+}
+
+async fn git_job(
+    account: &str,
+    work: &Path,
+    args: &[&str],
+    seconds: u64,
+    access: Option<&crate::connections::Credential>,
+) -> Result<Vec<u8>> {
+    let mut fixed = vec![
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "protocol.file.allow=never",
+    ];
+    fixed.extend_from_slice(args);
+    run_job(account, work, "/usr/bin/git", &fixed, seconds, access).await
+}
+
+async fn references(
+    repo: &str,
+    access: Option<&crate::connections::Credential>,
+    patterns: &[&str],
+) -> Result<Vec<(String, String)>> {
     check_repo(repo)?;
-    ensure!(branch(git_branch), "Неверное имя ветки");
     mkdir(Path::new(APPS), 0o711)?;
     let dir = tempfile::Builder::new()
         .prefix("version-")
@@ -366,40 +460,74 @@ pub async fn git_head(repo: &str, git_branch: &str) -> Result<String> {
     let account = "arivo-reader";
     let (uid, _) = user(account).await?;
     std::os::unix::fs::chown(dir.path(), Some(uid), None)?;
-    let reference = format!("refs/heads/{git_branch}");
-    let out = job(
-        account,
-        dir.path(),
-        "/usr/bin/git",
-        &[
-            "-c",
-            "http.followRedirects=false",
-            "ls-remote",
-            "--exit-code",
-            "--refs",
-            "--",
-            repo,
-            &reference,
-        ],
-        25,
-    )
-    .await
-    .context("Не удалось проверить ветку. Проверьте адрес и доступ к репозиторию")?;
-    let raw = String::from_utf8(out)?;
-    let (commit, name) = raw
-        .trim()
-        .split_once('\t')
-        .context("Ветка Git не найдена")?;
-    ensure!(
-        name == reference
-            && matches!(commit.len(), 40 | 64)
-            && commit.bytes().all(|v| v.is_ascii_hexdigit()),
-        "Некорректный ответ Git"
-    );
-    Ok(commit.into())
+    let mut args = vec!["ls-remote", "--", repo];
+    args.extend_from_slice(patterns);
+    let bytes = git_job(account, dir.path(), &args, 30, access).await?;
+    let raw = String::from_utf8(bytes)?;
+    Ok(raw
+        .lines()
+        .filter_map(|line| {
+            let (sha, name) = line.split_once('\t')?;
+            commit_id(sha).then(|| (name.to_owned(), sha.to_owned()))
+        })
+        .collect())
 }
 
-pub async fn detect(repo: &str, git_branch: &str, directory: &str) -> Result<Value> {
+pub async fn refs(root: &Path, data: &Value) -> Result<Value> {
+    use crate::util::{field, text};
+    let repo = text(data, "repo")?;
+    let credentials = crate::connections::git_for(
+        root,
+        field(data, "git_access"),
+        field(data, "project"),
+        repo,
+    )?;
+    let rows = references(repo, credentials.as_ref(), &["refs/heads/*", "refs/tags/*"]).await?;
+    let mut items = vec![];
+    for (name, sha) in &rows {
+        for (prefix, kind) in [("refs/heads/", "branch"), ("refs/tags/", "tag")] {
+            if let Some(value) = name.strip_prefix(prefix)
+                && branch(value)
+                && items.len() < 250
+            {
+                items.push(json!({"value":value,"kind":kind,"sha":sha}));
+            }
+        }
+    }
+    Ok(json!({"items":items}))
+}
+
+pub async fn git_head(
+    repo: &str,
+    git_branch: &str,
+    access: Option<&crate::connections::Credential>,
+) -> Result<String> {
+    check_repo(repo)?;
+    ensure!(branch(git_branch), "Неверное имя ветки");
+    if commit_id(git_branch) {
+        return Ok(git_branch.to_ascii_lowercase());
+    }
+    let head = format!("refs/heads/{git_branch}");
+    let tag = format!("refs/tags/{git_branch}");
+    let peeled = format!("{tag}^{{}}");
+    let rows = references(repo, access, &[&head, &tag, &peeled]).await?;
+    for wanted in [head, peeled, tag] {
+        if let Some((_, sha)) = rows.iter().find(|(name, _)| name == &wanted) {
+            return Ok(sha.clone());
+        }
+    }
+    anyhow::bail!("Ветка или тег Git не найдены")
+}
+
+pub async fn detect(
+    root: &Path,
+    repo: &str,
+    git_branch: &str,
+    directory: &str,
+    project: &str,
+    id: &str,
+) -> Result<Value> {
+    let access = crate::connections::git_for(root, id, project, repo)?;
     mkdir(Path::new(APPS), 0o711)?;
     let d = tempfile::Builder::new()
         .prefix("detect-")
@@ -407,9 +535,18 @@ pub async fn detect(repo: &str, git_branch: &str, directory: &str) -> Result<Val
     let name = "arivo-reader";
     let (uid, _) = user(name).await?;
     std::os::unix::fs::chown(d.path(), Some(uid), None)?;
-    let revision = clone_git(repo, git_branch, d.path(), name).await?;
+    let revision = clone_git(repo, git_branch, d.path(), name, access.as_ref()).await?;
     let path = inside(&d.path().join("repo"), directory)?;
-    discover_files(&path, &revision)
+    let mut result = discover_files(&path, &revision)?;
+    if let Ok(file) = inside(&path, "Dockerfile")
+        && file.is_file()
+    {
+        result["base_images"] = json!(crate::connections::registry::bases(&read_limited(
+            &file,
+            256 * 1024
+        )?));
+    }
+    Ok(result)
 }
 
 fn compose_filename(path: &str) -> bool {
@@ -500,14 +637,28 @@ pub fn compose_path(item: &Deployment) -> Result<PathBuf> {
     inside(&base, &item.config.source)
 }
 pub fn compose_source(item: &Deployment) -> Result<Vec<u8>> {
+    if !item.config.compose_yaml.is_empty() {
+        return Ok(item.config.compose_yaml.as_bytes().to_vec());
+    }
+    if item.config.template.is_empty() && item.config.repo.is_empty() {
+        return crate::sources::read_compose(&item.config.source);
+    }
     if item.config.template.is_empty() {
         read_limited(&compose_path(item)?, 256 * 1024)
     } else {
         Ok(crate::templates::source(&item.config.template)?.to_vec())
     }
 }
-pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
+pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Value> {
     cfg.validate()?;
+    let access = if cfg.repo.is_empty() {
+        None
+    } else {
+        crate::connections::git_for(root, &cfg.connections.git, &cfg.project, &cfg.repo)?
+    };
+    for (host, id) in &cfg.connections.registries {
+        crate::connections::resolve(root, id, &cfg.project, "registry", host)?;
+    }
     if !cfg.template.is_empty() {
         crate::templates::check_host(cfg)?;
         let mut result = crate::compose::preview(crate::templates::source(&cfg.template)?, cfg)?;
@@ -518,16 +669,33 @@ pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
         return Ok(result);
     }
     if cfg.method != Method::Compose {
+        if cfg.method == Method::Systemd && cfg.repo.is_empty() {
+            crate::sources::check_binary(&cfg.source)?;
+            let account = if Path::new(APPS).join(cfg.runtime()).exists() {
+                cfg.runtime()
+            } else {
+                "arivo-reader".into()
+            };
+            user(&account).await?;
+            job(&account, Path::new(SOURCES), "/usr/bin/test", &["-r", &cfg.source], 10)
+                .await.context("Нет доступа к программе. Проверьте чтение файла и доступ к папкам для пользователя службы")?;
+        }
         let mut result = json!({"changes":[], "bind":cfg.host_port(), "service":cfg.source});
         if placement && !cfg.repo.is_empty() {
-            result["revision"] = json!(git_head(&cfg.repo, &cfg.branch).await?);
+            result["revision"] = json!(git_head(&cfg.repo, &cfg.branch, access.as_ref()).await?);
         }
         return Ok(result);
     }
+    if !cfg.compose_yaml.is_empty() {
+        return crate::compose::preview(cfg.compose_yaml.as_bytes(), cfg);
+    }
     let d;
     let mut revision = None;
-    let base = if cfg.repo.is_empty() {
-        PathBuf::from(SOURCES)
+    let (base, bytes) = if cfg.repo.is_empty() {
+        (
+            PathBuf::from(SOURCES),
+            crate::sources::read_compose(&cfg.source)?,
+        )
     } else {
         mkdir(Path::new(APPS), 0o711)?;
         d = tempfile::Builder::new()
@@ -535,11 +703,41 @@ pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
             .tempdir_in(APPS)?;
         let (uid, _) = user("arivo-reader").await?;
         std::os::unix::fs::chown(d.path(), Some(uid), None)?;
-        revision = Some(clone_git(&cfg.repo, &cfg.branch, d.path(), "arivo-reader").await?);
-        inside(&d.path().join("repo"), &cfg.directory)?
+        revision = Some(
+            clone_git(
+                &cfg.repo,
+                &cfg.branch,
+                d.path(),
+                "arivo-reader",
+                access.as_ref(),
+            )
+            .await?,
+        );
+        let base = inside(&d.path().join("repo"), &cfg.directory)?;
+        let bytes = read_limited(&inside(&base, &cfg.source)?, 256 * 1024)?;
+        (base, bytes)
     };
-    let bytes = read_limited(&inside(&base, &cfg.source)?, 256 * 1024)?;
     let mut result = crate::compose::preview(&bytes, cfg)?;
+    if result["choose_service"] != true {
+        let plan = crate::compose::plan(&bytes, cfg, "preview")?;
+        let folder = inside(&base, &cfg.source)?;
+        let context = folder.parent().context("Нет папки проекта")?;
+        crate::sources::check_builds(context, &plan)?;
+        let mut bases = std::collections::BTreeMap::new();
+        for (image, dir, file) in &plan.builds {
+            let path = inside(&inside(context, dir)?, file)?;
+            let name = plan.model["services"]
+                .as_object()
+                .and_then(|items| items.iter().find(|(_, s)| s["image"] == *image))
+                .map(|(name, _)| name.as_str())
+                .unwrap_or("build");
+            let images = crate::connections::registry::bases(&read_limited(&path, 256 * 1024)?);
+            if !images.is_empty() {
+                bases.insert(name, images);
+            }
+        }
+        result["base_images"] = json!(bases);
+    }
     if placement && let Some(commit) = revision {
         result["revision"] = json!(commit);
     }
@@ -587,7 +785,8 @@ async fn stage(
     std::os::unix::fs::chown(&work, Some(uid), None)?;
     let c = &item.config;
     if !c.repo.is_empty() {
-        item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id).await?;
+        let access = crate::connections::git_for(root, &c.connections.git, &c.project, &c.repo)?;
+        item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id, access.as_ref()).await?;
         if c.template == "plainstats" {
             ensure!(
                 item.runtime.revision == crate::templates::PLAINSTATS_COMMIT,
@@ -651,6 +850,7 @@ async fn stage(
     } else {
         crate::containers::prepare(root, &mut item, preview, images).await?;
     }
+    item.config.connections.forget_once();
     if item.config.version.is_empty() {
         item.config.version = if item.runtime.revision.len() >= 12 {
             item.runtime.revision[..12].to_owned()
@@ -968,9 +1168,7 @@ pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
         "Инстанс уже существует"
     );
     if cfg.repo.is_empty() && cfg.method == Method::Systemd {
-        let path = inside(Path::new(SOURCES), &cfg.source)
-            .context("Поместите исполняемый файл в /srv/arivo/sources на целевом сервере")?;
-        ensure!(path.is_file(), "Проверьте файл на целевом сервере");
+        crate::sources::check_binary(&cfg.source)?;
     }
     crate::routes::check_addresses(root, cfg)
 }
@@ -984,6 +1182,13 @@ pub async fn deploy(
 ) -> Result<Value> {
     let _lock = lock(root)?;
     configure_access(root, &mut cfg)?;
+    let _one_time = crate::connections::Once::take(root, &cfg)?;
+    if !cfg.compose_yaml.is_empty() {
+        ensure!(
+            preview == Some(digest(&cfg.compose_yaml).as_str()) || check.is_some(),
+            "Файл Compose изменился. Откройте предпросмотр заново"
+        );
+    }
     if !cfg.template.is_empty() {
         crate::templates::check_host(&cfg)?;
         let source = crate::templates::source(&cfg.template)?;
@@ -1080,7 +1285,15 @@ pub(crate) async fn remove_instance(
         item.fingerprint()? == expected,
         "Инстанс изменился. Откройте удаление заново"
     );
-    crate::uninstall::remove_instance(root, &item, Some(delete_data)).await
+    let result = crate::uninstall::remove_instance(root, &item, Some(delete_data)).await?;
+    if !reservations(root)?.iter().any(|r| {
+        r.owner
+            .split_once(':')
+            .is_some_and(|(project, _)| project == item.config.project)
+    }) {
+        crate::connections::purge(root, Some(&item.config.project))?;
+    }
+    Ok(result)
 }
 
 pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
@@ -1228,6 +1441,11 @@ pub async fn bind_addresses(
     })
     .await?;
     Ok(json!(item))
+}
+
+#[cfg(test)]
+pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
+    preview_on(Path::new("/var/lib/arivo-executor"), cfg, placement).await
 }
 
 #[cfg(test)]
