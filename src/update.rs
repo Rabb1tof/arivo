@@ -307,6 +307,69 @@ async fn control(op: &str, svc: &str) -> Result<()> {
     output(program("/usr/bin/systemctl").args([op, svc]), 45, 2048).await?;
     Ok(())
 }
+fn stopped(properties: &str) -> bool {
+    ["ActiveState=inactive", "MainPID=0", "ControlPID=0"]
+        .iter()
+        .all(|expected| properties.lines().any(|line| line == *expected))
+}
+async fn stop(svc: &str) -> Result<()> {
+    control("stop", svc).await?;
+    let state = output(
+        program("/usr/bin/systemctl").args([
+            "show",
+            "--all",
+            "--property=ActiveState,MainPID,ControlPID",
+            svc,
+        ]),
+        10,
+        2048,
+    )
+    .await?;
+    ensure!(
+        stopped(std::str::from_utf8(&state)?),
+        "Не подтверждена остановка {svc}"
+    );
+    // The Docker client belongs to the unit, but the container can outlive it.
+    if svc == "arivo.service" && crate::install::installed_mode()? == "docker" {
+        let containers = crate::versions::docker(
+            &["ps", "--all", "--quiet", "--filter", "name=^/arivo-panel$"],
+            10,
+        )
+        .await?;
+        ensure!(
+            containers.is_empty(),
+            "Контейнер arivo-panel ещё существует"
+        );
+    }
+    Ok(())
+}
+async fn recover(
+    root: &Path,
+    tmp: tempfile::TempDir,
+    stop: impl Future<Output = Result<()>>,
+    restore: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let emergency = root.join("recovery");
+    let saved = tmp.path().join("before");
+    // Keep the only pre-switch snapshot even if rotation or service control fails.
+    let promote = || -> std::io::Result<()> {
+        if emergency.try_exists()? {
+            fs::rename(&emergency, tmp.path().join("prior-recovery"))?;
+        }
+        fs::rename(&saved, &emergency)
+    };
+    if let Err(e) = promote() {
+        let _dir = tmp.keep();
+        bail!("Не удалось переместить копию из {}: {e}", saved.display());
+    }
+    stop.await.map_err(|e| {
+        anyhow::anyhow!(
+            "Остановка не подтверждена. Файлы не заменены. Копия в {}. {e:#}",
+            emergency.display()
+        )
+    })?;
+    restore(&emergency)
+}
 async fn healthy(svc: &str) -> Result<()> {
     let panel = svc == "arivo.service";
     for _ in 0..if panel { 20 } else { 60 } {
@@ -393,7 +456,7 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
     let saved = tmp.path().join("before");
     let svc = service()?;
     report(root, "switching", "Переключение версии")?;
-    control("stop", svc).await?;
+    stop(svc).await?;
     if let Err(e) = backup(&saved) {
         control("start", svc).await?;
         return Err(e);
@@ -409,13 +472,7 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
     }
     .await;
     if let Err(e) = switch {
-        let _ = control("stop", svc).await;
-        let emergency = root.join("recovery");
-        if emergency.exists() {
-            fs::rename(&emergency, tmp.path().join("prior-recovery"))?;
-        }
-        fs::rename(&saved, &emergency)?;
-        restore(&emergency)?;
+        recover(root, tmp, stop(svc), restore).await?;
         control("start", svc).await?;
         healthy(svc).await?;
         report(

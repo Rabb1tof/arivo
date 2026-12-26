@@ -252,7 +252,10 @@ async fn start(args: Cli) -> Result<()> {
             util::print_line(serde_json::to_string_pretty(&out?)?)?;
         }
         Command::Rollback => {
-            update::perform(update::Op::Rollback, None).await?;
+            if let Err(e) = update::perform(update::Op::Rollback, None).await {
+                update::record_failure(&e);
+                return Err(e);
+            }
         }
         Command::Join {
             control,

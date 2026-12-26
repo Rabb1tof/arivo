@@ -4,6 +4,68 @@ use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
 
 #[test]
+fn service_must_be_inactive_with_no_main_or_control_process() {
+    let properties = "MainPID=0\nControlPID=0\nActiveState=inactive\n";
+    assert!(stopped(properties));
+    for (from, to) in [
+        ("inactive", "active"),
+        ("inactive", "deactivating"),
+        ("MainPID=0", "MainPID=42"),
+        ("ControlPID=0", "ControlPID=22"),
+        ("MainPID=0", ""),
+    ] {
+        assert!(!stopped(&properties.replace(from, to)));
+    }
+    assert!(!stopped(""));
+}
+
+#[tokio::test]
+async fn emergency_restore_preserves_a_copy_before_stop_and_never_writes_on_timeout() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = root.join("arivo.sqlite");
+    let recovery = root.join("recovery/arivo.sqlite");
+    for confirm in [false, true] {
+        let mut held = fs::File::create(&db)?;
+        held.write_all(b"live")?;
+        let mut writer = (!confirm).then_some(held);
+        let tmp = tempfile::tempdir_in(root)?;
+        fs::create_dir(tmp.path().join("before"))?;
+        fs::write(tmp.path().join("before/arivo.sqlite"), b"before")?;
+        let result = recover(
+            root,
+            tmp,
+            async {
+                assert_eq!(fs::read(&recovery)?, b"before");
+                ensure!(confirm, "stop timeout");
+                Ok(())
+            },
+            |copy| {
+                assert!(
+                    confirm,
+                    "restore called while the database was still in use"
+                );
+                fs::copy(copy.join("arivo.sqlite"), &db)?;
+                Ok(())
+            },
+        )
+        .await;
+        if confirm {
+            result?;
+            assert_eq!(fs::read(&db)?, b"before");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("stop timeout") && error.contains("recovery"));
+            writer.as_mut().unwrap().write_all(b" write")?;
+            assert_eq!(fs::read(&db)?, b"live write");
+            assert_eq!(fs::read(&recovery)?, b"before");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn release_key_accepts_the_published_v030_manifest() -> Result<()> {
     // Signed by the release pipeline before the ed25519-dalek 3 upgrade.
     let key = VerifyingKey::from_public_key_pem(include_str!("../../packaging/release.pub"))?;
