@@ -624,6 +624,11 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
                 .ok()
                 .and_then(|s| selected(&s).ok());
             let mode = trial.unwrap_or(selected_engine);
+            let pinned = match mode {
+                Engine::Caddy => Some(routes::CADDY_VERSION),
+                Engine::Traefik => Some(traefik::VERSION),
+                Engine::None => None,
+            };
             let live = running(mode);
             let conflicts = if mode == Engine::None {
                 vec![]
@@ -637,7 +642,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
                 None
             };
             Ok(
-                json!({"engine":selected_engine,"trial":trial,"running":live,"version":version(mode).await,
+                json!({"engine":selected_engine,"trial":trial,"running":live,"version":version(mode).await,"pinned_version":pinned,
                 "routes":bindings::describe(&all),"sites":regular,"conflicts":conflicts,
                 "local_ca":tls::authority(root).is_ok(),"warning":warning,"pending":pending,"time":crate::now()}),
             )

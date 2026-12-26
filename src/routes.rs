@@ -353,6 +353,7 @@ pub(crate) fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     Ok(body)
 }
 pub(crate) const PROXY: &str = "/usr/local/lib/arivo/caddy";
+pub(crate) const CADDY_VERSION: &str = "2.11.9";
 pub(crate) const FILE: &str = "/etc/arivo-caddy/Caddyfile";
 pub(crate) const UNIT: &str = "/etc/systemd/system/arivo-caddy.service";
 const UNIT_TEXT:&str="[Unit]
@@ -495,7 +496,7 @@ pub(crate) async fn provision(root: &Path) -> Result<()> {
     let archive = root.join("caddy.tar.gz");
     if !archive.exists() {
         let url = format!(
-            "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_{arch}.tar.gz"
+            "https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"
         );
         let tmp = root.join("caddy.part");
         output(
