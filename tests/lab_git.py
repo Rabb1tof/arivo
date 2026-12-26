@@ -296,8 +296,16 @@ def main():
         run(repo, "git", "add", ".")
         run(repo, "git", "commit", "-m", "start")
         run(folder, "openssl", "req", "-x509", "-nodes", "-days", "1", "-newkey", "rsa:2048",
-            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+            "-subj", "/CN=Arivo test CA", "-addext", "basicConstraints=critical,CA:TRUE",
             "-keyout", "key.pem", "-out", "cert.pem")
+        # A trust anchor cannot double as the server certificate in rustls.
+        run(folder, "openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048",
+            "-subj", "/CN=localhost", "-keyout", "leaf.key", "-out", "server.csr")
+        (Path(folder) / "extensions").write_text(
+            "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost\n")
+        run(folder, "openssl", "x509", "-req", "-in", "server.csr", "-days", "1",
+            "-CA", "cert.pem", "-CAkey", "key.pem", "-CAcreateserial", "-out", "leaf.crt",
+            "-extfile", "extensions")
         ca = "/usr/local/share/ca-certificates/arivo-git-" + uuid.uuid4().hex + ".crt"
         root("install", "-m", "0644", str(Path(folder) / "cert.pem"), ca)
         try:
@@ -305,7 +313,7 @@ def main():
             with ThreadingHTTPServer(("127.0.0.1", 0), GitEndpoint) as server:
                 server.base = folder
                 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                context.load_cert_chain(Path(folder) / "cert.pem", Path(folder) / "key.pem")
+                context.load_cert_chain(Path(folder) / "leaf.crt", Path(folder) / "leaf.key")
                 server.socket = context.wrap_socket(server.socket, server_side=True)
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()

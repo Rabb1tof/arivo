@@ -79,7 +79,7 @@ def main():
     assert all(row["name"] != "worker" for row in listing["entries"])
     mutate(p, "source-files", method="compose", directory="../", expected=400)
     inline = dict(project=project, instance="inline", method="compose", service="web",
-                  source="compose.yaml", compose_yaml=COMPOSE + "\n# sample-private-value\n")
+                  source="compose.yaml", compose_yaml=COMPOSE + "\n# sample-private-value\n#" + "x"*70000 + "\n")
     inspected = mutate(p, "preview", config=inline)
     assert "sample-private-value" not in json.dumps(inspected)
     mutate(p, "deploy", config=inline | {"compose_yaml": COMPOSE}, preview=inspected["hash"], expected=400)

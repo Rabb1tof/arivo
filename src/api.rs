@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -571,11 +571,29 @@ fn queue_transition(s: Web, action: String, data: Value) -> Result<Value> {
     Ok(accepted)
 }
 
+// A 256 KiB Compose file plus JSON escaping must fit both the local request
+// and the agent packet. Keep the 64 KiB cap for all unrelated operations.
+struct OperationInput(Value);
+impl FromRequest<Web> for OperationInput {
+    type Rejection = axum::extract::rejection::JsonRejection;
+    async fn from_request(mut req: Request, state: &Web) -> Result<Self, Self::Rejection> {
+        if matches!(
+            req.uri().path().rsplit('/').next(),
+            Some("preview" | "deploy" | "placement-review" | "placement-start" | "source-access")
+        ) {
+            DefaultBodyLimit::max(crate::broker::MAX_PACKET - 4096).apply(&mut req);
+        }
+        Json::<Value>::from_request(req, state)
+            .await
+            .map(|Json(v)| Self(v))
+    }
+}
+
 async fn call(
     State(s): State<Web>,
     Path(NodeOperation { node, action }): Path<NodeOperation>,
     h: HeaderMap,
-    Json(data): Json<Value>,
+    OperationInput(data): OperationInput,
 ) -> Response {
     if grant(&s, &h).await.is_none() {
         return unauthorized();
@@ -628,7 +646,7 @@ async fn panel(
     State(s): State<Web>,
     Path(Operation { action }): Path<Operation>,
     h: HeaderMap,
-    Json(data): Json<Value>,
+    OperationInput(data): OperationInput,
 ) -> Response {
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
