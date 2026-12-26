@@ -153,7 +153,8 @@ async function run() {
           engine,
           local_ca: engine !== 'none',
           running: engine !== 'none',
-          version: engine === 'caddy' ? '2.11.9' : '3.8.3',
+          version: engine === 'caddy' ? '2.11.8' : '3.8.3',
+          pinned_version: engine === 'caddy' ? '2.11.9' : '3.8.3',
           time,
           pending,
           trial,
@@ -236,6 +237,8 @@ async function run() {
     }, origin);
     await page.goto(origin + '/#proxy');
     await by('.gateway-main').waitFor();
+    assert.match(await by('.gateway-main h2').innerText(), /2\.11\.8/);
+    assert.match(await by('.gateway-main').innerText(), /2\.11\.9/);
     await act('reload-proxy').click();
     await by('.engine-option[aria-pressed=true][data-id=caddy]').waitFor();
     await snap('proxy');

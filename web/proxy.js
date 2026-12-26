@@ -183,6 +183,16 @@ export async function proxy(signal) {
           </div>
         </div>
         ${info.warning ? html`<div class="error">${info.warning}</div>` : ''}
+        ${
+          info.pinned_version && info.version && info.pinned_version !== info.version
+            ? html`<div class="proxy-callout">
+                <span
+                  >На сервере установлена другая версия. Для новых установок Arivo использует
+                  ${engine[0]} v${info.pinned_version}. Обновление панели не заменяет прокси.</span
+                >
+              </div>`
+            : ''
+        }
         ${!control ? html`<small>Режим наблюдения. Изменять прокси может только владелец с правом управления сервером.</small>` : ''}
         ${
           info.conflicts.length

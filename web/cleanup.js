@@ -92,7 +92,7 @@ export async function cleanup(signal) {
             type="button"
             class="protect"
             data-action="protection"
-            data-help="Тома, базы данных, резервные копии, файлы пользователя и образы даже остановленных контейнеров сохраняются. У каждого проекта остаются текущий и два предыдущих рабочих релиза."
+            data-help="Тома, базы данных, резервные копии и пользовательские теги сохраняются. Вместе со старой или незавершённой сборкой удаляются её собственные теги Arivo. Защищены активный, предыдущий и три последних релиза."
           >
             ${icon('lock', 16)} Что под защитой
           </button>
@@ -162,8 +162,11 @@ onForm('clean', async (data) => {
   close();
   refresh();
 });
-on('preview-clean', async () => {
-  report = await call('cleanup-preview');
+on('preview-clean', async (_, buttonEl) => {
+  const node = state.node;
+  const preview = await call('cleanup-preview');
+  if (!buttonEl.isConnected || node !== state.node) return;
+  report = { ...preview, node };
   $('#available-clean').textContent = 'Можно освободить до ' + bytes(report.bytes);
   const items = report.items.filter((i) => policy.selected[i.kind]);
   dialog(
@@ -172,6 +175,7 @@ on('preview-clean', async () => {
       <div class="spread">
         <b>${items.length} объектов</b><span>До ${bytes(report.bytes)}</span>
       </div>
+      ${report.remaining ? html`<small>Осталось ещё ${report.remaining}. После очистки откройте следующий предпросмотр.</small>` : ''}
       ${
         items.length
           ? html`<div>
@@ -199,7 +203,9 @@ on('remove-files', () =>
     'Удаление ' + report.count + ' объектов необратимо. Список будет проверен повторно.',
     'Удалить',
     async () => {
-      const result = await mutate('cleanup-run', { confirmed: report.confirmed });
+      if (state.node !== report.node)
+        throw Error('Сервер изменился. Откройте предпросмотр заново.');
+      const result = await mutate('cleanup-run', { confirmed: report.confirmed }, report.node);
       toast('Удалено объектов: ' + result.count);
       refresh();
     },

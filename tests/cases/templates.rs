@@ -180,10 +180,32 @@ fn telegram_provisioning_encodes_only_explicit_owner_input() -> Result<()> {
 }
 
 #[tokio::test]
+async fn placement_preview_pins_plainstats_without_losing_the_recipe_hash() -> Result<()> {
+    let cfg = example("plainstats")?;
+    let preview = crate::runtime::preview(&cfg, true).await?;
+    assert_eq!(preview["revision"], PLAINSTATS_COMMIT);
+    assert_eq!(preview["hash"], digest(source("plainstats")?));
+    assert_eq!(preview["service"], "app");
+    assert!(
+        crate::runtime::preview(&cfg, false)
+            .await?
+            .get("revision")
+            .is_none()
+    );
+    assert!(
+        crate::runtime::preview(&example("n8n")?, true)
+            .await?
+            .get("revision")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn preview_uses_embedded_bytes_and_keeps_database_secrets_out_of_the_response() -> Result<()>
 {
     let cfg = example("n8n")?;
-    let preview = crate::runtime::preview(&cfg).await?;
+    let preview = crate::runtime::preview(&cfg, false).await?;
     assert_eq!(preview["hash"], digest(source("n8n")?));
     assert_eq!(preview["services"], json!(["app", "db", "runner"]));
     assert_eq!(preview["missing"], json!([]));

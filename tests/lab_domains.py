@@ -194,9 +194,18 @@ def main():
         assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
         assert subprocess.check_output(response.args, timeout=5).strip() == b"verified"
         print("ok  change_and_close_ip_listener_preserves_domain_and_application")
+        # The previous release still references host. Detaching it after the
+        # next deployment must survive a rollback to that release.
+        current = mutate(p, "deploy", config=c | {"domains": [host]}, edit=True)
+        assert current["runtime"]["previous"] == app["runtime"]["release"]
         mutate(p, "bind-domains", id=key, domains=[])
         assert all(r["host"] != host for r in p.node("domains"))
         print("ok  detach_domain_without_stopping_application")
+        restored = mutate(p, "lifecycle", id=key, action="rollback")
+        assert restored["runtime"]["release"] == app["runtime"]["release"]
+        assert restored["runtime"]["running"] and not restored["domains"]
+        assert all(r["host"] != host for r in p.node("domains"))
+        print("ok  rollback_preserves_detached_domains")
     finally:
         mutate(p, "lifecycle", id=key, action="stop")
 

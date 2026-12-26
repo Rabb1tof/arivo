@@ -127,6 +127,7 @@ export async function reviewPlacement(input, f) {
     </div>
     ${facts([
       ['Серверов', targets.length],
+      ...(result.revision ? [['Коммит Git', result.revision.slice(0, 12)]] : []),
       ['Переменных', result.variables],
       ['HTTP по IP', result.publish || 'Закрыт'],
       ...(result.ports || []).map((p) => ['Прямой порт', bindingLabel(p)]),

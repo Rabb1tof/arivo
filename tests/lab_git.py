@@ -7,6 +7,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -42,7 +43,7 @@ def run(path, *args):
     return subprocess.check_output(args, cwd=path, stderr=subprocess.DEVNULL).decode().strip()
 
 
-def notify(p, hook, url, branch, oid, provider="github", expected=200):
+def notify(p, hook, url, branch, oid, provider="github", expected=200, updates=1):
     body = {"ref": "refs/heads/" + branch, "after": oid}
     if provider == "github":
         body["repository"] = {"clone_url": url}
@@ -57,6 +58,19 @@ def notify(p, hook, url, branch, oid, provider="github", expected=200):
                            headers={"Content-Type": "application/json", **headers})
     try:
         with request.urlopen(push, timeout=150) as response:
+            if response.status == 202 and expected == 200:
+                assert json.load(response)["queued"]
+                deadline = time.monotonic() + 150
+                while time.monotonic() < deadline:
+                    changed = [item for item in p.node("projects")
+                               if item.get("repo") == url and item.get("branch") == branch
+                               and item["runtime"]["revision"] == oid]
+                    if len(changed) == updates and not any(
+                        task["state"] == "running" for task in p.node("deployment-tasks")
+                    ):
+                        return {"updated": len(changed)}
+                    time.sleep(.2)
+                raise AssertionError("accepted Git job did not finish")
             assert response.status == expected
             return json.load(response)
     except error.HTTPError as ex:
@@ -116,7 +130,7 @@ def check_actions(p, url, path):
         changed = mutate(p, "save-rule", project=project, rule=rule)
         assert changed["secret"] is None and changed["id"] == hook["id"]
         oid = commit(path, "second")
-        assert notify(p, hook, url, "dev", oid, "gitlab")["updated"] == 2
+        assert notify(p, hook, url, "dev", oid, "gitlab", updates=2)["updated"] == 2
         second = project_rows()
         for cfg in [test, exp]:
             item = second[cfg["instance"]]

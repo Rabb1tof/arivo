@@ -8,6 +8,51 @@ fn app(method: &str, port: u16) -> Result<Config> {
 }
 
 #[test]
+fn rollback_keeps_the_current_domain_policy_and_refuses_incompatible_releases() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut old = app("docker", 8080)?;
+    old.domains = vec!["removed.example.test".into()];
+    old.publish = 19280;
+    let mut current = app("docker", 9090)?;
+    current.domains = vec!["main.example.test".into(), "alias.example.test".into()];
+    current.redirect_aliases = true;
+    old.ports = serde_json::from_value(
+        json!([{"host":18091,"target":9443,"protocol":"tcp","public":true}]),
+    )?;
+    current.ports =
+        serde_json::from_value(json!([{"host":18091,"target":51820,"protocol":"udp"}]))?;
+    rollback_access(dir.path(), &mut old, &current)?;
+    assert_eq!(old.domains, current.domains);
+    assert!(old.redirect_aliases);
+    assert_eq!(old.publish, 0);
+    assert_eq!(old.ports, current.ports);
+    assert_eq!(old.mappings(), ["127.0.0.1:18091:51820/udp"]);
+    assert_eq!(old.port, 8080);
+    assert!(rollback_access(dir.path(), &mut app("docker", 0)?, &current).is_err());
+    current.domains.clear();
+    current.redirect_aliases = false;
+    current.publish = 19282;
+    assert!(rollback_access(dir.path(), &mut app("docker", 0)?, &current).is_err());
+    rollback_access(dir.path(), &mut old, &current)?;
+    assert!(old.domains.is_empty() && !old.redirect_aliases);
+    assert_eq!(old.publish, 19282);
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_keeps_local_binding_and_service_for_non_compose_placements() -> Result<()> {
+    let mut cfg = app("docker", 8080)?;
+    cfg.bind = 18443;
+    for placement in [false, true] {
+        let preview = preview(&cfg, placement).await?;
+        assert_eq!(preview["bind"], cfg.bind);
+        assert_eq!(preview["service"], cfg.source);
+        assert!(preview.get("revision").is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn direct_container_local_port_survives_public_port_changes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("gateway"), "none")?;
@@ -203,7 +248,7 @@ fn rollback_keeps_closed_proxy_ports_and_current_telegram_credentials() -> Resul
     current.ports[0].public = false;
     current.ports[0].host = 18092;
     current.env.insert("TG_SECRET".into(), "b".repeat(32));
-    retain_access(&mut previous, &current)?;
+    rollback_access(tmp.path(), &mut previous, &current)?;
     let release = Deployment {
         config: previous,
         runtime: Default::default(),

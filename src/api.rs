@@ -703,6 +703,8 @@ async fn webhook(
         s.fleet.call(&node, "git-push", &forwarded).await
     };
     match result {
+        Ok(v) if v["queued"] == true => (StatusCode::ACCEPTED, Json(v)).into_response(),
+        Ok(v) if v["failed"] == true => StatusCode::CONFLICT.into_response(),
         Ok(v) => Json(v).into_response(),
         Err(_) => StatusCode::FORBIDDEN.into_response(),
     }

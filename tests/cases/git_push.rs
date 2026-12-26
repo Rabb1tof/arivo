@@ -103,6 +103,40 @@ async fn forwarded_hook_deduplicates_before_enqueuing_and_excludes_other_headers
     Ok(())
 }
 #[tokio::test]
+async fn pending_git_delivery_recovers_on_a_new_node_without_the_provider_secret() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let path = d.path().join("db");
+    let h = hook();
+    let body = payload(REPO, "refs/heads/not-selected", &"c".repeat(40));
+    let headers = github(&h.key, &body);
+    {
+        let node = Node::new(
+            crate::store::Store::open(&path)?,
+            d.path().into(),
+            Some(d.path().join("unavailable")),
+        );
+        node.db.save("hook:api", &h).await?;
+        assert_eq!(node.webhook(&h.id, &headers, &body).await?["queued"], true);
+        let jobs = node.db.list::<Value>("pending-push:").await?;
+        assert_eq!(jobs.len(), 1);
+        let stored = jobs[0].to_string();
+        assert!(!stored.contains(&h.key) && !stored.contains(REPO));
+    }
+    let node = Node::new(crate::store::Store::open(&path)?, d.path().into(), None);
+    node.resume_pushes().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !node.db.list::<Value>("pending-push:").await?.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    let duplicate = node.webhook(&h.id, &headers, &body).await?;
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["queued"], false);
+    Ok(())
+}
+#[tokio::test]
 async fn stopped_instances_and_zero_creation_quota_never_dispatch_jobs() -> Result<()> {
     let d = tempfile::tempdir()?;
     let node = Node::new(
@@ -120,12 +154,35 @@ async fn stopped_instances_and_zero_creation_quota_never_dispatch_jobs() -> Resu
         runtime: Default::default(),
     };
     node.db.save("instance:api:preview", &item).await?;
-    assert_eq!(node.push(&h, "dev", REPO).await?["updated"], 0);
-    assert_eq!(node.push(&h, "new", REPO).await?["updated"], 0);
+    assert_eq!(
+        node.push_locked(
+            &h,
+            "dev",
+            &digest(REPO.trim_end_matches(".git")),
+            &"a".repeat(40)
+        )
+        .await?["updated"],
+        0
+    );
+    assert_eq!(
+        node.push_locked(
+            &h,
+            "new",
+            &digest(REPO.trim_end_matches(".git")),
+            &"a".repeat(40)
+        )
+        .await?["updated"],
+        0
+    );
     assert!(
-        node.push(&h, "dev", "https://example.org/other.git")
-            .await
-            .is_err()
+        node.push_locked(
+            &h,
+            "dev",
+            &digest("https://example.org/other"),
+            &"a".repeat(40)
+        )
+        .await
+        .is_err()
     );
     assert_eq!(node.deployments().await?.len(), 1);
     Ok(())
@@ -160,7 +217,15 @@ async fn automation_cannot_replace_a_sibling_from_a_different_source() -> Result
             )
             .await?;
     }
-    let result = node.push(&h, "feature/one", REPO).await.unwrap_err();
+    let result = node
+        .push_locked(
+            &h,
+            "feature/one",
+            &digest(REPO.trim_end_matches(".git")),
+            &"a".repeat(40),
+        )
+        .await
+        .unwrap_err();
     assert!(result.to_string().contains("Конфликт имён"), "{result}");
     assert!(node.db.events(Some("deploy".into()), 10).await?.is_empty());
     Ok(())

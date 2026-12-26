@@ -23,6 +23,11 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
     Inventory,
+    DeploymentIndex,
+    ReadDeployment {
+        id: String,
+        fingerprint: String,
+    },
     SystemUnits,
     Routes,
     RefreshRoutes,
@@ -68,6 +73,8 @@ pub enum Task {
     },
     Deploy {
         config: Box<crate::deploy::Config>,
+        #[serde(default)]
+        accept_progress: bool,
         preview: Option<String>,
         check: Option<String>,
         #[serde(default)]
@@ -142,8 +149,7 @@ impl Client {
             .context("Нет связи с локальным исполнителем Arivo")?;
         let data = serde_json::to_vec(&task)?;
         write_packet(&mut sock, &data).await?;
-        let resp = tokio::time::timeout(Duration::from_secs(900), read_packet(&mut sock)).await??;
-        let mut reply: Value = serde_json::from_slice(&resp)?;
+        let mut reply = read_reply(&mut sock, Duration::from_secs(900)).await?;
         if let Some(e) = reply["error"].as_str() {
             bail!("{e}")
         }
@@ -151,6 +157,17 @@ impl Client {
     }
     pub async fn run(&self, task: Task) -> Result<Value> {
         Ok(self.open(task).await?.0)
+    }
+}
+async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<Value> {
+    loop {
+        let packet = tokio::time::timeout(idle, read_packet(sock))
+            .await
+            .context("Нет ответа исполнителя. Проверьте состояние инстанса")??;
+        let reply: Value = serde_json::from_slice(&packet)?;
+        if reply["progress"] != true {
+            return Ok(reply);
+        }
     }
 }
 async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
@@ -200,7 +217,28 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             }
         }
     }
-    let reply = match execute(task, root).await {
+    let progress = matches!(
+        task,
+        Task::Deploy {
+            accept_progress: true,
+            ..
+        }
+    );
+    let work = execute(task, root);
+    tokio::pin!(work);
+    // Each subprocess has its own deadline. Several valid sequential builds
+    // may outlive the IPC idle timeout. Finish even if the panel disconnects.
+    let result = loop {
+        tokio::select! {
+            result=&mut work=>break result,
+            _=tokio::time::sleep(Duration::from_secs(60)),if progress=>{
+                if write_packet(socket,br#"{"progress":true}"#).await.is_err(){
+                    break work.await;
+                }
+            }
+        }
+    };
+    let reply = match result {
         Ok(data) => json!({"data":data}),
         Err(e) => json!({"error":e.to_string().chars().take(360).collect::<String>()}),
     };
@@ -372,6 +410,16 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
+        Task::DeploymentIndex => Ok(json!(crate::runtime::deployment_index(root)?)),
+        Task::ReadDeployment { id, fingerprint } => {
+            let _guard = crate::runtime::lock_raw(root)?;
+            let item = crate::runtime::active(root, &id)?;
+            ensure!(
+                item.fingerprint()? == fingerprint,
+                "Релиз изменился во время сверки"
+            );
+            Ok(json!(item))
+        }
         Task::Network { action, data } => crate::netchange::dispatch(root, &action, data).await,
         Task::GatewayPeer {
             source,
@@ -425,6 +473,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             preview,
             check,
             create,
+            ..
         } => {
             crate::runtime::deploy(
                 root,
@@ -451,7 +500,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             } else {
                 crate::routes::check_addresses(root, &config)?;
             }
-            crate::runtime::preview(&config).await
+            crate::runtime::preview(&config, create).await
         }
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
         Task::Detect {
@@ -599,6 +648,23 @@ async fn security() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn deploy_progress_is_not_a_terminal_broker_reply() -> Result<()> {
+        let (mut client, mut broker) = UnixStream::pair()?;
+        write_packet(&mut broker, br#"{"progress":true}"#).await?;
+        write_packet(&mut broker, br#"{"progress":true}"#).await?;
+        write_packet(&mut broker, br#"{"data":{"version":"ready"}}"#).await?;
+        let reply = read_reply(&mut client, Duration::from_secs(1)).await?;
+        assert_eq!(reply["data"]["version"], "ready");
+        write_packet(&mut broker, br#"{"progress":true}"#).await?;
+        drop(broker);
+        assert!(
+            read_reply(&mut client, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn journal_separates_successful_ssh_failed_auth_and_firewall_packets() {
         let row = |msg: &str| {

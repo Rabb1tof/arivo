@@ -302,9 +302,30 @@ async function run() {
     await ready();
     assert.equal(await nodeMenu.inputValue(), 'local');
     console.log('ok  select_dismisses_on_resize_scroll_focus_change_and_view_replacement');
+    await page.goto(origin + '/#project/site%3Aprod');
+    const stop = by('#view [data-action=stop][data-id="site:prod"]');
+    await stop.click();
+    assert.match(await by('dialog[open]').innerText(), /site:prod.*panel-fixture/);
+    await dismiss();
+    let release;
+    const delayed = new Promise((resolve) => (release = resolve));
+    const nodesUrl = origin + '/api/v1/panel/nodes';
+    await page.route(
+      nodesUrl,
+      async (route) => {
+        await delayed;
+        await route.fallback();
+      },
+      { times: 1 },
+    );
+    const switching = page.waitForRequest(nodesUrl);
     await nodeMenu.press('Enter');
     await page.keyboard.type('edge');
     await page.keyboard.press('Enter');
+    await switching;
+    assert.equal(await stop.count(), 0, 'old project controls while switching servers');
+    release();
+    console.log('ok  server_change_disposes_old_lifecycle_actions_before_any_network_reply');
     console.log('ok  themed_server_list_typeahead_arrows_and_escape');
     await by('.hero h2').filter({ hasText: 'edge-fixture' }).waitFor();
     assert.equal(await by('.security-strip').count(), 0);

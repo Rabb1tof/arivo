@@ -3,6 +3,36 @@ use crate::util::digest;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
 
+#[test]
+fn release_key_accepts_the_published_v030_manifest() -> Result<()> {
+    // Signed by the release pipeline before the ed25519-dalek 3 upgrade.
+    let key = VerifyingKey::from_public_key_pem(include_str!("../../packaging/release.pub"))?;
+    for (arch, manifest, signature) in [
+        (
+            "x86_64",
+            r#"{"arch":"x86_64","version":"0.3.0","bytes":14594224,"sha256":"fa18edf6a660a321ffe4285e4f245bd191736227717f849f79014118fa792d58","archive_sha256":"ea9d985e63abaf5b8ad8444cc03d6ed9c8219f1d405b291de456550f36d9e016"}"#,
+            "CG6T+6uAb1tY4BrV0NXF2OWjKx0OBQ/g79KjJv5fDgomasCkuINlvIFEZ8dXpk8SfsphyVjg49FZndEnEZpWDw==",
+        ),
+        (
+            "aarch64",
+            r#"{"arch":"aarch64","version":"0.3.0","bytes":12746264,"sha256":"6030b80eb68555b7bbeff4e8f3ea1cee6f450ec267a52c8829cb231cfee501be","archive_sha256":"ce13c5c5bee434ca581960c3b31445a4dc0bf5ec422c87e25645f5ca3e267bb5"}"#,
+            "C9/lwasZkH67fE4fw+o0mQb7ZmvocIOR8+VEjcafXrPXajIPVFvIKtJT59bqsYoPVRE78ojM2Q3xgKcnQTU+Cg==",
+        ),
+    ] {
+        let signature = data_encoding::BASE64.decode(signature.as_bytes())?;
+        let signed = format!("{manifest}\n");
+        key.verify_strict(signed.as_bytes(), &Signature::from_slice(&signature)?)?;
+        if arch == std::env::consts::ARCH {
+            assert_eq!(
+                verify(signed.as_bytes(), &signature, &key)?.version,
+                "0.3.0"
+            );
+        }
+        assert!(verify(manifest.as_bytes(), &signature, &key).is_err());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn signed_release_notes_match_version_and_reject_tampering() -> Result<()> {
     let src = tempfile::tempdir()?;

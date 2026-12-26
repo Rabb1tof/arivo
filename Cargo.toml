@@ -13,10 +13,9 @@ async-stream = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 data-encoding = "2"
-ed25519-dalek = { version = "2", features = ["pem"] }
+ed25519-dalek = { version = "3", features = ["pem"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hmac = "0.12"
@@ -34,11 +33,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring","std",
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
+serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
 sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
-time = "0.3"
+time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1", features = ["rt", "net", "macros", "fs", "process", "time", "io-util", "signal", "sync"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring","tls12"] }

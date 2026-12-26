@@ -11,4 +11,6 @@ message Frame {
   string kind = 2;
   bytes payload = 3;
   int64 expires_at = 4;
+  // Only a caller that opted in can distinguish progress from the final reply.
+  bool accept_progress = 5;
 }

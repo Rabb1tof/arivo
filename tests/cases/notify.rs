@@ -119,6 +119,17 @@ async fn smtp_starttls_upgrades_before_authentication() -> Result<()> {
     smtp(false, true).await
 }
 
+#[test]
+fn retry_after_http_dates_and_moscow_day_boundary() -> Result<()> {
+    let date = time::OffsetDateTime::parse(
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        &time::format_description::well_known::Rfc2822,
+    )?;
+    assert_eq!(date.unix_timestamp(), 784111777);
+    assert_eq!(clock_label(21 * 3600), "02.01 · 00:00 МСК");
+    assert_eq!(clock_label(i64::MAX), "Время неизвестно");
+    Ok(())
+}
 #[tokio::test]
 async fn summary_schedule_runs_once_per_server_across_restarts() -> Result<()> {
     let d = tempfile::tempdir()?;
@@ -137,28 +148,26 @@ async fn summary_schedule_runs_once_per_server_across_restarts() -> Result<()> {
     s.host.name = "lab".into();
     let mut limits = Default::default();
     let db = Store::open(&file)?;
-    assert!(
-        evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 899)
-            .await?
-            .is_empty()
-    );
-    let messages = evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 900).await?;
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].0, "summary");
-    assert!(messages[0].1.contains("lab"));
+    evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 899).await?;
+    let count = |db: Store| async move {
+        db.run(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM deliveries WHERE message LIKE '%lab%'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+    };
+    assert_eq!(count(db.clone()).await?, 0);
+    evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 900).await?;
+    assert_eq!(count(db.clone()).await?, 1);
     drop(db);
     let db = Store::open(&file)?;
-    assert!(
-        evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 937)
-            .await?
-            .is_empty()
-    );
-    assert_eq!(
-        evaluate_node(&db, &r, &mut limits, "remote", &s.host.name, &s, 937)
-            .await?
-            .len(),
-        1
-    );
+    evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 937).await?;
+    assert_eq!(count(db.clone()).await?, 1);
+    evaluate_node(&db, &r, &mut limits, "remote", &s.host.name, &s, 937).await?;
+    assert_eq!(count(db).await?, 2);
     Ok(())
 }
 #[tokio::test]
@@ -327,7 +336,7 @@ async fn traffic_threshold_deploy_and_login_errors_go_only_to_their_intended_cha
     let mut cfg = Config::default();
     cfg.rules.insert("local".into(), rules);
     let mut states = BTreeMap::new();
-    let mut last = 0;
+    let mut last = EventCursor::new(0);
     for _ in 0..2 {
         notify.evaluate(&node, &cfg, &mut states, &mut last).await?;
     }

@@ -11,10 +11,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{Datelike, Utc};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, date_time_ymd,
+    Issuer, KeyPair, KeyUsagePurpose,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::Value;
@@ -112,9 +111,6 @@ pub(crate) fn authority(root: &Path) -> Result<String> {
     Ok(pem)
 }
 
-fn date(d: chrono::DateTime<Utc>) -> time::OffsetDateTime {
-    date_time_ymd(d.year(), d.month() as u8, d.day() as u8)
-}
 fn local(root: &Path, name: &str) -> Result<Pair> {
     crate::util::hostname(name)?;
     ensure!(
@@ -136,7 +132,10 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
         return Ok(pair);
     }
     let dir = issuer_dir(root);
-    let now = Utc::now();
+    let today = time::OffsetDateTime::now_utc()
+        .date()
+        .midnight()
+        .assume_utc();
     if !dir.exists() {
         let mut ca = CertificateParams::default();
         ca.distinguished_name.push(
@@ -144,8 +143,8 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
             format!("Arivo .test {}", crate::util::random_token(6)),
         );
         ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        ca.not_before = date(now - chrono::Duration::days(1));
-        ca.not_after = date(now + chrono::Duration::days(3650));
+        ca.not_before = today - time::Duration::days(1);
+        ca.not_after = today + time::Duration::days(3650);
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let key = KeyPair::generate()?;
         let secret = key.serialize_pem();
@@ -190,8 +189,8 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
     let issuer = Issuer::from_ca_cert_pem(&ca, key)?;
     let mut params = CertificateParams::new(vec![name.to_owned()])?;
     params.use_authority_key_identifier_extension = true;
-    params.not_before = date(now - chrono::Duration::days(1));
-    params.not_after = date(now + chrono::Duration::days(180));
+    params.not_before = today - time::Duration::days(1);
+    params.not_after = today + time::Duration::days(180);
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let leaf_key = KeyPair::generate()?;
     let cert = params.signed_by(&leaf_key, &issuer)?;

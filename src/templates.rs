@@ -83,7 +83,7 @@ pub fn get(id: &str) -> Result<Recipe> {
         #[serde(rename = "x-arivo")]
         recipe: Recipe,
     }
-    Ok(serde_yaml_ng::from_slice::<Definition>(source(id)?)?.recipe)
+    Ok(serde_saphyr::from_slice::<Definition>(source(id)?)?.recipe)
 }
 
 pub fn list() -> Result<Value> {
