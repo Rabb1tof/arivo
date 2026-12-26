@@ -1,0 +1,502 @@
+//! All delegated calls use the same registry, grants and node dispatch as the
+//! UI. A key is never converted into an installation owner's browser session.
+use super::{
+    Grant, HeaderMap, IntoResponse, Json, NodeOperation, Operation, OperationInput, Path, Response,
+    Router, State, StatusCode, Web, error, get, json_result, panel_call, post, unauthorized,
+};
+use crate::{
+    auth::members::Member,
+    keys::Key,
+    permission::{self, Mode, OPS, Op, Policy},
+    trace::Trace,
+    util::{field, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[path = "protocol.rs"]
+mod protocol;
+#[path = "control_queue.rs"]
+mod queue;
+
+#[derive(Clone, Default)]
+pub(super) struct Control {
+    gate: Arc<Mutex<HashMap<Uuid, queue::Pending>>>,
+    administration: Arc<Mutex<()>>,
+    boot: UuidSeed,
+}
+
+#[derive(Clone)]
+struct UuidSeed(Uuid);
+impl Default for UuidSeed {
+    fn default() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+#[derive(Clone)]
+struct Actor {
+    id: Uuid,
+    kind: &'static str,
+    name: String,
+    generation: u64,
+    policy: Policy,
+}
+impl From<Member> for Actor {
+    fn from(m: Member) -> Self {
+        Self {
+            id: m.id,
+            kind: "user",
+            name: m.name,
+            generation: m.version,
+            policy: m.policy,
+        }
+    }
+}
+impl From<Key> for Actor {
+    fn from(k: Key) -> Self {
+        Self {
+            id: k.id,
+            kind: "key",
+            name: k.name,
+            generation: k.version,
+            policy: k.policy,
+        }
+    }
+}
+impl Actor {
+    async fn lookup(s: &Web, h: &HeaderMap) -> Option<Self> {
+        let token = h
+            .get("authorization")?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")?;
+        let key = Key::authenticate(&s.node.db, token).await?;
+        Trace::user(&key.name);
+        Trace::method("API");
+        Some(key.into())
+    }
+    async fn refresh(&self, s: &Web) -> Result<Self> {
+        let current: Self = if self.kind == "key" {
+            Key::active(&s.node.db, self.id).await?.into()
+        } else {
+            s.auth.member(self.id).await?.into()
+        };
+        ensure!(
+            current.generation == self.generation,
+            "Права изменились. Создайте новый запрос"
+        );
+        Ok(current)
+    }
+}
+
+pub(super) fn machine_path(path: &str) -> bool {
+    path.starts_with("/api/v1/control/") || matches!(path, "/api/v1/openapi.json" | "/api/v1/mcp")
+}
+pub(super) fn routes(router: Router<Web>) -> Router<Web> {
+    router
+        .route("/api/v1/openapi.json", get(protocol::spec))
+        .route("/api/v1/mcp", post(protocol::mcp))
+        .route("/api/v1/control/capabilities", get(capabilities))
+        .route("/api/v1/control/operations/{id}", get(operation))
+        .route("/api/v1/control/nodes/{node}/{action}", post(api_node))
+        .route("/api/v1/control/panel/{action}", post(api_panel))
+}
+
+async fn capabilities(State(s): State<Web>, h: HeaderMap) -> Response {
+    let Some(actor) = Actor::lookup(&s, &h).await else {
+        return unauthorized();
+    };
+    json_result(available(&s, &actor).await)
+}
+async fn available(s: &Web, a: &Actor) -> Result<Value> {
+    let nodes = a.policy.visible(&s.fleet.nodes(&s.node).await?);
+    let mut list = vec![];
+    for t in &a.policy.targets {
+        let resource = if t.instance.is_empty() {
+            String::new()
+        } else {
+            format!("{}:{}", t.project, t.instance)
+        };
+        let current = nodes
+            .as_array()
+            .and_then(|v| v.iter().find(|r| r["id"] == t.node));
+        let Some(node) = current else { continue };
+        let allowed = OPS
+            .iter()
+            .filter_map(|op| {
+                if op.scope == "panel" && t.node != "local" && op.name != "nodes" {
+                    return None;
+                }
+                let mode = a.policy.mode_for(op, &t.node, &resource);
+                if mode == Mode::Deny || !agent_allows(node, op) {
+                    return None;
+                }
+                Some(json!({"operation":op.id(),"mode":mode}))
+            })
+            .collect::<Vec<_>>();
+        list.push(
+            json!({"target":t,"online":node["online"],"name":node["name"],"operations":allowed}),
+        );
+    }
+    Ok(
+        json!({"version":env!("CARGO_PKG_VERSION"),"targets":list,"full_spec":a.policy.full_spec,"rules":a.policy.rules,"templates":a.policy.templates}),
+    )
+}
+
+#[derive(Deserialize)]
+struct OperationId {
+    id: Uuid,
+}
+async fn operation(State(s): State<Web>, Path(path): Path<OperationId>, h: HeaderMap) -> Response {
+    let Some(actor) = Actor::lookup(&s, &h).await else {
+        return unauthorized();
+    };
+    json_result(queue::status(&s, &actor, path.id).await)
+}
+async fn api_node(
+    State(s): State<Web>,
+    Path(path): Path<NodeOperation>,
+    h: HeaderMap,
+    OperationInput(data): OperationInput,
+) -> Response {
+    api_call(s, h, "node", &path.node, &path.action, data).await
+}
+async fn api_panel(
+    State(s): State<Web>,
+    Path(path): Path<Operation>,
+    h: HeaderMap,
+    OperationInput(data): OperationInput,
+) -> Response {
+    api_call(s, h, "panel", "local", &path.action, data).await
+}
+async fn api_call(
+    s: Web,
+    h: HeaderMap,
+    scope: &str,
+    node: &str,
+    name: &str,
+    mut data: Value,
+) -> Response {
+    let Some(actor) = Actor::lookup(&s, &h).await else {
+        return unauthorized();
+    };
+    if let Some(key) = h.get("idempotency-key") {
+        let Ok(value) = key.to_str() else {
+            return error(StatusCode::BAD_REQUEST, "Неверный Idempotency-Key");
+        };
+        if !data.is_object() || data.get("request_id").is_some_and(|v| v != value) {
+            return error(StatusCode::BAD_REQUEST, "Номера запросов не совпадают");
+        }
+        data["request_id"] = json!(value);
+    }
+    respond(invoke(&s, &actor, scope, node, name, data).await)
+}
+
+pub(super) async fn member_call(
+    s: &Web,
+    m: Member,
+    scope: &str,
+    node: &str,
+    action: &str,
+    data: Value,
+) -> Response {
+    respond(invoke(s, &Actor::from(m), scope, node, action, data).await)
+}
+fn respond(result: Result<Value>) -> Response {
+    match &result {
+        Err(e) if e.downcast_ref::<Denied>().is_some() => error(
+            StatusCode::FORBIDDEN,
+            "Нет доступа к этой операции или цели",
+        ),
+        Ok(v)
+            if v.get("operation_id").is_some()
+                && matches!(field(v, "state"), "pending" | "running") =>
+        {
+            (StatusCode::ACCEPTED, Json(v)).into_response()
+        }
+        _ => json_result(result),
+    }
+}
+#[derive(Debug)]
+struct Denied;
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Нет доступа к операции или цели")
+    }
+}
+impl std::error::Error for Denied {}
+
+async fn node_call(s: &Web, node: &str, op: &str, mut data: Value) -> Result<Value> {
+    if data.is_object() && !crate::node::Node::read_only(op) && data.get("request_id").is_none() {
+        data["request_id"] = json!(Uuid::new_v4());
+    }
+    if node == "local" {
+        s.node.call(op, data).await
+    } else {
+        s.fleet.call(node, op, &data).await
+    }
+}
+
+fn agent_allows(server: &Value, op: &Op) -> bool {
+    if op.scope == "panel" || server["local"] == true {
+        return true;
+    }
+    if op.name == "system-update" {
+        return server["control"] == true && server["updates"] == true;
+    }
+    server["control"] == true || crate::node::Node::read_only(op.name)
+}
+
+async fn can_read_target(s: &Web, p: &Policy, node: &str, target: &str) -> Result<bool> {
+    if p.permits(node, "") {
+        return Ok(true);
+    }
+    if let Some(id) = target.strip_prefix("build:") {
+        return Ok(p.permits(node, id));
+    }
+    if !(target.starts_with("systemd:") || target.starts_with("docker:")) {
+        return Ok(false);
+    }
+    let list = node_call(s, node, "projects", json!({})).await?;
+    Ok(list.as_array().is_some_and(|rows| {
+        rows.iter().any(|r| {
+            p.permits(node, field(r, "id"))
+                && r["runtime"]["targets"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == target))
+        })
+    }))
+}
+
+pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Option<&str>) -> bool {
+    let Some(id) = g.member else { return true };
+    let Ok(member) = s.auth.member(id).await else {
+        return false;
+    };
+    if member.role == "owner" {
+        return true;
+    }
+    let op = if let Some(value) = target {
+        if !can_read_target(s, &member.policy, node, value)
+            .await
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        "service-log-export"
+    } else {
+        "overview"
+    };
+    permission::lookup("node", op)
+        .is_some_and(|o| member.policy.mode_for(o, node, "") == Mode::Allow)
+}
+
+async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Result<Mode> {
+    let p = &a.policy;
+    let resource = permission::resource(op, data)?;
+    let servers = s.fleet.nodes(&s.node).await?;
+    let list = servers.as_array().context("Нет серверов")?;
+    let node = if op.name == "nodes" {
+        p.targets
+            .first()
+            .map(|t| t.node.as_str())
+            .context("Выберите сервер")?
+    } else {
+        node
+    };
+    let mode = p.check(op, node, &resource, data)?;
+    let server = list
+        .iter()
+        .find(|r| r["id"] == node)
+        .context("Сервер не найден")?;
+    ensure!(agent_allows(server, op), "Агент в режиме наблюдения");
+    // Fleet-wide requests must not smuggle an unrelated server through a
+    // nested placement, delivery target, retry, or previously saved plan.
+    if op.scope == "panel"
+        && !matches!(
+            op.name,
+            "nodes"
+                | "access"
+                | "access-check"
+                | "settings"
+                | "save-settings"
+                | "update-checks"
+                | "rollback-panel"
+        )
+    {
+        ensure!(
+            list.iter().all(|r| p.permits(field(r, "id"), "")),
+            "Нужен доступ ко всем серверам"
+        );
+    }
+    if matches!(op.name, "history" | "log-export" | "service-log-export") {
+        let target = field(
+            data,
+            if op.name == "history" {
+                "series"
+            } else {
+                "target"
+            },
+        );
+        ensure!(
+            can_read_target(s, p, node, target).await?,
+            "Нет доступа к источнику"
+        );
+    }
+    if op.name == "events" && !p.permits(node, "") {
+        ensure!(
+            p.permits(node, text(data, "target")?),
+            "Нет доступа к журналу проекта"
+        );
+    }
+    if data["config"].get("connections").is_some() || data.get("git_access").is_some() {
+        ensure!(
+            p.operations.iter().any(|v| v == "node.source-access"),
+            "Требуется доступ к подключениям"
+        );
+    }
+    if matches!(op.name, "placement-review" | "placement-start") && !p.templates.is_empty() {
+        ensure!(
+            p.templates.iter().any(|v| data["config"]["template"] == *v),
+            "Только выбранные шаблоны"
+        );
+    }
+    Ok(mode)
+}
+
+async fn invoke(
+    s: &Web,
+    a: &Actor,
+    scope: &str,
+    node: &str,
+    name: &str,
+    data: Value,
+) -> Result<Value> {
+    let op = permission::lookup(scope, name).ok_or(Denied)?;
+    ensure!(data.is_object(), "Ожидается объект JSON");
+    let mode = authorize(s, a, op, node, &data).await.map_err(|_| Denied)?;
+    if (op.right == "read" && mode == Mode::Allow)
+        || matches!(
+            op.name,
+            "preview" | "detect" | "source-files" | "placement-review"
+        )
+    {
+        return execute(s, a, op, node, data, None).await;
+    }
+    queue::submit(s, a, op, node, data, mode).await
+}
+async fn execute(
+    s: &Web,
+    a: &Actor,
+    op: &Op,
+    node: &str,
+    data: Value,
+    human: Option<&Grant>,
+) -> Result<Value> {
+    let p = &a.policy;
+    if op.name == "nodes" {
+        return Ok(p.visible(&s.fleet.nodes(&s.node).await?));
+    }
+    let mut value = if op.scope == "node" {
+        node_call(s, node, op.name, data).await?
+    } else {
+        panel_call(s, human, op.name, data).await?
+    };
+    match op.name {
+        "projects" | "deployment-tasks" => {
+            let attr = if op.name == "projects" {
+                "id"
+            } else {
+                "target"
+            };
+            let rows = value.as_array_mut().context("Неверный ответ агента")?;
+            rows.retain(|r| {
+                p.permits(node, field(r, attr))
+                    && p.mode_for(op, node, field(r, attr)) == Mode::Allow
+            });
+            for row in rows {
+                if let Some(obj) = row.as_object_mut() {
+                    // A viewer may inspect public state, not reuse source grants
+                    // or recover private commands and variables.
+                    for k in [
+                        "connections",
+                        "build",
+                        "start",
+                        "env",
+                        "variables",
+                        "compose_yaml",
+                    ] {
+                        obj.remove(k);
+                    }
+                }
+            }
+        }
+        "templates" => {
+            if let Some(rows) = value.as_array_mut() {
+                rows.retain(|v| {
+                    p.templates.is_empty() || p.templates.iter().any(|n| v["id"] == *n)
+                });
+                for row in rows {
+                    let id = field(row, "id").to_owned();
+                    row["config"] = json!({"project":id,"instance":"prod","method":"compose","service":"app","template":id,
+                        "source":format!("templates/{id}/compose.yaml"),"port":row["port"],"repo":field(row,"repo"),"branch":field(row,"branch")});
+                }
+            }
+        }
+        "save-rule" | "invite" | "access-domain" | "access-stage" | "access-lan" | "access-ip"
+        | "access-mode" | "access-confirm" => {
+            // Activation and handoff material stays in the human UI.
+            value = json!({"ok":true});
+        }
+        _ => {}
+    }
+    Ok(value)
+}
+
+pub(super) async fn manage(s: &Web, g: &Grant, action: &str, data: Value) -> Response {
+    let result = async {
+        let member = match g.member {
+            Some(id) => Some(s.auth.member(id).await?),
+            None => None,
+        };
+        let primary = member.is_none();
+        let owner = member.as_ref().is_none_or(|m| m.role == "owner");
+        if action == "my-access" {
+            let nodes = s.fleet.nodes(&s.node).await?;
+            return Ok(match member {
+                Some(m) if m.role != "owner" => {
+                    json!({"role":m.role,"nodes":m.policy.visible(&nodes),"policy":m.policy})
+                }
+                _ => json!({"role":"owner","primary":primary,"nodes":nodes}),
+            });
+        }
+        if action == "inbox" {
+            return queue::inbox(s, g, owner, &data).await;
+        }
+        if action == "decision" {
+            ensure!(owner, Denied);
+            return queue::decide(s, g, &data).await;
+        }
+        if action == "team" && field(&data, "action") == "password" && g.member.is_some() {
+            return s.auth.team(g, &data, &Value::Null).await;
+        }
+        ensure!(owner, Denied);
+        if action == "operations" {
+            return Ok(json!({"operations":OPS,"version":env!("CARGO_PKG_VERSION")}));
+        }
+        let _admin = s.control.administration.lock().await;
+        let nodes = s.fleet.nodes(&s.node).await?;
+        match action {
+            "team" => s.auth.team(g, &data, &nodes).await,
+            "api-keys" if primary => crate::keys::manage(&s.node.db, &data, &nodes).await,
+            _ => bail!(Denied),
+        }
+    }
+    .await;
+    respond(result)
+}

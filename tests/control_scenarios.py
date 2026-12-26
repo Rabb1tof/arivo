@@ -1,0 +1,177 @@
+"""Independent browser, HTTP API and MCP principals against a temporary panel."""
+import json
+from pathlib import Path
+import sqlite3
+import time
+import unittest
+from urllib import request, error
+import uuid
+
+from http_scenarios import serve, raw
+from http_smoke import Panel
+
+
+def policy(**args):
+    return dict(targets=[{"node":"local"}], zones=["servers","applications","logs","panel"],
+                rights=["read"], mode="deny") | args
+
+
+def machine(panel, token, path, body=None, expected=200, **extra):
+    headers = {"Authorization":"Bearer " + token, "Content-Type":"application/json",
+               "Accept":"application/json, text/event-stream", **extra}
+    req = request.Request(panel.base+"/api/v1/"+path,
+                          data=None if body is None else json.dumps(body).encode(),headers=headers)
+    try:
+        response = request.urlopen(req,timeout=12)
+    except error.HTTPError as ex:
+        response = ex
+    with response:
+        payload = response.read()
+        if response.status != expected:
+            raise AssertionError((path, response.status, expected, payload[:200] if response.status>=400 else "unexpected success"))
+        return json.loads(payload) if payload else None
+
+
+class Delegation(unittest.TestCase):
+    def setUp(self):
+        fixture=serve()
+        self.owner, code, args=fixture.__enter__()
+        self.addCleanup(fixture.__exit__,None,None,None)
+        self.owner.enroll(code)
+        self.db=Path(args[-1])/"arivo.sqlite"
+
+    def issue(self, access):
+        reply=self.owner.send("panel/api-keys",dict(action="create",name="operator",policy=access))
+        self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
+        return reply["key"]["id"],reply["token"]
+
+    def test_scoped_login_invite_revoke_and_server_side_filters(self):
+        for project in ("shop","other"):
+            for instance in ("dev","prod"):
+                key=project+":"+instance
+                config=dict(project=project,instance=instance,method="docker",source="nginx:alpine",
+                            env={"PRIVATE":"test-only"},start="secret-command",connections={"git":"not-public"})
+                runtime=dict(release="a"*32,targets=["docker:"+project+"-"+instance],running=False,changed=1,revision="")
+                with sqlite3.connect(self.db) as conn:
+                    conn.execute("INSERT INTO kv(k,v) VALUES(?,?)",
+                                 ("instance:"+key,json.dumps(dict(config=config,runtime=runtime))))
+        grant=policy(targets=[dict(node="local",project="shop",instance="dev")],rights=["read","delete"],mode="allow")
+        req=dict(action="invite",name="reviewer",role="viewer",policy=grant)
+        invited=self.owner.send("panel/team",req)
+        self.assertEqual(invited["member"]["policy"]["rights"],["read"])
+        self.assertNotIn(invited["code"],json.dumps(self.owner.send("panel/team",{"action":"list"})))
+        self.owner.send("panel/team",req,400)
+        guest=Panel(self.owner.base)
+        login=dict(name="reviewer",password="test-only-member-2026")
+        ticket=login | {"code":invited["code"]}
+        guest.token=guest.send("auth/join",ticket)["token"]
+        guest.send("auth/join",ticket,400)
+        self.assertTrue(guest.send("auth/status")["session"]["member"])
+        projects=guest.node("projects")
+        self.assertEqual([x["id"] for x in projects],["shop:dev"])
+        for sensitive in ["PRIVATE","secret-command","not-public"]:
+            self.assertNotIn(sensitive,json.dumps(projects))
+        guest.node("history",{"series":"docker:shop-dev"})
+        guest.node("history",{"series":"docker:shop-prod"},403)
+        guest.node("history",{"series":"host"},403)
+        guest.node("events",{"target":"other:prod"},403)
+        guest.node("lifecycle",{"id":"shop:dev","action":"restart"},403)
+        guest.node("project-version",{"id":"shop:prod"},403)
+        guest.node("overview",expected=403)
+        guest.send("nodes/unknown/projects",expected=403)
+        guest.send("panel/team",{"action":"list"},403)
+        guest.send("panel/api-keys",{"action":"list"},403)
+        guest.send("panel/save-settings",{"theme":"dark"},403)
+        self.assertNotIn("snapshot",guest.send("panel/my-access")["nodes"][0])
+        for path in ["stream","logs/docker:other-dev"]:
+            with raw(guest,"/api/v1/nodes/local/"+path) as resp:
+                self.assertEqual(resp.status,403)
+        guest.send("auth/logout",{"all":True})
+        self.owner.node("overview")
+        guest.token=guest.send("auth/member-login",login)["token"]
+        self.owner.send("panel/team",{"action":"revoke","id":invited["member"]["id"]})
+        guest.node("projects",expected=401)
+        guest.send("auth/login",login,400)
+        self.owner.send("panel/team",{"action":"revoke","id":"owner"},400)
+        self.owner.node("projects")
+
+    def test_full_schema_is_not_authority_key_rotation_and_protocol(self):
+        identifier,token=self.issue(policy(zones=["servers"],full_spec=True))
+        def api(path,body=None,expected=200,**extra):
+            return machine(self.owner,token,path,body,expected,**extra)
+        def rpc(method,params=None):
+            return api("mcp",dict(jsonrpc="2.0",id=3,method=method,params=params or {}))["result"]
+        spec=api("openapi.json")
+        self.assertGreaterEqual(spec["x-operation-count"],80)
+        self.assertIn("/nodes/{node}/deploy",spec["paths"])
+        assert "arivo_k_" not in json.dumps(spec)
+        api("control/nodes/local/overview",{})
+        api("control/nodes/local/deploy",{"config":{"project":"shop","instance":"prod"}},403)
+        api("control/nodes/local/system-update",{},403)
+        api("control/panel/api-keys",{"action":"list"},403)
+        api("control/nodes/unknown/overview",{},403)
+        api("control/capabilities")
+        api("control/capabilities",expected=403,Origin="https://other.invalid")
+        api("mcp",dict(jsonrpc="2.0",method="notifications/initialized"),202)
+        self.assertIn("tools",rpc("initialize")["capabilities"])
+        self.assertEqual(rpc("ping"),{})
+        self.assertEqual(rpc("resources/list")["resources"][0]["uri"],"arivo://openapi")
+        self.assertEqual(json.loads(rpc("resources/read",{"uri":"arivo://openapi"})["contents"][0]["text"]),spec)
+        self.assertTrue(rpc("resources/templates/list")["resourceTemplates"])
+        self.assertTrue(json.loads(rpc("resources/read",{"uri":"arivo://openapi/servers"})["contents"][0]["text"])["paths"])
+        names={x["name"] for x in rpc("tools/list")["tools"]}
+        self.assertIn("node_overview",names)
+        self.assertNotIn("node_deploy",names)
+        self.assertFalse(rpc("tools/call",{"name":"node_overview","arguments":{"node":"local"}})["isError"])
+        self.assertTrue(rpc("tools/call",{"name":"node_deploy","arguments":{"node":"local","config":{}}})["isError"])
+        changed=self.owner.send("panel/api-keys",dict(action="rotate",id=identifier))
+        api("control/capabilities",expected=401)
+        machine(self.owner,changed["token"],"control/capabilities")
+        self.owner.send("panel/api-keys",dict(action="revoke",id=identifier))
+        machine(self.owner,changed["token"],"control/capabilities",expected=401)
+
+    def test_read_receipt_never_approves_and_retries_are_idempotent(self):
+        rights=policy(zones=["panel"],rights=["read","change"],mode="ask")
+        identifier,token=self.issue(rights)
+        path="control/panel/save-settings"
+        number=str(uuid.uuid4())
+        body={"request_id":number,"style":"light"}
+        proposal=machine(self.owner,token,path,body,202)
+        self.assertEqual(proposal["state"],"pending")
+        self.assertNotIn("style",self.owner.send("panel/settings"))
+        inbox=self.owner.send("panel/inbox",{"action":"read-all"})
+        self.assertEqual(inbox["unread"],0)
+        self.assertEqual(inbox["decisions"],1)
+        self.assertEqual(machine(self.owner,token,path,body,202)["operation_id"],number)
+        machine(self.owner,token,path,body|{"style":"dark"},400)
+        machine(self.owner,token,"control/panel/decision",dict(id=number,approve=True),403)
+        decision=dict(id=number,approve=True)
+        self.owner.send("panel/decision",decision)
+        self.assertEqual(self.owner.send("panel/settings"),{"style":"light"})
+        self.owner.send("panel/decision",decision,400)
+        self.assertEqual(machine(self.owner,token,"control/operations/"+number)["state"],"done")
+        self.assertEqual(machine(self.owner,token,path,body)["state"],"done")
+        pending=machine(self.owner,token,path,dict(style="dark",request_id=str(uuid.uuid4())),202)
+        self.owner.send("panel/api-keys",dict(action="revoke",id=identifier))
+        self.owner.send("panel/decision",dict(id=pending["operation_id"],approve=True),400)
+        self.assertEqual(self.owner.send("panel/settings"),{"style":"light"})
+
+    def test_direct_write_filtered_discovery_and_expiry(self):
+        rights=policy(zones=["servers"],rights=["read","change"],mode="allow")
+        key,token=self.issue(rights)
+        spec=machine(self.owner,token,"openapi.json")
+        self.assertNotIn("/nodes/{node}/deploy",spec["paths"])
+        path="control/nodes/local/save-storage"
+        req=str(uuid.uuid4())
+        self.assertEqual(machine(self.owner,token,path,dict(minutes=5),**{"Idempotency-Key":req})["state"],"done")
+        self.assertEqual(self.owner.node("storage")["minutes"],5)
+        self.owner.node("save-storage",dict(minutes=1,request_id=str(uuid.uuid4())))
+        self.assertEqual(machine(self.owner,token,path,dict(minutes=5,request_id=req))["state"],"done")
+        self.assertEqual(self.owner.node("storage")["minutes"],1)
+        self.owner.send("panel/api-keys",dict(action="edit",id=key,name="readonly",policy=policy()))
+        machine(self.owner,token,path,dict(minutes=1,request_id=str(uuid.uuid4())),403)
+        self.owner.send("panel/api-keys",dict(action="create",name="past",expires=int(time.time())-10,policy=policy()),400)
+
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

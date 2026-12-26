@@ -431,6 +431,14 @@ impl Access {
             .iter()
             .any(|s| s.strip_prefix("https://") == Some(host))
     }
+    pub fn describe(&self, node: &Node) -> Value {
+        let p = self.current.read().unwrap().clone();
+        json!({"mode":p.mode,"domain":p.domain,"domains":p.domains(),"redirect_aliases":p.redirect_aliases,
+                    "private":p.private(),"pending":p.pending,"local_port":self.local_port,
+                    "ip_origin":self.public_ip,"ip_enabled":self.public_ip.is_some() && p.direct(),
+                    "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan_info(),
+                    "can_lan":node.broker.enabled() && self.public_ip.is_none() && !self.tls && !self.primary.iter().any(|s|s.starts_with("https://")) && p.pending.is_empty() && matches!(p.mode.as_str(),"local"|"private"|"domain")})
+    }
     pub async fn change(
         &self,
         node: &Node,
@@ -442,13 +450,7 @@ impl Access {
         let _lock = self.gate.lock().await;
         let mut p = self.current.read().unwrap().clone();
         if op == "access" {
-            return Ok(
-                json!({"mode":p.mode,"domain":p.domain,"domains":p.domains(),"redirect_aliases":p.redirect_aliases,
-                    "private":p.private(),"pending":p.pending,"local_port":self.local_port,
-                    "ip_origin":self.public_ip,"ip_enabled":self.public_ip.is_some() && p.direct(),
-                    "direct":self.primary.iter().find(|s|s.starts_with("https://")),"tls":self.tls,"managed":node.broker.enabled(),"lan":self.lan_info(),
-                    "can_lan":node.broker.enabled() && self.public_ip.is_none() && !self.tls && !self.primary.iter().any(|s|s.starts_with("https://")) && p.pending.is_empty() && matches!(p.mode.as_str(),"local"|"private"|"domain")}),
-            );
+            return Ok(self.describe(node));
         }
         if op == "access-ip" {
             let enabled = data["enabled"]

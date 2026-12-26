@@ -1,0 +1,941 @@
+//! Single registry for delegated HTTP, MCP and invited users. New operations
+//! are denied until explicitly registered and granted to the caller.
+use crate::util::field;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Op {
+    pub scope: &'static str,
+    pub name: &'static str,
+    pub zone: &'static str,
+    pub right: &'static str,
+    pub title: &'static str,
+}
+impl Op {
+    const fn new(
+        scope: &'static str,
+        name: &'static str,
+        zone: &'static str,
+        right: &'static str,
+        title: &'static str,
+    ) -> Self {
+        Self {
+            scope,
+            name,
+            zone,
+            right,
+            title,
+        }
+    }
+    pub fn id(&self) -> String {
+        format!("{}.{}", self.scope, self.name)
+    }
+    pub fn needs_human(&self) -> bool {
+        matches!(
+            self.name,
+            "ports-apply"
+                | "ports-confirm"
+                | "proxy-apply"
+                | "proxy-confirm"
+                | "route-firewall"
+                | "remove-instance"
+                | "cleanup-run"
+                | "rollback-panel"
+                | "start-release"
+                | "retry-release"
+                | "system-update"
+                | "channel-set"
+                | "service-config"
+                | "invite"
+                | "revoke"
+                | "disable-fleet"
+                | "placement-stop"
+        ) || (self.name.starts_with("access") && self.right != "read")
+    }
+    pub fn applicable(&self, whole_node: bool) -> bool {
+        whole_node
+            || matches!(
+                self.name,
+                "nodes"
+                    | "projects"
+                    | "templates"
+                    | "history"
+                    | "lifecycle"
+                    | "verify-instance"
+                    | "project-version"
+                    | "deploy"
+                    | "preview"
+                    | "events"
+                    | "deployment-tasks"
+                    | "log-export"
+                    | "service-log-export"
+                    | "remove-instance"
+            )
+    }
+}
+pub static OPS: &[Op] = &[
+    Op::new(
+        "panel",
+        "nodes",
+        "servers",
+        "read",
+        "Список разрешённых серверов",
+    ),
+    Op::new("panel", "settings", "panel", "read", "Настройки интерфейса"),
+    Op::new(
+        "panel",
+        "save-settings",
+        "panel",
+        "change",
+        "Сохранить настройки интерфейса",
+    ),
+    Op::new(
+        "panel",
+        "access-check",
+        "network",
+        "read",
+        "Проверить адрес панели",
+    ),
+    Op::new("panel", "access", "network", "read", "Адреса панели"),
+    Op::new(
+        "panel",
+        "access-stage",
+        "network",
+        "change",
+        "Подготовить переход на другой адрес",
+    ),
+    Op::new(
+        "panel",
+        "access-lan",
+        "network",
+        "change",
+        "Настроить локальный вход",
+    ),
+    Op::new(
+        "panel",
+        "access-confirm",
+        "network",
+        "change",
+        "Подтвердить адрес после проверки",
+    ),
+    Op::new(
+        "panel",
+        "access-mode",
+        "network",
+        "change",
+        "Изменить способ входа по сети",
+    ),
+    Op::new(
+        "panel",
+        "access-domain",
+        "network",
+        "change",
+        "Изменить домены панели",
+    ),
+    Op::new(
+        "panel",
+        "access-ip",
+        "network",
+        "change",
+        "Настроить вход по IP",
+    ),
+    Op::new(
+        "panel",
+        "channels",
+        "integrations",
+        "read",
+        "Получатели уведомлений",
+    ),
+    Op::new(
+        "panel",
+        "channel-set",
+        "integrations",
+        "change",
+        "Изменить получателя уведомлений",
+    ),
+    Op::new(
+        "panel",
+        "rules-set",
+        "integrations",
+        "change",
+        "Сохранить правила уведомлений",
+    ),
+    Op::new(
+        "panel",
+        "test-channel",
+        "integrations",
+        "change",
+        "Проверить канал доставки",
+    ),
+    Op::new(
+        "panel",
+        "deliveries",
+        "logs",
+        "read",
+        "История доставки уведомлений",
+    ),
+    Op::new(
+        "panel",
+        "retry-delivery",
+        "integrations",
+        "change",
+        "Повторить доставку",
+    ),
+    Op::new(
+        "panel",
+        "placement-review",
+        "applications",
+        "install",
+        "Проверить групповое размещение",
+    ),
+    Op::new(
+        "panel",
+        "placement-start",
+        "applications",
+        "install",
+        "Начать подтверждённое размещение",
+    ),
+    Op::new(
+        "panel",
+        "placement-stop",
+        "applications",
+        "change",
+        "Остановить исходный инстанс",
+    ),
+    Op::new(
+        "panel",
+        "placements",
+        "applications",
+        "read",
+        "История размещений",
+    ),
+    Op::new(
+        "panel",
+        "rollback-panel",
+        "updates",
+        "change",
+        "Вернуть предыдущую версию панели",
+    ),
+    Op::new(
+        "panel",
+        "release",
+        "updates",
+        "read",
+        "Версии панели и агентов",
+    ),
+    Op::new(
+        "panel",
+        "check-release",
+        "updates",
+        "read",
+        "Проверить наличие выпуска",
+    ),
+    Op::new(
+        "panel",
+        "start-release",
+        "updates",
+        "install",
+        "Обновить панель и агентов",
+    ),
+    Op::new(
+        "panel",
+        "retry-release",
+        "updates",
+        "install",
+        "Продолжить обновление",
+    ),
+    Op::new(
+        "panel",
+        "update-checks",
+        "updates",
+        "change",
+        "Расписание проверки панели",
+    ),
+    Op::new(
+        "panel",
+        "domain-catalog",
+        "network",
+        "change",
+        "Управление адресной книгой",
+    ),
+    Op::new("panel", "invite", "access", "install", "Пригласить сервер"),
+    Op::new("panel", "revoke", "access", "delete", "Отключить сервер"),
+    Op::new(
+        "panel",
+        "disable-fleet",
+        "access",
+        "delete",
+        "Выключить приём агентов",
+    ),
+    Op::new("node", "overview", "servers", "read", "Состояние сервера"),
+    Op::new(
+        "node",
+        "history",
+        "servers",
+        "read",
+        "История метрик сервера или службы",
+    ),
+    Op::new("node", "traffic", "network", "read", "Сетевой трафик"),
+    Op::new(
+        "node",
+        "usage",
+        "servers",
+        "read",
+        "Использование ресурсов панелью",
+    ),
+    Op::new(
+        "node",
+        "storage",
+        "servers",
+        "read",
+        "Настройки хранения метрик",
+    ),
+    Op::new(
+        "node",
+        "save-storage",
+        "servers",
+        "change",
+        "Изменить хранение метрик",
+    ),
+    Op::new(
+        "node",
+        "services",
+        "services",
+        "read",
+        "Службы и контейнеры",
+    ),
+    Op::new(
+        "node",
+        "service-config",
+        "services",
+        "change",
+        "Задать права управления службой",
+    ),
+    Op::new(
+        "node",
+        "service-restart",
+        "services",
+        "change",
+        "Перезапустить разрешённую службу",
+    ),
+    Op::new(
+        "node",
+        "service-control",
+        "services",
+        "change",
+        "Действие с выбранной службой",
+    ),
+    Op::new("node", "security", "access", "read", "События безопасности"),
+    Op::new(
+        "node",
+        "security-summary",
+        "access",
+        "read",
+        "Сводка входов",
+    ),
+    Op::new(
+        "node",
+        "cleanup-policy",
+        "servers",
+        "read",
+        "Правила очистки",
+    ),
+    Op::new(
+        "node",
+        "cleanup-preview",
+        "servers",
+        "read",
+        "Предпросмотр очистки",
+    ),
+    Op::new(
+        "node",
+        "save-cleanup",
+        "servers",
+        "change",
+        "Сохранить правила очистки",
+    ),
+    Op::new(
+        "node",
+        "cleanup-run",
+        "servers",
+        "delete",
+        "Выполнить подтверждённую очистку",
+    ),
+    Op::new(
+        "node",
+        "update-status",
+        "updates",
+        "read",
+        "Версия сервера и состояние обновления",
+    ),
+    Op::new(
+        "node",
+        "system-update",
+        "updates",
+        "install",
+        "Применить обновление агента",
+    ),
+    Op::new("node", "domains", "network", "read", "Домены и сертификаты"),
+    Op::new(
+        "node",
+        "route-firewall",
+        "network",
+        "change",
+        "Открыть маршрут в UFW",
+    ),
+    Op::new(
+        "node",
+        "retry-https",
+        "network",
+        "change",
+        "Повторить выпуск сертификата",
+    ),
+    Op::new(
+        "node",
+        "domain-check",
+        "network",
+        "read",
+        "Диагностика домена",
+    ),
+    Op::new(
+        "node",
+        "ports",
+        "network",
+        "read",
+        "Слушающие порты и правила UFW",
+    ),
+    Op::new(
+        "node",
+        "ports-preview",
+        "network",
+        "read",
+        "Проверить изменения правил UFW",
+    ),
+    Op::new(
+        "node",
+        "ports-apply",
+        "network",
+        "change",
+        "Применить правила с автоматическим откатом",
+    ),
+    Op::new(
+        "node",
+        "ports-confirm",
+        "network",
+        "change",
+        "Подтвердить сетевые изменения",
+    ),
+    Op::new(
+        "node",
+        "ports-cancel",
+        "network",
+        "change",
+        "Отменить сетевые изменения",
+    ),
+    Op::new(
+        "node",
+        "proxy",
+        "network",
+        "read",
+        "Состояние прокси и маршруты",
+    ),
+    Op::new(
+        "node",
+        "proxy-ca",
+        "network",
+        "read",
+        "Сертификат центра локального прокси",
+    ),
+    Op::new(
+        "node",
+        "proxy-preview",
+        "network",
+        "read",
+        "Проверить переход на другой прокси",
+    ),
+    Op::new(
+        "node",
+        "proxy-apply",
+        "network",
+        "change",
+        "Сменить прокси с откатом",
+    ),
+    Op::new(
+        "node",
+        "proxy-confirm",
+        "network",
+        "change",
+        "Подтвердить смену прокси",
+    ),
+    Op::new(
+        "node",
+        "proxy-cancel",
+        "network",
+        "change",
+        "Отменить смену прокси",
+    ),
+    Op::new(
+        "node",
+        "route-save",
+        "network",
+        "change",
+        "Сохранить маршрут",
+    ),
+    Op::new(
+        "node",
+        "route-delete",
+        "network",
+        "delete",
+        "Удалить маршрут",
+    ),
+    Op::new(
+        "node",
+        "route-check",
+        "network",
+        "read",
+        "Проверить маршрут",
+    ),
+    Op::new("node", "events", "logs", "read", "Журнал событий"),
+    Op::new(
+        "node",
+        "log-export",
+        "logs",
+        "read",
+        "Выгрузить разрешённый журнал",
+    ),
+    Op::new(
+        "node",
+        "service-log-export",
+        "logs",
+        "read",
+        "Выгрузить журнал службы",
+    ),
+    Op::new(
+        "node",
+        "projects",
+        "applications",
+        "read",
+        "Инстансы проектов",
+    ),
+    Op::new(
+        "node",
+        "templates",
+        "applications",
+        "read",
+        "Каталог шаблонов",
+    ),
+    Op::new(
+        "node",
+        "deployment-tasks",
+        "applications",
+        "read",
+        "Ход операций над инстансами",
+    ),
+    Op::new(
+        "node",
+        "deploy",
+        "applications",
+        "install",
+        "Развернуть или обновить инстанс",
+    ),
+    Op::new(
+        "node",
+        "preview",
+        "applications",
+        "install",
+        "Проверить настройки перед установкой",
+    ),
+    Op::new(
+        "node",
+        "detect",
+        "applications",
+        "install",
+        "Определить способ запуска из Git",
+    ),
+    Op::new(
+        "node",
+        "source-files",
+        "applications",
+        "install",
+        "Выбрать файл на сервере",
+    ),
+    Op::new(
+        "node",
+        "source-access",
+        "integrations",
+        "read",
+        "Посмотреть разрешённые подключения или проверить источник",
+    ),
+    Op::new(
+        "node",
+        "port-status",
+        "network",
+        "read",
+        "Проверить доступность порта",
+    ),
+    Op::new(
+        "node",
+        "lifecycle",
+        "applications",
+        "change",
+        "Запустить, остановить, перезапустить или откатить инстанс",
+    ),
+    Op::new(
+        "node",
+        "remove-instance",
+        "applications",
+        "delete",
+        "Удалить инстанс с выбором судьбы данных",
+    ),
+    Op::new(
+        "node",
+        "bind-domains",
+        "network",
+        "change",
+        "Изменить адреса приложения",
+    ),
+    Op::new(
+        "node",
+        "verify-instance",
+        "applications",
+        "read",
+        "Проверить работу инстанса",
+    ),
+    Op::new(
+        "node",
+        "project-version",
+        "applications",
+        "read",
+        "Проверить версии компонентов инстанса",
+    ),
+    Op::new(
+        "node",
+        "git-rule",
+        "applications",
+        "read",
+        "Правило автодеплоя",
+    ),
+    Op::new(
+        "node",
+        "save-rule",
+        "applications",
+        "change",
+        "Настроить автодеплой",
+    ),
+];
+pub fn lookup(scope: &str, name: &str) -> Option<&'static Op> {
+    OPS.iter().find(|op| op.scope == scope && op.name == name)
+}
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Deny,
+    Ask,
+    Allow,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Target {
+    pub node: String,
+    pub project: String,
+    pub instance: String,
+}
+impl Target {
+    pub fn allows(&self, node: &str, resource: &str) -> bool {
+        if self.node != node {
+            return false;
+        }
+        if self.project.is_empty() {
+            return true;
+        }
+        let Some((project, instance)) = resource.split_once(':') else {
+            return false;
+        };
+        self.project == project
+            && !instance.is_empty()
+            && (self.instance.is_empty() || self.instance == instance)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rule {
+    pub operation: String,
+    pub node: String,
+    pub resource: String,
+    pub mode: Mode,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub targets: Vec<Target>,
+    pub zones: Vec<String>,
+    pub rights: Vec<String>,
+    pub mode: Mode,
+    pub rules: Vec<Rule>,
+    pub templates: Vec<String>,
+    pub full_spec: bool,
+    // Snapshot when issuing a key. The server always rebuilds it on input.
+    pub operations: Vec<String>,
+}
+
+impl Policy {
+    pub fn prepare(&mut self, nodes: &Value) -> Result<()> {
+        ensure!(
+            !self.targets.is_empty() && self.targets.len() <= 128,
+            "Выберите хотя бы один сервер"
+        );
+        let known = nodes.as_array().context("Не удалось получить серверы")?;
+        for t in &self.targets {
+            ensure!(
+                known.iter().any(|r| r["id"] == t.node),
+                "Неизвестный сервер"
+            );
+            ensure!(
+                (t.project.is_empty() && t.instance.is_empty())
+                    || (crate::deploy::slug(&t.project)
+                        && (t.instance.is_empty() || crate::deploy::slug(&t.instance))),
+                "Укажите проект и при необходимости инстанс"
+            );
+        }
+        ensure!(
+            !self.zones.is_empty()
+                && self.zones.len() <= 32
+                && self.zones.iter().all(|z| OPS.iter().any(|op| op.zone == z)),
+            "Выберите доступные зоны"
+        );
+        ensure!(
+            !self.rights.is_empty()
+                && self.rights.len() <= 4
+                && self
+                    .rights
+                    .iter()
+                    .all(|s| matches!(s.as_str(), "read" | "change" | "install" | "delete")),
+            "Выберите операции"
+        );
+        ensure!(
+            self.templates.len() <= 64
+                && self
+                    .templates
+                    .iter()
+                    .all(|id| crate::templates::get(id).is_ok()),
+            "Неизвестный шаблон"
+        );
+        self.operations = OPS
+            .iter()
+            .filter(|op| {
+                self.zones.iter().any(|v| v == op.zone) && self.rights.iter().any(|v| v == op.right)
+            })
+            .map(Op::id)
+            .collect();
+        ensure!(
+            !self.operations.is_empty(),
+            "В выбранных зонах нет таких операций"
+        );
+        ensure!(self.rules.len() <= 128, "Слишком много исключений");
+        for (i, r) in self.rules.iter().enumerate() {
+            ensure!(
+                self.operations.contains(&r.operation)
+                    && self.targets.iter().any(|t| t.node == r.node),
+                "Правило за пределами выбранного доступа"
+            );
+            ensure!(
+                r.resource.is_empty() || self.permits(&r.node, &r.resource),
+                "Укажите разрешённый инстанс"
+            );
+            ensure!(
+                !self.rules[..i].iter().any(|other| other.node == r.node
+                    && other.operation == r.operation
+                    && other.resource == r.resource),
+                "Проверьте повторяющиеся правила"
+            );
+        }
+        Ok(())
+    }
+    pub fn permits(&self, node: &str, resource: &str) -> bool {
+        self.targets.iter().any(|t| t.allows(node, resource))
+    }
+    pub fn includes(&self, node: &str) -> bool {
+        self.targets.iter().any(|t| t.node == node)
+    }
+    pub fn mode_for(&self, op: &Op, node: &str, resource: &str) -> Mode {
+        if !self.includes(node)
+            || !self.operations.contains(&op.id())
+            || !op.applicable(self.permits(node, ""))
+        {
+            return Mode::Deny;
+        }
+        let applicable = |r: &&Rule| {
+            r.operation == op.id()
+                && r.node == node
+                && (r.resource.is_empty() || r.resource == resource)
+        };
+        let mode = self
+            .rules
+            .iter()
+            .filter(applicable)
+            .max_by_key(|r| !r.resource.is_empty())
+            .map(|r| r.mode)
+            .unwrap_or(if op.right == "read" {
+                Mode::Allow
+            } else {
+                self.mode
+            });
+        if mode == Mode::Allow && op.needs_human() {
+            Mode::Ask
+        } else {
+            mode
+        }
+    }
+    pub fn visible(&self, nodes: &Value) -> Value {
+        Value::Array(nodes.as_array().into_iter().flatten().filter(|entry|self.includes(field(entry,"id"))).map(|entry|{
+            let mut item=json!({"id":entry["id"],"name":entry["name"],"online":entry["online"],"local":entry["local"],"version":entry["version"],"control":entry["control"],"updates":entry["updates"]});
+            if self.permits(field(entry,"id"),"")&&self.zones.iter().any(|z|z=="servers")&&self.rights.iter().any(|r|r=="read"){
+                item["snapshot"]=entry["snapshot"].clone();
+            }
+            item
+        }).collect())
+    }
+    pub fn check(&self, op: &Op, node: &str, resource: &str, data: &Value) -> Result<Mode> {
+        let mode = self.mode_for(op, node, resource);
+        ensure!(
+            mode != Mode::Deny && (resource.is_empty() || self.permits(node, resource)),
+            "Нет прав на выбранное действие или объект"
+        );
+        if !self.templates.is_empty() && matches!(op.name, "deploy" | "preview") {
+            let template = field(&data["config"], "template");
+            ensure!(
+                data.get("update_id").is_none() && self.templates.iter().any(|s| s == template),
+                "Разрешены только выбранные шаблоны"
+            );
+        }
+        match op.name {
+            "lifecycle" => ensure!(
+                matches!(
+                    field(data, "action"),
+                    "start" | "stop" | "restart" | "rollback"
+                ),
+                "Удаление доступно отдельной операцией"
+            ),
+            "source-access" => ensure!(
+                matches!(
+                    field(data, "action"),
+                    "list" | "image" | "repositories" | "refs"
+                ),
+                "Новые секреты вводятся владельцем в панели"
+            ),
+            "service-control" if field(data, "action") == "update" => ensure!(
+                self.rights.iter().any(|s| s == "install"),
+                "Для обновления нужно право установки"
+            ),
+            "deploy" | "preview" if !self.permits(node, "") => {
+                ensure!(
+                    data["config"].get("connections").is_none(),
+                    "Сохранённое подключение требует доступа к серверу"
+                );
+                if let Some(cfg) = data.get("config") {
+                    ensure!(
+                        cfg.get("source")
+                            .and_then(Value::as_str)
+                            .is_none_or(|src| src.is_empty())
+                            || !field(cfg, "template").is_empty()
+                            || !field(cfg, "repo").is_empty()
+                            || cfg["method"] == "docker"
+                            || !field(cfg, "compose_yaml").is_empty(),
+                        "Файлы на сервере требуют полного доступа к выбранной VPS"
+                    );
+                }
+            }
+            _ => {}
+        }
+        Ok(mode)
+    }
+}
+pub fn resource(op: &Op, data: &Value) -> Result<String> {
+    Ok(match op.name {
+        "deploy" if data.get("update_id").is_some() => crate::util::text(data, "update_id")?.into(),
+        "deploy" | "preview" => {
+            let cfg = &data["config"];
+            let project = crate::util::text(cfg, "project")?;
+            let instance = crate::util::text(cfg, "instance")?;
+            if !crate::deploy::slug(project) || !crate::deploy::slug(instance) {
+                bail!("Проверьте проект и инстанс")
+            }
+            format!("{project}:{instance}")
+        }
+        "lifecycle" | "verify-instance" | "remove-instance" | "project-version"
+        | "bind-domains" => crate::util::text(data, "id")?.into(),
+        _ => String::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn registry_is_unique_and_all_operations_opt_in() {
+        let mut ids = std::collections::BTreeSet::new();
+        for op in OPS {
+            assert!(ids.insert(op.id()), "{}", op.id());
+            assert!(matches!(op.scope, "panel" | "node"));
+            assert!(matches!(op.right, "read" | "change" | "install" | "delete"));
+            assert!(!op.title.is_empty());
+            assert_eq!(Policy::default().mode_for(op, "local", ""), Mode::Deny);
+        }
+        assert!(lookup("panel", "api-keys").is_none());
+        assert!(lookup("node", "transfer-source").is_none());
+    }
+    #[test]
+    fn template_and_service_scope_cannot_be_bypassed_by_an_alternative_payload() -> Result<()> {
+        let mut policy: Policy = serde_json::from_value(json!({
+            "targets":[{"node":"local","project":"shop"}],
+            "zones":["applications","network"],"rights":["read","install","change"],
+            "mode":"allow","templates":["uptime-kuma"],
+            "rules":[{"operation":"node.lifecycle","node":"local","resource":"shop:prod","mode":"ask"}]
+        }))?;
+        policy.prepare(&json!([{"id":"local"}]))?;
+        let life = lookup("node", "lifecycle").unwrap();
+        assert_eq!(policy.mode_for(life, "local", "shop:prod"), Mode::Ask);
+        assert_eq!(policy.mode_for(life, "local", "shop:dev"), Mode::Allow);
+        assert!(
+            policy
+                .check(life, "local", "shop:prod", &json!({"action":"remove"}))
+                .is_err()
+        );
+        assert!(
+            policy
+                .check(life, "other", "shop:prod", &json!({"action":"restart"}))
+                .is_err()
+        );
+        assert!(
+            policy
+                .check(life, "local", "other:prod", &json!({"action":"restart"}))
+                .is_err()
+        );
+        let deploy = lookup("node", "deploy").unwrap();
+        let data = json!({"config":{"template":"uptime-kuma","project":"shop","instance":"test"}});
+        assert!(policy.check(deploy, "local", "shop:test", &data).is_ok());
+        let mut conflict = data;
+        conflict["update_id"] = json!("shop:other");
+        assert!(
+            policy
+                .check(deploy, "local", "shop:other", &conflict)
+                .is_err()
+        );
+        assert_eq!(
+            policy.mode_for(lookup("node", "ports-apply").unwrap(), "local", ""),
+            Mode::Deny
+        );
+        policy.targets[0].project.clear();
+        assert_eq!(
+            policy.mode_for(lookup("node", "ports-apply").unwrap(), "local", ""),
+            Mode::Ask
+        );
+        Ok(())
+    }
+}

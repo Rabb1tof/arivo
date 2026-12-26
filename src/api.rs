@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, watch};
 
+#[path = "control.rs"]
+mod control;
+
 #[derive(Clone)]
 struct Web {
     node: Node,
@@ -32,6 +35,7 @@ struct Web {
     connections: Arc<Semaphore>,
     streams: Arc<Semaphore>,
     transition: watch::Sender<Option<ProxyTransition>>,
+    control: control::Control,
 }
 #[derive(Clone, Copy)]
 pub struct TlsListener;
@@ -77,6 +81,7 @@ pub async fn router(
         connections: Arc::new(Semaphore::new(32)),
         streams: Arc::new(Semaphore::new(20)),
         transition: watch::channel(None).0,
+        control: control::Control::default(),
     };
     let app = routes(state.clone());
     if lan.is_some() {
@@ -126,7 +131,7 @@ fn routes(state: Web) -> Router {
             )
             .route(&format!("{prefix}/panel/{{action}}"), post(panel));
     }
-    router
+    control::routes(router)
         .fallback(get(static_file))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), secure))
@@ -243,7 +248,8 @@ async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response 
     }
     if api
         && (origin(&s, req.headers()).is_none()
-            || req.headers().get("x-arivo").and_then(|v| v.to_str().ok()) != Some("1"))
+            || (!control::machine_path(req.uri().path())
+                && req.headers().get("x-arivo").and_then(|v| v.to_str().ok()) != Some("1")))
     {
         return error(StatusCode::FORBIDDEN, "Недопустимый источник запроса");
     }
@@ -404,8 +410,12 @@ async fn auth_handler(
     let g = grant(&s, &h).await;
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
+            info["access_version"] = json!(1);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});
+                if let Some(id) = g.member {
+                    info["session"]["member"] = json!(id);
+                }
             }
             info
         }));
@@ -422,7 +432,14 @@ async fn auth_handler(
             .is_some_and(|v| v == "cors" || v == "same-origin")
         && matches!(
             action.as_str(),
-            "login" | "activate" | "begin" | "handoff" | "key-start" | "key-login"
+            "login"
+                | "join"
+                | "member-login"
+                | "activate"
+                | "begin"
+                | "handoff"
+                | "key-start"
+                | "key-login"
         )
     {
         return error(
@@ -579,7 +596,14 @@ impl FromRequest<Web> for OperationInput {
     async fn from_request(mut req: Request, state: &Web) -> Result<Self, Self::Rejection> {
         if matches!(
             req.uri().path().rsplit('/').next(),
-            Some("preview" | "deploy" | "placement-review" | "placement-start" | "source-access")
+            Some(
+                "preview"
+                    | "deploy"
+                    | "placement-review"
+                    | "placement-start"
+                    | "source-access"
+                    | "mcp"
+            )
         ) {
             DefaultBodyLimit::max(crate::broker::MAX_PACKET - 4096).apply(&mut req);
         }
@@ -595,8 +619,16 @@ async fn call(
     h: HeaderMap,
     OperationInput(data): OperationInput,
 ) -> Response {
-    if grant(&s, &h).await.is_none() {
+    let Some(g) = grant(&s, &h).await else {
         return unauthorized();
+    };
+    if let Some(id) = g.member {
+        let Ok(member) = s.auth.member(id).await else {
+            return unauthorized();
+        };
+        if member.role != "owner" {
+            return control::member_call(&s, member, "node", &node, &action, data).await;
+        }
     }
     let response = if node != "local" {
         s.fleet.call(&node, &action, &data).await
@@ -651,11 +683,27 @@ async fn panel(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
-    json_result(panel_call(&s, &g, &action, data).await)
+    if matches!(
+        action.as_str(),
+        "team" | "api-keys" | "my-access" | "inbox" | "decision" | "operations"
+    ) {
+        return control::manage(&s, &g, &action, data).await;
+    }
+    if let Some(id) = g.member {
+        let Ok(member) = s.auth.member(id).await else {
+            return unauthorized();
+        };
+        if member.role != "owner" {
+            return control::member_call(&s, member, "panel", "local", &action, data).await;
+        }
+    }
+    json_result(panel_call(&s, Some(&g), &action, data).await)
 }
-async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result<Value> {
+async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -> Result<Value> {
     let db = &s.node.db;
+    let human = || grant.ok_or_else(|| anyhow::anyhow!("Потребуется подтверждение владельца"));
     match action {
+        "access" => Ok(s.access.describe(&s.node)),
         "access-check" => {
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;
             ensure!(
@@ -666,13 +714,12 @@ async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result
         }
         "access-lan" => {
             s.access
-                .change_lan(&s.node, &s.auth, grant, &data, routes(s.clone()))
+                .change_lan(&s.node, &s.auth, human()?, &data, routes(s.clone()))
                 .await
         }
-        "access" | "access-stage" | "access-confirm" | "access-mode" | "access-domain"
-        | "access-ip" => {
+        "access-stage" | "access-confirm" | "access-mode" | "access-domain" | "access-ip" => {
             s.access
-                .change(&s.node, &s.auth, grant, action, &data)
+                .change(&s.node, &s.auth, human()?, action, &data)
                 .await
         }
         "channels" | "channel-set" | "rules-set" | "test-channel" | "deliveries"
@@ -744,6 +791,9 @@ async fn stream(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
+    if !control::stream_allowed(&s, &g, &node, None).await {
+        return error(StatusCode::FORBIDDEN, "Нет доступа к потоку метрик");
+    }
     let mut transition = s.transition.subscribe();
     if transition
         .borrow()
@@ -791,6 +841,9 @@ async fn logs(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
+    if !control::stream_allowed(&s, &g, &node, Some(&target)).await {
+        return error(StatusCode::FORBIDDEN, "Нет доступа к журналу");
+    }
     let mut transition = s.transition.subscribe();
     if transition
         .borrow()
