@@ -16,6 +16,7 @@ from pathlib import Path
 
 from lab_git import GitEndpoint, run
 from lab_domains import assert_closed, fetch_ip, free_port
+from lab_proxy_wire import eventually
 from lab_services import connect, mutate, require_guest, root
 
 SINGLE = """services:
@@ -112,6 +113,30 @@ def rotate_addresses(item, domain):
                     "{{range $n, $_ := .NetworkSettings.Networks}}{{$n}}{{end}}", services[0])
     assert original.startswith("arivo-") and len(services) == 2
     before = [root("docker", "inspect", "-f", "{{.State.Pid}}", s) for s in services]
+
+    def restart_and_check(previous):
+        root("systemctl", "restart", "arivo")
+
+        def routes_ready():
+            assert fetch_ip(item, "/") == "frontend"
+            assert fetch_ip(item, "/api/status") == "upstream"
+            assert domain_get(domain, "/") == "frontend"
+            assert domain_get(domain, "/hubs/ping") == "chat"
+
+        eventually(routes_ready)
+        panel = connect()
+
+        def addresses_saved():
+            current = next(d for d in panel.node("projects") if d["id"] == item["id"])
+            for key in ("endpoint", "path_targets"):
+                assert current["runtime"][key] != previous["runtime"][key]
+            return current
+
+        current = eventually(addresses_saved)
+        assert current["runtime"]["release"] == item["runtime"]["release"]
+        assert [root("docker", "inspect", "-f", "{{.State.Pid}}", s) for s in services] == before
+        return panel, current
+
     network = "move-" + uuid.uuid4().hex[:8]
     attached, moved = [], []
     root("docker", "network", "create", network)
@@ -121,30 +146,18 @@ def rotate_addresses(item, domain):
             attached.append(service)
             root("docker", "network", "disconnect", original, service)
             moved.append(service)
-        root("systemctl", "restart", "arivo")
-        for _ in range(60):
-            try:
-                if fetch_ip(item, "/") == "frontend" and fetch_ip(item, "/api/status") == "upstream":
-                    break
-            except (OSError, AssertionError):
-                pass
-            time.sleep(.25)
-        assert fetch_ip(item, "/") == "frontend" and fetch_ip(item, "/api/status") == "upstream"
-        assert domain_get(domain, "/") == "frontend" and domain_get(domain, "/hubs/ping") == "chat"
-        assert [root("docker", "inspect", "-f", "{{.State.Pid}}", s) for s in services] == before
-        panel = connect()
-        current = next(d for d in panel.node("projects") if d["id"] == item["id"])
-        for key in ("endpoint", "path_targets"):
-            assert current["runtime"][key] != item["runtime"][key]
-        assert current["runtime"]["release"] == item["runtime"]["release"]
-        print("ok  restart_repairs_stale_frontend_and_api_addresses_without_redeployment")
-        return panel
+        _, moved_item = restart_and_check(item)
     finally:
         for service in moved:
             root("docker", "network", "connect", original, service)
         for service in attached:
             root("docker", "network", "disconnect", network, service)
         root("docker", "network", "rm", network)
+    # Moving the containers back invalidates both routes again. Finish that
+    # reconciliation before the next lifecycle operation takes deployment.lock.
+    panel, _ = restart_and_check(moved_item)
+    print("ok  restart_repairs_stale_frontend_and_api_addresses_without_redeployment")
+    return panel
 
 
 def lifecycle(p, base):
