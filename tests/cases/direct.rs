@@ -122,3 +122,69 @@ fn competing_direct_port_is_reserved_even_while_the_app_is_stopped() -> Result<(
     assert_eq!(item.exposed()["local_port"], 18080);
     Ok(())
 }
+
+#[test]
+fn container_ports_are_protocol_scoped_in_every_gateway_mode() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut value = serde_json::to_value(app("compose", 0)?)?;
+    value["ports"] = json!([
+        {"host":41580,"target":5300,"protocol":"udp","public":true},
+        {"host":41580,"target":5300,"protocol":"tcp"}
+    ]);
+    let mut cfg: Config = serde_json::from_value(value.clone())?;
+    for engine in ["none", "traefik", "caddy"] {
+        fs::write(root.join("gateway"), engine)?;
+        configure_access(root, &mut cfg)?;
+        assert_eq!(
+            cfg.mappings(),
+            ["0.0.0.0:41580:5300/udp", "127.0.0.1:41580:5300/tcp"]
+        );
+        let item = Deployment {
+            config: cfg.clone(),
+            runtime: Default::default(),
+        };
+        fs::create_dir_all(control_dir(root, &item))?;
+        save(root, &item)?;
+        let mut rival = cfg.clone();
+        rival.instance = "other".into();
+        for port in value["ports"].as_array().unwrap() {
+            rival.ports = serde_json::from_value(json!([port]))?;
+            assert!(crate::routes::check_addresses(root, &rival).is_err());
+        }
+        assert_eq!(
+            crate::routes::port_status(root, "other:prod", 41580, 0, &[])?["available"],
+            false
+        );
+    }
+    for (field, invalid) in [("method", json!("systemd")), ("port", json!(41580))] {
+        let mut bad = value.clone();
+        bad[field] = invalid;
+        fs::write(root.join("gateway"), "none")?;
+        assert!(configure_access(root, &mut serde_json::from_value(bad)?).is_err());
+    }
+    for (field, invalid) in [
+        ("protocol", json!("udp")),
+        ("target", json!(0)),
+        ("host", json!(8731)),
+        ("host", json!(443)),
+    ] {
+        let mut bad = value.clone();
+        bad["ports"][1][field] = invalid;
+        assert!(serde_json::from_value::<Config>(bad)?.validate().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn udp_occupancy_is_checked_before_stopping_any_workload() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let occupied = socket.local_addr()?.port();
+    let mut cfg = app("docker", 0)?;
+    cfg.ports = serde_json::from_value(json!([{"host":occupied,"target":51234,"protocol":"udp"}]))?;
+    assert!(crate::routes::check_addresses(dir.path(), &cfg).is_err());
+    drop(socket);
+    crate::routes::check_addresses(dir.path(), &cfg)?;
+    Ok(())
+}

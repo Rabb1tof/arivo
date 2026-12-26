@@ -91,6 +91,7 @@ pub fn active(root: &Path, id: &str) -> Result<Deployment> {
 /// has not yet synced its copy of the deployment. Never return credentials.
 pub(crate) struct Reservation {
     pub owner: String,
+    pub ports: Vec<crate::deploy::ContainerPort>,
     pub host: u16,
     pub published: u16,
     pub running: bool,
@@ -109,6 +110,8 @@ pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
         port: u16,
         #[serde(default)]
         bind: u16,
+        #[serde(default)]
+        ports: Vec<crate::deploy::ContainerPort>,
         #[serde(default)]
         publish: u16,
         #[serde(default)]
@@ -144,6 +147,7 @@ pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
                 );
                 list.push(Reservation {
                     owner,
+                    ports: cfg.ports,
                     method: cfg.method,
                     host: cfg.method.host_port(cfg.port, cfg.bind, cfg.direct),
                     published: cfg.publish,
@@ -461,7 +465,7 @@ pub fn compose_path(item: &Deployment) -> Result<PathBuf> {
 pub async fn preview(cfg: &Config) -> Result<Value> {
     cfg.validate()?;
     if cfg.method != Method::Compose {
-        return Ok(json!({"changes":[]}));
+        return Ok(json!({"changes":[], "bind": cfg.host_port(), "service":cfg.source}));
     }
     let d;
     let base = if cfg.repo.is_empty() {
@@ -1048,6 +1052,7 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
             };
             rollback.config.direct_public =
                 item.config.direct_public && rollback.config.publish != 0;
+            rollback.config.ports.clone_from(&item.config.ports);
             configure_access(root, &mut rollback.config)?;
             rollback.runtime.previous = Some(item.runtime.release.clone());
             return Ok(json!(switch(root, rollback, Some(item)).await?));

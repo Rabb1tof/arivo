@@ -23,6 +23,7 @@ import {
 import { state, panel, call, go, refresh } from './client.js';
 import { nodeName, unavailable } from './targets.js';
 import { observePlacement } from './deployments.js';
+import { bindingLabel } from './container-ports.js';
 
 const label = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const block = (n) =>
@@ -127,7 +128,8 @@ export async function reviewPlacement(input, f) {
     ${facts([
       ['Серверов', targets.length],
       ['Переменных', result.variables],
-      ['Публичный порт', result.publish || 'Закрыт'],
+      ['HTTP по IP', result.publish || 'Закрыт'],
+      ...(result.ports || []).map((p) => ['Прямой порт', bindingLabel(p)]),
       ['Домены', result.domains.join(', ') || '—'],
       ['Проверка', result.health || 'Состояние процессов'],
     ])}

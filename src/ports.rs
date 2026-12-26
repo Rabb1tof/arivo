@@ -201,10 +201,12 @@ fn review(fw: &Firewall, info: &Inventory, plan: &Plan, machine: &str) -> Result
             }
         }
     }
-    for (port, apps) in &info.apps {
-        if rules.iter().any(|r| r.matches(*port, "tcp")) {
-            for app in apps {
-                affected.insert(format!("TCP {port} · {app}"));
+    for (protocol, by_port) in [("tcp", &info.apps), ("udp", &info.udp_apps)] {
+        for (port, apps) in by_port {
+            if rules.iter().any(|r| r.matches(*port, protocol)) {
+                for app in apps {
+                    affected.insert(format!("{} {port} · {app}", protocol.to_uppercase()));
+                }
             }
         }
     }

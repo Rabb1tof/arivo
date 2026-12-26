@@ -48,6 +48,7 @@ import {
   validatePort,
 } from './publication.js';
 import { variableFields, readVariables, removedKeys } from './variables.js';
+import { bindingLabel, containerPorts, readPorts } from './container-ports.js';
 import {
   serviceInput,
   setProfile,
@@ -84,6 +85,7 @@ function model(f) {
   const method = f.elements.method.value;
   const repo = (data.repo || '').trim();
   const env = readVariables(f, data.env);
+  const ports = method === 'systemd' ? [] : readPorts(f);
   return {
     project: data.project.trim(),
     instance: data.instance.trim(),
@@ -104,6 +106,7 @@ function model(f) {
     publish: data.expose ? Number(data.publish) : 0,
     ...(f.direct && data.expose ? { direct_public: true } : {}),
     bind: method !== 'systemd' ? Number(data.bind) : 0,
+    ...(ports.length || f.hadPorts ? { ports } : {}),
     memory: Number(data.memory),
     cpu: Number(data.cpu),
     restart: data.restart,
@@ -163,6 +166,8 @@ function sync(f) {
   );
   for (const node of f.querySelectorAll('[data-methods]'))
     node.hidden = !node.dataset.methods.split(' ').includes(method);
+  for (const input of f.querySelectorAll('#container-ports input, #container-ports select'))
+    input.disabled = method === 'systemd';
   const title = f.elements.source.closest('label').querySelector('span');
   title.textContent =
     method === 'docker'
@@ -547,7 +552,8 @@ export async function editor(signal) {
         ],
         p.restart,
       )}
-      ${field('health', 'Путь проверки HTTP', p.health, { placeholder: '/health' })} `,
+      ${field('health', 'Путь проверки HTTP', p.health, { placeholder: '/health' })}
+      ${containerPorts(edit ? p.ports : [])} `,
     '',
     'Пустые лимиты отключают дополнительное ограничение. Для Compose лимит применяется к каждому сервису.',
   );
@@ -581,6 +587,7 @@ export async function editor(signal) {
       f.elements.method.disabled = edit;
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
+      f.hadPorts = edit && !!p.ports?.length;
       syncDestinations(f);
       f.projectId = edit ? p.id : '';
       if (edit && p.publish) f.elements.publish.dataset.manual = 'true';
@@ -743,9 +750,11 @@ async function preview(f) {
     '#map-preview',
     html`<div class="domainExample">
       <b>Изменения при деплое</b>
-      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : html`<small>Исходный файл не публикует порты.</small>`}
+      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : resolved.method === 'compose' ? html`<small>Исходный файл не публикует порты.</small>` : ''}
+      ${resolved.ports?.map((p) => html`<div><span>Напрямую</span><code>${bindingLabel(p)}</code></div>`)}
+      ${resolved.ports?.some((p) => p.public) ? html`<small class="warn">Доступ на всех IPv4 без прокси. Проверьте ограничения у провайдера и в Docker.</small>` : ''}
       <div>
-        <span>${result.service}${resolved.port ? ':' + resolved.port : ''}</span
+        <span>${result.service || resolved.source}${resolved.port ? ':' + resolved.port : ''}</span
         ><b
           >${resolved.direct_public ? 'IP сервера:' + resolved.publish : result.bind ? '127.0.0.1:' + result.bind : 'Внутренняя сеть Docker'}</b
         >
@@ -762,8 +771,13 @@ async function preview(f) {
   );
   $('#route-summary').hidden = true;
   f.dataset.preview = 'confirmed';
-  f.dataset.hash = result.hash;
-  return result.changes.length > 0 || resolved.domains.length > 0 || resolved.publish > 0;
+  if (result.hash) f.dataset.hash = result.hash;
+  return (
+    result.changes.length > 0 ||
+    resolved.domains.length > 0 ||
+    resolved.publish > 0 ||
+    !!resolved.ports?.length
+  );
 }
 on('preview', (_, b) => preview(b.form));
 onForm('deploy', async (data, f) => {
@@ -817,9 +831,9 @@ onForm('deploy', async (data, f) => {
       }
       return;
     }
-    if (f.elements.method.value === 'compose' && f.dataset.preview !== 'confirmed') {
-      note.textContent = 'Проверяем файл Compose. Запуск ещё не начался.';
-      submit.textContent = 'Проверяем Compose…';
+    if ((draft.method === 'compose' || draft.ports?.length) && f.dataset.preview !== 'confirmed') {
+      note.textContent = 'Проверяем настройки. Запуск ещё не начался.';
+      submit.textContent = 'Проверяем…';
       if ((await preview(f)) && targets.length === 1) {
         note.textContent =
           'Проверьте изменения и нажмите «Подтвердить запуск». Настройки ещё не сохранены.';

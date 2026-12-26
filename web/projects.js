@@ -1,3 +1,4 @@
+import { bindingLabel } from './container-ports.js';
 import {
   $,
   html,
@@ -290,6 +291,7 @@ export async function project(signal) {
             ['Ветка', p.branch || '—'],
             ['Обновление', stamp(p.runtime.changed)],
             [p.method === 'systemd' ? 'Порт приложения' : 'Порт контейнера', p.port || 'Не задан'],
+            ...(p.ports || []).map((port) => ['Прямой порт', bindingLabel(port)]),
             ...(p.paths || []).map((r) => [r.prefix, r.service + ':' + r.port]),
 
             [

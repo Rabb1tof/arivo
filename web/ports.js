@@ -96,6 +96,10 @@ function list(ctx, query) {
         for (const [p, apps] of Object.entries(data.apps))
           if (matchesPort(r, +p)) for (const app of apps) names.add(app);
       }
+      if (r.protocol !== 'tcp' && r.direction.startsWith('in')) {
+        for (const [p, apps] of Object.entries(data.udp_apps || {}))
+          if (matchesPort(r, +p)) for (const app of apps) names.add(app);
+      }
       if (
         !matches(
           [
@@ -141,7 +145,7 @@ function list(ctx, query) {
   } else {
     for (const [index, l] of data.listeners.entries()) {
       const rules = l.rules.map((id) => ctx.rules.get(id)).filter(Boolean);
-      const apps = l.protocol === 'tcp' ? data.apps[l.port] || [] : [];
+      const apps = (l.protocol === 'tcp' ? data.apps : data.udp_apps)?.[l.port] || [];
       const owner = l.container
         ? 'Docker · ' + l.container + ' → ' + l.target
         : l.process || l.service || 'Процесс не определён';

@@ -67,6 +67,7 @@ struct Plan {
     state: &'static str,
     variables: usize,
     publish: u16,
+    ports: Vec<crate::deploy::ContainerPort>,
     domains: Vec<String>,
     health: String,
     #[serde(skip)]
@@ -256,6 +257,7 @@ impl Placements {
             state: "review",
             variables: config.env.len(),
             publish: config.publish,
+            ports: config.ports,
             domains: config.domains,
             health: config.health,
             fingerprint,

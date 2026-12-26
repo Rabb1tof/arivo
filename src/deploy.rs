@@ -18,6 +18,47 @@ pub enum Method {
     Systemd,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+/// Explicit Docker bindings for the primary container, independent of HTTP routes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerPort {
+    pub protocol: Protocol,
+    pub host: u16,
+    pub target: u16,
+    #[serde(default)]
+    pub public: bool,
+}
+
+impl ContainerPort {
+    pub fn address(&self) -> std::net::Ipv4Addr {
+        if self.public {
+            std::net::Ipv4Addr::UNSPECIFIED
+        } else {
+            std::net::Ipv4Addr::LOCALHOST
+        }
+    }
+
+    fn mapping(&self) -> String {
+        let protocol = match self.protocol {
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+        };
+        format!(
+            "{}:{}:{}/{protocol}",
+            self.address(),
+            self.host,
+            self.target
+        )
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ServicePath {
@@ -68,6 +109,8 @@ pub struct Config {
     pub port: u16,
     #[serde(default)]
     pub bind: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<ContainerPort>,
     /// Optional public HTTP listener on the server. Legacy workloads stay private.
     #[serde(default)]
     pub publish: u16,
@@ -170,7 +213,15 @@ impl Config {
         if host > 0 && (ports.is_empty() || host != self.publish) {
             ports.push(format!("127.0.0.1:{host}:{}", self.port));
         }
+        ports.extend(self.ports.iter().map(ContainerPort::mapping));
         ports
+    }
+    fn sockets(&self) -> impl Iterator<Item = (Protocol, u16)> + '_ {
+        [self.host_port(), self.publish]
+            .into_iter()
+            .filter(|&p| p != 0)
+            .map(|p| (Protocol::Tcp, p))
+            .chain(self.ports.iter().map(|p| (p.protocol, p.host)))
     }
     fn edit_variables(&mut self, saved: BTreeMap<String, String>, data: &Value) -> Result<()> {
         let merge = data["merge_env"] == true;
@@ -235,6 +286,27 @@ impl Config {
             self.bind == 0 || (self.bind >= 1024 && self.port != 0),
             "Для привязки нужен локальный порт от 1024"
         );
+        ensure!(
+            self.ports.is_empty() || (self.method != Method::Systemd && self.ports.len() <= 16),
+            "Для Docker и Compose можно добавить до 16 портов"
+        );
+        let mut used = BTreeSet::from([
+            (Protocol::Tcp, self.host_port()),
+            (Protocol::Tcp, self.publish),
+        ]);
+        for port in &self.ports {
+            ensure!(
+                port.host >= 1024
+                    && port.target > 0
+                    && !matches!(port.host, 8731..=8733 | 28731..=28732),
+                "Проверьте порт контейнера и свободный порт сервера от 1024"
+            );
+            ensure!(
+                used.insert((port.protocol, port.host)),
+                "Порт {} для этого протокола уже указан",
+                port.host
+            );
+        }
         if self.publish != 0 {
             ensure!(self.port > 0, "Укажите внутренний HTTP-порт приложения");
             ensure!(
@@ -492,9 +564,9 @@ fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
             !c.domains.iter().any(|d| cfg.domains.contains(d)),
             "Домен уже прикреплён к другому инстансу"
         );
-        for port in [cfg.host_port(), cfg.publish] {
+        for (protocol, port) in cfg.sockets() {
             ensure!(
-                port == 0 || (port != c.host_port() && port != c.publish),
+                !c.sockets().any(|pair| pair == (protocol, port)),
                 "Порт {port} уже используется инстансом {}",
                 c.id()
             );
@@ -606,6 +678,13 @@ impl Node {
                 .unwrap_or_default();
             let mut reserved = vec![];
             for item in self.deployments().await? {
+                reserved.extend(
+                    item.config
+                        .ports
+                        .iter()
+                        .filter(|p| p.protocol == Protocol::Tcp)
+                        .map(|p| p.host),
+                );
                 if item.config.id() != id {
                     reserved.push(item.config.publish);
                     reserved.push(item.config.host_port());
@@ -797,6 +876,9 @@ impl Node {
                 {
                     ensure!(data["edit"] == true, "Инстанс уже существует");
                     config.edit_variables(old.config.env, &data)?;
+                    if data["config"].get("ports").is_none() {
+                        config.ports = old.config.ports;
+                    }
                     if data["config"].get("publish").is_none() {
                         config.publish = old.config.publish;
                         config.direct_public = old.config.direct_public;
@@ -1012,13 +1094,14 @@ impl Node {
             config.redirect_aliases = false;
             config.bind = 0;
             config.publish = 0;
+            config.ports.clear();
             config.direct_public = false;
             config.branch = git_branch.into();
             if (config.method == Method::Systemd || config.direct) && config.port > 0 {
                 let port = (18080..30000)
                     .find(|p| {
                         !all.iter()
-                            .any(|x| x.config.host_port() == *p || x.config.publish == *p)
+                            .any(|x| x.config.sockets().any(|s| s == (Protocol::Tcp, *p)))
                             && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
                     })
                     .context("Нет свободного порта")?;

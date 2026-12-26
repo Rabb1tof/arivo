@@ -176,7 +176,12 @@ fn check_direct(
         );
         let mut own = false;
         for r in all {
-            if r.host == port || r.published == port {
+            if r.host == port
+                || r.published == port
+                || r.ports
+                    .iter()
+                    .any(|p| p.protocol == crate::deploy::Protocol::Tcp && p.host == port)
+            {
                 ensure!(
                     r.owner == id,
                     "Порт {port} уже используется инстансом {}",
@@ -193,10 +198,65 @@ fn check_direct(
     }
     Ok(())
 }
+fn check_container_ports(
+    reservations: &[crate::runtime::Reservation],
+    config: &crate::deploy::Config,
+) -> Result<()> {
+    use crate::deploy::Protocol;
+    let id = config.id();
+    for r in reservations {
+        if r.owner != id {
+            ensure!(
+                !r.ports.iter().any(|p| p.protocol == Protocol::Tcp
+                    && (config.publish == p.host || config.host_port() == p.host)),
+                "TCP-порт уже используется инстансом {}",
+                r.owner
+            );
+        }
+    }
+    for port in &config.ports {
+        let host = port.host;
+        if port.protocol == Protocol::Tcp {
+            check_port(host)?;
+        }
+        let mut own = false;
+        for r in reservations {
+            let bound = r
+                .ports
+                .iter()
+                .any(|p| p.host == host && p.protocol == port.protocol)
+                || (port.protocol == Protocol::Tcp && (r.host == host || r.published == host));
+            if bound {
+                ensure!(
+                    r.owner == id,
+                    "Порт {host} уже используется инстансом {}",
+                    r.owner
+                );
+                own = r.running;
+            }
+        }
+        if !own {
+            let addr = (port.address(), host);
+            match port.protocol {
+                Protocol::Tcp => TcpListener::bind(addr).map(drop),
+                Protocol::Udp => std::net::UdpSocket::bind(addr).map(drop),
+            }
+            .with_context(|| format!("Порт {host} занят или недоступен. Выберите другой порт"))?;
+        }
+    }
+    Ok(())
+}
 /// Reserve names for stopped apps and pending panel sign-ins before touching
 /// the current release. A failed edit must not interrupt the old workload.
 pub fn check_addresses(root: &Path, config: &crate::deploy::Config) -> Result<()> {
     let id = config.id();
+    let reservations = if config.ports.is_empty() && config.publish == 0 && config.host_port() == 0
+    {
+        vec![]
+    } else {
+        crate::runtime::reservations(root)?
+    };
+    check_container_ports(&reservations, config)?;
     if crate::gateway::engine(root)? == crate::gateway::Engine::None {
         ensure!(
             config.domains.is_empty() && (config.publish == 0 || config.direct_public),
@@ -205,12 +265,7 @@ pub fn check_addresses(root: &Path, config: &crate::deploy::Config) -> Result<()
         if config.host_port() == 0 && config.publish == 0 {
             return Ok(());
         }
-        return check_direct(
-            &crate::runtime::reservations(root)?,
-            &id,
-            config.host_port(),
-            config.publish,
-        );
+        return check_direct(&reservations, &id, config.host_port(), config.publish);
     }
     ensure!(
         !config.direct_public,
@@ -238,11 +293,8 @@ pub fn port_status(
     preferred: u16,
     reserved: &[u16],
 ) -> Result<Value> {
-    let direct = if crate::gateway::engine(root)? == crate::gateway::Engine::None {
-        Some(crate::runtime::reservations(root)?)
-    } else {
-        None
-    };
+    let all = crate::runtime::reservations(root)?;
+    let direct = (crate::gateway::engine(root)? == crate::gateway::Engine::None).then_some(&all);
     // A stored config may predate the mode switch. Only a separate proxy
     // needs a different socket than the instance's own loopback listener.
     let own_local = if direct.is_none() && !id.is_empty() {
@@ -255,7 +307,12 @@ pub fn port_status(
     let probe = |candidate: u16| -> Result<()> {
         ensure!(candidate >= 1024, "Укажите внешний порт от 1024 до 65535");
         ensure!(
-            !reserved.contains(&candidate) && own_local != Some(candidate),
+            !reserved.contains(&candidate)
+                && own_local != Some(candidate)
+                && !all.iter().any(|r| r
+                    .ports
+                    .iter()
+                    .any(|p| p.protocol == crate::deploy::Protocol::Tcp && p.host == candidate)),
             "Порт {candidate} уже занят настройками одного из инстансов"
         );
         match &direct {

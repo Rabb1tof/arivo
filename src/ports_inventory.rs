@@ -170,6 +170,7 @@ async fn docker(system: &Path) -> Result<Vec<Listener>> {
 pub(super) struct Inventory {
     pub listeners: Vec<Listener>,
     pub apps: BTreeMap<u16, BTreeSet<String>>,
+    pub udp_apps: BTreeMap<u16, BTreeSet<String>>,
     pub warnings: Vec<String>,
 }
 
@@ -265,6 +266,16 @@ impl Inventory {
                     continue;
                 }
                 let id = item.config.id();
+                for binding in &item.config.ports {
+                    if binding.protocol == crate::deploy::Protocol::Udp {
+                        self.udp_apps
+                            .entry(binding.host)
+                            .or_default()
+                            .insert(id.clone());
+                    } else {
+                        self.app(binding.host, &id);
+                    }
+                }
                 if let Some(addr) = item
                     .runtime
                     .endpoint
@@ -274,13 +285,15 @@ impl Inventory {
                     self.app(addr.port(), &id);
                 }
                 for l in &self.listeners {
-                    if l.protocol == "tcp"
-                        && item.runtime.targets.iter().any(|t| {
-                            t.strip_prefix("docker:") == Some(&l.container)
-                                || t.strip_prefix("systemd:") == Some(&l.service)
-                        })
-                    {
-                        involved.push((l.port, id.clone()));
+                    if item.runtime.targets.iter().any(|t| {
+                        t.strip_prefix("docker:") == Some(&l.container)
+                            || t.strip_prefix("systemd:") == Some(&l.service)
+                    }) {
+                        if l.protocol == "tcp" {
+                            involved.push((l.port, id.clone()));
+                        } else if l.protocol == "udp" {
+                            self.udp_apps.entry(l.port).or_default().insert(id.clone());
+                        }
                     }
                 }
             }

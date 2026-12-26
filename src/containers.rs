@@ -506,6 +506,16 @@ mod tests {
             json!(["127.0.0.1:8080:8080"])
         );
         item.config.bind = 0;
+        item.config.ports = serde_json::from_value(
+            json!([{"host":51820,"target":51820,"protocol":"udp","public":true}]),
+        )?;
+        sync_ports(root, &item)?;
+        assert_eq!(
+            read()?["services"]["web"]["ports"],
+            json!(["0.0.0.0:51820:51820/udp"])
+        );
+        assert_eq!(read()?["services"]["db"], saved["services"]["db"]);
+        item.config.ports.clear();
         sync_ports(root, &item)?;
         assert_eq!(read()?, saved);
         item.config.service = "missing".into();
