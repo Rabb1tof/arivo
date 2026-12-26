@@ -267,6 +267,9 @@ pub fn check_addresses(root: &Path, config: &crate::deploy::Config) -> Result<()
         }
         return check_direct(&reservations, &id, config.host_port(), config.publish);
     }
+    if config.bind != 0 && !config.template.is_empty() {
+        check_direct(&reservations, &id, config.bind, 0)?;
+    }
     ensure!(
         !config.direct_public,
         "Сначала отключите прямой доступ по IP"

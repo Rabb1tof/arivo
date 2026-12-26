@@ -1,12 +1,12 @@
 import { html, on, button, field, area, help } from './components.js';
 
-function savedVariable(key) {
+function savedVariable(key, template) {
   return html`<div class="saved-var" data-key="${key}">
     <div class="spread wrap">
       <b class="break">${key}</b>
       <div class="actions">
         ${button('var-edit', 'Изменить', { id: key, title: 'Изменить ' + key })}
-        ${button('var-remove', 'Удалить', { id: key, kind: 'danger', title: 'Удалить ' + key })}
+        ${template ? '' : button('var-remove', 'Удалить', { id: key, kind: 'danger', title: 'Удалить ' + key })}
         <span hidden
           >${button('var-undo', 'Отменить', { id: key, title: 'Отменить изменение ' + key })}</span
         >
@@ -20,7 +20,7 @@ function savedVariable(key) {
   </div>`;
 }
 
-export function variableFields(keys, fork) {
+export function variableFields(keys, fork, template = false) {
   return html`<div id="variables" class="col" tabindex="-1">
     ${
       keys.length
@@ -28,18 +28,22 @@ export function variableFields(keys, fork) {
               <strong>Сохранённые переменные · ${keys.length}</strong>
               ${help('Сохранённые значения скрыты. Меняйте только нужные переменные. Остальные сохранятся при обновлении.', 'Изменение переменных')}
             </div>
-            ${keys.map(savedVariable)}`
+            ${keys.map((key) => savedVariable(key, template))}`
         : ''
     }
-    ${area(
-      'env',
-      keys.length ? 'Добавить переменные' : 'Переменные окружения',
-      '',
-      'LOG_LEVEL=info',
-      3,
-      'По одной переменной KEY=value на строку. Изменения применятся при обновлении инстанса.' +
-        (fork ? ' Секреты основного инстанса не копируются.' : ''),
-    )}
+    ${
+      template
+        ? ''
+        : area(
+            'env',
+            keys.length ? 'Добавить переменные' : 'Переменные окружения',
+            '',
+            'LOG_LEVEL=info',
+            3,
+            'По одной переменной KEY=value на строку. Изменения применятся при обновлении инстанса.' +
+              (fork ? ' Секреты основного инстанса не копируются.' : ''),
+          )
+    }
   </div>`;
 }
 
@@ -52,7 +56,8 @@ for (const action of ['edit', 'remove', 'undo']) {
     row.querySelector('.var-input').hidden = !edited;
     row.querySelector('small').hidden = action !== 'remove';
     row.querySelector('[data-action=var-edit]').hidden = action !== 'undo';
-    row.querySelector('[data-action=var-remove]').hidden = action !== 'undo';
+    const remove = row.querySelector('[data-action=var-remove]');
+    if (remove) remove.hidden = action !== 'undo';
     row.querySelector('[data-action=var-undo]').parentElement.hidden = action === 'undo';
     input.value = '';
     input.type = 'password';
@@ -78,7 +83,7 @@ export function removedKeys(f) {
 
 export function readVariables(f, raw) {
   const values = new Map();
-  for (const line of raw.split('\n')) {
+  for (const line of (raw || '').split('\n')) {
     if (!line.trim()) continue;
     const pos = line.indexOf('=');
     const key = line.slice(0, pos).trim();

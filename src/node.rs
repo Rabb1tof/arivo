@@ -120,6 +120,7 @@ impl Node {
                 | "logs"
                 | "service-log-export"
                 | "projects"
+                | "templates"
                 | "deployment-tasks"
                 | "git-rule"
                 | "cleanup-policy"
@@ -131,6 +132,10 @@ impl Node {
         )
     }
     pub async fn call(&self, action: &str, data: Value) -> Result<Value> {
+        // A newly generated QR code contains a secret. Do not cache it in operations.
+        if action == "template-telegram" {
+            return crate::templates::telegram_link(&data);
+        }
         // Log downloads must never enter the idempotency table. Generic exports
         // require controller rights on both sides of the agent connection.
         if matches!(action, "log-export" | "service-log-export") {
@@ -429,6 +434,7 @@ impl Node {
                     .run(crate::broker::Task::CheckInstance { id, release })
                     .await
             }
+            "templates" => crate::templates::list(),
             "port-status" | "project-version" | "bind-domains" | "projects" | "preview"
             | "deploy" | "detect" | "lifecycle" | "git-rule" | "save-rule" => {
                 self.project_call(action, data).await

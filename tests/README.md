@@ -1,5 +1,22 @@
 # Проверка Arivo
 
+## Шаблоны и прямые порты приложений
+
+Обычный `cargo test --locked` проверяет [22 рецепта, ограничения на права, секреты и сертификат Outline](cases/templates.rs), [конфликты TCP и UDP](cases/direct.rs) и пересборку привязок при откате. Для проверки итоговых моделей через установленный Docker Compose выполните `cargo test --locked templates:: -- --include-ignored`. Команда запускает `docker compose config -q` без скачивания образов и запуска сервисов.
+
+Каталог настоящей панели и мобильные формы проверяет [browser.cjs](browser.cjs). [template_controls.cjs](template_controls.cjs) вызывается из [controls.cjs](controls.cjs) и использует имитацию ответов исполнителя для проверки устаревшего предпросмотра, генерации данных подключения и редактирования портов. Проверки HTTP API и QR-кодов находятся в [http_scenarios.py](http_scenarios.py).
+
+Для проверки запуска на одноразовой машине AMD64 с Docker можно сохранить тестовые модели и передать их [templates_docker.py](templates_docker.py). Используйте только файлы, созданные тестом в новом каталоге. Реальные каталоги инстансов содержат секреты.
+
+```sh
+fixtures="$(mktemp -d)"
+ARIVO_TEMPLATE_TEST_OUTPUT="$fixtures" cargo test --locked docker_compose_validates_each_rendered_template -- --ignored
+python3 tests/templates_docker.py "$fixtures" telemt outline postgres
+python3 tests/templates_docker.py "$fixtures" wg-easy amneziawg --vpn
+```
+
+Сценарий скачивает отсутствующие образы, отключает автоматические перезапуски и публикацию портов на хосте, использует внутреннюю сеть Docker. Проверяются состояние всех контейнеров, штатные healthcheck и слушающие сокеты. У Outline дополнительно создаётся ключ через API с проверкой сертификата. После проверки удаляются тестовые контейнеры, сети и тома. Образы остаются в кеше. Флаг `--vpn` разрешает `NET_ADMIN` в пространстве контейнера и TUN для AmneziaWG. Для Plainstats передайте `--plainstats-image` с локальным образом из коммита `PLAINSTATS_COMMIT` в [templates.rs](../src/templates.rs). Тест не проверяет подключение внешних клиентов или доступ из интернета.
+
 [Workflow Arivo CI](../.github/workflows/ci.yml) запускается при отправке ветки в GitHub. Бинарник проверяется на той архитектуре, для которой собран. Версионный тег и ключ выпуска для обычной проверки не нужны.
 
 ## Проверки 0.3.0

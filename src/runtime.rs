@@ -462,8 +462,19 @@ pub fn compose_path(item: &Deployment) -> Result<PathBuf> {
     };
     inside(&base, &item.config.source)
 }
+pub fn compose_source(item: &Deployment) -> Result<Vec<u8>> {
+    if item.config.template.is_empty() {
+        read_limited(&compose_path(item)?, 256 * 1024)
+    } else {
+        Ok(crate::templates::source(&item.config.template)?.to_vec())
+    }
+}
 pub async fn preview(cfg: &Config) -> Result<Value> {
     cfg.validate()?;
+    if !cfg.template.is_empty() {
+        crate::templates::check_host(cfg)?;
+        return crate::compose::preview(crate::templates::source(&cfg.template)?, cfg);
+    }
     if cfg.method != Method::Compose {
         return Ok(json!({"changes":[], "bind": cfg.host_port(), "service":cfg.source}));
     }
@@ -523,6 +534,12 @@ async fn stage(
     let c = &item.config;
     if !c.repo.is_empty() {
         item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id).await?;
+        if c.template == "plainstats" {
+            ensure!(
+                item.runtime.revision == crate::templates::PLAINSTATS_COMMIT,
+                "Тег Plainstats больше не указывает на проверенный коммит"
+            );
+        }
         if let Some(revision) = expected_revision.filter(|s| !s.is_empty()) {
             ensure!(
                 item.runtime.revision == revision,
@@ -915,6 +932,16 @@ pub async fn deploy(
 ) -> Result<Value> {
     let _lock = lock(root)?;
     configure_access(root, &mut cfg)?;
+    if !cfg.template.is_empty() {
+        crate::templates::check_host(&cfg)?;
+        let source = crate::templates::source(&cfg.template)?;
+        crate::templates::check_inputs(&cfg, source)?;
+        ensure!(
+            preview.is_some() || check.is_some(),
+            "Сначала проверьте параметры шаблона"
+        );
+        cfg.version = crate::templates::get(&cfg.template)?.version;
+    }
     let old = if state_dir(root, &cfg.id()).join("active.json").is_file() {
         Some(active(root, &cfg.id())?)
     } else {
@@ -925,7 +952,7 @@ pub async fn deploy(
     }
     if let Some(prev) = &old {
         ensure!(
-            prev.config.method == cfg.method,
+            prev.config.method == cfg.method && prev.config.template == cfg.template,
             "Нельзя сменить способ запуска существующего инстанса"
         )
     }
@@ -959,6 +986,32 @@ pub async fn deploy(
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
+fn retain_access(rollback: &mut Config, current: &Config) -> Result<()> {
+    ensure!(
+        rollback.template == current.template,
+        "Шаблон предыдущей версии не совпадает"
+    );
+    rollback.publish = if rollback.port == 0 {
+        0
+    } else {
+        current.publish
+    };
+    rollback.direct_public = current.direct_public && rollback.publish != 0;
+    rollback.ports.clone_from(&current.ports);
+    // A previous container image must not re-enable a revoked proxy secret.
+    // These recipes take their access settings exclusively from the env file.
+    if matches!(
+        current.template.as_str(),
+        "telemt" | "outline" | "gost" | "amneziawg" | "wg-easy" | "3x-ui"
+    ) {
+        rollback.env.clone_from(&current.env);
+        rollback.bind = current.bind;
+        rollback.domains.clone_from(&current.domains);
+        rollback.redirect_aliases = current.redirect_aliases;
+    }
+    Ok(())
+}
+
 pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
@@ -1044,15 +1097,7 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
                 rollback.config.id() == id,
                 "Не совпадает идентификатор инстанса"
             );
-            // A rollback must not reopen an HTTP port the owner has since closed.
-            rollback.config.publish = if rollback.config.port == 0 {
-                0
-            } else {
-                item.config.publish
-            };
-            rollback.config.direct_public =
-                item.config.direct_public && rollback.config.publish != 0;
-            rollback.config.ports.clone_from(&item.config.ports);
+            retain_access(&mut rollback.config, &item.config)?;
             configure_access(root, &mut rollback.config)?;
             rollback.runtime.previous = Some(item.runtime.release.clone());
             return Ok(json!(switch(root, rollback, Some(item)).await?));
@@ -1074,6 +1119,15 @@ pub async fn bind_addresses(
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
     let previous = item.clone();
+    if !item.config.template.is_empty()
+        && (crate::templates::get(&item.config.template)?.domain
+            || item.config.template == "wg-easy")
+    {
+        ensure!(
+            domains.first() == item.config.domains.first(),
+            "Для смены основного домена обновите инстанс через настройки запуска"
+        );
+    }
     item.config.domains = domains;
     item.config.redirect_aliases = redirect_aliases;
     item.config.publish = publish;

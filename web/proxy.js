@@ -489,8 +489,10 @@ async function editor(host, kind) {
     .filter((s) => s.manage && !s.managed_by && s.running)
     .map((s) => [s.id, s.name + ' · ' + s.kind]);
   if (tcp)
-    for (const p of ctx.projects)
-      if (p.port && p.runtime.running) targets.push([p.id, p.id + ' · ' + p.port]);
+    for (const p of ctx.projects) {
+      const ports = routePorts(p);
+      if (ports.length && p.runtime.running) targets.push([p.id, p.id + ' · ' + ports.join(', ')]);
+    }
   if (!targets.length) {
     dialog(
       'Выберите доступный сервис',
@@ -505,7 +507,7 @@ async function editor(host, kind) {
     return;
   }
   const target = route?.target || targets[0][0];
-  const port = ctx.projects.find((p) => p.id === target)?.port || route?.port || '';
+  const port = route?.port || routePorts(ctx.projects.find((p) => p.id === target))[0] || '';
   dialog(
     tcp ? 'TCP с передачей TLS по SNI' : 'Домен для внешнего сервиса',
     form(
@@ -524,13 +526,20 @@ async function editor(host, kind) {
   ctx.edit = { kind: tcp ? 'tcp' : 'http', previous: host };
 }
 on('new-route', (kind) => editor('', kind));
+function routePorts(p) {
+  if (!p || p.template === 'adminer') return [];
+  return [
+    ...(p.template !== '3x-ui' && p.port ? [p.port] : []),
+    ...Object.keys(p.runtime.tcp_targets || {}),
+  ];
+}
 on('edit-route', (host) => editor(host));
 onChange('route-domain', (v, el) => {
   if (v) el.form.elements.host.value = v;
 });
 onChange('route-target', (id, el) => {
   const p = routeContext().projects.find((p) => p.id === id);
-  el.form.elements.port.value = p?.port || '';
+  el.form.elements.port.value = routePorts(p)[0] || '';
 });
 async function saveBinding(ctx, v) {
   const result = await mutate('route-save', v, ctx.node);

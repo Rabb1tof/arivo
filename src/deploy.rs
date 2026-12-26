@@ -95,6 +95,8 @@ pub struct Config {
     /// Docker image, path relative to the repository, or path in the owner's source directory.
     #[serde(default)]
     pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template: String,
     #[serde(default)]
     pub build: String,
     #[serde(default)]
@@ -414,10 +416,16 @@ impl Config {
         for d in &self.domains {
             hostname(d)?;
         }
+        if !self.template.is_empty() {
+            crate::templates::validate(self)?;
+        }
         Ok(())
     }
     pub fn env_text(&self) -> String {
         let mut vars = self.env.clone();
+        if !self.template.is_empty() {
+            vars.extend(crate::templates::derived(self));
+        }
         if self.port != 0 {
             vars.entry("PORT".into())
                 .or_insert_with(|| self.port.to_string());
@@ -438,6 +446,8 @@ impl Config {
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Runtime {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub outline_fingerprint: String,
     pub release: String,
     pub previous: Option<String>,
     pub targets: Vec<String>,
@@ -446,6 +456,9 @@ pub struct Runtime {
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub path_targets: BTreeMap<String, String>,
+    /// Internal endpoints for explicitly configured, private TCP listeners.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tcp_targets: BTreeMap<u16, String>,
     pub running: bool,
     pub changed: i64,
     pub revision: String,
@@ -606,7 +619,7 @@ impl Node {
         let id = config.id();
         if let Some(old) = all.iter().find(|p| p.config.id() == id) {
             ensure!(
-                old.config.method == config.method,
+                old.config.method == config.method && old.config.template == config.template,
                 "Способ уже созданного инстанса закреплён. Создайте новый инстанс"
             );
         }

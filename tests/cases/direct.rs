@@ -188,3 +188,39 @@ fn udp_occupancy_is_checked_before_stopping_any_workload() -> Result<()> {
     crate::routes::check_addresses(dir.path(), &cfg)?;
     Ok(())
 }
+
+#[test]
+fn rollback_keeps_closed_proxy_ports_and_current_telegram_credentials() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut previous: Config = serde_json::from_value(json!({
+        "project":"tg","instance":"prod","service":"app","method":"compose",
+        "template":"telemt","source":"templates/telemt/compose.yaml",
+        "env":{"TG_SECRET":"a".repeat(32),"PUBLIC_HOST":"example.org"},
+        "ports":[{"host":18091,"target":8443,"protocol":"tcp","public":true}]
+    }))?;
+    let old_env = previous.env_text();
+    let mut current = previous.clone();
+    current.ports[0].public = false;
+    current.ports[0].host = 18092;
+    current.env.insert("TG_SECRET".into(), "b".repeat(32));
+    retain_access(&mut previous, &current)?;
+    let release = Deployment {
+        config: previous,
+        runtime: Default::default(),
+    };
+    let dir = control_dir(tmp.path(), &release);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("env"), old_env)?;
+    fs::write(
+        dir.join("compose.json"),
+        r#"{"services":{"app":{"ports":["0.0.0.0:18091:8443/tcp"]}}}"#,
+    )?;
+    crate::containers::sync_ports(tmp.path(), &release)?;
+    let model: Value = serde_json::from_slice(&fs::read(dir.join("compose.json"))?)?;
+    assert_eq!(
+        model["services"]["app"]["ports"],
+        json!(["127.0.0.1:18092:8443/tcp"])
+    );
+    assert_eq!(fs::read_to_string(dir.join("env"))?, current.env_text());
+    Ok(())
+}

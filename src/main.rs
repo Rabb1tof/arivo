@@ -32,6 +32,7 @@ mod runtime;
 mod services;
 mod store;
 mod tasks;
+mod templates;
 mod trace;
 mod traefik;
 mod uninstall;

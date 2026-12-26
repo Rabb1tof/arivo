@@ -1,0 +1,43 @@
+x-arivo:
+  name: "WordPress"
+  category: "Сайты и файлы"
+  about: "Сайт или блог с MariaDB и постоянным хранилищем."
+  docs: "https://hub.docker.com/_/wordpress"
+  version: "7.2.0"
+  cpu: 1
+  memory: 1024
+  disk: 5
+  port: 80
+  secrets: ["DB_PASSWORD","DB_ROOT_PASSWORD"]
+  notice: "Завершите мастер установки WordPress и создайте администратора. После смены адреса проверьте URL в WordPress."
+
+services:
+  app:
+    image: wordpress:7.2.0-php8.5-apache
+    restart: unless-stopped
+    expose: ["80"]
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: app
+      WORDPRESS_DB_NAME: app
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?}
+    volumes: [site:/var/www/html]
+    depends_on:
+      db: {condition: service_healthy}
+  db:
+    image: mariadb:11.8.10
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: app
+      MARIADB_USER: app
+      MARIADB_PASSWORD: ${DB_PASSWORD:?}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+    volumes: [database:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+volumes:
+  site: {}
+  database: {}

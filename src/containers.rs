@@ -2,7 +2,7 @@ use crate::{
     broker::{output, program},
     compose::Pull,
     deploy::{Deployment, Method},
-    runtime::{compose_path, control_dir, inside, read_limited, working_dir},
+    runtime::{compose_path, compose_source, control_dir, inside, read_limited, working_dir},
     util::{ident, write_atomic},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -144,8 +144,7 @@ pub async fn prepare(
             write_atomic(&dir.join("image"), id, 0o600)?;
         }
         Method::Compose => {
-            let path = compose_path(item)?;
-            let source = read_limited(&path, 256 * 1024)?;
+            let source = compose_source(item)?;
             ensure!(
                 preview.is_none_or(|hash| hash == crate::util::digest(&source)),
                 "Файл Compose изменился. Откройте предпросмотр заново"
@@ -158,7 +157,15 @@ pub async fn prepare(
             );
             item.config.service = plan.selected;
             for (image, context, file) in plan.builds {
-                let dir = inside(path.parent().unwrap(), &context)?;
+                let base = if item.config.template.is_empty() {
+                    compose_path(item)?
+                        .parent()
+                        .context("Нет каталога проекта")?
+                        .to_owned()
+                } else {
+                    working_dir(item)?
+                };
+                let dir = inside(&base, &context)?;
                 build(&dir, &file, &image, root, &item.config).await?;
             }
             // Pin a private local tag per service/release so a mutable tag cannot
@@ -181,6 +188,9 @@ pub async fn prepare(
                 command(docker().args(["tag", &id, &local]), 30).await?;
                 v["image"] = json!(local);
                 v["labels"] = json!({"io.arivo.instance":name,"io.arivo.release":tag});
+            }
+            if item.config.template == "outline" {
+                crate::templates::outline_identity(root, item)?;
             }
             write_atomic(
                 &dir.join("compose.json"),
@@ -215,7 +225,15 @@ async fn owner(name: &str, container: &str) -> Result<()> {
 /// The original Compose file may have changed. Never re-read it here.
 pub(crate) fn sync_ports(root: &Path, item: &Deployment) -> Result<()> {
     let c = &item.config;
-    let path = control_dir(root, item).join("compose.json");
+    let dir = control_dir(root, item);
+    if !c.template.is_empty() {
+        let env = dir.join("env");
+        let contents = c.env_text();
+        if read_limited(&env, 1024 * 1024)? != contents.as_bytes() {
+            write_atomic(&env, contents, 0o600)?;
+        }
+    }
+    let path = dir.join("compose.json");
     let mut model: serde_json::Value = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
     let service = model["services"]
         .get_mut(&c.service)
@@ -393,6 +411,25 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
     };
     item.runtime.primary = Some(format!("docker:{name}"));
     item.runtime.path_targets = paths;
+    // Keep Traefik on the verified container address, never an arbitrary host
+    // socket. Other built-in recipes may have a private management API or DB.
+    item.runtime.tcp_targets.clear();
+    if matches!(c.template.as_str(), "" | "3x-ui") {
+        for binding in &c.ports {
+            if binding.protocol == crate::deploy::Protocol::Tcp
+                && binding.target != c.port
+                && !c.ports.iter().any(|other| {
+                    other.protocol == binding.protocol
+                        && other.target == binding.target
+                        && other.public
+                })
+            {
+                item.runtime
+                    .tcp_targets
+                    .insert(binding.target, endpoint(primary, binding.target)?);
+            }
+        }
+    }
     Ok(())
 }
 pub async fn running(item: &Deployment) -> Result<bool> {
@@ -530,7 +567,10 @@ mod tests {
             config: serde_json::from_value(json!({
                 "project":"site", "instance":"prod", "method":"compose",
                 "source":"compose.yaml", "service":"web", "port":80,
-                "paths":[{"prefix":"/api","service":"api","port":5000}]
+                "paths":[{"prefix":"/api","service":"api","port":5000}],
+                "ports":[{"host":15443,"target":9443,"protocol":"tcp"},
+                    {"host":15444,"target":9444,"protocol":"udp"},
+                    {"host":15445,"target":9445,"protocol":"tcp","public":true}]
             }))?,
             runtime: Default::default(),
         };
@@ -546,6 +586,10 @@ mod tests {
         );
         select_endpoints(&mut item, &live)?;
         assert_eq!(item.runtime.primary.as_deref(), Some("docker:front"));
+        assert_eq!(
+            json!(item.runtime.tcp_targets),
+            json!({"9443":"172.19.0.3:9443"})
+        );
         assert_eq!(item.runtime.endpoint.as_deref(), Some("172.19.0.3:80"));
         assert_eq!(item.runtime.path_targets["/api"], "172.19.0.2:5000");
         let before = item.runtime.clone();

@@ -1,0 +1,16 @@
+x-arivo:
+  name: "IT-Tools"
+  category: "Разработка"
+  about: "Форматирование JSON, преобразование данных и другие утилиты."
+  docs: "https://github.com/CorentinTh/it-tools"
+  version: "2024.10.22-7ca5933"
+  cpu: 1
+  memory: 128
+  disk: 1
+  port: 80
+
+services:
+  app:
+    image: corentinth/it-tools:2024.10.22-7ca5933
+    restart: unless-stopped
+    expose: ["80"]

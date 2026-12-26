@@ -1009,6 +1009,8 @@ async function run() {
     await by('#deploy-dock').waitFor({ state: 'hidden' });
     assert.equal(api.commands('deploy').length, 0);
     console.log('ok  browser_completion_during_reload_restores_only_known_job_without_reposting');
+    await nav('projects');
+    await require('./template_controls.cjs')(page);
     api.enablePlacements();
     await nav('projects');
     await act('go', 'placement').click();
