@@ -26,7 +26,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{
     Request, Response, Status, Streaming,
@@ -130,7 +130,7 @@ pub struct Fleet {
     server: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     admission: Arc<Mutex<()>>,
 }
-type PendingCalls = HashMap<u64, oneshot::Sender<Frame>>;
+type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
     id: AtomicU64,
@@ -153,13 +153,14 @@ impl Link {
                 kind: kind.into(),
                 payload,
                 expires_at: now() + 20,
+                accept_progress: kind == "deploy",
             }))
             .map_err(|_| anyhow::anyhow!("Канал агента занят"))?;
         Ok(())
     }
     async fn request(&self, op: &str, data: &Value) -> Result<Value> {
         let id = self.next_id();
-        let (reply, rx) = oneshot::channel();
+        let (reply, mut rx) = watch::channel(Frame::default());
         {
             let mut replies = self.replies.lock().await;
             replies.retain(|_, r| !r.is_closed());
@@ -168,11 +169,20 @@ impl Link {
         }
         let seconds = if Node::read_only(op) { 25 } else { 900 };
         self.send(id, op, serde_json::to_vec(data)?)?;
-        let response = tokio::time::timeout(Duration::from_secs(seconds), rx).await;
+        let response = loop {
+            let result = tokio::time::timeout(Duration::from_secs(seconds), rx.changed()).await;
+            if op != "deploy"
+                || !matches!(result, Ok(Ok(())))
+                || rx.borrow_and_update().kind != "progress"
+            {
+                break result;
+            }
+        };
         self.replies.lock().await.remove(&id);
-        let frame = response
+        response
             .context("Нет ответа агента. Перед повтором проверьте состояние")?
             .context("Связь с агентом потеряна")?;
+        let frame = rx.borrow();
         if frame.kind == "error" {
             bail!("{}", String::from_utf8_lossy(&frame.payload))
         }
@@ -642,6 +652,7 @@ impl Service for Fleet {
                                     }
                                 }
                             }
+                            "progress"=>if let Some(tx)=link.replies.lock().await.get(&frame.id){let _=tx.send(frame);},
                             _=>if let Some(tx)=link.replies.lock().await.remove(&frame.id){let _=tx.send(frame);},
                         }
                     }
@@ -688,6 +699,7 @@ async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentC
             kind: "enroll".into(),
             payload: code.secret.into_bytes(),
             expires_at: code.expires,
+            accept_progress: false,
         })
         .await?
         .into_inner();
@@ -912,7 +924,16 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                                     Err(e)=>Err(e)
                                 }
                             }else{
-                                trace.scope(node.call(&f.kind,data)).await
+                                let work=trace.scope(node.call(&f.kind,data));
+                                tokio::pin!(work);
+                                loop {
+                                    tokio::select! {
+                                        result=&mut work=>break result,
+                                        _=tokio::time::sleep(Duration::from_secs(60)),if f.accept_progress && f.kind=="deploy"=>{
+                                            let _=tx.try_send(Frame{id,kind:"progress".into(),..Default::default()});
+                                        }
+                                    }
+                                }
                             }
                         },
                         Err(e)=>Err(e.into()),
@@ -932,6 +953,55 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn progress_keeps_a_single_deploy_pending_until_the_terminal_frame() -> Result<()> {
+        let (tx, mut requests) = mpsc::channel(2);
+        let link = Link {
+            tx,
+            id: AtomicU64::new(1),
+            replies: Default::default(),
+            last: watch::channel(Arc::new(Snapshot::default())).0,
+            services: watch::channel(()).0,
+            stop: watch::channel(false).0,
+            logs: Default::default(),
+            version: String::new(),
+        };
+        let payload = json!({});
+        let work = link.request("deploy", &payload);
+        tokio::pin!(work);
+        let id = tokio::select! {
+            frame=requests.recv()=> {
+                let frame=frame.unwrap().unwrap();
+                assert!(frame.accept_progress);
+                frame.id
+            }
+            _=&mut work=>panic!("completed before dispatch"),
+        };
+        let reply = link.replies.lock().await.get(&id).unwrap().clone();
+        reply.send_replace(Frame {
+            id,
+            kind: "progress".into(),
+            ..Default::default()
+        });
+        tokio::select! {
+            biased;
+            _=&mut work=>panic!("progress is not a result"),
+            _=tokio::task::yield_now()=>{}
+        }
+        reply.send_replace(Frame {
+            id,
+            kind: "result".into(),
+            payload: b"true".to_vec(),
+            ..Default::default()
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), work).await??,
+            true
+        );
+        assert!(link.replies.lock().await.is_empty() && requests.try_recv().is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn real_mtls_one_use_invite_permissions_and_revoke() -> Result<()> {
         let d = tempfile::tempdir()?;

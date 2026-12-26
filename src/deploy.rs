@@ -625,6 +625,7 @@ impl Node {
             .broker
             .run(Task::Deploy {
                 config: Box::new(config),
+                accept_progress: true,
                 preview,
                 check,
                 create,
