@@ -12,6 +12,10 @@ async function run(browser, touch) {
     viewport: touch ? { width: 320, height: 640 } : { width: 1280, height: 840 },
   });
   const api = await fixture(page);
+  const hits = await require('./ui_coverage.cjs').startCoverage(
+    page,
+    touch ? 'tooltips-mobile' : 'tooltips',
+  );
   page.setDefaultTimeout(6000);
   await page.addInitScript((origin) => {
     if (location.origin === origin)
@@ -61,6 +65,17 @@ async function run(browser, touch) {
     await shown(telegram, /токен бота/);
     await page.mouse.move(2, 2);
     await closed();
+    assert.equal(await telegram.getAttribute('aria-describedby'), null);
+    // Moving directly between help buttons transfers the one active hint.
+    const discord = by('.channel').filter({ hasText: 'Discord' }).locator('.contextHelp');
+    await telegram.hover();
+    await shown(telegram, /токен бота/);
+    await discord.hover();
+    await shown(discord, /вебхук.*Discord/);
+    assert.equal(await telegram.getAttribute('aria-describedby'), null);
+    await page.mouse.move(2, 2);
+    await closed();
+    assert.equal(await discord.getAttribute('aria-describedby'), null);
     await telegram.focus();
     await shown(telegram, /токен бота/);
     await page.keyboard.press('Tab');
@@ -165,10 +180,12 @@ async function run(browser, touch) {
   assert.doesNotMatch(await by('#view').innerText(), /Прямой HTTPS|публичн/iu);
   assert.match(await by('#view dl').first().innerText(), /HTTP по IP/);
   mode = 'domain';
+  await hits(true);
   await page.reload();
   await net.waitFor();
   assert.match(await by('#view dl').first().innerText(), /Домены и HTTP по IP/);
   enabled = false;
+  await hits(true);
   await page.reload();
   await act(by('[name=public_ip]'));
   assert.match(await by('dialog').innerText(), /Пароль и сеанс доступны для перехвата/);
@@ -176,12 +193,14 @@ async function run(browser, touch) {
   assert.equal(api.commands('panel/access-ip').length, 0);
   scheme = 'https';
   enabled = true;
+  await hits(true);
   await page.reload();
   await net.waitFor();
   assert.match(await by('#view dl').first().innerText(), /Домены и HTTPS по IP/);
   assert.doesNotMatch(await net.innerText(), /HTTP не шифрует/);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   api.check();
+  await hits();
   await page.close();
   console.log(
     'ok  tooltips_' + (touch ? 'touch' : 'hover_keyboard') + '_dialog_and_private_ip_scheme',

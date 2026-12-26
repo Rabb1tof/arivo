@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture, origin } = require('./control_fixture.cjs');
 
+const dockerWarning = 'Docker может публиковать этот порт независимо от UFW.';
+const localWarning = 'Локальная служба сама по себе не станет доступна извне.';
 const manual = {
   id: 'manual',
   family: 0,
@@ -112,6 +114,25 @@ async function run() {
               },
         });
       const change = body.change;
+      if (op === 'ports-preview' && change.action === 'add' && change.policy === 'allow')
+        return route.fulfill({
+          json: {
+            key: 'open-media',
+            before: null,
+            default: 'deny',
+            after: ['0.0.0.0/0', '::/0'].map((source, family) => ({
+              ...manual,
+              ...change,
+              family,
+              source,
+              destination: source,
+              comment: 'Arivo Ports',
+            })),
+            warnings: [dockerWarning, localWarning],
+            affected: ['TCP 9000 · 127.0.0.1 · Docker · media → 8080'],
+            overlap: [],
+          },
+        });
       if (op === 'ports-preview')
         return route.fulfill({
           json: {
@@ -161,6 +182,48 @@ async function run() {
     assert.equal(await by('.port-row').count(), 4);
     assert.match(await by('#port-rows').textContent(), /Docker.*media/);
     await screen('ports');
+
+    const start = calls.length;
+    await click('port-open');
+    assert.equal(await by('dialog [name=port]').inputValue(), '');
+    assert.equal(await by('dialog [name=policy]').inputValue(), 'allow');
+    assert.equal(await by('dialog [name=scope]').inputValue(), 'any');
+    await by('dialog [name=port]').fill('9000');
+    assert.equal(calls.length, start);
+    await by('dialog button[type=submit]').click();
+    const commit = by('#port-commit');
+    await commit.waitFor();
+    assert.deepEqual(calls[start].body.change, {
+      action: 'add',
+      rule: '',
+      port: '9000',
+      protocol: 'tcp',
+      policy: 'allow',
+      source: 'any',
+    });
+    const review = by('[data-form=port-apply]');
+    assert.match(await review.innerText(), /9000 · TCP · IPv4/);
+    assert.match(await review.innerText(), /9000 · TCP · IPv6/);
+    assert.match(await review.innerText(), /Docker · media → 8080/);
+    assert.deepEqual(await review.locator('small.gold').allInnerTexts(), [
+      dockerWarning,
+      localWarning,
+    ]);
+    assert.ok(await review.locator('.port-warning').isVisible());
+    const consent = review.locator('[name=acknowledged]');
+    assert.ok(await commit.isDisabled());
+    await consent.check();
+    assert.ok(await commit.isEnabled());
+    await consent.uncheck();
+    assert.ok(await commit.isDisabled());
+    await review.getByRole('button', { name: 'Отмена' }).click();
+    await review.waitFor({ state: 'detached' });
+    assert.deepEqual(
+      calls.slice(start).map((c) => c.op),
+      ['ports-preview'],
+    );
+    assert.equal(await by('.port-pending').count(), 0);
+    console.log('ok  open_port_preview_warns_about_docker_and_cancel_sends_no_changes');
     await by('#head [data-action=theme]:visible').first().click();
     await screen('ports-light');
     await by('#head [data-action=theme]:visible').first().click();
@@ -185,7 +248,6 @@ async function run() {
     assert.equal(await by('dialog [name=source]').inputValue(), '192.0.2.0/24');
     await by('dialog [name=policy]').selectOption('deny');
     await by('dialog button[type=submit]').click();
-    const commit = by('#port-commit');
     await commit.waitFor();
     assert.ok(await commit.isDisabled());
     assert.match(await by('dialog').textContent(), /SSH/);

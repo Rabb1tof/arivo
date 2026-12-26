@@ -1075,12 +1075,17 @@ async function run() {
     assert.equal(api.commands('panel/placement-stop').length, 1);
     console.log('ok  browser_move_requires_data_confirmation_and_separate_source_stop');
     await nav('overview');
+    let replaced = 0;
+    page.on('request', (req) => {
+      if (req.isNavigationRequest() && req.frame() === page.mainFrame()) replaced++;
+    });
     await hits(true);
     api.upgrade('0.2.1');
     const heartbeat = () =>
       page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await Promise.all([page.waitForEvent('domcontentloaded'), heartbeat()]);
     await by('meta[name=arivo-release][content="0.2.1"]').waitFor({ state: 'attached' });
+    assert.equal(replaced, 1);
     await nav('domains');
     await act('domain-tab', 'panel').click();
     const draft = field('domain', '[data-form=access-stage]');
@@ -1089,13 +1094,40 @@ async function run() {
     await heartbeat();
     await by('#new-version').filter({ hasText: '0.2.2' }).waitFor();
     assert.equal(await draft.inputValue(), 'do-not-lose.example.org');
+    assert.equal(replaced, 1);
     await hits(true);
     await by('#new-version button').click();
     await by('meta[name=arivo-release][content="0.2.2"]').waitFor({ state: 'attached' });
+    assert.equal(replaced, 2);
     await by('[data-form=access-stage]').waitFor();
     assert.equal(await draft.inputValue(), '');
     assert.equal(await by('#new-version').isVisible(), false);
     console.log('ok  browser_upgrades_reload_clean_tabs_and_protect_dirty_forms');
+    // Keep this document alive for a blocked navigation. Simultaneous build
+    // notifications must not start a reload loop or overwrite a second draft.
+    await page.evaluate(() => {
+      window.reloadAttempts = 0;
+      navigation.addEventListener('navigate', (event) => {
+        if (event.navigationType === 'reload') {
+          event.preventDefault();
+          window.reloadAttempts++;
+        }
+      });
+    });
+    api.upgrade('0.2.3');
+    await Promise.all([
+      page.waitForResponse(
+        (r) => r.url() === origin + '/healthz' && r.headers()['x-arivo-version'] === '0.2.3',
+      ),
+      heartbeat(),
+    ]);
+    await page.waitForFunction(() => window.reloadAttempts === 1);
+    await draft.fill('blocked.example.org');
+    await heartbeat();
+    assert.equal(await page.evaluate(() => window.reloadAttempts), 1);
+    assert.equal(await draft.inputValue(), 'blocked.example.org');
+    assert.equal(replaced, 2);
+    console.log('ok  browser_blocked_version_reload_does_not_repeat_or_lose_the_draft');
     api.check();
     await hits();
   } finally {

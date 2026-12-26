@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { createHash } = require('node:crypto');
 const path = require('node:path');
 const sources = path.join(__dirname, '..', 'web');
+const controlled = ['controls', 'ports', 'proxy', 'tooltips', 'tooltips-mobile'];
 const modules = fs
   .readdirSync(sources)
   .filter((name) => name.endsWith('.js'))
@@ -27,7 +28,7 @@ async function startCoverage(page, suite) {
       if (!script.url) continue;
       const location = new URL(script.url);
       const file = location.pathname.slice(1);
-      const app = ['controls', 'ports', 'proxy'].includes(suite)
+      const app = controlled.includes(suite)
         ? location.origin === 'https://panel.arivo.test'
         : ['localhost', '127.0.0.1'].includes(location.hostname);
       if (!app || !modules.includes(file)) continue;
@@ -61,9 +62,7 @@ async function startCoverage(page, suite) {
 
 function report(dir, liveOnly) {
   const data = {};
-  const suites = liveOnly
-    ? ['browser', 'installed']
-    : ['browser', 'installed', 'controls', 'ports', 'proxy'];
+  const suites = liveOnly ? ['browser', 'installed'] : ['browser', 'installed', ...controlled];
   const sourceVersion = version();
   for (const suite of suites) {
     const file = path.join(dir, suite + '.json');

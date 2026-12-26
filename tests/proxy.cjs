@@ -34,6 +34,7 @@ async function run() {
       trial = null;
     const nodes = [
       { id: 'local', name: 'Central', local: true, online: true, control: true, version: '0.3.0' },
+      { id: 'edge', name: 'Edge', local: false, online: true, control: true, version: '0.3.0' },
       {
         id: 'watch',
         name: 'Observer',
@@ -44,6 +45,11 @@ async function run() {
       },
     ];
     await page.route(origin + '/api/v1/panel/nodes', (r) => r.fulfill({ json: nodes }));
+    await page.route(origin + '/api/v1/panel/domain-catalog', (r) =>
+      r.request().postDataJSON().node === 'edge'
+        ? r.fulfill({ json: { names: ['busy.edge.test', 'parked.edge.test'], zones: [] } })
+        : r.fallback(),
+    );
     await page.route(origin + '/api/v1/nodes/*/*', async (r) => {
       const req = r.request(),
         [node, op] = new URL(req.url()).pathname.split('/').slice(-2);
@@ -79,7 +85,14 @@ async function run() {
         }
         if (op === 'bind-domains') {
           mutations.push(data);
-          directApp = { ...directApp, publish: data.publish, direct_public: !!data.direct_public };
+          directApp = {
+            ...directApp,
+            direct: true,
+            local_port: 18080,
+            runtime: { ...directApp.runtime, endpoint: '127.0.0.1:18080' },
+            publish: data.publish,
+            direct_public: !!data.direct_public,
+          };
           return r.fulfill({ json: directApp });
         }
       }
@@ -102,6 +115,16 @@ async function run() {
       requests.push({ node, op, data });
       const time = Math.floor(Date.now() / 1000);
       let json = {};
+      if (op === 'proxy' && node === 'edge')
+        return r.fulfill({
+          json: {
+            engine: 'traefik',
+            routes: [
+              { host: 'busy.edge.test', kind: 'tcp', enabled: true },
+              { host: 'parked.edge.test', kind: 'tcp', enabled: false },
+            ],
+          },
+        });
       if (op === 'proxy') {
         json = {
           engine,
@@ -199,6 +222,56 @@ async function run() {
     ]);
     assert.equal(file.suggestedFilename(), 'arivo-test-ca.crt');
     await by('#ca-digest').filter({ hasText: 'SHA-256' }).waitFor();
+    const blob = file.url();
+    assert.ok(blob.startsWith('blob:' + origin + '/'));
+    // Stay on this document. A navigation would also invalidate the blob URL.
+    const certificate = await page.evaluate(async (url) => {
+      const pem = await (await fetch(url)).text();
+      await new Promise((resolve) => setTimeout(resolve, 3100));
+      try {
+        await fetch(url);
+        return { pem, revoked: false };
+      } catch (error) {
+        return { pem, revoked: error instanceof TypeError };
+      }
+    }, blob);
+    assert.match(certificate.pem, /BEGIN CERTIFICATE/);
+    assert.ok(certificate.revoked, 'The downloaded CA object URL must expire after 3 seconds');
+    console.log('ok  downloaded_ca_blob_revoked_before_navigation');
+
+    const planUrl = origin + '/api/v1/nodes/local/proxy-preview';
+    let releasePreview;
+    const held = new Promise((resolve) => {
+      releasePreview = resolve;
+    });
+    await page.route(
+      planUrl,
+      async (route) => {
+        await held;
+        await route.fallback();
+      },
+      { times: 1 },
+    );
+    const previous = await act('choose-proxy', 'traefik').elementHandle();
+    try {
+      await Promise.all([page.waitForRequest(planUrl), previous.click()]);
+      if (!(await by('.nodeSelect').isVisible())) await act('rail').click();
+      await by('.nodeSelect').selectOption('watch');
+      await by('.hero').waitFor();
+      assert.equal(await by('.nodeSelect').inputValue(), 'watch');
+    } finally {
+      releasePreview();
+    }
+    // Wait until the old click handler has processed the delayed response.
+    await page.waitForFunction((button) => !button.hasAttribute('data-pending'), previous);
+    await previous.dispose();
+    assert.equal(await by('#modal[open], #toast.show, .page-error').count(), 0);
+    assert.equal(requests.filter((r) => r.op === 'proxy-preview').length, 1);
+    assert.equal(requests.filter((r) => r.op === 'proxy-apply').length, 0);
+    console.log('ok  late_proxy_plan_ignored_after_node_change');
+    await hits(true);
+    await page.goto(origin + '/?server=local#proxy');
+    await by('.gateway-main').waitFor();
     await act('gateway-routes').click();
     await act('new-route', 'tcp').click();
     await by('#modal').filter({ hasText: 'нужен Traefik' }).waitFor();
@@ -290,6 +363,18 @@ async function run() {
     assert.ok(await by('[name=expose]').isVisible());
     assert.ok(!(await by('[name=expose]').isChecked()));
     assert.ok(await by('#domain-fields .domain-editor').isHidden());
+    await by('[name=destination]').selectOption('edge');
+    const names = by('#target-names [name=savedHost]');
+    await names.waitFor();
+    assert.deepEqual(
+      await names.locator('option').evaluateAll((rows) => rows.map((row) => row.value)),
+      ['', 'parked.edge.test'],
+    );
+    assert.equal(await by('.nodeSelect').inputValue(), 'local');
+    await by('[name=destination]').selectOption('local');
+    await by('#no-proxy-note').waitFor();
+    assert.equal(await names.isVisible(), false);
+    console.log('ok  destination_excludes_active_routes_and_keeps_parked_names');
     await by('[name=project]').fill('direct');
     await by('[name=source]').fill('site:qa');
     await by('[name=port]').fill('80');
@@ -335,6 +420,39 @@ async function run() {
     assert.equal(mutations.at(-1).id, 'direct:prod');
     assert.equal(mutations.at(-1).config, undefined);
     console.log('ok  direct_port_local_by_default_public_confirm_close_and_edit_without_rebuild');
+    // Pre-existing Docker release from a node that used to have a managed proxy.
+    directApp = {
+      ...directApp,
+      direct: false,
+      direct_public: false,
+      local_port: 0,
+      bind: 0,
+      publish: 0,
+      runtime: { ...directApp.runtime, endpoint: '172.18.0.4:18080', release: 'prior' },
+    };
+    await hits(true);
+    await page.reload();
+    const attach = act('bind-local', 'direct:prod');
+    await card.filter({ hasText: 'Внутренняя сеть Docker' }).waitFor();
+    const before = mutations.length;
+    await attach.click();
+    await by('#modal').filter({ hasText: 'с тем же релизом' }).waitFor();
+    await by('#modal .actions [data-action=close]').click();
+    await by('#modal[open]').waitFor({ state: 'detached' });
+    assert.equal(mutations.length, before);
+    await attach.click();
+    await by('#modal [data-action=confirm]').click();
+    await card.filter({ hasText: 'localhost:18080' }).waitFor();
+    assert.equal(mutations.length, before + 1);
+    const { request_id, ...payload } = mutations.at(-1);
+    assert.ok(request_id);
+    assert.deepEqual(payload, { id: 'direct:prod', publish: 0 });
+    assert.equal(await attach.count(), 0);
+    assert.equal(await toggle.isChecked(), false);
+    assert.equal(directApp.runtime.release, 'prior');
+    console.log(
+      'ok  existing_docker_local_bind_requires_confirmation_and_refreshes_private_address',
+    );
     await hits(true);
     await page.goto(origin + '/?server=watch#proxy');
     await by('.gateway-main').filter({ hasText: 'Режим наблюдения' }).waitFor();

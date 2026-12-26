@@ -11,6 +11,36 @@ base=$(rustc --print sysroot)
 target=$(rustc -vV | sed -n 's/^host: //p')
 llvm=${ARIVO_LLVM:-"$base/lib/rustlib/$target/bin"}
 test -x "$llvm/llvm-cov" || { echo 'Install rustup component llvm-tools-preview' >&2; exit 1; }
+# xargs splits long argument lists. Reusing the same output file for
+# subsequent batches silently discarded counters from the earlier services.
+merge_profiles() {
+    local dir=$1
+    find "$dir" -type f -name '*.profraw' -size +0 -print > "$dir/profiles.txt"
+    test -s "$dir/profiles.txt"
+    echo "LLVM input profiles: $(wc -l < "$dir/profiles.txt"), list bytes: $(wc -c < "$dir/profiles.txt")"
+    "$llvm/llvm-profdata" merge --failure-mode=any -sparse --input-files="$dir/profiles.txt" -o "$dir/coverage.profdata"
+}
+# An independent one-counter program guards the entire list, including
+# both ends of a second argument batch. None of these files enter Arivo's report.
+(
+    probe=$(mktemp -d)
+    trap 'rm -rf -- "$probe"' EXIT
+    printf 'fn main() {}\n' > "$probe/probe.rs"
+    rustc --edition 2024 -Cinstrument-coverage "$probe/probe.rs" -o "$probe/check"
+    LLVM_PROFILE_FILE="$probe/sample.raw" "$probe/check"
+    python3 - "$probe" <<'PY'
+import os
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for i in range(2000):
+    os.link(root / "sample.raw", root / (f"service-{i:04d}-" + "0" * 64 + ".profraw"))
+PY
+    merge_profiles "$probe"
+    test "$(wc -c < "$probe/profiles.txt")" -gt 131072
+    "$llvm/llvm-profdata" show --counts "$probe/coverage.profdata" | grep -Fx 'Maximum function count: 2000'
+    echo 'ok  llvm_large_manifest_retains_every_counter'
+)
 cat > "$work/compile" <<'WRAPPER'
 #!/bin/sh
 exec "$@" -Cinstrument-coverage
@@ -63,7 +93,7 @@ if [[ -n "${ARIVO_UI_COVERAGE:-}" ]]; then
     node tests/ui_coverage.cjs "$ARIVO_UI_COVERAGE" --live-only > "$out/browser-live.md"
     node tests/ui_coverage.cjs "$ARIVO_UI_COVERAGE" | tee "$out/browser.md"
 fi
-find "$work" -name '*.profraw' -size +0 -print0 | xargs -0 "$llvm/llvm-profdata" merge -sparse -o "$work/coverage.profdata"
+merge_profiles "$work"
 flags=("$tests" -object "$app" -instr-profile="$work/coverage.profdata" --ignore-filename-regex='(/rustc/|/registry/|/target/|build.rs|tests/cases/)')
 "$llvm/llvm-cov" report "${flags[@]}" | tee "$out/summary.txt"
 "$llvm/llvm-cov" export "${flags[@]}" --format=lcov > "$out/coverage.lcov"
