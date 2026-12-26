@@ -1174,6 +1174,7 @@ async function run() {
     console.log('ok  browser_blocked_version_reload_does_not_repeat_or_lose_the_draft');
     api.check();
     await hits();
+    await require('./session_controls.cjs')(browser);
   } finally {
     await browser.close();
   }

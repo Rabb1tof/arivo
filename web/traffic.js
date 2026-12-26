@@ -37,6 +37,13 @@ const periods = [
   ['week', '7 д'],
   ['month', 'Месяц'],
 ];
+function coverage(ratio) {
+  if (ratio == null) return 'Расчёт по календарному времени';
+  const percent = Math.floor(ratio * 1000) / 10;
+  return (
+    'Время наблюдения · ' + (percent === 0 && ratio > 0 ? '<0,1' : number(percent)) + '% периода'
+  );
+}
 function trafficPlot(points, span) {
   const svg = $('#traffic-bars');
   if (!svg || !points.length) return;
@@ -73,7 +80,9 @@ function trafficPlot(points, span) {
     stamp: (i) => {
       const a = points[i].ts,
         b = Math.min(a + span, Math.floor(Date.now() / 1000));
-      return stamp(a, true) + ' — ' + stamp(b, span >= 86400);
+      return (
+        stamp(a, true) + ' — ' + stamp(b, span >= 86400) + ' · ' + coverage(points[i].coverage)
+      );
     },
   });
 }
@@ -104,8 +113,13 @@ export async function traffic(signal) {
           <div>Всего<b>${bytes(sum('rx') + sum('tx'))}</b></div>
           <div><span style="color:var(--graph3)">Входящий</span><b>${bytes(sum('rx'))}</b></div>
           <div><span style="color:var(--graph4)">Исходящий</span><b>${bytes(sum('tx'))}</b></div>
-          <div>Средняя скорость<b>${number(r.speed / 125000, 3)} Мбит/с</b></div>
+          <div>
+            Средняя скорость<b
+              >${r.points.length ? number(r.speed / 125000, 3) + ' Мбит/с' : '—'}</b
+            >
+          </div>
         </div>
+        ${r.points.length ? html`<small class="subtle">${coverage(r.coverage)}</small>` : ''}
         ${heading('Средняя скорость по интервалам', iconButton('retry', 'Обновить', 'rotate'))}
         ${
           r.points.length

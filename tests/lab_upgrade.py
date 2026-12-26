@@ -127,6 +127,9 @@ def main():
         print("ok  first_project_list_after_upgrade_reports_live_instance")
         assert not panel.send("panel/release")["nodes"][0]["update_available"]
         wait_until(lambda: panel.send("panel/release")["plan"]["steps"][0]["state"] == "done")
+        completed = panel.send("panel/release")
+        attempt = completed["plan"]["steps"][0]["request_id"]
+        assert attempt and completed["release"]["last"]["request_id"] == attempt
         print(f"ok  real_upgrade_{platform.machine()} {prior} -> {target} with the same app PID")
         # This deployment is absent from the database backup that rollback restores.
         extra = mutate(panel, "deploy", config=dict(project="native", instance="after-upgrade",

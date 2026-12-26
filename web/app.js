@@ -24,6 +24,7 @@ import {
   auth,
   clearSession,
   signedIn,
+  hasNodeTarget,
   go,
   stream,
   refresh,
@@ -170,6 +171,7 @@ function sectionLinks() {
   return html`<div class="section-links">${tabs(group[0], group[1], state.route)}</div>`;
 }
 let generation = 0,
+  refreshPending = false,
   controller,
   stopStream,
   dispose;
@@ -314,6 +316,7 @@ function showTip(event) {
 }
 function reset() {
   generation++;
+  refreshPending = false;
   controller?.abort();
   stopStream?.();
   stopStream = null;
@@ -327,6 +330,10 @@ async function render() {
   if (!signedIn()) return;
   reset();
   if ($('#modal').open) close();
+  // Going back can revisit an older history entry after a server change.
+  if (history.state?.arivoNode && history.state.arivoNode !== state.node)
+    history.replaceState(null, '', '#overview');
+  if (hasNodeTarget()) history.replaceState({ arivoNode: state.node }, '', location.hash);
   const here = generation;
   controller = new AbortController();
   const { signal } = controller;
@@ -360,20 +367,33 @@ async function render() {
     dispose = result.dispose;
     target.removeAttribute('aria-busy');
     result.mount?.();
-    let lost;
+    let lost, expiry;
+    const watchAge = (ts) => {
+      clearTimeout(expiry);
+      const alert = $('#connection');
+      const stale = () => {
+        if (here !== generation || !alive()) return;
+        state.online = false;
+        alert.hidden = false;
+        alert.textContent = 'Данные устарели. Проверяем подключение…';
+      };
+      // SSE keep-alive comments can continue while the collector is stuck.
+      const age = ts ? Math.max(0, Date.now() - ts * 1000) : 0;
+      if (age >= 35000) return stale();
+      state.online = true;
+      alert.hidden = true;
+      expiry = setTimeout(stale, 35000 - age);
+    };
     const update = (s) => {
       if (here !== generation || !s?.ts) return;
       clearTimeout(lost);
       lost = undefined;
       state.snapshot = s;
-      const alert = $('#connection');
-      const stale = Date.now() / 1000 - s.ts > 35;
-      state.online = !stale;
-      alert.hidden = !stale;
-      if (stale) alert.textContent = 'Данные устарели. Проверяем подключение…';
+      watchAge(s.ts);
       result.update?.(s);
     };
     if (result.update && alive()) {
+      watchAge(state.snapshot?.ts);
       const source = ['services', 'workload'].includes(state.route)
         ? 'stream?services=1'
         : 'stream';
@@ -383,6 +403,7 @@ async function render() {
         if (lost || here !== generation || document.hidden) return;
         lost = setTimeout(() => {
           if (here !== generation || signal.aborted || document.hidden) return;
+          clearTimeout(expiry);
           state.online = false;
           const alert = $('#connection');
           alert.hidden = false;
@@ -390,6 +411,7 @@ async function render() {
         }, 4200);
       });
       stopStream = () => {
+        clearTimeout(expiry);
         clearTimeout(lost);
         stop();
       };
@@ -504,6 +526,16 @@ window.addEventListener('signed-out', () => {
   state.node = 'local';
   showLogin();
 });
+// Coalesce background work for this view without dismissing a dialog.
+function tryRefresh() {
+  if (!signedIn()) return;
+  refreshPending = document.hidden || $('#modal').open;
+  if (!refreshPending) refresh();
+}
+window.addEventListener('background-refresh', tryRefresh);
+$('#modal').addEventListener('close', () => {
+  if (refreshPending) tryRefresh();
+});
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     hideTip();
@@ -516,6 +548,7 @@ document.addEventListener('visibilitychange', () => {
     stopStream?.();
     stopStream = null;
   } else if (
+    refreshPending ||
     [
       'overview',
       'monitor',
@@ -525,10 +558,9 @@ document.addEventListener('visibilitychange', () => {
       'project',
       'project-metrics',
       'services',
-    ].includes(state.route) &&
-    !$('#modal').open
+    ].includes(state.route)
   )
-    render();
+    tryRefresh();
 });
 applyAppearance();
 showLogin();

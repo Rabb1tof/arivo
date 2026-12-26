@@ -57,6 +57,8 @@ pub enum Task {
     Update {
         action: crate::update::Op,
         expected: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<uuid::Uuid>,
     },
     Cleanup {
         rules: crate::cleanup::Policy,
@@ -427,7 +429,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => Ok(json!(crate::peer::gateway_peer(source, destination))),
         Task::SystemUnits => crate::services::host_units().await,
         Task::Cleanup { rules, confirm } => crate::cleanup::execute(root, rules, confirm).await,
-        Task::Update { action, expected } => crate::update::broker(action, expected).await,
+        Task::Update {
+            action,
+            expected,
+            request_id,
+        } => crate::update::broker(action, expected, request_id).await,
         Task::PrivateAccess { enabled, host } => crate::lan::persist(root, enabled, host),
         Task::PanelDomain {
             active,

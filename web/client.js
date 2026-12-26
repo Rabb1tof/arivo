@@ -39,7 +39,18 @@ export function rememberNode() {
     /* In-memory mode. */
   }
 }
+// A target in the hash has no server identity. Keep panel handoff links
+// and list filters, but never resolve an instance against a fresh session.
+export function hasNodeTarget() {
+  return (
+    location.hash.includes('/') && !/^#(domains|placement|services|deploy)\//.test(location.hash)
+  );
+}
+function forgetTarget() {
+  if (hasNodeTarget()) history.replaceState(null, '', '#overview');
+}
 export function setSession(data) {
+  if (!signedIn()) forgetTarget();
   if (data.token) {
     token = data.token;
     scope = validScope(data.scope) ? data.scope : '';
@@ -58,6 +69,7 @@ export function clearSession(notify = true) {
   state.snapshot = null;
   state.settings = {};
   state.node = 'local';
+  forgetTarget();
   rememberNode();
   if (notify) window.dispatchEvent(new Event('signed-out'));
 }
@@ -149,6 +161,9 @@ export function stream(resource, receive, disconnected, node = state.node) {
   }
   follow();
   return () => abort.abort();
+}
+export function backgroundRefresh() {
+  window.dispatchEvent(new Event('background-refresh'));
 }
 export const go = (page, id = '', tab = '') => {
   const hash = '#' + [page, id, tab].filter(Boolean).map(encodeURIComponent).join('/');

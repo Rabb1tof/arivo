@@ -82,6 +82,7 @@ impl Node {
                         .run(crate::broker::Task::Update {
                             action: crate::update::Op::Status,
                             expected: None,
+                            request_id: None,
                         })
                         .await
                         && status["configured"] == true
@@ -91,6 +92,7 @@ impl Node {
                             .run(crate::broker::Task::Update {
                                 action: crate::update::Op::Check,
                                 expected: None,
+                                request_id: None,
                             })
                             .await;
                     }
@@ -356,6 +358,7 @@ impl Node {
                     .run(crate::broker::Task::Update {
                         action: crate::update::Op::Status,
                         expected: None,
+                        request_id: None,
                     })
                     .await
             }
@@ -366,6 +369,7 @@ impl Node {
                     .run(crate::broker::Task::Update {
                         action,
                         expected: data["version"].as_str().map(str::to_owned),
+                        request_id: Some(text(&data, "request_id")?.parse()?),
                     })
                     .await?;
                 self.db

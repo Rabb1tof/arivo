@@ -520,7 +520,6 @@ on('update-git', async (id, el) => {
       if (node !== state.node) throw Error('Сервер изменился. Откройте инстанс заново.');
       close();
       await submitDeployment({ update_id: id }, p);
-      if (state.node === node && state.id === id) refresh();
     },
     'primary',
   );

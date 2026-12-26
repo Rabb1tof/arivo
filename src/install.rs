@@ -36,6 +36,18 @@ pub(crate) fn local_ip() -> Option<IpAddr> {
     s.connect(("192.0.2.1", 443)).ok()?;
     Some(s.local_addr().ok()?.ip())
 }
+pub(crate) fn installed_mode() -> Result<String> {
+    let path = Path::new("/etc/arivo/panel-mode");
+    if !path.try_exists()? {
+        return Ok("native".into());
+    }
+    let mode = fs::read_to_string(path)?;
+    ensure!(
+        matches!(mode.trim(), "native" | "docker"),
+        "Проверьте режим установки панели в /etc/arivo/panel-mode"
+    );
+    Ok(mode.trim().into())
+}
 fn install_mode(requested: Option<&str>, agent: bool) -> Result<String> {
     use std::io::{IsTerminal, Write};
     if agent {
@@ -45,16 +57,7 @@ fn install_mode(requested: Option<&str>, agent: bool) -> Result<String> {
         return Ok(mode.into());
     }
     if Path::new("/etc/arivo/panel.env").is_file() {
-        let path = Path::new("/etc/arivo/panel-mode");
-        if !path.exists() {
-            return Ok("native".into());
-        }
-        let mode = fs::read_to_string(path)?;
-        ensure!(
-            matches!(mode.trim(), "native" | "docker"),
-            "Проверьте режим установки панели в /etc/arivo/panel-mode"
-        );
-        return Ok(mode.trim().into());
+        return installed_mode();
     }
     if !std::io::stdin().is_terminal() {
         return Ok("native".into());
