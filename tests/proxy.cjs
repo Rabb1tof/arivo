@@ -5,9 +5,242 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture, origin } = require('./control_fixture.cjs');
 
+// Exercise the panel's own proxy, where stopping the old listener can sever
+// the response. A pending ticket exists before verification finishes.
+async function backgroundSwitch(page, hits, snap) {
+  const url = origin + '/api/v1/nodes/local/';
+  const by = (selector) => page.locator(selector);
+  const action = (name) => by('[data-action="' + name + '"]').first();
+  const phase = (key) => by('.proxy-transition[data-state="' + key + '"]').waitFor();
+  const marker = () => page.evaluate(() => sessionStorage.getItem('arivo-proxy-transition:local'));
+  const writes = [],
+    expected = [];
+  let transition = {
+    action: 'proxy-apply',
+    engine: 'traefik',
+    state: 'failed',
+    request_id: 'older',
+    error: 'Ошибка предыдущей попытки',
+  };
+  let engine = 'caddy',
+    pending = null,
+    trial = null,
+    outcome = null,
+    lose = false,
+    serverTime = 1700000000;
+  const outages = [];
+  const incomplete = [];
+  let release;
+  const firstResponse = new Promise((resolve) => {
+    release = resolve;
+  });
+  const status = () => page.waitForResponse((r) => r.url() === url + 'proxy' && r.ok());
+  await page.route(url + 'proxy*', async (route) => {
+    const request = route.request(),
+      op = request.url().split('/').at(-1),
+      data = request.postDataJSON();
+    if (op === 'proxy-preview')
+      return route.fulfill({
+        json: {
+          from: engine,
+          engine: data.engine,
+          key: 'approved-preview',
+          routes: ['own.example.test'],
+          restart: true,
+          blockers: [],
+        },
+      });
+    if (op === 'proxy') {
+      if (incomplete.length) return route.fulfill({ json: incomplete.shift() });
+      if (outages.length)
+        return route.fulfill({ status: outages.shift(), body: 'gateway restarting' });
+      return route.fulfill({
+        json: {
+          engine,
+          running: true,
+          pending,
+          trial,
+          transition,
+          time: serverTime,
+          outcome,
+          routes: [],
+          sites: [{ host: 'own.example.test', running: true }],
+          conflicts: [],
+        },
+      });
+    }
+    writes.push({ op, data });
+    if (op === 'proxy-confirm') {
+      engine = trial;
+      trial = pending = null;
+      return route.fulfill({ json: { summary: 'Режим сохранён' } });
+    }
+    if (op === 'proxy-apply') {
+      trial = data.engine;
+      pending = { kind: 'proxy', ticket: 'temporary-' + writes.length, deadline: serverTime + 150 };
+    }
+    transition = {
+      request_id: data.request_id,
+      action: op,
+      state: 'running',
+      engine: data.engine || engine,
+    };
+    if (lose) {
+      lose = false;
+      outages.push(502, 404);
+      return route.abort();
+    }
+    if (writes.length === 1) await firstResponse;
+    return route.fulfill({ json: { accepted: true, request_id: data.request_id } });
+  });
+  const once = () => {
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      expected,
+    );
+    assert.equal(new Set(writes.map((r) => r.data.request_id)).size, writes.length);
+  };
+  const submit = async (op, button) => {
+    expected.push(op);
+    const ticket = pending?.ticket;
+    const [request] = await Promise.all([page.waitForRequest(url + op), button.click()]);
+    // The request event precedes the fixture callback, including on abort.
+    await request.response();
+    once();
+    const { data } = writes.at(-1);
+    assert.ok(data.request_id);
+    if (op !== 'proxy-confirm') assert.equal(data.background, true);
+    else assert.equal(data.background, undefined);
+    if (op !== 'proxy-apply') assert.equal(data.ticket, ticket);
+    else {
+      assert.equal(data.acknowledged, true);
+      assert.equal(data.key, 'approved-preview');
+    }
+  };
+  const begin = async (mode) => {
+    await by('[data-action=choose-proxy][data-id=' + mode + ']').click();
+    await by('dialog [name=ack]').check();
+    await submit('proxy-apply', by('dialog button[type=submit]'));
+  };
+  const ongoing = async () => {
+    await status();
+    await phase('running');
+    assert.equal(await by('.proxy-pending,[data-action=keep-switch]').count(), 0);
+    const saved = await marker();
+    assert.equal(JSON.parse(saved).request_id, writes.at(-1).data.request_id);
+    assert.doesNotMatch(saved, /approved-preview|temporary-/);
+    once();
+  };
+  const ready = async () => {
+    transition.state = 'done';
+    pending.verified_request = transition.request_id;
+    await action('keep-switch').waitFor();
+    assert.match(await by('#proxy-deadline').innerText(), /До возврата · 1[45]\d с/);
+    once();
+  };
+  await hits(true);
+  await page.goto(origin + '/?server=local#proxy');
+  await by('.gateway-main').waitFor();
+  assert.doesNotMatch(await by('#view').innerText(), /Ошибка предыдущей попытки/);
+  // The old listener may hold the original POST open until it has drained.
+  // The panel must find the resulting trial before that response arrives.
+  const apply = begin('traefik');
+  try {
+    await phase('running');
+    await ongoing();
+    await ready();
+  } finally {
+    release();
+  }
+  await apply;
+  // The final read must reject a click while another check is still running.
+  transition.state = 'running';
+  await action('keep-switch').click();
+  await ongoing();
+  await snap('proxy-transition-running');
+  await ready();
+  // Another tab submitted its stale plan while the original trial was
+  // awaiting confirmation. A failed operation is not the owner of the trial.
+  transition = { ...transition, request_id: 'other-tab', state: 'failed', error: 'Другая вкладка' };
+  incomplete.push({}, { engine, trial, pending: { ...pending, deadline: null } });
+  await hits(true);
+  await page.reload();
+  await phase('reconnecting');
+  assert.equal(JSON.parse(await marker()).request_id, pending.verified_request);
+  await action('keep-switch').waitFor();
+  assert.doesNotMatch(await by('#view').innerText(), /Другая вкладка/);
+  const now = Date.now();
+  await page.clock.setFixedTime(new Date(now + 180000));
+  await page.waitForFunction(() =>
+    /До возврата · 14\d с/.test(document.querySelector('#proxy-deadline')?.textContent),
+  );
+  await page.clock.setFixedTime(new Date(now));
+  assert.ok(await action('keep-switch').isVisible());
+  once();
+  console.log('ok  proxy_stale_second_tab_bad_status_and_clock_jump_keep_verified_trial');
+  await submit('proxy-confirm', action('keep-switch'));
+  await by('.proxy-pending').waitFor({ state: 'detached' });
+  await by('.gateway-main h2').filter({ hasText: 'Traefik' }).waitFor();
+  assert.equal(await marker(), null);
+  once();
+  console.log('ok  proxy_background_apply_without_reload_and_verified_explicit_confirmation');
+
+  lose = true;
+  await begin('caddy');
+  await phase('reconnecting');
+  await hits(true);
+  await page.reload();
+  await ongoing();
+  await ready();
+  lose = true;
+  await submit('proxy-cancel', action('undo-switch'));
+  await phase('reconnecting');
+  await hits(true);
+  await page.reload();
+  await ongoing();
+  transition.state = 'done';
+  trial = pending = null;
+  await by('.gateway-main h2').filter({ hasText: 'Traefik' }).waitFor();
+  assert.equal(await marker(), null);
+  once();
+  console.log('ok  lost_apply_and_cancel_responses_survive_gateway_errors_and_f5_without_replay');
+
+  await begin('caddy');
+  await ongoing();
+  transition = { ...transition, state: 'failed', error: 'Проверка сайта завершилась ошибкой' };
+  trial = pending = null;
+  await phase('failed');
+  assert.match(await by('.proxy-transition[role=alert]').innerText(), /Проверка сайта/);
+  await hits(true);
+  await page.reload();
+  await by('.gateway-main').waitFor();
+  assert.equal(await by('.proxy-transition[role=alert]').count(), 0);
+  lose = true;
+  await begin('caddy');
+  await phase('reconnecting');
+  await ongoing();
+  pending.deadline = serverTime + 2;
+  transition.state = 'done';
+  await action('keep-switch').waitFor();
+  serverTime += 3;
+  await phase('rollback');
+  assert.equal(await action('keep-switch').count(), 0);
+  trial = pending = null;
+  outcome = {
+    time: serverTime,
+    confirmed: false,
+    summary: 'Истекло время подтверждения. Сеть восстановлена',
+  };
+  await by('.proxy-screen').filter({ hasText: 'Сеть восстановлена' }).waitFor();
+  await by('.gateway-main h2').filter({ hasText: 'Traefik' }).waitFor();
+  once();
+  console.log('ok  only_current_failure_is_shown_and_timeout_observes_server_rollback');
+}
+
 async function run() {
   const browser = await chromium.launch({ headless: true });
   try {
+    await require('./proxy_bootstrap.cjs')(browser);
     const page = await browser.newPage({ viewport: { width: 1366, height: 880 }, locale: 'ru-RU' });
     page.setDefaultTimeout(7500);
     const api = await fixture(page);
@@ -493,6 +726,7 @@ async function run() {
     await page.setViewportSize({ width: 390, height: 850 });
     await snap('proxy-observer');
     console.log('ok  no_proxy_disables_domains_and_observers_cannot_switch');
+    await backgroundSwitch(page, hits, snap);
     api.check();
     await hits();
   } finally {

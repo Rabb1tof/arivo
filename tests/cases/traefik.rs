@@ -82,6 +82,33 @@ fn tls(dir: &Path, names: &[&str]) -> Result<Certificates> {
 }
 
 #[test]
+fn tls_rules_load_without_delay_and_only_the_throttle_migration_can_defer_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = route("site.example.org", "127.0.0.1:8080");
+    let config = Config::render(&table(&[app]), &Certificates::new(), &profile(dir.path()))?;
+    assert_eq!(config.rules["tls"]["options"]["default"]["sniStrict"], true);
+    assert_eq!(
+        config.startup["providers"]["providersThrottleDuration"],
+        "0s"
+    );
+    let mut old = config.startup.clone();
+    old["providers"]["providersThrottleDuration"] = json!("100ms");
+    let mut saved = Snapshot {
+        startup: Some(serde_json::to_vec(&old)?),
+        rules: None,
+    };
+    assert!(saved.only_throttle_changed(&config.startup));
+    old["entryPoints"]["secure"]["address"] = json!(":8443");
+    saved.startup = Some(serde_json::to_vec(&old)?);
+    assert!(!saved.only_throttle_changed(&config.startup));
+    saved.startup = Some(b"invalid".to_vec());
+    assert!(!saved.only_throttle_changed(&config.startup));
+    saved.startup = None;
+    assert!(!saved.only_throttle_changed(&config.startup));
+    Ok(())
+}
+
+#[test]
 fn tcp_only_has_no_empty_http_maps_or_site_certificates() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut params = profile(dir.path());

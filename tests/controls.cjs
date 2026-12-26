@@ -674,6 +674,7 @@ async function run() {
     );
     console.log('ok  browser_project_domain_edit_releases_alias_without_redeploy');
 
+    await require('./service_sort.cjs')(page, nav);
     await nav('services');
     await act('sync-services').click();
     await by('[data-service="docker:weather"]').waitFor();

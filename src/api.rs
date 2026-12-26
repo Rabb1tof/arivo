@@ -18,7 +18,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 #[derive(Clone)]
 struct Web {
@@ -31,6 +31,7 @@ struct Web {
     access: crate::access::Access,
     connections: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    transition: watch::Sender<Option<ProxyTransition>>,
 }
 #[derive(Clone, Copy)]
 pub struct TlsListener;
@@ -75,6 +76,7 @@ pub async fn router(
         access,
         connections: Arc::new(Semaphore::new(32)),
         streams: Arc::new(Semaphore::new(20)),
+        transition: watch::channel(None).0,
     };
     let app = routes(state.clone());
     if lan.is_some() {
@@ -470,6 +472,105 @@ async fn auth_handler(
     }
     json_result(result)
 }
+// The request can arrive through the very listener that it will retire.
+// Only keep public progress here. Node::call owns durable idempotency, audit
+// and the executor's preview, confirmation and rollback checks.
+#[derive(Clone, serde::Serialize)]
+struct ProxyTransition {
+    request_id: String,
+    action: String,
+    engine: Option<String>,
+    state: &'static str,
+    error: Option<String>,
+    #[serde(skip)]
+    fingerprint: String,
+}
+
+impl ProxyTransition {
+    fn new(action: &str, data: &Value) -> Result<Self> {
+        let id = crate::util::text(data, "request_id")?;
+        ensure!(uuid::Uuid::try_parse(id).is_ok(), "Неверный номер операции");
+        let engine = match action {
+            "proxy-apply" => {
+                let engine = crate::util::text(data, "engine")?;
+                let key = crate::util::text(data, "key")?;
+                ensure!(
+                    data["acknowledged"] == true
+                        && matches!(engine, "caddy" | "traefik" | "none")
+                        && key.len() == 64
+                        && key.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "Проверьте и подтвердите смену режима прокси"
+                );
+                Some(engine.to_owned())
+            }
+            "proxy-cancel" => {
+                let ticket = crate::util::text(data, "ticket")?;
+                ensure!(
+                    ticket.len() == 32 && uuid::Uuid::try_parse(ticket).is_ok(),
+                    "Проверьте номер отменяемого переключения"
+                );
+                None
+            }
+            _ => anyhow::bail!("Неизвестная операция прокси"),
+        };
+        Ok(Self {
+            request_id: id.to_owned(),
+            action: action.to_owned(),
+            engine,
+            state: "running",
+            error: None,
+            fingerprint: digest(serde_json::to_vec(&(action, data))?),
+        })
+    }
+
+    fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn reserve(self, tx: &watch::Sender<Option<Self>>) -> Result<bool> {
+        let mut rejection = None;
+        let accepted = tx.send_if_modified(|current| {
+            if let Some(old) = current {
+                if old.request_id == self.request_id {
+                    if old.fingerprint != self.fingerprint {
+                        rejection = Some("Номер операции занят другим запросом");
+                    }
+                    return false;
+                }
+                if old.running() {
+                    rejection = Some("Дождитесь завершения переключения прокси");
+                    return false;
+                }
+            }
+            *current = Some(self);
+            true
+        });
+        if let Some(message) = rejection {
+            anyhow::bail!(message);
+        }
+        Ok(accepted)
+    }
+}
+
+fn queue_transition(s: Web, action: String, data: Value) -> Result<Value> {
+    let task = ProxyTransition::new(&action, &data)?;
+    let accepted = json!({"accepted":true,"request_id":task.request_id});
+    if task.reserve(&s.transition)? {
+        tokio::spawn(crate::trace::Trace::current().scope(async move {
+            let result = s.node.call(&action, data).await;
+            s.transition.send_modify(|current| {
+                if let Some(task) = current {
+                    task.state = if result.is_ok() { "done" } else { "failed" };
+                    task.error = result
+                        .err()
+                        .map(|e| e.to_string().chars().take(400).collect());
+                }
+            });
+        }));
+    }
+    Ok(accepted)
+}
+
 async fn call(
     State(s): State<Web>,
     Path(NodeOperation { node, action }): Path<NodeOperation>,
@@ -479,10 +580,21 @@ async fn call(
     if grant(&s, &h).await.is_none() {
         return unauthorized();
     }
-    let response = if node == "local" {
-        s.node.call(&action, data).await
-    } else {
+    let response = if node != "local" {
         s.fleet.call(&node, &action, &data).await
+    } else if matches!(action.as_str(), "proxy-apply" | "proxy-cancel")
+        && data["background"] == true
+    {
+        return json_result(queue_transition(s, action, data));
+    } else if action == "proxy" {
+        // Never pair a completed transition with a pre-switch broker snapshot.
+        let transition = s.transition.borrow().clone();
+        s.node.call(&action, data).await.map(|mut info| {
+            info["transition"] = json!(transition);
+            info
+        })
+    } else {
+        s.node.call(&action, data).await
     };
     if action == "history"
         && let Ok(v) = &response
@@ -605,6 +717,14 @@ async fn stream(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
+    let mut transition = s.transition.subscribe();
+    if transition
+        .borrow()
+        .as_ref()
+        .is_some_and(ProxyTransition::running)
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let Ok(permit) = s.streams.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -627,6 +747,7 @@ async fn stream(
             }
             tokio::select!{
                 _=g.ended()=>break,
+                _=transition.changed()=>break,
                 changed=rx.changed()=>if changed.is_err(){break}
             }
         }
@@ -643,6 +764,14 @@ async fn logs(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
+    let mut transition = s.transition.subscribe();
+    if transition
+        .borrow()
+        .as_ref()
+        .is_some_and(ProxyTransition::running)
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let Ok(permit) = s.streams.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -679,7 +808,11 @@ async fn logs(
     let output = async_stream::stream! {
         let _hold=permit;
         loop {
-            let item=tokio::select!{_=g.ended()=>break,item=reader.next()=>item};
+            let item=tokio::select!{
+                _=g.ended()=>break,
+                _=transition.changed()=>break,
+                item=reader.next()=>item
+            };
             let Some(frame)=item else{break};
             yield Ok::<_,Infallible>(Event::default().event("logs").json_data(frame.as_ref()).unwrap());
             if frame.end{break}
@@ -714,6 +847,55 @@ async fn webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_transition_is_single_flight_and_progress_contains_no_plan_or_ticket() -> Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let apply = json!({
+            "request_id": id, "key": "a".repeat(64), "engine": "traefik",
+            "acknowledged": true, "background": true,
+        });
+        let cancel = json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "ticket": uuid::Uuid::new_v4().simple().to_string(), "background": true,
+        });
+        let (tx, mut observer) = watch::channel(None);
+        assert!(ProxyTransition::new("proxy-apply", &apply)?.reserve(&tx)?);
+        assert!(observer.borrow_and_update().as_ref().unwrap().running());
+        assert!(!ProxyTransition::new("proxy-apply", &apply)?.reserve(&tx)?);
+        let mut changed = apply.clone();
+        changed["engine"] = json!("caddy");
+        assert!(
+            ProxyTransition::new("proxy-apply", &changed)?
+                .reserve(&tx)
+                .is_err()
+        );
+        assert!(
+            ProxyTransition::new("proxy-cancel", &cancel)?
+                .reserve(&tx)
+                .is_err()
+        );
+        assert!(!observer.has_changed()?);
+        assert_eq!(
+            json!(*tx.borrow()),
+            json!({
+                "request_id":id, "action":"proxy-apply", "engine":"traefik",
+                "state":"running", "error":null,
+            })
+        );
+        tx.send_modify(|current| current.as_mut().unwrap().state = "done");
+        assert!(!ProxyTransition::new("proxy-apply", &apply)?.reserve(&tx)?);
+        assert!(!tx.borrow().as_ref().unwrap().running());
+        assert!(ProxyTransition::new("proxy-cancel", &cancel)?.reserve(&tx)?);
+        assert_eq!(
+            json!(*tx.borrow()),
+            json!({
+                "request_id":cancel["request_id"], "action":"proxy-cancel",
+                "engine":null, "state":"running", "error":null,
+            })
+        );
+        Ok(())
+    }
+
     #[test]
     fn http2_authority_is_canonical_but_ambiguous_hosts_are_rejected() -> Result<()> {
         let mut h2 = axum::http::Request::builder()

@@ -30,6 +30,47 @@ export const state = {
   tab: '',
   online: true,
 };
+// Only a correlation id and display metadata survive a reload. Never save
+// the request payload, preview key, or confirmation ticket in this marker.
+const proxyDrafts = new Map();
+const proxyKey = (node) => 'arivo-proxy-transition:' + node;
+export function proxyTransition(node = state.node) {
+  let draft = proxyDrafts.get(node);
+  try {
+    draft ??= JSON.parse(sessionStorage.getItem(proxyKey(node)));
+  } catch {
+    /* A blocked or stale storage entry must not prevent startup. */
+  }
+  const age = Date.now() - draft?.started;
+  return age >= 0 &&
+    age < 600000 &&
+    typeof draft.request_id === 'string' &&
+    typeof draft.started === 'number' &&
+    ['proxy-apply', 'proxy-cancel', 'proxy-confirm'].includes(draft.action)
+    ? {
+        request_id: draft.request_id,
+        action: draft.action,
+        engine: draft.engine,
+        started: draft.started,
+      }
+    : null;
+}
+export function rememberProxyTransition(node, op) {
+  const draft = op && {
+    request_id: op.request_id,
+    action: op.action,
+    engine: op.engine,
+    started: op.started,
+  };
+  if (draft) proxyDrafts.set(node, draft);
+  else proxyDrafts.delete(node);
+  try {
+    if (draft) sessionStorage.setItem(proxyKey(node), JSON.stringify(draft));
+    else sessionStorage.removeItem(proxyKey(node));
+  } catch {
+    /* Keep tracking this tab in memory. */
+  }
+}
 export function rememberNode() {
   try {
     if (token)
@@ -62,6 +103,8 @@ export function signedIn() {
   return !!token;
 }
 export function clearSession(notify = true) {
+  rememberProxyTransition('local', null);
+  rememberProxyTransition(state.node, null);
   token = '';
   scope = '';
   state.owner = '';
@@ -89,23 +132,27 @@ async function check(res, sentWith) {
   if (res.ok) return;
   if (res.status === 401 && token && token === sentWith) clearSession();
   const data = await res.json().catch(() => ({}));
-  throw new Error(data.error || 'Ошибка запроса · ' + res.status);
+  throw Object.assign(new Error(data.error || 'Ошибка запроса · ' + res.status), {
+    status: res.status,
+    apiError: typeof data.error === 'string',
+  });
 }
-export async function request(path, data = {}, signal) {
+export async function request(path, data = {}, signal, keepalive = false) {
   const sentWith = token;
   const res = await fetch(apiPath(path), {
     method: 'POST',
     headers: { ...headers(), 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
     signal,
+    keepalive,
     credentials: 'same-origin',
   });
   await check(res, sentWith);
   return res.json();
 }
 export const panel = (name, payload = {}, signal) => request('panel/' + name, payload, signal);
-export const call = (name, payload = {}, signal, node = state.node) =>
-  request('nodes/' + encodeURIComponent(node) + '/' + name, payload, signal);
+export const call = (name, payload = {}, signal, node = state.node, keepalive = false) =>
+  request('nodes/' + encodeURIComponent(node) + '/' + name, payload, signal, keepalive);
 // getRandomValues is also available on the explicitly enabled HTTP/IP origin.
 export function requestId() {
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -120,8 +167,14 @@ export function requestId() {
     hex.slice(20),
   ].join('-');
 }
-export const mutate = (name, data = {}, node = state.node) =>
-  call(name, { ...data, request_id: requestId() }, undefined, node);
+export const mutate = (name, data = {}, node = state.node, options = {}) =>
+  call(
+    name,
+    { ...data, request_id: options.requestId ?? requestId() },
+    options.signal,
+    node,
+    options.keepalive,
+  );
 export const auth = (name, payload = {}) => request('auth/' + name, payload);
 export function stream(resource, receive, disconnected, node = state.node) {
   const abort = new AbortController();
@@ -172,4 +225,31 @@ export const go = (page, id = '', tab = '') => {
 };
 export function refresh() {
   window.dispatchEvent(new Event('refresh'));
+}
+
+// F5 can land between the old and new listeners. Only bootstrap reads may be
+// retried, and only for the same signed-in tab and local proxy transition.
+export async function startupRead(path, active = () => true) {
+  const marker = signedIn() && proxyTransition('local');
+  if (!marker || !['auth/status', 'panel/nodes', 'panel/settings'].includes(path))
+    return request(path);
+  const session = token;
+  const current = () =>
+    active() && token === session && proxyTransition('local')?.request_id === marker.request_id;
+  const until = performance.now() + 60000;
+  for (let delay = 500; ; delay = Math.min(delay * 2, 3000)) {
+    try {
+      return await request(path, {}, AbortSignal.timeout(5000));
+    } catch (error) {
+      if (
+        !current() ||
+        performance.now() >= until ||
+        (error.status && error.status < 500 && !(error.status === 404 && !error.apiError))
+      )
+        throw error;
+      window.dispatchEvent(new Event('proxy-reconnecting'));
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (!current()) throw error;
+    }
+  }
 }

@@ -24,6 +24,9 @@ pub(super) struct Config {
 impl Config {
     pub fn render(all: &Routes, certs: &Certificates, settings: &Settings) -> Result<Self> {
         let (http, https) = settings.ports;
+        // The atomic file already includes all routers and certificates. A
+        // throttle on the first event can expose Traefik's generated certificate
+        // before the file provider has installed the per-host TLS rules.
         let mut config = Self {
             startup: json!({
                 "global":{"sendAnonymousUsage":false, "checkNewVersion":false},
@@ -31,7 +34,7 @@ impl Config {
                 "entryPoints":{"control":{"address":format!("127.0.0.1:{API_PORT}")}},
                 "api":{"dashboard":false,"insecure":false},
                 "providers":{"file":{"directory":settings.dir.join("rules"),"watch":true},
-                             "providersThrottleDuration":"100ms"}
+                             "providersThrottleDuration":"0s"}
             }),
             // The File Provider rejects empty maps of named objects. With only
             // SNI passthrough left, HTTP has just the private control router.

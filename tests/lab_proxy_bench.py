@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -19,19 +20,25 @@ PAYLOAD = b"x" * 8192
 
 @contextmanager
 def measure_switch(gateway, target, outcome):
-    """Report observed outages at ~5 Hz. Never assume a zero outage."""
+    """Sample at ~5 Hz, then probe more often while the listener changes."""
     stopped = threading.Event()
     observations = []
+    rejected_certificates = []
 
     def observe():
         while not stopped.is_set():
             try:
                 body = gateway.request(SITE, "/load")[1]
                 success = body == PAYLOAD
+            except ssl.SSLCertVerificationError as error:
+                # A closed listener is expected. An untrusted or mismatched
+                # certificate during startup must not count as ordinary downtime.
+                rejected_certificates.append(error.verify_message)
+                success = False
             except (OSError, HTTPException, AssertionError):
                 success = False
             observations.append((time.monotonic(), success))
-            stopped.wait(0.2)
+            stopped.wait(0.2 if success else 0.02)
 
     with closing(LocalHTTPS(SITE, context=gateway.tls)) as previous:
         previous.request("GET", "/load")
@@ -47,13 +54,14 @@ def measure_switch(gateway, target, outcome):
             stopped.set()
             thread.join(10)
             assert not thread.is_alive()
+        assert not rejected_certificates, (target, outcome, rejected_certificates[:3])
+        gateway.request(SITE, "/load")
+        observations.append((time.monotonic(), True))
         try:
             previous.request("GET", "/load")
             kept = previous.getresponse().read() == PAYLOAD and previous.sock is sock
         except (OSError, HTTPException):
             kept = False
-    gateway.request(SITE, "/load")
-    observations.append((time.monotonic(), True))
     gaps = []
     last_good = observations[0][0]
     for when, ok in observations[1:]:

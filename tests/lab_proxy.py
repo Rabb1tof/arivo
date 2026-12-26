@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -31,6 +32,7 @@ from lab_proxy_wire import (
     Backend,
     Gateway,
     eventually,
+    wait_stream_end,
 )
 from lab_services import mutate, require_guest, root, snapshot_log
 
@@ -753,12 +755,57 @@ def verify_snapshot(panel, gateway, initial, session):
     gateway.redirects()
 
 
-def switch(panel, gateway, target, verify, outcome="confirm"):
+def domain_transition(gateway, session, action, **args):
+    """Submit exactly once. Only status reads may retry during the listener handoff."""
+    request_id = str(uuid.uuid4())
+    with gateway.panel_stream(session) as stream:
+        started = time.monotonic()
+        accepted, _ = gateway.api(PANEL, "nodes/local/" + action,
+                                  dict(**args, background=True, request_id=request_id), session)
+        elapsed = time.monotonic() - started
+        assert accepted["accepted"] is True and accepted["request_id"] == request_id
+        assert elapsed < 5, (action, "slow acceptance", elapsed)
+        print(f"ok  HTTPS {action} accepted in {elapsed:.3f}s with an active SSE subscription")
+        wait_stream_end(stream)
+
+    def completed():
+        try:
+            state = gateway.api(PANEL, "nodes/local/proxy", headers=session)[0]
+        except ssl.SSLCertVerificationError as error:
+            raise RuntimeError("The replacement gateway presented an invalid panel certificate") from error
+        transition = state.get("transition") or {}
+        assert transition.get("request_id") == request_id, "Waiting for this transition"
+        if transition["state"] == "failed":
+            raise RuntimeError(f"Background {action} failed after acceptance")
+        assert transition["state"] == "done", "Proxy transition still running"
+        return state
+
+    state = eventually(completed, 90)
+    assert state["transition"]["action"] == action
+    if action == "proxy-apply":
+        assert state["transition"]["engine"] == args["engine"]
+        assert state["pending"]["verified_request"] == request_id
+        assert state["pending"]["kind"] == "proxy" and state["pending"]["deadline"] > state["time"]
+    else:
+        assert not state["pending"] and not state["trial"]
+    # No new login or CA fetch. The completed operation must already serve the
+    # original browser session and a new stream through the same verified name.
+    gateway.api(PANEL, "nodes/local/overview", headers=session)
+    with gateway.panel_stream(session):
+        pass
+    return state
+
+
+def switch(panel, gateway, target, verify, outcome="confirm", *, session=None):
     # A previous rollback may have removed the candidate and consumed its cache.
     if not Path("/usr/local/lib/arivo", target).is_file():
         archive = Path(os.environ.get("ARIVO_PROXY_CACHE", str(Path.home()))) / (target + ".tar.gz")
         root("install", "-m", "0600", str(archive), "/var/lib/arivo-executor/")
-    plan = mutate(panel, "proxy-preview", engine=target)
+    if session:
+        plan = gateway.api(PANEL, "nodes/local/proxy-preview",
+                           dict(engine=target, request_id=str(uuid.uuid4())), session)[0]
+    else:
+        plan = mutate(panel, "proxy-preview", engine=target)
     assert not plan["blockers"] and plan["key"]
     assert {SITE, ALIAS, PANEL, PANEL_ALIAS, STACK, ":" + str(PUBLISH)} <= set(plan["routes"])
     assert plan["local_ca"] and plan["from"] != target and plan["restart"]
@@ -777,7 +824,12 @@ def switch(panel, gateway, target, verify, outcome="confirm"):
             assert check_engine(panel, "caddy", True)
         verify()
     with measure_switch(gateway, target, outcome):
-        pending = mutate(panel, "proxy-apply", **args)["pending"]
+        if session:
+            trial = domain_transition(gateway, session, "proxy-apply", **args)
+            assert trial["engine"] == plan["from"] and trial["trial"] == target and trial["running"]
+            pending = trial["pending"]
+        else:
+            pending = mutate(panel, "proxy-apply", **args)["pending"]
         ticket = pending["ticket"]
         state = panel.node("proxy")
         assert state["engine"] == plan["from"] and state["trial"] == target
@@ -810,9 +862,35 @@ def switch(panel, gateway, target, verify, outcome="confirm"):
             # the service manager has had time to run the independent recovery.
             time.sleep(max(0, pending["deadline"] - time.time()))
             eventually(lambda: check_engine(panel, "caddy", True), 60)
+        elif outcome == "domain-cancel":
+            restored = domain_transition(gateway, session, "proxy-cancel", ticket=ticket)
+            assert restored["engine"] == plan["from"] and restored["running"]
+        elif session:
+            assert outcome == "confirm"
+            if target == "traefik":
+                # Another owner tab still holds the pre-switch preview. The
+                # failure must not invalidate the original verified trial.
+                stale = str(uuid.uuid4())
+                reply, _ = gateway.api(PANEL, "nodes/local/proxy-apply",
+                                       dict(**args, background=True, request_id=stale), session)
+                assert reply == {"accepted": True, "request_id": stale}
+
+                def stale_refused():
+                    info = gateway.api(PANEL, "nodes/local/proxy", headers=session)[0]
+                    assert info["transition"]["request_id"] == stale
+                    assert info["transition"]["state"] == "failed"
+                    assert info["pending"] == pending
+                    return True
+
+                eventually(stale_refused)
+                print("ok  stale_tab_cannot_replace_the_verified_pending_request")
+            gateway.api(PANEL, "nodes/local/proxy-confirm",
+                        dict(ticket=ticket, request_id=str(uuid.uuid4())), session)
+            final = gateway.api(PANEL, "nodes/local/proxy", headers=session)[0]
+            assert final["engine"] == target and final["running"] and not final["pending"]
         else:
             mutate(panel, "proxy-" + outcome, ticket=ticket)
-    actual = target if outcome == "confirm" else "caddy"
+    actual = target if outcome == "confirm" else plan["from"]
     eventually(lambda: check_engine(panel, actual, True), 25)
     if outcome == "cancel":
         assert root("sha256sum", previous_file) == previous_hash
@@ -823,6 +901,8 @@ def switch(panel, gateway, target, verify, outcome="confirm"):
     assert result["kind"] == "proxy" and result["confirmed"] == (outcome == "confirm")
     mutate(panel, "proxy-confirm", ticket=ticket, expected=400)
     verify()
+    if session:
+        print(f"ok  https_panel_{plan['from']}_to_{target}_background_{outcome}_same_session_ca_and_sse")
 
 
 def reinstall(installer, panel, credentials, mode):
@@ -854,7 +934,7 @@ def managed(panel, credentials, project, options):
     rotate(panel, credentials, stack, gateway)
     root("systemctl", "restart", "arivo-broker.socket")
     assert check_engine(panel, mode, True) == proxy
-    session = gateway.login(PANEL, credentials)
+    session = gateway.login(PANEL, credentials, scoped=mode == "caddy")
     if mode == "traefik" and os.environ.get("ARIVO_PROXY_REALITY_DIR"):
         from lab_proxy_reality import exercise_reality
 
@@ -880,7 +960,7 @@ def managed(panel, credentials, project, options):
         switch(panel, gateway, "traefik", verify, "cancel")
         if os.environ.get("ARIVO_PROXY_TIMEOUT") == "yes":
             switch(panel, gateway, "traefik", verify, "timeout")
-        switch(panel, gateway, "traefik", verify)
+        switch(panel, gateway, "traefik", verify, session=session)
         https_load("traefik")
 
     tcp_cases(panel, gateway, stack, unit, backend, rule, cycle)
@@ -889,7 +969,11 @@ def managed(panel, credentials, project, options):
     paused(panel, rule)
     eventually(backend.excluded)
     if cycle:
-        switch(panel, gateway, "caddy", verify)
+        # Cancel through the live Caddy trial itself, then explicitly confirm
+        # a fresh transition. Keep the older stopped-candidate case above.
+        switch(panel, gateway, "caddy", verify, "domain-cancel", session=session)
+        paused(panel, rule)
+        switch(panel, gateway, "caddy", verify, session=session)
         paused(panel, rule)
         mutate(panel, "route-save", **update, expected=400)
         switch(panel, gateway, "traefik", verify)

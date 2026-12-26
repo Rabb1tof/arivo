@@ -1,6 +1,7 @@
 import {
   $,
   html,
+  paint,
   button,
   card,
   heading,
@@ -22,7 +23,16 @@ import {
   toggle,
   primary,
 } from './components.js';
-import { state, call, mutate, refresh, go } from './client.js';
+import {
+  state,
+  call,
+  mutate,
+  refresh,
+  go,
+  requestId,
+  proxyTransition,
+  rememberProxyTransition,
+} from './client.js';
 import { nodeName } from './targets.js';
 import { parseNames } from './catalog.js';
 import { reviewPorts } from './firewall.js';
@@ -99,7 +109,7 @@ function pending(ctx) {
       ctx.control
         ? html`<div class="actions">
             ${button('undo-switch', 'Вернуть прежний режим')}
-            ${primary('keep-switch', 'Всё работает, сохранить', 'check')}
+            ${canConfirm(ctx.info) ? primary('keep-switch', 'Всё работает, сохранить', 'check') : ''}
           </div>`
         : ''
     }
@@ -125,7 +135,10 @@ function routes(ctx) {
         info.local_ca
           ? html`<div class="proxy-ca">
               ${button('download-proxy-ca', 'Скачать сертификат .test', { symbol: 'download' })}
-              <small>Перед добавлением в доверенные центры сверьте отпечаток с сервером.</small>
+              <div class="row">
+                <small>Отпечаток сертификата</small
+                >${help('Перед добавлением в доверенные центры сверьте отпечаток с сервером.', 'Как проверить сертификат')}
+              </div>
               <code id="ca-digest" class="break"></code>
             </div>`
           : ''
@@ -142,21 +155,44 @@ export async function proxy(signal) {
         button('go', 'Обновления', { id: 'updates' }),
       ),
     };
-  const info = await serverProxy(signal);
-  if (signal.aborted) throw blocked();
-  if (!info || info.managed === false)
-    return { view: empty('Для работы с прокси нужен установленный исполнитель Arivo.') };
-  const mode = info.trial || info.engine;
-  const control = permission(server);
-  const ctx = (session = {
+  const ctx = {
     node,
-    info,
-    control,
-    write: control && !info.pending,
     signal,
+    control: permission(server),
     title: nodeName(server),
-  });
-  let timer;
+    local: node === 'local',
+  };
+  return {
+    view: html`<div class="col proxy-screen"></div>`,
+    mount() {
+      session = ctx;
+      ctx.root = $('.proxy-screen');
+      document.addEventListener(
+        'visibilitychange',
+        () => {
+          if (
+            !document.hidden &&
+            ctx.info?.pending?.kind === 'proxy' &&
+            !ctx.job &&
+            session === ctx
+          )
+            void inspect(ctx, start(ctx, {}));
+        },
+        { signal },
+      );
+      const marker = proxyTransition(node);
+      const job = start(ctx, marker ? { ...marker, restored: true } : {});
+      void inspect(ctx, job);
+    },
+    dispose() {
+      stop(ctx);
+      if (session === ctx) session = null;
+    },
+  };
+}
+function dashboard(ctx) {
+  const { info, control } = ctx;
+  const mode = info.trial || info.engine;
   const engine = engines[mode];
   const text = info.running
     ? 'Работает'
@@ -165,57 +201,53 @@ export async function proxy(signal) {
       : info.warning
         ? 'Требует внимания'
         : 'Запустится при первой публикации';
-  return {
-    view: html`<div class="col proxy-screen">
-      ${pending(ctx)}
-      <section class="card pad col gateway-main">
-        <div class="spread wrap">
-          <div class="row">
-            <span class="gateway-symbol">${icon(engine[2], 24)}</span>
-            <div class="col tight">
-              <small class="break">${ctx.title}</small>
-              <h2>${engine[0]} ${info.version ? html`<small>v${info.version}</small>` : ''}</h2>
-            </div>
-          </div>
-          <div class="row">
-            <span class="status ${info.running ? '' : 'off'}"><i class="dot"></i>${text}</span
-            >${button('reload-proxy', 'Проверить', { symbol: 'rotate' })}
+  return html`${pending(ctx)}
+    <section class="card pad col gateway-main">
+      <div class="spread wrap">
+        <div class="row">
+          <span class="gateway-symbol">${icon(engine[2], 24)}</span>
+          <div class="col tight">
+            <small class="break">${ctx.title}</small>
+            <h2>${engine[0]} ${info.version ? html`<small>v${info.version}</small>` : ''}</h2>
           </div>
         </div>
-        ${info.warning ? html`<div class="error">${info.warning}</div>` : ''}
-        ${
-          info.pinned_version && info.version && info.pinned_version !== info.version
-            ? html`<div class="proxy-callout">
-                <span
-                  >На сервере установлена другая версия. Для новых установок Arivo использует
-                  ${engine[0]} v${info.pinned_version}. Обновление панели не заменяет прокси.</span
-                >
-              </div>`
-            : ''
-        }
-        ${!control ? html`<small>Режим наблюдения. Изменять прокси может только владелец с правом управления сервером.</small>` : ''}
-        ${
-          info.conflicts.length
-            ? html`<div class="proxy-callout">
-                <div>
+        <div class="row">
+          <span class="status ${info.running ? '' : 'off'}"><i class="dot"></i>${text}</span
+          >${button('reload-proxy', 'Проверить', { symbol: 'rotate' })}
+        </div>
+      </div>
+      ${info.warning ? html`<div class="error">${info.warning}</div>` : ''}
+      ${
+        info.pinned_version && info.version && info.pinned_version !== info.version
+          ? html`<div class="proxy-callout">
+              <span>Для новых установок · ${engine[0]} v${info.pinned_version}</span>
+              ${help('На сервере установлена другая версия. Обновление панели не заменяет действующий прокси.', 'Версия прокси')}
+            </div>`
+          : ''
+      }
+      ${!control ? html`<small>Режим наблюдения. Изменять прокси может только владелец с правом управления сервером.</small>` : ''}
+      ${
+        info.conflicts.length
+          ? html`<div class="proxy-callout">
+              <div>
+                <div class="row">
                   <b>Порты обслуживает другая программа</b>
-                  <p>${info.conflicts.join(' · ')}</p>
-                  <small
-                    >Сохраните действующий прокси. В разделе «Домены» откройте настройки маршрута и
-                    направьте трафик на указанный адрес с исходным Host.</small
-                  >
+                  ${help('Сохраните действующий прокси. В разделе «Домены» откройте настройки маршрута и направьте трафик на указанный адрес с исходным Host.', 'Как использовать внешний прокси')}
                 </div>
-              </div>`
-            : ''
-        }
-      </section>
-      <div class="gateway-split">
-        ${card(
-          'Как принимать запросы',
-          html`<div class="proxy-options">
-            ${Object.entries(engines).map(
-              ([id, [label, hint, symbol]]) =>
-                html`<button
+                <p>${info.conflicts.join(' · ')}</p>
+              </div>
+            </div>`
+          : ''
+      }
+    </section>
+    <div class="gateway-split">
+      ${card(
+        'Как принимать запросы',
+        html`<div class="proxy-options">
+          ${Object.entries(engines).map(
+            ([id, [label, hint, symbol]]) =>
+              html`<div class="row proxy-option">
+                <button
                   type="button"
                   class="engine-option"
                   data-action="choose-proxy"
@@ -223,52 +255,262 @@ export async function proxy(signal) {
                   aria-pressed="${mode === id}"
                   ${mode === id || !ctx.write ? 'disabled' : ''}
                 >
-                  ${icon(symbol, 20)}<span class="grow"><b>${label}</b><small>${hint}</small></span
-                  ><i>${mode === id ? icon('check', 16) : ''}</i>
-                </button>`,
-            )}
-          </div>`,
-          '',
-          'Нажмите на режим, чтобы увидеть план перехода. После подтверждения веб-домены будут обслуживаться выбранным прокси. Traefik проверяет домен по TCP 443 и сам запрашивает сертификат, когда DNS указывает на этот сервер. В режиме без прокси прямые порты приложений не шифруются и не фильтруются.',
-        )}
-        <div class="col">
-          ${routes(ctx)}
-          ${
-            info.outcome?.time
-              ? card(
-                  'Последнее изменение сети',
-                  html`<p class="break">${info.outcome.summary}</p>
-                    <small>${stamp(info.outcome.time)}</small>`,
-                )
-              : ''
-          }
-        </div>
+                  ${icon(symbol, 20)}<span class="grow"><b>${label}</b></span
+                  ><i>${mode === id ? icon('check', 16) : ''}</i></button
+                >${help(hint, 'Подсказка · ' + label)}
+              </div>`,
+          )}
+        </div>`,
+        '',
+        'Нажмите на режим, чтобы увидеть план перехода. После подтверждения веб-домены будут обслуживаться выбранным прокси. Traefik проверяет домен по TCP 443 и сам запрашивает сертификат, когда DNS указывает на этот сервер. В режиме без прокси прямые порты приложений не шифруются и не фильтруются.',
+      )}
+      <div class="col">
+        ${routes(ctx)}
+        ${
+          info.outcome?.time
+            ? card(
+                'Последнее изменение сети',
+                html`<p class="break">${info.outcome.summary}</p>
+                  <small>${stamp(info.outcome.time)}</small>`,
+              )
+            : ''
+        }
       </div>
-    </div>`,
-    mount() {
-      const el = $('#proxy-deadline');
-      if (!el) return;
-      const start = Date.now();
-      const tick = () => {
-        const seconds = Math.max(
-          0,
-          info.pending.deadline - info.time - Math.floor((Date.now() - start) / 1000),
-        );
-        el.textContent = seconds
-          ? 'До возврата · ' + seconds + ' с'
-          : 'Истекло время подтверждения';
-        const keep = $('[data-action=keep-switch]');
-        if (keep) keep.disabled = !seconds;
-        if (!seconds) clearInterval(timer);
-      };
-      timer = setInterval(tick, 1000);
-      tick();
-    },
-    dispose() {
-      clearInterval(timer);
-      if (session === ctx) session = null;
-    },
+    </div>`;
+}
+function canConfirm(info) {
+  const t = info.transition;
+  return (
+    info.pending?.kind === 'proxy' &&
+    !!info.trial &&
+    !info.warning &&
+    t?.state !== 'running' &&
+    !(
+      t?.state === 'failed' &&
+      t.action === 'proxy-apply' &&
+      t.engine === info.trial &&
+      (!info.pending.verified_request || info.pending.verified_request === t.request_id)
+    )
+  );
+}
+function active(ctx, job) {
+  return session === ctx && state.node === ctx.node && !ctx.signal.aborted && ctx.job === job;
+}
+function stop(ctx) {
+  clearTimeout(ctx.poll);
+  clearInterval(ctx.tick);
+  ctx.job = null;
+}
+function notice(job, phase, message = '') {
+  const error = phase === 'failed' || phase === 'timeout';
+  const title =
+    phase === 'reconnecting'
+      ? 'Восстанавливаем связь с панелью…'
+      : phase === 'rollback'
+        ? 'Проверяем автоматический возврат…'
+        : phase === 'timeout'
+          ? 'Сервер пока не подтвердил результат'
+          : phase === 'failed'
+            ? 'Не удалось завершить операцию'
+            : job.action === 'proxy-cancel'
+              ? 'Возвращаем прежний режим…'
+              : job.action === 'proxy-confirm'
+                ? 'Проверяем и сохраняем…'
+                : job.action === 'proxy-apply'
+                  ? 'Проверяем и переключаем прокси…'
+                  : 'Проверяем состояние прокси…';
+  return html`<section
+    class="card pad col proxy-transition"
+    data-state="${phase}"
+    data-action-name="${job.action || ''}"
+    role="${error ? 'alert' : 'status'}"
+  >
+    <div class="row">
+      ${error ? icon('alerts') : html`<i class="task-ring" aria-hidden="true"></i>`}
+      <h2>${title}</h2>
+      ${error || !job.action ? '' : help('Переход выполняется на сервере. Панель проверяет состояние и не отправляет команду повторно.', 'Как проходит переключение')}
+    </div>
+    ${job.engine ? html`<strong>${job.title} · ${engineName(job.engine)}</strong>` : ''}
+    ${message ? html`<p class="break">${message}</p>` : ''}
+    ${phase === 'timeout' ? html`<div>${button('reload-proxy', 'Проверить ещё раз', { symbol: 'rotate' })}</div>` : ''}
+  </section>`;
+}
+function progress(ctx, job, phase) {
+  if (job.phase === phase) return;
+  job.phase = phase;
+  paint(ctx.root, notice(job, phase));
+}
+function start(ctx, draft) {
+  stop(ctx);
+  ctx.write = false;
+  const job = (ctx.job = {
+    started: Date.now(),
+    ...draft,
+    title: ctx.title,
+    attempt: 0,
+    since: performance.now(),
+  });
+  const pending = ctx.root.querySelector('.proxy-pending');
+  if (pending && job.action === 'proxy-confirm') {
+    pending.querySelectorAll('button').forEach((button) => (button.disabled = true));
+    pending.querySelector('#proxy-deadline').textContent = 'Проверяем и сохраняем…';
+  } else progress(ctx, job, job.expired ? 'rollback' : job.action ? 'running' : 'loading');
+  return job;
+}
+function show(ctx, job, info, error = '') {
+  stop(ctx);
+  const trial = info?.pending?.kind === 'proxy';
+  if (ctx.local && (!trial || error || job.action !== 'proxy-apply'))
+    rememberProxyTransition(ctx.node, null);
+  if (!info || info.managed === false) {
+    paint(
+      ctx.root,
+      empty(
+        error || 'Для работы с прокси нужен установленный исполнитель Arivo.',
+        error ? button('reload-proxy', 'Проверить ещё раз') : '',
+      ),
+    );
+    return;
+  }
+  ctx.info = {
+    ...info,
+    sites: info.sites || [],
+    routes: info.routes || [],
+    conflicts: info.conflicts || [],
   };
+  ctx.write = ctx.control && !info.pending;
+  paint(ctx.root, html`${error ? notice(job, 'failed', error) : ''}${dashboard(ctx)}`);
+  if (!trial) return;
+  // Use the server's clock even when the browser's clock differs. Recompute
+  // from elapsed time so a suspended tab cannot extend the confirmation.
+  const until = performance.now() + (info.pending.deadline - info.time) * 1000;
+  const deadline = $('#proxy-deadline');
+  const tick = () => {
+    const seconds = Math.max(0, Math.ceil((until - performance.now()) / 1000));
+    if (seconds) deadline.textContent = 'До возврата · ' + seconds + ' с';
+    else {
+      const rollback = start(ctx, {
+        action: 'proxy-cancel',
+        engine: info.engine,
+        expired: info.pending.ticket,
+      });
+      void inspect(ctx, rollback);
+    }
+  };
+  ctx.tick = setInterval(tick, 1000);
+  tick();
+}
+async function probe(ctx) {
+  const timeout = AbortSignal.timeout(ctx.local ? 5000 : 15000);
+  const info = await serverProxy(
+    AbortSignal.any ? AbortSignal.any([ctx.signal, timeout]) : timeout,
+    ctx.node,
+  );
+  // An intermediate listener may answer with a success status and no useful
+  // state. Do not lose the tab's operation id or stop polling on that response.
+  if (info?.managed === false) return info;
+  if (
+    !Object.hasOwn(engines, info?.engine) ||
+    (info.trial && !Object.hasOwn(engines, info.trial)) ||
+    (info.pending?.kind === 'proxy' &&
+      (!info.pending.ticket ||
+        !Number.isFinite(info.time) ||
+        !Number.isFinite(info.pending.deadline))) ||
+    (info.transition && !['running', 'failed', 'done'].includes(info.transition.state)) ||
+    ['sites', 'routes', 'conflicts'].some(
+      (key) => info[key] != null && !Array.isArray(info[key]),
+    ) ||
+    info.sites?.some((site) => typeof site?.host !== 'string')
+  )
+    throw Error('Прокси пока не вернул состояние');
+  return info;
+}
+// A temporary 404/502 from the front proxy is not an API refusal.
+function rejected(e) {
+  return e.apiError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+}
+function retry(ctx, job, phase) {
+  if (
+    job.attempt >= 60 ||
+    performance.now() - job.since >= (job.expired ? 60000 : job.action ? 240000 : 20000)
+  ) {
+    stop(ctx);
+    if (ctx.local) rememberProxyTransition(ctx.node, null);
+    paint(
+      ctx.root,
+      notice(
+        job,
+        'timeout',
+        'Не удалось получить состояние прокси. Повторите проверку, когда связь восстановится.',
+      ),
+    );
+    return;
+  }
+  progress(ctx, job, phase);
+  const delay = Math.min(5000, 600 * 1.5 ** job.attempt++);
+  ctx.poll = setTimeout(() => inspect(ctx, job), delay);
+}
+// Only this read is retried. A server may finish a switch after its HTTP
+// response was lost, or after the tab initiating it has been reloaded.
+async function inspect(ctx, job) {
+  if (!active(ctx, job)) return;
+  let info;
+  try {
+    info = await probe(ctx);
+  } catch (e) {
+    if (!active(ctx, job)) return;
+    if (rejected(e)) return show(ctx, job, null, e.message);
+    return retry(ctx, job, 'reconnecting');
+  }
+  if (!active(ctx, job)) return;
+  if (!info || info.managed === false) return show(ctx, job, info);
+  const t = info.transition;
+  const trial = info.pending?.kind === 'proxy';
+  if (trial && info.pending.deadline <= info.time) {
+    if (!job.expired) {
+      job.since = performance.now();
+      job.attempt = 0;
+      job.expired = info.pending.ticket;
+    }
+    return retry(ctx, job, 'rollback');
+  }
+  if (t?.state === 'running') {
+    if (!job.action || (job.restored && t.request_id !== job.request_id)) {
+      Object.assign(job, { action: t.action, request_id: t.request_id, engine: t.engine });
+      if (ctx.local) rememberProxyTransition(ctx.node, job);
+    }
+    return retry(ctx, job, job.expired ? 'rollback' : 'running');
+  }
+  const matches = t && t.request_id === job.request_id && t.action === job.action;
+  if (job.error || (matches && t.state === 'failed'))
+    return show(ctx, job, info, job.error || t.error || 'Сервер отклонил изменение прокси.');
+  if (job.sending && !matches) return retry(ctx, job, 'running');
+  // The transition and the proxy inventory can be sampled on opposite
+  // sides of a commit. Confirm that snapshot once before leaving progress.
+  if (matches && t.state === 'done' && trial !== (job.action === 'proxy-apply') && !job.rechecked) {
+    job.rechecked = true;
+    return retry(ctx, job, 'running');
+  }
+  if (!job.expired && job.action && !job.sync && !matches) {
+    // On F5 the first read can overtake the keepalive POST. Ignore the
+    // previous transition (including its error) while awaiting our own id.
+    const settled =
+      job.action === 'proxy-apply'
+        ? trial &&
+          info.trial === job.engine &&
+          (!t || info.pending.verified_request === job.request_id)
+        : !trial;
+    if (!settled) {
+      if (performance.now() - job.since < 15000) return retry(ctx, job, 'reconnecting');
+      return show(
+        ctx,
+        job,
+        info,
+        'Сервер не подтвердил получение команды. Проверьте текущий режим.',
+      );
+    }
+  }
+  show(ctx, job, info);
 }
 on('reload-proxy', refresh);
 on('gateway-routes', () => go('domains', 'routes'));
@@ -286,8 +528,10 @@ on('download-proxy-ca', async () => {
 });
 on('choose-proxy', async (engine) => {
   const ctx = writable();
-  const plan = await mutate('proxy-preview', { engine }, ctx.node);
-  if (current() !== ctx) return;
+  const plan = await mutate('proxy-preview', { engine }, ctx.node, {
+    signal: AbortSignal.timeout(25000),
+  });
+  if (current() !== ctx || !ctx.write) return;
   ctx.plan = plan;
   dialog(
     'Смена режима',
@@ -345,48 +589,95 @@ on('choose-proxy', async (engine) => {
 onForm('switch-proxy', async (data, f) => {
   const ctx = writable();
   const plan = ctx.plan;
-  if (!data.ack || !plan || plan.blockers.length) return;
-  const btn = f.querySelector('button[type=submit]');
-  btn.disabled = true;
-  btn.textContent = 'Проверяем и переключаем…';
-  try {
-    await mutate(
-      'proxy-apply',
-      { engine: plan.engine, key: plan.key, acknowledged: true },
-      ctx.node,
-    );
-    if (!ctx.signal.aborted) {
-      close();
-      refresh();
-    }
-  } catch (e) {
-    if (e instanceof TypeError) {
-      toast('Связь прервана. Откройте настройки прокси после восстановления соединения.');
-      if (!ctx.signal.aborted) refresh();
-    } else throw e;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Переключить';
-  }
+  if (!f.isConnected || !data.ack || !plan || plan.blockers.length) return;
+  ctx.plan = null;
+  close();
+  await change(
+    ctx,
+    'proxy-apply',
+    { engine: plan.engine, key: plan.key, acknowledged: true },
+    plan.engine,
+  );
 });
-for (const [action, commit] of [
-  ['keep-switch', true],
-  ['undo-switch', false],
+for (const [button, action] of [
+  ['keep-switch', 'proxy-confirm'],
+  ['undo-switch', 'proxy-cancel'],
 ]) {
-  on(action, async () => {
+  on(button, async () => {
     const ctx = current();
-    if (!ctx.control || ctx.info.pending?.kind !== 'proxy') return;
-    const ticket = ctx.info.pending.ticket;
-    const fresh = await serverProxy(ctx.signal, ctx.node);
-    if (fresh.pending?.ticket !== ticket) {
-      refresh();
-      throw Error('Состояние уже изменилось');
-    }
-    const r = await mutate(commit ? 'proxy-confirm' : 'proxy-cancel', { ticket }, ctx.node);
-    if (ctx.signal.aborted) return;
-    toast(r.summary);
-    refresh();
+    if (ctx.job || !ctx.control || ctx.info.pending?.kind !== 'proxy') return;
+    await change(
+      ctx,
+      action,
+      { ticket: ctx.info.pending.ticket },
+      action === 'proxy-confirm' ? ctx.info.trial : ctx.info.engine,
+    );
   });
+}
+
+async function change(ctx, action, data, engine) {
+  const job = start(ctx, { action, engine, request_id: requestId() });
+  const background = ctx.local && action !== 'proxy-confirm';
+  if (action === 'proxy-confirm') {
+    let fresh;
+    try {
+      fresh = await probe(ctx);
+    } catch {
+      if (active(ctx, job)) {
+        job.error = 'Связь не проверена. Сохранение не отправлено.';
+        progress(ctx, job, 'reconnecting');
+        await inspect(ctx, job);
+      }
+      return;
+    }
+    if (!active(ctx, job)) return;
+    if (
+      fresh?.transition?.state === 'running' ||
+      fresh?.pending?.ticket !== data.ticket ||
+      fresh.trial !== engine ||
+      !canConfirm(fresh) ||
+      fresh.pending.deadline <= fresh.time
+    ) {
+      await inspect(ctx, start(ctx, {}));
+      return;
+    }
+  }
+  if (ctx.local) rememberProxyTransition(ctx.node, job);
+  // The old proxy can hold the initiating response while draining. The
+  // status read must be able to finish even if that response never arrives.
+  if (background) {
+    job.sending = true;
+    ctx.poll = setTimeout(() => {
+      job.polling = true;
+      void inspect(ctx, job);
+    }, 900);
+  }
+  try {
+    const result = await mutate(
+      action,
+      background ? { ...data, background: true } : data,
+      ctx.node,
+      {
+        requestId: job.request_id,
+        keepalive: background,
+        signal: AbortSignal.timeout(background ? 6000 : ctx.local ? 45000 : 120000),
+      },
+    );
+    if (!active(ctx, job)) return;
+    job.sync = !result.accepted;
+    if (result.accepted && result.request_id !== job.request_id)
+      job.error = 'Сервер подтвердил другую операцию. Проверьте текущий режим.';
+    if (result.summary) toast(result.summary);
+  } catch (e) {
+    if (!active(ctx, job)) return;
+    if (rejected(e)) job.error = e.message;
+    else progress(ctx, job, 'reconnecting');
+  }
+  job.sending = false;
+  if (!job.polling) {
+    clearTimeout(ctx.poll);
+    await inspect(ctx, job);
+  }
 }
 
 let routesSession;
@@ -409,7 +700,7 @@ export function routeCards(info, projects, free, signal) {
     );
   if (info.engine === 'none') return disabledProxy();
   const server = state.nodes.find((n) => n.id === state.node);
-  const canEdit = permission(server) && !info.pending;
+  const canEdit = permission(server) && !info.pending && info.transition?.state !== 'running';
   routesSession = { info, node: state.node, projects, signal, free, canEdit };
   return html`<div class="col route-cards">
     ${heading(

@@ -173,13 +173,17 @@ fn accepted(expected: &Value, actual: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<()> {
-    let client = reqwest::Client::builder()
+fn admin_client(socket: &Path) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .no_proxy()
         .unix_socket(socket.to_path_buf())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
-        .build()?;
+        .build()?)
+}
+
+async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<()> {
+    let client = admin_client(socket)?;
     let deadline = Instant::now() + timeout;
     loop {
         let result = async {
@@ -206,10 +210,7 @@ async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<(
     }
 }
 
-pub(crate) async fn verify(all: &Routes) -> Result<()> {
-    if !active(all)? {
-        return Ok(());
-    }
+fn managed_socket() -> Result<&'static Path> {
     let socket = Path::new("/run/arivo-caddy/admin.sock");
     let meta = fs::symlink_metadata(socket).context("Нет административного сокета Caddy")?;
     let parent = fs::symlink_metadata(socket.parent().unwrap())?;
@@ -222,9 +223,92 @@ pub(crate) async fn verify(all: &Routes) -> Result<()> {
             && meta.uid() == parent.uid(),
         "Не удалось подтвердить принадлежность сокета Caddy"
     );
+    Ok(socket)
+}
+
+pub(crate) async fn verify(all: &Routes) -> Result<()> {
+    if !active(all)? {
+        return Ok(());
+    }
+    let socket = managed_socket()?;
     let temp = tempfile::tempdir()?;
     let expected = adapt(routes::PROXY, temp.path(), all).await?;
     confirm(socket, &expected, Duration::from_secs(3)).await
+}
+
+const GRACE: &str = "http://localhost/config/apps/http/grace_period";
+
+// Caddy 2.11.9 also bounds outstanding requests from previous configurations
+// by the current grace period on exit. persist_config off keeps the change
+// in memory. An interrupted handover may leave the old process running.
+async fn set_grace(socket: &Path, marker: &Path, undo: bool) -> Result<()> {
+    use reqwest::header::{ETAG, IF_MATCH};
+    let client = admin_client(socket)?;
+    // Refuse to save a temporary limit into an unexpected autosave config.
+    let persist: Value = client
+        .get("http://localhost/config/admin/config/persist")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if persist != false {
+        return Ok(());
+    }
+    let response = client.get(GRACE).send().await?.error_for_status()?;
+    let tag = response
+        .headers()
+        .get(ETAG)
+        .context("Caddy не вернул ETag")?
+        .clone();
+    let current: Value = response.json().await?;
+    let change = if undo {
+        if current != "5s" || !marker.is_file() {
+            return Ok(());
+        }
+        client.delete(GRACE)
+    } else {
+        if !current.is_null() {
+            return Ok(());
+        }
+        write_atomic(marker, "5s", 0o600)?;
+        client.post(GRACE).json("5s")
+    };
+    let response = change.header(IF_MATCH, tag).send().await?;
+    if response.status() == reqwest::StatusCode::PRECONDITION_FAILED && !undo {
+        // The value belongs to a concurrent writer. Do not undo it later.
+        fs::remove_file(marker)?;
+    }
+    response.error_for_status()?;
+    let active: Value = client
+        .get(GRACE)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        if undo {
+            active.is_null()
+        } else {
+            active == "5s"
+        },
+        "Caddy не подтвердил время ожидания"
+    );
+    Ok(())
+}
+
+pub(crate) async fn handover_grace(folder: &Path, undo: bool) {
+    let marker = folder.join("caddy-grace");
+    if undo && !marker.is_file() {
+        return;
+    }
+    // Older builds or a trial already offline must still be stoppable.
+    if let Ok(socket) = managed_socket()
+        && let Err(error) = set_grace(socket, &marker, undo).await
+    {
+        eprintln!("Не удалось изменить время ожидания Caddy при переключении: {error}");
+    }
 }
 
 pub(crate) async fn candidate(root: &Path, all: &Routes) -> Result<()> {

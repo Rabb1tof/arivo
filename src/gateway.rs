@@ -90,7 +90,7 @@ async fn version(selected: Engine) -> Option<String> {
             .gid(65534)
             .uid(65534)
             .arg("version"),
-        5,
+        2,
         4096,
     )
     .await
@@ -108,7 +108,7 @@ async fn version(selected: Engine) -> Option<String> {
 
 pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
     if !active(all) {
-        return stop(mode).await;
+        return stop(mode, None).await;
     }
     ensure!(mode != Engine::None, "Сервер работает без прокси");
     ensure!(
@@ -125,10 +125,14 @@ pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
         Engine::None => unreachable!(),
     }
 }
-async fn stop(mode: Engine) -> Result<()> {
+async fn stop(mode: Engine, handover: Option<&Path>) -> Result<()> {
     match mode {
         Engine::Traefik => traefik::stop().await?,
         Engine::Caddy if routes::owned_unit() => {
+            if let Some(folder) = handover {
+                ensure!(routes::exact_caddy_unit(), "Изменился владелец Caddy");
+                crate::caddy_probe::handover_grace(folder, false).await;
+            }
             output(
                 program("/usr/bin/systemctl").args(["disable", "--now", CADDY]),
                 30,
@@ -331,7 +335,7 @@ pub async fn restore(root: &Path, folder: &Path) -> Result<()> {
         let target = selected(&fs::read_to_string(desired)?)?;
         // A stopped trial may still be enabled for the next boot.
         if target != previous && (was_running || running(target)) {
-            stop(target).await?;
+            stop(target, Some(folder)).await?;
         }
     }
     // disable --now can be interrupted between disabling boot activation and
@@ -339,7 +343,8 @@ pub async fn restore(root: &Path, folder: &Path) -> Result<()> {
     if was_running {
         match previous {
             Engine::Caddy => {
-                ensure!(routes::owned_unit(), "Изменился владелец Caddy");
+                ensure!(routes::exact_caddy_unit(), "Изменился владелец Caddy");
+                crate::caddy_probe::handover_grace(folder, true).await;
                 output(
                     program("/usr/bin/systemctl").args(["enable", "--now", CADDY]),
                     40,
@@ -590,14 +595,27 @@ async fn switch(root: &Path, all: &Table, from: Engine, to: Engine, data: &Value
             .context("Исходные сайты не прошли проверку. Переход отменён")?;
     }
     let summary = format!("Прокси · {} → {}", from.as_str(), to.as_str());
-    let pending = netchange::begin(root, "proxy", &summary).await?;
+    let mut pending = netchange::begin(root, "proxy", &summary).await?;
     write_atomic(&root.join("pending-network/desired"), to.as_str(), 0o600)?;
     let start = Instant::now();
     if active(all) {
-        stop(from).await?;
+        stop(from, Some(&root.join(netchange::STATE))).await?;
         apply(root, to, all).await?;
         verify(root, to, all, true).await?;
         netchange::check_deadline(root)?;
+    }
+    // A later request from a stale tab can fail for the same engine. Tie the
+    // successful checks to the trial under the deployment lock, not to the
+    // last request seen by the web process. Keep the original deadline.
+    if let Some(id) = data["request_id"].as_str()
+        && uuid::Uuid::try_parse(id).is_ok()
+    {
+        pending["verified_request"] = json!(id);
+        write_atomic(
+            &root.join(netchange::STATE).join("state.json"),
+            serde_json::to_vec(&pending)?,
+            0o600,
+        )?;
     }
     Ok(
         json!({"pending":pending,"engine":to,"summary":summary,"activation_ms":start.elapsed().as_millis() as u64}),
