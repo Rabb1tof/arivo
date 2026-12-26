@@ -748,6 +748,14 @@ impl Node {
     pub async fn project_call(&self, op: &str, data: Value) -> Result<Value> {
         if op == "projects" {
             let mut list = self.deployments().await?;
+            // The updater holds the executor lock during the first discovery.
+            // An uninitialized inventory does not mean every service stopped.
+            if !list.is_empty()
+                && self.broker.enabled()
+                && self.metrics.inventory_version.load(Ordering::Acquire) == 0
+            {
+                self.refresh_services().await?;
+            }
             let services = self.services.all.read().await;
             for item in &mut list {
                 item.runtime.running = item.targets_running(&services);

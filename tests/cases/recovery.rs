@@ -36,6 +36,64 @@ async fn respond(mut client: tokio::net::UnixStream, data: Value) -> Result<()> 
 }
 
 #[tokio::test]
+async fn first_project_list_uses_live_targets_before_background_discovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let socket = dir.path().join("broker.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let mut live = deployment()?;
+    live.runtime.running = false;
+    let mut stopped = deployment()?;
+    stopped.config.instance = "stopped".into();
+    stopped.runtime.targets = vec!["docker:stopped".into()];
+    db.save("instance:api:prod", &live).await?;
+    db.save("instance:api:stopped", &stopped).await?;
+    let node = Node::new(db, dir.path().to_owned(), Some(socket));
+
+    // The updater can hold the executor lock during the first discovery.
+    // The first browser request after it completes must not see an empty cache.
+    let mut scans = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        for _ in 0..2 {
+            let query = node.call("projects", json!({}));
+            tokio::pin!(query);
+            let rows = loop {
+                let (client, task) = tokio::select! {
+                    reply = &mut query => break reply?,
+                    incoming = packet(&listener) => incoming?,
+                };
+                let data = match task {
+                    Task::DeploymentIndex => json!({
+                        "api:prod":live.fingerprint()?,
+                        "api:stopped":stopped.fingerprint()?,
+                    }),
+                    Task::SystemUnits => json!([]),
+                    Task::Inventory => {
+                        scans += 1;
+                        json!([
+                            {"name":"api","container":"a".repeat(64),"state":"running"},
+                            {"name":"stopped","container":"b".repeat(64),"state":"exited"}
+                        ])
+                    }
+                    _ => panic!("unexpected broker request"),
+                };
+                respond(client, data).await?;
+            };
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for (id, running) in [("api:prod", true), ("api:stopped", false)] {
+                let app = rows.iter().find(|row| row["id"] == id).unwrap();
+                assert_eq!(app["runtime"]["running"], running, "{id}");
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(scans, 1, "the second request should reuse the inventory");
+    Ok(())
+}
+
+#[tokio::test]
 async fn domain_change_waits_for_background_recovery_but_not_for_another_write() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = Store::open(&dir.path().join("db"))?;
