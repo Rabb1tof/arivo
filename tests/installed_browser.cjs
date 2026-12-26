@@ -183,11 +183,26 @@ async function run() {
         .filter({ hasText: new URL(origin).port })
         .waitFor();
       await publication.locator('[name=publish]').fill(publishPort);
-      const [published] = await Promise.all([
-        page.waitForResponse((r) => r.url().endsWith('/bind-domains') && r.ok()),
+      const admission = page.waitForResponse((r) => r.url().endsWith('/bind-domains') && r.ok());
+      const [published, completed] = await Promise.all([
+        admission,
+        page.waitForResponse(async (r) => {
+          if (!r.url().endsWith('/project-result') || !r.ok()) return false;
+          const submitted = (await admission).request().postDataJSON();
+          return (
+            r.request().postDataJSON().id === submitted.request_id &&
+            (await r.json()).state !== 'running'
+          );
+        }),
         publication.locator('button[type=submit]').click(),
       ]);
-      const publishedApp = await published.json();
+      const requestId = published.request().postDataJSON().request_id;
+      assert.deepEqual(await published.json(), { accepted: true, request_id: requestId });
+      const outcome = await completed.json();
+      assert.equal(outcome.state, 'done');
+      const publishedApp = outcome.result;
+      assert.equal(publishedApp.id, id);
+      assert.equal(publishedApp.publish, Number(publishPort));
       const serviceLink = by('.projectHeader .service-link');
       const appUrl = 'http://' + publishedApp.server_ip + ':' + publishPort;
       assert.notEqual(new URL(appUrl).hostname, publishedApp.runtime.endpoint.split(':')[0]);
@@ -611,8 +626,22 @@ async function run() {
       await by('button.dName[data-id="' + project + ':' + instance + '"]').click();
       await stop(instance);
       if (instance !== 'prod') {
-        await act('remove', project + ':' + instance).click();
-        await act('confirm').click();
+        const id = project + ':' + instance;
+        await act('remove-instance', id).click();
+        const form = by('#modal[open] [data-form=remove-instance]');
+        await form.waitFor();
+        const submit = form.locator('[type=submit]');
+        assert.ok(await submit.isDisabled());
+        assert.equal(await form.locator('[name=delete_data]:checked').count(), 0);
+        const purge = instance === 'nightly';
+        await form.locator('[name=delete_data][value=' + (purge ? 'purge' : 'keep') + ']').check();
+        const [removal] = await Promise.all([
+          page.waitForRequest((r) => r.url().endsWith('/remove-instance')),
+          submit.click(),
+        ]);
+        assert.equal(removal.postDataJSON().id, id);
+        assert.equal(removal.postDataJSON().delete_data, purge);
+        await page.waitForURL(/#projects$/);
         await by('button.dName[data-id="' + project + ':prod"]').waitFor();
         assert.equal(
           await by('button.dName[data-id="' + project + ':' + instance + '"]').count(),
