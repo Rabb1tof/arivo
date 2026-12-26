@@ -1,6 +1,6 @@
 // The server owns a job. Leaving the editor never cancels or resubmits it.
 import { $, html, paint, button, icon, on, stamp } from './components.js';
-import { state, signedIn, request, refresh, requestId } from './client.js';
+import { state, signedIn, request, backgroundRefresh, requestId } from './client.js';
 import { checkPublication, reviewPorts } from './firewall.js';
 
 const tasks = new Map();
@@ -104,10 +104,9 @@ function accept(node, task, notify = true) {
         state.id === task.target &&
         !isActive(task) &&
         isProject(task) &&
-        !$('#deploy-form')?.dataset.dirty)) &&
-    !$('#modal').open
+        !$('#deploy-form')?.dataset.dirty))
   )
-    refresh();
+    backgroundRefresh();
   return true;
 }
 
@@ -175,7 +174,7 @@ function schedule() {
     running.length ? 2000 : recentlyFinished ? 5000 : 15000,
   );
 }
-export async function watchTasks() {
+export async function watchTasks(notify = false) {
   const generation = ++epoch;
   clearTimeout(timer);
   const ids = new Set([
@@ -193,7 +192,7 @@ export async function watchTasks() {
   } catch {
     /* missing storage */
   }
-  await Promise.all([...ids].map((id) => sync(id, generation, false)));
+  await Promise.all([...ids].map((id) => sync(id, generation, notify)));
   if (generation === epoch) {
     draw();
     schedule();
@@ -315,6 +314,6 @@ export function initTasks() {
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) clearTimeout(timer);
-    else if (signedIn()) void watchTasks();
+    else if (signedIn()) void watchTasks(state.route === 'edit-project');
   });
 }

@@ -394,7 +394,7 @@ export function initActions() {
     } catch (e) {
       if (e.name === 'AbortError') return;
       if (message && el.isConnected) message.textContent = e.message;
-      else if ($('#modal').open) {
+      else if (el.isConnected && $('#modal').open) {
         let box = $('#modal [role=alert]');
         if (!box) {
           box = document.createElement('div');
@@ -426,11 +426,13 @@ export function initActions() {
     if (el.dataset.change) invoke(changes.get(el.dataset.change), el, el.value, el, el.dataset.id);
   });
   on('close', close);
-  on('confirm', async () => {
+  on('confirm', async (_, button) => {
     if (confirmed) await confirmed();
-    close();
+    // A replacement dialog has a different button, even on the same page.
+    if (button.isConnected) close();
   });
   $('#modal').addEventListener('close', () => {
+    if ($('#modal').open) return;
     confirmed = undefined;
     $('#modal').replaceChildren();
   });

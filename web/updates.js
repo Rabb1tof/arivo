@@ -13,7 +13,7 @@ import {
   toast,
   stamp,
 } from './components.js';
-import { panel, refresh } from './client.js';
+import { panel, refresh, backgroundRefresh } from './client.js';
 
 let data;
 function changeList(notes) {
@@ -207,10 +207,7 @@ export async function updates(signal) {
     view: result,
     mount() {
       selection();
-      if (pending)
-        timer = setTimeout(() => {
-          if (!$('#modal').open) refresh();
-        }, 5500);
+      if (pending) timer = setTimeout(backgroundRefresh, 5500);
     },
     dispose() {
       clearTimeout(timer);

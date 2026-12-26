@@ -1,0 +1,206 @@
+// Session boundaries and asynchronous work that outlives a view or dialog.
+const assert = require('node:assert/strict');
+const { fixture, origin } = require('./control_fixture.cjs');
+
+module.exports = async function sessionControls(browser) {
+  const page = await browser.newPage({ locale: 'ru-RU' });
+  page.setDefaultTimeout(7500);
+  const api = await fixture(page);
+  const by = (s) => page.locator(s);
+  const action = (name) => by('[data-action="' + name + '"]').first();
+  const go = (hash) => page.goto(origin + '/#' + hash);
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const hide = (hidden) =>
+    page.evaluate((hidden) => {
+      if (hidden) Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+      else delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+  const dismiss = async () => {
+    await page.keyboard.press('Escape');
+    await by('#modal').waitFor({ state: 'hidden' });
+  };
+  const account = async () => {
+    await action('account').click();
+    await by('#modal[open]').waitFor();
+  };
+  const login = async () => {
+    await by('[data-form=handoff] [name=code]').fill('transition');
+    await by('[data-form=handoff] [type=submit]').click();
+    await by('.hero').waitFor();
+    assert.equal(new URL(page.url()).hash, '#overview');
+    assert.equal(await by('.nodeSelect').inputValue(), 'local');
+  };
+  try {
+    await page.clock.install();
+    await page.route(origin + '/api/v1/auth/logout', (r) => r.fulfill({ json: { ok: true } }));
+    const project = 'project/site%3Aprod';
+    await go(project);
+    await login();
+    for (const expired of [false, true]) {
+      await by('.nodeSelect').selectOption('edge', { force: true });
+      await by('#view[aria-busy]').waitFor({ state: 'detached' });
+      await go(project);
+      await action('update-git').waitFor();
+      await page.reload();
+      await action('update-git').waitFor();
+      assert.equal(await by('.nodeSelect').inputValue(), 'edge');
+      if (expired) {
+        await page.route(
+          origin + '/api/v1/nodes/edge/projects',
+          (r) => r.fulfill({ status: 401, json: {} }),
+          { times: 1 },
+        );
+        await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+      } else {
+        await account();
+        await action('sign-out').click();
+      }
+      await login();
+    }
+    assert.equal(api.commands('deploy').length, 0);
+    assert.equal(api.commands('lifecycle').length, 0);
+    console.log(
+      'ok  browser_fresh_login_logout_and_expiry_discard_node_targets_but_reload_keeps_them',
+    );
+
+    const job = {
+      id: 'deploy-1',
+      operation: 'deploy',
+      state: 'running',
+      target: 'site:prod',
+      method: 'compose',
+      started: Math.floor(Date.now() / 1000),
+    };
+    api.jobs.push(job);
+    await go('edit-project/site%3Aprod');
+    await page.reload();
+    await by('#deploy-form [type=submit]:disabled').waitFor();
+    await hide(true);
+    job.state = 'done';
+    await hide(false);
+    await by('[data-job=deploy-1][data-state=done]').waitFor();
+    await by('#deploy-form [type=submit]:enabled').waitFor();
+    const branch = by('#deploy-form [name=branch]');
+    await branch.fill('my-draft');
+    await hide(true);
+    const next = { ...job, id: 'deploy-2', state: 'running' };
+    api.jobs.push(next);
+    await hide(false);
+    await by('[data-job=deploy-2][data-state=running]').waitFor();
+    await hide(true);
+    next.state = 'failed';
+    await hide(false);
+    await by('[data-job=deploy-2][data-state=failed]').waitFor();
+    assert.equal(await branch.inputValue(), 'my-draft');
+    console.log('ok  browser_return_from_deploy_unlocks_editor_and_keeps_dirty_drafts');
+
+    for (const samePage of [true, false]) {
+      await go(project);
+      const url = origin + '/api/v1/nodes/local/deploy';
+      let release;
+      const delayed = new Promise((resolve) => (release = resolve));
+      await page.route(url, async (route) => route.fulfill({ json: await delayed }), { times: 1 });
+      await action('update-git').click();
+      await Promise.all([page.waitForRequest(url), by('#modal [data-action=confirm]').click()]);
+      await by('#modal').waitFor({ state: 'hidden' });
+      if (!samePage) await go('cleanup');
+      await action(samePage ? 'download-source' : 'cleanup-config').click();
+      const input = by(samePage ? '#modal [name=lines]' : '#modal [name=days0]');
+      if (samePage) await input.selectOption('500', { force: true });
+      else await input.fill('37');
+      release({
+        id: 'site:prod',
+        version: samePage ? 'v1' : 'v2',
+        publish: 0,
+        domains: [],
+        runtime: { running: true },
+      });
+      await by('#deploy-dock [data-state=done]')
+        .filter({ hasText: samePage ? 'Версия v1' : 'Версия v2' })
+        .waitFor();
+      assert.ok(await by('#modal[open]').isVisible());
+      assert.equal(await input.inputValue(), samePage ? '500' : '37');
+      await dismiss();
+    }
+    console.log('ok  browser_delayed_git_reply_keeps_replacement_dialog_on_same_and_other_routes');
+
+    // Keep an SSE response open without sending new snapshots.
+    await page.evaluate(() => {
+      const fetch = window.fetch;
+      window.subscriptions = 0;
+      window.fetch = async (url, options) => {
+        const res = await fetch(url, options);
+        if (!String(url).endsWith('/stream')) return res;
+        const sample = JSON.parse((await res.text()).slice(5));
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              window.subscriptions++;
+              const send = (line) => c.enqueue(new TextEncoder().encode(line + '\n\n'));
+              window.emitSample = (age) =>
+                send(
+                  'data: ' + JSON.stringify({ ...sample, ts: Math.floor(Date.now() / 1000) - age }),
+                );
+              window.emitSample(0);
+              const timer = setInterval(() => send(': heartbeat'), 12000);
+              options.signal.addEventListener(
+                'abort',
+                () => {
+                  clearInterval(timer);
+                  window.subscriptions--;
+                  c.close();
+                },
+                { once: true },
+              );
+            },
+          }),
+        );
+      };
+    });
+    await go('monitor');
+    await page.waitForFunction(() => window.subscriptions === 1);
+    const stale = by('#connection').filter({ hasText: 'Данные устарели' });
+    await page.clock.fastForward(36000);
+    await stale.waitFor();
+    await page.evaluate(() => window.emitSample(32));
+    await by('#connection').waitFor({ state: 'hidden' });
+    await page.clock.fastForward(3500);
+    await stale.waitFor();
+    await page.evaluate(() => window.emitSample(0));
+    await by('#connection').waitFor({ state: 'hidden' });
+    await account();
+    for (let i = 0; i < 2; i++) {
+      await hide(true);
+      await hide(false);
+      assert.equal(await page.evaluate(() => window.subscriptions), 0);
+    }
+    await dismiss();
+    await page.waitForFunction(() => window.subscriptions === 1);
+    console.log('ok  browser_quiet_stream_expires_recovers_and_resumes_once_after_dialog');
+
+    await go('updates');
+    await action('plan-release').click();
+    await by('#modal [data-action=confirm]').click();
+    await by('#view span.gold')
+      .filter({ hasText: /^Обновление$/ })
+      .waitFor();
+    await account();
+    const polls = api.commands('panel/release').length;
+    await page.clock.fastForward(6000);
+    assert.equal(api.commands('panel/release').length, polls);
+    await dismiss();
+    await action('retry-upgrade').waitFor();
+    assert.equal(api.commands('panel/release').length, polls + 1);
+    assert.equal(api.commands('panel/start-release').length, 1);
+    await page.clock.fastForward(36000);
+    assert.equal(await by('#connection').isVisible(), false);
+    assert.equal(await page.evaluate(() => window.subscriptions), 0);
+    console.log('ok  browser_missed_release_poll_resumes_once_without_resubmitting');
+    api.check();
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+};
