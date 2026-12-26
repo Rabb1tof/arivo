@@ -206,6 +206,49 @@ function directAccess(p, canEdit) {
     </div>
   </div>`;
 }
+// These recipes store their primary URL in the application configuration.
+export const fixedPrimary = (p, host) =>
+  p.domains[0] === host &&
+  ['n8n', 'gitea', 'nextcloud', 'vaultwarden', 'wg-easy'].includes(p.template);
+
+export function unlinkButton(p, host) {
+  if (fixedPrimary(p, host))
+    return html`<span class="row g6">
+      ${button('redeploy', 'Настройки запуска', { id: p.id, kind: 'small' })}
+      ${help('Основной домен записан в настройках приложения. Чтобы изменить его, откройте настройки запуска и разверните инстанс заново. Дополнительные домены можно отвязать отдельно.', 'Почему нельзя отвязать основной домен')}
+    </span>`;
+  return button('unlink', 'Отвязать', { id: host, title: 'Отвязать ' + host });
+}
+
+function addressRow(p, url, canEdit) {
+  const { hostname, protocol } = new URL(url);
+  const domain = protocol === 'https:';
+  const label = domain
+    ? p.domains[0] === hostname
+      ? 'Основной домен'
+      : p.redirect_aliases
+        ? 'Переход на ' + p.domains[0]
+        : 'Дополнительный домен'
+    : local(hostname)
+      ? 'На этом компьютере'
+      : ipv4(hostname) || hostname.startsWith('[')
+        ? 'IP сервера'
+        : 'Адрес сервера';
+  return html`<div class="service-address">
+    <div class="service-link-text">
+      <small class="break">${label}</small>
+      ${
+        p.runtime.running
+          ? html`<a class="break" href="${url}" target="_blank" rel="noopener noreferrer"
+              >${url}</a
+            >`
+          : html`<span class="break">${url} · остановлен</span>`
+      }
+    </div>
+    ${domain && canEdit ? unlinkButton(p, hostname) : ''}
+  </div>`;
+}
+
 export function publication(p, direct = false, canEdit = true) {
   if (!p.port && p.template && p.ports?.length) return templateAccess(p, canEdit);
   if (
@@ -221,8 +264,8 @@ export function publication(p, direct = false, canEdit = true) {
     ].includes(p.template)
   ) {
     const localPort = p.local_port || p.bind;
-    return html`<div class="col">
-      ${addresses(p).map((url) => (p.runtime.running ? html`<a class="break" href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>` : url))}
+    return html`<div class="col" data-instance-domains="${p.domains.join(' ')}">
+      ${addresses(p).map((url) => addressRow(p, url, canEdit))}
       ${
         localPort
           ? html`<small
@@ -234,41 +277,17 @@ export function publication(p, direct = false, canEdit = true) {
               >`
           : ''
       }
-      ${canEdit ? button('redeploy', 'Настроить доступ', { id: p.id, symbol: 'settings' }) : ''}
+      ${canEdit && (!p.domains.length || !fixedPrimary(p, p.domains[0])) ? button('redeploy', 'Настроить доступ', { id: p.id, symbol: 'settings' }) : ''}
     </div>`;
   }
   if (!p.port)
     return html`<small>HTTP-порт не указан. Его можно задать в настройках запуска.</small>`;
   if (direct) return directAccess(p, canEdit);
   const urls = addresses(p);
-  return html`<div class="col">
+  return html`<div class="col" data-instance-domains="${p.domains.join(' ')}">
     ${
       urls.length
-        ? urls.map((url) => {
-            const { hostname, protocol } = new URL(url);
-            const label =
-              protocol === 'https:'
-                ? p.domains[0] === hostname
-                  ? 'Основной домен'
-                  : p.redirect_aliases
-                    ? 'Переход на ' + p.domains[0]
-                    : 'Дополнительный домен'
-                : local(hostname)
-                  ? 'На этом компьютере'
-                  : ipv4(hostname) || hostname.startsWith('[')
-                    ? 'IP сервера'
-                    : 'Адрес сервера';
-            return html`<div class="service-address">
-              <small>${label}</small>
-              ${
-                p.runtime.running
-                  ? html`<a class="break" href="${url}" target="_blank" rel="noopener noreferrer"
-                      >${url}</a
-                    >`
-                  : html`<span class="break">${url} · остановлен</span>`
-              }
-            </div>`;
-          })
+        ? urls.map((url) => addressRow(p, url, canEdit))
         : p.bind && !p.publish
           ? html`<small>Откройте http://localhost:${p.bind} через SSH-туннель</small>
               <code class="break"
@@ -279,12 +298,16 @@ export function publication(p, direct = false, canEdit = true) {
             >`
     }
     ${p.publish ? html`<small>${p.runtime.running ? 'HTTP без шифрования · порт ' + p.publish + ' открыт на всех сетевых интерфейсах.' : 'Порт ' + p.publish + ' откроется при запуске.'}</small>` : ''}
-    <div class="actions">
-      ${button('publish-port', p.publish ? 'Изменить порт' : 'Опубликовать порт', { id: p.id, symbol: 'net' })}
-      ${p.publish ? button('unpublish-port', 'Закрыть порт', { id: p.id, kind: 'danger' }) : ''}
-      ${button('instance-domains', p.domains.length ? 'Настроить домены' : 'Привязать домен', { id: p.id, symbol: 'domains' })}
-      ${p.runtime.running && (p.publish || p.domains.some((d) => !d.endsWith('.test'))) ? portButton(p.id) : ''}
-    </div>
+    ${
+      canEdit
+        ? html`<div class="actions">
+            ${button('publish-port', p.publish ? 'Изменить порт' : 'Опубликовать порт', { id: p.id, symbol: 'net' })}
+            ${p.publish ? button('unpublish-port', 'Закрыть порт', { id: p.id, kind: 'danger' }) : ''}
+            ${button('instance-domains', p.domains.length ? 'Настроить домены' : 'Привязать домен', { id: p.id, symbol: 'domains' })}
+            ${p.runtime.running && (p.publish || p.domains.some((d) => !d.endsWith('.test'))) ? portButton(p.id) : ''}
+          </div>`
+        : ''
+    }
   </div>`;
 }
 

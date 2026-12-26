@@ -1,0 +1,382 @@
+use super::*;
+use crate::{broker::Task, deploy::Runtime, trace::Trace};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn fixture() -> Result<(tempfile::TempDir, Node, UnixListener)> {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("mock.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let node = Node::new(
+        Store::open(&dir.path().join("db"))?,
+        dir.path().into(),
+        Some(socket),
+    );
+    Ok((dir, node, listener))
+}
+
+async fn packet(listener: &UnixListener) -> Result<(UnixStream, Task)> {
+    let (mut client, _) = listener.accept().await?;
+    let mut bytes = vec![0; client.read_u32().await? as usize];
+    client.read_exact(&mut bytes).await?;
+    Ok((client, serde_json::from_slice(&bytes)?))
+}
+
+async fn reply(mut client: UnixStream, message: Value) -> Result<()> {
+    let bytes = serde_json::to_vec(&message)?;
+    client.write_u32(bytes.len() as u32).await?;
+    client.write_all(&bytes).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn matching_writes_share_one_broker_response_and_original_audit() -> Result<()> {
+    let (_dir, node, listener) = fixture()?;
+    let request =
+        json!({"request_id":uuid::Uuid::new_v4(),"target":"demo:prod","confirmation":"test-key"});
+    let first = Trace::from_peer(Some("192.0.2.1".parse()?), "Firefox/");
+    let second = Trace::from_peer(Some("192.0.2.2".parse()?), "Chrome/");
+    let original = first.scope(node.call("route-firewall", request.clone()));
+    tokio::pin!(original);
+    let (client, task) = tokio::select! {
+        result = &mut original => panic!("missing broker call: {result:?}"),
+        incoming = timeout(LIMIT, packet(&listener)) => incoming??,
+    };
+    assert!(matches!(task, Task::RouteFirewall { .. }));
+    let duplicate = second.scope(node.call("route-firewall", request.clone()));
+    tokio::pin!(duplicate);
+    let mut changed = request.clone();
+    changed["confirmation"] = json!("other-key");
+    for (action, data) in [
+        ("route-firewall", changed),
+        ("save-storage", request.clone()),
+    ] {
+        let conflict = tokio::select! {
+            biased;
+            result = &mut duplicate => panic!("duplicate completed before owner: {result:?}"),
+            result = timeout(LIMIT, node.call(action, data)) => result?.unwrap_err(),
+        };
+        assert!(conflict.to_string().contains("занят другим запросом"));
+    }
+    let expected = json!({"applied":true,"ports":[443],"ip":"192.0.2.5"});
+    reply(client, json!({"data":expected})).await?;
+    let (a, b) = timeout(LIMIT, async { tokio::join!(original, duplicate) }).await?;
+    assert_eq!(a?, expected);
+    assert_eq!(b?, expected);
+    let reopened = Node::new(node.db.clone(), node.home.as_ref().clone(), None);
+    assert_eq!(reopened.call("route-firewall", request).await?, expected);
+    let events = node.db.events(Some("network".into()), 10).await?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["ip"], "192.0.2.1");
+    assert_eq!(events[0]["client"], "Firefox");
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_start_observes_one_failure_even_after_disconnect() -> Result<()> {
+    let (_dir, node, listener) = fixture()?;
+    node.db
+        .save(
+            "instance:demo:prod",
+            &json!({
+                "config":{"project":"demo","instance":"prod","method":"docker"},
+                "runtime": Runtime::default()
+            }),
+        )
+        .await?;
+    node.sync_instances
+        .store(false, std::sync::atomic::Ordering::Release);
+    let request = json!({"request_id":uuid::Uuid::new_v4(),"id":"demo:prod","action":"start"});
+    let worker = {
+        let node = node.clone();
+        let request = request.clone();
+        tokio::spawn(async move { node.call("lifecycle", request).await })
+    };
+    let (client, task) = timeout(LIMIT, packet(&listener)).await??;
+    assert!(matches!(
+        task,
+        Task::Lifecycle {
+            action: crate::deploy::Change::Start,
+            ..
+        }
+    ));
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    let replay = node.call("lifecycle", request.clone());
+    tokio::pin!(replay);
+    tokio::select! {
+        biased;
+        result = &mut replay => panic!("duplicate completed before broker: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(40)) => (),
+    }
+    reply(client, json!({"error":"start failed"})).await?;
+    assert_eq!(
+        timeout(LIMIT, replay).await?.unwrap_err().to_string(),
+        "start failed"
+    );
+    assert_eq!(
+        node.call("lifecycle", request)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "start failed"
+    );
+    assert_eq!(node.db.events(Some("error".into()), 10).await?.len(), 1);
+    let tasks = serde_json::to_value(node.tasks.list())?;
+    assert_eq!(tasks.as_array().unwrap().len(), 1);
+    assert_eq!(tasks[0]["state"], "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnect_during_reservation_does_not_strand_the_row() -> Result<()> {
+    let (_dir, node, _listener) = fixture()?;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let db = node.db.clone();
+    let blocker = tokio::spawn(async move {
+        db.run(move |_| {
+            let _ = entered.send(());
+            blocked.recv_timeout(LIMIT)?;
+            Ok(())
+        })
+        .await
+    });
+    waiting.await?;
+    let request = json!({"request_id":uuid::Uuid::new_v4(),"minutes":5});
+    // Drop the HTTP future after its very first poll while SQLite is busy.
+    tokio::select! {
+        biased;
+        result = node.call("save-storage",request.clone()) => panic!("unexpected early result: {result:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    release.send(())?;
+    blocker.await??;
+    timeout(LIMIT, async {
+        while node.db.load::<u32>("flush").await?.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(node.call("save-storage", request).await?, true);
+    assert_eq!(node.db.events(Some("service".into()), 10).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unclaimed_null_rows_never_replay_or_wait_for_a_missing_worker() -> Result<()> {
+    let (_dir, node, _listener) = fixture()?;
+    for ts in [now(), now() - 86400] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let request = json!({"request_id":id,"minutes":5});
+        let hash = crate::util::digest(serde_json::to_vec(&("save-storage", &request))?);
+        node.db
+            .run(move |c| {
+                c.execute(
+                    "INSERT INTO operations(id,ts,fingerprint) VALUES(?,?,?)",
+                    rusqlite::params![id, ts, hash],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let error = timeout(LIMIT, node.call("save-storage", request))
+            .await?
+            .unwrap_err();
+        assert!(error.to_string().contains("уже отправленного задания"));
+    }
+    assert!(node.db.load::<u32>("flush").await?.is_none());
+    Ok(())
+}
+
+async fn response(request: reqwest::RequestBuilder) -> Result<Value> {
+    Ok(request.send().await?.error_for_status()?.json().await?)
+}
+
+#[tokio::test]
+async fn ui_project_receipt_precedes_broker_reply_and_survives_replay() -> Result<()> {
+    let (_dir, node, listener) = fixture()?;
+    let mut item = json!({
+        "config":{"project":"demo","instance":"prod","method":"docker","port":8080,
+                  "source":"arivo-test:local","env":{"TOKEN":"private-fixture-value"}},
+        "runtime": Runtime::default()
+    });
+    node.db.save("instance:demo:prod", &item).await?;
+    node.sync_instances
+        .store(false, std::sync::atomic::Ordering::Release);
+
+    // Exercise the HTTP admission header and the authenticated result route.
+    // Only the executor is mocked, and its reply stays blocked until we see
+    // both the receipt and a durable running state.
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = http.local_addr()?;
+    let router = crate::api::router(node.clone(), addr, None, false, None, None).await?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(http, router).await;
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let origin = format!("http://{addr}");
+    let post = |path: &str| {
+        client
+            .post(format!("{origin}/api/v1/{path}"))
+            .header("Origin", origin.as_str())
+            .header("X-Arivo", "1")
+    };
+    let code = crate::auth::issue(&node.db, false).await?;
+    let setup = response(post("auth/begin").json(&json!({"code":code,"name":"owner"}))).await?;
+    let auth = response(post("auth/activate").json(&json!({
+        "ticket":setup["ticket"],"method":"password","password":uuid::Uuid::new_v4()
+    })))
+    .await?;
+    let token = text(&auth, "token")?;
+    let call = |op: &str, data: &Value| {
+        post(&format!("nodes/local/{op}"))
+            .bearer_auth(token)
+            .json(data)
+    };
+    let submit = |op: &str, data: &Value| call(op, data).header("X-Arivo-Task", "1");
+    let id = uuid::Uuid::new_v4();
+    let query = json!({"id":id});
+    let bind = json!({"request_id":id,"id":"demo:prod","domains":["demo.test"]});
+    assert_eq!(
+        timeout(LIMIT, response(submit("bind-domains", &bind))).await??,
+        json!({"accepted":true,"request_id":id})
+    );
+    let (client, task) = timeout(LIMIT, packet(&listener)).await??;
+    assert!(matches!(task, Task::Bind { .. }));
+    assert_eq!(
+        response(call("project-result", &query)).await?,
+        json!({"state":"running"})
+    );
+    item["config"]["domains"] = bind["domains"].clone();
+    reply(client, json!({"data":item})).await?;
+    let result = timeout(LIMIT, async {
+        loop {
+            let status = response(call("project-result", &query)).await?;
+            if status["state"] != "running" {
+                return Ok::<_, anyhow::Error>(status);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    assert_eq!(result["state"], "done");
+    assert_eq!(result["result"]["domains"], bind["domains"]);
+    assert!(!result.to_string().contains("private-fixture-value"));
+    assert_eq!(
+        timeout(LIMIT, response(submit("bind-domains", &bind))).await??,
+        result["result"]
+    );
+    assert_eq!(
+        post("nodes/local/project-result")
+            .json(&query)
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    let id = uuid::Uuid::new_v4();
+    let start = json!({"request_id":id,"id":"demo:prod","action":"start"});
+    let query = json!({"id":id});
+    assert_eq!(
+        timeout(LIMIT, response(submit("lifecycle", &start))).await??,
+        json!({"accepted":true,"request_id":id})
+    );
+    let (client, task) = timeout(LIMIT, packet(&listener)).await??;
+    assert!(matches!(
+        task,
+        Task::Lifecycle {
+            action: crate::deploy::Change::Start,
+            ..
+        }
+    ));
+    assert_eq!(
+        response(call("project-result", &query)).await?,
+        json!({"state":"running"})
+    );
+    let duplicate = node.write_operation("lifecycle", start.clone(), true);
+    tokio::pin!(duplicate);
+    tokio::select! {
+        biased;
+        result = &mut duplicate => panic!("duplicate bypassed active task: {result:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    reply(client, json!({"error":"start failed"})).await?;
+    assert_eq!(
+        timeout(LIMIT, duplicate).await?.unwrap_err().to_string(),
+        "start failed"
+    );
+    let failed = json!({"state":"failed","error":"start failed"});
+    assert_eq!(response(call("project-result", &query)).await?, failed);
+    let reopened = Node::new(node.db.clone(), node.home.as_ref().clone(), None);
+    assert_eq!(reopened.project_result(&query).await?, failed);
+    assert_eq!(node.tasks.list().len(), 2);
+    assert_eq!(node.db.events(Some("domain".into()), 10).await?.len(), 1);
+    assert_eq!(node.db.events(Some("error".into()), 10).await?.len(), 1);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_results_hide_unrelated_rows_and_never_resubmit_orphans() -> Result<()> {
+    let (_dir, node, _listener) = fixture()?;
+    let private = uuid::Uuid::new_v4();
+    let orphan = uuid::Uuid::new_v4();
+    let request = json!({"request_id":orphan,"id":"demo:prod","action":"start"});
+    let hash = crate::util::digest(serde_json::to_vec(&("lifecycle", &request))?);
+    node.db
+        .run(move |c| {
+            c.execute(
+                "INSERT INTO operations(id,ts,fingerprint,result) VALUES(?,?,?,?)",
+                rusqlite::params![
+                    private.to_string(),
+                    now(),
+                    "internal",
+                    r#"{"ok":"unrelated"}"#
+                ],
+            )?;
+            c.execute(
+                "INSERT INTO operations(id,ts,fingerprint) VALUES(?,?,?)",
+                rusqlite::params![orphan.to_string(), now(), format!("ui:{hash}")],
+            )?;
+            Ok(())
+        })
+        .await?;
+    for id in [private, uuid::Uuid::new_v4()] {
+        assert_eq!(
+            node.project_result(&json!({"id":id})).await?,
+            json!({"state":"missing"})
+        );
+    }
+    assert!(
+        node.project_result(&json!({"id":"push:invalid"}))
+            .await
+            .is_err()
+    );
+    let query = json!({"id":orphan});
+    assert_eq!(
+        node.project_result(&query).await?,
+        json!({"state":"unknown"})
+    );
+    let replay = node.write_operation("lifecycle", request, true);
+    assert_eq!(
+        timeout(LIMIT, replay).await?.unwrap_err().to_string(),
+        UNKNOWN_RESULT
+    );
+    assert_eq!(
+        node.project_result(&query).await?,
+        json!({"state":"unknown"})
+    );
+    assert!(node.tasks.list().is_empty());
+    Ok(())
+}

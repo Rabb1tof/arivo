@@ -294,6 +294,116 @@ async fn refresh_replaces_a_stale_snapshot_and_honors_only_explicit_deletions() 
 }
 
 #[tokio::test]
+async fn deleting_last_git_instance_forgets_only_its_hook_and_pending_pushes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let n = Node::new(db.clone(), dir.path().to_owned(), None);
+    let prod = deployment()?;
+    let mut dev = deployment()?;
+    dev.config.instance = "dev".into();
+    let mut image = deployment()?;
+    image.config.instance = "manual".into();
+    image.config.repo.clear();
+    let mut other = deployment()?;
+    other.config.project = "api-extra".into();
+    for item in [&prod, &dev, &image, &other] {
+        db.save(&format!("instance:{}", item.config.id()), item)
+            .await?;
+    }
+    for name in ["api", "api-extra"] {
+        let hook = Hook {
+            project: name.into(),
+            id: random_token(18),
+            key: random_token(32),
+            rule: Rule {
+                mode: "existing".into(),
+                watch: vec!["prod".into()],
+                ..Default::default()
+            },
+        };
+        db.save(&format!("hook:{name}"), &hook).await?;
+        db.save(&format!("pending-push:{name}"), &json!({"project":name}))
+            .await?;
+    }
+    n.forget_instance(&prod).await?;
+    let hook: Hook = db.load("hook:api").await?.unwrap();
+    assert_eq!(hook.rule.mode, "off");
+    assert!(hook.rule.watch.is_empty());
+    assert!(n.deployment("api:prod").await.is_err());
+    n.forget_instance(&dev).await?;
+    assert!(db.load::<Hook>("hook:api").await?.is_none());
+    assert!(db.load::<Value>("pending-push:api").await?.is_none());
+    assert_eq!(
+        db.load::<Hook>("hook:api-extra").await?.unwrap().rule.watch,
+        ["prod"]
+    );
+    assert!(db.load::<Value>("pending-push:api-extra").await?.is_some());
+    assert_eq!(n.deployments().await?.len(), 2);
+    assert_eq!(
+        n.deployment("api:manual").await?.runtime.release,
+        image.runtime.release
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_instance_rejects_missing_choice_and_stale_confirmation_before_executor()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let n = Node::new(db.clone(), dir.path().to_owned(), None);
+    let prod = deployment()?;
+    db.save("instance:api:prod", &prod).await?;
+    let valid = json!({"id":"api:prod","confirmation":"api:prod","expected_release":prod.runtime.release,
+        "expected_changed":prod.runtime.changed,"previous_domains":[],"delete_data":false,
+        "expected_publish":0,"expected_others":[]});
+    for (field, invalid, expected) in [
+        ("confirmation", json!("api:dev"), "Подтвердите удаление"),
+        ("delete_data", json!("false"), "Выберите, что делать"),
+        ("expected_release", json!("other"), "Инстанс изменился"),
+        ("expected_publish", json!(18080), "Инстанс изменился"),
+        ("expected_others", json!(["dev"]), "Инстанс изменился"),
+        (
+            "expected_changed",
+            json!(prod.runtime.changed - 1),
+            "Инстанс изменился",
+        ),
+        ("previous_domains", json!(["old.test"]), "Инстанс изменился"),
+    ] {
+        for value in [None, Some(invalid)] {
+            let mut request = valid.clone();
+            if let Some(value) = value {
+                request[field] = value;
+            } else {
+                request.as_object_mut().unwrap().remove(field);
+            }
+            let error = n
+                .project_call("remove-instance", request)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().starts_with(expected), "{field}: {error}");
+        }
+    }
+    for old in [
+        json!({"id":"api:prod","action":"remove"}),
+        json!({"id":"api:prod","action":"remove","delete_data":true}),
+    ] {
+        assert!(
+            n.project_call("lifecycle", old)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("остановленный дочерний")
+        );
+    }
+    assert_eq!(
+        n.deployment("api:prod").await?.fingerprint()?,
+        prod.fingerprint()?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_after_cancelled_git_delivery_must_not_disappear() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

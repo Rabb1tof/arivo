@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::now;
 
@@ -59,6 +59,36 @@ impl Store {
             .clone()
             .try_acquire_owned()
             .context("Очередь базы данных заполнена")?;
+        self.with_permit(permit, f).await
+    }
+
+    // The operation has already run. Wait for a normal slot rather than
+    // dropping its result if unrelated reads have filled the queue.
+    pub(crate) async fn finish_operation(
+        &self,
+        id: String,
+        fingerprint: String,
+        record: Value,
+    ) -> Result<()> {
+        let permit = self.pending.clone().acquire_owned().await?;
+        self.with_permit(permit, move |c| {
+            ensure!(
+                c.execute(
+                    "UPDATE operations SET result=? WHERE id=? AND fingerprint=? AND result IS NULL",
+                    params![record.to_string(), id, fingerprint],
+                )? == 1,
+                "Не удалось записать результат задания"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn with_permit<T: Send + 'static>(
+        &self,
+        permit: OwnedSemaphorePermit,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let db = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = permit;
@@ -247,6 +277,51 @@ fn put_raw(c: &Connection, key: &str, data: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn operation_result_waits_for_a_slot_without_admitting_more_work() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        db.run(|c| {
+            c.execute(
+                "INSERT INTO operations(id,ts,fingerprint) VALUES('id',1,'hash')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert!(
+            db.finish_operation("id".into(), "other".into(), json!({"ok":false}))
+                .await
+                .is_err()
+        );
+        let held = db.pending.clone().acquire_many_owned(32).await?;
+        assert!(db.run(|_| Ok(())).await.is_err());
+        let finish = db.finish_operation("id".into(), "hash".into(), json!({"ok":true}));
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            result = &mut finish => panic!("operation skipped the busy queue: {result:?}"),
+            _ = std::future::ready(()) => (),
+        }
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), finish).await??;
+        assert!(
+            db.finish_operation("id".into(), "hash".into(), json!({"ok":false}))
+                .await
+                .is_err()
+        );
+        let result: String = db
+            .run(|c| {
+                Ok(
+                    c.query_row("SELECT result FROM operations WHERE id='id'", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .await?;
+        assert_eq!(serde_json::from_str::<Value>(&result)?, json!({"ok":true}));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn upgrade_preserves_legacy_events_and_filters_exact_subjects() -> Result<()> {
         let dir = tempfile::tempdir()?;

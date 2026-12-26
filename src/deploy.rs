@@ -628,8 +628,8 @@ impl Node {
                     "Состояние инстанса изменилось"
                 );
                 self.db.save(&key, &item).await?;
-            } else if previous.is_some() {
-                self.db.delete(&key).await?;
+            } else if let Some(item) = previous {
+                self.forget_instance(&item).await?;
             } else {
                 continue;
             }
@@ -819,11 +819,12 @@ impl Node {
         };
         let request = data["request_id"].as_str();
         let task = match op {
-            "bind-domains" | "lifecycle" | "project-version" => {
+            "bind-domains" | "lifecycle" | "remove-instance" | "project-version" => {
                 let item = self.deployment(text(&data, "id")?).await?;
                 let kind = match op {
                     "bind-domains" => "bind-domains",
                     "lifecycle" => "lifecycle",
+                    "remove-instance" => "remove-instance",
                     _ => "project-version",
                 };
                 Some(self.tasks.start(
@@ -853,6 +854,9 @@ impl Node {
                             format!("Сохранён порт {}", value["publish"])
                         }
                         "bind-domains" => "Адреса сохранены".into(),
+                        "remove-instance" => {
+                            value["message"].as_str().unwrap_or("Инстанс удалён").into()
+                        }
                         "preview" => "Предпросмотр готов. Настройки ещё не применены".into(),
                         "project-version" if value["available"] == true => {
                             "Доступно обновление".into()
@@ -860,7 +864,7 @@ impl Node {
                         "project-version" => "Проверка завершена".into(),
                         _ => "Состояние инстанса обновлено".into(),
                     };
-                    task.finish(true, &message);
+                    task.finish_with_cleanup(true, &message, value["cleanup_pending"] == true);
                 }
                 Err(error) => task.finish(false, &error.to_string()),
             }
@@ -1023,6 +1027,79 @@ impl Node {
                 )
                 .await
             }
+            "remove-instance" => {
+                let id = text(&data, "id")?;
+                let item = self.deployment(id).await?;
+                ensure!(
+                    data["confirmation"] == id,
+                    "Подтвердите удаление выбранного инстанса"
+                );
+                let delete_data = data["delete_data"]
+                    .as_bool()
+                    .context("Выберите, что делать с данными инстанса")?;
+                let mut others: Vec<_> = self
+                    .deployments()
+                    .await?
+                    .into_iter()
+                    .filter(|s| s.config.project == item.config.project && s.config.id() != id)
+                    .map(|s| s.config.instance)
+                    .collect();
+                others.sort_unstable();
+                // Changing a proxy port may keep both release and timestamp.
+                // Also never turn an approved instance removal into deletion of
+                // the entire project because another tab removed a sibling.
+                ensure!(
+                    data["expected_release"] == item.runtime.release
+                        && data["expected_changed"].as_i64() == Some(item.runtime.changed)
+                        && data["expected_publish"] == item.config.publish
+                        && data["expected_others"] == json!(others)
+                        && data["previous_domains"] == json!(item.config.domains),
+                    "Инстанс изменился. Откройте удаление заново"
+                );
+                self.sync_instances
+                    .store(self.broker.enabled(), Ordering::Release);
+                let result = self
+                    .broker
+                    .run(Task::RemoveInstance {
+                        id: id.to_owned(),
+                        expected: item.fingerprint()?,
+                        delete_data,
+                    })
+                    .await?;
+                ensure!(result["ok"] == true, "Исполнитель не подтвердил удаление");
+                self.forget_instance(&item).await?;
+                self.sync_instances.store(false, Ordering::Release);
+                let pending = result["cleanup_pending"] == true;
+                let message = if pending {
+                    result["warning"]
+                        .as_str()
+                        .unwrap_or("Инстанс удалён. Проверьте очистку ресурсов в журнале")
+                } else if delete_data {
+                    "Инстанс и его данные удалены"
+                } else {
+                    "Инстанс удалён. Постоянные данные сохранены"
+                };
+                self.db
+                    .record(
+                        if pending { "error" } else { "project" },
+                        Some((id, "owner", if pending { "failed" } else { "done" })),
+                        format!("{id} · {message}"),
+                    )
+                    .await?;
+                // The removal has committed. A failed discovery must not invite
+                // the owner to send the same destructive command again.
+                if self.refresh_services().await.is_err() {
+                    let _ = self
+                        .db
+                        .audit(
+                            "error",
+                            "После удаления не удалось обновить список сервисов",
+                        )
+                        .await;
+                }
+                Ok(json!({"removed":true,"id":id,"delete_data":delete_data,
+                    "cleanup_pending":pending,"message":message}))
+            }
             "lifecycle" => {
                 let id = text(&data, "id")?;
                 let action: Change = serde_json::from_value(data["action"].clone())?;
@@ -1078,7 +1155,7 @@ impl Node {
                     }
                 };
                 let out = if action == Change::Remove {
-                    self.db.delete(&format!("instance:{id}")).await?;
+                    self.forget_instance(&item).await?;
                     self.sync_instances.store(false, Ordering::Release);
                     self.refresh_services().await?;
                     json!({"removed":true})

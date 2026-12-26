@@ -886,6 +886,68 @@ pub(crate) async fn apply_caddy(
     }
     result
 }
+// Also forget parked and temporarily unreachable bindings. A future
+// deployment with the same id must not inherit the deleted site's SNI.
+fn detach_instance(table: &mut BTreeMap<String, Route>, id: &str) {
+    table.retain(|_, r| !crate::bindings::belongs_to(r, id));
+}
+
+// Docker can recycle an address as soon as the old container stops.
+// Keep the names reserved, but make rollback safe even if restart fails.
+pub(crate) async fn suspend_for_removal(
+    root: &Path,
+    id: &str,
+    publish: impl AsyncFn(&Path, &BTreeMap<String, Route>) -> Result<()>,
+) -> Result<()> {
+    let before = list(root)?;
+    let mut paused = before.clone();
+    for route in paused
+        .values_mut()
+        .filter(|r| crate::bindings::belongs_to(r, id))
+    {
+        route.enabled = false;
+    }
+    if paused != before {
+        commit_table(root, &before, &paused, || Ok(()), publish).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn remove_instance(
+    root: &Path,
+    id: &str,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let before = list(root)?;
+    let mut next = before.clone();
+    detach_instance(&mut next, id);
+    if next.len() == before.len() {
+        commit()?;
+    } else {
+        // Forgetting suspended entries is a metadata-only change. The proxy
+        // already serves the correct table, including on commit failure.
+        let live = before
+            .iter()
+            .any(|(key, r)| r.enabled && !next.contains_key(key));
+        commit_table(root, &before, &next, commit, async |root, table| {
+            if live {
+                apply(root, table).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    if matches!(
+        crate::gateway::engine(root),
+        Ok(crate::gateway::Engine::None)
+    ) {
+        firewall::after_direct_change(root).await;
+    } else if next.len() != before.len() {
+        firewall::prune(Path::new("/etc/arivo"), &next).await;
+    }
+    Ok(())
+}
+
 pub async fn update(
     root: &Path,
     item: &Deployment,
@@ -893,9 +955,7 @@ pub async fn update(
 ) -> Result<()> {
     let before = list(root)?;
     let id = item.config.id();
-    let had = before.values().any(|r| {
-        r.instance == id || crate::bindings::custom(r) && r.instance.ends_with(&format!(":{id}"))
-    });
+    let had = before.values().any(|r| crate::bindings::belongs_to(r, &id));
     let port = if item.config.direct_public {
         0
     } else {
@@ -1225,6 +1285,54 @@ fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removal_detaches_only_exact_instance_and_all_of_its_parked_bindings() {
+        let mut table: BTreeMap<String, Route> = [
+            ("app.test", "site:prod"),
+            (":19001", "site:prod"),
+            ("app-tcp.test", "@tcp:site:prod"),
+            ("~old.test", "@http:site:prod"),
+            ("site.test", "site:preview"),
+            ("~other.test", "@tcp:other:prod"),
+            ("similar.test", "@tcp:site:prod2"),
+            ("panel.test", "@panel"),
+            ("project.test", "docker:api"),
+            ("~external.test", "@http:docker:api"),
+            ("external.test", "@tcp:systemd:web"),
+        ]
+        .into_iter()
+        .map(|(key, instance)| {
+            (
+                key.to_owned(),
+                Route {
+                    host: key.trim_start_matches('~').into(),
+                    instance: instance.into(),
+                    target: "127.0.0.1:8080".into(),
+                    paths: Default::default(),
+                    redirect_to: None,
+                    external: false,
+                    tcp: instance.starts_with("@tcp:"),
+                    binding_port: None,
+                    enabled: !key.starts_with('~'),
+                },
+            )
+        })
+        .collect();
+        detach_instance(&mut table, "site:prod");
+        detach_instance(&mut table, "docker:api");
+        detach_instance(&mut table, "systemd:web");
+        assert_eq!(
+            table.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "external.test",
+                "panel.test",
+                "similar.test",
+                "site.test",
+                "~external.test",
+                "~other.test"
+            ]
+        );
+    }
     #[test]
     fn port_routes_have_no_domain_or_tls_side_effects_and_reserve_stopped_ports() -> Result<()> {
         let root = tempfile::tempdir()?;

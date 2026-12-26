@@ -6,8 +6,32 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
-use tokio::sync::Semaphore;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Semaphore, broadcast};
+
+const UNKNOWN_RESULT: &str = "Проверьте состояние уже отправленного задания";
+
+struct Pending {
+    fingerprint: String,
+    reply: broadcast::Sender<Result<Value, String>>,
+}
+
+// Keep only live operations. If a worker unwinds, subscribers see a closed
+// channel and later requests must consult the durable reservation.
+struct Operation {
+    active: Arc<Mutex<HashMap<String, Pending>>>,
+    id: String,
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.id);
+    }
+}
 
 #[derive(Clone)]
 pub struct Node {
@@ -16,6 +40,7 @@ pub struct Node {
     pub broker: crate::broker::Client,
     pub services: crate::services::Inventory,
     pub logs: crate::logs::Logs,
+    operations: Arc<Mutex<HashMap<String, Pending>>>,
     exports: Arc<tokio::sync::Mutex<()>>,
     pub metrics: Metrics,
     pub jobs: Arc<Semaphore>,
@@ -34,6 +59,7 @@ impl Node {
             broker: crate::broker::Client(broker),
             services: Default::default(),
             logs: Default::default(),
+            operations: Default::default(),
             exports: Default::default(),
             jobs: Arc::new(Semaphore::new(1)),
             background_sync: Default::default(),
@@ -189,13 +215,129 @@ impl Node {
         if Self::read_only(action) {
             return self.dispatch(action, data).await;
         }
+        self.write_operation(action, data, false).await
+    }
+
+    // The local proxy may restart while changing a published port. Give the
+    // browser a durable receipt and let it poll without replaying the mutation.
+    // Only the explicit project actions admitted by the API can be read here.
+    pub(crate) async fn project_result(&self, data: &Value) -> Result<Value> {
+        use rusqlite::OptionalExtension;
+        let id = text(data, "id")?.to_owned();
+        ensure!(
+            uuid::Uuid::try_parse(&id).is_ok(),
+            "Неверный номер операции"
+        );
+        let active = self.operations.lock().unwrap().contains_key(&id);
+        let row: Option<Option<String>> = self
+            .db
+            .run(move |c| {
+                Ok(c.query_row(
+                    "SELECT result FROM operations WHERE id=? AND fingerprint GLOB 'ui:*'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+            })
+            .await?;
+        let Some(value) = row else {
+            return Ok(json!({"state":"missing"}));
+        };
+        let Some(value) = value else {
+            return Ok(json!({"state":if active {"running"}else{"unknown"}}));
+        };
+        let result: Value = serde_json::from_str(&value)?;
+        Ok(if let Some(error) = result.get("error") {
+            json!({"state":"failed","error":error})
+        } else {
+            json!({"state":"done","result":result["ok"]})
+        })
+    }
+
+    pub(crate) async fn write_operation(
+        &self,
+        action: &str,
+        data: Value,
+        background: bool,
+    ) -> Result<Value> {
         let key = text(&data, "request_id")?.to_owned();
         ensure!(
             uuid::Uuid::try_parse(&key).is_ok(),
             "Неверный номер операции"
         );
+        // Fleet extracts the authenticated trace before calling us. Compare
+        // every remaining field, including nested configuration and the action.
         let hash = crate::util::digest(serde_json::to_vec(&(action, &data))?);
+        let hash = if background {
+            format!("ui:{hash}")
+        } else {
+            hash
+        };
+        let (reply, _) = broadcast::channel(1);
+        let duplicate = {
+            let mut active = self.operations.lock().unwrap();
+            if let Some(pending) = active.get(&key) {
+                ensure!(
+                    pending.fingerprint == hash,
+                    "Номер операции занят другим запросом"
+                );
+                Some(pending.reply.subscribe())
+            } else {
+                active.insert(
+                    key.clone(),
+                    Pending {
+                        fingerprint: hash.clone(),
+                        reply: reply.clone(),
+                    },
+                );
+                None
+            }
+        };
+        if let Some(mut pending) = duplicate {
+            return pending
+                .recv()
+                .await
+                .context(UNKNOWN_RESULT)?
+                .map_err(anyhow::Error::msg);
+        }
+        let operation = Operation {
+            active: self.operations.clone(),
+            id: key.clone(),
+        };
+        let node = self.clone();
+        let action = action.to_owned();
+        let (admit, ready) = background.then(tokio::sync::oneshot::channel).unzip();
+        let request_id = key.clone();
+        // Spawn before the first database await. A lost HTTP response cannot
+        // leave a committed reservation without a worker to complete it.
+        let worker = tokio::spawn(crate::trace::Trace::current().scope(async move {
+            let result = node.execute_once(action, data, key, hash, admit).await;
+            // Unregister before sending so a late subscriber cannot miss the
+            // only reply. New calls now read the completed record from SQLite.
+            drop(operation);
+            if reply.receiver_count() > 0 {
+                let _ = reply.send(result.as_ref().cloned().map_err(ToString::to_string));
+            }
+            result
+        }));
+        if let Some(ready) = ready
+            && ready.await.is_ok()
+        {
+            return Ok(json!({"accepted":true,"request_id":request_id}));
+        }
+        worker.await?
+    }
+
+    async fn execute_once(
+        &self,
+        action: String,
+        data: Value,
+        key: String,
+        hash: String,
+        admit: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<Value> {
         let id = key.clone();
+        let fingerprint = hash.clone();
         let cached = self
             .db
             .run(move |c| {
@@ -214,9 +356,9 @@ impl Node {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 ensure!(prior == hash, "Номер операции занят другим запросом");
-                Ok(Some(serde_json::from_str::<Value>(&result.ok_or_else(
-                    || anyhow::anyhow!("Проверьте состояние уже отправленного задания"),
-                )?)?))
+                Ok(Some(serde_json::from_str::<Value>(
+                    &result.context(UNKNOWN_RESULT)?,
+                )?))
             })
             .await?;
         if let Some(record) = cached {
@@ -225,79 +367,70 @@ impl Node {
             }
             return Ok(record["ok"].clone());
         }
-        let node = self.clone();
-        let action = action.to_owned();
-        tokio::spawn(crate::trace::Trace::current().scope(async move {
-            // Only persist validated identifiers, never request bodies, passwords or Git URLs.
-            let target = match action.as_str() {
-                "domain-check" | "retry-https" => crate::util::hostname(field(&data, "domain"))
-                    .ok()
-                    .map(str::to_owned),
-                "service-control" | "service-config" | "service-restart" | "bind-domains"
-                | "lifecycle" | "project-version" => {
-                    let id = field(&data, "id");
-                    (id.len() <= 150
-                        && id.split(':').count() <= 2
-                        && id.split(':').all(|part| crate::util::ident(part).is_ok()))
-                    .then(|| id.to_owned())
+        if let Some(admit) = admit {
+            let _ = admit.send(());
+        }
+        // Only persist validated identifiers, never request bodies, passwords or Git URLs.
+        let target = match action.as_str() {
+            "domain-check" | "retry-https" => crate::util::hostname(field(&data, "domain"))
+                .ok()
+                .map(str::to_owned),
+            "service-control" | "service-config" | "service-restart" | "bind-domains"
+            | "lifecycle" | "remove-instance" | "project-version" => {
+                let id = field(&data, "id");
+                (id.len() <= 150
+                    && id.split(':').count() <= 2
+                    && id.split(':').all(|part| crate::util::ident(part).is_ok()))
+                .then(|| id.to_owned())
+            }
+            _ => None,
+        };
+        let result = self.dispatch(&action, data).await;
+        let record = match &result {
+            Ok(v) => json!({"ok":v}),
+            Err(e) => {
+                // Deploy and lifecycle errors already have an instance-specific entry.
+                if crate::trace::Trace::current().reason.is_none() {
+                    crate::trace::Trace::failure(&action, e);
+                    let label = match action.as_str() {
+                        "deploy" => "Развёртывание",
+                        "preview" => "Предпросмотр Compose",
+                        "lifecycle" => "Изменение состояния инстанса",
+                        "remove-instance" => "Удаление инстанса",
+                        "service-config" => "Настройка сервиса",
+                        "service-restart" => "Перезапуск сервиса",
+                        "service-control" => "Управление сервисом",
+                        "project-version" => "Проверка версии инстанса",
+                        "detect" => "Определение способа запуска",
+                        "cleanup-run" => "Очистка диска",
+                        "bind-domains" => "Обновление адресов",
+                        "route-firewall" => "Проверка портов UFW",
+                        "ports-apply" | "ports-confirm" | "ports-cancel" | "ports-preview" => {
+                            "Изменение портов"
+                        }
+                        "proxy-apply" | "proxy-confirm" | "proxy-cancel" | "proxy-preview" => {
+                            "Выбор прокси"
+                        }
+                        "route-save" | "route-delete" | "route-check" => "Настройка маршрута",
+                        "domain-check" => "Проверка HTTPS",
+                        "retry-https" => "Повторная настройка HTTPS",
+                        "update" => "Обновление Arivo",
+                        "save-storage" => "Настройка истории метрик",
+                        "save-cleanup" => "Расписание очистки",
+                        "save-rule" => "Правило автодеплоя",
+                        _ => "Операция",
+                    };
+                    let message = target.map_or_else(
+                        || format!("{label} · Ошибка"),
+                        |id| format!("{label} · {id}"),
+                    );
+                    let _ = self.db.audit("error", message).await;
                 }
-                _ => None,
-            };
-            let result = node.dispatch(&action, data).await;
-            let record = match &result {
-                Ok(v) => json!({"ok":v}),
-                Err(e) => {
-                    // Deploy and lifecycle errors already have an instance-specific entry.
-                    if crate::trace::Trace::current().reason.is_none() {
-                        crate::trace::Trace::failure(&action, e);
-                        let label = match action.as_str() {
-                            "deploy" => "Развёртывание",
-                            "preview" => "Предпросмотр Compose",
-                            "lifecycle" => "Изменение состояния инстанса",
-                            "service-config" => "Настройка сервиса",
-                            "service-restart" => "Перезапуск сервиса",
-                            "service-control" => "Управление сервисом",
-                            "project-version" => "Проверка версии инстанса",
-                            "detect" => "Определение способа запуска",
-                            "cleanup-run" => "Очистка диска",
-                            "bind-domains" => "Обновление адресов",
-                            "route-firewall" => "Проверка портов UFW",
-                            "ports-apply" | "ports-confirm" | "ports-cancel" | "ports-preview" => {
-                                "Изменение портов"
-                            }
-                            "proxy-apply" | "proxy-confirm" | "proxy-cancel" | "proxy-preview" => {
-                                "Выбор прокси"
-                            }
-                            "route-save" | "route-delete" | "route-check" => "Настройка маршрута",
-                            "domain-check" => "Проверка HTTPS",
-                            "retry-https" => "Повторная настройка HTTPS",
-                            "update" => "Обновление Arivo",
-                            "save-storage" => "Настройка истории метрик",
-                            "save-cleanup" => "Расписание очистки",
-                            "save-rule" => "Правило автодеплоя",
-                            _ => "Операция",
-                        };
-                        let message = target.map_or_else(
-                            || format!("{label} · Ошибка"),
-                            |id| format!("{label} · {id}"),
-                        );
-                        let _ = node.db.audit("error", message).await;
-                    }
-                    json!({"error":e.to_string()})
-                }
-            };
-            node.db
-                .run(move |c| {
-                    c.execute(
-                        "UPDATE operations SET result=? WHERE id=?",
-                        rusqlite::params![record.to_string(), key],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-            result
-        }))
-        .await?
+                json!({"error":e.to_string()})
+            }
+        };
+        self.db.finish_operation(key, fingerprint, record).await?;
+        result
     }
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
         match action {
@@ -454,7 +587,7 @@ impl Node {
             }
             "templates" => crate::templates::list(),
             "port-status" | "project-version" | "bind-domains" | "projects" | "preview"
-            | "deploy" | "detect" | "lifecycle" | "git-rule" | "save-rule" => {
+            | "deploy" | "detect" | "lifecycle" | "remove-instance" | "git-rule" | "save-rule" => {
                 self.project_call(action, data).await
             }
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
@@ -523,3 +656,7 @@ impl Node {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/node_operations.rs"]
+mod node_operations;

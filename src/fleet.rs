@@ -318,6 +318,13 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if op == "remove-instance" {
+            ensure!(
+                semver::Version::parse(&link.version)
+                    .is_ok_and(|v| v >= semver::Version::new(0, 3, 3)),
+                "Для удаления инстанса обновите агент до версии 0.3.3 или новее"
+            );
+        }
         if matches!(
             op,
             "ports"
@@ -1044,6 +1051,9 @@ mod tests {
         assert_eq!(ports["active"], false);
         assert_eq!(ports["unknown"], json!([]));
         for op in [
+            "remove-instance",
+            "lifecycle",
+            "bind-domains",
             "ports-preview",
             "ports-apply",
             "ports-confirm",

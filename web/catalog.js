@@ -1,10 +1,60 @@
-import { panel, state } from './client.js';
-import { html, select } from './components.js';
+import { panel, refresh, state } from './client.js';
+import { $, confirmAction, help, html, select, toast } from './components.js';
+import { nodeName, unavailable } from './targets.js';
 
 export const nameLimit = 128;
 export const readCatalog = (signal, node = state.node) => panel('domain-catalog', { node }, signal);
 export const changeCatalog = (action, names, zones = false, node = state.node) =>
   panel('domain-catalog', { node, action, names, zones });
+
+// A domain may have been deployed directly, without a catalog entry. Save
+// the name before detaching, but never let a late response change another view.
+export function confirmDetach({ source, host, target, detail, check, detach }) {
+  const node = state.node;
+  const server = state.nodes.find((s) => s.id === node);
+  if (unavailable(server) || source.closest('#view[aria-busy]')) return;
+  confirmAction(
+    'Отвязать домен?',
+    html`<span class="col break">
+      <span><small>Сервер</small><br /><b>${nodeName(server)}</b></span>
+      <span><b>${host}</b> → ${target}</span>
+      ${detail}
+      <span class="row">
+        <span>Имя останется в «Доменах». DNS, порты и данные сохранятся.</span>
+        ${help('Arivo снимает только выбранную привязку. Измените записи DNS у провайдера отдельно, если адрес больше не нужен.', 'Что будет с доменом')}
+      </span>
+    </span>`,
+    'Отвязать',
+    async () => {
+      const current = () =>
+        node === state.node && source.isConnected && confirm.isConnected && $('#modal').open;
+      if (!current()) return;
+      const primary = $('#modal [name=next_primary]');
+      if (primary) primary.disabled = true;
+      try {
+        const [binding, servers] = await Promise.all([
+          check(node),
+          server.local ? null : panel('nodes'),
+        ]);
+        if (!current()) return;
+        if (servers && unavailable(servers.find((s) => s.id === node)))
+          throw Error('Для отвязки нужен подключённый сервер с правом управления.');
+        await changeCatalog('add', [host], false, node);
+        if (!current()) return;
+        await detach(node, binding, primary?.value);
+        if (current()) {
+          toast('Домен отвязан · ' + host);
+          refresh();
+        }
+      } catch (error) {
+        if (current()) throw error;
+      } finally {
+        if (primary) primary.disabled = false;
+      }
+    },
+  );
+  const confirm = $('#modal [data-action=confirm]');
+}
 
 export function parseNames(value) {
   const values = value

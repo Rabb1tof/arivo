@@ -4,6 +4,7 @@ const { fixture, origin } = require('./control_fixture.cjs');
 
 module.exports = async function sessionControls(browser) {
   const page = await browser.newPage({ locale: 'ru-RU' });
+  const hits = await require('./ui_coverage.cjs').startCoverage(page, 'session-controls');
   page.setDefaultTimeout(7500);
   const api = await fixture(page);
   const by = (s) => page.locator(s);
@@ -243,6 +244,7 @@ module.exports = async function sessionControls(browser) {
     assert.match(await by('.readings').innerText(), /1,6 Мбит\/с/);
     console.log('ok  browser_traffic_separates_measured_rates_from_calendar_estimates');
     api.check();
+    await hits();
     assert.deepEqual(errors, []);
   } finally {
     await page.close();

@@ -1176,6 +1176,9 @@ async function run() {
     api.check();
     await hits();
     await require('./session_controls.cjs')(browser);
+    await require('./domain_detach.cjs')(browser);
+    await require('./instance_removal.cjs')(browser);
+    await require('./lifecycle.cjs')(browser);
   } finally {
     await browser.close();
   }

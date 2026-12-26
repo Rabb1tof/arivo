@@ -28,13 +28,14 @@ import {
   card,
   segmented,
 } from './components.js';
-import { state, call, mutate, go, refresh, stream } from './client.js';
+import { state, call, mutate, go, refresh, backgroundRefresh, stream } from './client.js';
 import { eventList } from './audit.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
 import { controlButtons } from './versions.js';
 import { submitTask } from './deployments.js';
+import { removeButton } from './instance-removal.js';
 
 async function openManaged(s, signal) {
   if (!s.managed_by || !s.running) return '';
@@ -265,6 +266,7 @@ on('service-menu', async (id, el) => {
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
       ${button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control })}
       ${settingsButton(s, 'Настройки сервиса')}
+      ${s.managed_by ? removeButton(s.managed_by, { service: true }) : ''}
       ${inventory.control && !isObserver() ? controlButtons(s) : ''}
       ${s.restart && !s.manage && !isObserver() ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     </div>`,
@@ -315,8 +317,7 @@ on('service-power', (id) => {
     async () => {
       if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');
       close();
-      await submitTask('service-control', { id, action }, { id, method: s.kind });
-      if (node === state.node) refresh();
+      await submitTask('service-control', { id, action }, { id, method: s.kind }, node);
     },
     s.running ? 'danger' : 'primary',
   );
@@ -332,24 +333,33 @@ onForm('configure-service', async (data, f, id) => {
   close();
   refresh();
 });
-on('restart-service', (id) =>
+on('restart-service', (id) => {
+  const node = state.node;
+  const service = found(id);
   confirmAction(
-    'Перезапустить ' + found(id).name + '?',
+    'Перезапустить ' + service.name + '?',
     'Активные подключения могут прерваться.',
     'Перезапустить',
     async () => {
-      if (found(id).manage)
+      if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');
+      close();
+      if (service.manage)
         await submitTask(
           'service-control',
           { id, action: 'restart' },
-          { id, method: found(id).kind },
+          { id, method: service.kind },
+          node,
         );
-      else await mutate('service-restart', { id });
+      else {
+        await mutate('service-restart', { id }, node);
+        if (node === state.node && ['services', 'workload'].includes(state.route))
+          backgroundRefresh();
+      }
+      if (node !== state.node) return;
       toast('Сервис перезапущен');
-      refresh();
     },
-  ),
-);
+  );
+});
 on('service-view', (id) => go('workload', id));
 on('show-logs', (id) => go('logs', id));
 on('service-metric', (id) => {
@@ -365,7 +375,7 @@ export async function workload(signal) {
     openManaged(svc, signal),
   ]);
   const isLive = svc.running;
-  const view = html`${heading(svc.name, html`<div class="actions">${open}${inventory.control && !isObserver() ? controlButtons(svc) : ''}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}</div>`)}
+  const view = html`${heading(svc.name, html`<div class="actions">${open}${inventory.control && !isObserver() ? controlButtons(svc) : ''}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}${svc.managed_by ? removeButton(svc.managed_by, { service: true }) : ''}</div>`)}
     <section class="card pad">
       ${heading(series[currentMetric][0], rangePicker())}
       ${segmented(

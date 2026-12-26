@@ -37,6 +37,37 @@ impl Pending {
 }
 
 impl Node {
+    // Drop automation in the same transaction as the cached instance, also on
+    // recovery from the executor's tombstone. A later project with the same
+    // name must never inherit the old webhook or its queued pushes.
+    pub(super) async fn forget_instance(&self, item: &Deployment) -> Result<()> {
+        let project = item.config.project.clone();
+        let instance = item.config.instance.clone();
+        let id = item.config.id();
+        self.db.run(move |c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM kv WHERE k=?", [format!("instance:{id}")])?;
+            let hook_key = format!("hook:{project}");
+            let git_remains: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE k GLOB 'instance:*'
+                 AND json_extract(v,'$.config.project')=? AND json_extract(v,'$.config.repo') <> '')",
+                [&project], |row| row.get(0),
+            )?;
+            if !git_remains {
+                tx.execute("DELETE FROM kv WHERE k=?", [hook_key])?;
+                tx.execute("DELETE FROM kv WHERE k GLOB 'pending-push:*' AND json_extract(v,'$.project')=?", [&project])?;
+            } else if let Some(mut hook) = store::get::<Hook>(&tx, &hook_key)? {
+                hook.rule.watch.retain(|name| name != &instance);
+                if hook.rule.mode == "existing" && hook.rule.watch.is_empty() {
+                    hook.rule.mode = "off".into();
+                }
+                store::put(&tx, &hook_key, &hook)?;
+            }
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
     pub async fn webhook(
         &self,
         key: &str,

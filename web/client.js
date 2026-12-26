@@ -2,6 +2,17 @@ import { checkBuild } from './reload.js';
 // A session needs both a tab-bound header and an independent HttpOnly cookie.
 // Neither alone grants access, including on another port of the same host.
 const sessionKey = 'arivo-session';
+export const pendingJobKey = 'arivo-pending-jobs';
+export function savedJobs() {
+  try {
+    const jobs = JSON.parse(sessionStorage.getItem(pendingJobKey) || '[]');
+    return jobs.filter(
+      (j) => Array.isArray(j) && typeof j[0] === 'string' && typeof j[1] === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
 let token = '';
 let scope = '';
 const validScope = (value) => typeof value === 'string' && /^arivo_[0-9a-f]{24}$/.test(value);
@@ -137,11 +148,15 @@ async function check(res, sentWith) {
     apiError: typeof data.error === 'string',
   });
 }
-export async function request(path, data = {}, signal, keepalive = false) {
+export async function request(path, data = {}, signal, keepalive = false, task = false) {
   const sentWith = token;
   const res = await fetch(apiPath(path), {
     method: 'POST',
-    headers: { ...headers(), 'Content-Type': 'application/json' },
+    headers: {
+      ...headers(),
+      'Content-Type': 'application/json',
+      ...(task ? { 'X-Arivo-Task': '1' } : {}),
+    },
     body: JSON.stringify(data),
     signal,
     keepalive,
@@ -227,15 +242,15 @@ export function refresh() {
   window.dispatchEvent(new Event('refresh'));
 }
 
-// F5 can land between the old and new listeners. Only bootstrap reads may be
-// retried, and only for the same signed-in tab and local proxy transition.
+// Both switching engines and adding/removing local ports can restart the
+// panel listener. Retry only bootstrap reads in the same signed-in tab.
 export async function startupRead(path, active = () => true) {
-  const marker = signedIn() && proxyTransition('local');
-  if (!marker || !['auth/status', 'panel/nodes', 'panel/settings'].includes(path))
-    return request(path);
+  const marker = () =>
+    proxyTransition('local')?.request_id || savedJobs().find(([, node]) => node === 'local')?.[0];
+  const id = signedIn() && marker();
+  if (!id || !['auth/status', 'panel/nodes', 'panel/settings'].includes(path)) return request(path);
   const session = token;
-  const current = () =>
-    active() && token === session && proxyTransition('local')?.request_id === marker.request_id;
+  const current = () => active() && token === session && marker() === id;
   const until = performance.now() + 60000;
   for (let delay = 500; ; delay = Math.min(delay * 2, 3000)) {
     try {

@@ -56,6 +56,15 @@
 .domain-identity {
   min-width: 0;
 }
+[data-instance-domains] .service-address {
+  align-items: center;
+}
+.service-link-text {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 11rem;
+  gap: 3px;
+}
 .domain-identity {
   display: flex;
   align-items: center;

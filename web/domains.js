@@ -27,6 +27,7 @@ import { state, call, mutate, refresh, panel, go } from './client.js';
 import { panelDomains, stagePanel, probePanel, failedCheck } from './panel-domains.js';
 import {
   changeCatalog,
+  confirmDetach,
   readCatalog,
   parseNames,
   inventory,
@@ -35,7 +36,9 @@ import {
   nameLimit,
 } from './catalog.js';
 import { domainValues, domainEditor } from './domain-fields.js';
-import { submitTask } from './deployments.js';
+import { deploying, submitTask } from './deployments.js';
+import { fixedPrimary, unlinkButton } from './publication.js';
+import { unavailable } from './targets.js';
 import { routeCards, serverProxy, disabledProxy } from './proxy.js';
 
 let items = [],
@@ -117,6 +120,10 @@ const freeNames = () => rows.filter((r) => r.kind === 'free').map((r) => r.host)
 function rowView(r) {
   const panelRow = r.kind === 'panel';
   const free = r.kind === 'free';
+  const project =
+    r.kind === 'app' && items.find((p) => p.id === r.instance && p.domains.includes(r.host));
+  const editable =
+    project && !deploying(project.id) && !unavailable(state.nodes.find((s) => s.id === state.node));
   const info = r.pending
     ? 'Ждёт подтверждения'
     : r.redirect_to
@@ -154,8 +161,10 @@ function rowView(r) {
             ${
               panelRow
                 ? button('domain-tab', 'Настроить', { id: 'panel', symbol: 'settings' })
-                : html`${iconButton('edit-domain', 'Изменить домен', 'settings', r.host)}
-                  ${iconButton('unlink', 'Отвязать домен', 'close', r.host)}`
+                : editable
+                  ? html`${fixedPrimary(project, r.host) ? '' : iconButton('edit-domain', 'Изменить домен', 'settings', r.host)}
+                    ${unlinkButton(project, r.host)}`
+                  : ''
             }`
       }
     </div>
@@ -577,26 +586,59 @@ onForm('bind-domain', async ({ id }, f) => {
   close();
   refresh();
 });
-on('unlink', (host) => {
-  const p = items.find((v) => v.domains.includes(host));
-  confirmAction(
-    'Отвязать ' + host + '?',
-    p.domains[0] === host && p.domains.length > 1
-      ? 'Основным станет ' + p.domains[1] + '. Остальные адреса продолжат работать.'
-      : 'Для этого адреса будет снят маршрут. Инстанс продолжит работу.',
-    'Отвязать',
-    async () => {
-      const node = state.node;
-      await changeCatalog('add', [host]);
-      if (node !== state.node) return;
-      await submitTask(
-        'bind-domains',
-        { id: p.id, domains: p.domains.filter((d) => d !== host), previous_domains: p.domains },
-        p,
-      );
-      refresh();
+on('unlink', async (host, source) => {
+  const node = state.node;
+  const card = source.closest('[data-instance-domains]');
+  const row = !card && rows.find((r) => r.kind === 'app' && r.host === host);
+  const id = card ? state.id : row?.instance;
+  const previous = card
+    ? card.dataset.instanceDomains.split(' ')
+    : items.find((p) => p.id === id)?.domains;
+  if (!previous?.includes(host) || deploying(id)) throw Error('Обновите список доменов.');
+  // The instance card has addresses, but only the route table knows whether
+  // an administrator configured a separate proxy outside Arivo.
+  const external = card
+    ? (await call('domains', {}, undefined, node)).some((r) => r.host === host && r.external)
+    : row.external;
+  if (!source.isConnected || state.node !== node || $('#modal').open) return;
+  const remaining = previous.filter((d) => d !== host);
+  const primary = previous[0] === host;
+  const effect = !remaining.length
+    ? 'Это последний домен инстанса. Arivo снимет его привязку.'
+    : !primary
+      ? 'Основной домен останется прежним · ' + previous[0]
+      : remaining.length === 1
+        ? 'Основным станет ' + remaining[0]
+        : select(
+            'next_primary',
+            'Новый основной домен',
+            remaining.map((d) => [d, d]),
+            remaining[0],
+          );
+  confirmDetach({
+    source,
+    host,
+    target: id,
+    detail: html`<span>${effect}</span>
+      ${external ? html`<span>Удалите правило во внешнем прокси вручную, иначе сайт может остаться доступным.</span>` : ''}`,
+    async check(node) {
+      const current = (await call('projects', {}, undefined, node)).find((p) => p.id === id);
+      if (
+        !current ||
+        fixedPrimary(current, host) ||
+        JSON.stringify(current.domains) !== JSON.stringify(previous)
+      )
+        throw Error('Домены инстанса изменились. Обновите список и проверьте адреса.');
+      return current;
     },
-  );
+    async detach(node, project, next) {
+      const domains =
+        next && remaining.includes(next)
+          ? [next, ...remaining.filter((d) => d !== next)]
+          : remaining;
+      await submitTask('bind-domains', { id, domains, previous_domains: previous }, project, node);
+    },
+  });
 });
 on('verify-domain', async (host, b) => {
   const root = b.closest('.list-row').querySelector('.check-result');

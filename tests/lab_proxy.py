@@ -918,6 +918,41 @@ def reinstall(installer, panel, credentials, mode):
     print("ok  signed reinstall retained owner and selected engine")
 
 
+def lifecycle_through_panel(gateway, session, app):
+    # Unpublishing the app's public port can restart the proxy serving the
+    # panel itself. Submit exactly once through the owner's real HTTPS session.
+    for action, running in (("stop", False), ("start", True)):
+        key = str(uuid.uuid4())
+        payload = dict(request_id=key, id=app["id"], action=action)
+        ack, _ = gateway.api(PANEL, "nodes/local/lifecycle", payload,
+                             session | {"X-Arivo-Task": "1"})
+        assert ack == {"accepted": True, "request_id": key}
+
+        def result():
+            value, _ = gateway.api(PANEL, "nodes/local/project-result", {"id": key}, session)
+            assert value["state"] != "running"
+            return value
+
+        value = eventually(result, 45)
+        assert value["state"] == "done", value.get("error")
+        updated = value["result"]
+        assert updated["runtime"]["running"] is running
+        assert updated["runtime"]["release"] == app["runtime"]["release"]
+        assert updated["publish"] == PUBLISH and updated["domains"] == app["domains"]
+        current, _ = gateway.api(PANEL, "nodes/local/projects", headers=session)
+        assert next(p for p in current if p["id"] == app["id"])["runtime"]["running"] is running
+        jobs, _ = gateway.api(PANEL, "nodes/local/deployment-tasks", headers=session)
+        assert [j["state"] for j in jobs if j["id"] == key] == ["done"]
+        gateway.panel()
+        gateway.stack()
+        if running:
+            eventually(lambda: gateway.site(cookie=session["Cookie"]))
+        else:
+            assert_closed(PUBLISH)
+    print("ok  lifecycle_through_panel_keeps_session_releases_port_and_restores_site")
+    return updated
+
+
 def managed(panel, credentials, project, options):
     mode = options.mode
     app, gateway = deploy_site(panel, project, mode)
@@ -935,6 +970,8 @@ def managed(panel, credentials, project, options):
     root("systemctl", "restart", "arivo-broker.socket")
     assert check_engine(panel, mode, True) == proxy
     session = gateway.login(PANEL, credentials, scoped=mode == "caddy")
+    app = lifecycle_through_panel(gateway, session, app)
+    proxy = check_engine(panel, mode, True)
     if mode == "traefik" and os.environ.get("ARIVO_PROXY_REALITY_DIR"):
         from lab_proxy_reality import exercise_reality
 

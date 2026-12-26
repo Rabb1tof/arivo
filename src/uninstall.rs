@@ -8,6 +8,7 @@ use crate::{
     util::{ident, print_line, write_atomic},
 };
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -57,6 +58,128 @@ struct App {
     networks: BTreeSet<String>,
     tags: BTreeSet<String>,
     images: BTreeMap<String, String>,
+    releases: BTreeSet<String>,
+    kept_work: BTreeSet<String>,
+    kept_volumes: BTreeMap<String, String>,
+    clones: BTreeSet<String>,
+    copies: BTreeSet<String>,
+    created_uid: Option<u32>,
+}
+
+// Keep only enough ownership information for a later explicit reinstall
+// or purge. Never put env, command lines, Git credentials or keys here.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retained {
+    id: String,
+    method: Method,
+    template: String,
+    uid: Option<u32>,
+    work: BTreeSet<String>,
+    volumes: BTreeMap<String, String>,
+    pending: bool,
+}
+
+impl Retained {
+    fn read(path: &Path, key: &str) -> Result<Self> {
+        let kept: Self = serde_json::from_slice(&read_limited(path, 1024 * 1024)?)?;
+        let prefix = format!("{key}_");
+        ensure!(
+            workload_id(&kept.id) == key
+                && kept.uid != Some(0)
+                && kept.work.iter().all(|rel| release_name(rel))
+                && (kept.method == Method::Compose || kept.volumes.is_empty())
+                && kept.volumes.iter().all(|(name, stamp)| name
+                    .strip_prefix(&prefix)
+                    .is_some_and(|n| ident(n).is_ok())
+                    && stamp.len() == 64
+                    && stamp.bytes().all(|b| b.is_ascii_hexdigit())),
+            "Не удалось подтвердить принадлежность сохранённых данных"
+        );
+        Ok(kept)
+    }
+
+    fn compatible(&self, cfg: &Config, automatic: bool) -> Result<()> {
+        ensure!(
+            !self.pending,
+            "Не завершена очистка предыдущего инстанса. Проверьте ресурсы на сервере"
+        );
+        ensure!(
+            !automatic
+                && !cfg.automatic
+                && cfg.id() == self.id
+                && cfg.method == self.method
+                && cfg.template == self.template,
+            "Для этого имени сохранены данные. Установите вручную тот же тип приложения и шаблон или выберите другое имя"
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn check_reuse(root: &Path, cfg: &Config, automatic: bool) -> Result<()> {
+    let dir = crate::runtime::state_dir(root, &cfg.id());
+    if dir.join("active.json").try_exists()? {
+        return Ok(());
+    }
+    let path = dir.join("retained.json");
+    if regular(&path)? {
+        let kept = Retained::read(&path, &cfg.runtime())?;
+        kept.compatible(cfg, automatic)?;
+        if let Some(uid) = kept.uid {
+            ensure!(
+                account(&cfg.runtime(), "/nonexistent")? == Some(uid),
+                "Изменился владелец сохранённых данных"
+            );
+            let native = native_path(&cfg.runtime());
+            if cfg.method == Method::Systemd && (native.is_symlink() || native.try_exists()?) {
+                check_tree(&native)?;
+                ensure!(
+                    fs::symlink_metadata(native)?.uid() == uid,
+                    "Изменился каталог сохранённых данных"
+                );
+            }
+        }
+    } else if regular(&dir.join("removed"))? {
+        // Earlier versions kept entire release manifests after a removal.
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let path = entry.path().join("manifest.json");
+            if regular(&path)? {
+                let old: Deployment = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
+                ensure!(
+                    !automatic
+                        && !cfg.automatic
+                        && old.config.id() == cfg.id()
+                        && old.config.method == cfg.method
+                        && old.config.template == cfg.template,
+                    "Для этого имени остались данные прежней установки. Выберите другое имя инстанса"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn release_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) async fn check_retained_volumes(root: &Path, cfg: &Config) -> Result<()> {
+    let path = crate::runtime::state_dir(root, &cfg.id()).join("retained.json");
+    if regular(&path)? {
+        let key = cfg.runtime();
+        let kept = Retained::read(&path, &key)?;
+        for (name, stamp) in kept.volumes {
+            ensure!(
+                volume_stamp(&key, &name).await?.0 == stamp,
+                "Сохранённый том {name} был заменён"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn regular(path: &Path) -> Result<bool> {
@@ -117,6 +240,11 @@ impl App {
             }
             Method::Compose => self.compose = true,
         }
+        if cfg.method == Method::Systemd && cfg.repo.is_empty() {
+            self.copies.insert(release.into());
+        } else if cfg.method != Method::Systemd && !cfg.repo.is_empty() {
+            self.clones.insert(release.into());
+        }
         Ok(())
     }
     fn compose_assets(&mut self, key: &str, rel: &str, model: &Value) -> Result<()> {
@@ -139,15 +267,23 @@ impl App {
             self.tags.insert(tag);
         }
         if let Some(volumes) = model["volumes"].as_object() {
-            for name in volumes.keys() {
+            for (name, options) in volumes {
                 ident(name)?;
+                ensure!(
+                    options.is_null() || options.as_object().is_some_and(|o| o.is_empty()),
+                    "Обнаружен внешний или изменённый том"
+                );
                 self.volumes.insert(format!("{key}_{name}"));
             }
         }
         self.networks.insert(format!("{key}_default"));
         if let Some(networks) = model["networks"].as_object() {
-            for name in networks.keys() {
+            for (name, options) in networks {
                 ident(name)?;
+                ensure!(
+                    options.is_null() || options.as_object().is_some_and(|o| o.is_empty()),
+                    "Обнаружена внешняя или изменённая сеть"
+                );
                 self.networks.insert(format!("{key}_{name}"));
             }
         }
@@ -156,7 +292,7 @@ impl App {
     }
 }
 
-fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
+fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
     let mut apps = BTreeMap::new();
     if !base.is_symlink() && !base.try_exists()? {
         return Ok(apps);
@@ -165,6 +301,9 @@ fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
     for item in fs::read_dir(base)? {
         let item = item?;
         let key = item.file_name().to_string_lossy().to_string();
+        if only.is_some_and(|target| target != key) {
+            continue;
+        }
         ensure!(
             generated_name(&key) && item.file_type()?.is_dir(),
             "Неизвестный каталог в instances. Удаление отменено"
@@ -172,6 +311,25 @@ fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
         let dir = item.path();
         root_directory(&dir)?;
         let mut app = App::default();
+        let kept = dir.join("retained.json");
+        if regular(&kept)? {
+            let retained = Retained::read(&kept, &key)?;
+            app.label = retained.id;
+            app.kept_work = retained.work;
+            app.volumes.extend(retained.volumes.keys().cloned());
+            app.kept_volumes = retained.volumes;
+            match retained.method {
+                Method::Systemd => app.native = true,
+                Method::Docker => app.docker = true,
+                Method::Compose => app.compose = true,
+            }
+        }
+        let account_file = dir.join("account.uid");
+        if regular(&account_file)? {
+            let uid = String::from_utf8(read_limited(&account_file, 32)?)?.parse::<u32>()?;
+            ensure!(uid > 0, "Неверный владелец приложения");
+            app.created_uid = Some(uid);
+        }
         let receipt = dir.join("owner");
         if regular(&receipt)? {
             let text = String::from_utf8(read_limited(&receipt, 256)?)?;
@@ -184,6 +342,10 @@ fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
                         |(project, instance)| ident(project).is_ok() && ident(instance).is_ok()
                     ),
                 "Неверный владелец {key}"
+            );
+            ensure!(
+                app.label.is_empty() || app.label == id,
+                "Не совпадает владелец сохранённых данных"
             );
             app.label = id.to_owned();
             match kind {
@@ -200,11 +362,9 @@ fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
             let manifest = if rel == "active.json" {
                 path.clone()
             } else if entry.file_type()?.is_dir() {
-                ensure!(
-                    rel.len() == 32 && rel.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "Неизвестный релиз {key}"
-                );
+                ensure!(release_name(&rel), "Неизвестный релиз {key}");
                 root_directory(&path)?;
+                app.releases.insert(rel.clone());
                 app.images
                     .extend(crate::containers::release_images(&path, &key, &rel)?);
                 let compose = path.join("compose.json");
@@ -216,7 +376,11 @@ fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
                     )?;
                 }
                 path.join("manifest.json")
-            } else if rel == "owner" || rel == "removed" && regular(&path)? {
+            } else if matches!(
+                rel.as_str(),
+                "owner" | "removed" | "retained.json" | "account.uid" | "outline-identity.json"
+            ) && regular(&path)?
+            {
                 continue;
             } else {
                 bail!("Неизвестный файл в {}", dir.display())
@@ -236,6 +400,10 @@ fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
             app.register(&key, &d.config, &d.runtime.release)?;
         }
         if app.label.is_empty() {
+            if app.releases.is_empty() && regular(&dir.join("removed"))? {
+                // A tombstone is only for reconciliation with the panel.
+                continue;
+            }
             // Old failed, never-activated deployments may have no manifest.
             // There is no proof of an associated system user or systemd unit.
             app.label = format!("{key} (незавершённая сборка)");
@@ -256,24 +424,150 @@ async fn docker(args: &[&str]) -> Result<String> {
 #[derive(Default)]
 struct Objects {
     containers: Vec<String>,
-    networks: Vec<String>,
+    running: Vec<String>,
+    networks: BTreeMap<String, String>,
     volumes: Vec<String>,
+    volume_stamps: BTreeMap<String, String>,
+    mountpoints: Vec<PathBuf>,
     tags: BTreeMap<String, String>,
 }
 
+fn check_container(
+    item: &Deployment,
+    app: &App,
+    name: &str,
+    owner: &str,
+    project: &str,
+    details: &str,
+) -> Result<bool> {
+    let key = item.config.runtime();
+    ensure!(
+        owner == key
+            && item
+                .runtime
+                .targets
+                .iter()
+                .any(|target| target.strip_prefix("docker:") == Some(name)),
+        "Не удалось подтвердить владельца контейнера"
+    );
+    let cols = details.trim().split('|').collect::<Vec<_>>();
+    let [image, service, release, running] = cols.as_slice() else {
+        bail!("Неверное описание контейнера");
+    };
+    let version = item.runtime.release.get(..12).context("Неверный релиз")?;
+    let tag = match item.config.method {
+        Method::Docker if name == key => format!("{key}:{version}"),
+        Method::Compose if project == key && *release == version => {
+            ident(service)?;
+            format!("{key}-{}:{version}", service.to_ascii_lowercase())
+        }
+        _ => bail!("Контейнер не соответствует релизу инстанса"),
+    };
+    ensure!(
+        app.tags.contains(&tag) && app.images.get(&tag).is_some_and(|id| id == image),
+        "Образ контейнера не совпадает с манифестом инстанса"
+    );
+    Ok(running.parse()?)
+}
+
+fn compose_label(value: &Value, key: &str, name: &str, kind: &str) -> Result<()> {
+    let suffix = name
+        .strip_prefix(&format!("{key}_"))
+        .context("Ресурс не принадлежит инстансу")?;
+    ident(suffix)?;
+    ensure!(
+        value["Name"] == name
+            && value["Labels"]["com.docker.compose.project"] == key
+            && value["Labels"][format!("com.docker.compose.{kind}")] == suffix,
+        "Не подтверждён владелец Docker-ресурса {name}"
+    );
+    Ok(())
+}
+
+fn volume_identity(v: &Value, key: &str, name: &str) -> Result<(String, PathBuf)> {
+    compose_label(v, key, name, "volume")?;
+    ensure!(
+        v["Driver"] == "local"
+            && v["Scope"] == "local"
+            && (v["Options"].is_null() || v["Options"].as_object().is_some_and(|o| o.is_empty())),
+        "Том {name} имеет нестандартное хранилище"
+    );
+    let path = Path::new(crate::util::text(v, "Mountpoint")?);
+    ensure!(
+        path.is_absolute()
+            && path.file_name().is_some_and(|n| n == "_data")
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == name)
+            && v["CreatedAt"].as_str().is_some_and(|ts| !ts.is_empty()),
+        "Неизвестный каталог тома {name}"
+    );
+    let stamp = crate::util::digest(serde_json::to_vec(&(
+        &v["Name"],
+        &v["CreatedAt"],
+        &v["Mountpoint"],
+        &v["Labels"],
+    ))?);
+    Ok((stamp, path.to_owned()))
+}
+
+async fn volume_stamp(key: &str, name: &str) -> Result<(String, PathBuf)> {
+    let raw = docker(&["volume", "inspect", "--format", "{{json .}}", name]).await?;
+    let (stamp, path) = volume_identity(&serde_json::from_str(&raw)?, key, name)?;
+    ensure!(
+        path.canonicalize()? == path,
+        "Каталог тома {name} перенаправлен"
+    );
+    check_tree(&path)?;
+    Ok((stamp, path))
+}
+
 impl Objects {
-    async fn discover(apps: &BTreeMap<String, App>) -> Result<Self> {
+    async fn discover(
+        apps: &BTreeMap<String, App>,
+        selected: Option<(&Deployment, bool)>,
+    ) -> Result<Self> {
         let mut out = Self::default();
         if !apps.values().any(|a| a.docker || a.compose) {
             return Ok(out);
         }
-        let items=docker(&["ps","--all","--no-trunc","--filter","label=io.arivo.instance","--format",
-            "{{.ID}}|{{.Names}}|{{.Label \"io.arivo.instance\"}}|{{.Label \"com.docker.compose.project\"}}"]).await?;
+        // Include unlabelled containers: a replacement with an expected
+        // name is an ownership conflict, not evidence that the old one left.
+        let format = "{{.ID}}|{{.Names}}|{{.Label \"io.arivo.instance\"}}|{{.Label \"com.docker.compose.project\"}}";
+        let items = if selected.is_some() {
+            docker(&["ps", "--all", "--no-trunc", "--format", format]).await?
+        } else {
+            docker(&[
+                "ps",
+                "--all",
+                "--no-trunc",
+                "--filter",
+                "label=io.arivo.instance",
+                "--format",
+                format,
+            ])
+            .await?
+        };
         for row in items.lines() {
             let cols = row.split('|').collect::<Vec<_>>();
             let [id, name, key, compose] = cols.as_slice() else {
                 bail!("Неверный формат инвентаризации Docker")
             };
+            if let Some((item, _)) = selected {
+                let expected = item.config.runtime();
+                if *key == expected
+                    || *compose == expected
+                    || *name == expected
+                    || item
+                        .runtime
+                        .targets
+                        .iter()
+                        .any(|t| t.strip_prefix("docker:") == Some(*name))
+                {
+                    ensure!(*key == expected, "Найден посторонний контейнер в проекте");
+                }
+            }
             let Some(app) = apps.get(*key) else { continue };
             ensure!(
                 id.len() == 64
@@ -281,6 +575,13 @@ impl Objects {
                     && (app.docker && name == key || app.compose && compose == key),
                 "Неясный владелец контейнера {name}"
             );
+            if let Some((item, _)) = selected {
+                let details=docker(&["container","inspect","--format",
+                    r#"{{.Image}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "io.arivo.release"}}|{{.State.Running}}"#,id]).await?;
+                if check_container(item, app, name, key, compose, &details)? {
+                    out.running.push((*id).into());
+                }
+            }
             out.containers.push((*id).into());
         }
         let images = docker(&[
@@ -301,9 +602,25 @@ impl Objects {
             }
             if app.compose {
                 let filter = format!("label=com.docker.compose.project={key}");
-                let list =
-                    docker(&["volume", "ls", "--filter", &filter, "--format", "{{.Name}}"]).await?;
+                let list = if selected.is_some() {
+                    docker(&["volume", "ls", "--format", "{{.Name}}"]).await?
+                } else {
+                    docker(&["volume", "ls", "--filter", &filter, "--format", "{{.Name}}"]).await?
+                };
                 for name in list.lines().filter(|v| app.volumes.contains(*v)) {
+                    if selected.is_some() || app.kept_volumes.contains_key(name) {
+                        let (stamp, mount) = volume_stamp(key, name).await?;
+                        ensure!(
+                            app.kept_volumes.get(name).is_none_or(|old| old == &stamp),
+                            "Том {name} был заменён"
+                        );
+                        out.volume_stamps.insert(name.into(), stamp);
+                        if selected.is_some_and(|(_, purge)| !purge) {
+                            out.volumes.push(name.into());
+                            continue;
+                        }
+                        out.mountpoints.push(mount);
+                    }
                     let users = docker(&[
                         "ps",
                         "--all",
@@ -321,16 +638,44 @@ impl Objects {
                     );
                     out.volumes.push(name.into());
                 }
-                let networks = docker(&[
-                    "network",
-                    "ls",
-                    "--filter",
-                    &filter,
-                    "--format",
-                    "{{.Name}}",
-                ])
-                .await?;
+                let networks = if selected.is_some() {
+                    docker(&["network", "ls", "--format", "{{.Name}}"]).await?
+                } else {
+                    docker(&[
+                        "network",
+                        "ls",
+                        "--filter",
+                        &filter,
+                        "--format",
+                        "{{.Name}}",
+                    ])
+                    .await?
+                };
                 for name in networks.lines().filter(|v| app.networks.contains(*v)) {
+                    if let Some((_, purge)) = selected {
+                        let raw =
+                            docker(&["network", "inspect", "--format", "{{json .}}", name]).await?;
+                        let v: Value = serde_json::from_str(&raw)?;
+                        compose_label(&v, key, name, "network")?;
+                        ensure!(
+                            v["Driver"] == "bridge" && v["Scope"] == "local",
+                            "Нестандартная сеть Docker"
+                        );
+                        if v["Containers"]
+                            .as_object()
+                            .is_some_and(|m| m.keys().any(|id| !out.containers.contains(id)))
+                        {
+                            ensure!(!purge, "В сети {name} есть сторонний контейнер");
+                            continue;
+                        }
+                        let id = crate::util::text(&v, "Id")?;
+                        ensure!(
+                            id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+                            "Неверный ID сети"
+                        );
+                        out.networks.insert(name.into(), id.into());
+                        continue;
+                    }
                     let members = docker(&[
                         "network",
                         "inspect",
@@ -345,7 +690,7 @@ impl Objects {
                             .all(|id| out.containers.iter().any(|ours| ours == id)),
                         "В сети {name} есть сторонний контейнер"
                     );
-                    out.networks.push(name.into());
+                    out.networks.insert(name.into(), name.into());
                 }
             }
         }
@@ -355,7 +700,7 @@ impl Objects {
         for id in &self.containers {
             docker(&["container", "rm", "--force", "--volumes", id]).await?;
         }
-        for name in &self.networks {
+        for name in self.networks.values() {
             docker(&["network", "rm", name]).await?;
         }
         for name in &self.volumes {
@@ -387,8 +732,13 @@ pub(crate) fn check_tree(path: &Path) -> Result<()> {
                 .lines()
                 .filter_map(|s| s.split_ascii_whitespace().nth(4))
             {
+                let mount = entry
+                    .replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\");
                 ensure!(
-                    !Path::new(entry).starts_with(path),
+                    !Path::new(&mount).starts_with(path),
                     "Есть подключённая файловая система в {}. Сначала отключите её",
                     path.display()
                 );
@@ -481,6 +831,646 @@ fn preflight(apps: &BTreeMap<String, App>) -> Result<()> {
     }
     Ok(())
 }
+// A per-instance removal must not infer ownership of arbitrary children in
+// the application root. The workload may write inside its release only.
+fn work_data(work: &Path, app: &App, uid: Option<u32>) -> Result<BTreeSet<String>> {
+    let mut keep = BTreeSet::new();
+    if !work.try_exists()? {
+        return Ok(keep);
+    }
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if let Some(rel) = name.strip_suffix(".sh") {
+            ensure!(
+                app.native
+                    && app.releases.contains(rel)
+                    && meta.is_file()
+                    && meta.uid() == 0
+                    && meta.mode() & 0o022 == 0,
+                "Посторонний файл запуска в каталоге инстанса"
+            );
+            continue;
+        }
+        ensure!(
+            meta.is_dir()
+                && (app.releases.contains(&name) || app.kept_work.contains(&name))
+                && uid == Some(meta.uid()),
+            "Неизвестный владелец рабочего каталога инстанса"
+        );
+        // A container's Git checkout is build input, not a bind mount. A
+        // native service can also keep its own files in its working tree.
+        for file in fs::read_dir(&path)? {
+            let file = file?;
+            if app.clones.contains(&name)
+                && file.file_name() == "repo"
+                && file.file_type()?.is_dir()
+            {
+                continue;
+            }
+            if app.copies.contains(&name)
+                && file.file_name() == "app"
+                && file.file_type()?.is_file()
+                && file.metadata()?.mode() & 0o777 == 0o500
+            {
+                continue;
+            }
+            keep.insert(name.clone());
+            break;
+        }
+    }
+    Ok(keep)
+}
+
+fn check_control(dir: &Path, app: &App) -> Result<()> {
+    check_tree(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            for file in fs::read_dir(entry.path())? {
+                let file = file?;
+                let meta = file.metadata()?;
+                ensure!(
+                    matches!(
+                        file.file_name().to_str(),
+                        Some(
+                            "manifest.json"
+                                | "command"
+                                | "environment"
+                                | "env"
+                                | "image"
+                                | "compose-images.json"
+                                | "compose.json"
+                                | "outline.crt"
+                                | "outline.key"
+                        )
+                    ) && meta.is_file()
+                        && meta.uid() == 0
+                        && meta.mode() & 0o022 == 0,
+                    "Посторонний файл в описании релиза"
+                );
+            }
+        } else {
+            let meta = entry.metadata()?;
+            ensure!(
+                meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
+                "Не удалось подтвердить владельца файлов инстанса"
+            );
+        }
+    }
+    ensure!(!app.releases.is_empty(), "Отсутствуют файлы релиза");
+    Ok(())
+}
+
+// A bind into another container lives in its mount namespace, outside
+// /proc/self/mountinfo. Check both direct binds and named volume sources.
+fn check_sources(paths: &[PathBuf], mounts: &Value) -> Result<()> {
+    if mounts.is_null() {
+        return Ok(());
+    }
+    for mount in mounts
+        .as_array()
+        .context("Не удалось проверить подключения контейнера")?
+    {
+        let Some(source) = mount["Source"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        check_source(paths, Path::new(source))?;
+    }
+    Ok(())
+}
+
+fn check_source(paths: &[PathBuf], source: &Path) -> Result<()> {
+    let canonical = source.canonicalize().unwrap_or_else(|_| source.to_owned());
+    for candidate in [source, &canonical] {
+        ensure!(
+            paths
+                .iter()
+                .all(|p| !candidate.starts_with(p) && !p.starts_with(candidate)),
+            "Каталог инстанса используется другим контейнером или томом"
+        );
+    }
+    Ok(())
+}
+
+fn check_peer(objects: &mut Objects, paths: &[PathBuf], purge: bool, peer: &Value) -> Result<()> {
+    check_sources(paths, &peer["mounts"])?;
+    // Docker network inspect only reports live endpoints. An exited or
+    // never-started container can still need that network on its next start.
+    let attached = peer["networks"].as_object();
+    ensure!(
+        attached.is_some() || peer["networks"].is_null(),
+        "Не удалось проверить сети контейнера"
+    );
+    let mode = peer["mode"].as_str().unwrap_or_default();
+    let shared = |name: &str, id: &str| {
+        mode == name
+            || mode == id
+            || attached.is_some_and(|networks| {
+                networks.contains_key(name) || networks.values().any(|net| net["NetworkID"] == id)
+            })
+    };
+    if purge {
+        ensure!(
+            !objects.networks.iter().any(|(name, id)| shared(name, id)),
+            "Сеть инстанса нужна другому контейнеру"
+        );
+    } else {
+        objects.networks.retain(|name, id| !shared(name, id));
+    }
+    Ok(())
+}
+
+async fn check_foreign_mounts(objects: &mut Objects, paths: &[PathBuf], purge: bool) -> Result<()> {
+    if objects.networks.is_empty()
+        && objects.containers.is_empty()
+        && objects.mountpoints.is_empty()
+        && !Path::new("/var/run/docker.sock").try_exists()?
+    {
+        return Ok(());
+    }
+    let rows = docker(&["ps", "--all", "--quiet", "--no-trunc"]).await?;
+    let ids: Vec<_> = rows
+        .lines()
+        .filter(|id| !objects.containers.iter().any(|ours| ours == id))
+        .collect();
+    for batch in ids.chunks(64) {
+        ensure!(
+            batch
+                .iter()
+                .all(|id| id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())),
+            "Неизвестный контейнер Docker"
+        );
+        let mut args = vec![
+            "container",
+            "inspect",
+            "--format",
+            r#"{"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}},"mode":{{json .HostConfig.NetworkMode}}}"#,
+        ];
+        args.extend_from_slice(batch);
+        let mounts = docker(&args).await?;
+        ensure!(
+            mounts.lines().count() == batch.len(),
+            "Изменился список контейнеров"
+        );
+        for line in mounts.lines() {
+            check_peer(objects, paths, purge, &serde_json::from_str(line)?)?;
+        }
+    }
+    // The local volume driver can mount a host directory at its own _data.
+    // Mounts.Source then hides the original path, including for stopped peers.
+    // Only project local paths; never fetch option strings or network devices.
+    let names = docker(&["volume", "ls", "--filter", "driver=local", "--quiet"]).await?;
+    let names: Vec<_> = names.lines().collect();
+    for batch in names.chunks(64) {
+        ensure!(
+            batch
+                .iter()
+                .all(|s| s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)),
+            "Неизвестный том Docker"
+        );
+        let mut args = vec![
+            "volume",
+            "inspect",
+            "--format",
+            r#"{{with .Options}}{{with index . "device"}}{{if and (eq (slice . 0 1) "/") (or (eq (len .) 1) (ne (slice . 0 2) "//"))}}{{json .}}{{end}}{{end}}{{end}}"#,
+        ];
+        args.extend_from_slice(batch);
+        check_volume_devices(paths, &docker(&args).await?)?;
+    }
+    Ok(())
+}
+
+fn check_volume_devices(paths: &[PathBuf], devices: &str) -> Result<()> {
+    for value in devices.lines().filter(|s| !s.trim().is_empty()) {
+        let path: PathBuf =
+            serde_json::from_str(value).context("Не удалось проверить источник тома")?;
+        ensure!(path.is_absolute(), "Не удалось определить путь тома");
+        check_source(paths, &path)?;
+    }
+    Ok(())
+}
+
+struct Removal {
+    key: String,
+    dir: PathBuf,
+    app: App,
+    objects: Objects,
+    unit: Option<(bool, bool)>,
+    retained: Retained,
+    purge: bool,
+}
+
+impl Removal {
+    async fn prepare(root: &Path, item: &Deployment, purge: bool) -> Result<Self> {
+        root_directory(root)?;
+        let key = item.config.runtime();
+        let base = root.join("instances");
+        let dir = base.join(&key);
+        let mut apps = inventory(&base, Some(&key))?;
+        let app = apps
+            .get(&key)
+            .context("Нет сведений о владельце инстанса")?;
+        let method = item.config.method;
+        ensure!(
+            app.label == item.config.id()
+                && app.releases.contains(&item.runtime.release)
+                && app.native == (method == Method::Systemd)
+                && app.docker == (method == Method::Docker)
+                && app.compose == (method == Method::Compose),
+            "Неверные данные владельца инстанса"
+        );
+        check_control(&dir, app)?;
+        let control = dir.join(&item.runtime.release);
+        ensure!(
+            regular(&control.join("manifest.json"))?
+                && (!app.compose || regular(&control.join("compose.json"))?),
+            "Не сохранилось полное описание активного релиза"
+        );
+        if regular(&dir.join("outline-identity.json"))? {
+            ensure!(
+                item.config.template == "outline",
+                "Найдены ключи другого шаблона"
+            );
+        }
+        preflight(&apps)?;
+        let log = root.join(format!("{key}.build.log"));
+        if regular(&log)? {
+            ensure!(
+                fs::metadata(log)?.uid() == 0,
+                "Посторонний файл журнала сборки"
+            );
+        }
+        let uid = account(&key, "/nonexistent")?;
+        ensure!(
+            app.created_uid.is_none() || app.created_uid == uid,
+            "Изменился пользователь приложения"
+        );
+        let work = work_data(&Path::new(APPS).join(&key), app, uid)?;
+        let unit = if app.native {
+            let name = format!("{key}.service");
+            let path = Path::new(SYSTEM).join(&name);
+            if regular(&path)? {
+                let contents = fs::read_to_string(&path)?;
+                let rel = &item.runtime.release;
+                ensure!(
+                    contents
+                        .lines()
+                        .any(|l| l == format!("ExecStart=/bin/sh {APPS}/{key}/{rel}.sh"))
+                        && contents
+                            .lines()
+                            .any(|l| l == format!("StateDirectory={key}")),
+                    "Изменена служба инстанса"
+                );
+                let status = output(
+                    program("/usr/bin/systemctl").args([
+                        "show",
+                        "--property=FragmentPath",
+                        "--property=DropInPaths",
+                        "--property=ActiveState",
+                        "--property=UnitFileState",
+                        &name,
+                    ]),
+                    8,
+                    16384,
+                )
+                .await?;
+                let status = std::str::from_utf8(&status)?;
+                ensure!(
+                    status
+                        .lines()
+                        .any(|l| l == format!("FragmentPath={}", path.display()))
+                        && !status
+                            .lines()
+                            .any(|l| l.starts_with("DropInPaths=") && l != "DropInPaths="),
+                    "Служба имеет сторонние переопределения"
+                );
+                Some((
+                    status.lines().any(|l| l == "UnitFileState=enabled"),
+                    status.lines().any(|l| {
+                        matches!(
+                            l,
+                            "ActiveState=active"
+                                | "ActiveState=activating"
+                                | "ActiveState=reloading"
+                        )
+                    }),
+                ))
+            } else {
+                ensure!(!item.runtime.running, "Не найден файл работающей службы");
+                None
+            }
+        } else {
+            None
+        };
+        let objects = Objects::discover(&apps, Some((item, purge))).await?;
+        let retained = Retained {
+            id: item.config.id(),
+            method,
+            template: item.config.template.clone(),
+            uid,
+            work,
+            volumes: objects.volume_stamps.clone(),
+            pending: true,
+        };
+        let mut plan = Self {
+            app: apps.remove(&key).unwrap(),
+            objects,
+            key,
+            dir,
+            unit,
+            retained,
+            purge,
+        };
+        let protected = plan.removal_paths(
+            root,
+            &Path::new(APPS).join(&plan.key),
+            &native_path(&plan.key),
+        )?;
+        check_foreign_mounts(&mut plan.objects, &protected, purge).await?;
+        Ok(plan)
+    }
+
+    fn removal_paths(&self, root: &Path, work: &Path, native: &Path) -> Result<Vec<PathBuf>> {
+        let mut paths = vec![
+            self.dir.clone(),
+            root.join(format!("{}.build.log", self.key)),
+        ];
+        if self.purge || self.retained.work.is_empty() {
+            paths.push(work.to_owned());
+        } else {
+            for rel in self.app.releases.union(&self.app.kept_work) {
+                if !self.retained.work.contains(rel) {
+                    paths.push(work.join(rel));
+                }
+                if self.app.native && self.app.releases.contains(rel) {
+                    paths.push(work.join(format!("{rel}.sh")));
+                }
+            }
+        }
+        if self.app.native
+            && (self.purge || (native.try_exists()? && fs::read_dir(native)?.next().is_none()))
+        {
+            paths.push(native.to_owned());
+        }
+        if self.purge {
+            paths.extend_from_slice(&self.objects.mountpoints);
+        }
+        Ok(paths)
+    }
+
+    async fn stop(&self) -> Result<()> {
+        if self.unit.is_some() {
+            output(
+                program("/usr/bin/systemctl").args([
+                    "disable",
+                    "--now",
+                    &format!("{}.service", self.key),
+                ]),
+                60,
+                8192,
+            )
+            .await?;
+        }
+        for id in &self.objects.running {
+            docker(&["stop", "--time", "12", id]).await?;
+        }
+        Ok(())
+    }
+
+    async fn resume(
+        &self,
+        item: &Deployment,
+        start: impl AsyncFn(&str) -> Result<()>,
+        resolve: impl AsyncFn(&mut Deployment) -> Result<()>,
+    ) -> Result<Option<Deployment>> {
+        let mut restored = true;
+        if let Some((enabled, running)) = self.unit {
+            for (needed, op) in [(enabled, "enable"), (running, "start")] {
+                if needed {
+                    restored &= output(
+                        program("/usr/bin/systemctl").args([op, &format!("{}.service", self.key)]),
+                        60,
+                        8192,
+                    )
+                    .await
+                    .is_ok();
+                }
+            }
+        }
+        for id in &self.objects.running {
+            restored &= start(id).await.is_ok();
+        }
+        ensure!(restored, "Не все службы удалось запустить повторно");
+        // A stopped worker does not make the running web service's previous
+        // address safe. Resolve the actual endpoints on partial stacks too.
+        if item.runtime.running && item.config.method != Method::Systemd {
+            ensure!(
+                !self.objects.running.is_empty(),
+                "Нет работавших контейнеров"
+            );
+            let mut active = item.clone();
+            resolve(&mut active).await?;
+            return Ok(Some(active));
+        }
+        Ok(None)
+    }
+
+    fn detach(&self) -> Result<()> {
+        let marker = self.dir.join("retained.json");
+        let tombstone = self.dir.join("removed");
+        let previous = regular(&marker)?
+            .then(|| read_limited(&marker, 1024 * 1024))
+            .transpose()?;
+        let existed = regular(&tombstone)?;
+        let commit = (|| -> Result<()> {
+            write_atomic(&marker, serde_json::to_vec(&self.retained)?, 0o600)?;
+            write_atomic(&tombstone, &self.retained.id, 0o600)?;
+            // This unlink is the last fallible step in the route-table commit.
+            // After it a lost response must reconcile SQLite from the tombstone.
+            fs::remove_file(self.dir.join("active.json"))?;
+            Ok(())
+        })();
+        if commit.is_err() {
+            if let Some(data) = previous {
+                write_atomic(&marker, data, 0o600)?;
+            } else {
+                remove_file(&marker)?;
+            }
+            if !existed {
+                remove_file(&tombstone)?;
+            }
+        }
+        commit
+    }
+
+    async fn cleanup(&mut self, root: &Path) -> Result<()> {
+        fs::File::open(&self.dir)?.sync_all()?;
+        let key = &self.key;
+        if self.unit.is_some() {
+            let path = Path::new(SYSTEM).join(format!("{key}.service"));
+            if unit_owned(&path, "# Managed by Arivo")? {
+                fs::remove_file(&path)?;
+            }
+            output(program("/usr/bin/systemctl").arg("daemon-reload"), 25, 4096).await?;
+        }
+        for id in &self.objects.containers {
+            docker(&["container", "rm", id]).await?;
+        }
+        for network in self.objects.networks.values() {
+            docker(&["network", "rm", network]).await?;
+        }
+        if self.purge {
+            for (name, stamp) in &self.objects.volume_stamps {
+                ensure!(
+                    volume_stamp(key, name).await?.0 == *stamp,
+                    "Том изменился после проверки"
+                );
+                docker(&["volume", "rm", name]).await?;
+            }
+            self.retained.volumes.clear();
+        }
+        crate::containers::remove_release_tags(&self.objects.tags).await?;
+        let work = Path::new(APPS).join(key);
+        if work.try_exists()? {
+            root_directory(&work)?;
+        }
+        self.cleanup_files(root, &work, &native_path(key)).await
+    }
+
+    async fn cleanup_files(&mut self, root: &Path, work: &Path, native: &Path) -> Result<()> {
+        let key = &self.key;
+        let uid = self.retained.uid;
+        let mut has_data = false;
+        if work.try_exists()? {
+            check_tree(work)?;
+            self.retained.work = work_data(work, &self.app, uid)?;
+            if self.purge {
+                self.retained.work.clear();
+            }
+            for rel in self.app.releases.union(&self.app.kept_work) {
+                if self.app.native && self.app.releases.contains(rel) {
+                    remove_file(&work.join(format!("{rel}.sh")))?;
+                }
+                let path = work.join(rel);
+                if !self.retained.work.contains(rel) && path.try_exists()? {
+                    ensure!(
+                        Some(fs::symlink_metadata(&path)?.uid()) == uid,
+                        "Изменился владелец релиза"
+                    );
+                    purge_tree(&path)?;
+                }
+            }
+            if self.retained.work.is_empty() {
+                fs::remove_dir(work)?;
+            } else {
+                has_data = true;
+            }
+        } else {
+            self.retained.work.clear();
+        }
+        if self.app.native && native.try_exists()? {
+            check_tree(native)?;
+            ensure!(
+                uid == Some(fs::symlink_metadata(native)?.uid()),
+                "Изменился владелец данных"
+            );
+            if self.purge {
+                purge_tree(native)?;
+            } else if fs::read_dir(native)?.next().is_none() {
+                fs::remove_dir(native)?;
+            } else {
+                has_data = true;
+            }
+        }
+        if !has_data {
+            if let Some(expected) = self.app.created_uid {
+                ensure!(
+                    account(key, "/nonexistent")? == Some(expected),
+                    "Изменился системный пользователь"
+                );
+                remove_user(key, "/nonexistent").await?;
+            }
+            remove_file(&self.dir.join("account.uid"))?;
+            self.retained.uid = None;
+        }
+        if self.retained.template != "outline"
+            || !self.retained.volumes.contains_key(&format!("{key}_state"))
+        {
+            remove_file(&self.dir.join("outline-identity.json"))?;
+        }
+        remove_file(&root.join(format!("{key}.build.log")))?;
+        for rel in &self.app.releases {
+            purge_tree(&self.dir.join(rel))?;
+        }
+        if has_data || !self.retained.volumes.is_empty() {
+            self.retained.pending = false;
+            write_atomic(
+                &self.dir.join("retained.json"),
+                serde_json::to_vec(&self.retained)?,
+                0o600,
+            )?;
+        } else {
+            remove_file(&self.dir.join("owner"))?;
+            remove_file(&self.dir.join("retained.json"))?;
+        }
+        fs::File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Caller holds the deployment lock and has checked the exact active manifest.
+pub(crate) async fn remove_instance(
+    root: &Path,
+    item: &Deployment,
+    delete_data: Option<bool>,
+) -> Result<Value> {
+    let mut plan = Removal::prepare(root, item, delete_data.unwrap_or(false)).await?;
+    if delete_data.is_none() {
+        ensure!(
+            plan.objects.running.is_empty() && !plan.unit.is_some_and(|(_, live)| live),
+            "Сначала остановите дочерний инстанс"
+        );
+    }
+    if item.config.method != Method::Systemd {
+        crate::routes::suspend_for_removal(root, &item.config.id(), crate::routes::apply).await?;
+    }
+    let removal = async {
+        plan.stop().await?;
+        crate::routes::remove_instance(root, &item.config.id(), || plan.detach()).await
+    }
+    .await;
+    if let Err(error) = removal {
+        if let Some(active) = plan
+            .resume(
+                item,
+                async |id| docker(&["start", id]).await.map(|_| ()),
+                crate::containers::resolve_endpoints,
+            )
+            .await
+            .context("Не удалось восстановить приложение. Проверьте запуск сервисов и маршруты")?
+        {
+            // Even an unchanged endpoint must be re-enabled after suspension.
+            crate::routes::update(root, &active, || crate::runtime::save(root, &active))
+                .await
+                .context("Приложение запущено, но маршруты не удалось восстановить")?;
+        }
+        return Err(error);
+    }
+    let result = plan.cleanup(root).await;
+    Ok(cleanup_result(&plan.key, result))
+}
+
+fn cleanup_result(key: &str, result: Result<()>) -> Value {
+    if let Err(error) = result {
+        eprintln!("Arivo: удаление {key} · {error}");
+        return serde_json::json!({"ok":true,"cleanup_pending":true,"warning":"Инстанс удалён, но часть ресурсов осталась на сервере. Проверьте журнал исполнителя перед повторной установкой."});
+    }
+    serde_json::json!({"ok":true})
+}
+
 fn check_gateway() -> Result<()> {
     crate::traefik::check_removal()?;
     for (name, desc) in [
@@ -717,7 +1707,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         None
     };
     crate::netchange::guard(root)?;
-    let apps = inventory(&root.join("instances"))?;
+    let apps = inventory(&root.join("instances"), None)?;
     let panel_rules = installed
         && (regular(&config.join("ufw-https"))?
             || regular(&config.join("ufw-http"))?
@@ -734,7 +1724,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     let objects = if keep {
         Objects::default()
     } else {
-        Objects::discover(&apps).await?
+        Objects::discover(&apps, None).await?
     };
     print_line("Arivo · удаление только с этого сервера")?;
     if panel_rules {
@@ -882,6 +1872,10 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/removal.rs"]
+mod removal_tests;
 
 #[cfg(test)]
 mod tests {

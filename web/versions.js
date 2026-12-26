@@ -1,5 +1,5 @@
 import { $, html, button, dialog, close, on, toast, confirmAction, help } from './components.js';
-import { state, call, mutate, refresh } from './client.js';
+import { state, call, mutate } from './client.js';
 import { submitDeployment, submitTask } from './deployments.js';
 
 const reviews = new WeakMap();
@@ -96,20 +96,21 @@ on('apply-version', async (_, b) => {
   const { id, app, project, check: token, node } = review;
   close();
   if (app) {
-    await submitDeployment({ update_id: id, check: token }, app);
+    await submitDeployment({ update_id: id, check: token }, app, node);
   } else {
     const result = await submitTask(
       'service-control',
       { id, project, action: 'update', check: token },
       { id, method: 'docker' },
+      node,
     );
+    if (node !== state.node) return;
     toast(
       result.retained?.length
         ? 'Образы обновлены. Сохранены резервные контейнеры для ' + result.retained.join(', ')
         : 'Обновлено контейнеров · ' + result.updated,
     );
   }
-  if (node === state.node) refresh();
 });
 
 export function controlButtons(s) {

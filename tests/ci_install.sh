@@ -74,6 +74,7 @@ python3 -u tests/lab_monitoring.py
 python3 -u tests/lab_stream.py
 python3 -u tests/lab_deploy.py
 python3 -u tests/lab_domains.py
+python3 -u tests/lab_remove_instance.py
 python3 -u tests/lab_access.py
 python3 -u tests/lab_git.py
 python3 -u tests/lab_cleanup.py

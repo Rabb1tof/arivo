@@ -21,6 +21,8 @@ pub struct Progress {
     finished: Option<i64>,
     state: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cleanup_pending: bool,
 }
 
 #[derive(Clone, Default)]
@@ -41,6 +43,7 @@ impl Tasks {
             let label = match active.operation {
                 "bind-domains" => "настройка доступа",
                 "lifecycle" => "изменение состояния",
+                "remove-instance" => "удаление инстанса",
                 "service-control" => "управление сервисом",
                 _ => "развёртывание",
             };
@@ -74,6 +77,7 @@ impl Tasks {
             finished: None,
             state: "running",
             message: String::new(),
+            cleanup_pending: false,
         });
         // Reads have their own slot and can finish while a deployment is running.
         if tasks.len() > 8
@@ -100,12 +104,16 @@ pub struct Running {
 }
 impl Running {
     pub fn finish(&self, ok: bool, message: &str) {
+        self.finish_with_cleanup(ok, message, false);
+    }
+    pub fn finish_with_cleanup(&self, ok: bool, message: &str, cleanup_pending: bool) {
         let mut tasks = self.tasks.0.lock().unwrap();
         if let Some(t) = tasks
             .iter_mut()
             .find(|t| t.id == self.id && t.finished.is_none())
         {
             t.finished = Some(now());
+            t.cleanup_pending = cleanup_pending;
             t.state = if ok { "done" } else { "failed" };
             t.message = message.chars().take(360).collect();
         }

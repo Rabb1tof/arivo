@@ -35,7 +35,15 @@ import { nodeName, unavailable } from './targets.js';
 import { logView } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
-import { deploying, pending, currentTask, taskBadge, submitDeployment } from './deployments.js';
+import {
+  deploying,
+  pending,
+  currentTask,
+  taskBadge,
+  submitDeployment,
+  submitTask,
+} from './deployments.js';
+import { removeButton } from './instance-removal.js';
 import { checkPublication } from './firewall.js';
 import { detailChart, draw, addPoint, rangePicker } from './charts.js';
 
@@ -66,7 +74,8 @@ function newDeployments(items) {
     .map(
       (t) =>
         html` <button class="card task-row" data-action="project" data-id="${t.target}">
-          ${badge(symbols[t.method])}<b class="grow break">${t.target}</b>${taskBadge()}
+          ${badge(symbols[t.method] || 'projects')}<b class="grow break">${t.target}</b
+          >${taskBadge(t)}
         </button>`,
     )}`;
 }
@@ -101,9 +110,7 @@ export function projectTable(items) {
                     >
                   </button>
                 </td>
-                <td class="statcol">
-                  ${deploying(p.id) ? taskBadge() : status(p.runtime.running)}
-                </td>
+                <td class="statcol">${instanceStatus(p)}</td>
                 <td class="sm-hide soft">${methods[p.method]}</td>
                 <td class="desktop" data-usage="cpu">—</td>
                 <td class="desktop" data-usage="ram">—</td>
@@ -131,7 +138,11 @@ export function projectNumbers(items, s) {
     row.querySelector('[data-usage=ram]').textContent = bytes(u.ram);
   }
 }
-function instanceRow(p) {
+function instanceStatus(p) {
+  const task = deploying(p.id);
+  return task ? taskBadge(task) : status(p.runtime.running);
+}
+function instanceRow(p, last) {
   return html`<div class="deployment">
     <button class="dName" data-action="project" data-id="${p.id}">
       <span class="row"
@@ -140,13 +151,9 @@ function instanceRow(p) {
       >
       <small class="break">${route(p)}</small>
     </button>
-    <div>
-      ${deploying(p.id) ? taskBadge() : status(p.runtime.running)}<small
-        >${methods[p.method]} · ${p.version}</small
-      >
-    </div>
+    <div>${instanceStatus(p)}<small>${methods[p.method]} · ${p.version}</small></div>
     <div class="actions">
-      ${serviceLink(p)}${button('project-logs', 'Логи', { id: p.id, symbol: 'list' })}${iconButton('edit-project', 'Настройки', 'settings', p.id)}${iconButton('project', 'Открыть инстанс', 'more', p.id, 'ghost')}
+      ${serviceLink(p)}${button('project-logs', 'Логи', { id: p.id, symbol: 'list' })}${iconButton('edit-project', 'Настройки', 'settings', p.id)}${removeButton(p.id, { compact: true, last })}${iconButton('project', 'Открыть инстанс', 'more', p.id, 'ghost')}
     </div>
   </div>`;
 }
@@ -162,7 +169,7 @@ export async function projects(signal) {
           ${badge(symbols[main.method])}<b>${name}</b></button
         >${button('branches', 'Инстансы · ' + list.length, { id: main.id, symbol: 'branch' })}
       </div>
-      ${list.map(instanceRow)}
+      ${list.map((p) => instanceRow(p, list.length === 1))}
     </section>`;
   });
   return {
@@ -179,7 +186,7 @@ export function header(p, all, tab) {
       <div class="row wrap">
         <button class="row projectTitle" data-action="project" data-id="${p.id}">
           ${badge(symbols[p.method])}<b>${p.project}</b></button
-        >${deploying(p.id) ? taskBadge() : status(p.runtime.running)}
+        >${instanceStatus(p)}
       </div>
       <div class="actions">
         ${serviceLink(p)}
@@ -236,10 +243,13 @@ on('release-history', async (id) => {
   );
 });
 
-function control(p) {
-  if (deploying(p.id))
+function control(p, last) {
+  const reason = unavailable(state.nodes.find((s) => s.id === state.node));
+  if (reason) return html`<small>${reason}</small>`;
+  const task = deploying(p.id);
+  if (task)
     return html`<small
-      >Обновляем инстанс. До проверки новой версии доступна предыдущая конфигурация.</small
+      >${task.operation === 'deploy' ? 'Обновляем инстанс. До проверки новой версии доступна предыдущая конфигурация.' : 'После завершения задания состояние обновится автоматически.'}</small
     >`;
   const id = p.id,
     run = p.runtime.running;
@@ -249,7 +259,7 @@ function control(p) {
     ${run ? button('restart', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     ${button(run ? 'stop' : 'start', run ? 'Остановить' : 'Запустить', { id, symbol: run ? 'pause' : 'play', kind: run ? 'danger' : '' })}
     ${p.runtime.previous ? button('rollback', 'Откатить релиз', { id, symbol: 'events' }) : ''}
-    ${!run && p.instance !== 'prod' ? button('remove', 'Удалить инстанс', { id, kind: 'danger' }) : ''}
+    ${removeButton(id, { last })}
   </div>`;
 }
 export async function project(signal) {
@@ -258,13 +268,17 @@ export async function project(signal) {
   if (!p) {
     const job = currentTask(state.id);
     if (!job) throw Error('Инстанс не найден');
+    if (job.operation === 'remove-instance' && job.state === 'done') {
+      go('projects');
+      return { view: '' };
+    }
     return {
       view: card(
         job.target,
         html`<div class="col" id="deploy-placeholder">
-          ${job.state === 'running' ? taskBadge() : html`<b class="bad">Не удалось развернуть</b>`}
+          ${job.state === 'running' ? taskBadge(job) : html`<b class="bad">${job.operation === 'deploy' ? 'Не удалось развернуть' : 'Задание не выполнено'}</b>`}
           <p>
-            ${job.state === 'running' ? 'Готовим первый релиз. Можно перейти в другой раздел.' : job.message}
+            ${job.state === 'running' ? (job.operation === 'deploy' ? 'Готовим первый релиз. Можно перейти в другой раздел.' : 'Можно перейти в другой раздел.') : job.message}
           </p>
           <small>${methods[job.method]} · ${stamp(job.started)}</small>
           <div class="actions">
@@ -306,7 +320,7 @@ export async function project(signal) {
                 ${p.variables.length ? html`<span>${p.variables.join(', ')}</span>` : p.template ? 'Нет параметров' : ''}${!p.template || p.variables.length ? button('edit-variables', p.variables.length ? 'Изменить' : 'Добавить', { id: p.id }) : ''}
               </div>`,
             ],
-          ])}${control(p)}
+          ])}${control(p, all.filter((v) => v.project === p.project).length === 1)}
           ${state.nodes.length > 1 && !unavailable(state.nodes.find((n) => n.id === state.node)) ? html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>` : ''}`,
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
@@ -393,7 +407,7 @@ async function branches(p, items, top, signal) {
   const advanced = r.mode === 'all' || r.mode === 'selected';
   const create = advanced && r.max > 0;
   const instances = html`<section class="card pad">
-    ${heading('Инстансы проекта', primary('fork', 'Создать инстанс', 'plus', p.id))}${all.map(instanceRow)}
+    ${heading('Инстансы проекта', primary('fork', 'Создать инстанс', 'plus', p.id))}${all.map((item) => instanceRow(item, all.length === 1))}
   </section>`;
   const automation = target
     ? card(
@@ -532,11 +546,6 @@ for (const [action, label, warning] of [
     'Откатить',
     'Будет запущена предыдущая версия. Текущие домены и публикация по IP сохранятся. Откат не отменяет изменения базы данных и томов.',
   ],
-  [
-    'remove',
-    'Удалить',
-    'Настройки остановленного инстанса и его маршруты будут удалены. Тома сохранятся.',
-  ],
   ['start', 'Запустить', 'Будет запущен последний сохранённый релиз.'],
 ])
   on(action, (id, button) => {
@@ -545,11 +554,10 @@ for (const [action, label, warning] of [
     confirmAction(label + ' ' + id + ' · ' + server + '?', warning, label, async () => {
       if (!button.isConnected || state.node !== node)
         throw Error('Сервер изменился. Откройте инстанс заново.');
-      const updated = await mutate('lifecycle', { id, action }, node);
-      if (state.node !== node) return;
+      const hash = location.hash;
+      close();
+      const updated = await submitTask('lifecycle', { id, action }, { id }, node);
+      if (state.node !== node || hash !== location.hash || $('#modal').open) return;
       if (action === 'start' || action === 'rollback') await checkPublication(updated, node);
-      toast('Операция выполнена');
-      if (action === 'remove') go('projects');
-      else refresh();
     });
   });

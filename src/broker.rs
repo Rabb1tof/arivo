@@ -110,6 +110,11 @@ pub enum Task {
         id: String,
         action: crate::deploy::Change,
     },
+    RemoveInstance {
+        id: String,
+        expected: String,
+        delete_data: bool,
+    },
     Detect {
         repo: String,
         branch: String,
@@ -509,6 +514,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             crate::runtime::preview(&config, create).await
         }
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
+        Task::RemoveInstance {
+            id,
+            expected,
+            delete_data,
+        } => crate::runtime::remove_instance(root, &id, &expected, delete_data).await,
         Task::Detect {
             repo,
             branch,

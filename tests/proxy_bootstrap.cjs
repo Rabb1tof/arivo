@@ -5,6 +5,7 @@ const { fixture, origin } = require('./control_fixture.cjs');
 
 module.exports = async function proxyBootstrap(browser) {
   const page = await browser.newPage();
+  const hits = await require('./ui_coverage.cjs').startCoverage(page, 'proxy-bootstrap');
   page.setDefaultTimeout(10000);
   try {
     const api = await fixture(page);
@@ -105,6 +106,7 @@ module.exports = async function proxyBootstrap(browser) {
     await page.getByText('Доступ к панели запрещён', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
     api.check();
+    await hits();
     console.log('ok  proxy_bootstrap_recovers_three_reads_after_F5_without_replaying_writes');
   } finally {
     await page.close();

@@ -136,6 +136,47 @@ input[readonly] {
   display: grid;
   gap: 27px;
 }
+.btn[data-action='remove-instance'] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.removal-options {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.removal-options legend {
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.removal-options label {
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+.removal-options label:has(:checked) {
+  border-color: var(--identity);
+  background: var(--idTint);
+}
+.removal-options input[type='radio'] {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 2px 0 0;
+  flex-shrink: 0;
+  accent-color: var(--identity);
+}
+.removal-options small {
+  display: block;
+  margin-top: 3px;
+}
 .projectHeader select {
   width: auto;
   max-width: 220px;

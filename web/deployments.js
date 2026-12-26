@@ -1,23 +1,37 @@
 // The server owns a job. Leaving the editor never cancels or resubmits it.
 import { $, html, paint, button, icon, on, stamp } from './components.js';
-import { state, signedIn, request, backgroundRefresh, requestId } from './client.js';
+import {
+  state,
+  signedIn,
+  request,
+  backgroundRefresh,
+  requestId,
+  go,
+  pendingJobKey,
+  savedJobs,
+} from './client.js';
 import { checkPublication, reviewPorts } from './firewall.js';
 
 const tasks = new Map();
 const hidden = new Set();
 let timer,
   epoch = 0;
-const storage = 'arivo-pending-jobs';
 // Retain only job and node identifiers across a reload, never the submitted configuration.
 const restoring = new Map();
+const waitingSince = new Map();
 let portChecks = Promise.resolve();
-const list = () => Array.from(tasks.values()).sort((a, b) => b.started - a.started);
+// The server timestamps tasks in seconds. Prefer the newer submission on a tie.
+const list = () =>
+  Array.from(tasks.values())
+    .reverse()
+    .sort((a, b) => b.started - a.started);
 const path = (node, op) => 'nodes/' + encodeURIComponent(node) + '/' + op;
 const isActive = (t) => t.state === 'running';
 const operations = {
   deploy: 'Развёртывание',
   'bind-domains': 'Сохраняем адреса',
   lifecycle: 'Меняем состояние',
+  'remove-instance': 'Удаляем инстанс',
   'service-control': 'Управление сервисом',
   'project-version': 'Проверяем версию',
   preview: 'Проверяем Compose',
@@ -28,15 +42,25 @@ export const deploying = (id) =>
 export const pending = () =>
   list().filter((t) => isProject(t) && t.node === state.node && isActive(t));
 export const currentTask = (id) => list().find((t) => t.node === state.node && t.target === id);
-export const taskBadge = () =>
-  html`<span class="task-badge"><i class="task-ring"></i>Развёртывание</span>`;
+const lifecycle = {
+  start: 'Запускаем',
+  stop: 'Останавливаем',
+  restart: 'Перезапускаем',
+  rollback: 'Откатываем',
+};
+const taskLabel = (t) =>
+  (t?.operation === 'lifecycle' && lifecycle[t.action]) ||
+  operations[t?.operation] ||
+  'Развёртывание';
+export const taskBadge = (t) =>
+  html`<span class="task-badge"><i class="task-ring"></i>${taskLabel(t)}</span>`;
 
 function rememberJobs() {
   try {
     const jobs = new Map(restoring);
     for (const t of list()) if (isActive(t)) jobs.set(t.id, t.node);
-    if (jobs.size) sessionStorage.setItem(storage, JSON.stringify([...jobs]));
-    else sessionStorage.removeItem(storage);
+    if (jobs.size) sessionStorage.setItem(pendingJobKey, JSON.stringify([...jobs]));
+    else sessionStorage.removeItem(pendingJobKey);
   } catch {
     /* the server remains the source of truth */
   }
@@ -54,16 +78,18 @@ function draw() {
       const server = state.nodes.find((n) => n.id === t.node);
       const name = server?.name || server?.snapshot?.host?.name || 'Сервер';
       const label = isActive(t)
-        ? operations[t.operation] || 'Развёртывание'
-        : t.state === 'done'
-          ? 'Готово'
-          : 'Не выполнено';
+        ? taskLabel(t)
+        : t.cleanup_pending
+          ? 'Требует проверки'
+          : t.state === 'done'
+            ? 'Готово'
+            : 'Не выполнено';
       return html`<div class="task-notice" data-job="${t.id}" data-state="${t.state}">
         <button class="task-link" type="button" data-action="jump-task" data-id="${t.id}">
-          ${isActive(t) ? html`<i class="task-ring"></i>` : icon(t.state === 'done' ? 'check' : 'alerts', 20)}
+          ${isActive(t) ? html`<i class="task-ring"></i>` : icon(t.state === 'done' && !t.cleanup_pending ? 'check' : 'alerts', 20)}
           <span class="grow break"
             ><b>${label} · ${t.target}</b
-            ><small>${name} · ${t.method} · ${stamp(t.started, false)}</small>
+            ><small>${[name, t.method, stamp(t.started, false)].filter(Boolean).join(' · ')}</small>
             ${!isActive(t) && t.message ? html`<small class="break">${t.message}</small>` : ''}</span
           >
         </button>
@@ -79,7 +105,8 @@ function accept(node, task, notify = true) {
   if (!before && !isActive(task) && restoring.get(task.id) !== node) return false;
   const review = before?.review || task.review || restoring.get(task.id) === node;
   restoring.delete(task.id);
-  const next = { ...task, node, review, completed: isActive(task) ? 0 : Date.now() };
+  waitingSince.delete(task.id);
+  const next = { ...before, ...task, node, review, completed: isActive(task) ? 0 : Date.now() };
   // The initiating form is gone after F5. Check the saved route once, even
   // when the first reply is already terminal, without replaying the deploy.
   if (review && next.state === 'done' && ['bind-domains', 'deploy'].includes(next.operation)) {
@@ -97,9 +124,41 @@ function accept(node, task, notify = true) {
   if (
     notify &&
     node === state.node &&
-    (['overview', 'projects', 'project', 'branches', 'services', 'workload', 'domains'].includes(
-      state.route,
-    ) ||
+    next.operation === 'remove-instance' &&
+    next.state === 'done' &&
+    !$('#modal').open
+  ) {
+    if (
+      ['project', 'project-logs', 'project-metrics', 'branches', 'edit-project'].includes(
+        state.route,
+      ) &&
+      state.id === next.target
+    ) {
+      go('projects');
+      return true;
+    }
+    if (state.route === 'workload' && next.targets?.includes(state.id)) {
+      go('services');
+      return true;
+    }
+  }
+  if (
+    notify &&
+    node === state.node &&
+    ([
+      'overview',
+      'monitor',
+      'projects',
+      'project',
+      'project-logs',
+      'project-metrics',
+      'branches',
+      'services',
+      'workload',
+      'domains',
+      'ports',
+      'proxy',
+    ].includes(state.route) ||
       (state.route === 'edit-project' &&
         state.id === task.target &&
         !isActive(task) &&
@@ -136,12 +195,15 @@ async function sync(node, generation, notify = true) {
           ) || changed;
       }
     }
-    // A successful snapshot is authoritative for that node. An expired
-    // job is gone after a restart or after the server's retention window.
+    // F5 can race the first task snapshot while the operation is still
+    // reserving its id. Keep the marker briefly without replaying the POST.
     for (const [id, source] of restoring) {
       if (source !== node) continue;
+      if (Date.now() - waitingSince.get(id) < 15000) continue;
       restoring.delete(id);
+      waitingSince.delete(id);
       changed = true;
+      if (node === state.node) backgroundRefresh();
     }
     if (changed) {
       rememberJobs();
@@ -171,7 +233,7 @@ function schedule() {
       draw();
       schedule();
     },
-    running.length ? 2000 : recentlyFinished ? 5000 : 15000,
+    running.length || restoring.size ? 2000 : recentlyFinished ? 5000 : 15000,
   );
 }
 export async function watchTasks(notify = false) {
@@ -183,14 +245,13 @@ export async function watchTasks(notify = false) {
       .filter(isActive)
       .map((t) => t.node),
   ]);
-  try {
-    for (const [job, node] of JSON.parse(sessionStorage.getItem(storage) || '[]')) {
-      if (!state.nodes.some((n) => n.id === node)) continue;
-      ids.add(node);
-      if (!tasks.has(job)) restoring.set(job, node);
+  for (const [job, node] of savedJobs()) {
+    if (!state.nodes.some((n) => n.id === node)) continue;
+    ids.add(node);
+    if (!tasks.has(job) && !restoring.has(job)) {
+      restoring.set(job, node);
+      waitingSince.set(job, Date.now());
     }
-  } catch {
-    /* missing storage */
   }
   await Promise.all([...ids].map((id) => sync(id, generation, notify)));
   if (generation === epoch) {
@@ -221,6 +282,54 @@ export function observePlacement(plan) {
 }
 export const submitDeployment = (payload, targetConfig = payload.config, node = state.node) =>
   submitTask('deploy', payload, targetConfig, node);
+
+const interrupted = (error) =>
+  error instanceof TypeError ||
+  error.name === 'TimeoutError' ||
+  (!error.apiError && [404, 502, 503, 504].includes(error.status)) ||
+  error.message === 'Проверьте состояние уже отправленного задания';
+
+async function sendTask({ node, id, operation }, payload) {
+  const local =
+    node === 'local' &&
+    ['deploy', 'bind-domains', 'lifecycle', 'remove-instance'].includes(operation);
+  // This is the only write. The local proxy can close it even before the
+  // acknowledgement reaches the browser when a listener is added or removed.
+  try {
+    const reply = await request(
+      path(node, operation),
+      { ...payload, request_id: id },
+      local ? AbortSignal.timeout(8000) : undefined,
+      local && ['lifecycle', 'remove-instance'].includes(operation),
+      local,
+    );
+    if (!local || !reply?.accepted || reply.request_id !== id) return reply;
+  } catch (error) {
+    if (!local || !interrupted(error)) throw error;
+  }
+  let unreachable = Date.now();
+  for (let delay = 200; signedIn() && tasks.has(id); delay = Math.min(delay * 1.5, 2000)) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (!signedIn() || !tasks.has(id)) break;
+    let response;
+    try {
+      response = await request(path(node, 'project-result'), { id }, AbortSignal.timeout(4500));
+    } catch (error) {
+      if (!interrupted(error)) throw error;
+    }
+    if (response?.state === 'done') return response.result;
+    if (response?.state === 'failed') throw Error(response.error);
+    if (response?.state === 'running') unreachable = Date.now();
+    if (
+      response?.state === 'unknown' ||
+      Date.now() - unreachable > (response?.state === 'missing' ? 15000 : 60000)
+    )
+      throw Error(
+        'Нет подтверждения результата. Проверьте состояние инстанса в журнале. Команда не отправлена повторно.',
+      );
+  }
+  throw new DOMException('Задание выполняется на сервере', 'AbortError');
+}
 export async function submitTask(operation, payload, targetConfig, node = state.node) {
   const { project, instance, method } = targetConfig;
   const id = requestId();
@@ -241,38 +350,47 @@ export async function submitTask(operation, payload, targetConfig, node = state.
     id,
     target,
     operation,
+    action: payload.action,
+    targets: targetConfig.runtime?.targets,
     method,
     started: Math.floor(Date.now() / 1000),
     state: 'running',
     submitted: true,
   };
-  accept(node, task, false);
+  accept(node, task, operation === 'lifecycle' || operation === 'remove-instance');
   rememberJobs();
   draw();
   schedule();
   try {
-    const result = await request(path(node, operation), { ...payload, request_id: id });
+    const result = await sendTask(task, payload);
+    if (!tasks.has(id) || !signedIn()) return result;
     const message =
-      operation === 'bind-domains'
-        ? payload.publish && result.publish
-          ? 'Сохранён порт ' +
-            result.publish +
-            (result.runtime?.running ? '' : ' · откроется после запуска')
-          : 'Адреса сохранены'
-        : operation === 'deploy'
-          ? 'Версия ' + result.version
-          : operation === 'service-control' && result.updated != null
-            ? 'Обновлено контейнеров · ' + result.updated
-            : 'Изменения применены';
-    if (tasks.has(id)) accept(node, { ...task, state: 'done', message });
-    if (operation === 'deploy' || operation === 'bind-domains') {
+      operation === 'remove-instance'
+        ? result.message || 'Инстанс удалён'
+        : operation === 'bind-domains'
+          ? payload.publish && result.publish
+            ? 'Сохранён порт ' +
+              result.publish +
+              (result.runtime?.running ? '' : ' · откроется после запуска')
+            : 'Адреса сохранены'
+          : operation === 'deploy'
+            ? 'Версия ' + result.version
+            : operation === 'service-control' && result.updated != null
+              ? 'Обновлено контейнеров · ' + result.updated
+              : 'Изменения применены';
+    accept(node, { ...task, state: 'done', message, cleanup_pending: result.cleanup_pending });
+    const detachOnly =
+      !payload.publish &&
+      payload.previous_domains &&
+      payload.domains?.every((d) => payload.previous_domains.includes(d));
+    if (operation === 'deploy' || (operation === 'bind-domains' && !detachOnly)) {
       draw();
       await checkPublication(result, node);
     }
     return result;
   } catch (error) {
     if (tasks.has(id)) {
-      if (error instanceof TypeError) {
+      if (interrupted(error)) {
         tasks.get(id).submitted = false;
         await sync(node, epoch);
       } else accept(node, { ...task, state: 'failed', message: error.message });
@@ -296,8 +414,13 @@ on('jump-task', (id) => {
       new CustomEvent('task-open', {
         detail: {
           node: t.node,
-          id: t.target,
-          route: t.operation === 'service-control' ? 'workload' : 'project',
+          id: t.operation === 'remove-instance' && t.state === 'done' ? '' : t.target,
+          route:
+            t.operation === 'remove-instance' && t.state === 'done'
+              ? 'projects'
+              : t.operation === 'service-control'
+                ? 'workload'
+                : 'project',
         },
       }),
     );
@@ -309,11 +432,12 @@ export function initTasks(isReady) {
     tasks.clear();
     hidden.clear();
     restoring.clear();
+    waitingSince.clear();
     rememberJobs();
     draw();
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) clearTimeout(timer);
-    else if (signedIn() && isReady()) void watchTasks(state.route === 'edit-project');
+    else if (signedIn() && isReady()) void watchTasks(true);
   });
 }

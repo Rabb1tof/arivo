@@ -217,17 +217,20 @@ pub(crate) fn save(root: &Path, item: &Deployment) -> Result<()> {
     let data = serde_json::to_vec(item)?;
     write_atomic(&control_dir(root, item).join("manifest.json"), &data, 0o600)?;
     let dir = state_dir(root, &item.config.id());
-    if dir.join("removed").try_exists()? {
-        fs::remove_file(dir.join("removed"))?;
+    write_atomic(&dir.join("active.json"), data, 0o600)?;
+    // The active manifest takes precedence. Do not lose the old tombstone
+    // if publishing a replacement deployment fails.
+    if dir.join("removed").is_file() {
+        let _ = fs::remove_file(dir.join("removed"));
     }
-    write_atomic(&dir.join("active.json"), data, 0o600)
+    Ok(())
 }
 
-async fn user(name: &str) -> Result<u32> {
-    if !fs::read_to_string("/etc/passwd")?
+async fn user(name: &str) -> Result<(u32, bool)> {
+    let created = !fs::read_to_string("/etc/passwd")?
         .lines()
-        .any(|l| l.starts_with(&format!("{name}:")))
-    {
+        .any(|l| l.starts_with(&format!("{name}:")));
+    if created {
         output(
             program("/usr/sbin/useradd").args([
                 "--system",
@@ -260,7 +263,7 @@ async fn user(name: &str) -> Result<u32> {
     );
     let uid: u32 = fields[2].parse()?;
     ensure!(uid > 0, "Неверный пользователь приложения");
-    Ok(uid)
+    Ok((uid, created))
 }
 pub async fn job(
     user: &str,
@@ -361,7 +364,7 @@ pub async fn git_head(repo: &str, git_branch: &str) -> Result<String> {
         .prefix("version-")
         .tempdir_in(APPS)?;
     let account = "arivo-reader";
-    let uid = user(account).await?;
+    let (uid, _) = user(account).await?;
     std::os::unix::fs::chown(dir.path(), Some(uid), None)?;
     let reference = format!("refs/heads/{git_branch}");
     let out = job(
@@ -402,7 +405,7 @@ pub async fn detect(repo: &str, git_branch: &str, directory: &str) -> Result<Val
         .prefix("detect-")
         .tempdir_in(APPS)?;
     let name = "arivo-reader";
-    let uid = user(name).await?;
+    let (uid, _) = user(name).await?;
     std::os::unix::fs::chown(d.path(), Some(uid), None)?;
     let revision = clone_git(repo, git_branch, d.path(), name).await?;
     let path = inside(&d.path().join("repo"), directory)?;
@@ -530,7 +533,7 @@ pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
         d = tempfile::Builder::new()
             .prefix("preview-")
             .tempdir_in(APPS)?;
-        let uid = user("arivo-reader").await?;
+        let (uid, _) = user("arivo-reader").await?;
         std::os::unix::fs::chown(d.path(), Some(uid), None)?;
         revision = Some(clone_git(&cfg.repo, &cfg.branch, d.path(), "arivo-reader").await?);
         inside(&d.path().join("repo"), &cfg.directory)?
@@ -576,7 +579,10 @@ async fn stage(
     let meta = control_dir(root, &item);
     fs::create_dir(&meta)?;
     fs::create_dir(&work)?;
-    let uid = user(&id).await?;
+    let (uid, created) = user(&id).await?;
+    if created {
+        write_atomic(&dir.join("account.uid"), uid.to_string(), 0o600)?;
+    }
     fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
     std::os::unix::fs::chown(&work, Some(uid), None)?;
     let c = &item.config;
@@ -956,6 +962,7 @@ async fn switch(
 
 pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
     cfg.validate()?;
+    crate::uninstall::check_reuse(root, cfg, true)?;
     ensure!(
         !state_dir(root, &cfg.id()).join("active.json").exists(),
         "Инстанс уже существует"
@@ -994,6 +1001,12 @@ pub async fn deploy(
     };
     if create.is_some() {
         ensure!(old.is_none(), "Инстанс уже существует");
+    }
+    if old.is_none() {
+        crate::uninstall::check_reuse(root, &cfg, create.is_some())?;
+        if cfg.method == Method::Compose {
+            crate::uninstall::check_retained_volumes(root, &cfg).await?;
+        }
     }
     if let Some(prev) = &old {
         ensure!(
@@ -1055,6 +1068,21 @@ fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()
     configure_access(root, old)
 }
 
+pub(crate) async fn remove_instance(
+    root: &Path,
+    id: &str,
+    expected: &str,
+    delete_data: bool,
+) -> Result<Value> {
+    let _lock = lock(root)?;
+    let item = active(root, id)?;
+    ensure!(
+        item.fingerprint()? == expected,
+        "Инстанс изменился. Откройте удаление заново"
+    );
+    crate::uninstall::remove_instance(root, &item, Some(delete_data)).await
+}
+
 pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
@@ -1070,30 +1098,14 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
                 !item.runtime.running && item.config.instance != "prod",
                 "Сначала остановите дочерний инстанс"
             );
-            if item.config.method == Method::Systemd {
-                let path = unit_file(&item);
-                check_unit(&path)?;
-                if path.exists() {
-                    fs::remove_file(path)?;
-                }
-                output(program("/usr/bin/systemctl").arg("daemon-reload"), 15, 4096).await?;
-            }
-            item.config.domains.clear();
-            item.config.redirect_aliases = false;
-            item.config.publish = 0;
-            item.config.direct_public = false;
-            crate::routes::update(root, &item, || {
-                let dir = state_dir(root, id);
-                write_atomic(&dir.join("removed"), id, 0o600)?;
-                fs::remove_file(dir.join("active.json"))?;
-                fs::File::open(dir)?.sync_all()?;
-                Ok(())
-            })
-            .await?;
-            if item.config.direct {
-                crate::routes::firewall::after_direct_change(root).await;
-            }
-            return Ok(json!({"ok":true}));
+            ensure!(
+                reservations(root)?.iter().any(|r| r.owner != id
+                    && r.owner
+                        .split_once(':')
+                        .is_some_and(|(project, _)| project == item.config.project)),
+                "Нельзя удалить единственный инстанс"
+            );
+            return crate::uninstall::remove_instance(root, &item, None).await;
         }
         Change::Start | Change::Restart => {
             crate::routes::check_addresses(root, &item.config)?;

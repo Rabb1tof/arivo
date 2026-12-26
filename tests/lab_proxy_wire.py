@@ -75,6 +75,10 @@ class Gateway:
             conn = HTTPConnection(LOOPBACK, port, timeout=5)
         try:
             conn.request(method, path, body=body, headers={"Host": host, **(headers or {})})
+            # Confirmation can issue a second certificate under instrumentation.
+            # Keep the short socket deadline for mutation receipts and all reads.
+            if path.endswith("/panel/access-confirm"):
+                conn.sock.settimeout(15)
             r = conn.getresponse()
             route = "/api/v1/tab/…" if path.startswith("/api/v1/tab/") else path
             assert r.status == status, (method, host, route, r.status, status)

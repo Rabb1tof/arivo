@@ -582,6 +582,15 @@ async fn call(
     }
     let response = if node != "local" {
         s.fleet.call(&node, &action, &data).await
+    } else if action == "project-result" {
+        s.node.project_result(&data).await
+    } else if h.get("x-arivo-task").is_some_and(|v| v == "1")
+        && matches!(
+            action.as_str(),
+            "deploy" | "bind-domains" | "lifecycle" | "remove-instance"
+        )
+    {
+        s.node.write_operation(&action, data, true).await
     } else if matches!(action.as_str(), "proxy-apply" | "proxy-cancel")
         && data["background"] == true
     {

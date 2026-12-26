@@ -225,6 +225,31 @@ class AccessTests(unittest.TestCase):
         self.panel.node("save-storage", operation(minutes=0), 400)
         self.panel.node("save-storage", operation(minutes=2), 400)
 
+    def test_project_receipt_never_replays_commands_or_exposes_other_operations(self):
+        body = operation(id='missing:prod', action='start')
+        ticket = {"id": body['request_id']}
+        with raw(self.panel, '/api/v1/nodes/local/project-result', json.dumps(ticket).encode(),
+                 session=False) as response:
+            self.assertEqual(response.status, 401)
+        self.assertEqual(self.panel.node("project-result", ticket), {"state": "missing"})
+        self.panel.node("project-result", {"id": "push:not-a-project"}, 400)
+        private = operation(minutes=5)
+        self.panel.node("save-storage", private)
+        self.assertEqual(self.panel.node("project-result", {"id": private["request_id"]}),
+                         {"state": "missing"})
+        header = {'X-Arivo-Task': '1'}
+        ack = self.panel.node("lifecycle", body, **header)
+        self.assertEqual(ack, {"accepted": True, "request_id": ticket["id"]})
+        for _ in range(100):
+            status = self.panel.node("project-result", ticket)
+            if status["state"] != "running":
+                break
+            time.sleep(.025)
+        self.assertEqual(status, {"state": "failed", "error": "Инстанс не найден"})
+        self.assertEqual(self.panel.node("project-result", ticket), status)
+        self.panel.node("lifecycle", body | {"action": "stop"}, 400, **header)
+        self.assertEqual(self.panel.node("projects"), [])
+
     def test_traffic_periods_and_unavailable_interface(self):
         for period in ["hour", "day", "week", "month"]:
             out = self.panel.node("traffic", {"period": period, "iface": "missing0"})

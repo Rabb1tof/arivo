@@ -75,6 +75,11 @@ class AgentTests(unittest.TestCase):
             prefix = "nodes/" + current["id"] + "/"
             self.assertTrue(self.panel.send(prefix + "overview")["host"]["boot_id"])
             self.panel.send(prefix + "save-storage", operation(minutes=5), 400)
+            for action, args in [("remove-instance", {"delete_data": True}),
+                                 ("bind-domains", {"domains": []}),
+                                 ("lifecycle", {"action": "stop"})]:
+                denial = self.panel.send(prefix + action, operation(id="api:prod", **args), 400)
+                self.assertEqual(denial["error"], "Агент в режиме наблюдения")
             self.panel.send(prefix + "system-update", operation(action="apply"), 400)
             self.assertEqual(self.panel.send(prefix + "storage")["minutes"], 1)
             with raw(self.panel, "/api/v1/" + prefix + "stream") as stream:

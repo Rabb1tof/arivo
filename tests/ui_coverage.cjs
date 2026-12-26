@@ -4,7 +4,18 @@ const fs = require('node:fs');
 const { createHash } = require('node:crypto');
 const path = require('node:path');
 const sources = path.join(__dirname, '..', 'web');
-const controlled = ['controls', 'ports', 'proxy', 'tooltips', 'tooltips-mobile'];
+const controlled = [
+  'controls',
+  'ports',
+  'proxy',
+  'tooltips',
+  'tooltips-mobile',
+  'domain-detach',
+  'instance-removal',
+  'lifecycle',
+  'proxy-bootstrap',
+  'session-controls',
+];
 const modules = fs
   .readdirSync(sources)
   .filter((name) => name.endsWith('.js'))

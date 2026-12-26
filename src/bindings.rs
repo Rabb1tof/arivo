@@ -20,6 +20,20 @@ use std::{
 pub(crate) fn custom(route: &Route) -> bool {
     route.instance.starts_with("@tcp:") || route.instance.starts_with("@http:")
 }
+// A project may itself be named "docker" or "systemd". These prefixes
+// refer to external services only inside the custom route namespace.
+fn external_target(target: &str) -> bool {
+    target.starts_with("docker:") || target.starts_with("systemd:")
+}
+pub(crate) fn belongs_to(route: &Route, id: &str) -> bool {
+    route.instance == id
+        || (custom(route)
+            && !external_target(id)
+            && route
+                .instance
+                .split_once(':')
+                .is_some_and(|(_, target)| target == id))
+}
 pub(crate) fn name(raw: &str) -> Result<String> {
     let value = raw
         .trim()
@@ -177,7 +191,7 @@ async fn resolve(
     deploy: Option<&Deployment>,
 ) -> Result<SocketAddr> {
     validate_port(port)?;
-    if target.starts_with("docker:") || target.starts_with("systemd:") {
+    if external_target(target) {
         let (kind, id) = restart_target(target)?;
         if kind == "docker" {
             let item = crate::external::find(id).await?;
@@ -260,7 +274,7 @@ pub async fn refresh(root: &Path, all: &mut BTreeMap<String, Route>, item: Optio
         let Some((_, target)) = r.instance.split_once(':') else {
             continue;
         };
-        if item.is_some_and(|v| v.config.id() != target) {
+        if item.is_some_and(|v| !belongs_to(r, &v.config.id())) {
             continue;
         }
         let Some(port) = r.binding_port else {
@@ -316,7 +330,21 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                 "reason":resolved.err().map(|e|e.to_string())}),
             );
         }
-        "route-delete" => format!("Удалён дополнительный маршрут · {host}"),
+        "route-delete" => {
+            if let Some(expected) = data.get("expected") {
+                let r = old.context("Маршрут не найден")?;
+                ensure!(
+                    expected
+                        == &json!({
+                            "kind": if r.tcp { "tcp" } else { "http" },
+                            "target":r.instance.split_once(':').unwrap().1,
+                            "port":r.binding_port, "enabled":is_enabled,
+                        }),
+                    "Маршрут изменился. Обновите список и проверьте назначение домена"
+                );
+            }
+            format!("Удалён дополнительный маршрут · {host}")
+        }
         "route-save" => {
             let tcp = match text(data, "kind")? {
                 "http" => false,
@@ -434,6 +462,46 @@ pub async fn park(root: &Path, target: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stale_delete_cannot_remove_a_reassigned_or_parked_route() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let host = "app.test";
+        let item = Route {
+            host: host.into(),
+            target: "127.0.0.1:8000".into(),
+            instance: "@http:docker:api".into(),
+            binding_port: Some(8000),
+            tcp: false,
+            external: false,
+            enabled: false,
+            redirect_to: None,
+            paths: BTreeMap::new(),
+        };
+        let file = root.join("routes.json");
+        let initial = BTreeMap::from([(key(host, false), item)]);
+        write_atomic(&file, serde_json::to_vec(&initial)?, 0o600)?;
+        for (field, stale) in [
+            ("kind", json!("tcp")),
+            ("target", json!("docker:other")),
+            ("port", json!(8080)),
+            ("enabled", json!(true)),
+        ] {
+            let mut expected =
+                json!({"kind":"http","target":"docker:api","port":8000,"enabled":false});
+            expected[field] = stale;
+            let err = dispatch(
+                root,
+                "route-delete",
+                &json!({"host":host,"expected":expected}),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("Маршрут изменился"), "{err}");
+            assert_eq!(routes::list(root)?, initial);
+        }
+        Ok(())
+    }
 
     #[test]
     fn compose_tcp_declarations_accept_both_spellings_without_opening_other_ports() -> Result<()> {

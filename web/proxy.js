@@ -34,7 +34,7 @@ import {
   rememberProxyTransition,
 } from './client.js';
 import { nodeName } from './targets.js';
-import { parseNames } from './catalog.js';
+import { confirmDetach, parseNames } from './catalog.js';
 import { reviewPorts } from './firewall.js';
 
 const engines = {
@@ -747,7 +747,7 @@ export function routeCards(info, projects, free, signal) {
                       ? html`${button('inspect-route', 'Проверить', { id: route.host })}
                         ${button('edit-route', 'Изменить', { id: route.host })}
                         ${button('toggle-route', route.enabled ? 'Отключить' : 'Включить', { id: route.host })}
-                        ${button('delete-route', 'Удалить', { kind: 'danger', id: route.host })}`
+                        ${button('delete-route', 'Отвязать', { id: route.host, title: 'Отвязать ' + route.host })}`
                       : ''
                   }
                 </div>
@@ -791,6 +791,7 @@ async function editor(host, kind) {
     .map((s) => [s.id, s.name + ' · ' + s.kind]);
   if (tcp)
     for (const p of ctx.projects) {
+      if (/^(docker|systemd):/.test(p.id)) continue;
       const ports = routePorts(p);
       if (ports.length && p.runtime.running) targets.push([p.id, p.id + ' · ' + ports.join(', ')]);
     }
@@ -887,18 +888,27 @@ on('toggle-route', (host) => {
     enabled ? 'danger' : 'primary',
   );
 });
-on('delete-route', (host) => {
-  const { ctx } = routeDetail(host);
-  confirmAction(
-    'Удалить маршрут?',
-    host + ' · Сервис и его данные сохранятся.',
-    'Удалить',
-    async () => {
-      const r = await mutate('route-delete', { host }, ctx.node);
-      if (!ctx.signal.aborted) {
-        toast(r.summary);
-        refresh();
-      }
+on('delete-route', (host, source) => {
+  const { ctx, route } = routeDetail(host);
+  const { kind, target, port, enabled } = route;
+  const expected = { kind, target, port, enabled };
+  confirmDetach({
+    source,
+    host,
+    target: target + ' · ' + port,
+    detail: html`<span
+      >Будет удалён
+      ${enabled ? '' : 'отключённый '}${kind === 'tcp' ? 'маршрут TCP по SNI' : 'HTTPS-маршрут'}.
+      Сервис останется на сервере.</span
+    >`,
+    async check(node) {
+      const current = await serverProxy(ctx.signal, node);
+      if (current?.pending || current?.transition?.state === 'running')
+        throw Error('Сначала завершите изменение настроек сети.');
+      const rule = current?.routes?.find((r) => r.host === host);
+      if (!rule || Object.keys(expected).some((key) => rule[key] !== expected[key]))
+        throw Error('Маршрут изменился. Обновите список и проверьте назначение.');
     },
-  );
+    detach: (node) => mutate('route-delete', { host, expected }, node),
+  });
 });
