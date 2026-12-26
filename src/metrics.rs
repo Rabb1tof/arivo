@@ -549,24 +549,49 @@ impl Batch {
         }).await
     }
 }
-async fn compact(db: &Store, ts: i64) -> Result<()> {
-    db.run(move|c|{
-        let t=c.transaction()?;
-        t.execute("INSERT OR REPLACE INTO samples
-            SELECT 3600,ts/3600*3600,series,avg(cpu),cast(avg(ram) as integer),cast(avg(disk) as integer),
-            sum(rx),sum(tx),sum(rd),sum(wr),max(cpu_max),max(ram_max),sum(elapsed)
-            FROM samples WHERE resolution=60 AND ts>=?1 AND ts<?2 GROUP BY ts/3600,series",
-            params![ts/3600*3600-7200,ts/3600*3600])?;
-        for (step,days) in [(60,7),(3600,90)]{
-            t.execute("DELETE FROM samples WHERE (resolution,ts,series) IN
-                (SELECT resolution,ts,series FROM samples WHERE resolution=?1 AND ts<?2 LIMIT 4096)",
-                params![step,ts-days*86400])?;
-        }
-        t.execute("DELETE FROM daily WHERE day<?1",[ts-400*86400])?;
-        t.execute("DELETE FROM operations WHERE ts<?1",[ts-7*86400])?;
-        t.commit()?;
+// Revisit the last aggregated hour for delayed flushes and include every
+// still-unaggregated minute, even after the sampler was offline for days.
+async fn compact(db: &Store, ts: i64) -> Result<bool> {
+    let end = ts / 3600 * 3600;
+    db.run(move |c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO samples
+             SELECT 3600,ts/3600*3600,series,
+               sum(cpu*elapsed)/sum(elapsed) FILTER (WHERE cpu IS NOT NULL),
+               cast(round(sum(ram*elapsed)/sum(elapsed) FILTER (WHERE ram IS NOT NULL)) as integer),
+               cast(round(sum(disk*elapsed)/sum(elapsed) FILTER (WHERE disk IS NOT NULL)) as integer),
+               sum(rx),sum(tx),sum(rd),sum(wr),max(cpu_max),max(ram_max),sum(elapsed)
+             FROM samples WHERE resolution=60 AND ts>=coalesce(
+               (SELECT max(ts) FROM samples WHERE resolution=3600 AND ts<?1),0)
+               AND ts<?1 GROUP BY ts/3600,series",
+            [end],
+        )?;
+        tx.execute("DELETE FROM daily WHERE day<?1", [ts - 400 * 86400])?;
+        tx.execute("DELETE FROM operations WHERE ts<?1", [ts - 7 * 86400])?;
+        tx.commit()?;
         Ok(())
-    }).await
+    }).await?;
+
+    // Each batch releases the shared SQLite connection. Bound the work on a
+    // busy host, continuing next minute instead of waiting a whole hour.
+    let mut more = false;
+    for (step, days) in [(60, 7), (3600, 90)] {
+        for batch in 0..4 {
+            let removed = db.run(move |c| {
+                Ok(c.execute(
+                    "DELETE FROM samples WHERE (resolution,ts,series) IN
+                       (SELECT resolution,ts,series FROM samples WHERE resolution=?1 AND ts<?2 LIMIT 4096)",
+                    params![step, ts - days * 86400],
+                )?)
+            }).await?;
+            if removed < 4096 {
+                break;
+            }
+            more |= batch == 3;
+        }
+    }
+    Ok(more)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -630,6 +655,7 @@ impl Metrics {
         };
         let mut previous: Option<Raw> = None;
         let mut last_hour = 0;
+        let mut retry_compact = false;
         let mut first = true;
         loop {
             let show_all = self.live_services.receiver_count() > 0;
@@ -680,10 +706,13 @@ impl Metrics {
                                 .audit("error", "Не удалось записать историю метрик")
                                 .await;
                         }
+                        if last_hour != minute / 3600 || retry_compact {
+                            retry_compact = compact(&self.db, minute).await.unwrap_or_else(|e| {
+                                eprintln!("metrics retention: {e}");
+                                true
+                            });
+                        }
                         if last_hour != minute / 3600 {
-                            if let Err(e) = compact(&self.db, minute).await {
-                                eprintln!("metrics retention: {e}")
-                            }
                             last_hour = minute / 3600;
                             host.interface = default_iface();
                             devices = system_disks();
@@ -1127,6 +1156,106 @@ mod tests {
         );
         compact(&db, now() + 8 * 86400).await?;
         assert!(metrics.history("host", 600).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hourly_cpu_is_weighted_by_elapsed_time() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("db"))?;
+        let end = now() / 3600 * 3600;
+        let mut rows = Vec::new();
+        for (ts, cpu, seconds) in [(end - 120, 100., 1.), (end - 60, 0., 59.)] {
+            let mut batch = Batch {
+                ts,
+                ..Default::default()
+            };
+            batch.values.entry("host".into()).or_default().push(
+                &Usage {
+                    cpu: Some(cpu),
+                    ..Default::default()
+                },
+                seconds,
+            );
+            rows.push(batch);
+        }
+        Batch::save_all(&db, rows).await?;
+        compact(&db, end).await?;
+        let cpu = db
+            .run(|c| {
+                Ok(c.query_row(
+                    "SELECT cpu FROM samples WHERE resolution=3600 AND series='host'",
+                    [],
+                    |r| r.get::<_, f64>(0),
+                )?)
+            })
+            .await?;
+        assert!(
+            (cpu - 100. / 60.).abs() < 1e-6,
+            "expected 1.6667, got {cpu}"
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn backfill_after_downtime_preserves_last_unclosed_hour() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("db"))?;
+        let end = now() / 3600 * 3600;
+        let mut b = Batch {
+            ts: end - 3 * 3600 + 60,
+            ..Default::default()
+        };
+        b.values.entry("host".into()).or_default().push(
+            &Usage {
+                cpu: Some(50.),
+                ..Default::default()
+            },
+            60.,
+        );
+        Batch::save_all(&db, vec![b]).await?;
+        compact(&db, end).await?;
+        let m = Metrics::new(db);
+        assert_eq!(m.history("host", 7 * 86400).await?.len(), 1);
+        assert_eq!(
+            m.history("host", 8 * 86400).await?.len(),
+            1,
+            "same point lost on 8-day view"
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn retention_keeps_up_and_resumes_large_backlogs() -> Result<()> {
+        for series in [60, 100, 300] {
+            let d = tempfile::tempdir()?;
+            let db = Store::open(&d.path().join("db"))?;
+            let end = now() / 3600 * 3600;
+            let cutoff = end - 7 * 86400;
+            db.run(move |c| {
+                c.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1 < ?1*61)
+                     INSERT INTO samples (resolution,ts,series,elapsed)
+                     SELECT 60,?2+(i/?1)*60,printf('nic:veth%d',i%?1),60 FROM n",
+                    params![series,cutoff-3600],
+                )?;
+                Ok(())
+            })
+            .await?;
+            let more = compact(&db, end).await?;
+            assert_eq!(more, series == 300);
+            if more {
+                assert!(!compact(&db, end).await?);
+            }
+            let kept = db
+                .run(|c| {
+                    Ok(c.query_row(
+                        "SELECT count(*),min(ts) FROM samples WHERE resolution=60",
+                        [],
+                        |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)),
+                    )?)
+                })
+                .await?;
+            assert_eq!(kept, (series, cutoff));
+        }
         Ok(())
     }
 }

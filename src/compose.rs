@@ -145,8 +145,15 @@ impl Hints {
             "Нужно от 1 до 32 сервисов Compose"
         );
         let mut hints = Self::default();
+        let mut tags = BTreeMap::new();
         for (name, service) in services {
             ident(name)?;
+            // Docker repository names are lower case, unlike Compose service names.
+            if let Some(other) = tags.insert(name.to_ascii_lowercase(), name) {
+                bail!(
+                    "Сервисы «{other}» и «{name}» получат одинаковый тег Docker. Переименуйте один из них"
+                );
+            }
             if service.get("image").is_none() && service.get("build").is_none() {
                 hints.issue =
                     Some("Дополнение к Compose. Нужен самостоятельный файл с image или build.");
@@ -911,5 +918,17 @@ volumes:
             let yaml = format!("services:\n  web:\n    image: nginx\n    {line}\n");
             assert!(plan(yaml.as_bytes(), &config(), "test").is_err(), "{line}")
         }
+    }
+
+    #[test]
+    fn service_names_must_not_collide_after_docker_tag_normalization() -> Result<()> {
+        let src = b"services:\n  web:\n    build: frontend\n  Web:\n    build: docs\n";
+        let error = preview(src, &config()).unwrap_err().to_string();
+        assert!(error.contains("web") && error.contains("Web") && error.contains("тег Docker"));
+        assert!(plan(src, &config(), "abcdef123456").is_err());
+        let distinct = b"services:\n  web:\n    build: frontend\n  Docs:\n    build: docs\n";
+        let plan = plan(distinct, &config(), "abcdef123456")?;
+        assert_ne!(plan.builds[0].0, plan.builds[1].0);
+        Ok(())
     }
 }
