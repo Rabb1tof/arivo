@@ -38,6 +38,30 @@ const SYSTEM: System<'static> = System {
 // Other threads can fork while this file is locked. Close-on-exec does not
 // release an inherited descriptor immediately, so explicitly unlock first.
 struct NetworkLock(fs::File);
+impl NetworkLock {
+    async fn acquire(root: &Path, op: &str) -> Result<Self> {
+        use tokio::time::{Duration, Instant, sleep};
+
+        // A restarted service may already answer while discovery is still
+        // verifying the proxy reload. Wait only for the lock, never replay a write.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let err = match crate::runtime::lock_raw(root) {
+                Ok(file) => return Ok(Self(file)),
+                Err(err) => err,
+            };
+            if !matches!(op, "route-save" | "route-delete")
+                || !matches!(err.downcast_ref(), Some(fs::TryLockError::WouldBlock))
+            {
+                return Err(err);
+            }
+            sleep(Duration::from_millis(40)).await;
+            if Instant::now() >= deadline {
+                return Err(err);
+            }
+        }
+    }
+}
 impl Drop for NetworkLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -511,7 +535,7 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
     );
     let write = !matches!(op, "proxy" | "proxy-ca" | "ports" | "route-check");
     let _lock = if write {
-        Some(NetworkLock(crate::runtime::lock_raw(root)?))
+        Some(NetworkLock::acquire(root, op).await?)
     } else {
         None
     };

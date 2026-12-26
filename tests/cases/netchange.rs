@@ -76,6 +76,74 @@ esac
     }
 }
 
+#[tokio::test]
+async fn route_writes_wait_for_refresh_and_recheck_pending_network_state() -> Result<()> {
+    for op in ["route-save", "route-delete"] {
+        let fixture = Fixture::new()?;
+        let root = fixture.dir.path();
+        let sys = fixture.system();
+        let refresh = NetworkLock(crate::runtime::lock_raw(root)?);
+        let change = operation(root, op, json!({"host":"service.test"}), &sys);
+        tokio::pin!(change);
+        tokio::select! {
+            biased;
+            result = &mut change => panic!("{op} did not wait for route refresh: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        fs::create_dir(root.join(STATE))?;
+        drop(refresh);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), change)
+            .await?
+            .unwrap_err();
+        assert!(error.to_string().contains("Подтвердите или отмените"));
+        assert!(!root.join("routes.json").exists());
+        assert!(fixture.calls().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_write_never_runs_after_a_lock_timeout() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.dir.path();
+    let sys = fixture.system();
+    let writer = NetworkLock(crate::runtime::lock_raw(root)?);
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        operation(root, "route-delete", json!({"host":"service.test"}), &sys),
+    )
+    .await?
+    .unwrap_err();
+    assert!(error.to_string().contains("Уже выполняется операция"));
+    drop(writer);
+    assert!(!root.join("routes.json").exists());
+    assert!(fixture.calls().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_network_operations_and_io_errors_do_not_wait_for_refresh() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.dir.path();
+    let writer = NetworkLock(crate::runtime::lock_raw(root)?);
+    tokio::select! {
+        biased;
+        result = NetworkLock::acquire(root, "ports-apply") => assert!(result.is_err()),
+        _ = tokio::task::yield_now() => panic!("unrelated operation queued"),
+    }
+    drop(writer);
+    let invalid = root.join("missing");
+    tokio::select! {
+        biased;
+        result = NetworkLock::acquire(&invalid, "route-save") => {
+            let err = result.err().expect("missing directory");
+            assert_eq!(err.downcast::<std::io::Error>()?.kind(), std::io::ErrorKind::NotFound);
+        }
+        _ = tokio::task::yield_now() => panic!("I/O error was retried"),
+    }
+    Ok(())
+}
+
 #[test]
 fn restores_present_families_modes_and_receipts_without_touching_other_files() -> Result<()> {
     for ipv6 in [true, false] {
