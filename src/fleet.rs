@@ -318,6 +318,16 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if matches!(op, "source-files" | "source-access")
+            || data["config"].get("compose_yaml").is_some()
+            || data["config"].get("connections").is_some()
+            || data.get("git_access").is_some()
+        {
+            ensure!(
+                semver::Version::parse(&link.version).is_ok_and(|v| (v.major, v.minor) >= (0, 4)),
+                "Для загрузки файлов и приватных подключений обновите агент до 0.4.0 или новее"
+            );
+        }
         if op == "remove-instance" {
             ensure!(
                 semver::Version::parse(&link.version)

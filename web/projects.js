@@ -301,7 +301,22 @@ export async function project(signal) {
           html`${facts([
             ['Инстанс', p.instance],
             ['Версия', p.version],
-            ['Источник', p.template ? 'Шаблон · ' + p.template : p.repo || p.source],
+            [
+              'Источник',
+              p.template
+                ? 'Шаблон · ' + p.template
+                : p.repo || (p.inline_compose ? 'Загруженный Compose' : p.source),
+            ],
+            ...(p.template === 'gitea'
+              ? [
+                  [
+                    'Git',
+                    button('add-server-git', 'Подключить к Arivo', {
+                      id: p.domains[0] ? 'https://' + p.domains[0] + '/' : '',
+                    }),
+                  ],
+                ]
+              : []),
             ['Ветка', p.branch || '—'],
             ['Обновление', stamp(p.runtime.changed)],
             [p.method === 'systemd' ? 'Порт приложения' : 'Порт контейнера', p.port || 'Не задан'],

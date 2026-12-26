@@ -10,6 +10,7 @@ mod cert;
 mod chart;
 mod cleanup;
 mod compose;
+mod connections;
 mod containers;
 mod deploy;
 mod external;

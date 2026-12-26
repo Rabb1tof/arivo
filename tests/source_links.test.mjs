@@ -1,0 +1,81 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { gitURL, grantLink, guess, registryOf } from '../web/source-links.js';
+
+test('Private Git links keep subgroups, installation prefix and custom port', () => {
+  const links = [
+    [
+      'gitlab',
+      'https://git.lan:4443/code/team/api/app.git',
+      'https://git.lan:4443/code/team/api/app/-/settings/repository',
+    ],
+    [
+      'gitea',
+      'https://git.lan:4443/code/team/api.git',
+      'https://git.lan:4443/code/user/settings/applications',
+    ],
+    [
+      'forgejo',
+      'https://git.lan:4443/code/team/api.git',
+      'https://git.lan:4443/code/user/settings/applications',
+    ],
+    [
+      'github',
+      'https://git.lan:4443/code/team/api.git',
+      'https://git.lan:4443/code/settings/personal-access-tokens/new',
+    ],
+  ];
+  for (const [provider, target, href] of links) {
+    const link = grantLink({ kind: 'git', provider, target, base: 'https://git.lan:4443/code/' });
+    assert.equal(link.href, href);
+    assert.ok(!link.href.includes('github.com'));
+  }
+  assert.equal(guess('registry.gitlab.com'), 'gitlab');
+  assert.equal(gitURL('git@git.lan:group/shop.git'), 'ssh://git@git.lan/group/shop.git');
+  assert.equal(
+    grantLink({ kind: 'git', target: 'git@github.com:team/demo.git', provider: 'github' }).href,
+    'https://github.com/team/demo/settings/keys/new',
+  );
+  assert.throws(() =>
+    grantLink({
+      kind: 'git',
+      provider: 'gitea',
+      target: links[1][1],
+      base: 'https://another.test/git/',
+    }),
+  );
+});
+
+test('Git rejects URL credentials, non-HTTPS browsing and path rewrites', () => {
+  for (const url of [
+    'https://me:sample@host/repo.git',
+    'https://user@host/repo',
+    'http://host/repo',
+    'file:///tmp/app',
+    'ssh://root@host/repo',
+    'https://host/project?token=sample',
+    'https://host/../private',
+    'https://host/x%2Fy.git',
+  ])
+    assert.throws(() => gitURL(url));
+});
+
+test('Registry grants are scoped to the explicit host including port', () => {
+  assert.equal(registryOf('nginx:alpine'), 'docker.io');
+  assert.equal(registryOf('team/app:tag'), 'docker.io');
+  assert.equal(registryOf('ghcr.io/a/b:v1'), 'ghcr.io');
+  assert.equal(registryOf('git.lan:5050/team/app'), 'git.lan:5050');
+  assert.match(
+    grantLink({ kind: 'registry', provider: 'github', target: 'ghcr.io' }).help,
+    /read:packages/,
+  );
+  const a = grantLink({
+    kind: 'registry',
+    provider: 'gitlab',
+    target: 'registry.gitlab.example',
+    repo: 'https://gitlab.example/team/private.git',
+  });
+  assert.equal(a.href, 'https://gitlab.example/team/private/-/settings/repository');
+  assert.match(a.help, /read_registry/);
+  assert.throws(() => grantLink({ kind: 'registry', target: 'example.org/path/with/token' }));
+});

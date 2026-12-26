@@ -37,6 +37,14 @@ import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from '.
 import { methods, header } from './projects.js';
 import { submitDeployment, submitTask, deploying } from './deployments.js';
 import { serverProxy } from './proxy.js';
+import { gitURL } from './source-links.js';
+import {
+  attachConnections,
+  linked,
+  linkFields,
+  reportImages,
+  syncConnections,
+} from './connections.js';
 import {
   sourceSelector,
   sourceFields,
@@ -80,6 +88,7 @@ const suggestions = new WeakMap();
 function sourceKey(f) {
   return JSON.stringify([
     f.targetNode,
+    linked(f),
     ...['repo', 'branch', 'directory'].map((k) => f.elements[k].value.trim()),
   ]);
 }
@@ -102,12 +111,13 @@ function model(f) {
   const data = Object.fromEntries(new FormData(f));
   const method = f.elements.method.value;
   const recipe = f.recipe;
-  const repo = recipe?.repo || (data.repo || '').trim();
+  const repo = recipe?.repo || (data.repo?.trim() ? gitURL(data.repo) : '');
   const env = readVariables(f, data.env);
   const ports = recipe ? templatePorts(f) : method === 'systemd' ? [] : readPorts(f);
   return {
     project: data.project.trim(),
     instance: data.instance.trim(),
+    ...linked(f),
     method,
     repo,
     branch: recipe?.branch || (repo ? data.branch.trim() : ''),
@@ -213,6 +223,7 @@ function sync(f) {
           ? 'target/release/app'
           : 'my-app';
   syncSources(f);
+  syncConnections(f);
   f.elements.port.closest('label').querySelector('span').textContent =
     method === 'systemd' ? (f.direct ? 'Порт приложения' : 'Локальный порт') : 'Порт контейнера';
   const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
@@ -350,18 +361,28 @@ on('detect', async (_, el) => {
     r = await mutate(
       'detect',
       {
-        repo: d.repo.trim(),
+        repo: gitURL(d.repo),
+        ...(linked(f).connections?.git
+          ? { git_access: linked(f).connections.git, project: d.project.trim() }
+          : {}),
         branch: d.branch.trim(),
         directory: d.directory.trim(),
       },
       target,
     );
+  } catch (error) {
+    if (f.isConnected && sourceKey(f) === at) {
+      paint('#detected', html`<div role="status" class="error">${error.message}</div>`);
+      f.querySelector('[data-action=git-connect]').focus();
+    }
+    return;
   } finally {
     el.disabled = false;
     el.innerHTML = title;
   }
   if (!f.isConnected || sourceKey(f) !== at) return;
   suggestions.set(f, r.compose || {});
+  reportImages(f, {}, { Dockerfile: r.base_images || [] });
   delete f.dataset.expanded;
   const ideas = [];
   for (const path of r.files) {
@@ -489,10 +510,11 @@ export async function editor(signal) {
         ${sourceSelector(p, edit, fork)}
       </div>
       <div data-repo class="col">
-        ${field('repo', 'Git-репозиторий', p.repo, { type: 'url', placeholder: 'https://github.com/team/app.git' })}
+        ${field('repo', 'Ссылка на репозиторий Git', p.repo, { placeholder: 'https://github.com/team/app.git' })}
+        ${linkFields('git')}
         <div class="col" data-git>
           <div class="grid2" data-pro>
-            ${field('branch', 'Ветка', p.branch || 'main')}${field('directory', 'Каталог проекта', p.directory, { placeholder: 'Корень репозитория' })}
+            ${field('branch', 'Ветка, тег или коммит', p.branch || 'main')}${field('directory', 'Каталог проекта', p.directory, { placeholder: 'Корень репозитория' })}
           </div>
           <div id="chosen-file" class="row"></div>
           <div class="actions choose-options">
@@ -507,6 +529,7 @@ export async function editor(signal) {
         ${select('method', 'Способ запуска', Object.entries(methods), p.method, 'launch-method')}
         ${sourceFields(p)}
       </div>
+      ${recipe ? '' : linkFields('registry')}
       <div data-methods="compose" class="col compose-settings">
         <div id="compose-target" class="choose-options" ${recipe ? 'hidden' : ''}>
           ${serviceInput(p.service)}
@@ -635,6 +658,7 @@ export async function editor(signal) {
       f.hadPorts = edit && !!p.ports?.length;
       syncDestinations(f);
       f.projectId = edit ? p.id : '';
+      if (!recipe) attachConnections(f, p, edit);
       if (edit && p.publish) f.elements.publish.dataset.manual = 'true';
       if (edit && p.port) f.elements.port.dataset.manual = 'true';
       f.oninput = (e) => {
@@ -646,6 +670,8 @@ export async function editor(signal) {
             'Вы задали параметры в «Профи». Они сохранятся при запуске.';
         }
         const name = e.target.name;
+        if (!recipe && ['repo', 'branch', 'directory', 'source', 'yaml', 'method'].includes(name))
+          reportImages(f);
         if (name === 'destination' || name === 'additional') {
           if (name === 'destination') {
             f.elements.expose.checked = false;
@@ -781,6 +807,7 @@ async function preview(f) {
   )
     throw Error('Настройки изменились. Проверьте порты заново.');
   if (result.compose && !f.recipe) {
+    reportImages(f, result.images, result.base_images);
     f.serverIp = result.server_ip;
     const profile = { ...result.compose };
     const detected = suggestions.get(f)?.[config.source];
@@ -930,6 +957,7 @@ onForm('deploy', async (data, f) => {
     }
     note.textContent = 'Разворачиваем инстанс. Можно перейти в другой раздел.';
     const config = model(f);
+    f.submittedAccess = true;
     const r = await submitDeployment(
       { ...payloadFor(f, config), preview: f.dataset.hash },
       config,

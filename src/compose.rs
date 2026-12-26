@@ -372,8 +372,21 @@ pub fn preview(bytes: &[u8], cfg: &Config) -> Result<Value> {
         return Ok(json!({"compose":hints,"services":names,"choose_service":true}));
     };
     let plan = plan(bytes, cfg, "preview")?;
+    let mut images = std::collections::BTreeMap::new();
+    if cfg.template.is_empty() {
+        for (name, service) in plan.model["services"]
+            .as_object()
+            .context("Нет сервисов Compose")?
+        {
+            if let Some(image) = service["image"].as_str()
+                && !plan.builds.iter().any(|(built, _, _)| built == image)
+            {
+                images.insert(name, image);
+            }
+        }
+    }
     Ok(
-        json!({"changes":plan.changes,"bind":cfg.host_port(),"port":cfg.port,"service":selected,
+        json!({"changes":plan.changes,"images":images,"bind":cfg.host_port(),"port":cfg.port,"service":selected,
         "services":names,"compose":hints,"server_ip":crate::lan::server_address(),"missing":plan.missing,"hash":crate::util::digest(bytes)}),
     )
 }

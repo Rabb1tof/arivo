@@ -119,10 +119,18 @@ pub enum Task {
         directory: String,
         method: crate::deploy::Method,
     },
+    SourceAccess {
+        action: String,
+        data: Value,
+    },
     Detect {
         repo: String,
         branch: String,
         directory: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        project: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        access: String,
     },
     AllowRestart {
         target: String,
@@ -515,7 +523,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             } else {
                 crate::routes::check_addresses(root, &config)?;
             }
-            crate::runtime::preview(&config, create).await
+            crate::runtime::preview_on(root, &config, create).await
         }
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
         Task::RemoveInstance {
@@ -524,11 +532,16 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             delete_data,
         } => crate::runtime::remove_instance(root, &id, &expected, delete_data).await,
         Task::SourceFiles { directory, method } => crate::sources::list(&directory, method),
+        Task::SourceAccess { action, data } => {
+            crate::connections::manage(root, &action, &data).await
+        }
         Task::Detect {
             repo,
             branch,
             directory,
-        } => crate::runtime::detect(&repo, &branch, &directory).await,
+            project,
+            access,
+        } => crate::runtime::detect(root, &repo, &branch, &directory, &project, &access).await,
         Task::AllowRestart { target, allowed } => {
             restart_target(&target)?;
             let dir = root.join("grants");

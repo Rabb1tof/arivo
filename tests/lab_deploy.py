@@ -88,7 +88,8 @@ def main():
     assert "sample-private-value" not in json.dumps(p.node("projects"))
     saved = {k: v for k, v in inline.items() if k != "compose_yaml"}
     assert mutate(p, "preview", config=saved, edit=True, keep_compose=True)["hash"] == inspected["hash"]
-    mutate(p, "remove-instance", id=instance["id"], confirmation=instance["id"], delete_data=True)
+    from lab_remove_instance import remove
+    remove(p, instance, True)
     print("ok  source_picker_and_inline_compose_pinned_protected_and_reused")
     configs = [
         dict(project=project, instance="prod", method="compose", service="web",

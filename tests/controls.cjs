@@ -382,6 +382,7 @@ async function run() {
     const input = (name) => field(name, '#deploy-form');
     await input('project').fill('shop');
     await require('./source_controls.cjs')({ page, api, by, act, input, submit, shot });
+    await require('./access_controls.cjs')({ page, api, by, act, input, submit, shot });
     await act('editor-mode', 'pro').click();
     await input('source').fill('example:1');
     await by('#container-ports summary').click();
@@ -444,7 +445,8 @@ async function run() {
     assert.equal(await input('start').inputValue(), 'exec ./server');
     assert.equal(await input('bind').inputValue(), '');
     assert.equal(await by('#map-preview').innerText(), '');
-    assert.equal(api.commands('detect')[0].branch, 'main');
+    assert.equal(api.commands('detect').at(-1).branch, 'main');
+    assert.equal(api.commands('detect').at(-1).git_access, undefined);
     assert.equal(api.commands('deploy').length, 0);
     await input('cpu').fill('300');
     await act('editor-mode', 'simple').click();

@@ -100,6 +100,8 @@ pub struct Config {
     /// document to a browser, even when editing an existing instance.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub compose_yaml: String,
+    #[serde(default, skip_serializing_if = "crate::connections::Links::is_empty")]
+    pub connections: crate::connections::Links,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template: String,
     #[serde(default)]
@@ -144,7 +146,7 @@ pub struct Config {
     #[serde(default)]
     pub automatic: bool,
 }
-fn slug(s: &str) -> bool {
+pub(crate) fn slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 40
         && s.as_bytes()[0].is_ascii_lowercase()
@@ -179,15 +181,17 @@ pub fn check_repo(s: &str) -> Result<()> {
     let url = url::Url::parse(s).context("Проверьте ссылку Git")?;
     ensure!(
         s.len() < 400
-            && url.scheme() == "https"
-            && url.username().is_empty()
+            && ((s.starts_with("https://") && url.username().is_empty())
+                || (s.starts_with("ssh://") && url.username() == "git"))
             && url.password().is_none()
-            && url.domain().is_some()
+            && url.host().is_some()
             && url.query().is_none()
             && url.fragment().is_none()
-            && !url.path().is_empty()
+            && url.path().len() > 1
+            && !s.contains(['\\', '%'])
+            && !s.split('/').any(|p| matches!(p, "." | ".."))
             && !s.chars().any(|c| c.is_control() || c.is_whitespace()),
-        "Для Git укажите HTTPS-адрес без логина и пароля"
+        "Укажите адрес https:// без пароля или ssh://git@сервер/группа/проект.git"
     );
     Ok(())
 }
@@ -257,6 +261,7 @@ impl Config {
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
+        self.connections.validate(self)?;
         if !self.compose_yaml.is_empty() {
             ensure!(
                 self.method == Method::Compose
@@ -915,6 +920,8 @@ impl Node {
                         repo,
                         branch: git_branch,
                         directory,
+                        project: field(&data, "project").to_owned(),
+                        access: field(&data, "git_access").to_owned(),
                     })
                     .await
             }

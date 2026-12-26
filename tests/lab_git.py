@@ -1,4 +1,5 @@
 """Local GitHub-compatible push using a temporary HTTPS origin in a lab VM."""
+import base64
 import hashlib
 import hmac
 import json
@@ -13,11 +14,31 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib import error, request, parse
 from lab_services import connect, root, mutate, snapshot_log
+from lab_remove_instance import remove
 
 
 class GitEndpoint(BaseHTTPRequestHandler):
     def exchange(self):
         path = parse.urlsplit(self.path)
+        if path.path == "/api/v1/user/repos":
+            if self.headers.get("Authorization") != "token " + self.server.access:
+                self.send_error(403)
+                return
+            body = json.dumps([{"full_name": "team/sample", "clone_url": self.server.repo, "default_branch":"main"},
+                               {"full_name":"forged", "clone_url":"https://other.invalid/private.git"}]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.server.access:
+            expected = "Basic " + base64.b64encode(("reader:" + self.server.access).encode()).decode()
+            if self.headers.get("Authorization") != expected:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Private repository"')
+                self.end_headers()
+                return
         n = int(self.headers.get("Content-Length", 0))
         opts = dict(GIT_PROJECT_ROOT=self.server.base, GIT_HTTP_EXPORT_ALL="1",
                     PATH_INFO=path.path, QUERY_STRING=path.query, REQUEST_METHOD=self.command,
@@ -224,6 +245,41 @@ def check_actions(p, url, path):
                 mutate(p, "lifecycle", id=item["id"], action="stop")
 
 
+def private_repository(panel, server, ca):
+    repo = server.repo
+    server.access = uuid.uuid4().hex
+    project = "private" + uuid.uuid4().hex[:6]
+    request = dict(kind="git", provider="gitea", project=project, target=repo,
+                   login="reader", secret=server.access, ca=ca)
+    mutate(panel, "detect", repo=repo, branch="main", expected=400)
+    account = mutate(panel, "source-access", action="save", scope="server", **request)
+    try:
+        rows = mutate(panel, "source-access", action="repositories", id=account["id"])
+        assert [x["repo"] for x in rows["repositories"]] == [repo]
+        profile = mutate(panel, "source-access", action="save", scope="once", **request)
+        args = dict(repo=repo, project=project, git_access=profile["id"])
+        refs = mutate(panel, "source-access", action="refs", **args)
+        assert "main" in {r["value"] for r in refs["items"]}
+        scan = mutate(panel, "detect", branch="main", **args)
+        assert scan["base_images"] == ["arivo-test:local"]
+        mutate(panel, "detect", branch="main", **(args | {"project":"wrong"}), expected=400)
+        cfg = dict(project=project, instance="prod", method="systemd", directory="manual",
+                   source="app.sh", build="chmod +x app.sh", repo=repo, branch=scan["commit"],
+                   connections={"git": profile["id"]})
+        item = mutate(panel, "deploy", config=cfg)
+        assert item["runtime"]["running"] and "connections" not in item
+        assert server.access not in json.dumps([scan,refs,item,profile,account,panel.node("projects")])
+        mutate(panel, "detect", branch="main", expected=400, **args)
+        cfg.update(branch="main", connections={"git":account["id"]})
+        item = mutate(panel, "deploy", edit=True, config=cfg)
+        assert not mutate(panel, "project-version", id=item["id"])["available"]
+        remove(panel, item, True)
+        print("ok  private_git_one_time_access_filtered_repository_list_pinned_commit_and_saved_update")
+    finally:
+        mutate(panel, "source-access", action="revoke", id=account["id"])
+        server.access = None
+
+
 def main():
     panel = connect()
     with tempfile.TemporaryDirectory() as folder:
@@ -254,7 +310,9 @@ def main():
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
                 try:
-                    check_actions(panel, f"https://localhost:{server.server_port}/sample.git", repo)
+                    server.repo = f"https://localhost:{server.server_port}/sample.git"
+                    private_repository(panel, server, (Path(folder) / "cert.pem").read_text())
+                    check_actions(panel, server.repo, repo)
                 finally:
                     server.shutdown()
                     worker.join()
