@@ -19,7 +19,8 @@ module.exports = async function sessionControls(browser) {
     }, hidden);
   const dismiss = async () => {
     await page.keyboard.press('Escape');
-    await by('#modal').waitFor({ state: 'hidden' });
+    await by('#modal:not([open]):empty').waitFor({ state: 'attached' });
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
   };
   const account = async () => {
     await action('account').click();
@@ -104,7 +105,7 @@ module.exports = async function sessionControls(browser) {
       await page.route(url, async (route) => route.fulfill({ json: await delayed }), { times: 1 });
       await action('update-git').click();
       await Promise.all([page.waitForRequest(url), by('#modal [data-action=confirm]').click()]);
-      await by('#modal').waitFor({ state: 'hidden' });
+      await by('#modal:not([open]):empty').waitFor({ state: 'attached' });
       if (!samePage) await go('cleanup');
       await action(samePage ? 'download-source' : 'cleanup-config').click();
       const input = by(samePage ? '#modal [name=lines]' : '#modal [name=days0]');
@@ -198,6 +199,40 @@ module.exports = async function sessionControls(browser) {
     assert.equal(await by('#connection').isVisible(), false);
     assert.equal(await page.evaluate(() => window.subscriptions), 0);
     console.log('ok  browser_missed_release_poll_resumes_once_without_resubmitting');
+    await page.route(origin + '/api/v1/nodes/local/traffic', (route) => {
+      const measured = route.request().postDataJSON().period === 'hour';
+      return route.fulfill({
+        json: {
+          iface: 'eth0',
+          interfaces: ['eth0'],
+          month_rx: 60000000,
+          month_tx: 0,
+          by_app: {},
+          window: 300,
+          speed: measured ? 1000000 : 200000,
+          coverage: measured ? 60 / 3600 : null,
+          points: [
+            {
+              ts: Math.floor(Date.now() / 1000) - 600,
+              rx: 60000000,
+              tx: 0,
+              seconds: measured ? 60 : 300,
+              coverage: measured ? 0.2 : undefined,
+            },
+          ],
+        },
+      });
+    });
+    await go('traffic/eth0/hour');
+    await by('.readings').filter({ hasText: '8 Мбит/с' }).waitFor();
+    await by('#traffic-bars').focus();
+    await page.keyboard.press('Home');
+    await by('#arivoSample').filter({ hasText: '20% периода' }).waitFor();
+    assert.match(await by('#arivoSample').innerText(), /8 Мбит\/с/);
+    await go('traffic/eth0/month');
+    await by('#view small').filter({ hasText: 'Расчёт по календарному времени' }).waitFor();
+    assert.match(await by('.readings').innerText(), /1,6 Мбит\/с/);
+    console.log('ok  browser_traffic_separates_measured_rates_from_calendar_estimates');
     api.check();
     assert.deepEqual(errors, []);
   } finally {

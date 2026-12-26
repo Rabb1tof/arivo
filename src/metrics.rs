@@ -858,37 +858,79 @@ impl Metrics {
         let received: u64 = rows.iter().filter_map(|v| v["rx"].as_u64()).sum();
         let sent: u64 = rows.iter().filter_map(|v| v["tx"].as_u64()).sum();
         let key = format!("nic:{iface}");
-        let mut points =
-            if period == "month" {
-                rows
-            } else {
-                self.db
-                    .run(move |c| {
-                        let mut s = c.prepare(
-                            "SELECT (ts/?1)*?1,sum(rx),sum(tx) FROM samples
-                  WHERE resolution=60 AND ts>=?2 AND series=?3 GROUP BY ts/?1 ORDER BY 1",
-                        )?;
-                        let rows=s.query_map(params![window,since,key],|r|Ok(json!({
-                    "ts":r.get::<_,i64>(0)?,"rx":r.get::<_,i64>(1)?,"tx":r.get::<_,i64>(2)?
-                })))?;
-                        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-                    })
-                    .await?
-            };
-        let start = points
-            .first()
-            .and_then(|v| v["ts"].as_i64())
-            .unwrap_or(since);
-        let last = points.last().and_then(|v| v["ts"].as_i64()).unwrap_or(now);
+        // Hourly samples outlive the current month. Append only minutes which
+        // have not yet been compacted, so no bytes or seconds are counted twice.
+        let query = "WITH measured AS (
+            SELECT ts,rx,tx,elapsed FROM samples
+              WHERE series=?3 AND resolution=?4 AND ts>=?2
+            UNION ALL
+            SELECT ts,rx,tx,elapsed FROM samples
+              WHERE ?4=3600 AND series=?3 AND resolution=60 AND ts>=?2
+                AND ts>=coalesce((SELECT max(ts)+3600 FROM samples
+                  WHERE series=?3 AND resolution=3600),?2)
+          )
+          SELECT (ts/?1)*?1,sum(rx),sum(tx),
+                 CASE WHEN min(elapsed)>0 THEN sum(elapsed) END
+          FROM measured GROUP BY ts/?1 ORDER BY 1";
+        let mut points = self
+            .db
+            .run(move |c| {
+                let mut s = c.prepare_cached(query)?;
+                let samples = s.query_map(params![window, since, key, step], |r| {
+                    Ok(json!({
+                        "ts": r.get::<_,i64>(0)?,
+                        "rx": r.get::<_,i64>(1)?,
+                        "tx": r.get::<_,i64>(2)?,
+                        "seconds": r.get::<_,Option<f64>>(3)?
+                    }))
+                })?;
+                Ok(samples.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        // Legacy daily totals can predate interface samples. In that case
+        // preserve the recorded totals and label the whole report as calendar time.
+        if period == "month"
+            && (points.len() != rows.len()
+                || points
+                    .iter()
+                    .zip(&rows)
+                    .any(|(p, d)| ["ts", "rx", "tx"].iter().any(|k| p[*k] != d[*k])))
+        {
+            points = rows;
+        }
         let amount = points
             .iter()
             .map(|p| p["rx"].as_u64().unwrap_or(0) + p["tx"].as_u64().unwrap_or(0))
             .sum::<u64>();
+        let measured = points
+            .iter()
+            .all(|p| p["seconds"].as_f64().is_some_and(|s| s > 0.));
+        let mut duration = 0.;
         for p in &mut points {
             let at = p["ts"].as_i64().unwrap_or(now);
-            let seconds = ((at + window).min(now) - at.max(since)).max(1);
-            p["seconds"] = json!(seconds);
+            let span = ((at + window).min(now) - at.max(since)).max(1) as f64;
+            if measured {
+                let seconds = p["seconds"].as_f64().unwrap_or_default();
+                duration += seconds;
+                p["coverage"] = json!((seconds / span).min(1.));
+            } else {
+                p["seconds"] = json!(span);
+            }
         }
+        if !measured {
+            let start = points
+                .first()
+                .and_then(|p| p["ts"].as_i64())
+                .unwrap_or(since);
+            let last = points.last().and_then(|p| p["ts"].as_i64()).unwrap_or(now);
+            duration = ((last + window).min(now) - start.max(since)).max(1) as f64;
+        }
+        let speed = if duration > 0. {
+            amount as f64 / duration
+        } else {
+            0.
+        };
+        let coverage = measured.then(|| (duration / (now - since).max(1) as f64).min(1.));
         let by_app=self.db.run(move|c|{
             let mut query=c.prepare("SELECT series,sum(rx),sum(tx) FROM samples WHERE ((resolution=?1 AND ts>=?2) OR
                 (?1=3600 AND resolution=60 AND ts>=?3)) AND (series LIKE 'docker:%' OR series LIKE 'systemd:%')
@@ -900,7 +942,7 @@ impl Metrics {
         }).await?;
         Ok(
             json!({"iface":iface,"interfaces":report["interfaces"],"points":points,"window":window,
-            "since":since,"speed":amount as f64/((last+window).min(now)-start.max(since)).max(1) as f64,
+            "since":since,"speed":speed,"coverage":coverage,
             "month_rx":received,"month_tx":sent,"by_app":by_app}),
         )
     }
@@ -1038,6 +1080,92 @@ mod tests {
         assert_eq!(points[0].ram_max, None);
         Ok(())
     }
+    #[tokio::test]
+    async fn traffic_uses_observed_seconds_including_measured_idle_time() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let m = Metrics::new(Store::open(&d.path().join("traffic.db"))?);
+        let start = now() / 300 * 300 - 300;
+        m.db.run(move |c| {
+            c.execute(
+                "INSERT INTO samples(resolution,ts,series,rx,tx,elapsed)
+                       VALUES(60,?1,'nic:test',60000000,0,60)",
+                [start],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let report = m.traffic_report("test".into(), "hour").await?;
+        let point = &report["points"][0];
+        assert_eq!(point["seconds"], 60.);
+        assert_eq!(point["rx"], 60_000_000);
+        assert_eq!(point["coverage"], 0.2);
+        assert_eq!(report["speed"], 1_000_000.);
+        assert_eq!(report["coverage"], 60. / 3600.);
+        m.db.run(move |c| {
+            c.execute(
+                "INSERT INTO samples(resolution,ts,series,rx,tx,elapsed)
+                       VALUES(60,?1,'nic:test',0,0,30),(60,?2,'nic:test',0,30000000,60)",
+                params![start + 60, start - 600],
+            )?;
+            Ok(())
+        })
+        .await?;
+        for period in ["hour", "day", "week"] {
+            let report = m.traffic_report("test".into(), period).await?;
+            assert_eq!(report["speed"], 600_000.);
+            assert_eq!(
+                report["points"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p["seconds"].as_f64().unwrap())
+                    .sum::<f64>(),
+                150.
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn monthly_traffic_counts_each_sample_once_and_labels_legacy_totals() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let m = Metrics::new(Store::open(&d.path().join("monthly.db"))?);
+        let day = now() / 86400 * 86400;
+        m.db.run(move |c| {
+            c.execute(
+                "INSERT INTO daily VALUES(?1,'archived',400,200),(?1,'recent',400,200),
+                       (?1,'legacy',400,200),(?1,'zero',400,200)",
+                [day],
+            )?;
+            c.execute(
+                "INSERT INTO samples(resolution,ts,series,rx,tx,elapsed) VALUES
+                       (60,?1,'nic:archived',400,200,30),(3600,?1,'nic:archived',400,200,30),
+                       (60,?1,'nic:recent',400,200,30),(60,?1,'nic:legacy',50,10,30),
+                       (60,?1,'nic:zero',400,200,0)",
+                [day],
+            )?;
+            Ok(())
+        })
+        .await?;
+        for iface in ["archived", "recent", "legacy", "zero"] {
+            let report = m.traffic_report(iface.into(), "month").await?;
+            let point = &report["points"][0];
+            assert_eq!(report["month_rx"], 400);
+            assert_eq!(report["month_tx"], 200);
+            assert_eq!(point["rx"], 400);
+            assert_eq!(point["tx"], 200);
+            if matches!(iface, "legacy" | "zero") {
+                assert!(report["coverage"].is_null());
+                assert!(point["seconds"].as_f64().unwrap() > 0.);
+            } else {
+                assert_eq!(point["seconds"], 30.);
+                assert_eq!(report["speed"], 20.);
+                assert!(report["coverage"].is_number());
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn delayed_flush_keeps_five_minute_points_and_traffic_on_one_interface() -> Result<()> {
         let d = tempfile::tempdir()?;
