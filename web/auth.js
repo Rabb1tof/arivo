@@ -1,5 +1,5 @@
 import { $, html, paint, form, field, on, onForm, button, icon, help } from './components.js';
-import { auth, setSession, signedIn, clearSession } from './client.js';
+import { auth, setSession, signedIn, clearSession, startupRead } from './client.js';
 let setup, status;
 
 function toBuffer(s) {
@@ -153,7 +153,7 @@ export async function showLogin() {
   document.title = 'Вход · Arivo';
   setup = null;
   try {
-    status = await auth('status');
+    status = await startupRead('auth/status');
     if (signedIn() && status.session) return finish(status.session);
     if (signedIn()) clearSession(false);
     if (status.registered) chooseLogin();

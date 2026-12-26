@@ -9,8 +9,8 @@ import ssl
 import subprocess
 import tempfile
 import time
-from contextlib import closing
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
 from urllib.parse import urlsplit
 
 HTTP, HTTPS, PUBLISH = 19080, 19443, 18080
@@ -43,6 +43,25 @@ class LocalHTTPS(HTTPSConnection):
         self.sock = tls_socket(self._context, self.host)
 
 
+def api_path(action, headers):
+    if headers and headers.get("X-Arivo-Scoped") == "1" and headers.get("Cookie"):
+        scope = headers["Cookie"].split("=", 1)[0]
+        return f"/api/v1/tab/{scope}/{action}"
+    return "/api/v1/" + action
+
+
+def wait_stream_end(response):
+    """Keep reading the old connection until the server closes it."""
+    deadline = time.monotonic() + 30
+    try:
+        while time.monotonic() < deadline:
+            if not response.readline():
+                return
+    except (IncompleteRead, ConnectionResetError, ssl.SSLEOFError):
+        return
+    raise AssertionError("Previous panel SSE remained open throughout proxy shutdown")
+
+
 class Gateway:
     def __init__(self, pem):
         assert "PRIVATE" not in pem and pem.count("BEGIN CERTIFICATE") == 1
@@ -57,29 +76,55 @@ class Gateway:
         try:
             conn.request(method, path, body=body, headers={"Host": host, **(headers or {})})
             r = conn.getresponse()
-            assert r.status == status, (method, host, path, r.status, status)
+            route = "/api/v1/tab/…" if path.startswith("/api/v1/tab/") else path
+            assert r.status == status, (method, host, route, r.status, status)
             return r.headers, r.read()
         finally:
             conn.close()
 
     def api(self, host, action, data=None, headers=None, status=200):
-        resp, body = self.request(host, "/api/v1/" + action, status, method="POST",
+        resp, body = self.request(host, api_path(action, headers), status, method="POST",
                                   body=json.dumps(data or {}), headers={
                                       "X-Arivo": "1", "Content-Type": "application/json",
                                       "Origin": "https://" + host, **(headers or {}),
                                   })
         return json.loads(body), resp
 
-    def login(self, host, credentials):
-        result, headers = self.api(host, "auth/login", credentials, {"X-Arivo-Browser": "1"})
+    def login(self, host, credentials, *, scoped=False):
+        browser = {"X-Arivo-Browser": "1"}
+        if scoped:
+            browser["X-Arivo-Scoped"] = "1"
+        result, headers = self.api(host, "auth/login", credentials, browser)
         cookie = headers["Set-Cookie"]
         assert cookie.startswith("arivo_") and "Secure" in cookie and "HttpOnly" in cookie
         assert "SameSite=Strict" in cookie
         bearer = {"Authorization": "Bearer " + result["token"]}
         self.api(host, "nodes/local/overview", headers=bearer, status=401)
         session = bearer | {"Cookie": cookie.split(";", 1)[0]}
+        if scoped:
+            assert result["scope"] == cookie.split("=", 1)[0]
+            assert f'Path=/api/v1/tab/{result["scope"]}/' in cookie
+            session.update(browser)
         self.api(host, "nodes/local/overview", headers=session)
         return session
+
+    @contextmanager
+    def panel_stream(self, session):
+        """A separate authenticated HTTPS connection, just like the live panel."""
+        with closing(LocalHTTPS(PANEL, context=self.tls)) as conn:
+            conn.request("GET", api_path("nodes/local/stream", session), headers={
+                "X-Arivo": "1", "Accept": "text/event-stream", "Origin": "https://" + PANEL, **session,
+            })
+            conn.sock.settimeout(15)
+            with conn.getresponse() as response:
+                assert response.status == 200 and response.headers.get_content_type() == "text/event-stream"
+                for line in response:
+                    if line.startswith(b"data:"):
+                        sample = json.loads(line[5:])
+                        assert sample["ts"] > 0 and sample["host"]["cores"] > 0
+                        yield response
+                        return
+                raise AssertionError("Panel SSE closed before the first live snapshot")
 
     def panel(self, host=PANEL):
         assert b"/app.js" in self.request(host, "/")[1]

@@ -20,7 +20,6 @@ import {
 } from './components.js';
 import {
   state,
-  panel,
   auth,
   clearSession,
   signedIn,
@@ -28,6 +27,7 @@ import {
   stream,
   refresh,
   rememberNode,
+  startupRead,
 } from './client.js';
 import { showLogin } from './auth.js';
 import { watchBuild } from './reload.js';
@@ -407,8 +407,13 @@ async function render() {
 }
 async function start() {
   const here = generation;
+  let loading = true;
   try {
-    const [nodes, settings] = await Promise.all([panel('nodes'), panel('settings')]);
+    const activePage = () => loading && here === generation && signedIn();
+    const [nodes, settings] = await Promise.all([
+      startupRead('panel/nodes', activePage),
+      startupRead('panel/settings', activePage),
+    ]);
     if (here !== generation || !signedIn()) return;
     state.nodes = nodes;
     state.settings = settings;
@@ -428,6 +433,8 @@ async function start() {
     if (here !== generation || !signedIn()) return;
     $('#view').removeAttribute('aria-busy');
     paint('#view', empty(e.message, button('retry-start', 'Повторить')));
+  } finally {
+    loading = false;
   }
 }
 function openNode(id, hash = '#overview') {
@@ -498,6 +505,9 @@ window.addEventListener('hashchange', () => {
   render();
 });
 window.addEventListener('refresh', render);
+window.addEventListener('proxy-reconnecting', () =>
+  paint('#view', html`<div class="card pad" role="status">Восстанавливаем связь с панелью…</div>`),
+);
 window.addEventListener('signed-in', start);
 window.addEventListener('signed-out', () => {
   reset();

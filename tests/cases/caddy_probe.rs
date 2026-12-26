@@ -101,6 +101,9 @@ fn isolated_caddy_has_no_issuers_live_storage_or_public_listener() -> Result<()>
 #[tokio::test]
 #[ignore = "requires local Caddy 2.11.9"]
 async fn caddy_live() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let exe = std::env::var("ARIVO_TEST_CADDY")?;
@@ -114,6 +117,8 @@ async fn caddy_live() -> Result<()> {
         ("/api/v2".into(), "172.20.0.11:8112".into()),
     ]);
     all.get_mut("site-1.test").unwrap().redirect_to = Some("site-0.test".into());
+    let backend = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    all.get_mut("site-2.test").unwrap().target = backend.local_addr()?.to_string();
     all.insert(":18080".into(), site(":18080"));
     let expected = adapt(&exe, home, &all).await?;
     let source = routes::render(&all)?.replace(
@@ -175,6 +180,93 @@ async fn caddy_live() -> Result<()> {
         );
     }
     assert!(confirm(&socket, &expected, Duration::ZERO).await.is_err());
-    process.kill().await?;
+    let admin = admin_client(&socket)?;
+    let marker = home.join("caddy-grace");
+    // A manually set duration belongs to the operator.
+    admin
+        .post(GRACE)
+        .json("2s")
+        .send()
+        .await?
+        .error_for_status()?;
+    set_grace(&socket, &marker, false).await?;
+    assert!(!marker.exists());
+    assert_eq!(admin.get(GRACE).send().await?.json::<Value>().await?, "2s");
+    admin.delete(GRACE).send().await?.error_for_status()?;
+
+    // Keep an application SSE response alive *before* installing the limit,
+    // as on an older gateway whose Caddyfile has no grace_period.
+    let address = listeners
+        .iter()
+        .find(|(_, routes)| {
+            routes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["match"][0]["host"][0] == "site-2.test")
+        })
+        .unwrap()
+        .0;
+    let mut caller = tokio::net::TcpStream::connect(*address).await?;
+    caller
+        .write_all(b"GET /held HTTP/1.1\r\nHost: site-2.test\r\n\r\n")
+        .await?;
+    let (mut upstream, _) = timeout(Duration::from_secs(3), backend.accept()).await??;
+    let mut lines = BufReader::new(&mut upstream).lines();
+    timeout(Duration::from_secs(3), async {
+        while let Some(line) = lines.next_line().await? {
+            if line.is_empty() {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await??;
+    upstream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: open\n\n").await?;
+    let mut lines = BufReader::new(caller).lines();
+    timeout(Duration::from_secs(10), async {
+        for event in ["data: open", "data: continued"] {
+            if event == "data: continued" {
+                set_grace(&socket, &marker, false).await?;
+                assert!(marker.is_file());
+                set_grace(&socket, &marker, true).await?;
+                assert!(
+                    admin
+                        .get(GRACE)
+                        .send()
+                        .await?
+                        .json::<Value>()
+                        .await?
+                        .is_null()
+                );
+                set_grace(&socket, &marker, false).await?;
+                confirm(&socket, http, Duration::ZERO).await?;
+                assert_eq!(fs::read(&path)?, serde_json::to_vec(&config)?);
+                upstream.write_all(b"data: continued\n\n").await?;
+            }
+            while lines
+                .next_line()
+                .await?
+                .context("SSE stream closed during reload")?
+                != event
+            {}
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    let started = Instant::now();
+    admin
+        .post("http://localhost/stop")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await?
+        .error_for_status()?;
+    let exit = timeout(Duration::from_secs(3), process.wait()).await??;
+    let elapsed = started.elapsed();
+    assert!(
+        exit.success() && (4.0..12.0).contains(&elapsed.as_secs_f64()),
+        "{exit}, {elapsed:?}"
+    );
+    println!("Caddy exited normally with a pre-existing SSE response in {elapsed:?}");
     Ok(())
 }

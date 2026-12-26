@@ -66,6 +66,35 @@ class AccessTests(unittest.TestCase):
         cls.addClassCleanup(cls.fixture.__exit__, None, None, None)
         cls.panel.enroll(cls.code)
 
+    def test_proxy_background_admission_retry_and_failure_without_executor(self):
+        body = operation(engine="traefik", background=True, key="a" * 64, acknowledged=True)
+        with raw(self.panel, "/api/v1/nodes/local/proxy-apply", json.dumps(body).encode(),
+                 session=False) as r:
+            self.assertEqual(r.status, 401)
+        for invalid in [dict(engine="bad"), dict(key="bad"), dict(request_id="bad"),
+                        dict(acknowledged=False)]:
+            self.panel.node("proxy-apply", body | invalid, expected=400)
+        self.panel.node("proxy-cancel", operation(background=True, ticket="bad"), expected=400)
+        self.assertIsNone(self.panel.node("proxy")["transition"])
+        self.panel.node("proxy-apply", operation(engine="traefik", key="a" * 64,
+                                                 acknowledged=True), expected=400)
+        self.assertIsNone(self.panel.node("proxy")["transition"])
+        reply = self.panel.node("proxy-apply", body)
+        self.assertEqual(reply, {"accepted": True, "request_id": body["request_id"]})
+        for _ in range(100):
+            task = self.panel.node("proxy")["transition"]
+            if task["state"] != "running":
+                break
+            time.sleep(.025)
+        self.assertEqual(task, {
+            "action": "proxy-apply", "state": "failed", "engine": "traefik",
+            "request_id": body["request_id"],
+            "error": "Установите локальный исполнитель Arivo для этой операции",
+        })
+        self.assertEqual(self.panel.node("proxy-apply", body), reply)
+        self.panel.node("proxy-apply", body | {"engine": "none"}, expected=400)
+        self.assertEqual(self.panel.node("proxy")["transition"], task)
+
     def test_asset_negotiation_and_script_policy(self):
         for path in ["/", "/components.js", "/style.css", "/panel.svg"]:
             with self.subTest(path=path):

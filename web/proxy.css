@@ -27,6 +27,22 @@
 .proxy-pending p {
   color: var(--text);
 }
+.proxy-transition {
+  border-color: var(--cta);
+  overflow-wrap: anywhere;
+}
+.proxy-transition .row h2 {
+  min-width: 0;
+}
+.proxy-transition[role='alert'] {
+  border-color: var(--red);
+}
+.proxy-transition[role='alert'] .row {
+  color: var(--red);
+}
+#proxy-deadline {
+  font-variant-numeric: tabular-nums;
+}
 .proxy-options,
 .proxy-ca {
   display: grid;
@@ -60,6 +76,9 @@
 }
 .engine-option:hover:not(:disabled) {
   border-color: var(--soft);
+}
+.proxy-option .engine-option {
+  flex: 1;
 }
 .engine-option[aria-pressed='true'] {
   border-color: var(--cta);
