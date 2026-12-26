@@ -500,6 +500,12 @@ pub fn compose_path(item: &Deployment) -> Result<PathBuf> {
     inside(&base, &item.config.source)
 }
 pub fn compose_source(item: &Deployment) -> Result<Vec<u8>> {
+    if !item.config.compose_yaml.is_empty() {
+        return Ok(item.config.compose_yaml.as_bytes().to_vec());
+    }
+    if item.config.template.is_empty() && item.config.repo.is_empty() {
+        return crate::sources::read_compose(&item.config.source);
+    }
     if item.config.template.is_empty() {
         read_limited(&compose_path(item)?, 256 * 1024)
     } else {
@@ -518,16 +524,33 @@ pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
         return Ok(result);
     }
     if cfg.method != Method::Compose {
+        if cfg.method == Method::Systemd && cfg.repo.is_empty() {
+            crate::sources::check_binary(&cfg.source)?;
+            let account = if Path::new(APPS).join(cfg.runtime()).exists() {
+                cfg.runtime()
+            } else {
+                "arivo-reader".into()
+            };
+            user(&account).await?;
+            job(&account, Path::new(SOURCES), "/usr/bin/test", &["-r", &cfg.source], 10)
+                .await.context("Нет доступа к программе. Проверьте чтение файла и доступ к папкам для пользователя службы")?;
+        }
         let mut result = json!({"changes":[], "bind":cfg.host_port(), "service":cfg.source});
         if placement && !cfg.repo.is_empty() {
             result["revision"] = json!(git_head(&cfg.repo, &cfg.branch).await?);
         }
         return Ok(result);
     }
+    if !cfg.compose_yaml.is_empty() {
+        return crate::compose::preview(cfg.compose_yaml.as_bytes(), cfg);
+    }
     let d;
     let mut revision = None;
-    let base = if cfg.repo.is_empty() {
-        PathBuf::from(SOURCES)
+    let (base, bytes) = if cfg.repo.is_empty() {
+        (
+            PathBuf::from(SOURCES),
+            crate::sources::read_compose(&cfg.source)?,
+        )
     } else {
         mkdir(Path::new(APPS), 0o711)?;
         d = tempfile::Builder::new()
@@ -536,10 +559,16 @@ pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
         let (uid, _) = user("arivo-reader").await?;
         std::os::unix::fs::chown(d.path(), Some(uid), None)?;
         revision = Some(clone_git(&cfg.repo, &cfg.branch, d.path(), "arivo-reader").await?);
-        inside(&d.path().join("repo"), &cfg.directory)?
+        let base = inside(&d.path().join("repo"), &cfg.directory)?;
+        let bytes = read_limited(&inside(&base, &cfg.source)?, 256 * 1024)?;
+        (base, bytes)
     };
-    let bytes = read_limited(&inside(&base, &cfg.source)?, 256 * 1024)?;
     let mut result = crate::compose::preview(&bytes, cfg)?;
+    if result["choose_service"] != true {
+        let plan = crate::compose::plan(&bytes, cfg, "preview")?;
+        let folder = inside(&base, &cfg.source)?;
+        crate::sources::check_builds(folder.parent().context("Нет папки проекта")?, &plan)?;
+    }
     if placement && let Some(commit) = revision {
         result["revision"] = json!(commit);
     }
@@ -968,9 +997,7 @@ pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
         "Инстанс уже существует"
     );
     if cfg.repo.is_empty() && cfg.method == Method::Systemd {
-        let path = inside(Path::new(SOURCES), &cfg.source)
-            .context("Поместите исполняемый файл в /srv/arivo/sources на целевом сервере")?;
-        ensure!(path.is_file(), "Проверьте файл на целевом сервере");
+        crate::sources::check_binary(&cfg.source)?;
     }
     crate::routes::check_addresses(root, cfg)
 }
@@ -984,6 +1011,12 @@ pub async fn deploy(
 ) -> Result<Value> {
     let _lock = lock(root)?;
     configure_access(root, &mut cfg)?;
+    if !cfg.compose_yaml.is_empty() {
+        ensure!(
+            preview == Some(digest(&cfg.compose_yaml).as_str()) || check.is_some(),
+            "Файл Compose изменился. Откройте предпросмотр заново"
+        );
+    }
     if !cfg.template.is_empty() {
         crate::templates::check_host(&cfg)?;
         let source = crate::templates::source(&cfg.template)?;

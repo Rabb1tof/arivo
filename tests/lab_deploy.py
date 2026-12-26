@@ -74,6 +74,22 @@ def main():
     project = "weather" + uuid.uuid4().hex[:6]
     place("example.yaml", COMPOSE)
     place("worker", "#!/bin/sh\necho 'INFO service ready'\nexec /bin/sleep 600\n")
+    listing = mutate(p, "source-files", method="compose", directory="")
+    assert {"name": "example.yaml", "file": True} in listing["entries"]
+    assert all(row["name"] != "worker" for row in listing["entries"])
+    mutate(p, "source-files", method="compose", directory="../", expected=400)
+    inline = dict(project=project, instance="inline", method="compose", service="web",
+                  source="compose.yaml", compose_yaml=COMPOSE + "\n# sample-private-value\n")
+    inspected = mutate(p, "preview", config=inline)
+    assert "sample-private-value" not in json.dumps(inspected)
+    mutate(p, "deploy", config=inline | {"compose_yaml": COMPOSE}, preview=inspected["hash"], expected=400)
+    instance = mutate(p, "deploy", config=inline, preview=inspected["hash"])
+    assert instance["inline_compose"] and "compose_yaml" not in instance
+    assert "sample-private-value" not in json.dumps(p.node("projects"))
+    saved = {k: v for k, v in inline.items() if k != "compose_yaml"}
+    assert mutate(p, "preview", config=saved, edit=True, keep_compose=True)["hash"] == inspected["hash"]
+    mutate(p, "remove-instance", id=instance["id"], confirmation=instance["id"], delete_data=True)
+    print("ok  source_picker_and_inline_compose_pinned_protected_and_reused")
     configs = [
         dict(project=project, instance="prod", method="compose", service="web",
              source="example.yaml", port=8900, version="1.0", health="/ready", restart="on-failure"),

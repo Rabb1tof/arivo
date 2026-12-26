@@ -30,6 +30,7 @@ mod rollout;
 mod routes;
 mod runtime;
 mod services;
+mod sources;
 mod store;
 mod tasks;
 mod templates;

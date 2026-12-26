@@ -217,6 +217,8 @@ impl Placements {
             input.config,
         )
         .await?;
+        let mut failures = Vec::new();
+        let mut ready = Vec::new();
         for step in &mut steps {
             let review = command(
                 node,
@@ -225,8 +227,14 @@ impl Placements {
                 "preview",
                 json!({"config":config,"placement":true}),
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{} · {}", step.name, display_error(&e, &config)))?;
+            .await;
+            let review = match review {
+                Ok(review) => review,
+                Err(e) => {
+                    failures.push(format!("{} · {}", step.name, display_error(&e, &config)));
+                    continue;
+                }
+            };
             ensure!(
                 review["choose_service"] != true,
                 "{} · Выберите основной сервис Compose",
@@ -265,6 +273,13 @@ impl Placements {
                 }
             }
             step.changes = review["changes"].as_array().map_or(0, Vec::len);
+            ready.push(step.name.as_str());
+        }
+        if !failures.is_empty() {
+            if !ready.is_empty() {
+                failures.push(format!("Проверены · {}", ready.join(", ")));
+            }
+            anyhow::bail!("Запуск не начат. {}", failures.join(" / "));
         }
         ensure!(
             config.repo.is_empty() || !revision.is_empty(),

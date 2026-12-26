@@ -595,6 +595,10 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             pull.insert(name.clone(), rule);
         }
         if let Some(build) = obj.remove("build") {
+            ensure!(
+                cfg.compose_yaml.is_empty(),
+                "Сервису {name} нужна папка сборки (build). Загрузите папку с compose.yaml и Dockerfile в /srv/arivo/sources/ на сервере и выберите «На сервере» или укажите готовый image"
+            );
             let (context, file) = if let Some(s) = build.as_str() {
                 (relative(s)?, "Dockerfile".into())
             } else if let Some(o) = build.as_object() {

@@ -37,6 +37,14 @@ import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from '.
 import { methods, header } from './projects.js';
 import { submitDeployment, submitTask, deploying } from './deployments.js';
 import { serverProxy } from './proxy.js';
+import {
+  sourceSelector,
+  sourceFields,
+  syncSources,
+  usesYaml,
+  keepYaml,
+  serverTitle,
+} from './sources.js';
 import { destinations, syncDestinations, selected, reviewPlacement } from './placements.js';
 import {
   suggestedPort,
@@ -81,6 +89,7 @@ function payloadFor(f, config) {
   const { redirect_aliases, ...base } = config;
   return {
     config: redirect_aliases ? config : base,
+    ...(keepYaml(f) ? { keep_compose: true } : {}),
     edit: f.existing,
     merge_env: f.existing,
     ...(remove.length ? { remove_env: remove } : {}),
@@ -104,7 +113,8 @@ function model(f) {
     branch: recipe?.branch || (repo ? data.branch.trim() : ''),
     ...(recipe ? { template: recipe.id } : {}),
     directory: repo ? data.directory.trim() : '',
-    source: data.source.trim(),
+    source: usesYaml(f) ? 'compose.yaml' : data.source.trim(),
+    ...(usesYaml(f) && data.yaml ? { compose_yaml: data.yaml } : {}),
     version: data.version.trim(),
     service: method === 'compose' ? data.service.trim() : '',
     start: method !== 'compose' ? data.start : '',
@@ -202,6 +212,7 @@ function sync(f) {
         : git
           ? 'target/release/app'
           : 'my-app';
+  syncSources(f);
   f.elements.port.closest('label').querySelector('span').textContent =
     method === 'systemd' ? (f.direct ? 'Порт приложения' : 'Локальный порт') : 'Порт контейнера';
   const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
@@ -475,16 +486,7 @@ export async function editor(signal) {
       ${recipe ? templateSetup(recipe, p, edit, gateway?.engine === 'none' && gateway.managed !== false) : ''}
       <div class="col field-source" ${recipe ? 'hidden' : ''}>
         <span class="soft">Источник</span>
-        ${segmented(
-          'Источник приложения',
-          'source-kind',
-          [
-            ['ready', 'Образ или файл'],
-            ['git', 'Из Git'],
-            ...(!edit && !fork ? [['templates', 'Из шаблона', 'overview']] : []),
-          ],
-          p.repo ? 'git' : 'ready',
-        )}
+        ${sourceSelector(p, edit, fork)}
       </div>
       <div data-repo class="col">
         ${field('repo', 'Git-репозиторий', p.repo, { type: 'url', placeholder: 'https://github.com/team/app.git' })}
@@ -503,7 +505,7 @@ export async function editor(signal) {
       </div>
       <div class="col choose-options" ${recipe ? 'hidden' : ''}>
         ${select('method', 'Способ запуска', Object.entries(methods), p.method, 'launch-method')}
-        ${field('source', 'Источник', p.source, { hint: 'Укажите источник для запуска.' })}
+        ${sourceFields(p)}
       </div>
       <div data-methods="compose" class="col compose-settings">
         <div id="compose-target" class="choose-options" ${recipe ? 'hidden' : ''}>
@@ -603,7 +605,8 @@ export async function editor(signal) {
         data-form="deploy"
         id="deploy-form"
         data-mode="${edit ? 'pro' : 'simple'}"
-        data-source="${recipe ? 'template' : p.repo ? 'git' : 'ready'}"
+        data-source="${recipe ? 'template' : p.repo ? 'git' : p.method}"
+        data-compose="${p.inline_compose ? 'inline' : 'server'}"
       >
         <div class="col">${source}</div>
         <div data-pro class="col">
@@ -625,6 +628,7 @@ export async function editor(signal) {
       const f = $('#deploy-form');
       f.direct = gateway?.engine === 'none' && gateway.managed !== false;
       f.recipe = recipe;
+      f.savedYaml = edit && !!p.inline_compose;
       f.elements.method.disabled = edit || !!recipe;
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
@@ -663,6 +667,7 @@ export async function editor(signal) {
           }
           setProfile(f, null, edit);
         }
+        if (name === 'yaml') setProfile(f, null, edit);
         if (name === 'source' && f.elements.method.value === 'compose') {
           delete f.elements.source.dataset.auto;
           setProfile(f, suggestions.get(f)?.[f.elements.source.value.trim()]);
@@ -740,11 +745,22 @@ on('source-kind', (id, b) => {
   if (id === 'templates') return go('templates');
   if (f.dataset.source === id) return;
   f.dataset.source = id;
+  if (id !== 'git') f.elements.method.value = id;
   suggestions.delete(f);
   markSelection(f, 'source-kind', id);
   resetLaunch(f);
   $('#detected').replaceChildren();
   sync(f);
+});
+on('compose-kind', (id, b) => {
+  const f = b.form;
+  if (f.dataset.compose === id) return;
+  f.dataset.compose = id;
+  markSelection(f, 'compose-kind', id);
+  setProfile(f, null, f.existing);
+  invalidatePreview(f);
+  sync(f);
+  (id === 'inline' ? f.elements.yaml : f.elements.source).focus();
 });
 onChange('launch-method', (_, el) => {
   resetLaunch(el.form);
@@ -795,7 +811,9 @@ async function preview(f) {
     '#map-preview',
     html`<div class="domainExample">
       <b>${f.recipe ? f.recipe.name + ' · ' + f.recipe.version : 'Изменения при деплое'}</b>
-      ${f.recipe ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''} ${telegram}
+      ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
+      ${telegram}
+      ${usesYaml(f) ? html`<small>${serverTitle(target)} · После запуска проверенный файл Compose сохранится для обновлений.</small>` : ''}
       ${connectionPreview(resolved)}
       ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : !f.recipe && resolved.method === 'compose' ? html`<small>Исходный файл не публикует порты.</small>` : ''}
       ${resolved.ports?.map((p) => html`<div><span>Напрямую</span><code>${bindingLabel(p)}</code></div>`)}
@@ -820,6 +838,7 @@ async function preview(f) {
   f.dataset.preview = 'confirmed';
   if (result.hash) f.dataset.hash = result.hash;
   return (
+    usesYaml(f) ||
     !!f.recipe ||
     result.changes.length > 0 ||
     resolved.domains.length > 0 ||
@@ -878,6 +897,12 @@ onForm('deploy', async (data, f) => {
         go('project', f.projectId);
       }
       return;
+    }
+    if (draft.method === 'systemd' && !draft.repo && targets.length === 1) {
+      note.textContent = 'Проверяем файл на ' + serverTitle(targets[0]) + '…';
+      await mutate('preview', payloadFor(f, draft), targets[0]);
+      if (!current() || JSON.stringify(draft) !== JSON.stringify(model(f)))
+        throw Error('Настройки изменились. Проверьте путь ещё раз.');
     }
     if ((draft.method === 'compose' || draft.ports?.length) && f.dataset.preview !== 'confirmed') {
       note.textContent = 'Проверяем настройки. Запуск ещё не начался.';

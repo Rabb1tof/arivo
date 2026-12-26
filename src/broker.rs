@@ -115,6 +115,10 @@ pub enum Task {
         expected: String,
         delete_data: bool,
     },
+    SourceFiles {
+        directory: String,
+        method: crate::deploy::Method,
+    },
     Detect {
         repo: String,
         branch: String,
@@ -519,6 +523,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             expected,
             delete_data,
         } => crate::runtime::remove_instance(root, &id, &expected, delete_data).await,
+        Task::SourceFiles { directory, method } => crate::sources::list(&directory, method),
         Task::Detect {
             repo,
             branch,

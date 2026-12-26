@@ -74,7 +74,7 @@ async function run() {
     await action('go', 'deploy').click();
     await input('project').fill(project);
     await input('destination').selectOption(data.edge);
-    await input('method').selectOption('systemd');
+    await action('source-kind', 'systemd').click();
     await input('source').fill('lab-worker');
     await action('editor-mode', 'pro').click();
     await input('env').fill('LAB_MARKER=' + marker);

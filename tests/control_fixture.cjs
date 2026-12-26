@@ -577,6 +577,10 @@ async function fixture(page) {
         : { available: true, port },
     'domain-check': () => ({ addresses: ['192.0.2.1'], http_status: 204, tls: true }),
     detect: () => ({ files: ['compose.yaml', 'Dockerfile', 'package.json', 'go.mod'] }),
+    'source-files': ({ directory }) => ({
+      entries: directory ? [{ name: 'compose.yaml', file: true }] : [{ name: 'shop', file: false }],
+      truncated: false,
+    }),
     preview: ({ config }) => ({
       hash: 'file-fingerprint',
       service: 'web',

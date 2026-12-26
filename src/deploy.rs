@@ -96,6 +96,10 @@ pub struct Config {
     /// Docker image, path relative to the repository, or path in the owner's source directory.
     #[serde(default)]
     pub source: String,
+    /// Private source for a self-contained Compose deployment. Never return the
+    /// document to a browser, even when editing an existing instance.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub compose_yaml: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template: String,
     #[serde(default)]
@@ -253,6 +257,19 @@ impl Config {
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
+        if !self.compose_yaml.is_empty() {
+            ensure!(
+                self.method == Method::Compose
+                    && self.repo.is_empty()
+                    && self.template.is_empty()
+                    && self.source == "compose.yaml",
+                "Вставить YAML можно только для отдельного файла Compose"
+            );
+            ensure!(
+                self.compose_yaml.len() <= 256 * 1024 && !self.compose_yaml.trim().is_empty(),
+                "Вставьте файл Compose размером до 256 КиБ"
+            );
+        }
         ensure!(
             slug(&self.project) && slug(&self.instance),
             "Укажите имена латиницей в нижнем регистре, допускаются цифры и дефис"
@@ -494,6 +511,9 @@ impl Deployment {
     fn public_config(&self, address: &std::cell::OnceCell<Option<std::net::Ipv4Addr>>) -> Value {
         let mut v = serde_json::to_value(&self.config).unwrap();
         v.as_object_mut().unwrap().remove("env");
+        if v.as_object_mut().unwrap().remove("compose_yaml").is_some() {
+            v["inline_compose"] = json!(true);
+        }
         v["variables"] = json!(self.config.env.keys().collect::<Vec<_>>());
         v["id"] = Value::String(self.config.id());
         v["runtime"] = json!(self.runtime);
@@ -808,7 +828,10 @@ impl Node {
                 })
                 .await;
         }
-        let _slot = if matches!(op, "detect" | "preview" | "project-version") {
+        let _slot = if matches!(
+            op,
+            "detect" | "preview" | "source-files" | "project-version"
+        ) {
             self.checks
                 .try_acquire()
                 .context("Уже идёт проверка проекта. Дождитесь её завершения")?
@@ -873,6 +896,14 @@ impl Node {
     }
     async fn run_project_call(&self, op: &str, data: Value) -> Result<Value> {
         match op {
+            "source-files" => {
+                self.broker
+                    .run(Task::SourceFiles {
+                        directory: field(&data, "directory").to_owned(),
+                        method: serde_json::from_value(data["method"].clone())?,
+                    })
+                    .await
+            }
             "detect" => {
                 let repo = text(&data, "repo")?.to_owned();
                 let git_branch = text(&data, "branch")?.to_owned();
@@ -988,6 +1019,13 @@ impl Node {
                     .await?
                 {
                     ensure!(data["edit"] == true, "Инстанс уже существует");
+                    if data["keep_compose"] == true {
+                        ensure!(
+                            !old.config.compose_yaml.is_empty() && config.compose_yaml.is_empty(),
+                            "Сохранённый файл Compose изменился. Откройте настройки заново"
+                        );
+                        config.compose_yaml = old.config.compose_yaml;
+                    }
                     config.edit_variables(old.config.env, &data)?;
                     if data["config"].get("ports").is_none() {
                         config.ports = old.config.ports;
@@ -999,6 +1037,10 @@ impl Node {
                     config.automatic = old.config.automatic;
                 } else {
                     ensure!(data["edit"] != true, "Инстанс больше не существует");
+                    ensure!(
+                        data["keep_compose"] != true,
+                        "Для нового инстанса нужен файл Compose"
+                    );
                     ensure!(
                         data.get("remove_env")
                             .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
@@ -1412,6 +1454,37 @@ mod tests {
         serde_json::from_value(json!({"project":"api","instance":instance,"method":method,"source":source,
             "service":"web","repo":"https://example.org/team/project.git","branch":"dev","start":"./run","port":8080})).unwrap()
     }
+    #[test]
+    fn inline_file_is_private_self_contained_and_validated() -> Result<()> {
+        let mut cfg = config("prod", "compose", "compose.yaml");
+        cfg.compose_yaml="services:\n  web:\n    image: nginx:alpine\n    environment:\n      MARKER: sample-private-value\n".into();
+        assert!(cfg.validate().is_err());
+        cfg.repo.clear();
+        cfg.validate()?;
+        let bytes = cfg.compose_yaml.as_bytes();
+        let preview = crate::compose::preview(bytes, &cfg)?;
+        assert_eq!(preview["hash"], digest(bytes));
+        assert!(!preview.to_string().contains("sample-private-value"));
+        let item = Deployment {
+            config: cfg.clone(),
+            runtime: Default::default(),
+        };
+        assert_eq!(crate::runtime::compose_source(&item)?, bytes);
+        assert_eq!(item.exposed()["inline_compose"], true);
+        assert!(!item.exposed().to_string().contains("sample-private-value"));
+        assert!(item.exposed().get("compose_yaml").is_none());
+        cfg.compose_yaml = "services:\n  web:\n    build: .\n".into();
+        assert!(
+            crate::compose::preview(cfg.compose_yaml.as_bytes(), &cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("папка сборки")
+        );
+        cfg.compose_yaml = "a".repeat(256 * 1024 + 1);
+        assert!(cfg.validate().is_err());
+        Ok(())
+    }
+
     #[test]
     fn legacy_apps_remain_private_and_host_ports_conflict_across_methods() -> Result<()> {
         let mut web = config("prod", "compose", "compose.yaml");

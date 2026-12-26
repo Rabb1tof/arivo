@@ -381,6 +381,7 @@ async function run() {
     await act('go', 'deploy').click();
     const input = (name) => field(name, '#deploy-form');
     await input('project').fill('shop');
+    await require('./source_controls.cjs')({ page, api, by, act, input, submit, shot });
     await act('editor-mode', 'pro').click();
     await input('source').fill('example:1');
     await by('#container-ports summary').click();
