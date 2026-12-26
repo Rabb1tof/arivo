@@ -47,7 +47,14 @@ async function openManaged(s, signal) {
 let inventory,
   filter = 'all',
   query = '',
+  sort,
   currentMetric = 'cpu';
+const metrics = [
+  ['cpu', 'CPU'],
+  ['ram', 'Память'],
+  ['rd', 'Чтение'],
+  ['wr', 'Запись'],
+];
 const found = (id) => inventory.items.find((s) => s.id === id);
 const isObserver = () => state.nodes.find((node) => node.id === state.node)?.control === false;
 const settingsButton = (s, label) => {
@@ -67,6 +74,8 @@ const rowButton = (svc) =>
     >
   </button>`;
 function renderList() {
+  const active = document.activeElement;
+  const selected = active.closest('[data-service]')?.dataset.service;
   const data = inventory.items.filter(
     (s) =>
       (filter === 'all' ||
@@ -75,23 +84,14 @@ function renderList() {
         (filter === 'running' && s.running)) &&
       [s.name, s.description, s.stack].join(' ').toLowerCase().includes(query.toLowerCase()),
   );
-  const title = html`<div class="svcRow svcTitle">
-    <span>Сервис</span><span>CPU</span><span>Память</span><span>Чтение</span><span>Запись</span
-    ><span></span>
-  </div>`;
   paint(
-    '#service-rows',
+    '#service-list',
     data.length
-      ? html`${title}${data.map(
+      ? html`${data.map(
           (s) =>
             html`<article class="svcRow" data-service="${s.id}">
               ${rowButton(s)}
-              ${[
-                ['cpu', 'CPU'],
-                ['ram', 'Память'],
-                ['rd', 'Чтение'],
-                ['wr', 'Запись'],
-              ].map(
+              ${metrics.map(
                 ([key, text]) =>
                   html`<div><small>${text}</small><span data-value="${key}">—</span></div>`,
               )}
@@ -105,17 +105,74 @@ function renderList() {
   );
   $('#service-count').textContent = String(data.length);
   updateRows(state.snapshot);
+  if (selected) {
+    const row = $(`[data-service="${CSS.escape(selected)}"]`);
+    const action = active.dataset.action;
+    row
+      ?.querySelector(action ? `[data-action="${action}"]` : 'button[data-help]')
+      ?.focus({ preventScroll: true });
+  }
 }
+function sortControls() {
+  for (const [key, label] of metrics) {
+    const control = $(`.svcTitle [data-id="${key}"]`);
+    const active = sort?.key === key;
+    const direction = !active ? '' : sort.ascending ? 'по возрастанию' : 'по убыванию';
+    const next = !active
+      ? 'Сначала большие значения'
+      : sort.ascending
+        ? 'Вернуть исходный порядок'
+        : 'Сначала малые значения';
+    control.title = next;
+    control.setAttribute('aria-label', [label, direction, next].filter(Boolean).join('. '));
+    control.setAttribute('aria-pressed', String(active));
+    control.querySelector('span').textContent = !active ? '↕' : sort.ascending ? '↑' : '↓';
+  }
+}
+on('service-sort', (key) => {
+  sort =
+    sort?.key !== key
+      ? { key, ascending: false }
+      : sort.ascending
+        ? null
+        : { key, ascending: true };
+  sortControls();
+  updateRows(state.snapshot);
+});
+const reading = (values, key) => (Number.isFinite(values?.[key]) ? values[key] : null);
 function updateRows(s) {
-  if (!s) return;
-  for (const row of document.querySelectorAll('[data-service]')) {
-    const u = s.services[row.dataset.service];
+  const list = $('#service-list');
+  const visible = new Map(
+    Array.from(list.querySelectorAll('[data-service]'), (row) => [row.dataset.service, row]),
+  );
+  const rows = [];
+  // Start from the server order on every sample so ties and reset stay deterministic.
+  for (const item of inventory.items) {
+    const row = visible.get(item.id);
+    if (!row) continue;
+    const values = item.running ? s?.services?.[item.id] : null;
+    rows.push({ row, value: reading(values, sort?.key) });
     for (const entry of row.querySelectorAll('[data-value]')) {
       const k = entry.dataset.value,
-        v = u?.[k];
-      entry.textContent = k === 'cpu' ? fmtCpu(v) : k === 'ram' ? bytes(v) : fmtRate(v);
+        v = reading(values, k);
+      const text = k === 'cpu' ? fmtCpu(v) : k === 'ram' ? bytes(v) : fmtRate(v);
+      if (entry.textContent !== text) entry.textContent = text;
     }
   }
+  if (sort) {
+    rows.sort(({ value: a }, { value: b }) => {
+      if (a == null || b == null) return Number(a == null) - Number(b == null);
+      return sort.ascending ? a - b : b - a;
+    });
+  }
+  const active = document.activeElement;
+  let next = list.firstElementChild;
+  for (const { row } of rows) {
+    if (row === next) next = next.nextElementSibling;
+    else if (list.moveBefore) list.moveBefore(row, next);
+    else list.insertBefore(row, next);
+  }
+  if (document.activeElement !== active) active.focus({ preventScroll: true });
 }
 export async function services(signal) {
   inventory = await call('services', {}, signal);
@@ -152,7 +209,7 @@ export async function services(signal) {
   );
   const view = html`<div class="section-links">${controls}</div>
     <section>
-      ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Текущая нагрузка отображается автоматически для запущенных служб. Значок монитора отмечает запись истории. История сохраняется только для выбранных служб и проектов Arivo.')}
+      ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Нажмите на название показателя, чтобы вывести большие значения первыми. Второе нажатие покажет малые значения первыми, третье вернёт исходный порядок. При сортировке остановленные сервисы и строки без данных остаются внизу. Нагрузка запущенных служб обновляется автоматически. Значок монитора отмечает запись истории для выбранных служб и проектов Arivo.')}
       <div class="spread wrap mb">
         <input
           type="search"
@@ -166,11 +223,18 @@ export async function services(signal) {
       <div id="inventory-warning" class="offline mb" ${inventory.warning ? '' : 'hidden'}>
         ${inventory.warning}
       </div>
-      <div class="card svcTable" id="service-rows"></div>
+      <div class="card svcTable" id="service-rows">
+        <div class="svcRow svcTitle" role="group" aria-label="Сортировка сервисов">
+          <span>Сервис</span>
+          ${metrics.map(([key, text]) => html`<button type="button" data-action="service-sort" data-id="${key}">${text}<span aria-hidden="true"></span></button>`)}
+        </div>
+        <div id="service-list"></div>
+      </div>
     </section>`;
   return {
     view,
     mount() {
+      sortControls();
       renderList();
       $('#service-query').oninput = (e) => {
         query = e.target.value;

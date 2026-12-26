@@ -60,13 +60,27 @@
   padding: 19px 21px;
   font-size: 0.9rem;
 }
-.svcRow:first-child {
-  border-top: 0;
-}
 .svcTitle {
-  padding-block: 14px;
+  padding-block: 8px;
+  border-top: 0;
   color: var(--muted);
   font-size: 0.875rem;
+}
+.svcTitle button {
+  justify-content: flex-start;
+  gap: 4px;
+  min-height: 32px;
+  font-size: inherit;
+}
+.svcTitle button span {
+  font-size: 1rem;
+}
+.svcTitle button:hover,
+.svcTitle button[aria-pressed='true'] {
+  color: var(--identity);
+}
+.svcTitle button[aria-pressed='true'] {
+  font-weight: 600;
 }
 .svcRow > div > small {
   display: none;
@@ -200,6 +214,9 @@
     display: grid;
     gap: 12px;
   }
+  #service-list {
+    display: contents;
+  }
   .svcRow {
     background: var(--panel);
     border: 1px solid var(--line);
@@ -209,7 +226,19 @@
     padding: 16px;
   }
   .svcTitle {
+    gap: 4px;
+    padding: 5px;
+  }
+  .svcTitle > span {
     display: none;
+  }
+  .svcTitle button {
+    justify-content: center;
+    min-height: 42px;
+    border-radius: 9px;
+  }
+  .svcTitle button[aria-pressed='true'] {
+    background: var(--idTint);
   }
   .svcRow > div > small {
     display: block;
@@ -233,6 +262,10 @@
   .svcRow {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 16px 8px;
+  }
+  .svcTitle {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
   }
   .svcName {
     grid-column: 1/-1;
@@ -278,6 +311,9 @@
   }
 }
 @media (max-width: 385px) {
+  .svcTitle {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .mobilebar .miniNode svg,
   .svcRow .badge {
     display: none;
