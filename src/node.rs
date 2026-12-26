@@ -19,6 +19,7 @@ pub struct Node {
     exports: Arc<tokio::sync::Mutex<()>>,
     pub metrics: Metrics,
     pub jobs: Arc<Semaphore>,
+    pub(crate) background_sync: Arc<tokio::sync::Mutex<()>>,
     pub(crate) sync_instances: Arc<std::sync::atomic::AtomicBool>,
     pub checks: Arc<Semaphore>,
     pub tasks: crate::tasks::Tasks,
@@ -35,10 +36,18 @@ impl Node {
             logs: Default::default(),
             exports: Default::default(),
             jobs: Arc::new(Semaphore::new(1)),
+            background_sync: Default::default(),
             checks: Arc::new(Semaphore::new(1)),
             tasks: Default::default(),
         }
     }
+    // Let an in-flight metadata sync finish before checking for competing
+    // commands. The guard is dropped before executing the command itself.
+    pub(crate) async fn write_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        let _sync = self.background_sync.lock().await;
+        self.jobs.try_acquire().map_err(|_| self.tasks.busy())
+    }
+
     pub async fn maintenance_loop(self) {
         loop {
             if self.resume_pushes().await.is_err() {
@@ -429,7 +438,7 @@ impl Node {
             "verify-instance" => {
                 let id = text(&data, "id")?.to_owned();
                 let release = text(&data, "release")?.to_owned();
-                let _lock = self.jobs.try_acquire().map_err(|_| self.tasks.busy())?;
+                let _lock = self.write_slot().await?;
                 let item = self.deployment(&id).await?;
                 ensure!(
                     item.runtime.release == release && item.runtime.running,

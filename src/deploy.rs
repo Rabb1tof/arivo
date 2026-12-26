@@ -650,6 +650,7 @@ impl Node {
 
     async fn sync_if_idle(&self) -> Result<()> {
         if self.sync_instances.load(Ordering::Acquire)
+            && let Ok(_sync) = self.background_sync.try_lock()
             && let Ok(_guard) = self.jobs.try_acquire()
         {
             self.sync_instances_locked().await?;
@@ -804,7 +805,7 @@ impl Node {
                 .try_acquire()
                 .context("Уже идёт проверка проекта. Дождитесь её завершения")?
         } else {
-            let slot = self.jobs.try_acquire().map_err(|_| self.tasks.busy())?;
+            let slot = self.write_slot().await?;
             self.sync_instances_locked().await?;
             slot
         };
