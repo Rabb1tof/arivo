@@ -475,10 +475,10 @@ impl Node {
                 if kind.as_deref() == Some("network") {
                     let _ = self.sync_rollbacks().await;
                 }
-                let mut events = self.db.event_list(kind, target, 100).await?;
-                if let Some(after) = data["after"].as_i64() {
-                    events.retain(|e| e["id"].as_i64().is_some_and(|id| id > after));
-                }
+                let events = self
+                    .db
+                    .event_list(kind, target, 100, data["after"].as_i64())
+                    .await?;
                 Ok(Value::Array(events))
             }
             "usage" => {

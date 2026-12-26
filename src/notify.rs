@@ -218,6 +218,7 @@ impl Config {
 #[derive(Default)]
 struct Threshold {
     since: Option<i64>,
+    last: Option<i64>,
     alarm: bool,
 }
 impl Threshold {
@@ -225,6 +226,13 @@ impl Threshold {
         if limit == 0 {
             *self = Self::default();
             return None;
+        }
+        if self
+            .last
+            .replace(ts)
+            .is_some_and(|last| ts < last || ts.saturating_sub(last) >= 60)
+        {
+            self.since = None;
         }
         let Some(value) = v else {
             self.since = None;
@@ -318,6 +326,15 @@ async fn delay_for(res: reqwest::Response) -> i64 {
     }
 }
 
+fn queue_has_room(c: &rusqlite::Connection, channel: &str) -> Result<bool> {
+    let pending: i64 = c.query_row(
+        "SELECT count(*) FROM deliveries WHERE state='waiting' AND channel=?",
+        [channel],
+        |r| r.get(0),
+    )?;
+    Ok(pending < 64)
+}
+
 fn enqueue(
     c: &rusqlite::Connection,
     channel: &str,
@@ -331,12 +348,7 @@ fn enqueue(
         c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-view:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
             AND NOT EXISTS (SELECT 1 FROM deliveries WHERE id=cast(substr(k,instr(k,':')+1) as integer) AND state IN ('waiting','failed'))",[])?;
     }
-    let pending: i64 = c.query_row(
-        "SELECT count(*) FROM deliveries WHERE state='waiting' AND channel=?",
-        [channel],
-        |r| r.get(0),
-    )?;
-    ensure!(pending < 64, "Очередь уведомлений заполнена");
+    ensure!(queue_has_room(c, channel)?, "Очередь уведомлений заполнена");
     let due = if command { 0 } else { now() };
     let msg = message.chars().take(1500).collect::<String>();
     c.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,?4,'waiting',?5,0)",
@@ -439,8 +451,12 @@ impl Notifications {
                 let id=data["id"].as_i64().context("Проверьте отправку")?;
                 let key=k.to_owned();
                 db.run(move|c|{
-                    ensure!(c.execute("UPDATE deliveries SET state='waiting',due=?1,tries=0 WHERE id=?2 AND channel=?3 AND state='failed'",
-                        rusqlite::params![now(),id,key])?==1,"Повтор недоступен");Ok(())
+                    let tx = c.transaction()?;
+                    ensure!(queue_has_room(&tx, &key)?, "Очередь уведомлений заполнена");
+                    ensure!(tx.execute("UPDATE deliveries SET state='waiting',due=?1,tries=0 WHERE id=?2 AND channel=?3 AND state='failed'",
+                        rusqlite::params![now(),id,key])?==1,"Повтор недоступен");
+                    tx.commit()?;
+                    Ok(())
                 }).await?;
                 self.signal(k);return Ok(json!(true))
             }
@@ -765,7 +781,7 @@ impl Notifications {
         let mut cursors = BTreeMap::new();
         let mut thresholds: BTreeMap<String, [Threshold; 3]> = BTreeMap::new();
         let mut previous = Config::default();
-        let mut last_event = node
+        let last = node
             .db
             .events(None, 1)
             .await
@@ -773,6 +789,7 @@ impl Notifications {
             .first()
             .and_then(|v| v["id"].as_i64())
             .unwrap_or_default();
+        let mut last_event = EventCursor::new(last);
         loop {
             let cfg = match node.db.load::<Config>("channels").await {
                 Ok(Some(c)) => c,
@@ -883,7 +900,7 @@ impl Notifications {
         node: &Node,
         cfg: &Config,
         states: &mut BTreeMap<String, [Threshold; 3]>,
-        last: &mut i64,
+        last: &mut EventCursor,
     ) -> Result<()> {
         let snap = node.metrics.latest.borrow().clone();
         if snap.ts == 0 {
@@ -910,19 +927,100 @@ impl Notifications {
                     .metrics
                     .traffic(snap.host.interface.clone(), day)
                     .await?;
-                if let Some(alert) =
-                    traffic_alert(&node.db, "local", &snap.host.name, r.traffic_gb, &data).await?
-                {
-                    messages.push(alert);
-                }
+                traffic_alert(&node.db, "local", &snap.host.name, r, &data).await?;
             }
-            let latest = node.db.events(None, 60).await?;
-            append_events(&mut messages, &snap.host.name, &latest, last);
-            send_messages(&node.db, r, "local", messages).await?;
+            let alerts = send_messages(&node.db, r, "local", messages).await;
+            let latest = node
+                .db
+                .event_list(None, None, 100, Some(last.after()))
+                .await?;
+            last.deliver(&node.db, r, "local", &snap.host.name, &latest)
+                .await?;
+            alerts?;
         }
         Ok(())
     }
 }
+// A channel that is temporarily full must not advance past unread events,
+// nor should its retry duplicate messages for the other destinations.
+pub(crate) struct EventCursor {
+    latest: i64,
+    channels: BTreeMap<String, i64>,
+}
+
+impl EventCursor {
+    fn new(latest: i64) -> Self {
+        Self {
+            latest,
+            channels: Default::default(),
+        }
+    }
+
+    fn after(&self) -> i64 {
+        self.channels.values().copied().min().unwrap_or(self.latest)
+    }
+
+    async fn deliver(
+        &mut self,
+        db: &Store,
+        rules: &Rules,
+        id: &str,
+        name: &str,
+        events: &[Value],
+    ) -> Result<()> {
+        let routed = |channel: &str, topic: &str| {
+            rules
+                .routes
+                .get(topic)
+                .is_some_and(|targets| targets.iter().any(|t| t == channel))
+        };
+        self.channels
+            .retain(|ch, _| routed(ch, "deploy") || routed(ch, "urgent"));
+        let Some(top) = events.first().and_then(|row| row["id"].as_i64()) else {
+            return Ok(());
+        };
+        for channel in IDS {
+            if !routed(channel, "deploy") && !routed(channel, "urgent") {
+                continue;
+            }
+            let cursor = self.channels.entry(channel.into()).or_insert(self.latest);
+            if top <= *cursor {
+                continue;
+            }
+            // Even when every row needs its own delivery, a batch must fit
+            // in an empty queue. The API returns newest rows first.
+            for batch in events.rchunks(32) {
+                let mut messages = vec![];
+                let mut next = *cursor;
+                append_events(&mut messages, name, batch, &mut next);
+                messages.retain(|(topic, _)| routed(channel, topic));
+                if !messages.is_empty() {
+                    let server = id.to_owned();
+                    let sent = db
+                        .run(move |c| {
+                            let tx = c.transaction()?;
+                            for (_, msg) in messages {
+                                if !queue_has_room(&tx, channel)? {
+                                    return Ok(false);
+                                }
+                                enqueue(&tx, channel, &server, &msg, false)?;
+                            }
+                            tx.commit()?;
+                            Ok(true)
+                        })
+                        .await?;
+                    if !sent {
+                        break;
+                    }
+                }
+                *cursor = next;
+            }
+        }
+        self.latest = self.latest.max(top);
+        Ok(())
+    }
+}
+
 fn append_events(
     messages: &mut Vec<(&'static str, String)>,
     name: &str,
@@ -949,8 +1047,10 @@ fn append_events(
             "Ошибка"
         };
         let line = format!("{title} · {name}\n\n{}", event_line(event));
-        if let Some((_, body)) = messages.iter_mut().find(|(t, _)| *t == topic) {
-            if !body.contains(&line) && body.chars().count() < 1450 {
+        if let Some((_, body)) = messages.iter_mut().rev().find(|(t, _)| *t == topic)
+            && body.chars().count() + 2 + line.chars().count() <= 1500
+        {
+            if !body.contains(&line) {
                 body.push_str("\n\n");
                 body.push_str(&line);
             }
@@ -960,13 +1060,69 @@ fn append_events(
     }
 }
 
+// Store the period in the same transaction as the delivery. Keep a receipt
+// per destination so a full queue cannot suppress or duplicate another one.
+async fn queue_periodic(
+    db: &Store,
+    rules: &Rules,
+    server: &str,
+    topic: &'static str,
+    key: String,
+    period: Value,
+    message: String,
+) -> Result<()> {
+    let Some(routes) = rules.routes.get(topic).filter(|r| !r.is_empty()).cloned() else {
+        return Ok(());
+    };
+    let server = server.to_string();
+    let audit = db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            // Also honor the single receipt saved by earlier versions.
+            if crate::store::get::<Value>(&tx, &key)?.as_ref() == Some(&period) {
+                return Ok(None);
+            }
+            let mut complete = true;
+            let mut first = true;
+            let mut queued = false;
+            for channel in routes {
+                let receipt = format!("{key}:{channel}");
+                if crate::store::get::<Value>(&tx, &receipt)?.as_ref() == Some(&period) {
+                    first = false;
+                    continue;
+                }
+                if !queue_has_room(&tx, &channel)? {
+                    complete = false;
+                    continue;
+                }
+                enqueue(&tx, &channel, &server, &message, false)?;
+                if topic == "summary" {
+                    report_metadata(&tx, &channel, &server, false)?;
+                }
+                crate::store::put(&tx, &receipt, &period)?;
+                queued = true;
+            }
+            if complete {
+                crate::store::put(&tx, &key, &period)?;
+            }
+            tx.commit()?;
+            Ok((first && queued && topic == "load").then_some(message))
+        })
+        .await?;
+    if let Some(message) = audit {
+        db.audit("alert", message).await?;
+    }
+    Ok(())
+}
+
 async fn traffic_alert(
     db: &Store,
     id: &str,
     name: &str,
-    limit: u32,
+    rules: &Rules,
     report: &Value,
-) -> Result<Option<(&'static str, String)>> {
+) -> Result<()> {
+    let limit = rules.traffic_gb;
     let used = report["data"]
         .as_array()
         .context("Нет данных трафика")?
@@ -974,27 +1130,29 @@ async fn traffic_alert(
         .flat_map(|v| [&v["rx"], &v["tx"]])
         .filter_map(Value::as_u64)
         .fold(0u64, u64::saturating_add);
+    if limit == 0 || used < u64::from(limit) * 1_000_000_000 {
+        return Ok(());
+    }
     let period = Utc::now().format("%Y-%m").to_string();
     let key = if id == "local" {
         "traffic-alert".to_owned()
     } else {
         format!("traffic-alert:{id}")
     };
-    if limit == 0
-        || used < u64::from(limit) * 1_000_000_000
-        || db.load::<String>(&key).await?.as_ref() == Some(&period)
-    {
-        return Ok(None);
-    }
-    db.save(&key, &period).await?;
-    Ok(Some((
+    queue_periodic(
+        db,
+        rules,
+        id,
         "load",
+        key,
+        json!(period),
         format!(
             "{name} · Лимит трафика\n\nИзрасходовано  {:.2} ГБ\nЛимит  {limit} ГБ\n\n{}",
             used as f64 / 1e9,
             clock_label(now())
         ),
-    )))
+    )
+    .await
 }
 
 // The agent has no sender credentials. Fetch only the data needed by this
@@ -1005,35 +1163,45 @@ pub(crate) async fn remote_activity(
     id: &str,
     name: &str,
     rules: &Rules,
-    cursors: &mut BTreeMap<String, i64>,
+    cursors: &mut BTreeMap<String, EventCursor>,
 ) -> Result<()> {
     let routed = |topic| rules.has_route(topic);
-    let mut messages = vec![];
     if routed("urgent") || routed("deploy") {
-        let cursor = cursors.get(id).copied();
+        let cursor = cursors.get(id).map(EventCursor::after);
         let data = fleet.call(id, "events", &json!({"after":cursor})).await?;
         let entries = data.as_array().context("Нет событий узла")?;
         if let Some(last) = cursors.get_mut(id) {
-            append_events(&mut messages, name, entries, last);
+            last.deliver(db, rules, id, name, entries).await?;
         } else {
             // Do not announce every old deployment when enabling a channel.
             let latest = entries
                 .first()
                 .and_then(|v| v["id"].as_i64())
                 .unwrap_or_default();
-            cursors.insert(id.to_owned(), latest);
+            cursors.insert(id.to_owned(), EventCursor::new(latest));
         }
-    }
-    if !messages.is_empty() {
-        send_messages(db, rules, id, messages).await?;
     }
     if routed("load") && rules.traffic_gb > 0 {
         let report = fleet
             .call(id, "traffic", &json!({"days":Utc::now().day()}))
             .await?;
-        if let Some(alert) = traffic_alert(db, id, name, rules.traffic_gb, &report).await? {
-            send_messages(db, rules, id, vec![alert]).await?;
-        }
+        traffic_alert(db, id, name, rules, &report).await?;
+    }
+    Ok(())
+}
+
+fn report_metadata(
+    c: &rusqlite::Connection,
+    channel: &str,
+    server: &str,
+    cover: bool,
+) -> Result<()> {
+    let id = c.last_insert_rowid();
+    if channel == "telegram" {
+        crate::store::put(c, &format!("tg-summary:{id}"), &server)?;
+    }
+    if channel == "discord" {
+        crate::store::put(c, &format!("discord-summary:{id}"), &(server, cover))?;
     }
     Ok(())
 }
@@ -1050,13 +1218,7 @@ async fn queue_report(
     db.run(move |c| {
         let tx = c.transaction()?;
         enqueue(&tx, &channel, &server, &text, false)?;
-        let id = tx.last_insert_rowid();
-        if channel == "telegram" {
-            crate::store::put(&tx, &format!("tg-summary:{id}"), &server)?;
-        }
-        if channel == "discord" {
-            crate::store::put(&tx, &format!("discord-summary:{id}"), &(server, cover))?;
-        }
+        report_metadata(&tx, &channel, &server, cover)?;
         tx.commit()?;
         Ok(())
     })
@@ -1141,11 +1303,16 @@ async fn evaluate_node(
         && dt.hour() == r.hour as u32
         && dt.minute() == r.minute as u32
     {
-        let key = format!("summary:{id}");
-        if db.load::<i64>(&key).await? != Some(current / 60) {
-            db.save(&key, &(current / 60)).await?;
-            messages.push(("summary", server_summary(s, name)))
-        }
+        queue_periodic(
+            db,
+            r,
+            id,
+            "summary",
+            format!("summary:{id}"),
+            json!(current / 60),
+            server_summary(s, name),
+        )
+        .await?;
     }
     Ok(messages)
 }
@@ -1312,3 +1479,140 @@ mod scenarios;
 #[cfg(test)]
 #[path = "../tests/cases/channels.rs"]
 mod channels;
+
+#[cfg(test)]
+mod delivery_regressions {
+    use super::*;
+    #[tokio::test]
+    async fn traffic_limit_retries_only_the_full_channel() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("db"))?;
+        let rules = Rules {
+            traffic_gb: 1,
+            routes: [("load".to_owned(), vec!["webhook".into(), "mail".into()])].into(),
+            ..Default::default()
+        };
+        for _ in 0..64 {
+            queue(&db, "webhook", "local", "old".into()).await?;
+        }
+        let report = json!({"data":[{"rx":1000000000,"tx":0}]});
+        traffic_alert(&db, "local", "box", &rules, &report).await?;
+        assert!(db.load::<String>("traffic-alert").await?.is_none());
+        db.run(|c| {
+            c.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+            Ok(())
+        })
+        .await?;
+        for _ in 0..2 {
+            traffic_alert(&db, "local", "box", &rules, &report).await?;
+        }
+        let counts = db
+            .run(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*),count(DISTINCT channel) FROM deliveries WHERE state='waiting'",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )?)
+            })
+            .await?;
+        assert_eq!(counts, (2, 2));
+        assert_eq!(db.events(Some("alert".into()), 10).await?.len(), 1);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn urgent_event_at_start_of_burst_reaches_agent_consumer() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("db"))?;
+        let node = Node::new(db.clone(), d.path().to_owned(), None);
+        db.audit("error", "first important failure").await?;
+        for _ in 0..100 {
+            db.audit("network", "regular event").await?;
+        }
+        let v = node.call("events", json!({"after":0})).await?;
+        assert_eq!(v[0]["id"], 100);
+        assert_eq!(v[99]["id"], 1);
+        let next = node.call("events", json!({"after":100})).await?;
+        assert_eq!(next.as_array().unwrap().len(), 1);
+        assert_eq!(next[0]["id"], 101);
+        let rules = Rules {
+            routes: [("urgent".to_owned(), vec!["mail".into(), "webhook".into()])].into(),
+            ..Default::default()
+        };
+        for _ in 0..64 {
+            queue(&db, "webhook", "local", "old".into()).await?;
+        }
+        let mut cursor = EventCursor::new(0);
+        cursor
+            .deliver(&db, &rules, "local", "box", v.as_array().unwrap())
+            .await?;
+        assert_eq!(cursor.after(), 0);
+        db.run(|c| {
+            c.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+            Ok(())
+        })
+        .await?;
+        cursor
+            .deliver(&db, &rules, "local", "box", v.as_array().unwrap())
+            .await?;
+        assert_eq!(cursor.after(), 100);
+        let counts=db.run(|c| Ok(c.query_row(
+            "SELECT count(*),count(DISTINCT channel) FROM deliveries WHERE message LIKE '%first important failure%'",
+            [],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))
+        )?)).await?;
+        assert_eq!(counts, (2, 2));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn outage_is_not_sustained_cpu_usage() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("db"))?;
+        let r = Rules::default();
+        let mut limits: [Threshold; 3] = Default::default();
+        for ts in [1000, 4600] {
+            let mut s = Snapshot {
+                ts,
+                ..Default::default()
+            };
+            s.usage.cpu = Some(95.);
+            let msgs = evaluate_node(&db, &r, &mut limits, "edge", "box", &s, ts).await?;
+            assert!(
+                msgs.is_empty(),
+                "no samples between 1000 and 4600, got {msgs:?}"
+            );
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn retry_must_respect_the_64_message_limit() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(&d.path().join("db"))?;
+        let node = Node::new(db.clone(), d.path().to_owned(), None);
+        let n = Notifications::default();
+        n.call(&node,"channel-set",json!({"channel":"webhook","config":{"enabled":true,"secret":"https://example.test/fixture"}})).await?;
+        queue(&db, "webhook", "local", "test".into()).await?;
+        db.run(|c| {
+            c.execute("UPDATE deliveries SET state='failed'", [])?;
+            Ok(())
+        })
+        .await?;
+        for _ in 0..64 {
+            queue(&db, "webhook", "local", "test".into()).await?;
+        }
+        let error = n
+            .call(&node, "retry-delivery", json!({"channel":"webhook","id":1}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Очередь"));
+        let count = db
+            .run(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM deliveries WHERE state='waiting'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await?;
+        assert_eq!(count, 64);
+        Ok(())
+    }
+}
