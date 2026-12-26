@@ -162,6 +162,9 @@ export function stream(resource, receive, disconnected, node = state.node) {
   follow();
   return () => abort.abort();
 }
+export function backgroundRefresh() {
+  window.dispatchEvent(new Event('background-refresh'));
+}
 export const go = (page, id = '', tab = '') => {
   const hash = '#' + [page, id, tab].filter(Boolean).map(encodeURIComponent).join('/');
   if (location.hash === hash) refresh();
@@ -169,7 +172,4 @@ export const go = (page, id = '', tab = '') => {
 };
 export function refresh() {
   window.dispatchEvent(new Event('refresh'));
-}
-export function backgroundRefresh() {
-  window.dispatchEvent(new Event('background-refresh'));
 }

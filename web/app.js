@@ -520,6 +520,12 @@ window.addEventListener('hashchange', () => {
   render();
 });
 window.addEventListener('refresh', render);
+window.addEventListener('signed-in', start);
+window.addEventListener('signed-out', () => {
+  reset();
+  state.node = 'local';
+  showLogin();
+});
 // Coalesce background work for this view without dismissing a dialog.
 function tryRefresh() {
   if (!signedIn()) return;
@@ -529,12 +535,6 @@ function tryRefresh() {
 window.addEventListener('background-refresh', tryRefresh);
 $('#modal').addEventListener('close', () => {
   if (refreshPending) tryRefresh();
-});
-window.addEventListener('signed-in', start);
-window.addEventListener('signed-out', () => {
-  reset();
-  state.node = 'local';
-  showLogin();
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {

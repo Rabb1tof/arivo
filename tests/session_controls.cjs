@@ -55,10 +55,18 @@ module.exports = async function sessionControls(browser) {
         );
         await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
       } else {
+        await go('edit-project/site%3Aprod');
+        await by('#deploy-form').waitFor();
         await account();
         await action('sign-out').click();
       }
       await login();
+      if (!expired) {
+        await page.goBack();
+        await page.waitForURL(/#overview$/);
+        await by('.hero').waitFor();
+        assert.equal(await action('update-git').count(), 0);
+      }
     }
     assert.equal(api.commands('deploy').length, 0);
     assert.equal(api.commands('lifecycle').length, 0);
