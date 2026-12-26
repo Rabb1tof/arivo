@@ -411,6 +411,26 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
             write_atomic(Path::new(DYNAMIC), rules, 0o444)?;
         }
         if !running {
+            if Path::new(ACME).try_exists()? {
+                let state = crate::broker::output(
+                    crate::broker::program("/usr/bin/systemctl").args([
+                        "show",
+                        "-p",
+                        "ActiveState",
+                        "--value",
+                        SERVICE,
+                    ]),
+                    5,
+                    256,
+                )
+                .await?;
+                ensure!(
+                    matches!(std::str::from_utf8(&state)?.trim(), "inactive" | "failed")
+                        && owned_unit(),
+                    "Перед переносом сертификатов дождитесь остановки Traefik"
+                );
+                crate::gateway_tls::retire_superseded(root, Path::new(ACME), certs)?;
+            }
             systemctl(&["enable", "--now", SERVICE]).await?;
         } else if restart {
             systemctl(&["start", SERVICE]).await?;

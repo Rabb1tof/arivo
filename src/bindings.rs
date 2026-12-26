@@ -131,17 +131,28 @@ fn container_address(data: &Value, port: u16) -> Result<SocketAddr> {
             && data["HostConfig"]["Privileged"] != true,
         "Выберите изолированный контейнер без привилегий"
     );
-    let key = format!("{port}/tcp");
+    // Engine 28 can retain a bare Compose expose entry in Config while
+    // NetworkSettings normalizes it to N/tcp. Only TCP may omit the suffix.
+    let keys = [format!("{port}/tcp"), port.to_string()];
     ensure!(
-        data["Config"]["ExposedPorts"].get(&key).is_some(),
+        keys.iter().any(|key| data["Config"]["ExposedPorts"]
+            .get(key)
+            .is_some_and(Value::is_object)),
         "Порт не объявлен в контейнере. Укажите EXPOSE или expose"
     );
+    let internal = |bindings: &Value| {
+        bindings.is_null()
+            || bindings.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|v| matches!(field(v, "HostIp"), "127.0.0.1" | "::1"))
+            })
+    };
     ensure!(
-        data["NetworkSettings"]["Ports"][&key]
-            .as_array()
-            .is_none_or(|a| a
+        data["HostConfig"]["PublishAllPorts"] != true
+            && keys
                 .iter()
-                .all(|v| matches!(field(v, "HostIp"), "127.0.0.1" | "::1"))),
+                .all(|key| internal(&data["NetworkSettings"]["Ports"][key])
+                    && internal(&data["HostConfig"]["PortBindings"][key])),
         "Сначала закройте прямой публичный порт контейнера"
     );
     let networks = data["NetworkSettings"]["Networks"]
@@ -411,6 +422,31 @@ pub async fn park(root: &Path, target: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_tcp_declarations_accept_both_spellings_without_opening_other_ports() -> Result<()> {
+        let mut item = json!({"State":{"Running":true},
+          "HostConfig":{"NetworkMode":"bridge","Privileged":false},
+          "Config":{"ExposedPorts":{"8090":{},"8091/tcp":{},"8092/udp":{}}},
+          "NetworkSettings":{"Ports":{"8090/tcp":null,"8091/tcp":null,"8092/udp":null},
+            "Networks":{"compose":{"IPAddress":"172.23.0.2","Gateway":"172.23.0.1"}}}});
+        for port in [8090, 8091] {
+            assert_eq!(container_address(&item, port)?.port(), port);
+        }
+        for port in [8092, 8093] {
+            assert!(container_address(&item, port).is_err());
+        }
+        for key in ["8090", "8090/tcp"] {
+            for loc in [["NetworkSettings", "Ports"], ["HostConfig", "PortBindings"]] {
+                let mut other = item.clone();
+                other[loc[0]][loc[1]][key] = json!([{"HostIp":"0.0.0.0","HostPort":"19000"}]);
+                assert!(container_address(&other, 8090).is_err());
+            }
+        }
+        item["HostConfig"]["PublishAllPorts"] = json!(true);
+        assert!(container_address(&item, 8090).is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_container_route_requires_an_isolated_unpublished_declared_service() -> Result<()> {

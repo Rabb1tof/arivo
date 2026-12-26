@@ -543,7 +543,13 @@ fn plan(root: &Path, from: Engine, to: Engine, all: &Table) -> Result<Value> {
             blockers.push("Не удаётся прочитать действующий центр .test".into())
         }
     }
+    let certificates = if to != Engine::None {
+        tls::preview(root, to, all, &mut blockers)
+    } else {
+        Vec::new()
+    };
     let key = digest(serde_json::to_vec(&(
+        &certificates,
         from,
         to,
         all,
@@ -551,7 +557,7 @@ fn plan(root: &Path, from: Engine, to: Engine, all: &Table) -> Result<Value> {
         env!("CARGO_PKG_VERSION"),
     ))?);
     Ok(
-        json!({"key":key,"engine":to,"from":from,"blockers":blockers,"routes":sites,
+        json!({"key":key,"engine":to,"from":from,"blockers":blockers,"routes":sites,"certificates":certificates,
               "running":running(from),"local_ca":tls::authority(root).is_ok(),"restart":active(all)}),
     )
 }

@@ -299,6 +299,15 @@ on('choose-proxy', async (engine) => {
           : ''
       }
       ${
+        plan.certificates?.length
+          ? html`<details data-certificate-review>
+              <summary>Сертификаты сайтов · ${plan.certificates.length}</summary>
+              ${facts(plan.certificates.map((c) => [c.host, c.expires ? (c.transfer ? 'Перенос' : 'Уже на месте') + ' · до ' + new Date(c.expires * 1000).toLocaleDateString('ru-RU') + (c.renewal_due ? ' · пора продлить' : '') : 'Не готов']))}
+            </details>`
+          : ''
+      }
+      ${plan.certificates?.some((c) => c.transfer) ? html`<div class="row"><small>Для продления перенесённых сертификатов нужен TCP 80.</small>${help('Во время продления сайт продолжает использовать действующий сертификат. Проверьте доступность TCP 80 в UFW и у провайдера.', 'Продление сертификатов')}</div>` : ''}
+      ${
         plan.blockers.length
           ? html`<div role="status" class="proxy-callout col">
               <b>Переход пока недоступен</b

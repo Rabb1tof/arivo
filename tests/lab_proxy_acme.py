@@ -421,6 +421,12 @@ class IpClient:
 def switch(panel, engine, tls, original, log, count):
     plan = mutate(panel, "proxy-preview", engine=engine)
     assert not plan["blockers"] and plan["routes"] == [HOST]
+    assert len(plan["certificates"]) == 1
+    proof = plan["certificates"][0]
+    assert set(proof) == {"host", "expires", "renewal_due", "transfer"}
+    assert proof["host"] == HOST and proof["expires"] == int(original[2])
+    if engine == "caddy":
+        assert proof["transfer"]
     pending = mutate(panel, "proxy-apply", engine=engine, key=plan["key"], acknowledged=True)["pending"]
     state = panel.node("proxy")
     assert state["trial"] == engine and state["pending"]["ticket"] == pending["ticket"]
@@ -521,6 +527,13 @@ def transfer_renewal(panel, directory, tls, dns, log, work, first):
     gateway_renew(directory, work)
     assert caddy_leaf() == second and domain_orders(log, 2) == renewed
     print("ok  repeated gateway-renew retained the new certificate, exactly two domain orders")
+    # Returning to the original issuer must not rehydrate or renew an
+    # obsolete native certificate while the transferred one is still fresh.
+    switch(panel, "traefik", tls, second, log, 2)
+    assert domain_orders(log, 2) == renewed and probe(tls) == second
+    switch(panel, "caddy", tls, second, log, 2)
+    assert domain_orders(log, 2) == renewed and probe(tls) == second
+    print("ok  returning to original engine after renewal retained the newest leaf without a third order")
 
 
 def exercise(panel, directory, tls, dns, log, work):

@@ -319,6 +319,84 @@ fn imported(root: &Path, name: &str) -> Result<Option<Pair>> {
     )
 }
 
+// The plan and the executor use the same choice. The render path may
+// persist PEM material. A preview only obtains names, expiry and action.
+enum Selection {
+    Native(Pair),
+    Transfer(Pair),
+    Missing,
+}
+fn public_sites<'a>(
+    root: &Path,
+    engine: Engine,
+    all: &'a BTreeMap<String, Route>,
+) -> Result<BTreeMap<&'a str, Selection>> {
+    let mut selected = BTreeMap::new();
+    let mut sites = all
+        .values()
+        .filter(|r| {
+            r.enabled
+                && !r.external
+                && !r.tcp
+                && !r.host.starts_with(':')
+                && !r.host.ends_with(".test")
+        })
+        .peekable();
+    if sites.peek().is_none() {
+        return Ok(selected);
+    }
+    let mut traefik = issued_by_traefik(Path::new(crate::traefik::ACME), all)?;
+    for site in sites {
+        let name = crate::util::hostname(&site.host)?;
+        let ca = caddy_leaf(Path::new(CADDY_STORAGE), name)?;
+        let tr = traefik.remove(name);
+        let (old, native) = if engine == Engine::Traefik {
+            (ca, tr)
+        } else {
+            (tr, ca)
+        };
+        let carried = old
+            .into_iter()
+            .chain(imported(root, name)?)
+            .max_by_key(|v| v.expires);
+        let choice = match (native, carried) {
+            (Some(current), Some(older)) if current.expires >= older.expires => {
+                Selection::Native(current)
+            }
+            (_, Some(pair)) => Selection::Transfer(pair),
+            (Some(pair), None) => Selection::Native(pair),
+            (None, None) => Selection::Missing,
+        };
+        selected.insert(name, choice);
+    }
+    Ok(selected)
+}
+pub(crate) fn preview(
+    root: &Path,
+    engine: Engine,
+    all: &BTreeMap<String, Route>,
+    blockers: &mut Vec<String>,
+) -> Vec<Value> {
+    use serde_json::json;
+    let Ok(values) = public_sites(root, engine, all) else {
+        blockers.push(
+            "Не удалось проверить хранилище сертификатов. Проверьте конфигурацию прокси.".into(),
+        );
+        return vec![];
+    };
+    values.into_iter().map(|(name,choice)|{
+        let (pair,transfer)=match choice {
+            Selection::Missing=>{
+                blockers.push(format!("Нет действующего сертификата для {name}. Проверьте HTTPS до переключения"));
+                return json!({"host":name});
+            }
+            Selection::Native(pair)=>(pair,false),
+            Selection::Transfer(pair)=>(pair,true),
+        };
+        json!({"host":name,"transfer":transfer,"expires":pair.expires,"renewal_due":pair.renew<=crate::now()})
+    }).collect()
+}
+
 pub fn certificates(
     root: &Path,
     engine: Engine,
@@ -336,46 +414,27 @@ pub(crate) fn select_certificates(
     switching: bool,
 ) -> Result<Certificates> {
     let mut certs = Certificates::new();
-    let mut traefik = if all.values().any(|r| {
-        r.enabled && !r.external && !r.tcp && !r.host.starts_with(':') && !r.host.ends_with(".test")
-    }) {
-        issued_by_traefik(Path::new(crate::traefik::ACME), all)?
-    } else {
-        BTreeMap::new()
-    };
-    for route in all
-        .values()
-        .filter(|r| r.enabled && !r.external && !r.tcp && !r.host.starts_with(':'))
-    {
-        let name = crate::util::hostname(&route.host)?;
-        if name.ends_with(".test") {
-            if engine == Engine::Traefik || root.join("gateway-ca").exists() {
-                let pair = local(root, name)?;
+    for (name, selection) in public_sites(root, engine, all)? {
+        match selection {
+            Selection::Transfer(pair) => {
+                // Keep serving the existing pair throughout renewal, even on a CA outage.
                 certs.insert(name.to_owned(), pair.save(&root.join("served"))?);
             }
-            continue;
+            Selection::Native(_) => (),
+            Selection::Missing => ensure!(
+                !switching,
+                "Нет действующего сертификата для {name}. Проверьте HTTPS до переключения"
+            ),
         }
-        let ca = caddy_leaf(Path::new(CADDY_STORAGE), name)?;
-        let tr = traefik.remove(name);
-        let (old, native) = if engine == Engine::Traefik {
-            (ca, tr)
-        } else {
-            (tr, ca)
-        };
-        let carried = old
-            .into_iter()
-            .chain(imported(root, name)?)
-            .max_by_key(|pair| pair.expires);
-        ensure!(
-            !switching || carried.is_some() || native.is_some(),
-            "Нет действующего сертификата для {name}. Проверьте HTTPS до переключения"
-        );
-        if let Some(leaf) = carried
-            && native.is_none_or(|v| v.expires < leaf.expires)
-        {
-            // Keep serving even after entering the renewal window. Removing
-            // it now would expose a default certificate during a CA outage.
-            certs.insert(name.to_owned(), leaf.save(&root.join("served"))?);
+    }
+    for route in all
+        .values()
+        .filter(|r| r.enabled && !r.external && !r.tcp && r.host.ends_with(".test"))
+    {
+        let name = crate::util::hostname(&route.host)?;
+        if engine == Engine::Traefik || root.join("gateway-ca").exists() {
+            let pair = local(root, name)?;
+            certs.insert(name.to_owned(), pair.save(&root.join("served"))?);
         }
     }
     Ok(certs)
@@ -383,8 +442,111 @@ pub(crate) fn select_certificates(
 
 pub(crate) const TRANSFER_WEBROOT: &str = "/run/arivo-domain-challenges";
 
-// Never edit either gateway's private ACME storage. Only a name already
-// served by an imported certificate uses this handover account and HTTP-01.
+// Traefik independently renews *every* certificate in its native inventory
+// on startup, even when another provider is serving a fresher certificate.
+// Run only with the owned resolver stopped. Preserve the account, all other
+// names and a root-only copy of the exact old inventory.
+pub(crate) fn retire_superseded(root: &Path, path: &Path, certs: &Certificates) -> Result<()> {
+    reconcile_store(root, path, certs, Path::new(CADDY_STORAGE))
+}
+
+fn reconcile_store(root: &Path, path: &Path, certs: &Certificates, storage: &Path) -> Result<()> {
+    use std::{
+        io::Write,
+        os::unix::fs::{MetadataExt, fchown},
+    };
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let dir = path.parent().context("Нет каталога хранилища Traefik")?;
+    let meta = fs::symlink_metadata(path)?;
+    let folder = fs::metadata(dir)?;
+    ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.mode() & 0o777 == 0o600
+            && meta.uid() == folder.uid()
+            && meta.gid() == folder.gid()
+            && folder.mode() & 0o077 == 0,
+        "Проверьте владельца и права доступа к хранилищу Traefik"
+    );
+    let bytes = crate::runtime::read_limited(path, 32 * 1024 * 1024)?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut store: Value = serde_json::from_slice(&bytes)?;
+    let Some(entries) = store["arivo"]["Certificates"].as_array_mut() else {
+        return Ok(());
+    };
+    let mut keep = Vec::with_capacity(entries.len());
+    let count = entries.len();
+    for entry in entries.drain(..) {
+        let name = crate::util::field(&entry["domain"], "main");
+        if crate::util::hostname(name).is_err() || name.ends_with(".test") {
+            keep.push(entry);
+            continue;
+        }
+        let visible = certs.get(name);
+        // A stopped site, a detached name or an SNI-only service is absent
+        // from the active table. Traefik still schedules its old entry.
+        let replacement = match visible {
+            Some((crt, key)) => Some(Pair::parse(name, fs::read(crt)?, fs::read(key)?)?),
+            None => imported(root, name)?
+                .into_iter()
+                .chain(caddy_leaf(storage, name)?)
+                .max_by_key(|p| p.expires),
+        };
+        let Some(newer) = replacement else {
+            keep.push(entry);
+            continue;
+        };
+        // Arivo only requests single-name certificates. Do not remove any
+        // shared entry, malformed one or a pair which changed during handoff.
+        ensure!(
+            entry["domain"]["sans"].is_null()
+                || entry["domain"]["sans"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty),
+            "Проверьте общий сертификат с несколькими доменами перед переключением"
+        );
+        let native = unexpired(
+            name,
+            STANDARD.decode(crate::util::field(&entry, "certificate"))?,
+            STANDARD.decode(crate::util::field(&entry, "key"))?,
+        )?;
+        if native.is_some_and(|v| v.expires >= newer.expires) {
+            ensure!(
+                visible.is_none(),
+                "Сертификат Traefik изменился. Проверьте план ещё раз"
+            );
+            keep.push(entry);
+        }
+    }
+    if keep.len() == count {
+        return Ok(());
+    }
+    *entries = keep;
+    let recovery = root.join("gateway-public").join("previous");
+    fs::create_dir_all(&recovery)?;
+    fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700))?;
+    write_atomic(&recovery.join(digest(&bytes)), &bytes, 0o600)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(&serde_json::to_vec(&store)?)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    fchown(temp.as_file(), Some(meta.uid()), Some(meta.gid()))?;
+    temp.as_file().sync_all()?;
+    ensure!(
+        crate::runtime::read_limited(path, 32 * 1024 * 1024)? == bytes,
+        "Хранилище Traefik изменилось. Повторите проверку"
+    );
+    temp.persist(path)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+// Only a name already served by an imported certificate uses this handover
+// account and HTTP-01. The old certificate stays live throughout issuance.
 async fn refresh_imports(root: &Path, certs: &Certificates) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let mut due = Vec::new();
@@ -554,6 +716,82 @@ pub async fn renew(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn returning_to_traefik_archives_only_the_older_single_name_and_preserves_the_account()
+    -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let store = root.join("native");
+        fs::create_dir(&store)?;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+        let path = store.join("acme.json");
+        let host = "app.example.org";
+        let make = |days: i64| -> Result<Pair> {
+            let mut params = CertificateParams::new(vec![host.to_owned()])?;
+            params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+            params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(days);
+            let key = KeyPair::generate()?;
+            let cert = params.self_signed(&key)?;
+            Pair::parse(
+                host,
+                cert.pem().into_bytes(),
+                key.serialize_pem().into_bytes(),
+            )
+        };
+        let stale = make(3)?;
+        let newest = make(45)?;
+        let entry = serde_json::json!({"domain":{"main":host},"certificate":STANDARD.encode(&stale.chain),"key":STANDARD.encode(&stale.key),"Store":"default"});
+        let unrelated = serde_json::json!({"domain":{"main":"other.example.org"},"marker":true});
+        let doc = serde_json::json!({"arivo":{"Account":{"marker":1},"Certificates":[entry,unrelated]},"other":{"unchanged":true}});
+        let bytes = serde_json::to_vec(&doc)?;
+        write_atomic(&path, &bytes, 0o600)?;
+        retire_superseded(root, &store.join("absent.json"), &Certificates::new())?;
+        let mut certs = Certificates::new();
+        certs.insert(host.into(), stale.save(&root.join("served"))?);
+        assert!(reconcile_store(root, &path, &certs, root).is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+        certs.insert(host.into(), newest.save(&root.join("served"))?);
+        let mut shared = doc.clone();
+        shared["arivo"]["Certificates"][0]["domain"]["sans"] =
+            serde_json::json!(["www.example.org"]);
+        let shared = serde_json::to_vec(&shared)?;
+        write_atomic(&path, &shared, 0o600)?;
+        assert!(reconcile_store(root, &path, &certs, root).is_err());
+        assert_eq!(fs::read(&path)?, shared);
+        write_atomic(&path, &bytes, 0o600)?;
+        reconcile_store(root, &path, &certs, root)?;
+        let after = fs::read(&path)?;
+        let actual: Value = serde_json::from_slice(&after)?;
+        let mut expected = doc;
+        expected["arivo"]["Certificates"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        assert_eq!(actual, expected);
+        let backup = root.join("gateway-public/previous").join(digest(&bytes));
+        assert_eq!(fs::read(&backup)?, bytes);
+        for file in [&path, &backup] {
+            assert_eq!(fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
+        }
+        reconcile_store(root, &path, &certs, root)?;
+        assert_eq!(fs::read(&path)?, after);
+        assert_eq!(fs::read_dir(backup.parent().unwrap())?.count(), 1);
+        // The same domain is paused or converted to TCP-only before
+        // returning to Traefik. Do not renew its obsolete native record.
+        write_atomic(&path, &bytes, 0o600)?;
+        let hidden = Certificates::new();
+        let indices = root.join("gateway-public/by-domain");
+        fs::create_dir_all(&indices)?;
+        write_atomic(&indices.join(host), digest(&stale.chain), 0o600)?;
+        reconcile_store(root, &path, &hidden, root)?;
+        assert_eq!(fs::read(&path)?, bytes);
+        write_atomic(&indices.join(host), digest(&newest.chain), 0o600)?;
+        reconcile_store(root, &path, &hidden, root)?;
+        assert_eq!(fs::read(&path)?, after);
+        assert!(imported(root, host)?.is_some());
+        Ok(())
+    }
+
     #[test]
     fn transferred_certificates_are_name_bound_and_corrupt_stores_block_migration() -> Result<()> {
         let dir = tempfile::tempdir()?;

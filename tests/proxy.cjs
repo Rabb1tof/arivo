@@ -137,7 +137,18 @@ async function run() {
           from: engine,
           engine: data.engine,
           blockers,
-          routes: ['app.example.test', ':18080'],
+          routes: data.engine === 'none' ? [] : ['app.example.test', 'demo.example.org', ':18080'],
+          certificates:
+            data.engine === 'none'
+              ? []
+              : [
+                  {
+                    host: 'demo.example.org',
+                    expires: Date.UTC(2031, 4, 2) / 1000,
+                    renewal_due: false,
+                    transfer: true,
+                  },
+                ],
           local_ca: true,
           restart: true,
         };
@@ -197,6 +208,15 @@ async function run() {
       await act('choose-proxy', mode).click();
       const acknowledge = by('#modal [name=ack]');
       await acknowledge.waitFor();
+      if (mode === 'traefik') {
+        const certs = by('#modal [data-certificate-review]');
+        await certs.locator('summary').click();
+        assert.match(await certs.innerText(), /demo\.example\.org/);
+        assert.match(await certs.innerText(), /Перенос.+2031/);
+        assert.match(await by('#modal').innerText(), /TCP 80/);
+        assert.doesNotMatch(await by('#modal').innerText(), /PRIVATE KEY/);
+        await snap('proxy-certificate-plan');
+      }
       assert.equal(await acknowledge.isChecked(), false);
       await submit('switch-proxy');
       assert.equal(trial, null);

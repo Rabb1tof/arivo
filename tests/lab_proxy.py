@@ -552,7 +552,7 @@ def external(panel, gateway, project):
         name = project + "-external"
         file = Path(work) / "compose.yaml"
         file.write_text(json.dumps({"services": {"external": {
-            "image": "arivo-test:local", "container_name": name, "expose": ["8090"],
+            "image": "arivo-test:local", "container_name": name, "expose": ["8090", "8092/udp"],
             "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
             "command": ["/bin/sh", "-ec",
                         "echo external >/tmp/index.html; exec /bin/busybox httpd -f -p 8090 -h /tmp"],
@@ -569,12 +569,16 @@ def check_external(panel, gateway, name):
     host = "external.proxy.test"
     target = "docker:" + name
     rule = dict(host=host, kind="http", target=target, port=8090, enabled=True, previous="")
+    declarations = json.loads(root("docker", "inspect", "-f", "{{json .Config.ExposedPorts}}", name))
+    assert "8090/tcp" in declarations or "8090" in declarations
+    assert "8092/udp" in declarations
+    print("ok  docker_exposure_format", root("docker", "version", "--format", "{{.Server.Version}}"), sorted(declarations))
     assert not root("docker", "port", name)
     items = panel.node("services", {"refresh": True})["items"]
     assert next(item["stack"] for item in items if item["id"] == target) == name
     mutate(panel, "route-save", **rule, expected=400)
     mutate(panel, "service-config", id=target, manage=True, monitor=False, restart=False)
-    for change in ({"port": 8091}, {"port": 8731}, {"target": "systemd:arivo.service"},
+    for change in ({"port": 8091}, {"port": 8092}, {"port": 8731}, {"target": "systemd:arivo.service"},
                    {"target": "127.0.0.1"}, {"target": "169.254.169.254"}, {"target": "[::1]"}):
         mutate(panel, "route-save", **(rule | change), expected=400)
     mutate(panel, "route-save", **rule)
