@@ -7,7 +7,6 @@ use crate::{
     util::{digest, field},
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{Datelike, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -62,12 +61,12 @@ impl Policy {
         if self.mode == "off" {
             return false;
         }
-        let Some(local) = Utc.timestamp_opt(t + 10800, 0).single() else {
+        let Some(local) = crate::util::moscow_time(t) else {
             return false;
         };
-        (self.weekday == 0 || self.weekday as u32 == local.weekday().number_from_monday())
-            && self.hour as u32 == local.hour()
-            && self.minute as u32 == local.minute()
+        (self.weekday == 0 || self.weekday == local.weekday().number_from_monday())
+            && self.hour == local.hour()
+            && self.minute == local.minute()
     }
 }
 #[derive(Serialize)]
@@ -345,7 +344,10 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
         let Some((date, size)) = std::str::from_utf8(&raw)?.trim().split_once(' ') else {
             continue;
         };
-        let days = (now() - chrono::DateTime::parse_from_rfc3339(date)?.timestamp()) / 86400;
+        let days = (now()
+            - time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)?
+                .unix_timestamp())
+            / 86400;
         if days >= rules.days[1] {
             rows.push(Candidate {
                 kind: 1,

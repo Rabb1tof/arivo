@@ -15,7 +15,6 @@ use crate::{
     util::{field, ident},
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{Datelike, TimeZone, Timelike, Utc};
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     transport::smtp::authentication::Credentials,
@@ -307,8 +306,10 @@ async fn delay_for(res: reqwest::Response) -> i64 {
         .and_then(|v| v.to_str().ok());
     let seconds = header.and_then(|s| s.parse::<f64>().ok()).or_else(|| {
         header
-            .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
-            .map(|date| (date.timestamp() - now()) as f64)
+            .and_then(|s| {
+                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc2822).ok()
+            })
+            .map(|date| (date.unix_timestamp() - now()) as f64)
     });
     let seconds = if let Some(n) = seconds {
         n
@@ -922,7 +923,7 @@ impl Notifications {
                 .await?,
             );
             if r.traffic_gb > 0 && r.has_route("load") {
-                let day = Utc::now().day() as i64;
+                let day = time::OffsetDateTime::now_utc().day() as i64;
                 let data = node
                     .metrics
                     .traffic(snap.host.interface.clone(), day)
@@ -1133,7 +1134,8 @@ async fn traffic_alert(
     if limit == 0 || used < u64::from(limit) * 1_000_000_000 {
         return Ok(());
     }
-    let period = Utc::now().format("%Y-%m").to_string();
+    let utc = time::OffsetDateTime::now_utc();
+    let period = format!("{:04}-{:02}", utc.year(), utc.month() as u8);
     let key = if id == "local" {
         "traffic-alert".to_owned()
     } else {
@@ -1183,7 +1185,11 @@ pub(crate) async fn remote_activity(
     }
     if routed("load") && rules.traffic_gb > 0 {
         let report = fleet
-            .call(id, "traffic", &json!({"days":Utc::now().day()}))
+            .call(
+                id,
+                "traffic",
+                &json!({"days":time::OffsetDateTime::now_utc().day()}),
+            )
             .await?;
         traffic_alert(db, id, name, rules, &report).await?;
     }
@@ -1299,9 +1305,9 @@ async fn evaluate_node(
     }
     if r.daily
         && r.summary_routed()
-        && let Some(dt) = Utc.timestamp_opt(current + 10800, 0).single()
-        && dt.hour() == r.hour as u32
-        && dt.minute() == r.minute as u32
+        && let Some(dt) = crate::util::moscow_time(current)
+        && dt.hour() == r.hour
+        && dt.minute() == r.minute
     {
         queue_periodic(
             db,

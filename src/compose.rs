@@ -346,7 +346,7 @@ impl Hints {
 
 fn parse(bytes: &[u8]) -> Result<Value> {
     ensure!(bytes.len() <= 256 * 1024, "Файл Compose больше 256 КиБ");
-    serde_yaml_ng::from_slice(bytes).map_err(|_| anyhow::anyhow!("Не удалось прочитать Compose"))
+    serde_saphyr::from_slice(bytes).map_err(|_| anyhow::anyhow!("Не удалось прочитать Compose"))
 }
 
 pub fn inspect(bytes: &[u8]) -> Result<Hints> {
@@ -678,6 +678,29 @@ mod tests {
     fn config() -> Config {
         serde_json::from_value(json!({"project":"api","instance":"prod","method":"compose","service":"web","source":"compose.yaml","port":8080})).unwrap()
     }
+    #[test]
+    fn yaml_parser_preserves_compose_scalars_and_rejects_ambiguous_documents() -> Result<()> {
+        let src = br#"services:
+  web:
+    image: nginx:alpine
+    environment:
+      ENABLED: "false"
+      ID: '0012'
+      TEXT: |-
+        line 1
+        line 2
+    ports: ['9000:80']
+"#;
+        let plan = plan(src, &config(), "release")?;
+        assert_eq!(
+            plan.model["services"]["web"]["environment"],
+            json!({"ENABLED":"false","ID":"0012","TEXT":"line 1\nline 2"})
+        );
+        assert!(parse(b"services: {}\n---\nservices: {}").is_err());
+        assert!(parse(b"services: {web: {image: a, image: b}}").is_err());
+        Ok(())
+    }
+
     #[test]
     fn compose_does_not_publish_local_ports_or_copy_host_mounts() {
         let src=b"services:\n  web:\n    image: nginx:alpine\n    ports: ['9000:80']\n  db:\n    image: redis:alpine\n    ports: ['6379:6379']\n    volumes: ['store:/data']\nvolumes:\n  store: {}";

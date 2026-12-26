@@ -119,6 +119,17 @@ async fn smtp_starttls_upgrades_before_authentication() -> Result<()> {
     smtp(false, true).await
 }
 
+#[test]
+fn retry_after_http_dates_and_moscow_day_boundary() -> Result<()> {
+    let date = time::OffsetDateTime::parse(
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        &time::format_description::well_known::Rfc2822,
+    )?;
+    assert_eq!(date.unix_timestamp(), 784111777);
+    assert_eq!(clock_label(21 * 3600), "02.01 · 00:00 МСК");
+    assert_eq!(clock_label(i64::MAX), "Время неизвестно");
+    Ok(())
+}
 #[tokio::test]
 async fn summary_schedule_runs_once_per_server_across_restarts() -> Result<()> {
     let d = tempfile::tempdir()?;

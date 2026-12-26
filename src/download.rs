@@ -165,11 +165,15 @@ pub(crate) async fn build(cmd: Command, root: &Path, config: &crate::deploy::Con
     let reason = build_reason(&result.data);
     let sensitive = config.env.values().map(String::as_str).collect::<Vec<_>>();
     let output = clean(&result.data, &sensitive);
-    let when =
-        chrono::DateTime::from_timestamp(started, 0).context("Не удалось определить время")?;
+    let when = time::OffsetDateTime::from_unix_timestamp(started)
+        .context("Не удалось определить время")?;
     let header = format!(
-        "Arivo · {} · Docker build · {when}\n{}\n{}",
+        "Arivo · {} · Docker build · {} {:02}:{:02}:{:02} UTC\n{}\n{}",
         config.id(),
+        when.date(),
+        when.hour(),
+        when.minute(),
+        when.second(),
         if result.success {
             "Сборка завершена"
         } else {

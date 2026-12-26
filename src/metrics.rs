@@ -843,9 +843,9 @@ impl Metrics {
     }
 
     pub async fn traffic_report(&self, iface: String, period: &str) -> Result<Value> {
-        use chrono::{Datelike, Utc};
-        let now = now();
-        let month = (now / 86400 - i64::from(Utc::now().day0())) * 86400;
+        let utc = time::OffsetDateTime::now_utc();
+        let now = utc.unix_timestamp();
+        let month = (now / 86400 - i64::from(utc.day()) + 1) * 86400;
         let (since, window, step) = match period {
             "hour" => (now - 3600, 300, 60),
             "day" => (now - 86400, 3600, 60),
@@ -853,7 +853,7 @@ impl Metrics {
             "month" => (month, 86400, 3600),
             _ => anyhow::bail!("Недопустимый период трафика"),
         };
-        let report = self.traffic(iface.clone(), Utc::now().day() as i64).await?;
+        let report = self.traffic(iface.clone(), i64::from(utc.day())).await?;
         let rows = report["data"].as_array().unwrap().clone();
         let received: u64 = rows.iter().filter_map(|v| v["rx"].as_u64()).sum();
         let sent: u64 = rows.iter().filter_map(|v| v["tx"].as_u64()).sum();
