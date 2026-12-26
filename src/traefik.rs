@@ -353,6 +353,25 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    // Saving the startup fix alone must not interrupt existing sites or TCP
+    // streams. It takes effect the next time Traefik needs to start anyway.
+    fn only_throttle_changed(&self, desired: &Value) -> bool {
+        let Some(mut old) = self
+            .startup
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        else {
+            return false;
+        };
+        if old["providers"]["providersThrottleDuration"] != "100ms"
+            || desired["providers"]["providersThrottleDuration"] != "0s"
+        {
+            return false;
+        }
+        old["providers"]["providersThrottleDuration"] = json!("0s");
+        old == *desired
+    }
+
     fn restore(&self, startup: &Path, dynamic: &Path) -> Result<()> {
         for (path, old) in [(startup, &self.startup), (dynamic, &self.rules)] {
             if let Some(bytes) = old {
@@ -399,7 +418,7 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
     let startup = serde_json::to_vec(&config.startup)?;
     let rules = serde_json::to_vec(&config.rules)?;
     let changed = previous.startup.as_ref() != Some(&startup);
-    let restart = running && changed;
+    let restart = running && changed && !previous.only_throttle_changed(&config.startup);
     let result = async {
         if restart {
             systemctl(&["stop", SERVICE]).await?;
@@ -451,7 +470,7 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
                 if restart {
                     systemctl(&["start", SERVICE]).await?;
                 } else {
-                    // Await the File Provider's throttled event before checking the restored file.
+                    // An older process can still have the previous provider throttle.
                     tokio::time::sleep(Duration::from_millis(220)).await;
                 }
                 verify().await?;
