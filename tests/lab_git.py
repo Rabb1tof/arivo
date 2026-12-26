@@ -20,7 +20,8 @@ from lab_remove_instance import remove
 class GitEndpoint(BaseHTTPRequestHandler):
     def exchange(self):
         path = parse.urlsplit(self.path)
-        if path.path == "/api/v1/user/repos":
+        access = getattr(self.server, "access", None)
+        if access and path.path == "/api/v1/user/repos":
             if self.headers.get("Authorization") != "token " + self.server.access:
                 self.send_error(403)
                 return
@@ -32,8 +33,8 @@ class GitEndpoint(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.server.access:
-            expected = "Basic " + base64.b64encode(("reader:" + self.server.access).encode()).decode()
+        if access:
+            expected = "Basic " + base64.b64encode(("reader:" + access).encode()).decode()
             if self.headers.get("Authorization") != expected:
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", 'Basic realm="Private repository"')
