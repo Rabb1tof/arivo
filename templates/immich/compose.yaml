@@ -1,0 +1,61 @@
+x-arivo:
+  name: "Immich"
+  category: "Сайты и файлы"
+  about: "Личный фотоархив с поиском, PostgreSQL и Valkey."
+  docs: "https://docs.immich.app/install/docker-compose/"
+  version: "4.0.1"
+  cpu: 2
+  memory: 6144
+  disk: 20
+  port: 2283
+  secrets: ["DB_PASSWORD"]
+  notice: "Создайте владельца до подключения домена. Понадобится дополнительное место для оригиналов, превью и моделей. Распознавание выполняется на CPU."
+
+services:
+  app:
+    image: ghcr.io/immich-app/immich-server:v4.0.1
+    restart: unless-stopped
+    expose: ["2283"]
+    environment:
+      DB_HOSTNAME: database
+      DB_USERNAME: postgres
+      DB_DATABASE_NAME: immich
+      DB_PASSWORD: ${DB_PASSWORD:?}
+      REDIS_HOSTNAME: redis
+    depends_on:
+      database: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      immich-machine-learning: {condition: service_started}
+    volumes: [library:/data, thumbnails:/cache]
+  immich-machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:v4.0.1
+    restart: unless-stopped
+    volumes: [models:/cache]
+  redis:
+    image: valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+  database:
+    image: ghcr.io/immich-app/postgres:19-vectorchord1.5.0
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: immich
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: --data-checksums
+    shm_size: 128mb
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "immich"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    volumes: [database:/var/lib/postgresql/data]
+volumes:
+  library: {}
+  thumbnails: {}
+  models: {}
+  database: {}

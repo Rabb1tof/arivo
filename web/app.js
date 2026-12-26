@@ -45,6 +45,7 @@ import { services, workload, security } from './services.js';
 import { logs, journal, panelLogs } from './logs.js';
 import { projects, project } from './projects.js';
 import { editor } from './editor.js';
+import { templates } from './templates.js';
 import { domains } from './domains.js';
 import { cleanup } from './cleanup.js';
 import { placements } from './placements.js';
@@ -64,6 +65,7 @@ const routes = {
   placement: ['Размещения', placements],
   project: ['Проект', project],
   deploy: ['Новый проект', editor],
+  templates: ['Шаблоны приложений', templates],
   'edit-project': ['Настройки инстанса', editor],
   fork: ['Новый инстанс', editor],
   branches: ['Инстансы', project],
@@ -111,6 +113,7 @@ const parents = {
   project: 'projects',
   placement: 'projects',
   deploy: 'projects',
+  templates: 'projects',
   branches: 'projects',
   config: 'projects',
   fork: 'projects',

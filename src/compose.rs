@@ -318,12 +318,19 @@ impl Hints {
     }
 
     fn missing(&self, cfg: &Config) -> Vec<String> {
+        let derived = if cfg.template.is_empty() {
+            BTreeMap::new()
+        } else {
+            crate::templates::derived(cfg)
+        };
         self.required
             .iter()
-            .filter(|(k, nonempty)| match cfg.env.get(*k) {
-                Some(v) => **nonempty && v.is_empty(),
-                None => !(k.as_str() == "PORT" && cfg.port != 0),
-            })
+            .filter(
+                |(k, nonempty)| match cfg.env.get(*k).or_else(|| derived.get(*k)) {
+                    Some(v) => **nonempty && v.is_empty(),
+                    None => !(k.as_str() == "PORT" && cfg.port != 0),
+                },
+            )
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -451,6 +458,9 @@ fn check_restrictions(obj: &serde_json::Map<String, Value>) -> Result<()> {
 }
 
 pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
+    if !cfg.template.is_empty() {
+        crate::templates::check_inputs(cfg, bytes)?;
+    }
     let raw = parse(bytes)?;
     let map = raw.as_object().context("Нужен объект Compose")?;
     for k in map.keys() {
@@ -630,7 +640,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             if !ports.is_empty() {
                 obj.insert("ports".into(), json!(ports));
             }
-            if !cfg.env.is_empty() {
+            if !cfg.env.is_empty() && cfg.template.is_empty() {
                 let mut env = serde_json::Map::new();
                 match obj.remove("environment") {
                     Some(Value::Object(o)) => env = o,
@@ -661,6 +671,9 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
     }
     for name in networks {
         model["networks"][&name] = json!({})
+    }
+    if !cfg.template.is_empty() {
+        crate::templates::configure(&mut model, cfg);
     }
     Ok(Plan {
         selected,

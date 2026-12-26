@@ -192,7 +192,7 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
             items.push(Image::check(&cfg.instance, &cfg.source, current.trim(), "", false).await?);
         }
         Method::Compose => {
-            let bytes = runtime::read_limited(&runtime::compose_path(item)?, 256 * 1024)?;
+            let bytes = runtime::compose_source(item)?;
             hash = digest(&bytes);
             let plan = crate::compose::plan(&bytes, cfg, "preview")?;
             ensure!(
@@ -235,7 +235,11 @@ pub async fn project(root: &Path, id: &str) -> Result<Value> {
     let item = runtime::active(root, id)?;
     let c = &item.config;
     if !c.repo.is_empty() {
-        let latest = runtime::git_head(&c.repo, &c.branch).await?;
+        let latest = if c.template == "plainstats" {
+            crate::templates::PLAINSTATS_COMMIT.to_owned()
+        } else {
+            runtime::git_head(&c.repo, &c.branch).await?
+        };
         return Ok(
             json!({"kind":"git","branch":c.branch,"current":item.runtime.revision,
             "latest":latest,"available":latest!=item.runtime.revision,"check":git_check(&item,&latest)}),

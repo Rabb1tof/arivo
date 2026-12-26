@@ -381,6 +381,27 @@ async function run() {
     await act('go', 'deploy').click();
     const input = (name) => field(name, '#deploy-form');
     await input('project').fill('shop');
+    await act('editor-mode', 'pro').click();
+    await input('source').fill('example:1');
+    await by('#container-ports summary').click();
+    await act('add-binding').click();
+    await input('bind-host').fill('51820');
+    await input('bind-target').fill('51820');
+    await input('bind-protocol').selectOption('udp');
+    assert.equal(await input('bind-public').isChecked(), false);
+    await input('bind-public').check();
+    await submit('#deploy-form');
+    await by('#map-preview')
+      .getByText(/51820.*UDP/)
+      .waitFor();
+    assert.deepEqual(api.commands('preview').at(-1).config.ports, [
+      { host: 51820, target: 51820, protocol: 'udp', public: true },
+    ]);
+    assert.equal(api.commands('deploy').length, 0);
+    await act('remove-binding').click();
+    assert.equal(await by('#map-preview').textContent(), '');
+    await act('editor-mode', 'simple').click();
+    console.log('ok  docker_udp_explicit_public_preview_and_revoke');
     await act('source-kind', 'git').click();
     await act('editor-mode', 'pro').click();
     await input('repo').fill('https://example.test/team/shop.git');
@@ -1009,6 +1030,8 @@ async function run() {
     await by('#deploy-dock').waitFor({ state: 'hidden' });
     assert.equal(api.commands('deploy').length, 0);
     console.log('ok  browser_completion_during_reload_restores_only_known_job_without_reposting');
+    await nav('projects');
+    await require('./template_controls.cjs')(page);
     api.enablePlacements();
     await nav('projects');
     await act('go', 'placement').click();

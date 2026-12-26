@@ -18,6 +18,7 @@ import {
 import { state, call, mutate, refresh } from './client.js';
 import { submitTask } from './deployments.js';
 import { portButton } from './firewall.js';
+import { templateAccess } from './templates.js';
 export const directPort = (port, bind = 0) => bind || (port && port < 1024 ? 18000 + port : port);
 export const directHint =
   'В режиме без прокси порт открывается на самом сервере. С другого компьютера используйте SSH-туннель или включите прямой доступ. Для доменов и автоматического HTTPS выберите Caddy или Traefik.';
@@ -206,6 +207,36 @@ function directAccess(p, canEdit) {
   </div>`;
 }
 export function publication(p, direct = false, canEdit = true) {
+  if (!p.port && p.template && p.ports?.length) return templateAccess(p, canEdit);
+  if (
+    [
+      'adminer',
+      'wg-easy',
+      'amneziawg',
+      '3x-ui',
+      'n8n',
+      'gitea',
+      'nextcloud',
+      'vaultwarden',
+    ].includes(p.template)
+  ) {
+    const localPort = p.local_port || p.bind;
+    return html`<div class="col">
+      ${addresses(p).map((url) => (p.runtime.running ? html`<a class="break" href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>` : url))}
+      ${
+        localPort
+          ? html`<small
+                >Для локального входа используйте SSH-туннель и откройте
+                http://localhost:${localPort}</small
+              >
+              <code class="break"
+                >ssh -N -L 127.0.0.1:${localPort}:127.0.0.1:${localPort} user@server</code
+              >`
+          : ''
+      }
+      ${canEdit ? button('redeploy', 'Настроить доступ', { id: p.id, symbol: 'settings' }) : ''}
+    </div>`;
+  }
   if (!p.port)
     return html`<small>HTTP-порт не указан. Его можно задать в настройках запуска.</small>`;
   if (direct) return directAccess(p, canEdit);
@@ -238,9 +269,14 @@ export function publication(p, direct = false, canEdit = true) {
               }
             </div>`;
           })
-        : html`<small
-            >${p.publish ? 'Откройте IP этого сервера на порту ' + p.publish : 'Нет внешнего адреса. Опубликуйте порт или подключите домен.'}</small
-          >`
+        : p.bind && !p.publish
+          ? html`<small>Откройте http://localhost:${p.bind} через SSH-туннель</small>
+              <code class="break"
+                >ssh -N -L 127.0.0.1:${p.bind}:127.0.0.1:${p.bind} user@server</code
+              >`
+          : html`<small
+              >${p.publish ? 'Откройте IP этого сервера на порту ' + p.publish : 'Нет внешнего адреса. Опубликуйте порт или подключите домен.'}</small
+            >`
     }
     ${p.publish ? html`<small>${p.runtime.running ? 'HTTP без шифрования · порт ' + p.publish + ' открыт на всех сетевых интерфейсах.' : 'Порт ' + p.publish + ' откроется при запуске.'}</small>` : ''}
     <div class="actions">

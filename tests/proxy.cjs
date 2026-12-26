@@ -53,6 +53,29 @@ async function run() {
     await page.route(origin + '/api/v1/nodes/*/*', async (r) => {
       const req = r.request(),
         [node, op] = new URL(req.url()).pathname.split('/').slice(-2);
+      if (op === 'projects' && engine === 'traefik' && node === 'local') {
+        return r.fulfill({
+          json: [
+            {
+              id: 'site:prod',
+              project: 'site',
+              instance: 'prod',
+              port: 8080,
+              domains: [],
+              runtime: { running: true },
+            },
+            {
+              id: 'vpn:prod',
+              project: 'vpn',
+              instance: 'prod',
+              template: '3x-ui',
+              port: 2053,
+              domains: [],
+              runtime: { running: true, tcp_targets: { 9443: '172.20.0.2:9443' } },
+            },
+          ],
+        });
+      }
       if (engine === 'none' && node === 'local') {
         const data = req.postDataJSON();
         if (op === 'projects') return r.fulfill({ json: directApp ? [directApp] : [] });
@@ -317,6 +340,12 @@ async function run() {
     const f = by('[data-form=save-route]');
     const field = (k) => f.locator('[name="' + k + '"]');
     assert.equal(await field('target').locator('option[value="docker:cache"]').count(), 0);
+    await field('target').selectOption('vpn:prod');
+    assert.equal(await field('port').inputValue(), '9443');
+    assert.doesNotMatch(
+      await field('target').locator('option[value="vpn:prod"]').innerText(),
+      /2053/,
+    );
     await field('target').selectOption('site:prod');
     assert.equal(await field('port').inputValue(), '8080');
     await field('saved_domain').selectOption('example.test');

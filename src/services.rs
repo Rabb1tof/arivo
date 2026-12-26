@@ -259,6 +259,9 @@ impl Node {
                 continue;
             };
             if *runtime != item.runtime {
+                let Ok(_sync) = self.background_sync.try_lock() else {
+                    return Ok(false);
+                };
                 let Ok(_slot) = self.jobs.try_acquire() else {
                     return Ok(false);
                 };
@@ -375,7 +378,7 @@ impl Node {
                 Operation::Update => "Обновление образа",
                 _ => anyhow::bail!("Разрешения меняются в настройках сервиса"),
             };
-            let _slot = self.jobs.try_acquire().map_err(|_| self.tasks.busy())?;
+            let _slot = self.write_slot().await?;
             let method = if service.kind == "docker" {
                 crate::deploy::Method::Docker
             } else {

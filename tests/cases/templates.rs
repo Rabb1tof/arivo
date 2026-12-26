@@ -1,0 +1,282 @@
+use super::*;
+use crate::{
+    compose,
+    deploy::{Deployment, Runtime},
+};
+
+fn example(id: &str) -> Result<Config> {
+    let entry = get(id)?;
+    let mut cfg: Config = serde_json::from_value(json!({
+        "method":"compose","project":"demo","instance":"prod","service":"app",
+        "source":format!("templates/{id}/compose.yaml"),"template":id,
+        "port":entry.port,"ports":entry.ports,
+        "domains": if entry.domain { vec!["app.example.org"] } else { vec![] }
+    }))?;
+    if id == "plainstats" {
+        cfg.repo = PLAINSTATS_REPO.into();
+        cfg.branch = format!("v{}", entry.version);
+    }
+    if id == "adminer" {
+        cfg.bind = 18081;
+    }
+    for key in entry.secrets {
+        cfg.env.insert(
+            key.clone(),
+            "c".repeat(if key == "TG_SECRET" { 32 } else { 64 }),
+        );
+    }
+    for (key, value) in entry.fields {
+        cfg.env.insert(
+            key,
+            if value.is_empty() {
+                "edge.example.org".into()
+            } else {
+                value
+            },
+        );
+    }
+    Ok(cfg)
+}
+
+#[test]
+fn catalog_matches_the_twenty_two_installable_recipes() -> Result<()> {
+    let listing = list()?;
+    let records = listing.as_array().unwrap();
+    assert_eq!(records.len(), 22);
+    let mut ids = std::collections::BTreeSet::new();
+    for record in records {
+        let id = record["id"].as_str().unwrap();
+        assert!(ids.insert(id));
+        let cfg = example(id)?;
+        cfg.validate()?;
+        let source = source(id)?;
+        let preview = compose::preview(source, &cfg)?;
+        assert_eq!(preview["service"], "app", "{id}");
+        assert_eq!(preview["missing"], json!([]), "{id}");
+        let plan = compose::plan(source, &cfg, "test")?;
+        assert!(plan.missing.is_empty(), "{id}");
+        assert_eq!(plan.builds.is_empty(), id != "plainstats");
+        for (name, service) in plan.model["services"].as_object().unwrap() {
+            if name != "app" {
+                assert!(service.get("ports").is_none());
+            }
+            assert!(service.get("privileged").is_none());
+            assert!(service.get("network_mode").is_none());
+            assert!(!service["image"].as_str().unwrap().ends_with(":latest"));
+            assert_eq!(
+                service.get("cap_add").is_some(),
+                matches!(id, "wg-easy" | "amneziawg")
+            );
+        }
+        let public = Deployment {
+            config: cfg,
+            runtime: Runtime::default(),
+        }
+        .exposed();
+        for response in [&preview, &public, record] {
+            assert!(!response.to_string().contains(&"c".repeat(32)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn apps_wait_for_postgres_tcp_not_the_temporary_first_boot_socket() -> Result<()> {
+    for (id, db) in [("immich", "database"), ("n8n", "db"), ("umami", "db")] {
+        let services = &compose::plan(source(id)?, &example(id)?, "preview")?.model["services"];
+        assert_eq!(
+            services["app"]["depends_on"][db]["condition"],
+            "service_healthy"
+        );
+        let probe = services[db]["healthcheck"]["test"].as_array().unwrap();
+        assert_eq!(&probe[1..4], ["pg_isready", "-h", "127.0.0.1"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn template_identity_cannot_grant_privileges_to_foreign_compose() -> Result<()> {
+    let mut cfg = example("wg-easy")?;
+    let untrusted = b"services:\n  app:\n    image: other:test";
+    assert!(compose::plan(untrusted, &cfg, "preview").is_err());
+    cfg.repo = "https://example.org/a".into();
+    cfg.branch = "main".into();
+    assert!(cfg.validate().is_err());
+    cfg = example("wg-easy")?;
+    cfg.env.insert("LD_PRELOAD".into(), "/untrusted".into());
+    assert!(compose::plan(source("wg-easy")?, &cfg, "preview").is_err());
+    cfg.template.clear();
+    let plain = compose::plan(source("wg-easy")?, &cfg, "preview")?;
+    assert!(plain.model["services"]["app"].get("cap_add").is_none());
+    assert!(plain.model["services"]["app"].get("devices").is_none());
+    assert!(get("../untrusted").is_err());
+    Ok(())
+}
+
+#[test]
+fn mismatched_tunnel_ports_and_unsafe_domains_are_rejected() -> Result<()> {
+    let mut cfg = example("outline")?;
+    cfg.ports[0].host += 1;
+    assert!(cfg.validate().is_err());
+    let mut cfg = example("vaultwarden")?;
+    cfg.domains.clear();
+    assert!(cfg.validate().is_err());
+    let mut cfg = example("postgres")?;
+    cfg.ports[0].public = true;
+    assert!(cfg.validate().is_err());
+    let mut cfg = example("telemt")?;
+    cfg.env.insert("TG_SECRET".into(), "not hex".into());
+    assert!(compose::preview(source("telemt")?, &cfg).is_err());
+    Ok(())
+}
+
+#[test]
+fn outline_api_identity_is_persistent_and_private() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut item = Deployment {
+        config: example("outline")?,
+        runtime: Runtime::default(),
+    };
+    let mut fingerprints = std::collections::BTreeSet::new();
+    for version in ["first", "second"] {
+        item.runtime.release = version.into();
+        let control = control_dir(dir.path(), &item);
+        std::fs::create_dir_all(&control)?;
+        outline_identity(dir.path(), &mut item)?;
+        let cert = std::fs::read(control.join("outline.crt"))?;
+        let (_, pem) = x509_parser::pem::parse_x509_pem(&cert).unwrap();
+        assert_eq!(
+            item.runtime.outline_fingerprint,
+            digest(&pem.contents).to_uppercase()
+        );
+        fingerprints.insert(item.runtime.outline_fingerprint.clone());
+        assert!(!item.exposed().to_string().contains("PRIVATE KEY"));
+    }
+    assert_eq!(fingerprints.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn telegram_provisioning_encodes_only_explicit_owner_input() -> Result<()> {
+    let mut data = json!({"host":"edge.example.org","port":18443,"secret":"d".repeat(32)});
+    let answer = telegram_link(&data)?;
+    assert_eq!(
+        answer["link"],
+        format!(
+            "tg://proxy?server=edge.example.org&port=18443&secret=dd{}",
+            "d".repeat(32)
+        )
+    );
+    assert!(
+        STANDARD
+            .decode(answer["qr"].as_str().unwrap())?
+            .starts_with(b"<?xml")
+    );
+    for host in ["bad&port=1", "example.org/path", "https://example.org"] {
+        data["host"] = json!(host);
+        assert!(telegram_link(&data).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn placement_preview_pins_plainstats_without_losing_the_recipe_hash() -> Result<()> {
+    let cfg = example("plainstats")?;
+    let preview = crate::runtime::preview(&cfg, true).await?;
+    assert_eq!(preview["revision"], PLAINSTATS_COMMIT);
+    assert_eq!(preview["hash"], digest(source("plainstats")?));
+    assert_eq!(preview["service"], "app");
+    assert!(
+        crate::runtime::preview(&cfg, false)
+            .await?
+            .get("revision")
+            .is_none()
+    );
+    assert!(
+        crate::runtime::preview(&example("n8n")?, true)
+            .await?
+            .get("revision")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_uses_embedded_bytes_and_keeps_database_secrets_out_of_the_response() -> Result<()>
+{
+    let cfg = example("n8n")?;
+    let preview = crate::runtime::preview(&cfg, false).await?;
+    assert_eq!(preview["hash"], digest(source("n8n")?));
+    assert_eq!(preview["services"], json!(["app", "db", "runner"]));
+    assert_eq!(preview["missing"], json!([]));
+    assert!(cfg.env_text().contains("ARIVO_DOMAIN=\"app.example.org\""));
+    let plan = compose::plan(source("n8n")?, &cfg, "preview")?;
+    assert!(
+        plan.model["services"]["runner"]["environment"]
+            .get("DB_PASSWORD")
+            .is_none()
+    );
+    assert!(
+        plan.model["services"]["db"]["environment"]
+            .get("N8N_ENCRYPTION_KEY")
+            .is_none()
+    );
+    assert!(!preview.to_string().contains(&cfg.env["DB_PASSWORD"]));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker Compose CLI, never starts containers"]
+fn docker_compose_validates_each_rendered_template() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = std::env::var_os("ARIVO_TEMPLATE_TEST_OUTPUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| tmp.path().into());
+    std::fs::create_dir_all(&root)?;
+    write_atomic(
+        &root.join("catalog.json"),
+        serde_json::to_vec(&list()?)?,
+        0o600,
+    )?;
+    for &(id, bytes) in RECIPES {
+        let mut item = Deployment {
+            config: example(id)?,
+            runtime: Runtime {
+                release: id.into(),
+                ..Default::default()
+            },
+        };
+        let dir = control_dir(&root, &item);
+        std::fs::create_dir_all(&dir)?;
+        let plan = compose::plan(bytes, &item.config, "sample")?;
+        if id == "outline" {
+            outline_identity(&root, &mut item)?;
+        }
+        write_atomic(&dir.join("env"), item.config.env_text(), 0o600)?;
+        write_atomic(
+            &dir.join("compose.json"),
+            serde_json::to_vec(&plan.model)?,
+            0o600,
+        )?;
+        let result = std::process::Command::new("docker")
+            .current_dir(&dir)
+            .args([
+                "compose",
+                "--project-name",
+                "arivo-test",
+                "-f",
+                "compose.json",
+                "--env-file",
+                "env",
+                "config",
+                "-q",
+            ])
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(())
+}

@@ -1,0 +1,39 @@
+x-arivo:
+  name: "Outline Server"
+  category: "VPN и прокси"
+  about: "Сервер Shadowsocks для клиентов Outline. Ключи через Outline Manager."
+  docs: "https://github.com/OutlineFoundation/outline-server"
+  version: "1.13.0"
+  cpu: 1
+  memory: 512
+  disk: 2
+  port: 0
+  amd64: true
+  fields: {"PUBLIC_HOST":""}
+  secrets: ["SB_API_PREFIX"]
+  ports: [{"host":18388,"target":18388,"protocol":"tcp","public":false},{"host":18388,"target":18388,"protocol":"udp","public":false},{"host":19091,"target":9091,"protocol":"tcp","public":false}]
+  notice: "Для ключей нужен один номер TCP и UDP. API управления доступен локально через SSH. Сохраните SB_API_PREFIX для Outline Manager. Порт ключей и имя сервера сохраняются в томе."
+
+services:
+  app:
+    image: quay.io/outline/shadowbox:v1.13.0
+    restart: unless-stopped
+    environment:
+      SB_PUBLIC_IP: ${PUBLIC_HOST:?}
+      SB_STATE_DIR: /state
+      SB_API_PORT: "9091"
+      SB_API_PREFIX: ${SB_API_PREFIX:?}
+      SB_CERTIFICATE_FILE: /run/outline.crt
+      SB_PRIVATE_KEY_FILE: /run/outline.key
+      CLIENT_PORT: ${ARIVO_CLIENT_PORT:?}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        if [ ! -s /state/shadowbox_server_config.json ]; then
+          node -e 'const e = process.env; require("fs").writeFileSync("/state/shadowbox_server_config.json", JSON.stringify({hostname:e.SB_PUBLIC_IP,portForNewAccessKeys:Number(e.CLIENT_PORT)}))'
+        fi
+        exec /cmd.sh
+    volumes: [state:/state]
+volumes:
+  state: {}

@@ -34,6 +34,64 @@ async fn respond(mut client: tokio::net::UnixStream, data: Value) -> Result<()> 
     client.write_all(&bytes).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn domain_change_waits_for_background_recovery_but_not_for_another_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let socket = dir.path().join("broker.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let node = Node::new(db, dir.path().to_owned(), Some(socket));
+    let mut item = deployment()?;
+    item.config.port = 8080;
+    let id = item.config.id();
+    let read = node.deployments();
+    tokio::pin!(read);
+    let request = json!({"id":id, "domains":["new.example.org"]});
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (index, task) = tokio::select! {
+            _ = &mut read => panic!("read skipped pending recovery"),
+            incoming = packet(&listener) => incoming?,
+        };
+        assert!(matches!(task, Task::DeploymentIndex));
+        let write = node.project_call("bind-domains", request.clone());
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            result = &mut write => panic!("write rejected during recovery: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        respond(index, json!({(id.clone()):item.fingerprint()?})).await?;
+        let (client, task) = tokio::select! {
+            _ = &mut read => panic!("recovery skipped manifest"),
+            incoming = packet(&listener) => incoming?,
+        };
+        assert!(matches!(task, Task::ReadDeployment { .. }));
+        respond(client, json!(item)).await?;
+        assert_eq!(read.await?.len(), 1);
+        let (client, task) = tokio::select! {
+            result = &mut write => panic!("no bind request: {result:?}"),
+            incoming = packet(&listener) => incoming?,
+        };
+        let Task::Bind { domains, .. } = task else {
+            panic!("expected bind")
+        };
+        assert_eq!(domains, ["new.example.org"]);
+        let error = node
+            .project_call("bind-domains", request)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("настройка доступа"));
+        item.config.domains = domains;
+        respond(client, json!(item)).await?;
+        assert_eq!(write.await?["domains"], json!(["new.example.org"]));
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn after_broker_commit_failed_sqlite_write_must_be_reconciled() -> Result<()> {
     let dir = tempfile::tempdir()?;

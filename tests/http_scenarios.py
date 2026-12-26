@@ -91,9 +91,33 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(len(unique), 10)
 
     def test_private_paths_never_become_web_assets(self):
-        for path in ["/arivo.sqlite", "/.git/config", "/Cargo.toml", "/not-found.js"]:
+        for path in ["/arivo.sqlite", "/.git/config", "/Cargo.toml", "/not-found.js",
+                     "/templates/outline/compose.yaml", "/templates/telemt/telemt.toml"]:
             with self.subTest(path=path), raw(self.panel, path) as r:
                 self.assertEqual(r.status, 404)
+
+    def test_application_templates_and_ephemeral_telegram_links(self):
+        for action in ["templates", "template-telegram"]:
+            with raw(self.panel, "/api/v1/nodes/local/" + action, b"{}", session=False) as r:
+                self.assertEqual(r.status, 401)
+        catalog = self.panel.node("templates")
+        self.assertEqual(len(catalog), 22)
+        by_id = {row["id"]: row for row in catalog}
+        self.assertEqual(len(by_id), 22)
+        self.assertIn("TG_SECRET", by_id["telemt"]["secrets"])
+        self.assertEqual([p["protocol"] for p in by_id["outline"]["ports"]], ["tcp","udp","tcp"])
+        self.assertTrue(all(not p["public"] for row in catalog for p in row["ports"]))
+        self.assertNotIn("services", by_id["amneziawg"])
+        # A second call with new input must not reuse an operation result or store the link.
+        data = operation(host="edge.example.org", port=9443, secret="a"*32)
+        for c in ["a", "b"]:
+            data["secret"] = c*32
+            result = self.panel.node("template-telegram", data)
+            self.assertTrue(result["link"].endswith("&secret=dd" + c*32))
+            self.assertTrue(result["qr"])
+        self.panel.node("template-telegram", {"id":"existing:prod"}, expected=400)
+        self.panel.node("template-telegram", data | {"host":"edge.org/?token=x"}, expected=400)
+        self.assertEqual(self.panel.node("projects"), [])
 
     def test_session_and_same_origin_required(self):
         for headers in [{"Origin": "https://different.invalid"}, {"Sec-Fetch-Site": "cross-site"},

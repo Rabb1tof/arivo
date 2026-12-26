@@ -1,3 +1,4 @@
+import { bindingLabel } from './container-ports.js';
 import {
   $,
   html,
@@ -165,7 +166,7 @@ export async function projects(signal) {
     </section>`;
   });
   return {
-    view: html`${heading('Запущено ' + items.filter((i) => i.runtime.running).length + ' из ' + items.length, primary('go', 'Развернуть', 'plus', 'deploy'))}
+    view: html`${heading('Запущено ' + items.filter((i) => i.runtime.running).length + ' из ' + items.length, html`<div class="actions">${button('go', 'Шаблоны', { id: 'templates', symbol: 'overview' })}${primary('go', 'Развернуть', 'plus', 'deploy')}</div>`)}
       <div class="col">
         ${newDeployments(items)}${items.length || pending().length ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
       </div>`,
@@ -244,7 +245,7 @@ function control(p) {
     run = p.runtime.running;
   return html`<div class="actions">
     ${p.repo || p.method !== 'systemd' ? primary('check-project', 'Проверить обновления', 'rotate', id) : ''}
-    ${p.repo ? button('update-git', 'Обновить из Git', { symbol: 'cloud', id }) : button('redeploy', 'Обновить', { id, symbol: 'cloud', kind: p.method === 'systemd' ? 'primary' : '' })}
+    ${p.repo && !p.template ? button('update-git', 'Обновить из Git', { symbol: 'cloud', id }) : button('redeploy', 'Обновить', { id, symbol: 'cloud', kind: p.method === 'systemd' ? 'primary' : '' })}
     ${run ? button('restart', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     ${button(run ? 'stop' : 'start', run ? 'Остановить' : 'Запустить', { id, symbol: run ? 'pause' : 'play', kind: run ? 'danger' : '' })}
     ${p.runtime.previous ? button('rollback', 'Откатить релиз', { id, symbol: 'events' }) : ''}
@@ -286,10 +287,11 @@ export async function project(signal) {
           html`${facts([
             ['Инстанс', p.instance],
             ['Версия', p.version],
-            ['Источник', p.repo || p.source],
+            ['Источник', p.template ? 'Шаблон · ' + p.template : p.repo || p.source],
             ['Ветка', p.branch || '—'],
             ['Обновление', stamp(p.runtime.changed)],
             [p.method === 'systemd' ? 'Порт приложения' : 'Порт контейнера', p.port || 'Не задан'],
+            ...(p.ports || []).map((port) => ['Прямой порт', bindingLabel(port)]),
             ...(p.paths || []).map((r) => [r.prefix, r.service + ':' + r.port]),
 
             [
@@ -301,7 +303,7 @@ export async function project(signal) {
             [
               'Переменные',
               html`<div class="instance-vars">
-                ${p.variables.length ? html`<span>${p.variables.join(', ')}</span>` : ''}${button('edit-variables', p.variables.length ? 'Изменить' : 'Добавить', { id: p.id })}
+                ${p.variables.length ? html`<span>${p.variables.join(', ')}</span>` : p.template ? 'Нет параметров' : ''}${!p.template || p.variables.length ? button('edit-variables', p.variables.length ? 'Изменить' : 'Добавить', { id: p.id }) : ''}
               </div>`,
             ],
           ])}${control(p)}
@@ -311,7 +313,7 @@ export async function project(signal) {
         <div class="col">
           ${card('Доступ к приложению', publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !unavailable(state.nodes.find((n) => n.id === state.node))))}
           ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
-          ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}</div>`)}
+          ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>
       </div>`,

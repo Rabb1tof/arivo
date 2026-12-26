@@ -1,0 +1,50 @@
+x-arivo:
+  name: "Nextcloud"
+  category: "Сайты и файлы"
+  about: "Облачный диск с веб-интерфейсом, клиентами и MariaDB."
+  docs: "https://github.com/nextcloud/docker"
+  version: "35.0.4"
+  cpu: 2
+  memory: 2048
+  disk: 10
+  port: 80
+  domain: true
+  secrets: ["DB_PASSWORD","DB_ROOT_PASSWORD","NEXTCLOUD_ADMIN_PASSWORD"]
+  notice: "Войдите как admin. Сохраняйте копии базы и всех файлов Nextcloud."
+
+services:
+  app:
+    image: nextcloud:35.0.4-apache
+    restart: unless-stopped
+    expose: ["80"]
+    environment:
+      MYSQL_HOST: db
+      MYSQL_DATABASE: app
+      MYSQL_USER: app
+      MYSQL_PASSWORD: ${DB_PASSWORD:?}
+      NEXTCLOUD_ADMIN_USER: admin
+      NEXTCLOUD_ADMIN_PASSWORD: ${NEXTCLOUD_ADMIN_PASSWORD:?}
+      NEXTCLOUD_TRUSTED_DOMAINS: ${ARIVO_DOMAIN:?}
+      OVERWRITEHOST: ${ARIVO_DOMAIN:?}
+      OVERWRITEPROTOCOL: https
+      OVERWRITECLIURL: https://${ARIVO_DOMAIN:?}
+    volumes: [files:/var/www/html]
+    depends_on:
+      db: {condition: service_healthy}
+  db:
+    image: mariadb:11.8.10
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: app
+      MARIADB_USER: app
+      MARIADB_PASSWORD: ${DB_PASSWORD:?}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+    volumes: [database:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+volumes:
+  files: {}
+  database: {}

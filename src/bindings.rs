@@ -213,7 +213,19 @@ async fn resolve(
         &current
     };
     ensure!(
-        item.runtime.running && item.config.port == port,
+        item.runtime.running && item.config.template != "adminer",
+        "Инстанс остановлен или доступен только локально"
+    );
+    if let Some(target) = item.runtime.tcp_targets.get(&port) {
+        let endpoint = routes::upstream(target)?;
+        ensure!(
+            endpoint.port() == port && !endpoint.ip().is_loopback(),
+            "Изменился TCP-порт контейнера"
+        );
+        return Ok(endpoint);
+    }
+    ensure!(
+        item.config.port == port && item.config.template != "3x-ui",
         "Проверьте запуск и внутренний порт выбранного инстанса"
     );
     let endpoint = routes::upstream(
@@ -523,6 +535,26 @@ mod tests {
                 .is_err()
         );
         it.runtime.running = true;
+        it.runtime
+            .tcp_targets
+            .insert(9443, "172.19.0.3:9443".into());
+        assert_eq!(
+            resolve(dir.path(), "app:prod", 9443, Some(&it))
+                .await?
+                .to_string(),
+            "172.19.0.3:9443"
+        );
+        assert!(
+            resolve(dir.path(), "app:prod", 9444, Some(&it))
+                .await
+                .is_err()
+        );
+        it.runtime.tcp_targets.insert(9443, "127.0.0.1:9443".into());
+        assert!(
+            resolve(dir.path(), "app:prod", 9443, Some(&it))
+                .await
+                .is_err()
+        );
         assert_eq!(
             resolve(dir.path(), "app:prod", 80, Some(&it))
                 .await?

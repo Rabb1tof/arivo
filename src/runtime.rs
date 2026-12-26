@@ -125,6 +125,7 @@ pub(crate) fn deployment_index(
 /// has not yet synced its copy of the deployment. Never return credentials.
 pub(crate) struct Reservation {
     pub owner: String,
+    pub ports: Vec<crate::deploy::ContainerPort>,
     pub host: u16,
     pub published: u16,
     pub running: bool,
@@ -143,6 +144,8 @@ pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
         port: u16,
         #[serde(default)]
         bind: u16,
+        #[serde(default)]
+        ports: Vec<crate::deploy::ContainerPort>,
         #[serde(default)]
         publish: u16,
         #[serde(default)]
@@ -178,6 +181,7 @@ pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
                 );
                 list.push(Reservation {
                     owner,
+                    ports: cfg.ports,
                     method: cfg.method,
                     host: cfg.method.host_port(cfg.port, cfg.bind, cfg.direct),
                     published: cfg.publish,
@@ -492,13 +496,30 @@ pub fn compose_path(item: &Deployment) -> Result<PathBuf> {
     };
     inside(&base, &item.config.source)
 }
+pub fn compose_source(item: &Deployment) -> Result<Vec<u8>> {
+    if item.config.template.is_empty() {
+        read_limited(&compose_path(item)?, 256 * 1024)
+    } else {
+        Ok(crate::templates::source(&item.config.template)?.to_vec())
+    }
+}
 pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
     cfg.validate()?;
-    if cfg.method != Method::Compose {
-        if placement && !cfg.repo.is_empty() {
-            return Ok(json!({"changes":[],"revision":git_head(&cfg.repo,&cfg.branch).await?}));
+    if !cfg.template.is_empty() {
+        crate::templates::check_host(cfg)?;
+        let mut result = crate::compose::preview(crate::templates::source(&cfg.template)?, cfg)?;
+        if placement && cfg.template == "plainstats" {
+            // This recipe uses a pinned tag, not a branch. Stage verifies its checkout.
+            result["revision"] = json!(crate::templates::PLAINSTATS_COMMIT);
         }
-        return Ok(json!({"changes":[]}));
+        return Ok(result);
+    }
+    if cfg.method != Method::Compose {
+        let mut result = json!({"changes":[], "bind":cfg.host_port(), "service":cfg.source});
+        if placement && !cfg.repo.is_empty() {
+            result["revision"] = json!(git_head(&cfg.repo, &cfg.branch).await?);
+        }
+        return Ok(result);
     }
     let d;
     let mut revision = None;
@@ -561,6 +582,12 @@ async fn stage(
     let c = &item.config;
     if !c.repo.is_empty() {
         item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id).await?;
+        if c.template == "plainstats" {
+            ensure!(
+                item.runtime.revision == crate::templates::PLAINSTATS_COMMIT,
+                "Тег Plainstats больше не указывает на проверенный коммит"
+            );
+        }
         if let Some(revision) = expected_revision.filter(|s| !s.is_empty()) {
             ensure!(
                 item.runtime.revision == revision,
@@ -950,6 +977,16 @@ pub async fn deploy(
 ) -> Result<Value> {
     let _lock = lock(root)?;
     configure_access(root, &mut cfg)?;
+    if !cfg.template.is_empty() {
+        crate::templates::check_host(&cfg)?;
+        let source = crate::templates::source(&cfg.template)?;
+        crate::templates::check_inputs(&cfg, source)?;
+        ensure!(
+            preview.is_some() || check.is_some(),
+            "Сначала проверьте параметры шаблона"
+        );
+        cfg.version = crate::templates::get(&cfg.template)?.version;
+    }
     let old = if state_dir(root, &cfg.id()).join("active.json").is_file() {
         Some(active(root, &cfg.id())?)
     } else {
@@ -960,7 +997,7 @@ pub async fn deploy(
     }
     if let Some(prev) = &old {
         ensure!(
-            prev.config.method == cfg.method,
+            prev.config.method == cfg.method && prev.config.template == cfg.template,
             "Нельзя сменить способ запуска существующего инстанса"
         )
     }
@@ -995,12 +1032,26 @@ pub async fn deploy(
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
 fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()> {
+    ensure!(
+        old.template == current.template,
+        "Шаблон предыдущей версии не совпадает"
+    );
     // Addresses belong to the instance. Never resurrect a detached domain
     // or silently discard current publications if an old build has no port.
     old.domains.clone_from(&current.domains);
     old.redirect_aliases = current.redirect_aliases;
     old.publish = current.publish;
     old.direct_public = current.direct_public;
+    old.ports.clone_from(&current.ports);
+    // A previous container image must not re-enable a revoked proxy secret.
+    // These recipes take their access settings exclusively from the env file.
+    if matches!(
+        current.template.as_str(),
+        "telemt" | "outline" | "gost" | "amneziawg" | "wg-easy" | "3x-ui"
+    ) {
+        old.env.clone_from(&current.env);
+        old.bind = current.bind;
+    }
     configure_access(root, old)
 }
 
@@ -1115,6 +1166,15 @@ pub async fn bind_addresses(
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
     let previous = item.clone();
+    if !item.config.template.is_empty()
+        && (crate::templates::get(&item.config.template)?.domain
+            || item.config.template == "wg-easy")
+    {
+        ensure!(
+            domains.first() == item.config.domains.first(),
+            "Для смены основного домена обновите инстанс через настройки запуска"
+        );
+    }
     item.config.domains = domains;
     item.config.redirect_aliases = redirect_aliases;
     item.config.publish = publish;

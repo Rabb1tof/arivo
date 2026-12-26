@@ -48,6 +48,16 @@ import {
   validatePort,
 } from './publication.js';
 import { variableFields, readVariables, removedKeys } from './variables.js';
+import { bindingLabel, containerPorts, readPorts } from './container-ports.js';
+import {
+  templateById,
+  templateDraft,
+  templateEnv,
+  templatePorts,
+  templateSetup,
+  connectionPreview,
+  telegramSetup,
+} from './templates.js';
 import {
   serviceInput,
   setProfile,
@@ -82,21 +92,24 @@ const numberField = (fieldName, label, value, min, max, step = 1) =>
 function model(f) {
   const data = Object.fromEntries(new FormData(f));
   const method = f.elements.method.value;
-  const repo = (data.repo || '').trim();
+  const recipe = f.recipe;
+  const repo = recipe?.repo || (data.repo || '').trim();
   const env = readVariables(f, data.env);
+  const ports = recipe ? templatePorts(f) : method === 'systemd' ? [] : readPorts(f);
   return {
     project: data.project.trim(),
     instance: data.instance.trim(),
     method,
     repo,
-    branch: repo ? data.branch.trim() : '',
+    branch: recipe?.branch || (repo ? data.branch.trim() : ''),
+    ...(recipe ? { template: recipe.id } : {}),
     directory: repo ? data.directory.trim() : '',
     source: data.source.trim(),
     version: data.version.trim(),
     service: method === 'compose' ? data.service.trim() : '',
     start: method !== 'compose' ? data.start : '',
     build: method === 'systemd' ? data.build : '',
-    env: method === 'compose' ? composeEnv(f, env) : env,
+    env: recipe ? templateEnv(f, env) : method === 'compose' ? composeEnv(f, env) : env,
     ...(!f.direct && method === 'compose' && data.paths.trim()
       ? { paths: readPaths(data.paths) }
       : {}),
@@ -104,6 +117,7 @@ function model(f) {
     publish: data.expose ? Number(data.publish) : 0,
     ...(f.direct && data.expose ? { direct_public: true } : {}),
     bind: method !== 'systemd' ? Number(data.bind) : 0,
+    ...(ports.length || f.hadPorts ? { ports } : {}),
     memory: Number(data.memory),
     cpu: Number(data.cpu),
     restart: data.restart,
@@ -119,6 +133,8 @@ function addressesOnly(f, config) {
   return (
     f.existing &&
     f.initial &&
+    (!(f.recipe?.domain || f.recipe?.id === 'wg-easy') ||
+      f.initial.domains[0] === config.domains[0]) &&
     !removedKeys(f).length &&
     settingsOnly(f.initial) === settingsOnly(config) &&
     (config.publish !== f.initial.publish ||
@@ -163,6 +179,8 @@ function sync(f) {
   );
   for (const node of f.querySelectorAll('[data-methods]'))
     node.hidden = !node.dataset.methods.split(' ').includes(method);
+  for (const input of f.querySelectorAll('#container-ports input, #container-ports select'))
+    input.disabled = method === 'systemd';
   const title = f.elements.source.closest('label').querySelector('span');
   title.textContent =
     method === 'docker'
@@ -196,9 +214,20 @@ function sync(f) {
     '#domain-hint',
     '#compose-paths',
   ]) {
-    $(name).hidden = !!f.direct;
+    $(name).hidden =
+      !!f.direct ||
+      !!(f.recipe && (name === '#compose-paths' || !f.recipe.port || f.recipe.id === 'adminer'));
   }
-  $('#no-proxy-note').hidden = !f.direct;
+  $('#no-proxy-note').hidden = !f.direct || !!(f.recipe && !f.recipe.port);
+  if (f.recipe) {
+    domains.required = f.recipe.domain && !f.direct;
+    domains.placeholder = f.recipe.domain ? 'app.example.org' : 'Без домена';
+    expose.closest('label').hidden =
+      !f.recipe.port ||
+      f.recipe.domain ||
+      ['wg-easy', 'amneziawg', '3x-ui', 'adminer'].includes(f.recipe.id);
+    bind.closest('label').hidden = !f.recipe.port;
+  }
   const publishing = expose.checked;
   const native = f.direct && method === 'systemd';
   publish.readOnly = !!native;
@@ -214,7 +243,7 @@ function sync(f) {
   publish.required = publishing;
   port.required = publishing || (!f.direct && !!domains.value.trim());
   $('#launch-port').hidden =
-    !f.direct && f.dataset.mode === 'simple' && !port.required && !port.value;
+    !!f.recipe || (!f.direct && f.dataset.mode === 'simple' && !port.required && !port.value);
   const localPort = directPort(Number(port.value), method === 'systemd' ? 0 : Number(bind.value));
   if (publishing && (native || !publish.dataset.manual)) {
     publish.value = native
@@ -420,6 +449,12 @@ export async function editor(signal) {
   let p = items.find((i) => i.id === state.id);
   if ((edit || fork) && !p) throw Error('Базовый инстанс не найден');
   if (fork) p = items.find((v) => v.project === p.project && v.instance === 'prod') || p;
+  const templateId = edit || fork ? p?.template : state.id;
+  const recipe = templateId ? await templateById(templateId, signal) : null;
+  if (recipe && !edit) {
+    const defaults = templateDraft(recipe, items);
+    p = fork ? { ...defaults, project: p.project, id: p.id } : defaults;
+  }
   p = p || {
     method: 'docker',
     instance: 'prod',
@@ -430,14 +465,15 @@ export async function editor(signal) {
     domains: [],
   };
   const source = card(
-    edit ? 'Запуск инстанса' : 'Источник и запуск',
+    edit ? 'Запуск инстанса' : recipe ? 'Установка из шаблона' : 'Источник и запуск',
     html` <div class="col" id="project-source">
-      ${edit ? '' : destinations(nodes, state.node)}
+      ${edit ? '' : recipe ? html`<div class="spread wrap"><small>Сервер · ${nodes.find((n) => n.id === state.node)?.snapshot?.host?.name || state.node}</small>${button('go', 'Другой шаблон', { id: 'templates' })}</div>` : destinations(nodes, state.node)}
       ${field('project', 'Название проекта', p.project, { required: true, maxLength: 40, readonly: edit || fork, placeholder: 'my-api' })}
       <div ${edit || fork ? '' : 'data-pro'}>
         ${field('instance', 'Имя инстанса', fork ? 'test' : p.instance, { required: true, readonly: edit, maxLength: 40 })}
       </div>
-      <div class="col field-source">
+      ${recipe ? templateSetup(recipe, p, edit, gateway?.engine === 'none' && gateway.managed !== false) : ''}
+      <div class="col field-source" ${recipe ? 'hidden' : ''}>
         <span class="soft">Источник</span>
         ${segmented(
           'Источник приложения',
@@ -445,6 +481,7 @@ export async function editor(signal) {
           [
             ['ready', 'Образ или файл'],
             ['git', 'Из Git'],
+            ...(!edit && !fork ? [['templates', 'Из шаблона', 'overview']] : []),
           ],
           p.repo ? 'git' : 'ready',
         )}
@@ -464,12 +501,14 @@ export async function editor(signal) {
           <div id="detected" class="choose-options"></div>
         </div>
       </div>
-      <div class="col choose-options">
+      <div class="col choose-options" ${recipe ? 'hidden' : ''}>
         ${select('method', 'Способ запуска', Object.entries(methods), p.method, 'launch-method')}
         ${field('source', 'Источник', p.source, { hint: 'Укажите источник для запуска.' })}
       </div>
       <div data-methods="compose" class="col compose-settings">
-        <div id="compose-target" class="choose-options">${serviceInput(p.service)}</div>
+        <div id="compose-target" class="choose-options" ${recipe ? 'hidden' : ''}>
+          ${serviceInput(p.service)}
+        </div>
         <small class="choose-options" id="compose-port" hidden></small>
         <div id="compose-error" class="error" hidden></div>
         <div id="compose-domain-slot"></div>
@@ -503,7 +542,7 @@ export async function editor(signal) {
             </div>
           </div>
           <small id="direct-restart" hidden>Изменение прямого доступа перезапустит инстанс.</small>
-          <div data-pro data-methods="docker compose">
+          <div ${recipe ? '' : 'data-pro'} data-methods="docker compose">
             ${field('bind', 'Локальный порт сервера', fork ? '' : p.bind || '', { type: 'number', min: 1024, max: 65535, placeholder: 'По умолчанию', hint: 'Этот порт доступен через 127.0.0.1 на сервере. В режиме без прокси он заменяет автоматически выбранный. Если указать тот же порт для прямого доступа по IP, он будет доступен на всех интерфейсах.' })}
           </div>
         </div>
@@ -513,7 +552,7 @@ export async function editor(signal) {
         <div data-methods="systemd docker">
           ${field('start', 'Команда запуска', p.start, { placeholder: 'По умолчанию' })}
         </div>
-        ${field('version', 'Версия', fork ? '' : p.version, { placeholder: 'По коммиту или номеру релиза' })}
+        ${field('version', 'Версия', fork && !recipe ? '' : p.version, { readonly: !!recipe, placeholder: 'По коммиту или номеру релиза' })}
       </div>
       <div data-simple id="command-hint"></div>
       <div data-methods="compose">
@@ -541,17 +580,22 @@ export async function editor(signal) {
         'restart',
         'Перезапуск',
         [
+          ...(recipe ? [['', 'По шаблону']] : []),
           ['on-failure', 'При ошибке'],
           ['always', 'Всегда'],
           ['no', 'Вручную'],
         ],
         p.restart,
       )}
-      ${field('health', 'Путь проверки HTTP', p.health, { placeholder: '/health' })} `,
+      ${field('health', 'Путь проверки HTTP', p.health, { placeholder: '/health' })}
+      ${recipe ? '' : containerPorts(edit ? p.ports : [])} `,
     '',
     'Пустые лимиты отключают дополнительное ограничение. Для Compose лимит применяется к каждому сервису.',
   );
-  const variables = card('Переменные окружения', variableFields(edit ? p.variables : [], fork));
+  const variables = card(
+    'Переменные окружения',
+    variableFields(edit ? p.variables : [], fork, !!recipe),
+  );
   return {
     view: html`${edit || fork ? header(p, items, edit ? 'edit-project' : 'fork') : ''}
       <form
@@ -559,10 +603,12 @@ export async function editor(signal) {
         data-form="deploy"
         id="deploy-form"
         data-mode="${edit ? 'pro' : 'simple'}"
-        data-source="${p.repo ? 'git' : 'ready'}"
+        data-source="${recipe ? 'template' : p.repo ? 'git' : 'ready'}"
       >
         <div class="col">${source}</div>
-        <div data-pro class="col">${variables}${config}</div>
+        <div data-pro class="col">
+          ${recipe && (!edit || !p.variables.length) ? '' : variables}${config}
+        </div>
         <div class="col deploy-bottom">
           <small data-simple id="advanced-note"></small>
           <div id="save-status" role="status" hidden></div>
@@ -578,9 +624,11 @@ export async function editor(signal) {
     mount() {
       const f = $('#deploy-form');
       f.direct = gateway?.engine === 'none' && gateway.managed !== false;
-      f.elements.method.disabled = edit;
+      f.recipe = recipe;
+      f.elements.method.disabled = edit || !!recipe;
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
+      f.hadPorts = edit && !!p.ports?.length;
       syncDestinations(f);
       f.projectId = edit ? p.id : '';
       if (edit && p.publish) f.elements.publish.dataset.manual = 'true';
@@ -652,7 +700,7 @@ export async function editor(signal) {
             input.disabled = true;
         }
       }
-      if (edit && state.tab === 'variables') $('#variables').focus();
+      if (edit && state.tab === 'variables') $('#variables')?.focus();
     },
   };
 }
@@ -689,6 +737,7 @@ function setMode(f, value) {
 on('editor-mode', (id, b) => setMode(b.form, id));
 on('source-kind', (id, b) => {
   const f = b.form;
+  if (id === 'templates') return go('templates');
   if (f.dataset.source === id) return;
   f.dataset.source = id;
   suggestions.delete(f);
@@ -706,13 +755,16 @@ async function preview(f) {
   const payload = payloadFor(f, config);
   const [target] = selected(f);
   const result = await mutate('preview', payload, target);
+  if (f.recipe && result.hash !== f.recipe.hash)
+    throw Error('Шаблон изменился. Откройте каталог заново.');
+  const telegram = await telegramSetup(config);
   if (
     !f.isConnected ||
     target !== selected(f)[0] ||
     JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f)))
   )
     throw Error('Настройки изменились. Проверьте порты заново.');
-  if (result.compose) {
+  if (result.compose && !f.recipe) {
     f.serverIp = result.server_ip;
     const profile = { ...result.compose };
     const detected = suggestions.get(f)?.[config.source];
@@ -742,10 +794,14 @@ async function preview(f) {
   paint(
     '#map-preview',
     html`<div class="domainExample">
-      <b>Изменения при деплое</b>
-      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : html`<small>Исходный файл не публикует порты.</small>`}
+      <b>${f.recipe ? f.recipe.name + ' · ' + f.recipe.version : 'Изменения при деплое'}</b>
+      ${f.recipe ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''} ${telegram}
+      ${connectionPreview(resolved)}
+      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : !f.recipe && resolved.method === 'compose' ? html`<small>Исходный файл не публикует порты.</small>` : ''}
+      ${resolved.ports?.map((p) => html`<div><span>Напрямую</span><code>${bindingLabel(p)}</code></div>`)}
+      ${resolved.ports?.some((p) => p.public) ? html`<small class="warn">Доступ на всех IPv4 без прокси. Проверьте ограничения у провайдера и в Docker.</small>` : ''}
       <div>
-        <span>${result.service}${resolved.port ? ':' + resolved.port : ''}</span
+        <span>${result.service || resolved.source}${resolved.port ? ':' + resolved.port : ''}</span
         ><b
           >${resolved.direct_public ? 'IP сервера:' + resolved.publish : result.bind ? '127.0.0.1:' + result.bind : 'Внутренняя сеть Docker'}</b
         >
@@ -762,8 +818,14 @@ async function preview(f) {
   );
   $('#route-summary').hidden = true;
   f.dataset.preview = 'confirmed';
-  f.dataset.hash = result.hash;
-  return result.changes.length > 0 || resolved.domains.length > 0 || resolved.publish > 0;
+  if (result.hash) f.dataset.hash = result.hash;
+  return (
+    !!f.recipe ||
+    result.changes.length > 0 ||
+    resolved.domains.length > 0 ||
+    resolved.publish > 0 ||
+    !!resolved.ports?.length
+  );
 }
 on('preview', (_, b) => preview(b.form));
 onForm('deploy', async (data, f) => {
@@ -817,9 +879,9 @@ onForm('deploy', async (data, f) => {
       }
       return;
     }
-    if (f.elements.method.value === 'compose' && f.dataset.preview !== 'confirmed') {
-      note.textContent = 'Проверяем файл Compose. Запуск ещё не начался.';
-      submit.textContent = 'Проверяем Compose…';
+    if ((draft.method === 'compose' || draft.ports?.length) && f.dataset.preview !== 'confirmed') {
+      note.textContent = 'Проверяем настройки. Запуск ещё не начался.';
+      submit.textContent = 'Проверяем…';
       if ((await preview(f)) && targets.length === 1) {
         note.textContent =
           'Проверьте изменения и нажмите «Подтвердить запуск». Настройки ещё не сохранены.';
