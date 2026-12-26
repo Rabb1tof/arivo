@@ -901,9 +901,7 @@ async fn switch(
     }
     let apply = async {
         start(root, &mut item).await?;
-        crate::routes::update(root, &item).await?;
-        save(root, &item)?;
-        Ok::<(), anyhow::Error>(())
+        crate::routes::update(root, &item, || save(root, &item)).await
     }
     .await;
     if let Err(e) = apply {
@@ -913,8 +911,7 @@ async fn switch(
                 start(root, &mut old).await.context(
                     "Сбой нового релиза и восстановления прежней версии. Проверьте журнал",
                 )?;
-                crate::routes::update(root, &old).await?;
-                save(root, &old)?;
+                crate::routes::update(root, &old, || save(root, &old)).await?;
                 bail!("{e}. Предыдущий релиз восстановлен")
             }
             save(root, &old)?;
@@ -997,6 +994,16 @@ pub async fn deploy(
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
+fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()> {
+    // Addresses belong to the instance. Never resurrect a detached domain
+    // or silently discard current publications if an old build has no port.
+    old.domains.clone_from(&current.domains);
+    old.redirect_aliases = current.redirect_aliases;
+    old.publish = current.publish;
+    old.direct_public = current.direct_public;
+    configure_access(root, old)
+}
+
 pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
@@ -1024,10 +1031,14 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
             item.config.redirect_aliases = false;
             item.config.publish = 0;
             item.config.direct_public = false;
-            crate::routes::update(root, &item).await?;
-            let dir = state_dir(root, id);
-            write_atomic(&dir.join("removed"), id, 0o600)?;
-            fs::remove_file(dir.join("active.json"))?;
+            crate::routes::update(root, &item, || {
+                let dir = state_dir(root, id);
+                write_atomic(&dir.join("removed"), id, 0o600)?;
+                fs::remove_file(dir.join("active.json"))?;
+                fs::File::open(dir)?.sync_all()?;
+                Ok(())
+            })
+            .await?;
             if item.config.direct {
                 crate::routes::firewall::after_direct_change(root).await;
             }
@@ -1084,22 +1095,13 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
                 rollback.config.id() == id,
                 "Не совпадает идентификатор инстанса"
             );
-            // A rollback must not reopen an HTTP port the owner has since closed.
-            rollback.config.publish = if rollback.config.port == 0 {
-                0
-            } else {
-                item.config.publish
-            };
-            rollback.config.direct_public =
-                item.config.direct_public && rollback.config.publish != 0;
-            configure_access(root, &mut rollback.config)?;
+            rollback_access(root, &mut rollback.config, &item.config)?;
             rollback.runtime.previous = Some(item.runtime.release.clone());
             return Ok(json!(switch(root, rollback, Some(item)).await?));
         }
     }
     item.runtime.changed = now();
-    crate::routes::update(root, &item).await?;
-    save(root, &item)?;
+    crate::routes::update(root, &item, || save(root, &item)).await?;
     Ok(json!(item))
 }
 pub async fn bind_addresses(
@@ -1145,12 +1147,14 @@ pub async fn bind_addresses(
     {
         crate::containers::resolve_endpoints(&mut item).await?;
     }
-    crate::routes::update(root, &item).await?;
-    if let Err(error) = save(root, &item) {
-        crate::routes::update(root, &previous).await?;
-        save(root, &previous)?;
-        return Err(error);
-    }
+    crate::routes::update(root, &item, || {
+        if let Err(error) = save(root, &item) {
+            save(root, &previous)?;
+            return Err(error);
+        }
+        Ok(())
+    })
+    .await?;
     Ok(json!(item))
 }
 
