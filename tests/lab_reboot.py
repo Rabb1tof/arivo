@@ -136,7 +136,7 @@ if __name__ == "__main__":
     require_guest()
     if not __debug__ or os.environ.get("ARIVO_LAB_VM") != "yes" or socket.gethostname() != "arivo-lab-7":
         raise SystemExit("Use only on disposable guest arivo-lab-7")
-    assert root("arivo", "--version") == "arivo 0.3.1"
+    assert root("arivo", "--version") == "arivo 0.3.2"
     assert root("cat", "/etc/arivo/panel-mode") == "native"
     os.umask(0o077)
     os.environ["RUNNER_TEMP"] = str(STATE)

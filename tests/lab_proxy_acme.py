@@ -52,7 +52,7 @@ def preflight():
         assert not root("ip", family, "route", "show", "default"), "External route present"
     with socket.socket() as guest:
         guest.bind(("192.0.2.7", 0))
-    assert root("arivo", "--version") == "arivo 0.3.1"
+    assert root("arivo", "--version") == "arivo 0.3.2"
     assert root("cat", "/etc/arivo/panel-mode") == "native"
     assert root("cat", EXECUTOR + "/gateway") == "traefik"
     if TRANSFER_RENEW:
@@ -118,7 +118,7 @@ class Zone(socketserver.BaseRequestHandler):
 def fetch(port, path, trusted):
     conn = HTTPSConnection(LOOPBACK, port=port, context=trusted, timeout=3)
     try:
-        conn.request("GET", path,headers={"User-Agent":"Arivo-lab/0.3.1","Accept":"*/*"})
+        conn.request("GET", path,headers={"User-Agent":"Arivo-lab/0.3.2","Accept":"*/*"})
         response = conn.getresponse()
         if response.status != 200:
             raise AssertionError((path, response.status,response.read(200).decode(errors="replace")))
@@ -351,7 +351,7 @@ class IpClient:
     def request(self, url, method, data=None):
         assert url.startswith(f"https://{LOOPBACK}:{self.port}/")
         conn = HTTPSConnection(LOOPBACK, self.port, context=self.tls, timeout=5)
-        headers = {"User-Agent": "Arivo-lab/0.3.1", "Accept": "*/*"}
+        headers = {"User-Agent": "Arivo-lab/0.3.2", "Accept": "*/*"}
         if data is not None:
             headers["Content-Type"] = "application/jose+json"
         try:
