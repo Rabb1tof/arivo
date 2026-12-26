@@ -893,6 +893,8 @@ onForm('deploy', async (data, f) => {
       JSON.stringify(targets) === JSON.stringify(selected(f));
     await validatePort(f);
     if (!current()) return;
+    if (JSON.stringify(draft) !== JSON.stringify(model(f)))
+      throw Error('Настройки изменились. Проверьте запуск заново.');
     if (addressesOnly(f, draft)) {
       note.textContent = 'Сохраняем адреса без пересборки приложения…';
       submit.textContent = 'Сохраняем…';

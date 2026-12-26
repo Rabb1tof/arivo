@@ -196,6 +196,7 @@ export function syncConnections(f) {
 }
 
 function bind(f, c) {
+  f.submittedAccess = false;
   const r = refs.get(f);
   if (c.kind === 'git') {
     const v = f.elements.repo;

@@ -1071,6 +1071,16 @@ async function run() {
     await by('.also-deploy summary').click();
     assert.equal(await by('#deploy-form input[name=additional][value=watch]').isDisabled(), true);
     await by('#deploy-form [name=additional][value=edge]').check();
+    await by('#registry-grants summary').click();
+    await act('registry-connect', 'docker.io').click();
+    await field('login').fill('reader');
+    await field('secret').fill('one-time-test-only');
+    const issued = api.commands('source-access').length;
+    await submit();
+    await by('[data-form=grant-save]').waitFor({ state: 'detached' });
+    const grants = api.commands('source-access').slice(issued);
+    assert.equal(grants.length, 2);
+    assert.equal(grants[0].id, grants[1].id);
     await by('#deploy-form [type=submit]').filter({ hasText: 'Проверить серверы · 2' }).waitFor();
     await shot('group-editor');
     await submit('#deploy-form');
@@ -1080,6 +1090,15 @@ async function run() {
     await shot('group-review');
     await submit();
     await by('#placement-state [data-state=running]').first().waitFor();
+    const batch = api.commands('panel/placement-start').at(-1);
+    assert.equal(batch.config.connections.registries['docker.io'], 'once-' + grants[0].id);
+    assert(!JSON.stringify(batch).includes('one-time-test-only'));
+    assert(
+      !api
+        .commands('source-access')
+        .slice(issued)
+        .some((v) => v.action === 'revoke'),
+    );
     await hits(true);
     await page.reload();
     await by('[data-target=edge][data-state=failed]')

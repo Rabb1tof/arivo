@@ -139,16 +139,21 @@ export async function reviewPlacement(input, f) {
     'Подтвердите размещение',
     form('start-placement', data, 'Запустить · ' + targets.length, result.id),
   );
-  if (input.config) drafts.set($('#modal [data-form=start-placement]'), input.config);
+  if (input.config)
+    drafts.set($('#modal [data-form=start-placement]'), { config: input.config, sourceForm: f });
 }
 onForm('start-placement', async (_, f, id) => {
   const submit = f.querySelector('button[type=submit]');
   const original = submit.textContent;
   submit.disabled = true;
   submit.textContent = 'Отправляем задания…';
+  const draft = drafts.get(f);
+  // The selected executors now own the one-time grants. Navigating away from
+  // the editor must not invalidate an operation still waiting on another node.
+  if (draft) draft.sourceForm.submittedAccess = true;
   let plan;
   try {
-    plan = await panel('placement-start', { id, config: drafts.get(f) });
+    plan = await panel('placement-start', { id, config: draft?.config });
   } finally {
     submit.disabled = false;
     submit.textContent = original;
