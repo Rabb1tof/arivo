@@ -492,12 +492,16 @@ pub fn compose_path(item: &Deployment) -> Result<PathBuf> {
     };
     inside(&base, &item.config.source)
 }
-pub async fn preview(cfg: &Config) -> Result<Value> {
+pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
     cfg.validate()?;
     if cfg.method != Method::Compose {
+        if placement && !cfg.repo.is_empty() {
+            return Ok(json!({"changes":[],"revision":git_head(&cfg.repo,&cfg.branch).await?}));
+        }
         return Ok(json!({"changes":[]}));
     }
     let d;
+    let mut revision = None;
     let base = if cfg.repo.is_empty() {
         PathBuf::from(SOURCES)
     } else {
@@ -507,11 +511,15 @@ pub async fn preview(cfg: &Config) -> Result<Value> {
             .tempdir_in(APPS)?;
         let uid = user("arivo-reader").await?;
         std::os::unix::fs::chown(d.path(), Some(uid), None)?;
-        clone_git(&cfg.repo, &cfg.branch, d.path(), "arivo-reader").await?;
+        revision = Some(clone_git(&cfg.repo, &cfg.branch, d.path(), "arivo-reader").await?);
         inside(&d.path().join("repo"), &cfg.directory)?
     };
     let bytes = read_limited(&inside(&base, &cfg.source)?, 256 * 1024)?;
-    crate::compose::preview(&bytes, cfg)
+    let mut result = crate::compose::preview(&bytes, cfg)?;
+    if placement && let Some(commit) = revision {
+        result["revision"] = json!(commit);
+    }
+    Ok(result)
 }
 async fn stage(
     root: &Path,

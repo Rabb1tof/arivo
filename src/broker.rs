@@ -466,7 +466,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             } else {
                 crate::routes::check_addresses(root, &config)?;
             }
-            crate::runtime::preview(&config).await
+            crate::runtime::preview(&config, create).await
         }
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
         Task::Detect {

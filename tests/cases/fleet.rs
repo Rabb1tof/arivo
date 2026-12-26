@@ -74,7 +74,14 @@ impl Machine {
                     Task::Preview { config, create } => {
                         assert!(create);
                         assert!(!active.contains_key(&config.id()));
-                        json!({"changes":[{"service":"api"}],"hash":"a".repeat(64),"missing":[]})
+                        let revision = if config.repo.is_empty() {
+                            String::new()
+                        } else if fail_first {
+                            "b".repeat(40)
+                        } else {
+                            "a".repeat(40)
+                        };
+                        json!({"changes":[{"service":"api"}],"hash":"a".repeat(64),"missing":[],"revision":revision})
                     }
                     Task::Deploy {
                         config,
@@ -97,6 +104,7 @@ impl Machine {
                             config: *config,
                             runtime: crate::deploy::Runtime {
                                 release: uuid::Uuid::new_v4().simple().to_string(),
+                                revision: create.unwrap(),
                                 running: true,
                                 changed: now(),
                                 ..Default::default()

@@ -117,6 +117,54 @@ async fn fleet_deploy_preflights_every_grant_and_binds_the_confirmed_config() ->
 }
 
 #[tokio::test]
+async fn group_review_pins_one_git_revision_and_rejects_different_heads() -> Result<()> {
+    let mut config = draft();
+    config["repo"] = json!("https://example.test/team/site.git");
+    config["branch"] = json!("main");
+    for different in [true, false] {
+        let c = Cluster::new(false, different).await?;
+        let store = Placements::default();
+        let review = invoke(
+            &c,
+            &store,
+            "placement-review",
+            json!({
+                "mode":"deploy","targets":["local",c.first.id],"config":config
+            }),
+        )
+        .await;
+        if different {
+            assert!(
+                review
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Ветка Git изменилась")
+            );
+            assert!(c.hub.node.deployments().await?.is_empty());
+            continue;
+        }
+        let plan = review?;
+        assert_eq!(plan["revision"], "a".repeat(40));
+        invoke(
+            &c,
+            &store,
+            "placement-start",
+            json!({"id":plan["id"],"config":config}),
+        )
+        .await?;
+        let status = done(&c, &store, &plan["id"]).await?;
+        assert_eq!(status["state"], "done", "{status}");
+        for node in [&c.hub.node, &c.first.machine.node] {
+            assert_eq!(
+                node.deployment("site:prod").await?.runtime.revision,
+                "a".repeat(40)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn fleet_partial_failure_keeps_success_and_does_not_stop_any_source() -> Result<()> {
     let c = Cluster::new(false, true).await?;
     let store = Placements::default();

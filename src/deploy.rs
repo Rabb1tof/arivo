@@ -1029,9 +1029,13 @@ impl Node {
         }
     }
 
-    pub async fn push(&self, hook: &Hook, git_branch: &str, repo: &str) -> Result<Value> {
-        let _slot = self.jobs.try_acquire().context("Задание уже выполняется")?;
-        self.sync_instances_locked().await?;
+    async fn push_locked(
+        &self,
+        hook: &Hook,
+        git_branch: &str,
+        source: &str,
+        revision: &str,
+    ) -> Result<Value> {
         let r = &hook.rule;
         ensure!(branch(git_branch), "Неверное имя ветки");
         if r.mode == "off" || r.mode == "selected" && !r.branches.iter().any(|b| b == git_branch) {
@@ -1045,7 +1049,7 @@ impl Node {
             .clone()
             .filter(|d| {
                 !d.config.repo.is_empty()
-                    && d.config.repo.trim_end_matches(".git") == repo.trim_end_matches(".git")
+                    && digest(d.config.repo.trim_end_matches(".git")) == source
             })
             .collect::<Vec<_>>();
         ensure!(!sources.is_empty(), "Репозиторий не совпадает с проектом");
@@ -1061,6 +1065,7 @@ impl Node {
             }
             for d in matches {
                 if !d.runtime.running
+                    || d.runtime.revision == revision
                     || !(r.watch.contains(&d.config.instance)
                         || (r.mode != "existing" && d.config.automatic))
                 {
@@ -1070,7 +1075,8 @@ impl Node {
                 if !d.targets_running(&self.services.all.read().await) {
                     continue;
                 }
-                self.deploy_locked(d.update_config(), None, None, None, "git", None)
+                let check = crate::versions::git_check(d, revision);
+                self.deploy_locked(d.update_config(), None, Some(check), None, "git", None)
                     .await?;
                 updated += 1;
             }
@@ -1125,7 +1131,7 @@ impl Node {
                         .replace("{instance}", &config.instance),
                 );
             }
-            self.deploy_locked(config, None, None, None, "git", None)
+            self.deploy_locked(config, None, None, Some(revision.into()), "git", None)
                 .await?;
             updated = 1;
         }
@@ -1204,7 +1210,7 @@ pub fn verify_push(
         .context("Не ветка")?;
     let revision = text(&payload, "after")?;
     ensure!(
-        (40..=64).contains(&revision.len())
+        matches!(revision.len(), 40 | 64)
             && revision.bytes().all(|b| b.is_ascii_hexdigit())
             && !revision.bytes().all(|v| v == b'0')
             && branch(name),
@@ -1213,49 +1219,9 @@ pub fn verify_push(
     Ok((name.into(), repo.into(), revision.into()))
 }
 
-impl Node {
-    pub async fn webhook(
-        &self,
-        key: &str,
-        h: &axum::http::HeaderMap,
-        bytes: &[u8],
-    ) -> Result<Value> {
-        let hook = self
-            .db
-            .list::<Hook>("hook:")
-            .await?
-            .into_iter()
-            .find(|h| h.id == key)
-            .context("Неизвестный webhook")?;
-        let (git_branch, repo, revision) = verify_push(&hook, h, bytes)?;
-        let hash = digest(format!("{key}\n{repo}\n{git_branch}\n{revision}"));
-        let id = format!("push:{hash}");
-        let k = id.clone();
-        let claimed = self
-            .db
-            .run(move |c| {
-                Ok(c.execute(
-                    "INSERT OR IGNORE INTO operations(id,ts,fingerprint) VALUES(?,?,?)",
-                    rusqlite::params![k, now(), hash],
-                )? == 1)
-            })
-            .await?;
-        if !claimed {
-            return Ok(json!({"updated":0,"duplicate":true}));
-        }
-        let result = self.push(&hook, &git_branch, &repo).await;
-        if result.is_err() {
-            self.db
-                .run(move |c| {
-                    c.execute("DELETE FROM operations WHERE id=?", [id])?;
-                    Ok(())
-                })
-                .await?;
-            let _ = self.db.audit("error", "Автодеплой Git не завершён").await;
-        }
-        result
-    }
-}
+#[path = "git_queue.rs"]
+mod git_queue;
+
 #[cfg(test)]
 mod tests {
     use super::*;

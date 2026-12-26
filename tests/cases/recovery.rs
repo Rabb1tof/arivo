@@ -176,3 +176,96 @@ async fn refresh_replaces_a_stale_snapshot_and_honors_only_explicit_deletions() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn retry_after_cancelled_git_delivery_must_not_disappear() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = Store::open(&root.join("db"))?;
+    let socket = root.join("mock.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let n = Node::new(db.clone(), root.to_owned(), Some(socket));
+    let h = Hook {
+        project: "api".into(),
+        id: random_token(18),
+        key: random_token(32),
+        rule: Rule {
+            mode: "existing".into(),
+            watch: vec!["prod".into()],
+            ..Default::default()
+        },
+    };
+    db.save("hook:api", &h).await?;
+    let d = deployment()?;
+    db.save("instance:api:prod", &d).await?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-gitlab-event", "Push Hook".parse()?);
+    headers.insert("x-gitlab-token", h.key.parse()?);
+    let body = serde_json::to_vec(
+        &json!({"project":{"git_http_url":d.config.repo},"ref":"refs/heads/dev","after":"b".repeat(40)}),
+    )?;
+    let receive = async {
+        loop {
+            let (client, t) = packet(&listener).await?;
+            match t {
+                Task::DeploymentIndex => respond(client, json!({})).await?,
+                Task::SystemUnits => respond(client, json!([])).await?,
+                Task::Inventory => return Ok::<_, anyhow::Error>(client),
+                _ => panic!("no work should have started"),
+            }
+        }
+    };
+    let hold = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::select! {
+         r=n.webhook(&h.id,&headers,&body)=>panic!("unexpected response {r:?}"),
+         stream=receive=>stream
+        }
+    })
+    .await??;
+    assert!(n.tasks.list().is_empty());
+    let pending = n.webhook(&h.id, &headers, &body).await?;
+    assert_eq!(pending["queued"], true);
+    let inventory =
+        json!([{"name":"api","container":"a".repeat(64),"state":"running","image":"fixture"}]);
+    respond(hold, inventory.clone()).await?;
+    let finish = async {
+        let (client, task) = packet(&listener).await?;
+        let Task::Deploy { check, .. } = task else {
+            bail!("expected one deploy")
+        };
+        let revision = "b".repeat(40);
+        assert_eq!(check, Some(crate::versions::git_check(&d, &revision)));
+        let mut next = d.clone();
+        next.runtime.revision = revision.clone();
+        next.runtime.release = uuid::Uuid::new_v4().simple().to_string();
+        respond(client, json!(next)).await?;
+        loop {
+            let (client, t) = packet(&listener).await?;
+            match t {
+                Task::SystemUnits => respond(client, json!([])).await?,
+                Task::Inventory => {
+                    respond(client, inventory).await?;
+                    break;
+                }
+                _ => panic!("unexpected second job"),
+            }
+        }
+        let guard = n.jobs.acquire().await?;
+        assert_eq!(
+            n.db.load::<Deployment>("instance:api:prod")
+                .await?
+                .unwrap()
+                .runtime
+                .revision,
+            revision
+        );
+        drop(guard);
+        let done = n.webhook(&h.id, &headers, &body).await?;
+        assert_eq!(done["duplicate"], true);
+        assert_eq!(done["queued"], false);
+        assert_eq!(n.tasks.list().len(), 1);
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), finish).await??;
+    Ok(())
+}

@@ -41,6 +41,9 @@ impl Node {
     }
     pub async fn maintenance_loop(self) {
         loop {
+            if self.resume_pushes().await.is_err() {
+                eprintln!("Arivo: очередь автодеплоя временно недоступна");
+            }
             if self.sync_rollbacks().await.is_err() {
                 eprintln!("Arivo: отложена запись отката сети в аудит");
             }
