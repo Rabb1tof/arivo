@@ -35,6 +35,25 @@ def wait_until(check, timeout=70):
     raise AssertionError("Timed out waiting for " + check.__name__)
 
 
+def reject_invalid_mode_before_shutdown(binary):
+    """A broken installation marker must never interrupt the current panel."""
+    mode = "/etc/arivo/panel-mode"
+    assert root("cat", mode) == "native"
+    before = root("systemctl", "show", "-p", "MainPID", "--value", "arivo.service")
+    assert int(before) > 0
+    try:
+        root("truncate", "-s", "0", mode)
+        refused = subprocess.run(["sudo", "-n", INSTALLED, "rollback"],
+                                 capture_output=True, timeout=80)
+        assert refused.returncode and b"panel-mode" in refused.stderr
+        assert filecmp.cmp(binary, INSTALLED, shallow=False)
+        assert root("systemctl", "show", "-p", "MainPID", "--value", "arivo.service") == before
+    finally:
+        subprocess.run(["sudo", "-n", "tee", mode], input=b"native\n",
+                       stdout=subprocess.DEVNULL, check=True)
+    print("ok  invalid_install_mode_keeps_the_original_panel_running")
+
+
 def main():
     require_guest()
     assert not Path("/etc/arivo").exists() and not Path(INSTALLED).exists()
@@ -138,6 +157,7 @@ def main():
         extra_pid = root("systemctl", "show", "-p", "MainPID", "--value", extra_unit)
         assert int(extra_pid) > 0
         panel.send("panel/save-settings", {"zone": "changed.example.org"})
+        reject_invalid_mode_before_shutdown(current)
         root("arivo", "rollback")
         assert filecmp.cmp(previous, INSTALLED, shallow=False)
         assert json.loads(root("arivo", "update", "status"))["last"]["state"] == "rolled_back"

@@ -289,6 +289,9 @@ impl Fleet {
         ensure!(!*link.stop.borrow(), "Нет связи с узлом");
         Ok(link)
     }
+    pub(crate) async fn connected_version(&self, id: &str) -> Option<semver::Version> {
+        semver::Version::parse(&self.link(id).await.ok()?.version).ok()
+    }
     // The full configuration must never be routed to an API caller or
     // persisted as an operation result. Only the authenticated hub reads it.
     pub(crate) async fn transfer_source(

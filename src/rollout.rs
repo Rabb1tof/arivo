@@ -24,6 +24,8 @@ struct Step {
     request_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_queued: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_pending: bool,
     message: String,
 }
 impl Step {
@@ -31,11 +33,12 @@ impl Step {
         let last = &status["last"];
         let state = last["state"].as_str()?;
         if let Some(id) = self.request_id {
-            // A legacy agent acknowledges only after replacing its previous
-            // result with "queued". Never relax matching for a tagged result.
-            if last["request_id"] != json!(id)
-                && !(self.legacy_queued && last.get("request_id").is_none())
-            {
+            // Before the acknowledgement is saved, a legacy failure could
+            // belong to an older attempt. Only the exact installed target
+            // and an untagged success can establish completion in this gap.
+            let legacy = last.get("request_id").is_none()
+                && (self.legacy_queued || (self.legacy_pending && state == "done"));
+            if last["request_id"] != json!(id) && !legacy {
                 return None;
             }
         } else if state != "done" && last["time"].as_i64().unwrap_or(0) < self.since {
@@ -115,6 +118,7 @@ fn order(nodes: &[Value], ids: &[String], version: &str) -> Result<Plan> {
             since: 0,
             request_id: None,
             legacy_queued: false,
+            legacy_pending: false,
             message: String::new(),
         });
     }
@@ -211,6 +215,7 @@ impl Rollout {
             step.message.clear();
             step.request_id = None;
             step.legacy_queued = false;
+            step.legacy_pending = false;
             db.save("rollout", &plan).await?;
             self.wake.notify_one();
         }
@@ -242,6 +247,16 @@ impl Rollout {
                 target.state = "applying".into();
                 target.since = now();
                 target.request_id = Some(id);
+                let version = semver::Version::parse(&p.version)?;
+                target.legacy_pending = step.id != "local"
+                    && self
+                        .fleet
+                        .connected_version(&step.id)
+                        .await
+                        .is_some_and(|v| {
+                            v.cmp_precedence(&semver::Version::new(0, 3, 2)).is_lt()
+                                && v.cmp_precedence(&version).is_lt()
+                        });
                 db.save("rollout", &p).await?;
                 let response = self
                     .request(
@@ -251,6 +266,7 @@ impl Rollout {
                     )
                     .await;
                 let target = &mut p.steps[index];
+                target.legacy_pending = false;
                 match response {
                     Ok(ack) => {
                         target.legacy_queued =
@@ -297,6 +313,34 @@ impl Rollout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_legacy_dispatch_only_accepts_untagged_success_on_the_target() -> Result<()> {
+        let target = "0.3.2";
+        let id = Uuid::new_v4();
+        let mut state = json!({
+            "id": "edge", "name": "Old agent", "state":"applying",
+            "since":100, "message":"", "request_id":id, "legacy_pending":true
+        });
+        let step: Step = serde_json::from_value(state.clone())?;
+        let mut status = json!({"current":target,"last":{"time":30,"state":"done"}});
+        assert_eq!(step.outcome(&status, target).unwrap().0, "done");
+        for result in ["failed", "reverted", "rolled_back", "queued"] {
+            status["last"]["state"] = json!(result);
+            assert!(step.outcome(&status, target).is_none());
+        }
+        status["last"]["state"] = json!("done");
+        status["current"] = json!("0.3.1");
+        assert!(step.outcome(&status, target).is_none());
+        status["current"] = json!(target);
+        status["last"]["request_id"] = json!(Uuid::new_v4());
+        assert!(step.outcome(&status, target).is_none());
+        state["legacy_pending"] = json!(false);
+        let current: Step = serde_json::from_value(state)?;
+        status["last"] = json!({"state":"done"});
+        assert!(current.outcome(&status, target).is_none());
+        Ok(())
+    }
+
     #[test]
     fn results_belong_to_an_attempt_regardless_of_agent_clock() -> Result<()> {
         let legacy = json!({"id":"edge","name":"Edge","state":"applying","since":100,"message":""});

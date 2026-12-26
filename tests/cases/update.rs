@@ -38,6 +38,50 @@ fn service_must_be_inactive_with_no_main_or_control_process() {
 }
 
 #[tokio::test]
+async fn before_replacement_restart_original_service_on_probe_or_backup_failure() -> Result<()> {
+    use std::cell::Cell;
+    for (probe_ok, backup_ok, start_ok) in [
+        (false, true, true),
+        (false, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let saved = Cell::new(false);
+        let restarted = Cell::new(false);
+        let result = prepare_switch(
+            async {
+                ensure!(probe_ok, "stop probe failed");
+                Ok(())
+            },
+            || {
+                saved.set(true);
+                ensure!(backup_ok, "backup failed");
+                Ok(())
+            },
+            async {
+                restarted.set(true);
+                ensure!(start_ok, "restart failed");
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(saved.get(), probe_ok);
+        assert_eq!(restarted.get(), !probe_ok || !backup_ok);
+        assert_eq!(result.is_ok(), probe_ok && backup_ok);
+        if let Err(e) = result {
+            let message = e.to_string();
+            assert!(message.contains(if probe_ok {
+                "backup failed"
+            } else {
+                "stop probe failed"
+            }));
+            assert_eq!(message.contains("restart failed"), !start_ok);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn emergency_restore_preserves_a_copy_before_stop_and_never_writes_on_timeout() -> Result<()>
 {
     let dir = tempfile::tempdir()?;

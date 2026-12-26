@@ -315,7 +315,7 @@ fn stopped(properties: &str) -> bool {
         .iter()
         .all(|expected| properties.lines().any(|line| line == *expected))
 }
-async fn stop(svc: &str) -> Result<()> {
+async fn stop(svc: &str, docker: bool) -> Result<()> {
     control("stop", svc).await?;
     let state = output(
         program("/usr/bin/systemctl").args([
@@ -333,7 +333,7 @@ async fn stop(svc: &str) -> Result<()> {
         "Не подтверждена остановка {svc}"
     );
     // The Docker client belongs to the unit, but the container can outlive it.
-    if svc == "arivo.service" && crate::install::installed_mode()? == "docker" {
+    if docker {
         let containers = crate::versions::docker(
             &["ps", "--all", "--quiet", "--filter", "name=^/arivo-panel$"],
             10,
@@ -343,6 +343,22 @@ async fn stop(svc: &str) -> Result<()> {
             containers.is_empty(),
             "Контейнер arivo-panel ещё существует"
         );
+    }
+    Ok(())
+}
+// Before replacement there is nothing to restore. A failed post-stop probe
+// must not strand the original installation. Emergency recovery after a
+// replacement deliberately has a different rule and must fail closed.
+async fn prepare_switch(
+    stop: impl Future<Output = Result<()>>,
+    save: impl FnOnce() -> Result<()>,
+    start: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if let Err(error) = stop.await.and_then(|()| save()) {
+        if let Err(restart) = start.await {
+            bail!("Файлы не заменены. {error:#}. Не удалось запустить прежнюю службу: {restart:#}");
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -468,12 +484,9 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid) -> Result<Va
     };
     let saved = tmp.path().join("before");
     let svc = service()?;
+    let docker = svc == "arivo.service" && crate::install::installed_mode()? == "docker";
     report(root, id, "switching", "Переключение версии")?;
-    stop(svc).await?;
-    if let Err(e) = backup(&saved) {
-        control("start", svc).await?;
-        return Err(e);
-    }
+    prepare_switch(stop(svc, docker), || backup(&saved), control("start", svc)).await?;
     let switch = async {
         if let Some(bin) = new {
             copy_binary(&bin, Path::new(BIN))?
@@ -485,7 +498,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid) -> Result<Va
     }
     .await;
     if let Err(e) = switch {
-        recover(root, tmp, stop(svc), restore).await?;
+        recover(root, tmp, stop(svc, docker), restore).await?;
         control("start", svc).await?;
         healthy(svc).await?;
         report(
