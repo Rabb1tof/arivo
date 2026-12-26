@@ -92,7 +92,7 @@ export async function cleanup(signal) {
             type="button"
             class="protect"
             data-action="protection"
-            data-help="Тома, базы данных, резервные копии, файлы пользователя и образы даже остановленных контейнеров сохраняются. У каждого проекта остаются текущий и два предыдущих рабочих релиза."
+            data-help="Тома, базы данных, резервные копии и пользовательские теги сохраняются. Вместе со старой или незавершённой сборкой удаляются её собственные теги Arivo. Защищены активный, предыдущий и три последних релиза."
           >
             ${icon('lock', 16)} Что под защитой
           </button>
@@ -175,6 +175,7 @@ on('preview-clean', async (_, buttonEl) => {
       <div class="spread">
         <b>${items.length} объектов</b><span>До ${bytes(report.bytes)}</span>
       </div>
+      ${report.remaining ? html`<small>Осталось ещё ${report.remaining}. После очистки откройте следующий предпросмотр.</small>` : ''}
       ${
         items.length
           ? html`<div>

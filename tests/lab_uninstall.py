@@ -83,6 +83,13 @@ def main():
     )
     containers = [x.split(":")[1] for x in app["runtime"]["targets"] + direct["runtime"]["targets"]]
     web = next(t for t in containers if "-web-" in t)
+    private_tags = [
+        direct["runtime"]["targets"][0].split(":")[1] + ":" + direct["runtime"]["release"][:12],
+        root("docker", "inspect", "-f", "{{.Config.Image}}", web).strip(),
+    ]
+    for tag in private_tags:
+        assert tag.startswith("arivo-") and tag != "arivo-test:local"
+        assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag)
     volume = root(
         "docker",
         "inspect",
@@ -237,6 +244,8 @@ def main():
     assert other in remaining and "weather-api" in remaining
     assert int(pid(other)) > 0
     assert root("docker", "image", "inspect", "-f", "{{.Id}}", "arivo-test:local")
+    tags = root("docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}").splitlines()
+    assert not set(private_tags).intersection(tags)
     assert not root("docker", "ps", "-aq", "--filter", "label=io.arivo.instance")
     assert "не найдена" in root("sh", script, "--yes")
     print("ok  signed_uninstall_cleans_own_apps_and_preserves_foreign_services_and_files")

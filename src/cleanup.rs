@@ -11,7 +11,7 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -79,6 +79,50 @@ struct Candidate {
     id: String,
     #[serde(skip)]
     paths: Vec<PathBuf>,
+    #[serde(skip)]
+    tags: BTreeMap<String, String>,
+}
+impl Candidate {
+    fn release(
+        dir: &Path,
+        apps: &Path,
+        instance: &str,
+        name: &str,
+        version: Option<String>,
+        age: i64,
+        owner: &str,
+    ) -> Result<Self> {
+        let control = dir.join(name);
+        let tags = crate::containers::release_images(&control, instance, name)?;
+        let id = digest(serde_json::to_vec(&(instance, name, &tags))?);
+        let mut paths = vec![control];
+        let base = apps.join(instance);
+        for p in [base.join(name), base.join(format!("{name}.sh"))] {
+            if p.try_exists()? {
+                paths.push(p);
+            }
+        }
+        let bytes = paths.iter().try_fold(0u64, |sum, path| {
+            total(path, 0, &mut 100_000).map(|size| sum.saturating_add(size))
+        })?;
+        let kind = if version.is_some() { 3 } else { 2 };
+        let mut name = format!(
+            "{owner} · {}",
+            version.as_deref().unwrap_or("незавершённая сборка")
+        );
+        if !tags.is_empty() {
+            name.push_str(&format!(" · тегов релиза: {}", tags.len()));
+        }
+        Ok(Self {
+            kind,
+            id,
+            name,
+            bytes,
+            age,
+            paths,
+            tags,
+        })
+    }
 }
 fn age(meta: &fs::Metadata) -> i64 {
     (now() - meta.mtime()).max(0) / 86400
@@ -144,35 +188,56 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
                 age: age(&m),
                 id,
                 paths: vec![f.path()],
+                tags: BTreeMap::new(),
             });
         }
     }
     for dir in directories(&root.join("instances"))? {
         let active = dir.join("active.json");
-        if !active.is_file() {
-            continue;
-        }
-        let current: Deployment = serde_json::from_slice(&read_limited(&active, 256 * 1024)?)?;
-        let instance = current.config.runtime();
+        let mut protected = BTreeSet::new();
+        let activated = active.try_exists()?;
+        let owner = if activated {
+            let current: Deployment = serde_json::from_slice(&read_limited(&active, 1024 * 1024)?)?;
+            protected.insert(current.runtime.release);
+            protected.extend(current.runtime.previous);
+            current.config.id()
+        } else {
+            // Staging records ownership before the first clone/build. Without an
+            // active release only unfinished, expired work can be proposed.
+            let receipt = dir.join("owner");
+            if !receipt.try_exists()? {
+                continue;
+            }
+            let text = String::from_utf8(read_limited(&receipt, 256)?)?;
+            let Some((id, "systemd" | "docker" | "compose")) = text.split_once('\n') else {
+                continue;
+            };
+            if !id.split_once(':').is_some_and(|(project, instance)| {
+                crate::util::ident(project).is_ok() && crate::util::ident(instance).is_ok()
+            }) {
+                continue;
+            }
+            id.to_owned()
+        };
+        let instance = crate::runtime::workload_id(&owner);
         if dir.file_name().and_then(|v| v.to_str()) != Some(instance.as_str()) {
             continue;
-        }
-        let mut protected = BTreeSet::from([current.runtime.release]);
-        if let Some(id) = current.runtime.previous {
-            protected.insert(id);
         }
         let mut versions = vec![];
         for rel in directories(&dir)? {
             let Some(name) = rel.file_name().and_then(|v| v.to_str()) else {
                 continue;
             };
-            if uuid::Uuid::try_parse(name).is_err() {
+            if name.len() != 32 || uuid::Uuid::try_parse(name).is_err() {
                 continue;
             }
             let manifest = rel.join("manifest.json");
-            if manifest.exists() {
+            if manifest.try_exists()? {
+                if !activated {
+                    continue;
+                }
                 let item: Deployment =
-                    serde_json::from_slice(&read_limited(&manifest, 256 * 1024)?)?;
+                    serde_json::from_slice(&read_limited(&manifest, 1024 * 1024)?)?;
                 ensure!(
                     item.config.runtime() == instance && item.runtime.release == name,
                     "Неизвестный владелец релиза"
@@ -182,26 +247,18 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
                     name.to_owned(),
                     item.config.version.clone(),
                 ));
-            } else if age(&fs::symlink_metadata(&rel)?) >= rules.days[2] {
-                let target = apps.join(&instance).join(name);
-                let mut paths = vec![rel.clone()];
-                if target.is_dir() {
-                    paths.push(target)
-                }
-                let bytes = paths
-                    .iter()
-                    .map(|p| total(p, 0, &mut 100_000))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .sum();
-                out.push(Candidate {
-                    kind: 2,
-                    id: digest(format!("{instance}:{name}")),
-                    name: format!("{} · незавершённая сборка", current.config.id()),
-                    age: age(&fs::symlink_metadata(&rel)?),
-                    bytes,
-                    paths,
-                });
+            } else if !protected.contains(name)
+                && age(&fs::symlink_metadata(&rel)?) >= rules.days[2]
+            {
+                out.push(Candidate::release(
+                    &dir,
+                    apps,
+                    &instance,
+                    name,
+                    None,
+                    age(&fs::symlink_metadata(&rel)?),
+                    &owner,
+                )?);
             }
         }
         versions.sort_by_key(|v| std::cmp::Reverse(v.0));
@@ -213,27 +270,15 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
             if protected.contains(&name) || days < rules.days[3] {
                 continue;
             }
-            let mut paths = vec![dir.join(&name)];
-            let base = apps.join(&instance);
-            for p in [base.join(&name), base.join(format!("{name}.sh"))] {
-                if p.exists() {
-                    paths.push(p)
-                }
-            }
-            let bytes = paths
-                .iter()
-                .map(|p| total(p, 0, &mut 100_000))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .sum();
-            out.push(Candidate {
-                kind: 3,
-                id: digest(format!("{instance}:{name}")),
-                name: format!("{} · {version}", current.config.id()),
-                age: days,
-                bytes,
-                paths,
-            });
+            out.push(Candidate::release(
+                &dir,
+                apps,
+                &instance,
+                &name,
+                Some(version),
+                days,
+                &owner,
+            )?);
         }
     }
     Ok(out)
@@ -309,6 +354,7 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
                 age: days,
                 bytes: size.parse()?,
                 paths: vec![],
+                tags: BTreeMap::new(),
             })
         }
     }
@@ -327,21 +373,19 @@ pub async fn execute(root: &Path, rules: Policy, confirm: Option<String>) -> Res
     if rules.selected[1] {
         items.extend(images(&rules, root).await?);
     }
+    items.retain(|v| rules.selected[v.kind]);
     items.sort_by(|a, b| a.id.cmp(&b.id));
+    let remaining = items.len().saturating_sub(1000);
     items.truncate(1000);
-    let selected = items
-        .iter()
-        .filter(|v| rules.selected[v.kind])
-        .collect::<Vec<_>>();
-    let hash = digest(serde_json::to_vec(&(&rules, &selected))?);
-    let bytes = selected.iter().map(|c| c.bytes).sum::<u64>();
+    let hash = digest(serde_json::to_vec(&(&rules, &items))?);
+    let bytes = items.iter().map(|c| c.bytes).sum::<u64>();
     if let Some(expected) = confirm {
         ensure!(
             hash == expected,
             "Список изменился. Откройте предпросмотр заново"
         );
         ensure!(rules.mode != "report", "В режиме отчёта удаление отключено");
-        for candidate in &selected {
+        for candidate in &items {
             if candidate.kind == 1 {
                 output(
                     program("/usr/bin/docker").args(["image", "rm", &candidate.id]),
@@ -350,6 +394,7 @@ pub async fn execute(root: &Path, rules: Policy, confirm: Option<String>) -> Res
                 )
                 .await?;
             } else {
+                crate::containers::remove_release_tags(&candidate.tags).await?;
                 for path in &candidate.paths {
                     let meta = fs::symlink_metadata(path)?;
                     if meta.is_dir() {
@@ -360,9 +405,11 @@ pub async fn execute(root: &Path, rules: Policy, confirm: Option<String>) -> Res
                 }
             }
         }
-        return Ok(json!({"count":selected.len(),"bytes":bytes}));
+        return Ok(json!({"count":items.len(),"bytes":bytes,"remaining":remaining}));
     }
-    Ok(json!({"items":items,"confirmed":hash,"bytes":bytes,"count":selected.len()}))
+    Ok(
+        json!({"items":items,"confirmed":hash,"bytes":bytes,"count":items.len(),"remaining":remaining}),
+    )
 }
 impl Node {
     pub async fn maintenance(&self, op: &str, data: Value) -> Result<Value> {
@@ -508,3 +555,82 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/cases/cleanup.rs"]
 mod scenarios;
+
+#[cfg(test)]
+mod cleanup_regressions {
+    use super::*;
+    #[test]
+    fn first_failed_build_is_visible_in_expired_temporary_files() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let apps = root.join("apps");
+        let key = crate::runtime::workload_id("api:prod");
+        let release = uuid::Uuid::new_v4().simple().to_string();
+        let dir = root.join("instances").join(&key);
+        let rel = dir.join(&release);
+        fs::create_dir_all(&rel)?;
+        fs::write(dir.join("owner"), "api:prod\ncompose")?;
+        let work = apps.join(key).join(release);
+        fs::create_dir_all(&work)?;
+        fs::write(work.join("partial"), "test")?;
+        fs::File::open(&rel)?.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400),
+        )?;
+        let items = file_candidates(root, &apps, &Policy::default())?;
+        assert!(
+            items.iter().any(|c| c.kind == 2 && c.paths.contains(&work)),
+            "8-day old build absent from cleanup preview"
+        );
+        fs::write(dir.join("owner"), "other:prod\ncompose")?;
+        assert!(file_candidates(root, &apps, &Policy::default())?.is_empty());
+        fs::write(dir.join("owner"), "api:prod\ncompose")?;
+        fs::write(rel.join("manifest.json"), "{}")?;
+        assert!(file_candidates(root, &apps, &Policy::default())?.is_empty());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn selected_files_are_not_starved_by_unselected_category() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        for dir in ["cache", "archives"] {
+            fs::create_dir(root.join(dir))?;
+        }
+        let stamp = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+        for i in 0..1500 {
+            fs::File::create(root.join("archives").join(format!("{i}.log.gz")))?
+                .set_modified(stamp)?;
+        }
+        // Include a file that sorts after the first page of unselected entries.
+        let cutoff = {
+            let mut entries = file_candidates(root, &root.join("apps"), &Policy::default())?;
+            entries.sort_by(|a, b| a.id.cmp(&b.id));
+            entries[999].id.clone()
+        };
+        let mut late = false;
+        for i in 0..256 {
+            let name = format!("{i}.tmp");
+            let file = fs::File::create(root.join("cache").join(&name))?;
+            file.set_modified(stamp)?;
+            let m = file.metadata()?;
+            if digest(format!("2:{name}:{}:{}:{}", m.ino(), m.mtime(), m.len())) > cutoff {
+                late = true;
+                break;
+            }
+        }
+        assert!(late, "fixture did not include a late-sorting file");
+        let p = Policy {
+            selected: [false, false, true, false],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let v = execute(root, p.clone(), None).await?;
+            execute(root, p.clone(), Some(field(&v, "confirmed").into())).await?;
+        }
+        let count = fs::read_dir(root.join("cache"))?.count();
+        assert_eq!(
+            count, 0,
+            "after two runs unselected logs still hide temporary files"
+        );
+        Ok(())
+    }
+}

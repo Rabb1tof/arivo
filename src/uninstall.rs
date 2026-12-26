@@ -56,6 +56,7 @@ struct App {
     volumes: BTreeSet<String>,
     networks: BTreeSet<String>,
     tags: BTreeSet<String>,
+    images: BTreeMap<String, String>,
 }
 
 fn regular(path: &Path) -> Result<bool> {
@@ -112,9 +113,7 @@ impl App {
             Method::Systemd => self.native = true,
             Method::Docker => {
                 self.docker = true;
-                if !cfg.repo.is_empty() {
-                    self.tags.insert(format!("{key}:{}", &release[..12]));
-                }
+                self.tags.insert(format!("{key}:{}", &release[..12]));
             }
             Method::Compose => self.compose = true,
         }
@@ -206,6 +205,8 @@ fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
                     "Неизвестный релиз {key}"
                 );
                 root_directory(&path)?;
+                app.images
+                    .extend(crate::containers::release_images(&path, &key, &rel)?);
                 let compose = path.join("compose.json");
                 if regular(&compose)? {
                     app.compose_assets(
@@ -257,7 +258,7 @@ struct Objects {
     containers: Vec<String>,
     networks: Vec<String>,
     volumes: Vec<String>,
-    tags: Vec<String>,
+    tags: BTreeMap<String, String>,
 }
 
 impl Objects {
@@ -282,10 +283,21 @@ impl Objects {
             );
             out.containers.push((*id).into());
         }
-        let images = docker(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"]).await?;
+        let images = docker(&[
+            "image",
+            "ls",
+            "--no-trunc",
+            "--format",
+            "{{.Repository}}:{{.Tag}} {{.ID}}",
+        ])
+        .await?;
         for (key, app) in apps {
-            for image in images.lines().filter(|v| app.tags.contains(*v)) {
-                out.tags.push(image.into());
+            for (tag, id) in images.lines().filter_map(|line| line.split_once(' ')) {
+                if app.tags.contains(tag)
+                    && app.images.get(tag).is_some_and(|expected| expected == id)
+                {
+                    out.tags.insert(tag.into(), id.into());
+                }
             }
             if app.compose {
                 let filter = format!("label=com.docker.compose.project={key}");
@@ -349,9 +361,7 @@ impl Objects {
         for name in &self.volumes {
             docker(&["volume", "rm", name]).await?;
         }
-        for tag in &self.tags {
-            docker(&["image", "rm", tag]).await?;
-        }
+        crate::containers::remove_release_tags(&self.tags).await?;
         Ok(())
     }
 }
@@ -898,7 +908,8 @@ mod tests {
         );
         assert!(app.register(&key, &cfg, "../release").is_err());
         app.register(&key, &cfg, release)?;
-        assert!(app.tags.is_empty());
+        assert_eq!(app.tags, BTreeSet::from([format!("{key}:abcdef012345")]));
+        assert!(!app.tags.contains("owner/app:latest"));
         cfg.repo = "https://example.test/owner/app".into();
         app.register(&key, &cfg, release)?;
         assert_eq!(app.tags, BTreeSet::from([format!("{key}:abcdef012345")]));
