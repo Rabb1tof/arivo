@@ -87,6 +87,40 @@ pub fn active(root: &Path, id: &str) -> Result<Deployment> {
     ensure!(item.config.id() == id, "Неверная цель");
     Ok(item)
 }
+// Only an explicit removal receipt can invalidate a SQLite entry. An absent
+// directory (for example during recovery of a mount) is not proof of removal.
+pub(crate) fn deployment_index(
+    root: &Path,
+) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+    let _lock = lock_raw(root)?;
+    let base = root.join("instances");
+    let mut result = std::collections::BTreeMap::new();
+    if !base.try_exists()? {
+        return Ok(result);
+    }
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let active = entry.path().join("active.json");
+        let removed = entry.path().join("removed");
+        let (id, fingerprint) = if active.try_exists()? {
+            let item: Deployment = serde_json::from_slice(&read_limited(&active, 1024 * 1024)?)?;
+            (item.config.id(), Some(item.fingerprint()?))
+        } else if removed.try_exists()? {
+            (String::from_utf8(read_limited(&removed, 128)?)?, None)
+        } else {
+            continue;
+        };
+        ensure!(
+            entry.file_name() == workload_id(&id).as_str(),
+            "Неверная запись инстанса"
+        );
+        result.insert(id, fingerprint);
+    }
+    Ok(result)
+}
 /// Manifests reserve the port while an instance is stopped, even if a controller
 /// has not yet synced its copy of the deployment. Never return credentials.
 pub(crate) struct Reservation {
@@ -178,11 +212,11 @@ pub fn configure_access(root: &Path, cfg: &mut Config) -> Result<()> {
 pub(crate) fn save(root: &Path, item: &Deployment) -> Result<()> {
     let data = serde_json::to_vec(item)?;
     write_atomic(&control_dir(root, item).join("manifest.json"), &data, 0o600)?;
-    write_atomic(
-        &state_dir(root, &item.config.id()).join("active.json"),
-        data,
-        0o600,
-    )
+    let dir = state_dir(root, &item.config.id());
+    if dir.join("removed").try_exists()? {
+        fs::remove_file(dir.join("removed"))?;
+    }
+    write_atomic(&dir.join("active.json"), data, 0o600)
 }
 
 async fn user(name: &str) -> Result<u32> {
@@ -983,7 +1017,9 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
             item.config.publish = 0;
             item.config.direct_public = false;
             crate::routes::update(root, &item).await?;
-            fs::remove_file(state_dir(root, id).join("active.json"))?;
+            let dir = state_dir(root, id);
+            write_atomic(&dir.join("removed"), id, 0o600)?;
+            fs::remove_file(dir.join("active.json"))?;
             if item.config.direct {
                 crate::routes::firewall::after_direct_change(root).await;
             }

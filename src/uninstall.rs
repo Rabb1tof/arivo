@@ -216,7 +216,7 @@ fn inventory(base: &Path) -> Result<BTreeMap<String, App>> {
                     )?;
                 }
                 path.join("manifest.json")
-            } else if rel == "owner" {
+            } else if rel == "owner" || rel == "removed" && regular(&path)? {
                 continue;
             } else {
                 bail!("Неизвестный файл в {}", dir.display())

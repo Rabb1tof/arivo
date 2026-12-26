@@ -59,6 +59,18 @@ impl Machine {
                     continue;
                 }
                 let r = match call {
+                    Task::DeploymentIndex => json!(
+                        active
+                            .iter()
+                            .map(|(key, item): (&String, &crate::deploy::Deployment)| {
+                                (key, item.fingerprint().unwrap())
+                            })
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    ),
+                    Task::ReadDeployment { id, fingerprint } => {
+                        assert_eq!(active[&id].fingerprint().unwrap(), fingerprint);
+                        json!(active[&id])
+                    }
                     Task::Preview { config, create } => {
                         assert!(create);
                         assert!(!active.contains_key(&config.id()));

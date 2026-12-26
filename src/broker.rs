@@ -23,6 +23,11 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
     Inventory,
+    DeploymentIndex,
+    ReadDeployment {
+        id: String,
+        fingerprint: String,
+    },
     SystemUnits,
     Routes,
     RefreshRoutes,
@@ -372,6 +377,16 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
+        Task::DeploymentIndex => Ok(json!(crate::runtime::deployment_index(root)?)),
+        Task::ReadDeployment { id, fingerprint } => {
+            let _guard = crate::runtime::lock_raw(root)?;
+            let item = crate::runtime::active(root, &id)?;
+            ensure!(
+                item.fingerprint()? == fingerprint,
+                "Релиз изменился во время сверки"
+            );
+            Ok(json!(item))
+        }
         Task::Network { action, data } => crate::netchange::dispatch(root, &action, data).await,
         Task::GatewayPeer {
             source,

@@ -1,0 +1,178 @@
+use super::*;
+use crate::broker::Task;
+use crate::store::Store;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixListener,
+};
+fn deployment() -> Result<Deployment> {
+    let config: Config = serde_json::from_value(
+        json!({"project":"api","instance":"prod","method":"docker","repo":"https://example.org/studio/api.git","source":"Dockerfile","branch":"dev"}),
+    )?;
+    config.validate()?;
+    Ok(Deployment {
+        config,
+        runtime: Runtime {
+            release: uuid::Uuid::new_v4().simple().to_string(),
+            running: true,
+            targets: vec!["docker:api".into()],
+            revision: "a".repeat(40),
+            changed: now(),
+            ..Default::default()
+        },
+    })
+}
+async fn packet(listener: &UnixListener) -> Result<(tokio::net::UnixStream, Task)> {
+    let (mut client, _) = listener.accept().await?;
+    let mut buf = vec![0; client.read_u32().await? as usize];
+    client.read_exact(&mut buf).await?;
+    Ok((client, serde_json::from_slice(&buf)?))
+}
+async fn respond(mut client: tokio::net::UnixStream, data: Value) -> Result<()> {
+    let bytes = serde_json::to_vec(&json!({"data":data}))?;
+    client.write_u32(bytes.len() as u32).await?;
+    client.write_all(&bytes).await?;
+    Ok(())
+}
+#[tokio::test]
+async fn after_broker_commit_failed_sqlite_write_must_be_reconciled() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = Store::open(&root.join("db"))?;
+    let socket = root.join("mock.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let n = Node::new(db.clone(), root.to_owned(), Some(socket.clone()));
+    db.run(|c|Ok(c.execute_batch("CREATE TRIGGER simulate_full BEFORE INSERT ON kv WHEN NEW.k LIKE 'instance:%' BEGIN SELECT RAISE(FAIL,'test disk full'); END;")?)).await?;
+    let d = deployment()?;
+    let request = json!({"config":d.config,"request_id":uuid::Uuid::new_v4()});
+    let write = async {
+        let (client, task) = packet(&listener).await?;
+        assert!(matches!(task, Task::DeploymentIndex));
+        respond(client, json!(crate::runtime::deployment_index(root)?)).await?;
+        let (client, task) = packet(&listener).await?;
+        assert!(matches!(task, Task::Deploy { .. }));
+        std::fs::create_dir_all(crate::runtime::control_dir(root, &d))?;
+        crate::runtime::save(root, &d)?;
+        respond(client, json!(d)).await
+    };
+    let (response, done) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(n.call("deploy", request), write)
+    })
+    .await?;
+    done?;
+    let error = response.unwrap_err();
+    assert!(
+        error.to_string().contains("требуется сверка")
+            && error
+                .chain()
+                .any(|e| e.to_string().contains("test disk full")),
+        "{error:#}"
+    );
+    db.run(|c| Ok(c.execute_batch("DROP TRIGGER simulate_full")?))
+        .await?;
+    drop(n);
+    drop(db);
+    let n = Node::new(
+        Store::open(&root.join("db"))?,
+        root.to_owned(),
+        Some(socket),
+    );
+    let refresh = async {
+        loop {
+            let (client, t) = packet(&listener).await?;
+            match t {
+                Task::SystemUnits => respond(client, json!([])).await?,
+                Task::Inventory => {
+                    respond(client,json!([{"name":"api","container":"a".repeat(64),"state":"running","image":"fixture"}])).await?;
+                }
+                Task::DeploymentIndex => {
+                    respond(client, json!(crate::runtime::deployment_index(root)?)).await?
+                }
+                Task::ReadDeployment { id, fingerprint } => {
+                    let active = crate::runtime::active(root, &id)?;
+                    assert_eq!(active.fingerprint()?, fingerprint);
+                    respond(client, json!(active)).await?;
+                    break;
+                }
+                _ => panic!("unexpected task"),
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let (res, ok) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::join!(n.refresh_services(), refresh)
+    })
+    .await?;
+    res?;
+    ok?;
+    assert!(
+        n.services
+            .all
+            .read()
+            .await
+            .iter()
+            .any(|s| s.id == "docker:api"
+                && s.running
+                && s.managed_by.as_deref() == Some("api:prod"))
+    );
+    assert_eq!(
+        crate::runtime::active(root, "api:prod")?.runtime.release,
+        d.runtime.release
+    );
+    let live = n.call("projects", json!({})).await?;
+    assert_eq!(
+        live.as_array().unwrap().len(),
+        1,
+        "active.json exists, running service discovered but projects empty"
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn refresh_replaces_a_stale_snapshot_and_honors_only_explicit_deletions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = Store::open(&root.join("db"))?;
+    let socket = root.join("broker.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let mut active = deployment()?;
+    active
+        .config
+        .env
+        .insert("SETTING".into(), "new-value".into());
+    std::fs::create_dir_all(crate::runtime::control_dir(root, &active))?;
+    crate::runtime::save(root, &active)?;
+    db.save("instance:api:prod", &deployment()?).await?;
+    for (removed, missing) in [(false, false), (false, true), (true, true)] {
+        let state = crate::runtime::state_dir(root, "api:prod");
+        if missing && !removed {
+            std::fs::remove_file(state.join("active.json"))?;
+        }
+        if removed {
+            std::fs::write(state.join("removed"), "api:prod")?;
+        }
+        let n = Node::new(db.clone(), root.to_owned(), Some(socket.clone()));
+        let broker = async {
+            let (client, task) = packet(&listener).await?;
+            assert!(matches!(task, Task::DeploymentIndex));
+            respond(client, json!(crate::runtime::deployment_index(root)?)).await?;
+            if !missing {
+                let (client, task) = packet(&listener).await?;
+                assert!(matches!(task, Task::ReadDeployment { .. }));
+                respond(client, json!(active)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (items, ok) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(n.deployments(), broker)
+        })
+        .await?;
+        ok?;
+        let items = items?;
+        assert_eq!(items.is_empty(), removed);
+        if !removed {
+            assert_eq!(items[0].config.env["SETTING"], "new-value");
+            assert!(!items[0].exposed().to_string().contains("new-value"));
+        }
+    }
+    Ok(())
+}

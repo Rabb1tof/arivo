@@ -19,12 +19,14 @@ pub struct Node {
     exports: Arc<tokio::sync::Mutex<()>>,
     pub metrics: Metrics,
     pub jobs: Arc<Semaphore>,
+    pub(crate) sync_instances: Arc<std::sync::atomic::AtomicBool>,
     pub checks: Arc<Semaphore>,
     pub tasks: crate::tasks::Tasks,
 }
 impl Node {
     pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
         Self {
+            sync_instances: Arc::new(std::sync::atomic::AtomicBool::new(broker.is_some())),
             metrics: Metrics::new(db.clone()),
             db,
             home: Arc::new(home),
