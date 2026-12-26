@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -384,6 +385,9 @@ pub struct Deployment {
     pub runtime: Runtime,
 }
 impl Deployment {
+    pub(crate) fn fingerprint(&self) -> Result<String> {
+        Ok(digest(serde_json::to_vec(self)?))
+    }
     fn targets_running(&self, services: &[crate::services::Service]) -> bool {
         !self.runtime.targets.is_empty()
             && self
@@ -503,19 +507,95 @@ fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
     Ok(())
 }
 impl Node {
+    // Called with the node write permit. Normal reads do no extra IPC. On
+    // restart or after a lost reply compare only fingerprints, then retrieve
+    // changed manifests one at a time to stay within the broker packet limit.
+    async fn sync_instances_locked(&self) -> Result<()> {
+        if !self.sync_instances.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let index: BTreeMap<String, Option<String>> =
+            serde_json::from_value(self.broker.run(Task::DeploymentIndex).await?)?;
+        let mut changed = 0;
+        for (id, fingerprint) in index {
+            let key = format!("instance:{id}");
+            let previous = self.db.load::<Deployment>(&key).await?;
+            if let Some(fingerprint) = fingerprint {
+                if previous
+                    .as_ref()
+                    .map(Deployment::fingerprint)
+                    .transpose()?
+                    .as_ref()
+                    == Some(&fingerprint)
+                {
+                    continue;
+                }
+                let item: Deployment = serde_json::from_value(
+                    self.broker
+                        .run(Task::ReadDeployment {
+                            id: id.clone(),
+                            fingerprint: fingerprint.clone(),
+                        })
+                        .await?,
+                )?;
+                ensure!(
+                    item.config.id() == id && item.fingerprint()? == fingerprint,
+                    "Состояние инстанса изменилось"
+                );
+                self.db.save(&key, &item).await?;
+            } else if previous.is_some() {
+                self.db.delete(&key).await?;
+            } else {
+                continue;
+            }
+            changed += 1;
+        }
+        self.sync_instances.store(false, Ordering::Release);
+        if changed != 0 {
+            let _ = self
+                .db
+                .audit(
+                    "recovery",
+                    format!("Восстановлено записей инстансов: {changed}"),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn sync_if_idle(&self) -> Result<()> {
+        if self.sync_instances.load(Ordering::Acquire)
+            && let Ok(_guard) = self.jobs.try_acquire()
+        {
+            self.sync_instances_locked().await?;
+        }
+        Ok(())
+    }
+
+    async fn save_instance(&self, item: &Deployment) -> Result<()> {
+        self.db
+            .save(&format!("instance:{}", item.config.id()), item)
+            .await
+            .context(
+                "Исполнитель применил изменения. Запись в базу не удалась, требуется сверка",
+            )?;
+        self.sync_instances.store(false, Ordering::Release);
+        Ok(())
+    }
+
     pub async fn deployments(&self) -> Result<Vec<Deployment>> {
+        self.sync_if_idle().await?;
         self.db.list("instance:").await
     }
     pub async fn deployment(&self, id: &str) -> Result<Deployment> {
+        self.sync_if_idle().await?;
         self.db
             .load(&format!("instance:{id}"))
             .await?
             .context("Инстанс не найден")
     }
     async fn persist_deploy(&self, item: &Deployment) -> Result<()> {
-        self.db
-            .save(&format!("instance:{}", item.config.id()), item)
-            .await?;
+        self.save_instance(item).await?;
         self.refresh_services().await?;
         Ok(())
     }
@@ -539,10 +619,13 @@ impl Node {
             );
         }
         let task = self.tasks.begin(&config, actor, request);
+        self.sync_instances
+            .store(self.broker.enabled(), Ordering::Release);
         let value = match self
             .broker
             .run(Task::Deploy {
                 config: Box::new(config),
+                accept_progress: true,
                 preview,
                 check,
                 create,
@@ -629,7 +712,9 @@ impl Node {
                 .try_acquire()
                 .context("Уже идёт проверка проекта. Дождитесь её завершения")?
         } else {
-            self.jobs.try_acquire().map_err(|_| self.tasks.busy())?
+            let slot = self.jobs.try_acquire().map_err(|_| self.tasks.busy())?;
+            self.sync_instances_locked().await?;
+            slot
         };
         let request = data["request_id"].as_str();
         let task = match op {
@@ -729,6 +814,8 @@ impl Node {
                 }
                 config.validate()?;
                 check_conflicts(&config, &self.deployments().await?)?;
+                self.sync_instances
+                    .store(self.broker.enabled(), Ordering::Release);
                 let item: Deployment = serde_json::from_value(
                     self.broker
                         .run(Task::Bind {
@@ -740,7 +827,7 @@ impl Node {
                         })
                         .await?,
                 )?;
-                self.db.save(&format!("instance:{id}"), &item).await?;
+                self.save_instance(&item).await?;
                 let action = if data.get("publish").is_some() {
                     if config.publish == 0 {
                         "Доступ по IP закрыт".into()
@@ -863,6 +950,8 @@ impl Node {
                     Change::Remove => "Удаление инстанса",
                     Change::Rollback => "Откат",
                 };
+                self.sync_instances
+                    .store(self.broker.enabled(), Ordering::Release);
                 let result = match self
                     .broker
                     .run(Task::Lifecycle {
@@ -886,6 +975,7 @@ impl Node {
                 };
                 let out = if action == Change::Remove {
                     self.db.delete(&format!("instance:{id}")).await?;
+                    self.sync_instances.store(false, Ordering::Release);
                     self.refresh_services().await?;
                     json!({"removed":true})
                 } else {
@@ -940,8 +1030,13 @@ impl Node {
         }
     }
 
-    pub async fn push(&self, hook: &Hook, git_branch: &str, repo: &str) -> Result<Value> {
-        let _slot = self.jobs.try_acquire().context("Задание уже выполняется")?;
+    async fn push_locked(
+        &self,
+        hook: &Hook,
+        git_branch: &str,
+        source: &str,
+        revision: &str,
+    ) -> Result<Value> {
         let r = &hook.rule;
         ensure!(branch(git_branch), "Неверное имя ветки");
         if r.mode == "off" || r.mode == "selected" && !r.branches.iter().any(|b| b == git_branch) {
@@ -955,7 +1050,7 @@ impl Node {
             .clone()
             .filter(|d| {
                 !d.config.repo.is_empty()
-                    && d.config.repo.trim_end_matches(".git") == repo.trim_end_matches(".git")
+                    && digest(d.config.repo.trim_end_matches(".git")) == source
             })
             .collect::<Vec<_>>();
         ensure!(!sources.is_empty(), "Репозиторий не совпадает с проектом");
@@ -971,6 +1066,7 @@ impl Node {
             }
             for d in matches {
                 if !d.runtime.running
+                    || d.runtime.revision == revision
                     || !(r.watch.contains(&d.config.instance)
                         || (r.mode != "existing" && d.config.automatic))
                 {
@@ -980,7 +1076,8 @@ impl Node {
                 if !d.targets_running(&self.services.all.read().await) {
                     continue;
                 }
-                self.deploy_locked(d.update_config(), None, None, None, "git", None)
+                let check = crate::versions::git_check(d, revision);
+                self.deploy_locked(d.update_config(), None, Some(check), None, "git", None)
                     .await?;
                 updated += 1;
             }
@@ -1035,7 +1132,7 @@ impl Node {
                         .replace("{instance}", &config.instance),
                 );
             }
-            self.deploy_locked(config, None, None, None, "git", None)
+            self.deploy_locked(config, None, None, Some(revision.into()), "git", None)
                 .await?;
             updated = 1;
         }
@@ -1114,7 +1211,7 @@ pub fn verify_push(
         .context("Не ветка")?;
     let revision = text(&payload, "after")?;
     ensure!(
-        (40..=64).contains(&revision.len())
+        matches!(revision.len(), 40 | 64)
             && revision.bytes().all(|b| b.is_ascii_hexdigit())
             && !revision.bytes().all(|v| v == b'0')
             && branch(name),
@@ -1123,49 +1220,9 @@ pub fn verify_push(
     Ok((name.into(), repo.into(), revision.into()))
 }
 
-impl Node {
-    pub async fn webhook(
-        &self,
-        key: &str,
-        h: &axum::http::HeaderMap,
-        bytes: &[u8],
-    ) -> Result<Value> {
-        let hook = self
-            .db
-            .list::<Hook>("hook:")
-            .await?
-            .into_iter()
-            .find(|h| h.id == key)
-            .context("Неизвестный webhook")?;
-        let (git_branch, repo, revision) = verify_push(&hook, h, bytes)?;
-        let hash = digest(format!("{key}\n{repo}\n{git_branch}\n{revision}"));
-        let id = format!("push:{hash}");
-        let k = id.clone();
-        let claimed = self
-            .db
-            .run(move |c| {
-                Ok(c.execute(
-                    "INSERT OR IGNORE INTO operations(id,ts,fingerprint) VALUES(?,?,?)",
-                    rusqlite::params![k, now(), hash],
-                )? == 1)
-            })
-            .await?;
-        if !claimed {
-            return Ok(json!({"updated":0,"duplicate":true}));
-        }
-        let result = self.push(&hook, &git_branch, &repo).await;
-        if result.is_err() {
-            self.db
-                .run(move |c| {
-                    c.execute("DELETE FROM operations WHERE id=?", [id])?;
-                    Ok(())
-                })
-                .await?;
-            let _ = self.db.audit("error", "Автодеплой Git не завершён").await;
-        }
-        result
-    }
-}
+#[path = "git_queue.rs"]
+mod git_queue;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,3 +1377,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/cases/git_push.rs"]
 mod push_tests;
+
+#[cfg(test)]
+#[path = "../tests/cases/recovery.rs"]
+mod recovery;

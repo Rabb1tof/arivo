@@ -8,6 +8,28 @@ fn app(method: &str, port: u16) -> Result<Config> {
 }
 
 #[test]
+fn rollback_keeps_the_current_domain_policy_and_refuses_incompatible_releases() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut old = app("docker", 8080)?;
+    old.domains = vec!["removed.example.test".into()];
+    old.publish = 19280;
+    let mut current = app("docker", 9090)?;
+    current.domains = vec!["main.example.test".into(), "alias.example.test".into()];
+    current.redirect_aliases = true;
+    rollback_access(dir.path(), &mut old, &current)?;
+    assert_eq!(old.domains, current.domains);
+    assert!(old.redirect_aliases);
+    assert_eq!(old.publish, 0);
+    assert_eq!(old.port, 8080);
+    assert!(rollback_access(dir.path(), &mut app("docker", 0)?, &current).is_err());
+    current.domains.clear();
+    current.redirect_aliases = false;
+    rollback_access(dir.path(), &mut old, &current)?;
+    assert!(old.domains.is_empty() && !old.redirect_aliases);
+    Ok(())
+}
+
+#[test]
 fn direct_container_local_port_survives_public_port_changes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("gateway"), "none")?;

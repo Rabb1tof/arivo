@@ -59,6 +59,11 @@ jobs:
           ARIVO_SCREENSHOTS="$RUNNER_TEMP/screens" npm run test:browser
       - name: Verify Caddy and Traefik packages
         run: ARIVO_PROXY_CACHE="$RUNNER_TEMP/proxies" bash tests/proxy_setup.sh
+      - name: Audit locked Rust and development dependencies
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked --debug
+          cargo audit
+          npm audit --include=dev --audit-level=high
       - name: Measure coverage from HTTP, browsers, mTLS, ACME and Linux services
         env:
           ARIVO_PROXY_CACHE: ${{ runner.temp }}/proxies
@@ -120,6 +125,22 @@ jobs:
           python3 tests/http_smoke.py dist/arivo
           python3 tests/load_scenarios.py dist/arivo
           (cd dist && sha256sum arivo > arivo.sha256)
+      - name: Inventory release dependencies and report proxy advisories
+        env:
+          ARIVO_PROXY_CACHE: ${{ runner.temp }}/proxies
+        run: |
+          report="$RUNNER_TEMP/dependencies"
+          mkdir -p "$report"
+          cargo tree --locked --target "$ARCH-unknown-linux-musl" --edges normal --no-dedupe --prefix none | sort -u > "$report/crates.txt"
+          bash tests/proxy_setup.sh
+          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          PATH="$RUNNER_TEMP/bin:$PATH" python3 tests/audit_proxies.py "$ARIVO_PROXY_CACHE" "$report"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-dependencies-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dependencies/
+          retention-days: 14
+          if-no-files-found: error
       - name: Test native install, version upgrade and rollback on each architecture
         run: |
           export "CC_${ARCH}_unknown_linux_musl=musl-gcc"

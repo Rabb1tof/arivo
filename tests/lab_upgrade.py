@@ -126,11 +126,26 @@ def main():
         assert not panel.send("panel/release")["nodes"][0]["update_available"]
         wait_until(lambda: panel.send("panel/release")["plan"]["steps"][0]["state"] == "done")
         print(f"ok  real_upgrade_{platform.machine()} {prior} -> {target} with the same app PID")
+        # This deployment is absent from the database backup that rollback restores.
+        extra = mutate(panel, "deploy", config=dict(project="native", instance="after-upgrade",
+                       method="systemd", memory=32, source="qa-native"))
+        extra_unit = extra["runtime"]["targets"][0].removeprefix("systemd:")
+        extra_pid = root("systemctl", "show", "-p", "MainPID", "--value", extra_unit)
+        assert int(extra_pid) > 0
         panel.send("panel/save-settings", {"zone": "changed.example.org"})
         root("arivo", "rollback")
         assert filecmp.cmp(previous, INSTALLED, shallow=False)
         assert json.loads(root("arivo", "update", "status"))["last"]["state"] == "rolled_back"
         check_owner()
+        def extra_recovered():
+            return any(row["id"] == extra["id"]
+                       and row["runtime"]["release"] == extra["runtime"]["release"]
+                       and row["runtime"]["running"] for row in panel.node("projects"))
+
+        wait_until(extra_recovered)
+        assert root("systemctl", "show", "-p", "MainPID", "--value", extra_unit) == extra_pid
+        mutate(panel, "lifecycle", id=extra["id"], action="stop")
+        print("ok  rollback_recovers_post_snapshot_deployment_without_restart")
         mutate(panel, "lifecycle", id=app["id"], action="stop")
         print("ok  rollback_restores_previous_binary_owner_and_database_snapshot")
 

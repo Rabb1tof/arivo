@@ -30,7 +30,7 @@ import {
   toast,
 } from './components.js';
 import { state, call, mutate, go, refresh } from './client.js';
-import { unavailable } from './targets.js';
+import { nodeName, unavailable } from './targets.js';
 import { logView } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
@@ -529,7 +529,7 @@ for (const [action, label, warning] of [
   [
     'rollback',
     'Откатить',
-    'Будет запущена предыдущая версия. Содержимое базы данных и томов сохранится.',
+    'Будет запущена предыдущая версия. Текущие домены и публикация по IP сохранятся. Откат не отменяет изменения базы данных и томов.',
   ],
   [
     'remove',
@@ -538,13 +538,17 @@ for (const [action, label, warning] of [
   ],
   ['start', 'Запустить', 'Будет запущен последний сохранённый релиз.'],
 ])
-  on(action, (id) =>
-    confirmAction(label + ' ' + id + '?', warning, label, async () => {
-      const node = state.node;
+  on(action, (id, button) => {
+    const node = state.node;
+    const server = nodeName(state.nodes.find((n) => n.id === node) || { id: node });
+    confirmAction(label + ' ' + id + ' · ' + server + '?', warning, label, async () => {
+      if (!button.isConnected || state.node !== node)
+        throw Error('Сервер изменился. Откройте инстанс заново.');
       const updated = await mutate('lifecycle', { id, action }, node);
+      if (state.node !== node) return;
       if (action === 'start' || action === 'rollback') await checkPublication(updated, node);
       toast('Операция выполнена');
       if (action === 'remove') go('projects');
       else refresh();
-    }),
-  );
+    });
+  });

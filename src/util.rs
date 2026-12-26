@@ -93,3 +93,9 @@ pub fn safe_file(path: &str) -> Result<&str> {
 pub fn field<'v>(v: &'v Value, k: &str) -> &'v str {
     v.get(k).and_then(Value::as_str).unwrap_or_default()
 }
+
+pub fn moscow_time(ts: i64) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::from_unix_timestamp(ts)
+        .ok()?
+        .checked_to_offset(time::UtcOffset::from_hms(3, 0, 0).ok()?)
+}

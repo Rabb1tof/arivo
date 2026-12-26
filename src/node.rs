@@ -19,12 +19,14 @@ pub struct Node {
     exports: Arc<tokio::sync::Mutex<()>>,
     pub metrics: Metrics,
     pub jobs: Arc<Semaphore>,
+    pub(crate) sync_instances: Arc<std::sync::atomic::AtomicBool>,
     pub checks: Arc<Semaphore>,
     pub tasks: crate::tasks::Tasks,
 }
 impl Node {
     pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
         Self {
+            sync_instances: Arc::new(std::sync::atomic::AtomicBool::new(broker.is_some())),
             metrics: Metrics::new(db.clone()),
             db,
             home: Arc::new(home),
@@ -39,6 +41,9 @@ impl Node {
     }
     pub async fn maintenance_loop(self) {
         loop {
+            if self.resume_pushes().await.is_err() {
+                eprintln!("Arivo: очередь автодеплоя временно недоступна");
+            }
             if self.sync_rollbacks().await.is_err() {
                 eprintln!("Arivo: отложена запись отката сети в аудит");
             }
@@ -475,10 +480,10 @@ impl Node {
                 if kind.as_deref() == Some("network") {
                     let _ = self.sync_rollbacks().await;
                 }
-                let mut events = self.db.event_list(kind, target, 100).await?;
-                if let Some(after) = data["after"].as_i64() {
-                    events.retain(|e| e["id"].as_i64().is_some_and(|id| id > after));
-                }
+                let events = self
+                    .db
+                    .event_list(kind, target, 100, data["after"].as_i64())
+                    .await?;
                 Ok(Value::Array(events))
             }
             "usage" => {

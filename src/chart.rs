@@ -419,19 +419,18 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
         let x = X + tick * (R - X) / 4;
         image.rect(x, Y, 1, B - Y, 1);
         let ts = start + (end - start) * tick as i64 / 4;
-        let minutes = (ts / 60 + 180).rem_euclid(1440);
+        let date = crate::util::moscow_time(ts).context("Проверьте время графика")?;
         let label = if end - start >= 4 * 86400 {
-            chrono::DateTime::from_timestamp(ts + 10800, 0)
-                .context("Проверьте время графика")?
-                .format("%d.%m")
-                .to_string()
+            format!("{:02}.{:02}", date.day(), date.month() as u8)
         } else if end - start > 86400 {
-            chrono::DateTime::from_timestamp(ts + 10800, 0)
-                .context("Проверьте время графика")?
-                .format("%d.%m %H")
-                .to_string()
+            format!(
+                "{:02}.{:02} {:02}",
+                date.day(),
+                date.month() as u8,
+                date.hour()
+            )
         } else {
-            format!("{:02}:{:02}", minutes / 60, minutes % 60)
+            format!("{:02}:{:02}", date.hour(), date.minute())
         };
         image.text(
             (x - label.len() * 6).min(W - label.len() * 12),

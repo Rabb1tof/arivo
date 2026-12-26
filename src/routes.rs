@@ -353,6 +353,7 @@ pub(crate) fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     Ok(body)
 }
 pub(crate) const PROXY: &str = "/usr/local/lib/arivo/caddy";
+pub(crate) const CADDY_VERSION: &str = "2.11.9";
 pub(crate) const FILE: &str = "/etc/arivo-caddy/Caddyfile";
 pub(crate) const UNIT: &str = "/etc/systemd/system/arivo-caddy.service";
 const UNIT_TEXT:&str="[Unit]
@@ -495,7 +496,7 @@ pub(crate) async fn provision(root: &Path) -> Result<()> {
     let archive = root.join("caddy.tar.gz");
     if !archive.exists() {
         let url = format!(
-            "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_{arch}.tar.gz"
+            "https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_{arch}.tar.gz"
         );
         let tmp = root.join("caddy.part");
         output(
@@ -825,10 +826,14 @@ pub(crate) async fn apply_caddy(
     }
     result
 }
-pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
-    let mut all = list(root)?;
+pub async fn update(
+    root: &Path,
+    item: &Deployment,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let before = list(root)?;
     let id = item.config.id();
-    let had = all.values().any(|r| {
+    let had = before.values().any(|r| {
         r.instance == id || crate::bindings::custom(r) && r.instance.ends_with(&format!(":{id}"))
     });
     let port = if item.config.direct_public {
@@ -837,8 +842,9 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
         item.config.publish
     };
     if !had && item.config.domains.is_empty() && port == 0 {
-        return Ok(());
+        return commit();
     }
+    let mut all = before.clone();
     let managed = item.config.domains.is_empty() || managed_listener(&all)?;
     ensure!(
         managed || !item.config.redirect_aliases,
@@ -884,9 +890,32 @@ pub async fn update(root: &Path, item: &Deployment) -> Result<()> {
             },
         );
     }
-    apply(root, &all).await?;
-    write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
+    commit_table(root, &before, &all, commit, apply).await?;
     firewall::prune(Path::new("/etc/arivo"), &all).await;
+    Ok(())
+}
+
+// The deployment lock covers both the routing table and the active manifest.
+// In particular a failed first deploy has no previous process to start again.
+async fn commit_table(
+    root: &Path,
+    before: &BTreeMap<String, Route>,
+    next: &BTreeMap<String, Route>,
+    commit: impl FnOnce() -> Result<()>,
+    publish: impl AsyncFn(&Path, &BTreeMap<String, Route>) -> Result<()>,
+) -> Result<()> {
+    let path = root.join("routes.json");
+    let data = serde_json::to_vec(next)?;
+    publish(root, next).await?;
+    if let Err(error) = write_atomic(&path, data, 0o600).and_then(|_| commit()) {
+        let live = publish(root, before).await;
+        if list(root).as_ref().ok() != Some(before) {
+            write_atomic(&path, serde_json::to_vec(before)?, 0o600)
+                .context("Не удалось вернуть предыдущий список маршрутов")?;
+        }
+        live.context("Не удалось восстановить маршруты прокси")?;
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1177,6 +1206,51 @@ mod tests {
         r.host = host;
         r.instance = "@panel".into();
         assert!(render(&build(&r)).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_manifest_commit_restores_live_and_saved_routes_even_without_a_running_predecessor()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mut route = Route {
+            host: "app.example.test".into(),
+            instance: "api:dev".into(),
+            target: "127.0.0.1:8080".into(),
+            paths: Default::default(),
+            redirect_to: None,
+            external: false,
+            enabled: true,
+            tcp: false,
+            binding_port: None,
+        };
+        let next = BTreeMap::from([(route.host.clone(), route.clone())]);
+        route.enabled = false;
+        for before in [
+            BTreeMap::new(),
+            BTreeMap::from([(route.host.clone(), route.clone())]),
+        ] {
+            let live = std::cell::RefCell::new(Vec::new());
+            let failure = commit_table(
+                root,
+                &before,
+                &next,
+                || {
+                    assert_eq!(list(root)?, next);
+                    bail!("simulated manifest failure")
+                },
+                async |_, table| {
+                    live.borrow_mut().push(table.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.to_string(), "simulated manifest failure");
+            assert_eq!(list(root)?, before);
+            assert_eq!(live.into_inner(), vec![next.clone(), before]);
+        }
         Ok(())
     }
     #[tokio::test]

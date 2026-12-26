@@ -87,6 +87,40 @@ pub fn active(root: &Path, id: &str) -> Result<Deployment> {
     ensure!(item.config.id() == id, "Неверная цель");
     Ok(item)
 }
+// Only an explicit removal receipt can invalidate a SQLite entry. An absent
+// directory (for example during recovery of a mount) is not proof of removal.
+pub(crate) fn deployment_index(
+    root: &Path,
+) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+    let _lock = lock_raw(root)?;
+    let base = root.join("instances");
+    let mut result = std::collections::BTreeMap::new();
+    if !base.try_exists()? {
+        return Ok(result);
+    }
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let active = entry.path().join("active.json");
+        let removed = entry.path().join("removed");
+        let (id, fingerprint) = if active.try_exists()? {
+            let item: Deployment = serde_json::from_slice(&read_limited(&active, 1024 * 1024)?)?;
+            (item.config.id(), Some(item.fingerprint()?))
+        } else if removed.try_exists()? {
+            (String::from_utf8(read_limited(&removed, 128)?)?, None)
+        } else {
+            continue;
+        };
+        ensure!(
+            entry.file_name() == workload_id(&id).as_str(),
+            "Неверная запись инстанса"
+        );
+        result.insert(id, fingerprint);
+    }
+    Ok(result)
+}
 /// Manifests reserve the port while an instance is stopped, even if a controller
 /// has not yet synced its copy of the deployment. Never return credentials.
 pub(crate) struct Reservation {
@@ -178,11 +212,11 @@ pub fn configure_access(root: &Path, cfg: &mut Config) -> Result<()> {
 pub(crate) fn save(root: &Path, item: &Deployment) -> Result<()> {
     let data = serde_json::to_vec(item)?;
     write_atomic(&control_dir(root, item).join("manifest.json"), &data, 0o600)?;
-    write_atomic(
-        &state_dir(root, &item.config.id()).join("active.json"),
-        data,
-        0o600,
-    )
+    let dir = state_dir(root, &item.config.id());
+    if dir.join("removed").try_exists()? {
+        fs::remove_file(dir.join("removed"))?;
+    }
+    write_atomic(&dir.join("active.json"), data, 0o600)
 }
 
 async fn user(name: &str) -> Result<u32> {
@@ -458,12 +492,16 @@ pub fn compose_path(item: &Deployment) -> Result<PathBuf> {
     };
     inside(&base, &item.config.source)
 }
-pub async fn preview(cfg: &Config) -> Result<Value> {
+pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
     cfg.validate()?;
     if cfg.method != Method::Compose {
+        if placement && !cfg.repo.is_empty() {
+            return Ok(json!({"changes":[],"revision":git_head(&cfg.repo,&cfg.branch).await?}));
+        }
         return Ok(json!({"changes":[]}));
     }
     let d;
+    let mut revision = None;
     let base = if cfg.repo.is_empty() {
         PathBuf::from(SOURCES)
     } else {
@@ -473,11 +511,15 @@ pub async fn preview(cfg: &Config) -> Result<Value> {
             .tempdir_in(APPS)?;
         let uid = user("arivo-reader").await?;
         std::os::unix::fs::chown(d.path(), Some(uid), None)?;
-        clone_git(&cfg.repo, &cfg.branch, d.path(), "arivo-reader").await?;
+        revision = Some(clone_git(&cfg.repo, &cfg.branch, d.path(), "arivo-reader").await?);
         inside(&d.path().join("repo"), &cfg.directory)?
     };
     let bytes = read_limited(&inside(&base, &cfg.source)?, 256 * 1024)?;
-    crate::compose::preview(&bytes, cfg)
+    let mut result = crate::compose::preview(&bytes, cfg)?;
+    if placement && let Some(commit) = revision {
+        result["revision"] = json!(commit);
+    }
+    Ok(result)
 }
 async fn stage(
     root: &Path,
@@ -859,9 +901,7 @@ async fn switch(
     }
     let apply = async {
         start(root, &mut item).await?;
-        crate::routes::update(root, &item).await?;
-        save(root, &item)?;
-        Ok::<(), anyhow::Error>(())
+        crate::routes::update(root, &item, || save(root, &item)).await
     }
     .await;
     if let Err(e) = apply {
@@ -871,8 +911,7 @@ async fn switch(
                 start(root, &mut old).await.context(
                     "Сбой нового релиза и восстановления прежней версии. Проверьте журнал",
                 )?;
-                crate::routes::update(root, &old).await?;
-                save(root, &old)?;
+                crate::routes::update(root, &old, || save(root, &old)).await?;
                 bail!("{e}. Предыдущий релиз восстановлен")
             }
             save(root, &old)?;
@@ -955,6 +994,16 @@ pub async fn deploy(
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
+fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()> {
+    // Addresses belong to the instance. Never resurrect a detached domain
+    // or silently discard current publications if an old build has no port.
+    old.domains.clone_from(&current.domains);
+    old.redirect_aliases = current.redirect_aliases;
+    old.publish = current.publish;
+    old.direct_public = current.direct_public;
+    configure_access(root, old)
+}
+
 pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
@@ -982,8 +1031,14 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
             item.config.redirect_aliases = false;
             item.config.publish = 0;
             item.config.direct_public = false;
-            crate::routes::update(root, &item).await?;
-            fs::remove_file(state_dir(root, id).join("active.json"))?;
+            crate::routes::update(root, &item, || {
+                let dir = state_dir(root, id);
+                write_atomic(&dir.join("removed"), id, 0o600)?;
+                fs::remove_file(dir.join("active.json"))?;
+                fs::File::open(dir)?.sync_all()?;
+                Ok(())
+            })
+            .await?;
             if item.config.direct {
                 crate::routes::firewall::after_direct_change(root).await;
             }
@@ -1040,22 +1095,13 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
                 rollback.config.id() == id,
                 "Не совпадает идентификатор инстанса"
             );
-            // A rollback must not reopen an HTTP port the owner has since closed.
-            rollback.config.publish = if rollback.config.port == 0 {
-                0
-            } else {
-                item.config.publish
-            };
-            rollback.config.direct_public =
-                item.config.direct_public && rollback.config.publish != 0;
-            configure_access(root, &mut rollback.config)?;
+            rollback_access(root, &mut rollback.config, &item.config)?;
             rollback.runtime.previous = Some(item.runtime.release.clone());
             return Ok(json!(switch(root, rollback, Some(item)).await?));
         }
     }
     item.runtime.changed = now();
-    crate::routes::update(root, &item).await?;
-    save(root, &item)?;
+    crate::routes::update(root, &item, || save(root, &item)).await?;
     Ok(json!(item))
 }
 pub async fn bind_addresses(
@@ -1101,12 +1147,14 @@ pub async fn bind_addresses(
     {
         crate::containers::resolve_endpoints(&mut item).await?;
     }
-    crate::routes::update(root, &item).await?;
-    if let Err(error) = save(root, &item) {
-        crate::routes::update(root, &previous).await?;
-        save(root, &previous)?;
-        return Err(error);
-    }
+    crate::routes::update(root, &item, || {
+        if let Err(error) = save(root, &item) {
+            save(root, &previous)?;
+            return Err(error);
+        }
+        Ok(())
+    })
+    .await?;
     Ok(json!(item))
 }
 

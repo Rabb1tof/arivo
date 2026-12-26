@@ -69,6 +69,8 @@ struct Plan {
     publish: u16,
     domains: Vec<String>,
     health: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    revision: String,
     #[serde(skip)]
     fingerprint: String,
 }
@@ -206,7 +208,7 @@ impl Placements {
                 release: String::new(),
             });
         }
-        let (config, fingerprint, _) = config_for(
+        let (config, fingerprint, mut revision) = config_for(
             node,
             fleet,
             input.source.as_deref(),
@@ -243,8 +245,30 @@ impl Placements {
                 );
                 step.preview = Some(hash.into());
             }
+            if !config.repo.is_empty() {
+                let sha = field(&review, "revision");
+                // Older agents can still honor a revision supplied by a
+                // transfer source. A new group needs at least one pinned SHA.
+                if !sha.is_empty() {
+                    ensure!(
+                        matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "{} · Неверная ревизия Git",
+                        step.name
+                    );
+                    ensure!(
+                        revision.is_empty() || revision == sha,
+                        "{} · Ветка Git изменилась. Проверьте размещение заново",
+                        step.name
+                    );
+                    revision = sha.to_owned();
+                }
+            }
             step.changes = review["changes"].as_array().map_or(0, Vec::len);
         }
+        ensure!(
+            config.repo.is_empty() || !revision.is_empty(),
+            "Агенты не подтвердили ревизию Git. Обновите агент перед размещением"
+        );
         let plan = Plan {
             id: Uuid::new_v4().to_string(),
             instance: config.id(),
@@ -258,6 +282,7 @@ impl Placements {
             publish: config.publish,
             domains: config.domains,
             health: config.health,
+            revision,
             fingerprint,
         };
         let mut state = self.0.lock().unwrap();
@@ -305,7 +330,7 @@ impl Placements {
         if let Some(src) = &plan.source {
             server_name(&nodes, src)?;
         }
-        let (cfg, signature, revision) = config_for(
+        let (cfg, signature, _) = config_for(
             node,
             fleet,
             plan.source.as_deref(),
@@ -338,7 +363,7 @@ impl Placements {
         for (index, target) in plan.targets.iter().cloned().enumerate() {
             let (store, node, fleet, job) =
                 (self.clone(), node.clone(), fleet.clone(), plan.id.clone());
-            let revision = revision.clone();
+            let revision = plan.revision.clone();
             let cfg = config.clone();
             tokio::spawn(Trace::current().scope(async move {
                 let data = json!({
@@ -353,6 +378,10 @@ impl Placements {
                         ensure!(
                             out["id"] == cfg.id() && out["runtime"]["running"] == true,
                             "Сервер не подтвердил запуск"
+                        );
+                        ensure!(
+                            revision.is_empty() || out["runtime"]["revision"] == revision,
+                            "Сервер не подтвердил ожидаемую ревизию Git"
                         );
                         Ok(text(&out["runtime"], "release")?.to_owned())
                     });

@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use tokio::process::Command;
@@ -92,6 +93,57 @@ fn compose_cmd(root: &Path, item: &Deployment) -> Command {
     ]);
     cmd
 }
+// A release owns a private rollback tag, never the source tag. Only use
+// names derived from the validated instance and release, and retain the
+// original image ID to detect a tag that was repointed outside Arivo.
+pub(crate) fn release_images(
+    dir: &Path,
+    name: &str,
+    release: &str,
+) -> Result<BTreeMap<String, String>> {
+    let mut images = BTreeMap::new();
+    ensure!(
+        release.len() == 32 && release.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Неверный релиз"
+    );
+    let tag = &release[..12];
+    let image = dir.join("image");
+    if image.try_exists()? {
+        images.insert(
+            format!("{name}:{tag}"),
+            String::from_utf8(read_limited(&image, 128)?)?,
+        );
+    }
+    let pins = dir.join("compose-images.json");
+    if pins.try_exists()? {
+        let services: BTreeMap<String, String> =
+            serde_json::from_slice(&read_limited(&pins, 16384)?)?;
+        for (service, id) in services {
+            ident(&service)?;
+            images.insert(format!("{name}-{}:{tag}", service.to_ascii_lowercase()), id);
+        }
+    }
+    ensure!(
+        images.values().all(|id| crate::versions::image_id(id)),
+        "Неизвестный образ релиза"
+    );
+    Ok(images)
+}
+
+pub(crate) async fn remove_release_tags(images: &BTreeMap<String, String>) -> Result<()> {
+    for (tag, id) in images {
+        let current = command(
+            docker().args(["image", "ls", "--no-trunc", "--quiet", tag]),
+            15,
+        )
+        .await?;
+        if current == *id {
+            command(docker().args(["image", "rm", "--no-prune", tag]), 60).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn prepare(
     root: &Path,
     item: &mut Deployment,
@@ -157,6 +209,7 @@ pub async fn prepare(
                 plan.missing.join(", ")
             );
             item.config.service = plan.selected;
+            let mut pins = BTreeMap::new();
             for (image, context, file) in plan.builds {
                 let dir = inside(path.parent().unwrap(), &context)?;
                 build(&dir, &file, &image, root, &item.config).await?;
@@ -179,6 +232,12 @@ pub async fn prepare(
                 };
                 let local = format!("{name}-{}:{tag}", service.to_lowercase());
                 command(docker().args(["tag", &id, &local]), 30).await?;
+                pins.insert(service.clone(), id);
+                write_atomic(
+                    &dir.join("compose-images.json"),
+                    serde_json::to_vec(&pins)?,
+                    0o600,
+                )?;
                 v["image"] = json!(local);
                 v["labels"] = json!({"io.arivo.instance":name,"io.arivo.release":tag});
             }
@@ -474,6 +533,30 @@ pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rollback_tags_require_a_valid_image_receipt_and_never_include_the_original_image()
+    -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let name = crate::runtime::workload_id("api:prod");
+        let release = "fedcba6543211234567890abcdef1234";
+        assert!(release_images(d.path(), &name, release)?.is_empty());
+        let hash = format!("sha256:{}", "a".repeat(64));
+        fs::write(d.path().join("image"), &hash)?;
+        assert_eq!(
+            release_images(d.path(), &name, release)?,
+            BTreeMap::from([(format!("{name}:fedcba654321"), hash.clone())])
+        );
+        let other = tempfile::tempdir()?;
+        let path = other.path().join("compose-images.json");
+        fs::write(&path, serde_json::to_vec(&json!({"Web":hash}))?)?;
+        assert_eq!(
+            release_images(other.path(), &name, release)?,
+            BTreeMap::from([(format!("{name}-web:fedcba654321"), hash)])
+        );
+        fs::write(path, br#"{"owner/app:latest":"wrong"}"#)?;
+        assert!(release_images(other.path(), &name, release).is_err());
+        Ok(())
+    }
     #[test]
     fn stopped_compose_and_rollback_cannot_resurrect_a_revoked_public_port() -> Result<()> {
         let d = tempfile::tempdir()?;

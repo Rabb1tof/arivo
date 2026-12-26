@@ -40,12 +40,18 @@ pub(super) fn fraction(n: Option<u64>, total: u64) -> String {
 }
 
 pub(super) fn clock_label(ts: i64) -> String {
-    ts.checked_add(10800)
-        .and_then(|t| Utc.timestamp_opt(t, 0).single())
-        .map_or_else(
-            || "Время неизвестно".into(),
-            |t| t.format("%d.%m · %H:%M МСК").to_string(),
-        )
+    crate::util::moscow_time(ts).map_or_else(
+        || "Время неизвестно".into(),
+        |t| {
+            format!(
+                "{:02}.{:02} · {:02}:{:02} МСК",
+                t.day(),
+                t.month() as u8,
+                t.hour(),
+                t.minute()
+            )
+        },
+    )
 }
 
 pub(super) fn header(s: &Snapshot, title: &str) -> String {

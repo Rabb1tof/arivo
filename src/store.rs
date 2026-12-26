@@ -171,7 +171,7 @@ impl Store {
     }
 
     pub async fn events(&self, kind: Option<String>, count: u32) -> Result<Vec<Value>> {
-        self.event_list(kind, None, count).await
+        self.event_list(kind, None, count, None).await
     }
     pub async fn security_summary(&self) -> Result<Value> {
         self.run(|c| {
@@ -193,14 +193,17 @@ impl Store {
         kind: Option<String>,
         target: Option<String>,
         count: u32,
+        after: Option<i64>,
     ) -> Result<Vec<Value>> {
         self.run(move |c| {
-            let mut s = c.prepare_cached(
+            // Advance from the oldest unread row, retaining newest-first API order.
+            let order = if after.is_some() { "ASC" } else { "DESC" };
+            let mut s = c.prepare_cached(&format!(
                 "SELECT id,ts,kind,message,target,actor,outcome,ip,login,client,method,reason FROM events
-                WHERE (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR target=?2)
-                ORDER BY id DESC LIMIT ?3",
-            )?;
-            let rows = s.query_map(params![kind, target, count.clamp(1, 500)], |r| {
+                WHERE id>?4 AND (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR target=?2)
+                ORDER BY id {order} LIMIT ?3",
+            ))?;
+            let rows = s.query_map(params![kind, target, count.clamp(1, 500), after.unwrap_or(0)], |r| {
                 Ok(json!({
                     "id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,
                     "kind":r.get::<_,String>(2)?,"message":r.get::<_,String>(3)?,
@@ -211,7 +214,11 @@ impl Store {
                     "reason":r.get::<_,Option<String>>(11)?
                 }))
             })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            if after.is_some() {
+                page.reverse();
+            }
+            Ok(page)
         })
         .await
     }
@@ -263,7 +270,9 @@ mod tests {
         .await?;
         db.record("deploy", Some(("app:dev", "git", "failed")), "second")
             .await?;
-        let items = db.event_list(None, Some("app:dev".into()), 20).await?;
+        let items = db
+            .event_list(None, Some("app:dev".into()), 20, None)
+            .await?;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["actor"], "git");
         assert_eq!(items[0]["outcome"], "failed");

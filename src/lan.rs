@@ -7,10 +7,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use axum_server::tls_rustls::RustlsConfig;
-use chrono::{Datelike, Utc};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, date_time_ymd,
+    KeyPair, KeyUsagePurpose,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -69,12 +68,12 @@ impl Identity {
         let mut p = CertificateParams::new(names.clone())?;
         p.distinguished_name.push(DnType::CommonName, "Arivo LAN");
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let now = Utc::now();
-        let date = |day: chrono::DateTime<Utc>| {
-            date_time_ymd(day.year(), day.month() as u8, day.day() as u8)
-        };
-        p.not_before = date(now - chrono::Duration::days(1));
-        p.not_after = date(now + chrono::Duration::days(365));
+        let today = time::OffsetDateTime::now_utc()
+            .date()
+            .midnight()
+            .assume_utc();
+        p.not_before = today - time::Duration::days(1);
+        p.not_after = today + time::Duration::days(365);
         let key = KeyPair::generate()?;
         // The issuing key is ephemeral. Only the server key is stored.
         let mut ca = CertificateParams::default();

@@ -75,7 +75,12 @@ impl Tasks {
             state: "running",
             message: String::new(),
         });
-        tasks.truncate(8);
+        // Reads have their own slot and can finish while a deployment is running.
+        if tasks.len() > 8
+            && let Some(i) = tasks.iter().rposition(|t| t.finished.is_some())
+        {
+            tasks.remove(i);
+        }
         Running {
             tasks: self.clone(),
             id,
@@ -157,5 +162,26 @@ mod tests {
             t.finished = Some(now() - 121);
         }
         assert!(log.list().is_empty());
+    }
+
+    #[test]
+    fn active_deploy_survives_completed_checks() {
+        let q = Tasks::default();
+        let write = q.start("app:prod", Method::Compose, "owner", "deploy", Some("long"));
+        for _ in 0..12 {
+            let check = q.start(
+                "other:dev",
+                Method::Docker,
+                "owner",
+                "project-version",
+                None,
+            );
+            check.finish(true, "ok");
+        }
+        let tasks = q.list();
+        assert_eq!(tasks.len(), 8);
+        assert!(tasks.iter().any(|t| t.id == "long" && t.finished.is_none()));
+        write.finish(true, "ok");
+        assert!(q.list().iter().any(|t| t.id == "long" && t.state == "done"));
     }
 }
