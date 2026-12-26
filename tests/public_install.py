@@ -43,11 +43,16 @@ def check_download(url, expected):
         raise AssertionError("The published installer did not match the release job")
 
 
+def documented(command, channel):
+    stable = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/latest/download"
+    return command in Path("README.md").read_text().replace(stable, channel)
+
+
 def uninstall(channel, role):
     url = channel + "/uninstall.sh"
     check_download(url, os.environ["UNINSTALL_HASH"])
     command = f"curl -fsSL {url} | sh -s -- "
-    assert command + "--dry-run" in Path("README.md").read_text()
+    assert documented(command + "--dry-run", channel)
     for flag in ["--dry-run", "--yes"]:
         proc = subprocess.run(
             ["bash", "-o", "pipefail", "-c", command + flag],
@@ -81,12 +86,15 @@ def main():
     assert role in ("panel", "agent", "docker")
     repo = os.environ["GITHUB_REPOSITORY"]
     assert re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repo)
-    channel = f"https://github.com/{repo}/releases/latest/download"
+    tag = os.environ["GITHUB_REF_NAME"]
+    assert re.fullmatch(r"v\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?", tag)
+    channel = (f"https://github.com/{repo}/releases/download/{tag}" if "-" in tag
+               else f"https://github.com/{repo}/releases/latest/download")
     url = channel + "/install.sh"
     check_download(url, expected)
     command = f"curl -fsSL {url} | sh" + {"panel": "", "agent": " -s -- agent",
                                         "docker": " -s -- --docker"}[role]
-    assert command in Path("README.md").read_text()
+    assert documented(command, channel)
     # The setup code belongs to this disposable machine. Never put it in job logs.
     proc = subprocess.run(
         ["bash", "-o", "pipefail", "-c", command],

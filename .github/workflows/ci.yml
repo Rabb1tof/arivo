@@ -237,10 +237,13 @@ jobs:
           unset SIGNING_KEY
           openssl pkey -in "$key" -pubout | cmp - packaging/release.pub
           export ARIVO_PAYLOAD_BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          channel="https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
+          if [[ "$version" == *-* ]]; then channel="$ARIVO_PAYLOAD_BASE"; fi
+          echo "ARIVO_CHANNEL=$channel" >> "$GITHUB_ENV"
           for arch in x86_64 aarch64; do
             dir="binaries/arivo-linux-$arch"
             (cd "$dir" && sha256sum -c arivo.sha256)
-            ARIVO_ARCH="$arch" ARIVO_VERSION="$version" sh packaging/package.sh "$dir/arivo" "$key" dist "https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
+            ARIVO_ARCH="$arch" ARIVO_VERSION="$version" sh packaging/package.sh "$dir/arivo" "$key" dist "$channel"
           done
           (cd dist && sha256sum -c SHA256SUMS && sh -n install.sh && sh -n uninstall.sh)
           echo "installer=$(sha256sum dist/install.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -249,6 +252,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          flags=(--latest)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags=(--prerelease --latest=false); fi
           {
             echo "## Arivo ${GITHUB_REF_NAME}"
             echo 'Панель для Linux с systemd и cgroup v2. Поддерживаются x86_64 и ARM64. Docker нужен только для контейнерных приложений.'
@@ -260,21 +265,25 @@ jobs:
             echo
             echo '### Установка панели'
             echo '```sh'
-            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh"
+            echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh"
             echo '```'
             echo 'Выберите нативную установку или Docker. Затем выберите Caddy, Traefik или работу без прокси и настройте вход в панель. Установщик выведет адрес и одноразовый код владельца.'
             echo
             echo 'Чтобы сразу выбрать контейнер, используйте'
             echo '```sh'
-            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh -s -- --docker"
+            echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh -s -- --docker"
             echo '```'
             echo 'Панель запускается без привилегий. Исполнитель на сервере управляет приложениями, Docker и systemd. Для перехода к нативной установке передайте --native.'
             echo
             echo '### Обновление'
-            echo '```sh'
-            echo 'sudo arivo update'
-            echo '```'
-            echo 'Обновление сохраняет текущий прокси и доступ. Проверьте адреса входа в «Настройки → Адреса». Прокси и правила UFW настраиваются отдельно для каждого узла в разделе «Сеть».'
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              echo 'Предварительная версия для тестовой установки. Установщик и канал обновлений закреплены за этим тегом. Для перехода на другую сборку используйте установщик нужного выпуска.'
+            else
+              echo '```sh'
+              echo 'sudo arivo update'
+              echo '```'
+              echo 'Обновление сохраняет текущий прокси и доступ. Проверьте адреса входа в «Настройки → Адреса». Прокси и правила UFW настраиваются отдельно для каждого узла в разделе «Сеть».'
+            fi
             echo
             echo '### Доступ к приложению'
             echo 'Для веб-домена Caddy или Traefik настраивает HTTPS. Без прокси порт приложения по умолчанию доступен только на сервере. «Прямой доступ по IP» открывает порт без шифрования и фильтров прокси. Docker может обходить UFW.'
@@ -285,14 +294,14 @@ jobs:
             echo
             echo '### Дополнительный сервер'
             echo '```sh'
-            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh -s -- agent"
+            echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh -s -- agent"
             echo '```'
             echo "Затем создайте приглашение в разделе «Серверы» и выполните \`sudo arivo join\` на дополнительном сервере."
             echo
             echo '### Удаление с текущего сервера'
             echo '**По умолчанию удаляются приложения Arivo и их данные.** Перед подтверждением проверьте список. Для сохранения приложений добавьте `-s -- --keep-apps` после `sh`.'
             echo '```sh'
-            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/uninstall.sh | sh"
+            echo "curl -fsSL $ARIVO_CHANNEL/uninstall.sh | sh"
             echo '```'
             echo 'Для предварительного просмотра используйте `sudo arivo uninstall --dry-run` с версии 0.1.1. Скрипт по ссылке работает и для 0.1.0.'
             echo
@@ -306,7 +315,7 @@ jobs:
             echo
             echo "[Руководство](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · [Результаты CI](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } > "$RUNNER_TEMP/release.md"
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest --title "Arivo $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release.md"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${flags[@]}" --title "Arivo $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release.md"
 
   verify-release:
     name: "Public curl · ${{ matrix.role }} · ${{ matrix.arch }}"

@@ -423,7 +423,7 @@ class LoginMethods(unittest.TestCase):
             with request.urlopen(request.Request(owner.base + "/healthz", method="HEAD",
                                  headers={"X-Arivo-Probe":"1"})) as probe:
                 self.assertTrue(uuid.UUID(probe.getheader("X-Arivo-Instance")))
-                self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+                self.assertRegex(version, r"^\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?$")
             with raw(owner, "/api/v1/auth/status", b"{}", {"Origin": owner.base}) as resp:
                 self.assertEqual(resp.getheader("X-Arivo-Version"), version)
             with request.urlopen(owner.base + "/") as page:
