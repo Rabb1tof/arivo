@@ -4,6 +4,24 @@ use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
 
 #[test]
+fn terminal_status_keeps_the_attempt_and_does_not_hide_the_next_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    report(root, first, "reverted", "restored")?;
+    let error = anyhow::anyhow!("could not switch");
+    record_failure(root, first, &error)?;
+    assert_eq!(status(root)?["last"]["state"], "reverted");
+    record_failure(root, second, &error)?;
+    let status = status(root)?;
+    assert_eq!(status["last"]["state"], "failed");
+    assert_eq!(status["last"]["request_id"], json!(second));
+    assert_eq!(status["last"]["message"], "could not switch");
+    Ok(())
+}
+
+#[test]
 fn service_must_be_inactive_with_no_main_or_control_process() {
     let properties = "MainPID=0\nControlPID=0\nActiveState=inactive\n";
     assert!(stopped(properties));

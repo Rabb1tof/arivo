@@ -137,6 +137,8 @@ enum Command {
         action: update::Op,
         #[arg(long)]
         expected: Option<String>,
+        #[arg(long, hide = true)]
+        request_id: Option<uuid::Uuid>,
     },
     /// Restore the previous binary and its matching state
     Rollback,
@@ -244,18 +246,16 @@ async fn start(args: Cli) -> Result<()> {
             );
             uninstall::uninstall(keep_apps, dry_run, yes).await?;
         }
-        Command::Update { action, expected } => {
-            let out = update::perform(action, expected.as_deref()).await;
-            if let Err(e) = &out {
-                update::record_failure(e);
-            }
-            util::print_line(serde_json::to_string_pretty(&out?)?)?;
+        Command::Update {
+            action,
+            expected,
+            request_id,
+        } => {
+            let out = update::perform(action, expected.as_deref(), request_id).await?;
+            util::print_line(serde_json::to_string_pretty(&out)?)?;
         }
         Command::Rollback => {
-            if let Err(e) = update::perform(update::Op::Rollback, None).await {
-                update::record_failure(&e);
-                return Err(e);
-            }
+            update::perform(update::Op::Rollback, None, None).await?;
         }
         Command::Join {
             control,

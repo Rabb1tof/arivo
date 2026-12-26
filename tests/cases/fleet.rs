@@ -36,6 +36,7 @@ impl Machine {
         let count = upgrades.clone();
         let socket = tokio::spawn(async move {
             let mut last = "idle";
+            let mut attempt = None;
             let mut active = std::collections::BTreeMap::new();
             while let Ok((mut stream, _)) = listener.accept().await {
                 let len = stream.read_u32().await.unwrap();
@@ -129,20 +130,23 @@ impl Machine {
                     Task::Update {
                         action: Op::Status, ..
                     } => {
-                        json!({"current":if last=="done"{TARGET}else{env!("CARGO_PKG_VERSION")},"configured":true,"available":TARGET,"last":{"state":last,"time":now()}})
+                        json!({"current":if last=="done"{TARGET}else{env!("CARGO_PKG_VERSION")},"configured":true,"available":TARGET,"last":{"state":last,"time":now()-15,"request_id":attempt}})
                     }
                     Task::Update {
                         action: Op::Apply,
                         expected,
+                        request_id,
                     } => {
                         assert_eq!(expected.as_deref(), Some(TARGET));
+                        assert!(request_id.is_some() && request_id != attempt);
+                        attempt = request_id;
                         let n = count.fetch_add(1, O::SeqCst);
                         last = if n == 0 && fail_first {
                             "reverted"
                         } else {
                             "done"
                         };
-                        json!({"state":"queued"})
+                        json!({"state":"queued","request_id":attempt})
                     }
                     _ => panic!("unexpected privileged operation"),
                 };

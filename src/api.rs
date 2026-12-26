@@ -547,6 +547,7 @@ async fn panel_call(s: &Web, grant: &Grant, action: &str, data: Value) -> Result
                 .run(crate::broker::Task::Update {
                     action: crate::update::Op::Rollback,
                     expected: None,
+                    request_id: None,
                 })
                 .await
         }

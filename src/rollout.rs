@@ -13,13 +13,48 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 #[derive(Clone, Serialize, Deserialize)]
 struct Step {
     id: String,
     name: String,
     state: String,
     since: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_queued: bool,
     message: String,
+}
+impl Step {
+    fn outcome<'a>(&self, status: &'a Value, version: &str) -> Option<(&'static str, &'a str)> {
+        let last = &status["last"];
+        let state = last["state"].as_str()?;
+        if let Some(id) = self.request_id {
+            // A legacy agent acknowledges only after replacing its previous
+            // result with "queued". Never relax matching for a tagged result.
+            if last["request_id"] != json!(id)
+                && !(self.legacy_queued && last.get("request_id").is_none())
+            {
+                return None;
+            }
+        } else if state != "done" && last["time"].as_i64().unwrap_or(0) < self.since {
+            // A plan already in progress during an upgrade has no saved ID or ack.
+            return None;
+        }
+        match state {
+            "done" if status["current"] == version => Some(("done", "Служба в сети")),
+            "reverted" | "rolled_back" => Some(("reverted", "Выполнен откат")),
+            "failed" => Some((
+                "failed",
+                last["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Обновление остановлено"),
+            )),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Plan {
@@ -78,6 +113,8 @@ fn order(nodes: &[Value], ids: &[String], version: &str) -> Result<Plan> {
             name,
             state: "waiting".into(),
             since: 0,
+            request_id: None,
+            legacy_queued: false,
             message: String::new(),
         });
     }
@@ -104,6 +141,7 @@ impl Rollout {
                 .run(Task::Update {
                     action: Op::Status,
                     expected: None,
+                    request_id: None,
                 })
                 .await
         } else {
@@ -120,6 +158,7 @@ impl Rollout {
                 .run(Task::Update {
                     action: Op::Check,
                     expected: None,
+                    request_id: None,
                 })
                 .await?;
         }
@@ -170,6 +209,8 @@ impl Rollout {
             }
             .into();
             step.message.clear();
+            step.request_id = None;
+            step.legacy_queued = false;
             db.save("rollout", &plan).await?;
             self.wake.notify_one();
         }
@@ -196,42 +237,42 @@ impl Rollout {
         let step = p.steps[index].clone();
         match step.state.as_str() {
             "waiting" => {
+                let id = Uuid::new_v4();
                 let target = &mut p.steps[index];
                 target.state = "applying".into();
                 target.since = now();
+                target.request_id = Some(id);
                 db.save("rollout", &p).await?;
-                let resp=self.request(&step.id,"system-update",json!({"action":"apply","version":p.version,"request_id":uuid::Uuid::new_v4().to_string()})).await;
-                if let Err(e) = resp {
-                    p.steps[index].state = "failed".into();
-                    p.steps[index].message = e.to_string();
+                let response = self
+                    .request(
+                        &step.id,
+                        "system-update",
+                        json!({"action":"apply","version":p.version,"request_id":id}),
+                    )
+                    .await;
+                let target = &mut p.steps[index];
+                match response {
+                    Ok(ack) => {
+                        target.legacy_queued =
+                            ack["state"] == "queued" && ack.get("request_id").is_none();
+                    }
+                    Err(e) => {
+                        target.state = "failed".into();
+                        target.message = e.to_string();
+                    }
                 }
             }
             "applying" => {
-                let (state, detail) = match self.request(&step.id, "update-status", json!({})).await
-                {
-                    Ok(status)
-                        if status["current"] == p.version && status["last"]["state"] == "done" =>
-                    {
-                        ("done", "Служба в сети")
-                    }
-                    Ok(status)
-                        if status["last"]["time"].as_i64().unwrap_or(0) >= step.since
-                            && matches!(
-                                status["last"]["state"].as_str(),
-                                Some("reverted" | "rolled_back")
-                            ) =>
-                    {
-                        ("reverted", "Выполнен откат")
-                    }
-                    Ok(status)
-                        if status["last"]["time"].as_i64().unwrap_or(0) >= step.since
-                            && status["last"]["state"] == "failed" =>
-                    {
-                        ("failed", "Обновление остановлено")
-                    }
-                    _ if now() - step.since > 300 => ("unknown", "Проверьте состояние узла"),
-                    _ => return Ok(true),
-                };
+                let status = self
+                    .request(&step.id, "update-status", json!({}))
+                    .await
+                    .ok();
+                let (state, detail) =
+                    match status.as_ref().and_then(|s| step.outcome(s, &p.version)) {
+                        Some(outcome) => outcome,
+                        _ if now() - step.since > 300 => ("unknown", "Проверьте состояние узла"),
+                        _ => return Ok(true),
+                    };
                 p.steps[index].state = state.into();
                 p.steps[index].message = detail.into();
                 db.audit("update", format!("{} · {detail}", step.name))
@@ -256,6 +297,45 @@ impl Rollout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn results_belong_to_an_attempt_regardless_of_agent_clock() -> Result<()> {
+        let legacy = json!({"id":"edge","name":"Edge","state":"applying","since":100,"message":""});
+        let mut step: Step = serde_json::from_value(legacy)?;
+        let mut status =
+            json!({"current":"2.0.0","last":{"time":85,"state":"failed","message":"disk full"}});
+        assert!(step.outcome(&status, "2.0.0").is_none());
+        status["last"]["time"] = json!(101);
+        assert_eq!(
+            step.outcome(&status, "2.0.0"),
+            Some(("failed", "disk full"))
+        );
+        let id = Uuid::new_v4();
+        step.request_id = Some(id);
+        assert!(step.outcome(&status, "2.0.0").is_none());
+        status["last"]["time"] = json!(85);
+        step.legacy_queued = true;
+        assert_eq!(
+            step.outcome(&status, "2.0.0"),
+            Some(("failed", "disk full"))
+        );
+        step.legacy_queued = false;
+        let step: Step = serde_json::from_value(serde_json::to_value(step)?)?;
+        for (state, result) in [
+            ("failed", "failed"),
+            ("reverted", "reverted"),
+            ("rolled_back", "reverted"),
+            ("done", "done"),
+        ] {
+            for time in [85, 115] {
+                status["last"] = json!({"state":state,"time":time,"request_id":Uuid::new_v4()});
+                assert!(step.outcome(&status, "2.0.0").is_none());
+                status["last"]["request_id"] = json!(id);
+                assert_eq!(step.outcome(&status, "2.0.0").unwrap().0, result);
+            }
+        }
+        assert!(step.outcome(&status, "3.0.0").is_none());
+        Ok(())
+    }
     #[test]
     fn release_precedence_matches_the_installer_for_prereleases_and_build_metadata() -> Result<()> {
         let v = semver::Version::parse("1.2.3")?;

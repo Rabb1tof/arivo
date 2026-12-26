@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use uuid::Uuid;
 const ROOT: &str = "/var/lib/arivo-executor";
 const BIN: &str = "/usr/local/bin/arivo";
 const HOME: &str = "/var/lib/arivo";
@@ -236,10 +237,12 @@ fn status(root: &Path) -> Result<Value> {
         "rollback":root.join("previous/arivo").is_file(),"last":last,"notes":cached["notes"]}),
     )
 }
-fn report(root: &Path, state: &str, detail: &str) -> Result<()> {
+fn report(root: &Path, request_id: Uuid, state: &str, detail: &str) -> Result<()> {
     write_atomic(
         &root.join("update-state.json"),
-        serde_json::to_vec(&json!({"state":state,"message":detail,"time":now()}))?,
+        serde_json::to_vec(
+            &json!({"state":state,"message":detail,"time":now(),"request_id":request_id}),
+        )?,
         0o600,
     )
 }
@@ -390,7 +393,7 @@ async fn healthy(svc: &str) -> Result<()> {
     }
     bail!("Проверка новой версии не пройдена")
 }
-pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
+pub async fn perform(op: Op, expected: Option<&str>, request_id: Option<Uuid>) -> Result<Value> {
     ensure!(
         crate::install::root(),
         "Запустите локальное обновление через sudo"
@@ -399,6 +402,16 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
     if op == Op::Status {
         return status(root);
     }
+    let id = request_id.unwrap_or_else(Uuid::new_v4);
+    let result = run(root, op, expected, id).await;
+    if matches!(op, Op::Apply | Op::Rollback)
+        && let Err(e) = &result
+    {
+        record_failure(root, id, e)?;
+    }
+    result
+}
+async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid) -> Result<Value> {
     let lock = fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -455,7 +468,7 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
     };
     let saved = tmp.path().join("before");
     let svc = service()?;
-    report(root, "switching", "Переключение версии")?;
+    report(root, id, "switching", "Переключение версии")?;
     stop(svc).await?;
     if let Err(e) = backup(&saved) {
         control("start", svc).await?;
@@ -477,6 +490,7 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
         healthy(svc).await?;
         report(
             root,
+            id,
             "reverted",
             "Сбой обновления. Восстановлены предыдущая версия и данные",
         )?;
@@ -489,24 +503,21 @@ pub async fn perform(op: Op, expected: Option<&str>) -> Result<Value> {
     if op == Op::Rollback {
         report(
             root,
+            id,
             "rolled_back",
             "Восстановлена предыдущая версия и база данных",
         )?;
     } else {
-        report(root, "done", "Проверка службы пройдена")?;
+        report(root, id, "done", "Проверка службы пройдена")?;
     }
     Ok(json!({"state":"done"}))
 }
-pub async fn broker(op: Op, expected: Option<String>) -> Result<Value> {
+pub async fn broker(op: Op, expected: Option<String>, request_id: Option<Uuid>) -> Result<Value> {
     if matches!(op, Op::Status | Op::Check) {
-        return perform(op, None).await;
+        return perform(op, None, None).await;
     }
     let root = Path::new(ROOT);
-    let cmd = if op == Op::Rollback {
-        "rollback"
-    } else {
-        "update"
-    };
+    let id = request_id.unwrap_or_else(Uuid::new_v4);
     let mut run = program("/usr/bin/systemd-run");
     run.args([
         "--quiet",
@@ -514,8 +525,12 @@ pub async fn broker(op: Op, expected: Option<String>) -> Result<Value> {
         "--unit=arivo-update",
         "--on-active=2s",
         BIN,
-        cmd,
+        "update",
     ]);
+    if op == Op::Rollback {
+        run.arg("rollback");
+    }
+    run.arg("--request-id").arg(id.to_string());
     if op == Op::Apply
         && let Some(ver) = expected
     {
@@ -523,15 +538,17 @@ pub async fn broker(op: Op, expected: Option<String>) -> Result<Value> {
         run.arg("--expected").arg(ver);
     }
     output(&mut run, 12, 1024).await?;
-    report(root, "queued", "Задание принято")?;
-    Ok(json!({"state":"queued"}))
+    report(root, id, "queued", "Задание принято")?;
+    Ok(json!({"state":"queued","request_id":id}))
 }
-pub fn record_failure(e: &anyhow::Error) {
-    let root = Path::new(ROOT);
-    let was_reverted = status(root).is_ok_and(|s| s["last"]["state"] == "reverted");
-    if !was_reverted {
-        let _ = report(root, "failed", &e.to_string());
+fn record_failure(root: &Path, id: Uuid, e: &anyhow::Error) -> Result<()> {
+    let reverted = status(root)
+        .is_ok_and(|s| s["last"]["state"] == "reverted" && s["last"]["request_id"] == json!(id));
+    if reverted {
+        return Ok(());
     }
+    report(root, id, "failed", &e.to_string())
+        .with_context(|| format!("{e:#}. Не удалось записать статус обновления"))
 }
 #[cfg(test)]
 mod tests {
