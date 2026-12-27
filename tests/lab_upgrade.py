@@ -115,6 +115,25 @@ def main():
         assert root("systemctl", "show", native, "-p", "User", "--value").startswith("arivo-")
         assert root("systemctl", "show", native, "-p", "MemoryMax", "--value") == str(32 * 1024**2)
         publish_fixture(current)
+        is_preview = "-" in target.split("+")[0]
+        if is_preview:
+            # Exercise the actual selector and systemd-run hand-off without
+            # publishing, reconfiguring DNS or replacing a trusted key.
+            releases = [dict(tag_name="v"+target,prerelease=True,draft=False,assets=[
+                dict(name="arivo-linux-"+platform.machine()+"."+ext,state="uploaded")
+                for ext in ["json","sig","gz"]])]
+            index = Path(work)/"prereleases.json"
+            index.write_text(json.dumps(releases))
+            root("install","-m","0600",str(index),str(channel/index.name))
+            preview = channel / "previews" / ("v"+target)
+            root("install","-d","-m","0700",str(preview))
+            for item in folder.iterdir():
+                root("install","-m","0600",str(item),str(preview/item.name))
+            panel.send("panel/release-track",{"track":"https://other.invalid"},400)
+            panel.send("panel/release-track",{"track":"stable"},400)
+            selected=panel.send("panel/release-track",{"track":"prerelease"})["release"]
+            assert selected["track"]=="prerelease" and not selected.get("available")
+            assert version(INSTALLED)==prior
         check = panel.send("panel/check-release")
         assert check["nodes"][0]["update_available"]
         status = check["release"]
@@ -123,7 +142,17 @@ def main():
         print("ok  verified_changelog_for_available_release")
         panel.send("panel/start-release", {"ids": ["local"], "version": "0.0.0"}, expected=400)
         assert version(INSTALLED) == prior
-        plan = panel.send("panel/start-release", {"ids": ["local"], "version": target})
+        request={"ids":["local"],"version":target}
+        if is_preview:
+            assert status["available_prerelease"] and status["track"]=="prerelease"
+            panel.send("panel/start-release",request,400)
+            panel.send("panel/start-release",request|dict(accept_prerelease=True,track="installed"),400)
+            request.update(accept_prerelease=True,track="prerelease")
+        plan=panel.send("panel/start-release",request)
+        if is_preview:
+            assert plan["plan"]["track"]=="prerelease"
+            assert root("cat","/etc/arivo/channel")==channel.as_uri()
+            print("ok  explicit signed prerelease channel selection and consent, installer source unchanged")
         assert plan["plan"]["steps"][0]["state"] == "waiting"
 
         def upgraded():
@@ -147,6 +176,9 @@ def main():
         assert not panel.send("panel/release")["nodes"][0]["update_available"]
         wait_until(lambda: panel.send("panel/release")["plan"]["steps"][0]["state"] == "done")
         completed = panel.send("panel/release")
+        if is_preview:
+            assert completed["release"]["track"]=="prerelease" and completed["release"]["prerelease"]
+            assert panel.send("panel/release-track",{"track":"installed"})["release"]["available"] is None
         attempt = completed["plan"]["steps"][0]["request_id"]
         assert attempt and completed["release"]["last"]["request_id"] == attempt
         print(f"ok  real_upgrade_{platform.machine()} {prior} -> {target} with the same app PID")

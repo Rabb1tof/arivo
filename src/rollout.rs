@@ -5,7 +5,7 @@ use crate::{
     fleet::Fleet,
     node::Node,
     now,
-    update::Op,
+    update::{Op, Track, preview},
     util::{field, text},
 };
 use anyhow::{Context, Result, ensure};
@@ -62,6 +62,8 @@ impl Step {
 #[derive(Clone, Serialize, Deserialize)]
 struct Plan {
     version: String,
+    #[serde(default)]
+    track: Track,
     steps: Vec<Step>,
 }
 #[derive(Clone)]
@@ -126,6 +128,7 @@ fn order(nodes: &[Value], ids: &[String], version: &str) -> Result<Plan> {
     steps.sort_by_key(|s| s.id != "local");
     Ok(Plan {
         version: version.into(),
+        track: Track::Installed,
         steps,
     })
 }
@@ -144,6 +147,7 @@ impl Rollout {
                 .broker
                 .run(Task::Update {
                     action: Op::Status,
+                    track: Track::Installed,
                     expected: None,
                     request_id: None,
                 })
@@ -156,21 +160,59 @@ impl Rollout {
         let _guard = self.gate.lock().await;
         let db = &self.node.db;
         let mut plan: Option<Plan> = db.load("rollout").await?;
+        let mut track: Track = db.load("release-track").await?.unwrap_or_default();
+        if op == "release-track" {
+            ensure!(
+                plan.as_ref().is_none_or(|p| !p.active()),
+                "Дождитесь окончания обновления"
+            );
+            let requested: Track = serde_json::from_value(data["track"].clone())
+                .context("Выберите канал обновлений")?;
+            let current = self.status().await?;
+            ensure!(current["configured"] == true, "Канал установки не настроен");
+            ensure!(
+                match requested {
+                    Track::Stable => current["official"] == true,
+                    Track::Prerelease => current["prerelease_supported"] == true,
+                    Track::Installed => true,
+                },
+                "Канал недоступен для этой установки"
+            );
+            if requested != track {
+                db.save("release-track", &requested).await?;
+                track = requested;
+                let label = match track {
+                    Track::Stable => "Стабильные выпуски",
+                    Track::Installed => "Канал установщика",
+                    Track::Prerelease => "Предрелизы",
+                };
+                db.audit("update", format!("Канал обновлений Arivo · {label}"))
+                    .await?;
+            }
+        }
         if op == "check-release" {
             self.node
                 .broker
                 .run(Task::Update {
                     action: Op::Check,
+                    track,
                     expected: None,
                     request_id: None,
                 })
                 .await?;
         }
         let mut status = self.status().await?;
+        crate::update::annotate(&mut status, track);
         status["history"] = json!(crate::update::history(include_str!("../CHANGELOG.md")));
         let mut nodes = self.fleet.nodes(&self.node).await?;
         let target = semver::Version::parse(field(&status, "available")).ok();
         for row in nodes.as_array_mut().context("Нет списка узлов")? {
+            let needs_new_agent = row["local"] != true
+                && track != Track::Installed
+                && !crate::fleet::Fleet::supports_tracks(field(row, "version"));
+            if needs_new_agent {
+                row["track_unsupported"] = json!(true);
+            }
             row["update_available"] = json!(
                 target
                     .as_ref()
@@ -188,12 +230,34 @@ impl Rollout {
                 field(&status, "available") == version,
                 "Версия изменилась. Обновите список"
             );
-            plan = Some(order(nodes.as_array().unwrap(), &ids, version)?);
+            ensure!(
+                data.get("track")
+                    .is_none_or(|_| Track::parse(&data).ok() == Some(track)),
+                "Канал изменился. Проверьте релиз заново"
+            );
+            ensure!(
+                !preview(version) || data["accept_prerelease"] == true,
+                "Подтвердите установку предрелиза"
+            );
+            ensure!(
+                !nodes.as_array().unwrap().iter().any(
+                    |r| r["track_unsupported"] == true && ids.iter().any(|key| r["id"] == *key)
+                ),
+                "Обновите старый агент до 0.11.0 через подписанный установщик"
+            );
+            let mut selected = order(nodes.as_array().unwrap(), &ids, version)?;
+            selected.track = track;
+            plan = Some(selected);
             db.save("rollout", &plan).await?;
             self.wake.notify_one();
         }
         if op == "retry-release" {
             let p = plan.as_mut().context("Нет задания")?;
+            ensure!(p.track == track, "Канал изменился. Сформируйте новый план");
+            ensure!(
+                !preview(&p.version) || data["accept_prerelease"] == true,
+                "Подтвердите повтор установки предрелиза"
+            );
             let step = p
                 .steps
                 .iter_mut()
@@ -262,7 +326,7 @@ impl Rollout {
                     .request(
                         &step.id,
                         "system-update",
-                        json!({"action":"apply","version":p.version,"request_id":id}),
+                        json!({"action":"apply","version":p.version,"request_id":id,"track":p.track,"accept_prerelease":preview(&p.version)}),
                     )
                     .await;
                 let target = &mut p.steps[index];

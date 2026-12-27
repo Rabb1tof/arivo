@@ -223,7 +223,7 @@ pub fn applied(cfg: &Config) -> Result<Value> {
 
 // Fetching a release or asset is idempotent. Only repeat transient reads,
 // never a validation, activation, policy denial or rate limit.
-async fn download(
+pub(crate) async fn download(
     client: &reqwest::Client,
     url: &str,
     limit: usize,

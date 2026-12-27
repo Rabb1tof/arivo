@@ -325,6 +325,12 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if op == "system-update" && !crate::update::Track::parse(data)?.initial() {
+            ensure!(
+                Self::supports_tracks(&link.version),
+                "Выбор канала требует агента 0.11.0 или новее"
+            );
+        }
         // Older agents ignore unrecognized JSON fields on cleanup-run.
         // Never allow a subset to turn into a full cleanup on that wire.
         if op.starts_with("disk-")
@@ -387,6 +393,9 @@ impl Fleet {
             );
         }
         link.request(op, &payload).await
+    }
+    pub(crate) fn supports_tracks(version: &str) -> bool {
+        semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 11))
     }
     fn supports_storage(version: &str) -> bool {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
