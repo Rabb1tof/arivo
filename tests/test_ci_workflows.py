@@ -1,6 +1,8 @@
 """Static checks for CI trust boundaries. No tokens or workflow commands are used."""
 
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 import yaml
@@ -43,6 +45,19 @@ class Workflows(unittest.TestCase):
         matrix = CI["jobs"]["published-upgrade"]["strategy"]["matrix"]
         self.assertEqual(set(matrix["arch"]), {"x86_64", "aarch64"})
         self.assertEqual(set(matrix["baseline"]), {"v0.3.3", "v0.14.0-rc.1"})
+
+    def test_importing_the_upgrade_fixture_preserves_its_binary_and_tag(self):
+        check = """import sys
+sys.path.insert(0,sys.argv[1])
+sys.argv = ["lab_published_upgrade.py", *sys.argv[2:]]
+arguments = sys.argv.copy()
+import lab_published_upgrade as upgrade
+assert sys.argv == arguments, sys.argv
+assert sys.argv[2] in upgrade.SCHEMAS
+"""
+        for tag in CI["jobs"]["published-upgrade"]["strategy"]["matrix"]["baseline"]:
+            subprocess.run([sys.executable, "-I", "-B", "-c", check, str(Path(__file__).parent),
+                            "dist/arivo", tag], check=True, timeout=15)
 
     def test_discovery_cannot_publish_from_a_branch_push(self):
         self.assertIn("integration/roadmap", CATALOG["on"]["push"]["branches"])

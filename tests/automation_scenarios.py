@@ -859,4 +859,5 @@ class Controlled(PanelCase):
             self.assertEqual(self.engine.actions,["package-upgrade"])
 
 if __name__=="__main__":
-    unittest.main(verbosity=2)
+    from http_scenarios import run_scenarios
+    run_scenarios()

@@ -485,4 +485,5 @@ class Delegation(unittest.TestCase):
 
 if __name__=="__main__":
     from identity_scenarios import Identities
-    unittest.main(verbosity=2)
+    from http_scenarios import run_scenarios
+    run_scenarios()

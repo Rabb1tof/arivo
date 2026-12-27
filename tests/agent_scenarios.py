@@ -415,4 +415,5 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    from http_scenarios import run_scenarios
+    run_scenarios()
