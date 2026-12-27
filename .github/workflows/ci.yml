@@ -3,7 +3,7 @@ name: Arivo CI
 on:
   push:
     branches: ['**']
-    tags: ['v*']
+    tags: ['v*', 'catalog-*']
   pull_request:
   workflow_dispatch:
 
@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -41,11 +42,17 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy,llvm-tools-preview --no-self-update
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Install disposable backup and catalog test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends restic skopeo python3-yaml
       - name: Check formatting, lint and run Rust tests
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
+      - name: Test Compose, signatures and changed recipe data
+        run: bash tests/check_catalog.sh
       - name: Test HTTP activation and session lifecycle
         run: |
           cargo build --locked
@@ -178,6 +185,10 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - name: Install backup test tools on the disposable runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends restic
       - name: Install browser for live deployment checks
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
@@ -207,6 +218,40 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  catalog-release:
+    name: Publish the verified catalog independently
+    needs: [quality, install]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/catalog-')
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sign each validated document and its index
+        env:
+          SIGNING_KEY: ${{ secrets.ARIVO_RELEASE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^catalog-[0-9][0-9A-Za-z._-]{0,50}$ ]]
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          openssl pkey -in "$key" -pubout | cmp - packaging/release.pub
+          python3 packaging/sign_catalog.py --key "$key" --label "$GITHUB_REF_NAME" --revision "$(git show -s --format=%ct HEAD)" --output arivo-catalog.json
+      - name: Publish only the signed catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" arivo-catalog.json --verify-tag --latest=false --prerelease \
+            --title "Каталог Arivo · $GITHUB_REF_NAME" \
+            --notes "Проекты → Шаблоны → Статус каталога. Требуется Arivo 0.7.0-rc.1 или новее. Установленные приложения сохраняют свои версии."
+
   release:
     name: Sign and publish a versioned release
     needs: [quality, install]
@@ -216,6 +261,7 @@ jobs:
     outputs:
       installer: ${{ steps.sign.outputs.installer }}
       uninstaller: ${{ steps.sign.outputs.uninstaller }}
+      catalog: ${{ steps.sign.outputs.catalog }}
     permissions:
       contents: write
     timeout-minutes: 10
@@ -251,6 +297,9 @@ jobs:
             (cd "$dir" && sha256sum -c arivo.sha256)
             ARIVO_ARCH="$arch" ARIVO_VERSION="$version" sh packaging/package.sh "$dir/arivo" "$key" dist "$channel"
           done
+          python3 packaging/sign_catalog.py --key "$key" --label "$GITHUB_REF_NAME" --revision "$(git show -s --format=%ct HEAD)" --output dist/arivo-catalog.json
+          (cd dist && sha256sum arivo-catalog.json >> SHA256SUMS)
+          echo "catalog=$(sha256sum dist/arivo-catalog.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           (cd dist && sha256sum -c SHA256SUMS && sh -n install.sh && sh -n uninstall.sh)
           echo "installer=$(sha256sum dist/install.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "uninstaller=$(sha256sum dist/uninstall.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -350,6 +399,7 @@ jobs:
         env:
           HASH: ${{ needs.release.outputs.installer }}
           UNINSTALL_HASH: ${{ needs.release.outputs.uninstaller }}
+          CATALOG_HASH: ${{ needs.release.outputs.catalog }}
           ROLE: ${{ matrix.role }}
         run: |
           (cd dist && sha256sum -c arivo.sha256)

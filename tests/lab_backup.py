@@ -1,0 +1,129 @@
+"""Real restic and Compose checks on the disposable GitHub runner only."""
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import tempfile
+import uuid
+
+from lab_remove_instance import remove
+from lab_services import connect, mutate, root
+
+
+def rehearse(panel, app, sql=False):
+    key = app["id"]
+    release = app["runtime"]["release"]
+    mutate(panel, "backup-create", id=key, release="stale", confirm=True, expected=400)
+    saved = mutate(panel, "backup-create", id=key, release=release, confirm=True)
+    assert saved["created"] and not saved["checked"] and saved["bytes"] > 0
+    assert len(saved["volumes"]) == (2 if sql else 1)
+    if sql:
+        assert set(saved["exports"]) == {"pg-postgres.sql", "db-mariadb.sql"}
+    else:
+        assert "sqlite-1.db" in saved["exports"]
+    request = dict(id=key, snapshot=saved["snapshot"], confirm=True)
+    mutate(panel, "backup-verify", **(request | {"id":"another:prod"}), expected=400)
+    result = mutate(panel, "backup-verify", keep=True, **request)
+    assert result["item"]["checked"] >= saved["created"]
+    assert result["result"]["isolated"] and result["result"]["databases"] == (2 if sql else 0)
+    trial = result["result"]["trial"]["key"]
+    assert trial.startswith("arivo-check-")
+    assert panel.node("backup-status")["trials"][0]["key"] == trial
+    def restored(service):
+        container = root("docker", "ps", "-q", "--filter", "label=com.docker.compose.project="+trial,
+                         "--filter", "label=com.docker.compose.service="+service)
+        assert container and not root("docker", "port", container)
+        return container
+    if sql:
+        assert root("docker","exec",restored("pg"),"psql","-U","postgres","-Atc","SELECT answer FROM proof") == "42"
+        assert root("docker","exec",restored("db"),"sh","-ec",
+                    'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -Nse "SELECT answer FROM demo.proof"') == "42"
+    else:
+        web = restored("web")
+        assert root("docker", "exec", web, "/bin/busybox", "cat", "/data/proof") == "persisted"
+        assert root("docker", "exec", web, "/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8900/ready") == "ok"
+    mutate(panel, "backup-discard", key=trial, id="another:prod", confirm=True, expected=400)
+    mutate(panel, "backup-discard", key=trial, id=key, confirm=True)
+    assert not panel.node("backup-status")["trials"]
+    assert not root("docker", "ps", "-aq", "--filter", "name=arivo-check-")
+    assert not root("docker", "volume", "ls", "-q", "--filter", "name=arivo-check-")
+    assert any(v["snapshot"] == saved["snapshot"] and v["checked"]
+               for v in mutate(panel, "backup-refresh")["items"])
+    current = next(r for r in panel.node("projects") if r["id"] == key)
+    assert current["runtime"]["running"] and current["runtime"]["release"] == release
+
+
+def file_backup(panel, web, app):
+    status = panel.node("backup-status")
+    assert status["installed"] and status["executor"]
+    password = secrets.token_urlsafe(27)
+    settings = dict(kind="local", namespace="test-" + uuid.uuid4().hex[:8],
+                    password=password, keep=2)
+    mutate(panel, "backup-save", expected=400, initialize=True, settings=settings, stored=False)
+    info = mutate(panel, "backup-save", initialize=True, settings=settings, stored=True)
+    assert password not in json.dumps(info) and info["settings"]["keep"] == 2
+    with tempfile.TemporaryDirectory() as work:
+        source = Path(work) / "proof.db"
+        db = sqlite3.connect(source)
+        db.execute("CREATE TABLE sample AS SELECT 42 AS answer")
+        db.commit()
+        db.close()
+        root("docker", "cp", str(source), web + ":/data/proof.db")
+    rehearse(panel, app)
+    assert root("docker", "exec", web, "/bin/busybox", "cat", "/data/proof") == "persisted"
+    assert password not in json.dumps(panel.node("backup-status"))
+    print("ok  encrypted backup, isolated clone with SQLite, no traffic to the clone or live replacement")
+
+
+def real_sql(panel):
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        return
+    yaml = """services:
+  pg:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${APP_PASSWORD:?}
+    volumes: [pages:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  db:
+    image: mariadb:11.8
+    environment:
+      MARIADB_ROOT_PASSWORD: ${APP_PASSWORD:?}
+    volumes: [records:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+volumes:
+  pages: {}
+  records: {}
+"""
+    config = dict(project="records"+uuid.uuid4().hex[:6], instance="test", method="compose",
+                  source="compose.yaml", compose_yaml=yaml, service="pg",
+                  env={"APP_PASSWORD":secrets.token_urlsafe(24)})
+    preview = mutate(panel, "preview", config=config)
+    app = mutate(panel, "deploy", config=config, preview=preview["hash"])
+    try:
+        targets = app["runtime"]["targets"]
+        pg = next(t.split(":",1)[1] for t in targets if "-pg-" in t)
+        db = next(t.split(":",1)[1] for t in targets if "-db-" in t)
+        root("docker","exec",pg,"psql","-U","postgres","-c","CREATE TABLE proof AS SELECT 42 AS answer")
+        root("docker","exec",db,"sh","-ec",
+             'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -e "CREATE DATABASE demo; CREATE TABLE demo.proof AS SELECT 42 AS answer"')
+        rehearse(panel, app, True)
+        assert root("docker","exec",pg,"psql","-U","postgres","-Atc","SELECT answer FROM proof") == "42"
+        assert root("docker","exec",db,"sh","-ec",
+                    'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -Nse "SELECT answer FROM demo.proof"') == "42"
+        print("ok  PostgreSQL and MariaDB dumps, cold volumes, SQL responses in isolated verification")
+    finally:
+        remove(panel, app, True)
+
+
+if __name__ == "__main__":
+    real_sql(connect())

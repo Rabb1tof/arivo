@@ -131,6 +131,9 @@ def main():
         assert root("docker", "inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", web) == "on-failure"
         assert not root("docker", "port", web)
         root("docker", "exec", web, "/bin/sh", "-ec", "echo persisted >/data/proof")
+        if p.node("backup-status")["installed"]:
+            from lab_backup import file_backup
+            file_backup(p, web, projects[created[0]])
         native = projects[created[2]]["runtime"]["targets"][0].removeprefix("systemd:")
         assert int(root("systemctl", "show", "-p", "MemoryMax", "--value", native)) == 64 * 1024**2
         old = projects[created[0]]["runtime"]["release"]

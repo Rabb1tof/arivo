@@ -2,12 +2,14 @@
 
 import filecmp
 import hashlib
+import json
 import os
 import platform
 import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from urllib import request
 
@@ -30,14 +32,14 @@ def check_download(url, expected):
                 "--max-time",
                 "25",
                 "--max-filesize",
-                "65536",
+                "622592",
                 url,
             ],
             capture_output=True,
             check=False,
         )
         if probe.returncode == 0 and hashlib.sha256(probe.stdout).hexdigest() == expected:
-            break
+            return probe.stdout
         time.sleep(4)
     else:
         raise AssertionError("The published installer did not match the release job")
@@ -129,6 +131,19 @@ def main():
     panel = Panel(url)
     assert panel.send("auth/status")["activation"]
     panel.enroll(code)
+    signed = json.loads(check_download(channel + "/arivo-catalog.json", os.environ["CATALOG_HASH"]))
+    before = panel.node("projects")
+    check = panel.node("catalog-check", {"package": signed, "request_id": str(uuid.uuid4())})
+    assert check["available"] and check["label"] == tag
+    candidate = panel.node("catalog-status")["available"]
+    assert candidate["count"] >= 22
+    assert panel.node("catalog-apply", {"hash": candidate["hash"], "request_id": str(uuid.uuid4())})["applied"]
+    signed["payload"] += " "
+    panel.node("catalog-check", {"package": signed, "request_id": str(uuid.uuid4())}, 400)
+    assert panel.node("catalog-status")["active"]["label"] == tag
+    assert any(t.get("catalog") == tag for t in panel.node("templates"))
+    assert panel.node("projects") == before
+    print("ok  public_catalog_independent_activation_and_tamper_rejection", platform.machine())
     access = panel.send("panel/access")
     if access["lan"]:
         assert "https://" + access["lan"]["address"] in proc.stdout
