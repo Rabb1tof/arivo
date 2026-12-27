@@ -171,7 +171,9 @@ impl Link {
             "package-list" | "package-install-plan" | "package-upgrade-plan" | "template-plan" => {
                 220
             }
-            "backup-create" | "backup-verify" | "package-upgrade" | "package-install" => 7500,
+            "dependency-plan" => 900,
+            "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
+            | "package-install" => 7500,
             _ if Node::read_only(op) => 25,
             _ => 900,
         };
@@ -392,7 +394,7 @@ impl Fleet {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
-        if op.starts_with("package-") {
+        if op.starts_with("package-") || op == "dependency-plan" {
             return control;
         }
         if op == "system-update" {

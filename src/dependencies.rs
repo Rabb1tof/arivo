@@ -377,9 +377,8 @@ impl Report {
     }
 }
 
-pub fn capture(item: &Deployment, dir: &Path) -> Result<()> {
-    let base = runtime::release_dir(item);
-    let prefix = match item.config.directory.as_str() {
+pub(crate) fn inspect_locks(base: &Path, directory: &str) -> Result<Report> {
+    let prefix = match directory {
         "" | "." => "repo".to_owned(),
         v => format!("repo/{v}"),
     };
@@ -387,7 +386,7 @@ pub fn capture(item: &Deployment, dir: &Path) -> Result<()> {
     let mut budget = 8 * 1024 * 1024;
     for name in LOCKS {
         let path = format!("{prefix}/{name}");
-        let Ok(file) = crate::sources::open(&base, &path, true) else {
+        let Ok(file) = crate::sources::open(base, &path, true) else {
             continue;
         };
         let size = file.metadata()?.len();
@@ -412,6 +411,10 @@ pub fn capture(item: &Deployment, dir: &Path) -> Result<()> {
     }
     report.normalize();
     bound(&mut report)?;
+    Ok(report)
+}
+pub fn capture(item: &Deployment, dir: &Path) -> Result<()> {
+    let report = inspect_locks(&runtime::release_dir(item), &item.config.directory)?;
     write_atomic(
         &dir.join("components.json"),
         serde_json::to_vec(&json!({"revision":item.runtime.revision,"report":report}))?,

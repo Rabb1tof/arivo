@@ -47,6 +47,9 @@ pub enum Task {
         release: String,
         links: bool,
     },
+    DependencyUpdate {
+        request: Box<crate::dependency_update::Request>,
+    },
     ApplicationUpdate {
         id: String,
         refresh: bool,
@@ -68,6 +71,11 @@ pub enum Task {
     Software,
     Inventory,
     DeploymentIndex,
+    DeployTools {
+        method: crate::deploy::Method,
+        git: bool,
+        ssh: bool,
+    },
     ReadDeployment {
         id: String,
         fingerprint: String,
@@ -287,6 +295,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             ..
         } | Task::Backup { .. }
             | Task::RecipeUpdate { .. }
+            | Task::DependencyUpdate { .. }
             | Task::Packages { .. }
     );
     let work = execute(task, root);
@@ -477,9 +486,15 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         }
         Task::Packages { action, data } => crate::packages::execute(root, &action, &data).await,
         Task::RecipeUpdate { request } => crate::template_update::execute(root, *request).await,
+        Task::DependencyUpdate { request } => {
+            crate::dependency_update::execute(root, *request).await
+        }
         Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
         Task::Software => Ok(json!(crate::software::scan(true).await?)),
         Task::DeploymentIndex => Ok(json!(crate::runtime::deployment_index(root)?)),
+        Task::DeployTools { method, git, ssh } => {
+            crate::deploy_tools::inspect(method, git, ssh).await
+        }
         Task::ReadDeployment { id, fingerprint } => {
             let _guard = crate::runtime::lock_raw(root)?;
             let item = crate::runtime::active(root, &id)?;

@@ -351,6 +351,8 @@ async fn monitoring_and_update_grants_are_separate() {
     }
     for op in [
         "save-rule",
+        "package-requirements",
+        "dependency-plan",
         "deploy",
         "lifecycle",
         "service-config",

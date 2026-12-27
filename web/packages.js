@@ -30,6 +30,11 @@ const labels = {
   'docker-compose-plugin': 'Docker Compose',
   'docker-compose-v2': 'Docker Compose',
   'docker-buildx-plugin': 'Сборка образов Docker',
+  'docker-buildx': 'Сборка образов Docker',
+  'docker-compose': 'Docker Compose',
+  'openssh-client': 'Клиент OpenSSH для Git',
+  'openssh-clients': 'Клиент OpenSSH для Git',
+  smartmontools: 'Диагностика дисков SMART',
   podman: 'Контейнеры Podman',
   git: 'Репозитории Git',
   rsync: 'Синхронизация файлов',
@@ -120,6 +125,22 @@ function systemCard(system, pending, windowResult) {
   );
 }
 
+function componentAction(data, p) {
+  const next = (data.updates || []).find((change) => change.id === p.id);
+  if (!p.current)
+    return button('install-preview', 'Проверить', {
+      id: p.name,
+      title: 'Проверить установку ' + p.name,
+      disabled: !p.trusted || p.held || !!data.pending,
+    });
+  if (!next) return html`<span class="good">Установлен</span>`;
+  return button('component-upgrade', 'Обновить…', {
+    id: next.id,
+    title: 'Проверить обновление ' + p.name,
+    disabled: !next.trusted || next.held || !!data.pending,
+  });
+}
+on('component-upgrade', (id) => review('upgrade', { packages: [id] }));
 function installOptions(data) {
   return card(
     'Установить компонент',
@@ -135,9 +156,14 @@ function installOptions(data) {
                 html`<div class="grant-row">
                   <div class="spread wrap">
                     <b>${labels[p.name] || p.name}</b>
-                    ${p.current ? button('os-updates', 'Установлен', { title: 'Проверить обновления ' + p.name }) : button('install-preview', 'Проверить', { id: p.name, title: 'Проверить установку ' + p.name, disabled: !p.trusted || !!data.pending })}
+                    ${componentAction(data, p)}
                   </div>
-                  <small class="break">${p.name} · ${p.current || p.version} · ${p.source}</small>
+                  <small class="break"
+                    >${p.name} ·
+                    ${p.current && p.current !== p.version ? versions(p) : p.current || p.version} ·
+                    ${p.source}</small
+                  >
+                  ${p.held ? html`<small class="warn">Версия удерживается на сервере.</small>` : ''}
                   ${p.trusted || p.current ? '' : html`<span class="warn">Не подтверждён источник</span>`}
                 </div>`,
             )
@@ -325,8 +351,9 @@ onForm('os-preview', async (d, f) => {
   await review('upgrade', request);
 });
 
-async function review(mode, request) {
-  const node = state.node;
+export async function review(mode, request, inline = null) {
+  const node = inline?.node || state.node;
+  const valid = () => (inline ? inline.valid() : node === state.node);
   dialog(
     'Проверка пакетов',
     html`<div id="os-wait" role="status">Менеджер пакетов проверяет версии и зависимости…</div>`,
@@ -335,7 +362,7 @@ async function review(mode, request) {
   const op = 'package-' + mode;
   let r;
   try {
-    r = await call(op + '-plan', request);
+    r = await call(op + '-plan', request, undefined, node);
   } catch (e) {
     if (marker.isConnected)
       dialog(
@@ -345,7 +372,11 @@ async function review(mode, request) {
       );
     return;
   }
-  if (!marker.isConnected || node !== state.node) return;
+  if (!marker.isConnected) return;
+  if (!valid()) {
+    marker.textContent = 'Изменился сервер или способ запуска. Проверьте компоненты заново.';
+    return;
+  }
   const later = !!request.start;
   const canApply = r.changes.length > 0 && r.blocked.length === 0;
   const text = later ? 'Запланировать' : mode === 'install' ? 'Установить' : 'Обновить';
@@ -354,7 +385,7 @@ async function review(mode, request) {
     ['Зависимости', true],
   ];
   dialog(
-    'План · ' + target(),
+    'План · ' + nodeName(state.nodes.find((n) => n.id === node) || { id: node }),
     html`<div class="col">
       ${r.blocked.map((s) => html`<p class="warn" role="alert">${s}</p>`)}
       ${!r.changes.length && !r.blocked.length ? html`<p>Выбранная версия уже установлена. Изменений не требуется.</p>` : ''}
@@ -395,9 +426,26 @@ async function review(mode, request) {
       <div>${button('close', canApply ? 'Отмена' : 'Закрыть')}</div>
     </div>`,
   );
-  if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request });
+  if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request, inline });
 }
 onForm('os-approve', async (d, f) => {
+  const scope = plans.get(f);
+  if (scope?.inline) {
+    if (!scope.inline.valid())
+      throw Error('Сервер или способ запуска изменился. Проверьте компоненты заново.');
+    const { r, op, request } = scope;
+    if (r.possible_reboot && !d.impact)
+      throw Error('Подтвердите, что учли возможную перезагрузку.');
+    return scope.inline.apply(op, {
+      ...request,
+      start: r.start,
+      end: r.end,
+      plan: r.plan,
+      transaction: r.transaction,
+      confirm: true,
+      impact: !!d.impact,
+    });
+  }
   const { node, r, op, request } = plans.get(f);
   if (node !== state.node) throw Error('Сервер изменился. Откройте расчёт повторно.');
   if (r.possible_reboot && !d.impact) throw Error('Подтвердите, что учли возможную перезагрузку.');

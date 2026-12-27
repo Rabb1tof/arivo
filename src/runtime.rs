@@ -519,6 +519,30 @@ pub async fn git_head(
     anyhow::bail!("Ветка или тег Git не найдены")
 }
 
+/// Read a candidate with the same restricted Git job used for detection.
+/// The temporary checkout is never used for a build or served to a client.
+pub(crate) async fn review_checkout(
+    root: &Path,
+    cfg: &Config,
+) -> Result<(tempfile::TempDir, String)> {
+    let access = crate::connections::git_for(root, &cfg.connections.git, &cfg.project, &cfg.repo)?;
+    mkdir(Path::new(APPS), 0o711)?;
+    let dir = tempfile::Builder::new()
+        .prefix("review-")
+        .tempdir_in(APPS)?;
+    let (uid, _) = user("arivo-reader").await?;
+    std::os::unix::fs::chown(dir.path(), Some(uid), None)?;
+    let revision = clone_git(
+        &cfg.repo,
+        &cfg.branch,
+        dir.path(),
+        "arivo-reader",
+        access.as_ref(),
+    )
+    .await?;
+    Ok((dir, revision))
+}
+
 pub async fn detect(
     root: &Path,
     repo: &str,
@@ -1256,6 +1280,43 @@ pub async fn deploy(
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
+/// Only called with the executor's recomputed candidate under deployment.lock.
+pub(crate) async fn apply_dependency_update(
+    root: &Path,
+    old: Deployment,
+    mut cfg: Config,
+    images: Option<&crate::versions::Reviewed>,
+    revision: Option<&str>,
+    manifests: std::collections::BTreeMap<String, String>,
+) -> Result<Deployment> {
+    ensure!(
+        cfg.id() == old.config.id()
+            && cfg.template.is_empty()
+            && old.config.template.is_empty()
+            && cfg.method == old.config.method,
+        "Назначение обновления изменилось"
+    );
+    configure_access(root, &mut cfg)?;
+    ensure!(
+        cfg.direct == old.config.direct,
+        "Режим прокси изменился. Проверьте публикацию в настройках запуска"
+    );
+    crate::routes::check_addresses(root, &cfg)?;
+    let mut next = stage(
+        root,
+        cfg,
+        Some(old.runtime.release.clone()),
+        images.map(|review| review.hash.as_str()),
+        None,
+        images,
+        revision,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}. Запуск текущей версии не прерывался"))?;
+    next.runtime.registry_manifests = manifests;
+    switch(root, next, Some(old)).await
+}
+
 /// The caller owns deployment.lock, the active release and the reviewed pins.
 pub(crate) async fn apply_template(
     root: &Path,

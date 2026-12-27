@@ -52,6 +52,7 @@ impl Op {
             "ports-apply"
                 | "catalog-apply"
                 | "template-apply"
+                | "dependency-apply"
                 | "backup-save"
                 | "package-refresh"
                 | "package-install"
@@ -98,6 +99,8 @@ impl Op {
                     | "dependencies"
                     | "dependency-attach"
                     | "dependency-requests"
+                    | "dependency-plan"
+                    | "dependency-apply"
                     | "template-plan"
                     | "template-apply"
                     | "backup-status"
@@ -278,6 +281,20 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "node",
+        "dependency-plan",
+        "dependencies",
+        "read",
+        "Сравнить установленную сборку с готовым коммитом или образом",
+    ),
+    Op::new(
+        "node",
+        "dependency-apply",
+        "dependencies",
+        "install",
+        "Обновить приложение из проверенной сборки с подтверждением владельца",
+    ),
+    Op::new(
+        "node",
         "dependency-requests",
         "dependencies",
         "change",
@@ -324,6 +341,13 @@ pub static OPS: &[Op] = &[
         "app-updates",
         "change",
         "Приостановить или отменить очередь обновлений",
+    ),
+    Op::new(
+        "node",
+        "package-requirements",
+        "components",
+        "read",
+        "Проверить компоненты сервера для выбранного способа развёртывания",
     ),
     Op::new(
         "node",
@@ -1403,6 +1427,8 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
         "dependencies"
         | "dependency-attach"
         | "dependency-requests"
+        | "dependency-plan"
+        | "dependency-apply"
         | "template-plan"
         | "template-apply"
         | "backup-create"
