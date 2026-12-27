@@ -327,6 +327,15 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if matches!(
+            op,
+            "package-requirements" | "dependency-plan" | "dependency-apply"
+        ) {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 1)),
+                "Обновите агент до 0.11.1 для проверки компонентов и обновления зависимостей"
+            );
+        }
         // Old agents accept optional fields they cannot enforce. Never report
         // a verified connection or a private-only result from such an agent.
         if op == "source-access" && Self::needs_git_verification(data) {

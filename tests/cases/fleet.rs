@@ -332,6 +332,8 @@ async fn expired_invite_is_rejected_before_connection() -> Result<()> {
 async fn monitoring_and_update_grants_are_separate() {
     assert!(!Fleet::at_least("0.10.0-rc.1", (0, 11, 0)));
     assert!(Fleet::at_least("0.11.0-rc.1", (0, 11, 0)));
+    assert!(!Fleet::at_least("0.11.0", (0, 11, 1)));
+    assert!(Fleet::at_least("0.11.1-rc.1", (0, 11, 1)));
     for data in [
         json!({"action":"save","verify_account":true}),
         json!({"action":"save","defer_host":true}),

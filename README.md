@@ -10,6 +10,7 @@
 <p align="center">
   <a href="#установка">Установка</a> ·
   <a href="./CHANGELOG.md">История версий</a> ·
+  <a href="./docs/roadmap.md">План предрелизов</a> ·
   <a href="#первый-вход">Первый вход</a> ·
   <a href="#вход-по-ip">Вход по IP</a> ·
   <a href="./docs/domains.md">Домены и HTTPS</a> ·
