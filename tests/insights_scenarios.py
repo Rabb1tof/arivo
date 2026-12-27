@@ -106,6 +106,42 @@ class Insights(unittest.TestCase):
         self.assertEqual(node("advisories",dict(query="example-lib"))["total"],0)
         node("dependency-attach",operation(**body),400)
 
+    def test_review_and_apply_need_the_same_instance_and_separate_deploy_authority(self):
+        reader=self.token(["applications","dependencies"],True)
+        apps=self.token(["applications"],True)
+        reports=self.token(["dependencies"],True)
+        installer=self.owner.send("panel/api-keys",dict(action="create",name="dep-updater",
+            policy=policy(zones=["applications","dependencies"],rights=["read","install"],mode="allow",
+                          targets=[dict(node="local",project="store",instance="prod")],full_spec=True)))["token"]
+        check=dict(id=self.app,release=self.release,reference="release/latest")
+        apply=operation(**check,expires=self.now+800,plan="stale",confirm=True)
+        def api(key,op,body,status):
+            return machine(self.owner,key,"control/nodes/local/"+op,body,status)
+        def rpc(key,op,args):
+            body=dict(jsonrpc="2.0",id=17,method="tools/call",
+                      params=dict(name="node_"+op.replace("-","_"),arguments=dict(node="local",**args)))
+            return machine(self.owner,key,"mcp",body)["result"]
+        spec=machine(self.owner,apps,"openapi.json")["paths"]
+        for op,body in [("dependency-plan",check),("dependency-apply",apply)]:
+            self.assertIn("/nodes/{node}/"+op,spec)
+            for key in [apps,reports]:
+                api(key,op,body,403)
+                self.assertTrue(rpc(key,op,body)["isError"])
+            for key in [reader,installer]:
+                api(key,op,body|dict(id="other:prod"),403)
+                self.assertTrue(rpc(key,op,body|dict(id="other:prod"))["isError"])
+        api(reader,"dependency-apply",apply,403)
+        self.assertTrue(rpc(reader,"dependency-apply",apply)["isError"])
+        # A checked target with no executor cannot become an approved operation.
+        api(reader,"dependency-plan",check,400)
+        api(installer,"dependency-apply",apply,400)
+        self.assertTrue(rpc(installer,"dependency-apply",apply)["isError"])
+        self.owner.node("dependency-plan",check|dict(confirm=True),400)
+        self.owner.node("dependency-plan",check|dict(release="old"),400)
+        self.owner.node("dependency-plan",check|dict(config={"start":"changed"}),400)
+        self.owner.node("dependency-apply",operation(**check,plan="stale",confirm=False,expires=self.now+30),400)
+        self.assertEqual(self.owner.node("dependencies",dict(id=self.app))["release"],self.release)
+
     def test_scoped_api_mcp_and_time_correlation(self):
         token=self.token(["logs","diagnostics","dependencies"],True)
         denied=self.token(["applications"])

@@ -39,7 +39,19 @@ async function run() {
     page.setDefaultTimeout(7500);
     page.on('pageerror', (err) => consoleErrors.push(err.message));
     let checkingInvalidCode = false;
+    let expectingMissingIndex = false;
+    const expectMissingIndex = () => {
+      expectingMissingIndex = true;
+    };
     page.on('console', (msg) => {
+      if (
+        expectingMissingIndex &&
+        msg.location().url.endsWith('/nodes/local/package-install-plan') &&
+        /Failed to load resource.*400/.test(msg.text())
+      ) {
+        expectingMissingIndex = false;
+        return;
+      }
       if (
         checkingInvalidCode &&
         msg.location().url.endsWith('/api/v1/auth/begin') &&
@@ -420,6 +432,15 @@ async function run() {
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./deploy_tools_browser.cjs')({
+      page,
+      nav,
+      shot,
+      assertNoOverflow,
+      expectMissingIndex,
+    });
+    assert.equal(expectingMissingIndex, false);
+    await require('./dependency_update_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./insights_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
     await nav('settings');
     await by('.section-links [data-id=appearance]').click();

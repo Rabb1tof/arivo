@@ -733,7 +733,7 @@ async fn call(
     } else if h.get("x-arivo-task").is_some_and(|v| v == "1")
         && matches!(
             action.as_str(),
-            "deploy" | "bind-domains" | "lifecycle" | "remove-instance"
+            "deploy" | "dependency-apply" | "bind-domains" | "lifecycle" | "remove-instance"
         )
     {
         s.node.write_operation(&action, data, true).await

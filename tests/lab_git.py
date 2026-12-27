@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib import error, request, parse
 from lab_services import connect, root, mutate, snapshot_log
 from lab_remove_instance import remove
+from lab_dependency_update import private_update, confirm
 
 
 class GitEndpoint(BaseHTTPRequestHandler):
@@ -266,6 +267,10 @@ def check_actions(p, url, path):
             "FROM arivo-test:local\n"
             "RUN echo snapshot-marker >&2; echo PASSWORD=sensitive-fixture >&2; exit 23\n")
         commit(path, "intentionally failing Dockerfile")
+        update = p.node("dependency-plan", dict(id=final["id"], release=final["runtime"]["release"], reference="dev"))
+        assert update["changed"] and "snapshot-marker" not in snapshot_log(p, target)
+        failure = mutate(p, "dependency-apply", expected=400, **confirm(update))
+        assert "собрать Docker-образ" in failure["error"] and project_rows()["test"] == final
         failure = mutate(p, "deploy", update_id=final["id"], expected=400)
         assert "собрать Docker-образ" in failure["error"]
         saved = snapshot_log(p, target)
@@ -330,8 +335,8 @@ def private_repository(panel, server, ca):
         assert item["runtime"]["running"] and "connections" not in item
         assert server.access not in json.dumps([scan,refs,item,profile,account,panel.node("projects")])
         mutate(panel, "detect", branch="main", expected=400, **args)
-        cfg.update(branch="main", connections={"git":account["id"]})
-        item = mutate(panel, "deploy", edit=True, config=cfg)
+        cfg.update(branch="main", connections={"git":account["id"]}, env={"MARKER":"app-secret-marker"})
+        item = mutate(panel, "deploy", edit=True, merge_env=True, config=cfg)
         assert not mutate(panel, "project-version", id=item["id"])["available"]
         found=panel.node("dependencies",dict(id=item["id"]))
         assert found["reported"] and found["artifact"]==item["runtime"]["revision"]
@@ -344,6 +349,7 @@ def private_repository(panel, server, ca):
         assert any(row["changes"] for row in events["items"])
         assert server.access not in json.dumps(events) and "do-not-export" not in json.dumps(events)
         print("ok  exact private commit lock file, sanitized Git update links and change history")
+        item = private_update(panel, item, Path(server.base) / "team" / "sample.git", run, commit, server.access)
         remove(panel, item, True)
         print("ok  private_git_one_time_access_filtered_repository_list_pinned_commit_and_saved_update")
     finally:

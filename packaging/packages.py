@@ -86,6 +86,8 @@ def details(data, changes, warnings, services, start_space=0):
     changes.sort(key=lambda r:r["id"])
     mode = data["mode"]
     requested = set(data["names"])
+    if mode=="install" and any(r["name"]=="docker-compose" and not re.match(r"^(?:\d+:)?(?:[2-9]|\d{2,})\.",r["version"]) for r in changes):
+        warnings.append("Нужен подключаемый модуль Docker Compose версии 2 или новее. Проверьте доступные источники пакетов.")
     if mode=="install" and any(r["current"] for r in changes):
         warnings.append("Требуется обновить уже установленные зависимости. Сначала согласуйте их в обновлениях ОС.")
     if any(not c["trusted"] for c in changes):

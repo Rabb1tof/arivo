@@ -46,6 +46,30 @@ test('Private Git links keep subgroups, installation prefix and custom port', ()
   );
 });
 
+test('GitLab account links keep the installation prefix and request API and repository read scopes', () => {
+  for (const target of ['https://gitlab.com', 'https://git.example.test:8443/prefix']) {
+    const option = grantLink({
+      kind: 'git',
+      target,
+      provider: 'gitlab',
+      base: target + '/',
+      account: true,
+    });
+    const url = new URL(option.href);
+    assert.equal(url.origin + url.pathname, target + '/-/user_settings/personal_access_tokens');
+    assert.equal(url.searchParams.get('scopes'), 'read_api,read_repository');
+  }
+  assert.throws(() =>
+    grantLink({
+      kind: 'git',
+      target: 'https://gitlab.com/',
+      provider: 'gitlab',
+      base: 'https://other.invalid/',
+      account: true,
+    }),
+  );
+});
+
 test('Git rejects URL credentials, non-HTTPS browsing and path rewrites', () => {
   for (const url of [
     'https://me:sample@host/repo.git',

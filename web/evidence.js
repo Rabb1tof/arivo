@@ -21,6 +21,7 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh, go } from './client.js';
 import { nodeName } from './targets.js';
+import { openDependencyUpdate, updateAction } from './dependency-update.js';
 
 const labels = {
   attention: 'Требуют внимания',
@@ -47,6 +48,8 @@ const hashes = new WeakMap();
 
 export async function dependencies(top, p, signal) {
   const initial = await call('dependencies', { id: p.id }, signal);
+  if (initial.release !== p.runtime.release)
+    throw Error('Релиз сменился во время проверки. Обновите карточку.');
   const title = (row) => row.label + ' · ' + short(row.artifact) + ' · ' + row.count;
   let current = initial;
   let generation = 0;
@@ -92,7 +95,10 @@ export async function dependencies(top, p, signal) {
       },
       signal,
     );
-    if (f.isConnected && ticket === generation) draw(reply);
+    if (f.isConnected && ticket === generation) {
+      if (reply.release !== initial.release) return refresh();
+      draw(reply);
+    }
   }
   return {
     view: html`${top}
@@ -115,6 +121,7 @@ export async function dependencies(top, p, signal) {
               'Найти',
             )}
             <div class="actions">
+              ${updateAction(p)}
               ${initial.artifact ? button('dependency-add', 'Загрузить отчёт', { symbol: 'plus' }) : ''}
               ${initial.has_git ? button('dependency-pr', 'Найти PR и MR', { symbol: 'branch' }) : ''}
               ${button('insights-open', 'Безопасность', { symbol: 'security' })}
@@ -143,6 +150,12 @@ onForm('dependency-filter', () => deps().load());
 onChange('dependency-filter', () => deps().load());
 on('dependency-page', (i) => deps().load(Number(i)));
 on('dependency-open', (id) => go('dependencies', id));
+on('dependency-update', (commit) => {
+  const page = deps();
+  if (!page || (commit && (!page.p.repo || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commit))))
+    throw Error('Для обновления откройте зависимости выбранного проекта и проверьте коммит.');
+  openDependencyUpdate(page.p, commit || '');
+});
 on('dependency-add', () => {
   const data = deps().current();
   dialog(

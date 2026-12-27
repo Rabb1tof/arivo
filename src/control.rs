@@ -247,7 +247,7 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
     }
-    if op.name.starts_with("package-") {
+    if op.name.starts_with("package-") || op.name == "dependency-plan" {
         return server["control"] == true;
     }
     if op.name == "system-update" {
@@ -456,6 +456,23 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нужно право просмотра обращений"
         );
     }
+    if matches!(op.name, "dependency-plan" | "dependency-apply") {
+        ensure!(
+            p.templates.is_empty(),
+            "Обновление готовой сборки недоступно при ограничении по шаблонам"
+        );
+        for name in ["project-version", "dependencies", "dependency-plan"] {
+            let read = permission::lookup("node", name).context("Проверка сборки недоступна")?;
+            ensure!(
+                p.check(read, node, &resource, data)? == Mode::Allow,
+                "Нужен доступ к версии и зависимостям инстанса"
+            );
+        }
+        if op.name == "dependency-apply" {
+            let deploy = permission::lookup("node", "deploy").context("Обновление недоступно")?;
+            p.check(deploy, node, &resource, &json!({"update_id":resource}))?;
+        }
+    }
     if op.name == "dependency-requests"
         || data["config"].get("connections").is_some()
         || data.get("git_access").is_some()
@@ -551,6 +568,13 @@ async fn execute(
                         && p.mode_for(read, node, "") == Mode::Allow
                         && p.mode_for(read, observer, "") == Mode::Allow
                 });
+            }
+        }
+        "package-requirements" => {
+            for tool in value["tools"].as_array_mut().into_iter().flatten() {
+                if let Some(choices) = tool["providers"].as_array_mut() {
+                    choices.retain(|name| p.packages.iter().any(|allowed| name == allowed));
+                }
             }
         }
         "package-list" => {

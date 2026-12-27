@@ -181,7 +181,14 @@
   .mobilebar .row {
     gap: 5px;
   }
+  .mobilebar > .row:last-child {
+    min-width: 0;
+  }
+  .mobilebar > .row:last-child > .icon {
+    flex-shrink: 0;
+  }
   .mobilebar .miniNode {
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 6px;

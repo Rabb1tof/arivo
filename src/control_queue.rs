@@ -420,6 +420,30 @@ pub(super) async fn submit(
         details["Порядок обновления"] = json!(targets.join(" → "));
         details["Начало окна"] = json!(data["start"].as_i64());
     }
+    if op.name == "dependency-apply" {
+        let checked=node_call(s,node,"dependency-plan",json!({
+            "id":text(&data,"id")?,"release":text(&data,"release")?,"reference":data["reference"],
+            "expires":data["expires"]
+        })).await?;
+        ensure!(
+            data["confirm"] == true
+                && checked["changed"] == true
+                && data["reference"] == checked["reference"]
+                && data["expires"] == checked["expires"]
+                && text(&data, "plan")? == text(&checked, "plan")?,
+            "План обновления приложения устарел"
+        );
+        details["Проверенная версия"] = checked["reference"].clone();
+        details["План действует до"] = checked["expires"].clone();
+        for row in checked["artifacts"].as_array().into_iter().flatten() {
+            details[format!("Сборка · {}", field(row, "label"))] = json!(format!(
+                "{} → {}",
+                field(row, "current"),
+                field(row, "target")
+            ));
+        }
+        details["Изменений в отчётах"] = checked["diff"]["count"].clone();
+    }
     if op.name == "template-apply" {
         details["Переход на основную версию"] = json!(data["approval"]["major"] == true);
         details["План действует до"] = data["approval"]["expires"].clone();
@@ -563,6 +587,11 @@ async fn run(
             }
             if value["runtime"]["release"].is_string() {
                 out["release"] = value["runtime"]["release"].clone()
+            }
+            if request.operation.name == "dependency-apply" {
+                out["release"] = value["release"].clone();
+                out["revision"] = value["revision"].clone();
+                out["healthy"] = value["healthy"].clone();
             }
             record.result = Some(out)
         } else {

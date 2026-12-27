@@ -171,7 +171,9 @@ impl Link {
             "package-list" | "package-install-plan" | "package-upgrade-plan" | "template-plan" => {
                 220
             }
-            "backup-create" | "backup-verify" | "package-upgrade" | "package-install" => 7500,
+            "dependency-plan" => 900,
+            "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
+            | "package-install" => 7500,
             _ if Node::read_only(op) => 25,
             _ => 900,
         };
@@ -325,6 +327,32 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if matches!(op, "package-install-plan" | "package-install")
+            && matches!(
+                data["component"].as_str(),
+                Some(
+                    "smartmontools"
+                        | "openssh-client"
+                        | "openssh-clients"
+                        | "docker-buildx"
+                        | "docker-compose"
+                )
+            )
+        {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 1)),
+                "Для этого компонента обновите агент до 0.11.1"
+            );
+        }
+        if matches!(
+            op,
+            "package-requirements" | "dependency-plan" | "dependency-apply"
+        ) {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 1)),
+                "Обновите агент до 0.11.1 для проверки компонентов и обновления зависимостей"
+            );
+        }
         // Old agents accept optional fields they cannot enforce. Never report
         // a verified connection or a private-only result from such an agent.
         if op == "source-access" && Self::needs_git_verification(data) {
@@ -426,7 +454,7 @@ impl Fleet {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
-        if op.starts_with("package-") {
+        if op.starts_with("package-") || op == "dependency-plan" {
             return control;
         }
         if op == "system-update" {

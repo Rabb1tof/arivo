@@ -1,4 +1,5 @@
 import {
+  $,
   html,
   button,
   card,
@@ -12,7 +13,8 @@ import {
   toast,
   empty,
 } from './components.js';
-import { state, call, mutate, refresh } from './client.js';
+import { state, call, mutate, refresh, signedIn } from './client.js';
+import { review } from './packages.js';
 
 const missing = 'Нет данных';
 const fmt = (n) => (n == null ? missing : bytes(n));
@@ -147,10 +149,10 @@ export async function diskPanel(signal) {
               <details class="disk-group">
                 <summary>Расширенные настройки</summary>
                 <p>
-                  При наличии smartctl можно проверить состояние накопителей. Здесь же можно
-                  подключить подготовленный раздел только для чтения.
+                  Проверьте состояние накопителей по SMART. Если нужна утилита smartctl, панель
+                  предложит её установить. Здесь же можно подключить раздел для чтения.
                 </p>
-                ${button('disk-devices', 'Проверить накопители', { symbol: 'disk' })}
+                ${button('disk-devices', 'Накопители и SMART', { symbol: 'disk' })}
               </details>`
       }
     </div>`,
@@ -217,20 +219,28 @@ on('disk-details', async (key, b) => {
 });
 on('disk-devices', async (_, b) => {
   const report = await measure('disk-devices', b);
-  if (!report) return;
+  if (report) devicesReport(report);
+});
+function devicesReport(report, note = '') {
   dialog(
     'Накопители',
     html`<div class="col">
       <h3>Состояние SMART</h3>
+      ${note ? html`<p role="status">${note}</p>` : ''}
+      ${!report.detected ? html`<p>Список накопителей недоступен. Проверьте lsblk на сервере.</p>` : ''}
       ${
-        !report.detected
-          ? html`<p>Список накопителей недоступен.</p>`
-          : !report.supported
-            ? html`<p>
-                На сервере нет smartctl. Для чтения SMART потребуется пакет smartmontools.
-              </p>`
+        !report.supported
+          ? html`<p>
+                На сервере нет smartctl. Для чтения SMART потребуется пакет smartmontools. На
+                виртуальных серверах гипервизор может скрывать диски и после установки.
+              </p>
+              ${observed() ? '' : report.smart_install === true ? button('smart-install', 'Установить smartmontools', { kind: 'primary' }) : html`<small>${report.smart_install === false ? 'Для установки из панели нужен сервер с APT или DNF.' : 'Обновите агент до 0.11.1, чтобы установить smartmontools из панели.'}</small>`}`
+          : !report.detected
+            ? ''
             : !report.devices.length
-              ? empty('Доступные физические диски не обнаружены.')
+              ? empty(
+                  'Доступные физические диски не обнаружены. Проверьте, открывает ли гипервизор или RAID-контроллер доступ к дискам.',
+                )
               : report.devices.map(
                   (d) =>
                     html`<article class="grant-row">
@@ -256,21 +266,85 @@ on('disk-devices', async (_, b) => {
                     </article>`,
                 )
       }
-      <h3>Подключение для чтения</h3>
-      ${report.prepared.map(
-        (row) =>
-          html`<article class="grant-row">
-            <b>${row.target}</b><small class="break">${row.fs} · UUID ${row.uuid}</small>
-            ${button('disk-review', 'Проверить подключение', { id: row.target })}
-          </article>`,
-      )}
-      ${report.prepared.length ? '' : empty(report.table ? 'Нет подготовленных точек подключения.' : 'Не удалось проверить /etc/fstab.')}
-      <small
-        >Доступны подготовленные администратором разделы ext4 по UUID с пустым каталогом в /mnt.
-        Обязательные параметры в /etc/fstab — noauto,ro,nodev,noexec,nosuid,noload и 0 0. Панель не
-        меняет разметку и не форматирует диски.</small
-      >
+      ${
+        report.supported && report.devices.some((d) => d.smart?.passed == null)
+          ? html`<small
+              >smartctl установлен. Если статус недоступен, диск может спать или гипервизор и
+              RAID-контроллер не передают данные SMART.</small
+            >`
+          : ''
+      }
+      <details ${report.prepared.length ? 'open' : ''}>
+        <summary>Подключить раздел для чтения</summary>
+        ${report.prepared.map(
+          (row) =>
+            html`<article class="grant-row">
+              <b>${row.target}</b><small class="break">${row.fs} · UUID ${row.uuid}</small>
+              ${button('disk-review', 'Проверить подключение', { id: row.target })}
+            </article>`,
+        )}
+        ${report.prepared.length ? '' : empty(report.table ? 'Нет подготовленных точек подключения.' : 'Не удалось проверить /etc/fstab.')}
+        <small
+          >Доступны подготовленные администратором разделы ext4 по UUID с пустым каталогом в /mnt.
+          Обязательные параметры в /etc/fstab — noauto,ro,nodev,noexec,nosuid,noload и 0 0. Панель
+          не меняет разметку и не форматирует диски.</small
+        >
+      </details>
     </div>`,
+  );
+}
+
+on('smart-install', () => {
+  const node = state.node;
+  const anchor = $('[data-action=disk-devices]');
+  const valid = () => node === state.node && anchor?.isConnected && !observed();
+  if (!valid()) throw Error('Проверьте выбранный сервер заново.');
+  return review(
+    'install',
+    { component: 'smartmontools' },
+    {
+      node,
+      valid,
+      back: () => {
+        if (valid()) anchor.click();
+      },
+      async apply(op, payload) {
+        dialog(
+          'Диагностика дисков',
+          html`<p id="smart-progress" role="status">
+            Сверяем план, устанавливаем smartmontools и проверяем версию…
+          </p>`,
+        );
+        const progress = $('#smart-progress');
+        const status = (message, error = false) => {
+          if (!signedIn() || node !== state.node) return;
+          if (!progress.isConnected) return toast(message);
+          progress.setAttribute('role', error ? 'alert' : 'status');
+          progress.textContent = message;
+        };
+        let installed = false;
+        try {
+          const result = await mutate(op, payload, node);
+          if (result.state === 'pending')
+            return status('Запрос отправлен владельцу на подтверждение.');
+          installed = true;
+          if (!valid()) return;
+          status('Пакет установлен. Повторно проверяем SMART…');
+          const report = await mutate('disk-devices', {}, node);
+          if (!valid()) return;
+          const note = report.supported
+            ? 'smartmontools установлен. Проверка завершена.'
+            : 'Пакет установлен, но smartctl не найден в /usr/sbin. Проверьте состав пакета.';
+          if (progress.isConnected) devicesReport(report, note);
+          else toast(note);
+        } catch (error) {
+          status(
+            (installed ? 'Пакет установлен. Не удалось повторить проверку. ' : '') + error.message,
+            true,
+          );
+        }
+      },
+    },
   );
 });
 on('disk-review', async (target, b) => {

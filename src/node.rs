@@ -153,10 +153,12 @@ impl Node {
                 | "disk-overview"
                 | "disk-history"
                 | "package-list"
+                | "package-requirements"
                 | "package-install-plan"
                 | "package-upgrade-plan"
                 | "installed-recipe"
                 | "dependencies"
+                | "dependency-plan"
                 | "advisories"
                 | "template-plan"
                 | "deployment-tasks"
@@ -439,7 +441,8 @@ impl Node {
                 .ok()
                 .map(str::to_owned),
             "service-control" | "service-config" | "service-restart" | "bind-domains"
-            | "lifecycle" | "remove-instance" | "project-version" | "template-apply" => {
+            | "lifecycle" | "remove-instance" | "project-version" | "template-apply"
+            | "dependency-apply" => {
                 let id = field(&data, "id");
                 (id.len() <= 150
                     && id.split(':').count() <= 2
@@ -457,6 +460,7 @@ impl Node {
                     crate::trace::Trace::failure(&action, e);
                     let label = match action.as_str() {
                         "deploy" => "Развёртывание",
+                        "dependency-apply" => "Обновление приложения и зависимостей",
                         "preview" => "Предпросмотр Compose",
                         "lifecycle" => "Изменение состояния инстанса",
                         "remove-instance" => "Удаление инстанса",
@@ -666,6 +670,7 @@ impl Node {
                     .run(crate::broker::Task::CheckInstance { id, release })
                     .await
             }
+            "package-requirements" => crate::deploy_tools::call(self, &data).await,
             "package-list"
             | "package-install-plan"
             | "package-upgrade-plan"
@@ -685,11 +690,10 @@ impl Node {
             }
             "templates" | "catalog-status" | "catalog-check" | "catalog-apply"
             | "installed-recipe" => crate::recipes::call(self, action, &data).await,
-            "template-plan" | "template-apply" | "source-files" | "port-status"
-            | "project-version" | "bind-domains" | "projects" | "preview" | "deploy" | "detect"
-            | "lifecycle" | "remove-instance" | "git-rule" | "save-rule" => {
-                self.project_call(action, data).await
-            }
+            "dependency-plan" | "dependency-apply" | "template-plan" | "template-apply"
+            | "source-files" | "port-status" | "project-version" | "bind-domains" | "projects"
+            | "preview" | "deploy" | "detect" | "lifecycle" | "remove-instance" | "git-rule"
+            | "save-rule" => self.project_call(action, data).await,
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
             "save-storage" => {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();

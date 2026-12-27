@@ -349,11 +349,30 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("confirm", "boolean", true),
         ],
         "dependency-requests" => &[("id", "string", true)],
+        "dependency-plan" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("reference", "string", false),
+            ("expires", "integer", false),
+        ],
+        "dependency-apply" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("reference", "string", true),
+            ("expires", "integer", true),
+            ("plan", "string", true),
+            ("confirm", "boolean", true),
+        ],
         "template-plan" => &[("id", "string", true), ("values", "object", false)],
         "template-apply" => &[
             ("id", "string", true),
             ("values", "object", false),
             ("approval", "object", true),
+        ],
+        "package-requirements" => &[
+            ("method", "string", true),
+            ("git", "boolean", false),
+            ("ssh", "boolean", false),
         ],
         "package-install-plan" => &[("component", "string", true)],
         "package-upgrade-plan" => &[
@@ -505,6 +524,22 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "app-update-plan" | "app-update-start" => {
             fields["targets"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["node","id"],"properties":{"node":{"type":"string"},"id":{"type":"string"}}}});
+        }
+        "dependency-plan" | "dependency-apply" => {
+            fields["reference"] = json!({"type":"string","maxLength":240,"description":"Ветка, тег или полный SHA Git. Для Docker образ из того же репозитория с тегом или digest. Для Compose без Git оставьте строку пустой."});
+            fields["release"] =
+                json!({"type":"string","description":"Действующий релиз из dependencies."});
+            fields["expires"] = json!({"type":"integer","description":"Срок действия плана в секундах Unix. Для новой проверки не передавайте."});
+            if op.name == "dependency-apply" {
+                fields["confirm"] = json!({"const":true});
+                fields["plan"] = json!({"type":"string","description":"Идентификатор из dependency-plan. Применяется только после одобрения владельца."});
+            }
+        }
+        "package-requirements" => {
+            fields["method"] = json!({"enum":["docker","compose","systemd"]});
+            fields["git"] = json!({"type":"boolean","description":"Нужен репозиторий Git. URL и данные доступа не передаются."});
+            fields["ssh"] =
+                json!({"type":"boolean","description":"Нужен клиент OpenSSH для репозитория."});
         }
         "package-install-plan" | "package-install" => {
             fields["component"] = json!({"type":"string","enum":crate::packages::COMPONENTS});

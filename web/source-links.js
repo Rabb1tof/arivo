@@ -60,7 +60,7 @@ export function guess(host) {
   );
 }
 
-export function grantLink({ kind, target, provider, base = '', repo = '' }) {
+export function grantLink({ kind, target, provider, base = '', repo = '', account = false }) {
   const registry = kind === 'registry';
   if (registry && !/^[a-z0-9.-]+(:\d+)?$/.test(target))
     throw Error('Укажите домен реестра без пути к образу.');
@@ -68,12 +68,13 @@ export function grantLink({ kind, target, provider, base = '', repo = '' }) {
   const ssh = url.protocol === 'ssh:';
   const webHost = ssh ? url.hostname : url.host;
   const origin = 'https://' + webHost;
-  let home = origin;
+  let home = account && !registry && !ssh ? url.href.replace(/\/$/, '') : origin;
   if (base && !registry && !ssh) {
     const checked = new URL(gitURL(base));
     if (
       checked.origin !== url.origin ||
-      !url.href.startsWith(checked.href.replace(/\/$/, '') + '/')
+      (!url.href.startsWith(checked.href.replace(/\/$/, '') + '/') &&
+        !(account && checked.href === url.href))
     )
       throw Error('Укажите адрес этой же установки Git, включая префикс перед группой.');
     home = checked.href.replace(/\/$/, '');
@@ -138,13 +139,21 @@ export function grantLink({ kind, target, provider, base = '', repo = '' }) {
     };
   }
   if (provider === 'gitlab')
-    return {
-      href: project + '/-/settings/repository',
-      label: 'Открыть настройки проекта',
-      help: ssh
-        ? 'Deploy keys → Add new key. Оставьте режим чтения.'
-        : 'Deploy tokens → read_repository. Введите выданное имя пользователя. Для списка проектов нужен токен с доступом к API.',
-    };
+    return !ssh && (account || url.pathname === '/')
+      ? {
+          href:
+            home +
+            '/-/user_settings/personal_access_tokens?name=Arivo&scopes=read_api,read_repository',
+          label: 'Создать токен аккаунта GitLab',
+          help: 'Выберите read_api для списка проектов и read_repository для чтения кода. Токен развёртывания одного проекта не открывает список репозиториев.',
+        }
+      : {
+          href: project + '/-/settings/repository',
+          label: 'Открыть настройки проекта',
+          help: ssh
+            ? 'Deploy keys → Add new key. Оставьте режим чтения.'
+            : 'Deploy tokens → read_repository. Введите выданное имя пользователя. Для списка проектов нужен токен с доступом к API.',
+        };
   if (['gitea', 'forgejo'].includes(provider)) {
     return ssh
       ? {
