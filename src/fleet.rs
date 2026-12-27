@@ -337,6 +337,12 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if op.starts_with("client-") {
+            ensure!(
+                Self::at_least(&link.version, (0, 17, 0)),
+                "Обновите агент до 0.17.0 для управления клиентами VPN и прокси"
+            );
+        }
         if op == "dns-options"
             || (matches!(op, "preview" | "deploy")
                 && (data["config"].get("dns").is_some()

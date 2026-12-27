@@ -167,6 +167,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     assert.equal(checks[0].id, 'headscale:prod');
     assert.equal(checks[0].release, projects[1].runtime.release);
     await by('[data-headscale]').getByText('Подключить первое устройство').click();
+    const clients = by('[data-headscale]').getByRole('button', { name: 'Открыть список клиентов' });
+    await clients.waitFor();
+    assert.equal(await clients.getAttribute('data-id'), 'headscale|headscale:prod');
     await by('[data-headscale]').getByText('Получить приглашение через SSH').click();
     assert((await by('[data-headscale]').textContent()).includes('--auth-key=file:'));
     await by('[data-headscale]').scrollIntoViewIfNeeded();

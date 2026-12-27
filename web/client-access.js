@@ -86,17 +86,23 @@ function permitted(ctx, name) {
   });
 }
 
-export function clientButton(p) {
+export function clientButton(p, label = 'Клиенты') {
   const ctx = { id: p.id, provider: p.template, node: state.node };
+  const node = state.nodes.find((n) => n.id === state.node);
   if (
     !Object.hasOwn(providers, p.template) ||
     !permitted(ctx, 'client-list') ||
-    state.nodes.find((n) => n.id === state.node)?.control === false
+    node?.control === false
   )
     return '';
+  if (!node?.local && /^0\.(?:\d|1[0-6])\./.test(node?.version))
+    return html`<div class="col">
+      <small>Для управления клиентами нужен агент Arivo 0.17.0 или новее.</small>
+      ${restricted() ? '' : button('arivo-versions', 'Панель и агенты')}
+    </div>`;
   if (!p.runtime.running)
     return html`<small>Для управления клиентами запустите ${providers[p.template]}.</small>`;
-  return button('client-open', 'Клиенты', {
+  return button('client-open', label, {
     id: key(ctx),
     symbol: 'security',
     title: 'Клиенты · ' + providers[p.template] + ' · ' + p.id,
