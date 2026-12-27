@@ -711,6 +711,27 @@ async fn dispatch(
     }
     queue::submit(s, a, op, node, data, mode).await
 }
+
+// Lists and successful mutations both return instance metadata. Neither
+// grants a delegated caller the owner's source credentials or launch settings.
+fn redact_instance(value: &mut Value, show_dns: bool) {
+    if let Some(obj) = value.as_object_mut() {
+        if !show_dns {
+            obj.remove("dns");
+        }
+        for key in [
+            "connections",
+            "build",
+            "start",
+            "env",
+            "variables",
+            "compose_yaml",
+        ] {
+            obj.remove(key);
+        }
+    }
+}
+
 async fn execute(
     s: &Web,
     a: &Actor,
@@ -859,6 +880,9 @@ async fn execute(
                 value["local"] = Value::Null;
             }
         }
+        "deploy" | "lifecycle" | "bind-domains" | "template-apply" | "dependency-apply" => {
+            redact_instance(&mut value, false);
+        }
         "template-plan"
             if !permission::lookup("node", "dns-options").is_some_and(|required| {
                 readers().any(|grant| grant.mode_for(required, node, "") == Mode::Allow)
@@ -891,23 +915,7 @@ async fn execute(
                     && dns.is_some_and(|required| {
                         grants.any(|grant| grant.mode_for(required, node, "") == Mode::Allow)
                     });
-                if let Some(obj) = row.as_object_mut() {
-                    if !show_dns {
-                        obj.remove("dns");
-                    }
-                    // A viewer may inspect public state, not reuse source grants
-                    // or recover private commands and variables.
-                    for k in [
-                        "connections",
-                        "build",
-                        "start",
-                        "env",
-                        "variables",
-                        "compose_yaml",
-                    ] {
-                        obj.remove(k);
-                    }
-                }
+                redact_instance(row, show_dns);
                 true
             });
         }

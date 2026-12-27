@@ -8,7 +8,7 @@ use crate::{
     update::{Op, Track, preview},
     util::{field, text},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -76,6 +76,52 @@ pub struct Rollout {
 fn eligible(version: &str, target: &semver::Version) -> bool {
     semver::Version::parse(version).is_ok_and(|v| v.cmp_precedence(target).is_lt())
 }
+const NEEDS_INSTALLER: &str = "Агенту нужен подписанный установщик Arivo 0.11.0 или новее";
+const DIFFERENT_PIN: &str =
+    "У агента другой канал установки. Выберите «Предрелизы» и проверьте версии";
+const CHECK_AGENT: &str =
+    "Не удалось проверить источник агента. Проверьте подключение и повторите проверку";
+const SETUP_AGENT: &str = "На агенте не настроен источник. Установите подписанный пакет агента";
+const PRIVATE_AGENT: &str =
+    "Источник агента не поддерживает предрелизы. Используйте канал установки агента";
+
+fn pinned_preview(status: &Value, track: Track, version: &str) -> bool {
+    track == Track::Installed
+        && status["official"] == true
+        && status["pinned"] == true
+        && preview(version)
+}
+
+fn source_issue(remote: &Value, track: Track, version: &str) -> Option<&'static str> {
+    if remote["configured"] == false {
+        return Some(SETUP_AGENT);
+    }
+    if track == Track::Prerelease {
+        if remote["prerelease_supported"] == false {
+            return Some(PRIVATE_AGENT);
+        }
+        // Older status responses may have only the official-channel marker.
+        return (remote["configured"] != true
+            || (remote["prerelease_supported"] != true && remote["official"] != true))
+            .then_some(CHECK_AGENT);
+    }
+    if remote["configured"] != true || !remote["official"].is_boolean() {
+        return Some(CHECK_AGENT);
+    }
+    // A private mirror may serve the exact reviewed version. Let the usual
+    // signature, architecture and expected-version checks decide at apply.
+    if remote["official"] == false {
+        return None;
+    }
+    // 0.11.0 and 0.11.1 report the pin flag, but not the tag. A cached check
+    // of the installer channel is evidence only when the agent is pinned too.
+    let matched = match remote["pinned_version"].as_str() {
+        Some(pin) => pin == version,
+        None => remote["checked_track"] == "installed" && remote["available"] == version,
+    };
+    (remote["pinned"] != true || !matched).then_some(DIFFERENT_PIN)
+}
+
 impl Plan {
     fn active(&self) -> bool {
         self.steps
@@ -156,6 +202,41 @@ impl Rollout {
             Ok(json!({"current":env!("CARGO_PKG_VERSION"),"configured":false}))
         }
     }
+    async fn agent_issue(
+        &self,
+        node: &Value,
+        track: Track,
+        pinned: bool,
+        version: &str,
+    ) -> Option<&'static str> {
+        if node["local"] == true
+            || node["online"] != true
+            || node["control"] != true
+            || node["updates"] != true
+        {
+            return None;
+        }
+        if (track != Track::Installed || pinned)
+            && !Fleet::at_least(field(node, "version"), (0, 11, 0))
+        {
+            return Some(NEEDS_INSTALLER);
+        }
+        if !pinned && track != Track::Prerelease {
+            return None;
+        }
+        // Never run a remote release check or expose its URL on a status read.
+        // Each candidate is queried concurrently, within one short UI deadline.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.request(field(node, "id"), "update-status", json!({})),
+        )
+        .await;
+        match result {
+            Ok(Ok(remote)) => source_issue(&remote, track, version),
+            _ => Some(CHECK_AGENT),
+        }
+    }
+
     pub async fn call(&self, op: &str, data: Value) -> Result<Value> {
         let _guard = self.gate.lock().await;
         let db = &self.node.db;
@@ -205,19 +286,33 @@ impl Rollout {
         crate::update::annotate(&mut status, track);
         status["history"] = json!(crate::update::history(include_str!("../CHANGELOG.md")));
         let mut nodes = self.fleet.nodes(&self.node).await?;
-        let target = semver::Version::parse(field(&status, "available")).ok();
-        for row in nodes.as_array_mut().context("Нет списка узлов")? {
-            let needs_new_agent = row["local"] != true
-                && track != Track::Installed
-                && !crate::fleet::Fleet::at_least(field(row, "version"), (0, 11, 0));
-            if needs_new_agent {
-                row["track_unsupported"] = json!(true);
-            }
+        let available = field(&status, "available");
+        let target = semver::Version::parse(available).ok();
+        let pinned = pinned_preview(&status, track, available);
+        let rows = nodes.as_array_mut().context("Нет списка узлов")?;
+        for row in rows.iter_mut() {
             row["update_available"] = json!(
                 target
                     .as_ref()
                     .is_some_and(|v| eligible(field(row, "version"), v))
             );
+        }
+        // One slow or disconnected agent must not block other agents in series.
+        let checks = futures_util::future::join_all(
+            rows.iter()
+                .enumerate()
+                .filter(|(_, r)| r["update_available"] == true)
+                .map(|(index, row)| async move {
+                    (index, self.agent_issue(row, track, pinned, available).await)
+                }),
+        )
+        .await;
+        for (index, reason) in checks {
+            if let Some(reason) = reason {
+                rows[index]["track_unsupported"] = json!(true);
+                rows[index]["track_reason"] = json!(reason);
+                rows[index]["update_available"] = json!(false);
+            }
         }
         if op == "start-release" {
             ensure!(
@@ -239,12 +334,12 @@ impl Rollout {
                 !preview(version) || data["accept_prerelease"] == true,
                 "Подтвердите установку предрелиза"
             );
-            ensure!(
-                !nodes.as_array().unwrap().iter().any(
-                    |r| r["track_unsupported"] == true && ids.iter().any(|key| r["id"] == *key)
-                ),
-                "Обновите старый агент до 0.11.0 через подписанный установщик"
-            );
+            if let Some(blocked) = rows
+                .iter()
+                .find(|r| r["track_unsupported"] == true && ids.iter().any(|id| r["id"] == *id))
+            {
+                bail!("{}", field(blocked, "track_reason"))
+            }
             let mut selected = order(nodes.as_array().unwrap(), &ids, version)?;
             selected.track = track;
             plan = Some(selected);
@@ -270,6 +365,9 @@ impl Rollout {
                 .find(|v| v["id"] == step.id)
                 .context("Узел удалён")?;
             ensure!(device["online"] == true, "Нет связи с сервером");
+            if device["version"] != p.version && device["track_unsupported"] == true {
+                bail!("{}", field(device, "track_reason"))
+            }
             step.state = if device["version"] == p.version {
                 "done"
             } else {
@@ -306,6 +404,26 @@ impl Rollout {
         let step = p.steps[index].clone();
         match step.state.as_str() {
             "waiting" => {
+                // Older panels may already have queued an installer pin.
+                if step.id != "local" && preview(&p.version) {
+                    let pinned = p.track == Track::Installed
+                        && pinned_preview(&self.status().await?, p.track, &p.version);
+                    let nodes = self.fleet.nodes(&self.node).await?;
+                    if let Some(row) = nodes
+                        .as_array()
+                        .and_then(|list| list.iter().find(|row| row["id"] == step.id))
+                        && eligible(field(row, "version"), &semver::Version::parse(&p.version)?)
+                        && let Some(reason) =
+                            self.agent_issue(row, p.track, pinned, &p.version).await
+                    {
+                        p.steps[index].state = "failed".into();
+                        p.steps[index].message = reason.into();
+                        db.save("rollout", &p).await?;
+                        db.audit("update", format!("{} · {reason}", step.name))
+                            .await?;
+                        return Ok(false);
+                    }
+                }
                 let id = Uuid::new_v4();
                 let target = &mut p.steps[index];
                 target.state = "applying".into();
@@ -454,6 +572,145 @@ mod tests {
         assert!(!eligible("1.3.0", &v));
         Ok(())
     }
+    #[test]
+    fn installer_filters_only_official_prerelease_pins() {
+        let v = "0.16.0-rc.1";
+        let pinned = json!({"configured":true,"official":true,"pinned":true});
+        assert!(pinned_preview(&pinned, Track::Installed, v));
+        assert!(!pinned_preview(&pinned, Track::Installed, "0.16.0"));
+        assert!(!pinned_preview(&pinned, Track::Prerelease, v));
+        assert!(!pinned_preview(
+            &json!({"official":false,"pinned":true}),
+            Track::Installed,
+            v
+        ));
+        assert!(!pinned_preview(
+            &json!({"official":true,"pinned":false}),
+            Track::Installed,
+            v
+        ));
+        assert_eq!(
+            source_issue(&pinned, Track::Installed, v),
+            Some(DIFFERENT_PIN)
+        );
+        assert_eq!(
+            source_issue(
+                &json!({"configured":true,"official":false}),
+                Track::Installed,
+                v
+            ),
+            None
+        );
+        assert_eq!(
+            source_issue(&json!({"configured":false}), Track::Installed, v),
+            Some(SETUP_AGENT)
+        );
+        assert_eq!(
+            source_issue(&json!({}), Track::Installed, v),
+            Some(CHECK_AGENT)
+        );
+        let mut agent = pinned;
+        agent["available"] = json!(v);
+        agent["checked_track"] = json!("prerelease");
+        assert_eq!(
+            source_issue(&agent, Track::Installed, v),
+            Some(DIFFERENT_PIN)
+        );
+        agent["checked_track"] = json!("installed");
+        assert_eq!(source_issue(&agent, Track::Installed, v), None);
+        agent["pinned_version"] = json!("0.11.0-rc.1");
+        assert_eq!(
+            source_issue(&agent, Track::Installed, v),
+            Some(DIFFERENT_PIN)
+        );
+        agent["pinned_version"] = json!(v);
+        assert_eq!(source_issue(&agent, Track::Installed, v), None);
+        agent["pinned"] = json!(false);
+        assert_eq!(
+            source_issue(&agent, Track::Installed, v),
+            Some(DIFFERENT_PIN)
+        );
+        assert_eq!(source_issue(&agent, Track::Prerelease, v), None);
+        agent["official"] = json!(false);
+        assert_eq!(
+            source_issue(&agent, Track::Prerelease, v),
+            Some(CHECK_AGENT)
+        );
+        agent["prerelease_supported"] = json!(false);
+        assert_eq!(
+            source_issue(&agent, Track::Prerelease, v),
+            Some(PRIVATE_AGENT)
+        );
+        agent["prerelease_supported"] = json!(true);
+        assert_eq!(source_issue(&agent, Track::Prerelease, v), None);
+    }
+
+    #[tokio::test]
+    async fn legacy_agents_require_the_installer_for_preview_pins_but_keep_their_own_stable_and_private_source()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = crate::store::Store::open(&tmp.path().join("db"))?;
+        let hub = Node::new(db.clone(), tmp.path().into(), None);
+        let rollout = Rollout::new(hub, Fleet::new(db));
+        let mut agent = json!({"id":"edge","online":true,"control":true,"updates":true,"version":"0.10.0-rc.1"});
+        let preview = "0.16.0-rc.1";
+        assert_eq!(
+            rollout
+                .agent_issue(&agent, Track::Installed, true, preview)
+                .await,
+            Some(NEEDS_INSTALLER)
+        );
+        assert_eq!(
+            rollout
+                .agent_issue(&agent, Track::Installed, false, "0.16.0")
+                .await,
+            None
+        );
+        assert_eq!(
+            rollout
+                .agent_issue(&agent, Track::Installed, false, preview)
+                .await,
+            None
+        );
+        assert_eq!(
+            rollout
+                .agent_issue(&agent, Track::Prerelease, false, preview)
+                .await,
+            Some(NEEDS_INSTALLER)
+        );
+        agent["version"] = json!("0.11.0-rc.1");
+        assert_eq!(
+            rollout
+                .agent_issue(&agent, Track::Prerelease, false, preview)
+                .await,
+            Some(CHECK_AGENT)
+        );
+        for key in ["control", "updates", "online"] {
+            agent[key] = json!(false);
+            assert_eq!(
+                rollout
+                    .agent_issue(&agent, Track::Prerelease, false, preview)
+                    .await,
+                None
+            );
+            agent[key] = json!(true);
+        }
+        assert_eq!(
+            rollout
+                .agent_issue(&agent, Track::Installed, true, preview)
+                .await,
+            Some(CHECK_AGENT)
+        );
+        agent["local"] = json!(true);
+        assert_eq!(
+            rollout
+                .agent_issue(&agent, Track::Installed, true, preview)
+                .await,
+            None
+        );
+        Ok(())
+    }
+
     #[test]
     fn hub_precedes_agents_and_observers_cannot_be_upgraded() {
         let mut nodes = vec![
