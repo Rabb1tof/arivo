@@ -235,6 +235,9 @@ pub enum Task {
     },
     Security,
 }
+// Scoped to a single node operation. Mark before the first byte goes on
+// the wire, so even a partial write counts as an uncertain delivery.
+tokio::task_local! {pub(crate) static SENT: std::cell::Cell<bool>;}
 #[derive(Clone, Default)]
 pub struct Client(pub Option<PathBuf>);
 impl Client {
@@ -250,6 +253,7 @@ impl Client {
             .await
             .context("Нет связи с локальным исполнителем Arivo")?;
         let data = serde_json::to_vec(&task)?;
+        let _ = SENT.try_with(|sent| sent.set(true));
         write_packet(&mut sock, &data).await?;
         let idle = if matches!(task, Task::Migration { .. }) {
             7500

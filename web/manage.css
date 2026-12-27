@@ -521,6 +521,10 @@ form .error:not(:empty) {
 .release-order {
   gap: 5px;
 }
+.release-component > span {
+  max-width: min(47%, 22rem);
+  overflow-wrap: anywhere;
+}
 .release-component .grow {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -539,11 +543,12 @@ form .error:not(:empty) {
   .release-state {
     grid-column: 2;
   }
-  .release-component {
+  .list-row.release-component {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
   }
   .release-component > span {
+    max-width: none;
     grid-column: 2/-1;
   }
   .release-layout .spread .btn {
@@ -822,6 +827,15 @@ input[aria-invalid='true'] {
 #deploy-dock[hidden] {
   display: none;
 }
+/* A result from the previous deployment must not cover the next submit. */
+#view:has(#deploy-form) + #deploy-dock {
+  position: static;
+  margin-top: 16px;
+  width: 100%;
+  max-height: none;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  overflow: visible;
+}
 .task-notice {
   display: flex;
   align-items: center;
@@ -898,11 +912,20 @@ input[aria-invalid='true'] {
 }
 @media (max-width: 670px) {
   #deploy-dock {
-    bottom: 10px;
+    bottom: max(10px, env(safe-area-inset-bottom));
     right: 14px;
+    max-height: min(30dvh, 210px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
-  body:has(#deploy-dock:not([hidden])) main {
-    padding-bottom: 115px;
+  #deploy-dock .task-notice {
+    box-shadow: none;
+  }
+  .task-notice[data-quiet='true'] ~ .task-notice[data-quiet='true'] {
+    display: none;
+  }
+  main:has(#deploy-dock:not([hidden])):not(:has(#deploy-form)) {
+    padding-bottom: calc(min(30dvh, 210px) + 22px + env(safe-area-inset-bottom));
   }
   .task-link {
     padding: 8px 4px;
@@ -1057,6 +1080,19 @@ input[aria-invalid='true'] {
   margin-top: 3px;
   font-family: inherit;
   font-size: 0.79rem;
+}
+@media (max-width: 470px) {
+  .list-row.release-component {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 6px;
+  }
+  .release-component > code {
+    grid-column: 2;
+  }
+  .release-component code small {
+    display: inline-block;
+    margin: 0 0 0 8px;
+  }
 }
 .release-component code,
 .release-versions b,

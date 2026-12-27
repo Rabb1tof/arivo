@@ -87,7 +87,12 @@ function draw() {
             : t.state === 'done'
               ? 'Готово'
               : 'Не выполнено';
-      return html`<div class="task-notice" data-job="${t.id}" data-state="${t.state}">
+      return html`<div
+        class="task-notice"
+        data-job="${t.id}"
+        data-state="${t.state}"
+        data-quiet="${t.state === 'done' && !t.waiting && !t.cleanup_pending}"
+      >
         <button class="task-link" type="button" data-action="jump-task" data-id="${t.id}">
           ${isActive(t) ? html`<i class="task-ring"></i>` : icon(t.state === 'done' && !t.cleanup_pending ? 'check' : 'alerts', 20)}
           <span class="grow break"

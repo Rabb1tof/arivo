@@ -34,6 +34,8 @@ def check_delegation(case, agent, join):
             if op == "dependency_edit":
                 sent.append(packet)
                 result = {"data": answer if packet["publish"] else review}
+            elif op == "lifecycle":
+                result = {"data": dict(config=config, runtime=runtime)}
             elif op == "deployment_index":
                 result = {"data": {}}
             elif op in ["inventory", "network"]:
@@ -52,7 +54,8 @@ def check_delegation(case, agent, join):
     with agent(case.home, "--broker", sock):
         node = case.wait_for()["id"]
         config = dict(project="shop", instance="prod", method="systemd", repo=approval["repo"],
-                      branch="main", source="worker.sh")
+                      branch="main", source="worker.sh", build="private-build", start="private-command",
+                      connections={"git":"private-source"},env={"PRIVATE_VARIABLE":"fixture"})
         runtime = dict(release=query["release"], revision=query["artifact"], targets=[],
                        running=True, changed=1)
         with sqlite3.connect(case.home / "arivo.sqlite") as db:
@@ -70,6 +73,19 @@ def check_delegation(case, agent, join):
             payload = dict(jsonrpc="2.0", id=7, method="tools/call",
                            params=dict(name="node_dependency_"+op, arguments=args | dict(node=node)))
             return machine(owner, token, "mcp", payload)["result"]
+
+        # A lifecycle change returns the same instance as the project list.
+        # Neither path grants access to the owner's deployment settings.
+        operator=key(["applications"])
+        endpoint="control/nodes/"+node+"/"
+        restart=operation(id="shop:prod",action="restart")
+        result=machine(owner,operator,endpoint+"lifecycle",restart)
+        assert result["state"]=="done" and result["result"]["id"]=="shop:prod"
+        listing=machine(owner,operator,endpoint+"projects",{})
+        assert listing and listing[0]["id"]=="shop:prod"
+        for item in [result["result"],listing[0]]:
+            assert not set(item).intersection({"connections","env","variables","build","start","compose_yaml","dns"})
+        assert owner.send("nodes/"+node+"/projects")[0]["start"]=="private-command"
 
         zones = ["integrations", "dependencies", "git-write"]
         reader = key(zones[:2])

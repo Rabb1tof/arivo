@@ -42,6 +42,7 @@ import {
   checkAccess,
 } from './team.js';
 import { allowed, assignments, matches } from './member-access.js';
+import { workflowAreas } from './workflow-access.js';
 export const isRestricted = () => !!state.member && state.access?.role !== 'owner';
 export const roleLabel = () =>
   state.access?.groups?.length && state.access.role !== 'groups'
@@ -330,17 +331,20 @@ function editGrant(ctx, row) {
               >Только для выбранных целей. Обязательные подтверждения и ограничения агентов
               сохраняются.</small
             >
-            <details ${p.rules?.length || p.templates?.length ? 'open' : ''}>
-              <summary>Ограничения отдельных действий</summary>
-              ${field('template_ids', 'Разрешённые шаблоны через запятую', p.templates?.join(', '), { placeholder: 'uptime-kuma, n8n' })}
-              <small>Если список заполнен, устанавливать можно только эти шаблоны.</small>
-              <div data-rules>${p.rules?.map((r) => ruleRow(ops, r))}</div>
-              ${button('add-rule', 'Добавить правило', { symbol: 'plus' })}
-            </details>
           </fieldset>
           <small data-viewer
             >Наблюдатель только читает данные. Доступ к логам задаётся зоной «Журналы».</small
           >
+          <details data-limits ${p.rules?.length || p.templates?.length ? 'open' : ''}>
+            <summary>Ограничения отдельных действий</summary>
+            ${field('template_ids', 'Разрешённые шаблоны через запятую', p.templates?.join(', '), { placeholder: 'uptime-kuma, n8n' })}
+            <small
+              >Если список заполнен, будут доступны только эти шаблоны. Правила ниже действуют в
+              пределах выбранных зон и этого назначения.</small
+            >
+            <div data-rules>${p.rules?.map((r) => ruleRow(ops, r))}</div>
+            ${button('add-rule', 'Добавить правило', { symbol: 'plus' })}
+          </details>
           ${
             api
               ? html`
@@ -407,6 +411,14 @@ function summarize(f) {
   if (ownership) ownership.hidden = role !== 'owner';
   f.querySelector('[data-writes]').hidden = viewer;
   f.querySelector('[data-viewer]').hidden = !viewer;
+  for (const select of f.querySelectorAll('[name=rule_operation]')) {
+    if (select.dataset.role === role) continue;
+    select.dataset.role = role || '';
+    for (const [i, option] of Array.from(select.options).entries()) {
+      option.hidden = option.disabled = viewer && ctx.ops[i].right !== 'read';
+    }
+    select.closest('[data-rule]').hidden = !!select.selectedOptions[0]?.disabled;
+  }
   const zonesChosen = data.getAll('zones');
   const actions = viewer ? ['read'] : data.getAll('rights');
   const grants = f.querySelector('[data-package-grant]');
@@ -456,9 +468,16 @@ on('grant-full', (_, b) => {
   summarize(f);
 });
 on('add-rule', (_, b) => {
+  const { ops } = contexts.get(b.form);
+  const form = new FormData(b.form);
+  const zones = form.getAll('zones');
+  const allowed = form.get('role') === 'viewer' ? ['read'] : form.getAll('rights');
+  const op = ops.find((o) => zones.includes(o.zone) && allowed.includes(o.right));
+  if (!op) throw Error('Сначала выберите зону доступа и разрешённые действия.');
   const box = document.createElement('div');
-  paint(box, ruleRow(contexts.get(b.form).ops));
+  paint(box, ruleRow(ops, { operation: op.scope + '.' + op.name, node: form.get('nodes') }));
   b.form.querySelector('[data-rules]').append(box.firstElementChild);
+  summarize(b.form);
 });
 on('drop-rule', (_, b) => b.closest('[data-rule]').remove());
 
@@ -521,7 +540,7 @@ onForm('access-policy', async (d, f) => {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
-    rules: [...f.querySelectorAll('[data-rule]')].map((box) => {
+    rules: [...f.querySelectorAll('[data-rule]:not([hidden])')].map((box) => {
       const val = (k) => box.querySelector('[name=rule_' + k + ']').value.trim();
       return {
         node: val('node'),
@@ -707,6 +726,7 @@ export async function memberPage(signal) {
       ${can('deploy') ? button('member-install', 'Развернуть образ', { kind: 'primary', symbol: 'plus' }) : ''}
       ${can('access-log') ? button('go', 'Обращения', { id: 'requests', symbol: 'events' }) : ''}
       ${state.serverTools && allowed('panel.infrastructure') ? button('go', 'Карта', { id: 'infrastructure' }) : ''}
+      ${workflowAreas().length ? button('go', 'Автоматизация', { id: 'workflows', symbol: 'list' }) : ''}
       ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', 'Пользователи и SSH', { id: node }) : state.serverTools && allowed('node.linux-accounts', '', true) ? button('linux-open', 'Пользователи и группы Linux') : ''}
       ${
         apps.length
@@ -839,6 +859,7 @@ export async function refreshBell() {
   }
   if (seq === generation && signedIn()) timer = setTimeout(refreshBell, 60000);
 }
+window.addEventListener('workflow-request', refreshBell);
 window.addEventListener('signed-out', () => {
   clearTimeout(timer);
   generation++;

@@ -33,7 +33,15 @@ impl Directory<'_> {
         if role == "viewer" {
             policy.rights = vec!["read".into()];
             policy.mode = Mode::Deny;
-            policy.rules.clear();
+            // Downgrading an operator must not widen access to previously
+            // excluded data. Drop only rules for known write operations.
+            policy.rules.retain(|rule| {
+                !rule
+                    .operation
+                    .split_once('.')
+                    .and_then(|(scope, name)| crate::permission::lookup(scope, name))
+                    .is_some_and(|op| op.right != "read")
+            });
         }
         policy.prepare(self.nodes)?;
         Ok(policy)
