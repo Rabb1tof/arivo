@@ -22,6 +22,16 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
   const wait = new Promise((resolve) => {
     unlock = resolve;
   });
+  let releaseSSHCheck;
+  const slowCheck = new Promise((resolve) => {
+    releaseSSHCheck = resolve;
+  });
+  const attempts = [];
+  const launches = /\/nodes\/local\/(detect|deploy|preview)$/;
+  await page.route(launches, (r) => {
+    attempts.push(r.request().url().split('/').pop());
+    return r.fulfill({ json: {} });
+  });
   const pkg = (name) => ({
     name,
     id: name + ':amd64',
@@ -37,6 +47,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     requests.push({ op, d });
     const send = (json) => r.fulfill({ json });
     if (op === 'package-requirements') {
+      if (d.ssh) await slowCheck;
       const tools = [
         { kind: 'git', required: true, ready: true, providers: ['git'] },
         {
@@ -103,7 +114,14 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     if (op === 'disk-overview') return send({ checked: 0, items: [] });
     if (op === 'disk-devices') {
       smartReads++;
-      return send({ table: true, supported: smart, detected: true, devices: [], prepared: [] });
+      return send({
+        table: true,
+        supported: smart,
+        detected: true,
+        devices: [],
+        prepared: [],
+        ...(smartReads === 1 ? {} : { smart_install: true }),
+      });
     }
     return r.abort();
   });
@@ -117,9 +135,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await by('#deploy-form [name=env]').fill(secret);
     await by('[data-action=editor-mode][data-id=simple]').click();
     const area = by('[data-deploy-tools]');
-    await area.getByText('Не хватает компонентов · 1').waitFor();
+    await area.getByText('Проверяем компоненты сервера…').waitFor();
     await act('detect').click();
+    await act('detect').filter({ hasText: 'Проверяем компоненты' }).waitFor();
+    assert(await act('detect').isDisabled());
+    assert.deepEqual(attempts, []);
+    releaseSSHCheck();
+    await area.getByText('Не хватает компонентов · 1').waitFor();
     await by('#detected').filter({ hasText: 'Установите нужные компоненты' }).waitFor();
+    assert.deepEqual(attempts, []);
     assert.deepEqual(Object.keys(requests.at(-1).d).sort(), ['git', 'method', 'ssh']);
     assert.equal(requests.at(-1).d.ssh, true);
     const choose = async () => {
@@ -182,6 +206,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await nav('cleanup');
     await by('summary').filter({ hasText: 'Расширенные настройки' }).click();
     await act('disk-devices').click();
+    await by('dialog')
+      .getByText(/Обновите агент до 0.11.1/)
+      .waitFor();
+    assert.equal(await act('smart-install').count(), 0);
+    await page.keyboard.press('Escape');
+    await act('disk-devices').click();
     await act('smart-install').click();
     await by('dialog')
       .getByText(/В локальном индексе нет smartmontools/)
@@ -202,7 +232,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
       .getByText(/гипервизор/)
       .waitFor();
     assert.equal(await act('smart-install').count(), 0);
-    assert.equal(smartReads, 2);
+    assert.equal(smartReads, 3);
     assert.equal(writes.at(-1).plan, 'checked-smartmontools');
     await page.setViewportSize(mobile);
     await assertNoOverflow(page);
@@ -210,6 +240,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await page.keyboard.press('Escape');
   } finally {
     unlock();
+    releaseSSHCheck();
+    await page.unroute(launches);
     await page.unroute(routes);
     await page.setViewportSize(wide);
     await nav('overview');

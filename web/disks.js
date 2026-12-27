@@ -234,7 +234,7 @@ function devicesReport(report, note = '') {
                 На сервере нет smartctl. Для чтения SMART потребуется пакет smartmontools. На
                 виртуальных серверах гипервизор может скрывать диски и после установки.
               </p>
-              ${!observed() && state.accessVersion >= 6 ? button('smart-install', 'Установить smartmontools', { kind: 'primary' }) : ''}`
+              ${observed() ? '' : report.smart_install === true ? button('smart-install', 'Установить smartmontools', { kind: 'primary' }) : html`<small>${report.smart_install === false ? 'Для установки из панели нужен сервер с APT или DNF.' : 'Обновите агент до 0.11.1, чтобы установить smartmontools из панели.'}</small>`}`
           : !report.detected
             ? ''
             : !report.devices.length

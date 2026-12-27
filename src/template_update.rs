@@ -277,6 +277,33 @@ pub(crate) struct Pin {
     pub(crate) config: String,
 }
 impl Pin {
+    // Docker can expose either immutable ID for the reviewed platform.
+    // Preserve the actual local ID for both comparisons and execution.
+    pub(crate) fn target<'a>(&'a self, current: &'a str) -> &'a str {
+        if !self.manifest.is_empty() && current == self.manifest {
+            current
+        } else {
+            &self.config
+        }
+    }
+
+    fn checked_id(&self, image: &Value) -> Result<String> {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let id = field(image, "Id");
+        ensure!(
+            versions::image_id(id)
+                && id == self.target(id)
+                && image["Architecture"] == arch
+                && image["Os"] == "linux",
+            "Проверьте версию и платформу образа заново"
+        );
+        Ok(id.to_owned())
+    }
+
     pub(crate) async fn resolve(auth: &Auth, service: &str, reference: &str) -> Result<Self> {
         ensure!(crate::deploy::image(reference), "Проверьте имя образа");
         let raw = auth
@@ -305,7 +332,7 @@ impl Pin {
     pub(crate) async fn fetch(&self, auth: &Auth) -> Result<String> {
         if self.manifest.is_empty() {
             let image = versions::inspect("image", &self.config).await?;
-            ensure!(image["Id"] == self.config, "Локальный образ изменился");
+            self.checked_id(&image)
         } else {
             let pinned = format!("{}@{}", repository(&self.reference), self.manifest);
             auth.pull(&pinned, 420).await.map_err(|error| {
@@ -315,17 +342,8 @@ impl Pin {
                 )
             })?;
             let got = versions::inspect("image", &pinned).await?;
-            let arch = match std::env::consts::ARCH {
-                "x86_64" => "amd64",
-                "aarch64" => "arm64",
-                other => other,
-            };
-            ensure!(
-                got["Id"] == self.config && got["Architecture"] == arch && got["Os"] == "linux",
-                "Проверьте версию и платформу образа заново"
-            );
+            self.checked_id(&got)
         }
-        Ok(self.config.clone())
     }
 }
 
@@ -403,9 +421,9 @@ async fn services(
                 }
             };
             if let Some(pin) = pin {
-                row["next_digest"] = json!(pin.config);
+                row["next_digest"] = json!(pin.target(old));
                 row["manifest"] = json!(pin.manifest);
-                if old != pin.config {
+                if old != pin.target(old) {
                     if image == prior {
                         row["change"] = json!("digest");
                     }
@@ -571,6 +589,47 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checked_images_match_only_the_reviewed_manifest_or_configuration_on_this_platform()
+    -> Result<()> {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let id = |c: &str| format!("sha256:{}", c.repeat(64));
+        let mut pin = Pin {
+            service: "service".into(),
+            reference: "service:1".into(),
+            manifest: id("a"),
+            config: id("b"),
+        };
+        for candidate in [&pin.manifest, &pin.config] {
+            let mut image = json!({"Id":candidate,"Os":"linux","Architecture":arch});
+            assert_eq!(pin.target(candidate), candidate);
+            assert_eq!(&pin.checked_id(&image)?, candidate);
+            image["Os"] = json!("windows");
+            assert!(pin.checked_id(&image).is_err());
+            image["Os"] = json!("linux");
+            image["Architecture"] = json!("elsewhere");
+            assert!(pin.checked_id(&image).is_err());
+        }
+        assert_eq!(pin.target(&id("c")), pin.config);
+        assert!(
+            pin.checked_id(&json!({"Id":id("c"),"Os":"linux","Architecture":arch}))
+                .is_err()
+        );
+        pin.manifest.clear();
+        assert!(
+            pin.checked_id(&json!({"Id":id("a"),"Os":"linux","Architecture":arch}))
+                .is_err()
+        );
+        assert!(
+            pin.checked_id(&json!({"Id":"","Os":"linux","Architecture":arch}))
+                .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn distinguishes_tags_moved_digests_configuration_and_major_migrations() {
         let src = json!({"image":"postgres:17.2-alpine@sha256:a","environment":{"APP_KEY":"do-not-return"}});

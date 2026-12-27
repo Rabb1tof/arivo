@@ -56,6 +56,7 @@ def packages(panel):
 def smart(panel):
     # Keep system changes confined to the same disposable hosted Linux worker.
     before=mutate(panel,"disk-devices")
+    assert before["smart_install"]
     if not before["supported"]:
         plan=panel.node("package-install-plan",dict(component="smartmontools"))
         assert not plan["blocked"] and any(p["name"]=="smartmontools" and p["trusted"] for p in plan["changes"])

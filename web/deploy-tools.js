@@ -91,10 +91,15 @@ function draw(ctx) {
 async function probe(ctx) {
   const seq = ++ctx.seq;
   if (!ctx.results.length) paint(ctx.el, spinner('Проверяем компоненты сервера…'));
-  const results = await Promise.all(
+  ctx.checking = Promise.all(
     ctx.nodes.map(async (node) => {
       try {
-        const r = await call('package-requirements', ctx.requirements, undefined, node);
+        const r = await call(
+          'package-requirements',
+          ctx.requirements,
+          AbortSignal.timeout(20000),
+          node,
+        );
         return { ...r, node, tools: r.tools || [] };
       } catch (error) {
         return {
@@ -105,7 +110,9 @@ async function probe(ctx) {
       }
     }),
   );
+  const results = await ctx.checking;
   if (!active(ctx) || ctx.seq !== seq) return;
+  ctx.checking = null;
   ctx.results = results;
   draw(ctx);
 }
@@ -140,10 +147,17 @@ export function checkDraft(f) {
 export function checkProject(p) {
   check($('#instance-tools'), [state.node], p.method, !!p.repo, sshLink(p.repo));
 }
-export function verifyDraft(f, gitOnly = false) {
+export async function verifyDraft(f, gitOnly = false) {
+  checkDraft(f);
   const el = f.querySelector('[data-deploy-tools]');
   const ctx = contexts.get(el);
   if (!ctx || !active(ctx) || el.hidden) return;
+  if (ctx.checking) {
+    const seq = ctx.seq;
+    await ctx.checking;
+    if (!active(ctx) || seq !== ctx.seq)
+      throw Error('Выбор сервера или способ запуска изменился. Проверьте компоненты заново.');
+  }
   const pending = busy(ctx);
   const missing = ctx.results.find((row) =>
     row.tools.some((t) => t.required && !t.ready && (!gitOnly || ['git', 'ssh'].includes(t.kind))),

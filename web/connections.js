@@ -693,6 +693,7 @@ function updateLink(d) {
       provider: el.provider.value,
       base: el.base?.value,
       repo: ctx.repo,
+      account: !ctx.f && !ctx.project,
     });
     paint(
       region,
@@ -741,7 +742,11 @@ function accessDialog(kind, f, target = '', old = null) {
         >
         ${field(
           'target_address',
-          registry ? 'Адрес реестра' : f ? 'Репозиторий' : 'Адрес Git-сервера или репозитория',
+          registry
+            ? 'Адрес реестра'
+            : f || project
+              ? 'Репозиторий'
+              : 'Адрес Git-сервера с префиксом установки',
           target,
           {
             required: true,

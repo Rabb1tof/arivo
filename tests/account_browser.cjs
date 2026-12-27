@@ -127,6 +127,19 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await repo.fill('https://github.com/group/private');
     await act('deploy-key').click();
     await by('[data-form=create-git-key]').waitFor();
+    await page.setViewportSize({ width: 320, height: 680 });
+    const headerName = by('.mobilebar .miniNode .trunc');
+    const originalHost = await headerName.textContent();
+    await headerName.evaluate((el) => {
+      el.textContent = 'long-server-name-in-a-test-cluster.example.test';
+    });
+    await assertNoOverflow(page);
+    const themeButton = by('.mobilebar [data-action=theme]');
+    const bounds = await themeButton.boundingBox();
+    assert(bounds && bounds.x + bounds.width <= 320 && bounds.width >= 32);
+    await headerName.evaluate((el, host) => {
+      el.textContent = host;
+    }, originalHost);
     await page.setViewportSize({ width: 375, height: 815 });
     await assertNoOverflow(page);
     await dlg('remember').uncheck();
@@ -190,6 +203,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await submit('github-account');
     await by('#source-profiles').waitFor();
     assert(!(await by('dialog').innerText()).includes(access));
+    await act('add-server-git').click();
+    await dlg('target_address').fill('https://gitlab.example.test/prefix/');
+    const shared = new URL(await by('[data-access-link] a').getAttribute('href'));
+    assert.equal(
+      shared.origin + shared.pathname,
+      'https://gitlab.example.test/prefix/-/user_settings/personal_access_tokens',
+    );
+    assert.equal(shared.searchParams.get('scopes'), 'read_api,read_repository');
+    assert.equal(await dlg('secret').inputValue(), '');
     await page.keyboard.press('Escape');
     await nav('projects');
     await act('go', 'deploy').click();
