@@ -23,6 +23,7 @@ import { call, mutate, state, go, refresh } from './client.js';
 import { serverProxy } from './proxy.js';
 import { templateIcons } from './template-icons.js';
 import { dnsForm } from './network-templates.js';
+import { supportsClients } from './client-access.js';
 import { savedTemplates } from './personal.js';
 import { containerPorts, readPorts } from './container-ports.js';
 
@@ -75,6 +76,10 @@ const detail = (t) =>
     ...(['wg-easy', 'amneziawg'].includes(t.id) ? ['NET_ADMIN'] : []),
   ].join(' · ');
 const aliases = { telemt: 'тг телеграм tg mtproto', amneziawg: 'амнезия', outline: 'аутлайн' };
+const description = (t) =>
+  t.id === 'outline' && supportsClients()
+    ? 'Сервер Shadowsocks для клиентов Outline. Ключи можно выдавать и отзывать в Arivo.'
+    : t.about;
 export async function templates(signal) {
   if (state.id === 'mine') return savedTemplates(signal);
   const [all, gateway, status] = await Promise.all([
@@ -91,7 +96,7 @@ export async function templates(signal) {
       [
         t.name,
         t.id,
-        t.about,
+        description(t),
         t.category,
         detail(t),
         aliases[t.id],
@@ -150,7 +155,7 @@ export async function templates(signal) {
                       ><b>${t.name}</b><small>${t.version}</small></span
                     ></span
                   >
-                  <span class="recipe-copy">${t.about}</span>
+                  <span class="recipe-copy">${description(t)}</span>
                   ${requirements(t)}
                   <small>${detail(t)}</small>
                   ${warnings.length ? html`<small class="warn">${warnings.join(' · ')}</small>` : ''}
@@ -399,6 +404,7 @@ export function templateSetup(t, p, edit, direct) {
       ${/^https:\/\//.test(t.docs) ? html`<a href="${t.docs}" rel="noreferrer" target="_blank" class="btn">Документация ${icon('external', 15)}</a>` : ''}
     </div>
     ${warnings.length ? html`<small class="warn">${warnings.join(' · ')}</small>` : ''}
+    ${t.id === 'outline' && supportsClients() ? html`<small>После запуска откройте «Клиенты» в карточке инстанса. Для выдачи ключей через Arivo устанавливать Outline Manager не нужно.</small>` : ''}
     ${t.notice ? html`<small>${t.notice}</small>` : ''}
     ${t.domain ? html`<small>Требуется основной домен с HTTPS. Он войдёт в настройки приложения.</small>` : ''}
     ${t.id === 'adguard-home' ? dnsForm(t, p) : ''} ${bindings(t, p.ports || [])}
@@ -498,17 +504,17 @@ export function templateAccess(p, canEdit) {
     : telegram
       ? 'Ссылка и QR-код Telegram'
       : 'Строка подключения';
-  return html`<div class="col">
-    ${
-      manager || db
-        ? html`<small
-              >${manager ? 'Порт управления' : 'База данных'} доступен только на сервере. Для
-              удалённого подключения создайте туннель.</small
-            >
-            <code class="break">ssh -N -L 127.0.0.1:${local}:127.0.0.1:${local} user@server</code>`
-        : ''
-    }
+  const tunnel = html`<div class="col">
+    <small
+      >${manager ? 'Порт управления доступен' : 'База данных доступна'} только на сервере. Для
+      удалённого подключения создайте туннель.</small
+    >
+    <code class="break">ssh -N -L 127.0.0.1:${local}:127.0.0.1:${local} user@server</code>
     ${manager ? html`<small>SHA-256 сертификата Outline Manager</small><code class="break">${p.runtime.outline_fingerprint}</code>` : ''}
+  </div>`;
+  return html`<div class="col">
+    ${db || (manager && !canEdit) ? tunnel : ''}
+    ${manager && !p.ports[0]?.public ? html`<small>Порт клиентов доступен только на сервере. Для подключения извне откройте клиентский порт в настройках запуска. Порт управления остаётся локальным.</small>` : ''}
     ${telegram && !p.ports[0].public ? html`<small>Для внешних подключений откройте клиентский порт в настройках запуска.</small>` : ''}
     ${id === 'gost' ? html`<small>Имя пользователя arivo. Для авторизации используйте сохранённый пароль прокси.</small>` : ''}
     ${
@@ -519,6 +525,7 @@ export function templateAccess(p, canEdit) {
             data-fingerprint="${p.runtime.outline_fingerprint || ''}"
           >
             <summary>${label}</summary>
+            ${manager ? tunnel : ''}
             ${form(
               'template-export',
               html` ${telegram ? field('host', 'IP или домен сервера', '', { required: true }) : ''}

@@ -94,6 +94,9 @@ module.exports = async function templateControls(page) {
     assert.match(await by('.tg-access code').textContent(), /@127.0.0.1:15432\/app/);
     await by('#deploy-form [data-action=go][data-id=templates]').click();
     await pick('outline');
+    await by('.recipe-setup')
+      .getByText(/откройте «Клиенты»/)
+      .waitFor();
     await input('recipe.PUBLIC_HOST').fill('edge.example.org');
     await input('publicClient').check();
     await input('clientPort').fill('18444');
@@ -109,7 +112,12 @@ module.exports = async function templateControls(page) {
       port('tcp', 19091, 9091),
     ]);
     await submit();
+    const tunnel = by('[data-access=outline] code').first();
+    await by('[data-access=outline] summary').waitFor();
+    assert.equal(await tunnel.isVisible(), false);
     await by('[data-access=outline] summary').click();
+    assert.match(await tunnel.textContent(), /ssh -N -L 127.0.0.1:19091/);
+    assert.equal(await tunnel.isVisible(), true);
     assert.equal(deployment.preview, hash);
     assert.deepEqual(deployment.config, preview.config);
     assert.equal(

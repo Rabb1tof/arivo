@@ -86,6 +86,10 @@ function permitted(ctx, name) {
   });
 }
 
+export function supportsClients(node = state.nodes.find((n) => n.id === state.node)) {
+  return !!node?.local || (node?.control !== false && !/^0\.(?:\d|1[0-6])\./.test(node?.version));
+}
+
 export function clientButton(p, label = 'Клиенты') {
   const ctx = { id: p.id, provider: p.template, node: state.node };
   const node = state.nodes.find((n) => n.id === state.node);
@@ -95,7 +99,7 @@ export function clientButton(p, label = 'Клиенты') {
     node?.control === false
   )
     return '';
-  if (!node?.local && /^0\.(?:\d|1[0-6])\./.test(node?.version))
+  if (!supportsClients(node))
     return html`<div class="col">
       <small>Для управления клиентами нужен агент Arivo 0.17.0 или новее.</small>
       ${restricted() ? '' : button('arivo-versions', 'Панель и агенты')}
