@@ -47,12 +47,18 @@ class PanelCase(unittest.TestCase):
             return json.loads(result["content"][0]["text"])
 
     def wait_plan(self, state):
-        for _ in range(120):
+        # A checked backup, restore, OS update and app restart include several
+        # asynchronous health probes. Bound elapsed time instead of racing the
+        # runner with 20 queries per second.
+        deadline = time.monotonic() + 60
+        while True:
             plan = self.panel("care-status")["plan"]
             if plan["state"] == state:
                 return plan
-            time.sleep(.05)
-        self.fail((state, plan["state"], plan["message"]))
+            if plan["state"] in ("paused", "done", "cancelled", "failed") or time.monotonic() >= deadline:
+                self.fail((state, plan["state"], plan["message"],
+                           [(step["kind"],step["state"]) for step in plan["steps"]]))
+            time.sleep(.15)
 
 class Workflow(PanelCase):
     def setUp(self):
