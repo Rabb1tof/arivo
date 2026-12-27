@@ -543,12 +543,15 @@ fn allowed(policy: Option<&Policy>, node: &str, object: &Object) -> bool {
     })
 }
 impl Map {
-    fn merge(&mut self, node: &str, local: Map, policy: Option<&Policy>) {
-        let unrestricted = policy.is_none_or(|p| p.permits(node, ""));
+    fn merge(&mut self, node: &str, local: Map, policy: Option<&Policy>, groups: &[&Policy]) {
+        let unrestricted = policy.is_none_or(|p| p.permits(node, ""))
+            || groups.iter().any(|p| p.permits(node, ""));
         self.partial |= local.partial && unrestricted;
         let mut local_ids = BTreeMap::new();
         for (key, mut item) in local.objects {
-            if !allowed(policy, node, &item) {
+            if !allowed(policy, node, &item)
+                && !groups.iter().any(|p| allowed(Some(p), node, &item))
+            {
                 continue;
             }
             if self.objects.len() >= MAX_ALL {
@@ -737,6 +740,17 @@ pub async fn call(
     data: &Value,
     policy: Option<&Policy>,
 ) -> Result<Value> {
+    call_with_groups(hub, fleet, action, data, policy, &[]).await
+}
+
+pub async fn call_with_groups(
+    hub: &Node,
+    fleet: &Fleet,
+    action: &str,
+    data: &Value,
+    policy: Option<&Policy>,
+    groups: &[&Policy],
+) -> Result<Value> {
     let node = text(data, "node")?;
     let mut map = Map::default();
     let available = fleet.nodes(hub).await?;
@@ -744,13 +758,21 @@ pub async fn call(
     let mut nodes = Vec::new();
     let mut labels = BTreeMap::new();
     let edit_link = matches!(action, "infrastructure-link" | "link-preview");
+    ensure!(
+        !edit_link || groups.is_empty(),
+        "Изменение связи требует единого назначения прав"
+    );
     let all = data["all"] == true;
     for row in available.as_array().context("Нет списка серверов")? {
         let id = field(row, "id");
         if id != node && !all && (!edit_link || field(data, "other_node") != id) {
             continue;
         }
-        if policy.is_some_and(|p| p.mode_for(read, id, "") != Mode::Allow) {
+        if policy.is_some_and(|p| p.mode_for(read, id, "") != Mode::Allow)
+            && !groups
+                .iter()
+                .any(|p| p.mode_for(read, id, "") == Mode::Allow)
+        {
             continue;
         }
         nodes.push((id.to_owned(), row["online"] == true));
@@ -781,7 +803,7 @@ pub async fn call(
         .buffer_unordered(6);
     while let Some((id, result)) = work.next().await {
         if let Ok(Ok(graph)) = result {
-            map.merge(&id, graph, policy);
+            map.merge(&id, graph, policy, groups);
         } else {
             map.partial = true;
             unavailable.push(id)
@@ -901,7 +923,7 @@ mod tests {
             assert!(!exported.contains(secret));
         }
         let mut map = Map::default();
-        map.merge("local", serde_json::from_value(raw)?, None);
+        map.merge("local", serde_json::from_value(raw)?, None, &[]);
         let id = map.select("local", "docker:pg-1", "service").unwrap();
         assert_eq!(map.objects[id].kind, "database");
         assert_eq!(
@@ -959,10 +981,30 @@ mod tests {
         raw.connect(&url, &hidden, "confirmed", "route");
         raw.connect(&hidden, &port, "confirmed", "route");
         let mut visible = Map::default();
-        visible.merge("local", raw, Some(&policy));
+        visible.merge("local", raw, Some(&policy), &[]);
         assert_eq!(visible.objects.len(), 1);
         assert!(visible.links.is_empty());
         assert!(!serde_json::to_string(&visible)?.contains("hidden.test"));
+        Ok(())
+    }
+
+    #[test]
+    fn member_map_combines_visible_objects_without_combining_grants() -> Result<()> {
+        let policy = |project: &str| -> Result<Policy> {
+            let mut p: Policy =
+                serde_json::from_value(json!({"targets":[{"node":"local","project":project}],
+                "zones":["infrastructure"],"rights":["read"]}))?;
+            p.prepare(&json!([{"id":"local"}]))?;
+            Ok(p)
+        };
+        let mut raw = Map::default();
+        for app in ["shop", "blog", "private"] {
+            raw.object("instance", &format!("{app}:prod"), "site", app, app);
+        }
+        let mut visible = Map::default();
+        visible.merge("local", raw, Some(&policy("shop")?), &[&policy("blog")?]);
+        assert_eq!(visible.objects.len(), 2);
+        assert!(visible.objects.values().all(|o| o.label != "private"));
         Ok(())
     }
 

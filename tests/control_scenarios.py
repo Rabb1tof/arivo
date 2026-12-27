@@ -89,7 +89,11 @@ class Delegation(unittest.TestCase):
         guest.send("auth/logout",{"all":True})
         self.owner.node("overview")
         guest.token=guest.send("auth/member-login",login)["token"]
-        self.owner.send("panel/team",{"action":"revoke","id":invited["member"]["id"]})
+        revoke=dict(action="revoke",id=invited["member"]["id"])
+        self.owner.send("panel/team",revoke,400)
+        preview=self.owner.send("panel/team",revoke | {"preview":True})
+        self.assertEqual(preview["sessions"],1)
+        self.owner.send("panel/team",revoke | dict(plan=preview["plan"],confirm=True))
         guest.node("projects",expected=401)
         guest.send("auth/login",login,400)
         self.owner.send("panel/team",{"action":"revoke","id":"owner"},400)
@@ -295,4 +299,5 @@ class Delegation(unittest.TestCase):
 
 
 if __name__=="__main__":
+    from identity_scenarios import Identities
     unittest.main(verbosity=2)

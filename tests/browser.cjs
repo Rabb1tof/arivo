@@ -356,6 +356,7 @@ async function run() {
     await by('[data-action=go][data-id=integrations]').first().click();
     await by('.connectorgrid').waitFor();
     console.log('ok  browser_default_domain_events_usage_and_delivery_history');
+    await require('./team_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
     await require('./delegation_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
     await by('[data-action=channel][data-id=telegram]').click();
     await by('dialog [name=secret]').waitFor();
@@ -417,6 +418,7 @@ async function run() {
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./server_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./linux_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./insights_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
     await nav('settings');
     await by('.section-links [data-id=appearance]').click();

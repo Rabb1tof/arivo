@@ -306,6 +306,11 @@ pub(super) async fn submit(
             ));
         }
     }
+    if matches!(op.name, "linux-account-apply" | "linux-account-delete") {
+        let checked = node_call(s, node, "linux-account-plan", data.clone()).await?;
+        crate::linux_accounts::confirm(op.name, &data, &checked)?;
+        details = json!({"Операция Linux":checked["summary"],"Описание":checked["label"],"Последствия":checked["notice"]});
+    }
     if op.name == "ssh-apply" {
         let checked = node_call(s, node, "ssh-plan", data.clone()).await?;
         ensure!(
@@ -479,6 +484,8 @@ pub(super) async fn submit(
         if let Some(existing) = load(s, id).await? {
             return repeat(existing);
         }
+        // A member's access could change while a remote plan was prepared.
+        a.refresh(s).await?;
         if mode == Mode::Ask {
             ensure!(pending.len() < 64, "Очередь подтверждений заполнена")
         }
@@ -547,6 +554,7 @@ async fn run(
                 &record.node,
                 request.data,
                 human.as_ref(),
+                &[],
             )
             .await
         }
@@ -612,6 +620,7 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
         .as_bool()
         .context("Подтвердите или отклоните действие")?;
     let mut pending = s.control.gate.lock().await;
+    ensure!(!*g.revoked.borrow() && g.expires > now(), Denied);
     let mut record = load(s, id).await?.context("Нет запроса")?;
     ensure!(
         Some(record.actor_id) != g.member,
@@ -652,6 +661,25 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
     run(s, record, request, Some(g.clone())).await
 }
 
+/// Keep session, durable receipt and in-memory revocation together even
+/// when the browser drops the connection during a directory change.
+pub(super) async fn team(s: &Web, g: &Grant, data: Value, nodes: Value) -> Result<Value> {
+    let s = s.clone();
+    let g = g.clone();
+    tokio::spawn(Trace::current().scope(async move {
+        let mut pending = s.control.gate.lock().await;
+        let requests = pending
+            .iter()
+            .filter(|(_, r)| r.actor.kind == "user" && r.expires > now())
+            .map(|(id, r)| (*id, r.actor.id))
+            .collect::<Vec<_>>();
+        let (reply, cancelled) = s.auth.team(&g, &data, &nodes, &requests).await?;
+        pending.retain(|id, r| r.expires > now() && !cancelled.contains(id));
+        Ok(reply)
+    }))
+    .await?
+}
+
 pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Result<Value> {
     let key = format!(
         "inbox-seen:{}",
@@ -663,8 +691,8 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     records.retain(|r| owner || Some(r.actor_id) == g.member);
     records.sort_by_key(|r| std::cmp::Reverse(r.created));
     let mut messages = Vec::new();
-    let viewer = if let Some(id) = g.member {
-        Some(s.auth.member(id).await?)
+    let viewer = if g.member.is_some() {
+        Some(s.auth.current_member(g).await?)
     } else {
         None
     };
@@ -674,9 +702,11 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                 && !(event["kind"] == "update"
                     && viewer.as_ref().is_some_and(|viewer| {
                         let id = field(&event, "target");
-                        viewer.policy.permits(id, "")
-                            && crate::permission::lookup("panel", "update-center")
-                                .is_some_and(|op| viewer.policy.mode_for(op, id, "") == Mode::Allow)
+                        viewer.assignments().any(|(_, p)| {
+                            p.permits(id, "")
+                                && crate::permission::lookup("panel", "update-center")
+                                    .is_some_and(|op| p.mode_for(op, id, "") == Mode::Allow)
+                        })
                     }))
             {
                 continue;

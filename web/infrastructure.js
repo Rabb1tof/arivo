@@ -29,7 +29,8 @@ const order = ['instance', 'database', 'domain', 'service', 'volume', 'port', 'p
 const contexts = new WeakMap();
 const page = () => contexts.get($('#infra-map'));
 const limited = () => state.member && state.access?.role !== 'owner';
-const memberMap = () => state.access?.policy?.operations?.includes('panel.infrastructure');
+import { allowed } from './member-access.js';
+const memberMap = () => allowed('panel.infrastructure');
 const host = (snapshot, id) =>
   snapshot.nodes[id] || nodeName(state.nodes.find((n) => n.id === id) || { id });
 function title(snapshot, row) {

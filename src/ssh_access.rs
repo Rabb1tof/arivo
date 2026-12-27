@@ -398,6 +398,7 @@ pub async fn read_public(name: &str) -> Result<()> {
     ensure!(
         u.login
             && (u.home == Path::new("/home").join(&u.user)
+                || (u.eligible() && u.home == crate::linux_accounts::home(&u.user))
                 || (u.uid == 0 && u.home == Path::new("/root"))),
         "Нестандартный домашний каталог"
     );
@@ -669,7 +670,7 @@ fn sessions(raw: &str) -> Vec<Value> {
         })
         .collect()
 }
-async fn logged_in() -> Option<Vec<Value>> {
+pub(crate) async fn logged_in() -> Option<Vec<Value>> {
     let bytes = output(&mut program("/usr/bin/who"), 3, 128 * 1024)
         .await
         .ok()?;

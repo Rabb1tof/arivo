@@ -133,6 +133,20 @@
   border-radius: 10px;
   font-size: 0.875rem;
 }
+.team-sources > b {
+  display: block;
+  margin: 12px 0 6px;
+}
+.team-sources .grant-review {
+  margin-bottom: 8px;
+}
+.team-sources summary,
+.team-group summary {
+  padding-block: 6px;
+}
+[data-team-impact] .grant-row {
+  padding-block: 6px;
+}
 .notice-item.unread {
   border-left: 3px solid var(--cta);
   padding-left: 12px;

@@ -197,6 +197,18 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("plan", "string", op.name == "disk-mount"),
             ("confirm", "boolean", op.name == "disk-mount"),
         ],
+        "linux-account-plan" | "linux-account-apply" | "linux-account-delete" => &[
+            ("action", "string", true),
+            ("name", "string", true),
+            ("group", "string", false),
+            ("next_name", "string", false),
+            ("login", "boolean", false),
+            ("label", "string", false),
+            ("prepared", "integer", op.right != "read"),
+            ("plan", "string", op.right != "read"),
+            ("confirm", "boolean", op.right != "read"),
+            ("confirm_name", "string", op.right == "delete"),
+        ],
         "ssh-access" => &[("user", "string", true)],
         "ssh-plan" | "ssh-apply" => &[
             ("user", "string", true),
@@ -498,6 +510,37 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
     }
     match op.name {
+        "linux-account-plan" | "linux-account-apply" | "linux-account-delete" => {
+            let mut actions = vec![];
+            if op.right != "delete" {
+                actions.extend([
+                    "user-create",
+                    "user-edit",
+                    "group-create",
+                    "group-rename",
+                    "join",
+                    "leave",
+                ]);
+            }
+            if op.right != "change" {
+                actions.extend(["user-delete", "group-delete"]);
+            }
+            fields["action"] = json!({"enum":actions});
+            fields["name"] = json!({"type":"string","pattern":"^[a-z][a-z0-9_-]{0,30}$","description":"Логин Linux или имя группы для операций group-*"});
+            fields["group"] = json!({"type":"string","description":"Основная группа для user-create, дополнительная для join и leave"});
+            fields["next_name"] =
+                json!({"type":"string","description":"Новое имя пустой группы для group-rename"});
+            fields["login"] = json!({"type":"boolean","description":"Для user-create и user-edit. Открыть интерактивную оболочку bash. Пароль не задаётся"});
+            fields["label"] = json!({"type":"string","maxLength":64,"description":"Краткое описание пользователя Linux. Не передавайте секреты"});
+            if op.right != "read" {
+                fields["confirm"] = json!({"const":true});
+                fields["prepared"] = json!({"type":"integer","description":"Время из linux-account-plan. План действует 15 минут"});
+            }
+            if op.right == "delete" {
+                fields["confirm_name"] =
+                    json!({"type":"string","description":"Повторите имя удаляемой записи"});
+            }
+        }
         "ssh-plan" | "ssh-apply" => {
             fields["action"] = json!({"enum":["grant","revoke"]});
             fields["recovery"] = json!({"type":"string","description":"Локальный пользователь с другим постоянным ключом для резервного входа"});

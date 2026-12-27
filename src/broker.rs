@@ -40,6 +40,10 @@ pub enum Task {
     },
     MonitorSites,
     Infrastructure,
+    LinuxAccounts {
+        action: String,
+        data: Value,
+    },
     SshAccess {
         action: String,
         data: Value,
@@ -476,6 +480,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         }
         Task::Disks { action, data } => crate::disks::executor(root, &action, &data).await,
         Task::MonitorSites => crate::observation::sites(root),
+        Task::LinuxAccounts { action, data } => {
+            crate::linux_accounts::executor(root, &action, &data).await
+        }
         Task::SshAccess { action, data } => crate::ssh_access::executor(root, &action, &data).await,
         Task::Infrastructure => {
             crate::topology::executor(root, &inventory(root).await.unwrap_or_default())

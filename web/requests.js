@@ -21,6 +21,7 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh, go } from './client.js';
 
+import { allowed, assignments, matches } from './member-access.js';
 const clients = { panel: 'Панель', caddy: 'Caddy', traefik: 'Traefik' };
 const split = (value) => value.split(/[,\s]+/).filter(Boolean);
 const address = (host, port) =>
@@ -87,15 +88,15 @@ async function load(f, older = false) {
 
 export async function requests(signal) {
   const limited = state.member && state.access?.role !== 'owner';
-  if (limited && !state.access.policy.operations.includes('node.access-log'))
+  if (limited && !allowed('node.access-log'))
     throw Error('Для просмотра обращений обратитесь к владельцу.');
   const result = limited
     ? {
         settings: {
           enabled: true,
-          full_ip:
-            state.access.policy.operations.includes('node.access-log-full') &&
-            state.access.policy.targets.some((t) => t.node === state.node && !t.project),
+          full_ip: assignments().some(
+            (p) => matches(p, 'node.access-log-full', '', true) && matches(p, 'node.access-log'),
+          ),
         },
       }
     : await call('access-log-settings', {}, signal);

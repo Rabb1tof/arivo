@@ -7,6 +7,7 @@ const labels = {
   service: 'Службы',
   infrastructure: 'Карта инфраструктуры',
   'ssh-access': 'Временный доступ SSH',
+  'linux-accounts': 'Пользователи и группы Linux',
   cleanup: 'Очистка',
   'disk-mount': 'Подключение диска',
   project: 'Инстансы',

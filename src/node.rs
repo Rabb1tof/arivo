@@ -148,6 +148,8 @@ impl Node {
                 | "system-boot"
                 | "unit-info"
                 | "monitor-infrastructure"
+                | "linux-accounts"
+                | "linux-account-plan"
                 | "ssh-users"
                 | "ssh-access"
                 | "ssh-plan"
@@ -471,6 +473,9 @@ impl Node {
                         "detect" => "Определение способа запуска",
                         "cleanup-run" => "Очистка диска",
                         "unit-plan" | "unit-apply" => "Настройки службы systemd",
+                        "linux-account-apply" | "linux-account-delete" => {
+                            "Пользователи и группы Linux"
+                        }
                         "ssh-apply" => "Временный доступ SSH",
                         "disk-mount" | "disk-mount-plan" => "Подключение диска",
                         "disk-scan" | "disk-devices" => "Проверка дисков",
@@ -718,6 +723,10 @@ impl Node {
                         .await
                 }
             }
+            "linux-accounts"
+            | "linux-account-plan"
+            | "linux-account-apply"
+            | "linux-account-delete" => crate::linux_accounts::call(self, action, data).await,
             "ssh-users" | "ssh-access" | "ssh-plan" | "ssh-apply" => {
                 crate::ssh_access::call(self, action, data).await
             }

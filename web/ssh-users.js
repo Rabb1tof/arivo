@@ -20,16 +20,18 @@ import {
 } from './components.js';
 import { state, go, call, mutate, refresh } from './client.js';
 import { nodeName } from './targets.js';
+import { linuxAccounts, canListLinux } from './linux-accounts.js';
 
 const screens = new WeakMap();
 const plans = new WeakMap();
 const current = () => screens.get($('#ssh-access'));
 const restricted = () => state.member && state.access?.role !== 'owner';
+import { assignments, matches } from './member-access.js';
 const writeAllowed = () =>
   !restricted() ||
-  (state.access?.policy?.operations?.includes('node.ssh-apply') &&
-    state.access.policy.operations.includes('node.ssh-plan') &&
-    state.access.policy.mode !== 'deny');
+  assignments().some(
+    (p) => matches(p, 'node.ssh-apply', '', true) && matches(p, 'node.ssh-plan', '', true),
+  );
 const server = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const time = (ts) =>
   new Date(ts * 1000).toLocaleString('ru-RU', {
@@ -77,31 +79,56 @@ function sessions(list) {
 function setup(info) {
   if (!info.suggestion) return '';
   return html`<details class="ssh-how">
-    <summary>Как включить временные ключи</summary>
-    <p>Оставьте сеанс администратора открытым. Резервный вход должен работать без помощи Arivo.</p>
+    <summary>Как включить временные ключи один раз</summary>
+    <p>
+      Попросите администратора сервера подключить отдельный источник ключей. Нужен OpenSSH 9 или
+      новее. Панель не может подтвердить резервный вход из вашей сети.
+    </p>
     <ol>
       <li>
-        В конфигурации sshd сохраните текущие источники ключей и добавьте к ним ещё один путь. Для
-        текущих настроек строка выглядит так.
-      </li>
-    </ol>
-    <code class="break">${info.suggestion}</code>
-    <ol start="2">
-      <li>
-        Проверьте конфигурацию командой <code>sudo sshd -t</code>. При ошибке верните исходную
-        строку.
+        Оставьте открытым рабочий сеанс администратора. Убедитесь, что получится войти постоянным
+        ключом ещё раз в отдельном окне.
       </li>
       <li>
-        Перечитайте конфигурацию SSH штатным способом и проверьте вход постоянным ключом в новом
-        окне. Обновите данные в Arivo.
+        Сохраните копию конфигурации sshd. Проверьте <code>/etc/ssh/sshd_config</code>, подключённые
+        файлы <code>Include</code> и условия <code>Match</code>.
+      </li>
+      <li>
+        В первой действующей строке <code>AuthorizedKeysFile</code> сохраните текущие пути и
+        добавьте путь Arivo. Если строки нет, задайте её до первого блока <code>Match</code>.
       </li>
     </ol>
-    <small
-      >Нужен OpenSSH 9 или новее. Если действуют условия Match, проверьте их для нужной сети. Arivo
-      не меняет конфигурацию SSH и не отключает постоянные ключи.</small
-    >
+    <small>Пример для текущих источников ключей</small>
+    <code class="break" data-ssh-source>${info.suggestion}</code>
+    ${button('ssh-copy-source', 'Скопировать строку')}
+    <ol start="4">
+      <li>Выполните <code>sudo sshd -t</code>. При ошибке верните копию и повторите проверку.</li>
+      <li>
+        Перечитайте конфигурацию SSH штатным способом. На Debian и Ubuntu со службой ssh это
+        <code>sudo systemctl reload ssh</code>.
+      </li>
+      <li>
+        До закрытия старого сеанса проверьте независимый вход постоянным ключом. При отказе верните
+        копию, проверьте конфигурацию и перечитайте её снова.
+      </li>
+    </ol>
+    ${button('retry', 'Проверить готовность SSH', { symbol: 'rotate' })}
   </details>`;
 }
+on('ssh-copy-source', async () => {
+  const source = $('[data-ssh-source]');
+  if (!source) return;
+  if (!navigator.clipboard) {
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    toast('Скопируйте выделенную строку');
+    return;
+  }
+  await navigator.clipboard.writeText(source.textContent);
+  toast('Строка для sshd скопирована');
+});
 function access(info) {
   return html`<div class="col" id="ssh-access">
     ${card(
@@ -119,7 +146,7 @@ function access(info) {
                         <code>${g.fingerprint}</code
                         ><small>${g.expired ? 'Истёк' : 'Действует до'} · ${time(g.expires)}</small>
                       </div>
-                      ${!g.expired && info.managed && writeAllowed() ? button('ssh-revoke', 'Отозвать', { id: g.id, kind: 'danger' }) : ''}
+                      ${info.managed && writeAllowed() ? button('ssh-revoke', g.expired ? 'Убрать запись' : 'Отозвать', { id: g.id, kind: 'danger' }) : ''}
                     </div>`,
                 )
               : html`<small>Выданных ключей нет.</small>`
@@ -200,6 +227,7 @@ function access(info) {
   </div>`;
 }
 export async function sshUsers(signal) {
+  if (state.id === '@linux') return linuxAccounts(signal, sessions);
   const node = state.node,
     user = state.id;
   // Both operations share the server's bounded inspection slot.
@@ -209,6 +237,7 @@ export async function sshUsers(signal) {
   const top = heading(
     info ? userTitle(info) + ' · ' + server(node) : server(node),
     html`<div class="actions">
+      ${canListLinux() ? button('linux-open', 'Пользователи и группы Linux') : ''}
       ${button('go', info ? 'Все пользователи' : 'К обзору', { id: info ? 'ssh-users' : 'overview' })}
       ${button('retry', 'Обновить', { symbol: 'rotate' })}
     </div>`,

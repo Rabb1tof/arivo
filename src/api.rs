@@ -676,8 +676,8 @@ async fn call(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
-    if let Some(id) = g.member {
-        let Ok(member) = s.auth.member(id).await else {
+    if g.member.is_some() {
+        let Ok(member) = s.auth.current_member(&g).await else {
             return unauthorized();
         };
         if member.role != "owner" {
@@ -751,8 +751,8 @@ async fn panel(
     ) {
         return control::manage(&s, &g, &action, data).await;
     }
-    if let Some(id) = g.member {
-        let Ok(member) = s.auth.member(id).await else {
+    if g.member.is_some() {
+        let Ok(member) = s.auth.current_member(&g).await else {
             return unauthorized();
         };
         if member.role != "owner" {

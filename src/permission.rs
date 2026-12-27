@@ -67,6 +67,8 @@ impl Op {
                 | "probe-save"
                 | "infrastructure-link"
                 | "ssh-apply"
+                | "linux-account-apply"
+                | "linux-account-delete"
                 | "probe-delete"
                 | "backup-discard"
                 | "access-log-save"
@@ -128,6 +130,34 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "node",
+        "linux-accounts",
+        "linux-accounts",
+        "read",
+        "Пользователи, группы и сеансы Linux",
+    ),
+    Op::new(
+        "node",
+        "linux-account-plan",
+        "linux-accounts",
+        "read",
+        "Проверить изменение локальной записи Linux",
+    ),
+    Op::new(
+        "node",
+        "linux-account-apply",
+        "linux-accounts",
+        "change",
+        "Создать или изменить пользователя, группу или членство в Linux",
+    ),
+    Op::new(
+        "node",
+        "linux-account-delete",
+        "linux-accounts",
+        "delete",
+        "Удалить пользователя или пустую группу Linux без файлов",
+    ),
     Op::new(
         "node",
         "ssh-users",
@@ -1342,6 +1372,12 @@ impl Policy {
         {
             return Mode::Deny;
         }
+        if matches!(op.name, "linux-account-apply" | "linux-account-delete")
+            && !lookup("node", "linux-account-plan")
+                .is_some_and(|read| self.mode_for(read, node, "") == Mode::Allow)
+        {
+            return Mode::Deny;
+        }
         let applicable = |r: &&Rule| {
             r.operation == op.id()
                 && r.node == node
@@ -1367,7 +1403,7 @@ impl Policy {
     pub fn visible(&self, nodes: &Value) -> Value {
         Value::Array(nodes.as_array().into_iter().flatten().filter(|entry|self.includes(field(entry,"id"))).map(|entry|{
             let mut item=json!({"id":entry["id"],"name":entry["name"],"online":entry["online"],"local":entry["local"],"version":entry["version"],"control":entry["control"],"updates":entry["updates"]});
-            if self.permits(field(entry,"id"),"")&&self.zones.iter().any(|z|z=="servers")&&self.rights.iter().any(|r|r=="read"){
+            if lookup("node","overview").is_some_and(|op|self.mode_for(op,field(entry,"id"),"")==Mode::Allow){
                 item["snapshot"]=entry["snapshot"].clone();
             }
             item
