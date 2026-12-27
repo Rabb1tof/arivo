@@ -236,9 +236,82 @@ pub(super) async fn submit(
     a: &Actor,
     op: &'static Op,
     node: &str,
-    mut data: Value,
+    data: Value,
     mode: Mode,
 ) -> Result<Value> {
+    match prepare(s, a, op, node, data, mode).await? {
+        Prepared::Saved(value) => Ok(value),
+        Prepared::Run(work) => {
+            let (receipt, pending) = *work;
+            run(s, receipt, pending, None).await
+        }
+    }
+}
+
+enum Prepared {
+    Saved(Value),
+    Run(Box<(Receipt, Pending)>),
+}
+
+pub(in crate::api) async fn cancel_trigger(s: &Web, rule: Uuid, id: Uuid) -> Result<bool> {
+    let mut pending = s.control.gate.lock().await;
+    let Some(mut item) = load(s, id).await? else {
+        return Ok(false);
+    };
+    if item.kind != "trigger" || item.actor_id != rule || item.state != "pending" {
+        return Ok(false);
+    }
+    item.state = "expired".into();
+    item.save(s).await?;
+    pending.remove(&id);
+    Ok(true)
+}
+
+// A trigger can only enqueue a reviewed action. It cannot reach the
+// immediate branch or act as an owner. Re-check the live rule on approval.
+pub(in crate::api) async fn ask_rule(
+    s: &Web,
+    request: super::automation::Proposal<'_>,
+    data: Value,
+) -> Result<()> {
+    use crate::permission::{Policy, Target, lookup};
+    let op = lookup("node", request.operation).context("Неизвестное действие правила")?;
+    ensure!(
+        matches!(op.name, "service-restart" | "cleanup-run"),
+        "Действие правила не разрешено"
+    );
+    let actor = Actor {
+        id: request.id,
+        source: None,
+        kind: "trigger",
+        name: format!("Правило · {}", request.title),
+        generation: request.generation,
+        policy: Policy {
+            mode: Mode::Ask,
+            targets: vec![Target {
+                node: request.node.into(),
+                ..Default::default()
+            }],
+            operations: vec![op.id()],
+            ..Default::default()
+        },
+    };
+    let saved = prepare(s, &actor, op, request.node, data, Mode::Ask).await?;
+    ensure!(
+        matches!(saved, Prepared::Saved(_)),
+        "Правилу нужно решение владельца"
+    );
+    Ok(())
+}
+
+async fn prepare(
+    s: &Web,
+    a: &Actor,
+    op: &'static Op,
+    node: &str,
+    mut data: Value,
+    mode: Mode,
+) -> Result<Prepared> {
     let id = Uuid::parse_str(text(&data, "request_id")?)
         .context("Для изменения передайте уникальный UUID в request_id")?;
     let hash = digest(serde_json::to_vec(&(
@@ -248,12 +321,12 @@ pub(super) async fn submit(
         op.id(),
         &data,
     ))?);
-    let repeat = |r: Receipt| -> Result<Value> {
+    let repeat = |r: Receipt| -> Result<Prepared> {
         ensure!(
             r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash,
             "Номер операции занят другим запросом"
         );
-        Ok(r.public(s))
+        Ok(Prepared::Saved(r.public(s)))
     };
     if let Some(existing) = load(s, id).await? {
         return repeat(existing);
@@ -279,6 +352,24 @@ pub(super) async fn submit(
     } else {
         summary(&data)
     };
+    if op.scope == "panel" && super::automation::handles(op.name) {
+        super::automation::decision(s, op.name, &data, &mut details).await?;
+    }
+    if op.name == "dependency-branch" {
+        let query = crate::dependency_edit::review_query(&data)?;
+        let review = node_call(s, node, "dependency-branch-plan", query).await?;
+        ensure!(
+            mode == Mode::Ask
+                && review["approval"] == data["approval"]
+                && review["artifact"] == data["artifact"]
+                && review["base"] == data["base"]
+                && review["id"] == data["id"]
+                && review["release"] == data["release"],
+            "План записи Git изменился. Получите актуальное сравнение"
+        );
+        // Persist only the node's redacted diff, never a caller's file body.
+        details = json!({"git_change":review});
+    }
     if matches!(op.name, "package-install" | "package-upgrade") {
         details["Начало окна"] = json!(data["start"].as_i64());
         details["Пакеты"] = json!(
@@ -308,6 +399,53 @@ pub(super) async fn submit(
                 "{} · {}:{} · {}",
                 site.instance, site.host, site.port, site.kind
             ));
+        }
+    }
+    if matches!(op.name, "linux-account-apply" | "linux-account-delete") {
+        let checked = node_call(s, node, "linux-account-plan", data.clone()).await?;
+        crate::linux_accounts::confirm(op.name, &data, &checked)?;
+        details = json!({"Операция Linux":checked["summary"],"Описание":checked["label"],"Последствия":checked["notice"]});
+    }
+    if op.name == "ssh-apply" {
+        let checked = node_call(s, node, "ssh-plan", data.clone()).await?;
+        ensure!(
+            data["confirm"] == true
+                && data["verified_access"] == true
+                && data["prepared"] == checked["prepared"]
+                && text(&data, "plan")? == text(&checked, "plan")?,
+            "План SSH изменился. Проверьте доступ заново"
+        );
+        details = json!({"Пользователь Linux":checked["user"],"Действие":if checked["action"]=="grant"{"Выдать временный доступ"}else{"Отозвать временный доступ"},
+            "Отпечаток":checked["fingerprint"],"Срок до (UTC)":time::OffsetDateTime::from_unix_timestamp(checked["expires"].as_i64().context("Укажите срок")?)?.to_string(),
+            "Резервная учётная запись":checked["recovery"]});
+    }
+    if op.name == "infrastructure-link" {
+        let plan = crate::topology::call(
+            &s.node,
+            &s.fleet,
+            "link-preview",
+            &data,
+            Some(&fresh.policy),
+        )
+        .await?;
+        details["Потребитель"] = plan["from"].clone();
+        details["Зависимость"] = plan["to"].clone();
+    }
+    if matches!(
+        op.name,
+        "release-track" | "start-release" | "retry-release" | "system-update"
+    ) {
+        if let Some(track) = data.get("track") {
+            let name: crate::update::Track =
+                serde_json::from_value(track.clone()).context("Выберите канал")?;
+            details["Канал"] = json!(match name {
+                crate::update::Track::Installed => "Канал установщика",
+                crate::update::Track::Stable => "Стабильные выпуски",
+                crate::update::Track::Prerelease => "Предрелизы",
+            });
+        }
+        if crate::update::preview(field(&data, "version")) || data["accept_prerelease"] == true {
+            details["Тип выпуска"] = json!("Предрелиз. Возможны ошибки");
         }
     }
     if op.name == "disk-mount" {
@@ -407,6 +545,30 @@ pub(super) async fn submit(
         details["Порядок обновления"] = json!(targets.join(" → "));
         details["Начало окна"] = json!(data["start"].as_i64());
     }
+    if op.name == "dependency-apply" {
+        let checked=node_call(s,node,"dependency-plan",json!({
+            "id":text(&data,"id")?,"release":text(&data,"release")?,"reference":data["reference"],
+            "expires":data["expires"]
+        })).await?;
+        ensure!(
+            data["confirm"] == true
+                && checked["changed"] == true
+                && data["reference"] == checked["reference"]
+                && data["expires"] == checked["expires"]
+                && text(&data, "plan")? == text(&checked, "plan")?,
+            "План обновления приложения устарел"
+        );
+        details["Проверенная версия"] = checked["reference"].clone();
+        details["План действует до"] = checked["expires"].clone();
+        for row in checked["artifacts"].as_array().into_iter().flatten() {
+            details[format!("Сборка · {}", field(row, "label"))] = json!(format!(
+                "{} → {}",
+                field(row, "current"),
+                field(row, "target")
+            ));
+        }
+        details["Изменений в отчётах"] = checked["diff"]["count"].clone();
+    }
     if op.name == "template-apply" {
         details["Переход на основную версию"] = json!(data["approval"]["major"] == true);
         details["План действует до"] = data["approval"]["expires"].clone();
@@ -458,6 +620,8 @@ pub(super) async fn submit(
         if let Some(existing) = load(s, id).await? {
             return repeat(existing);
         }
+        // A member's access could change while a remote plan was prepared.
+        a.refresh(s).await?;
         if mode == Mode::Ask {
             ensure!(pending.len() < 64, "Очередь подтверждений заполнена")
         }
@@ -475,10 +639,10 @@ pub(super) async fn submit(
                     ),
                 )
                 .await?;
-            return Ok(receipt.public(s));
+            return Ok(Prepared::Saved(receipt.public(s)));
         }
     }
-    run(s, receipt, request, None).await
+    Ok(Prepared::Run(Box::new((receipt, request))))
 }
 
 async fn run(
@@ -519,15 +683,20 @@ async fn run(
             } else {
                 "Панель"
             });
-            execute(
+            let value = execute(
                 &web,
                 &actor,
                 request.operation,
                 &record.node,
                 request.data,
                 human.as_ref(),
+                &[],
             )
-            .await
+            .await?;
+            if actor.kind == "trigger" && request.operation.name == "service-restart" {
+                super::automation::verify_restart(&web, actor.id).await?;
+            }
+            Ok::<_, anyhow::Error>(value)
         }
         .await;
         record.state = if result.is_ok() { "done" } else { "failed" }.into();
@@ -551,12 +720,25 @@ async fn run(
             if value["runtime"]["release"].is_string() {
                 out["release"] = value["runtime"]["release"].clone()
             }
+            if record.op == "node.dependency-branch" {
+                out = json!({"branch":value["branch"],"commit":value["commit"],
+                    "verified":value["verified"],"base_current":value["base_current"]});
+            }
+            if request.operation.name == "dependency-apply" {
+                out["release"] = value["release"].clone();
+                out["revision"] = value["revision"].clone();
+                out["healthy"] = value["healthy"].clone();
+            }
             record.result = Some(out)
         } else {
             record.result =
                 Some(json!({"error":"Операция не выполнена. Проверьте права, версию и журнал."}))
         }
         record.save(&web).await?;
+        if record.kind == "trigger" {
+            super::automation::decision_result(&web, record.actor_id, record.id, &record.state)
+                .await?;
+        }
         web.node
             .db
             .audit(
@@ -591,6 +773,7 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
         .as_bool()
         .context("Подтвердите или отклоните действие")?;
     let mut pending = s.control.gate.lock().await;
+    ensure!(!*g.revoked.borrow() && g.expires > now(), Denied);
     let mut record = load(s, id).await?.context("Нет запроса")?;
     ensure!(
         Some(record.actor_id) != g.member,
@@ -604,10 +787,18 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
         .get(&id)
         .context("План недоступен. Запросите его заново")?;
     ensure!(pending_request.expires > now(), "Срок запроса истёк");
+    let write = if approve && record.op == "node.dependency-branch" {
+        Some(crate::dependency_edit::owner_grant(data)?)
+    } else {
+        None
+    };
     record.resolved_by = Some(g.owner.clone());
     record.state = if approve { "running" } else { "rejected" }.into();
     record.save(s).await?;
-    let request = pending.remove(&id).context("План устарел")?;
+    let mut request = pending.remove(&id).context("План устарел")?;
+    if let Some(access) = write {
+        request.data["write"] = access;
+    }
     drop(pending);
     s.node
         .db
@@ -626,9 +817,32 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
         )
         .await?;
     if !approve {
+        if record.kind == "trigger" {
+            super::automation::decision_result(s, record.actor_id, record.id, &record.state)
+                .await?;
+        }
         return Ok(record.public(s));
     }
     run(s, record, request, Some(g.clone())).await
+}
+
+/// Keep session, durable receipt and in-memory revocation together even
+/// when the browser drops the connection during a directory change.
+pub(super) async fn team(s: &Web, g: &Grant, data: Value, nodes: Value) -> Result<Value> {
+    let s = s.clone();
+    let g = g.clone();
+    tokio::spawn(Trace::current().scope(async move {
+        let mut pending = s.control.gate.lock().await;
+        let requests = pending
+            .iter()
+            .filter(|(_, r)| r.actor.kind == "user" && r.expires > now())
+            .map(|(id, r)| (*id, r.actor.id))
+            .collect::<Vec<_>>();
+        let (reply, cancelled) = s.auth.team(&g, &data, &nodes, &requests).await?;
+        pending.retain(|id, r| r.expires > now() && !cancelled.contains(id));
+        Ok(reply)
+    }))
+    .await?
 }
 
 pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Result<Value> {
@@ -642,8 +856,8 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     records.retain(|r| owner || Some(r.actor_id) == g.member);
     records.sort_by_key(|r| std::cmp::Reverse(r.created));
     let mut messages = Vec::new();
-    let viewer = if let Some(id) = g.member {
-        Some(s.auth.member(id).await?)
+    let viewer = if g.member.is_some() {
+        Some(s.auth.current_member(g).await?)
     } else {
         None
     };
@@ -653,9 +867,11 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                 && !(event["kind"] == "update"
                     && viewer.as_ref().is_some_and(|viewer| {
                         let id = field(&event, "target");
-                        viewer.policy.permits(id, "")
-                            && crate::permission::lookup("panel", "update-center")
-                                .is_some_and(|op| viewer.policy.mode_for(op, id, "") == Mode::Allow)
+                        viewer.assignments().any(|(_, p)| {
+                            p.permits(id, "")
+                                && crate::permission::lookup("panel", "update-center")
+                                    .is_some_and(|op| p.mode_for(op, id, "") == Mode::Allow)
+                        })
                     }))
             {
                 continue;
@@ -664,7 +880,20 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                 field(&event, "kind"),
                 "update" | "error" | "deploy" | "security" | "alert" | "backup" | "schedule"
             ) {
-                messages.push(json!({"id":format!("event-{}",event["id"]),"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info"}));
+                let target = field(&event, "target");
+                let node = if event["kind"] == "update"
+                    && (target == "local" || Uuid::parse_str(target).is_ok())
+                {
+                    target
+                } else {
+                    ""
+                };
+                let destination = if event["actor"] == "advisory" {
+                    "security"
+                } else {
+                    ""
+                };
+                messages.push(json!({"id":format!("event-{}",event["id"]),"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
             }
         }
     }

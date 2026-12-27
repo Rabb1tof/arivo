@@ -1,5 +1,6 @@
 import { bindingLabel } from './container-ports.js';
 import { dependencies } from './evidence.js';
+import { checkProject } from './deploy-tools.js';
 import {
   $,
   html,
@@ -32,6 +33,7 @@ import {
   toast,
 } from './components.js';
 import { state, call, mutate, go, refresh } from './client.js';
+import { stopMessage } from './infrastructure.js';
 import { nodeName, unavailable } from './targets.js';
 import { logView } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
@@ -341,7 +343,7 @@ export async function project(signal) {
             [
               'Обновление',
               html`<div class="actions">
-                ${stamp(p.runtime.changed)}${button('project-versions', 'Версии', { id: p.id })}${state.accessVersion >= 5 ? button('dependency-open', 'Зависимости', { id: p.id }) : ''}${button('incoming-project', 'Обращения', { id: p.id })}
+                ${stamp(p.runtime.changed)}${button('project-versions', 'Версии', { id: p.id })}${state.accessVersion >= 5 ? button('dependency-open', 'Зависимости', { id: p.id }) : ''}${state.serverTools ? button('map-instance', 'Связи', { id: p.id }) : ''}${button('incoming-project', 'Обращения', { id: p.id })}
               </div>`,
             ],
             [p.method === 'systemd' ? 'Порт приложения' : 'Порт контейнера', p.port || 'Не задан'],
@@ -361,6 +363,7 @@ export async function project(signal) {
               </div>`,
             ],
           ])}${control(p, all.filter((v) => v.project === p.project).length === 1)}
+          ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
           ${state.nodes.length > 1 && !unavailable(state.nodes.find((n) => n.id === state.node)) ? html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>` : ''}`,
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
@@ -384,6 +387,9 @@ export async function project(signal) {
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>
       </div>`,
+    mount() {
+      checkProject(p);
+    },
     update(s) {
       const u = usage(p, s);
       paint(
@@ -601,10 +607,13 @@ for (const [action, label, warning] of [
   ],
   ['start', 'Запустить', 'Будет запущен последний сохранённый релиз.'],
 ])
-  on(action, (id, button) => {
+  on(action, async (id, button) => {
     const node = state.node;
     const server = nodeName(state.nodes.find((n) => n.id === node) || { id: node });
-    confirmAction(label + ' ' + id + ' · ' + server + '?', warning, label, async () => {
+    const message =
+      action === 'stop' ? await stopMessage(warning, 'instance', id, button) : warning;
+    if (!button.isConnected || state.node !== node) return;
+    confirmAction(label + ' ' + id + ' · ' + server + '?', message, label, async () => {
       if (!button.isConnected || state.node !== node)
         throw Error('Сервер изменился. Откройте инстанс заново.');
       const hash = location.hash;

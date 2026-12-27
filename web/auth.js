@@ -190,7 +190,7 @@ export async function showLogin() {
 }
 function finish(data) {
   setup = null;
-  setSession({ ...data, access_version: status.access_version });
+  setSession({ ...data, access_version: status.access_version, server_tools: status.server_tools });
   document.body.classList.remove('first-run');
   $('#view').replaceChildren();
   window.dispatchEvent(new Event('signed-in'));

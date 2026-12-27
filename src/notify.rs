@@ -390,6 +390,72 @@ impl Notifications {
         Ok(())
     }
 
+    // Never redirect a reviewed maintenance report to a recipient that
+    // replaced the original destination after approval.
+    pub(crate) async fn care_routes(
+        db: &Store,
+        node: &str,
+        selected: &[String],
+    ) -> Result<(Vec<String>, String)> {
+        let cfg = db.load::<Config>("channels").await?.unwrap_or_default();
+        let routes = cfg
+            .rules
+            .get(node)
+            .and_then(|v| v.routes.get("summary"))
+            .cloned()
+            .unwrap_or_default();
+        let selected = selected
+            .iter()
+            .map(|name| {
+                ensure!(routes.contains(name), "Получатели сводки изменились");
+                let channel = cfg.channels.get(name).context("Получатель отключён")?;
+                ensure!(channel.enabled, "Получатель отключён");
+                Ok((name, channel))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((routes, crate::util::digest(serde_json::to_vec(&selected)?)))
+    }
+    pub(crate) async fn care_report(
+        &self,
+        db: &Store,
+        node: &str,
+        selected: &[String],
+        expected: &str,
+        period: Value,
+        message: String,
+    ) -> Result<()> {
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let _hold = self.config_lock.lock().await;
+        let (_, hash) = Self::care_routes(db, node, selected).await?;
+        ensure!(
+            hash == expected,
+            "Получатель изменился. Отчёт сохранён только в панели"
+        );
+        let mut rules = Rules::default();
+        rules.routes.insert("summary".into(), selected.to_vec());
+        let key = format!("care-receipt:{node}");
+        queue_periodic(
+            db,
+            &rules,
+            node,
+            "summary",
+            key.clone(),
+            period.clone(),
+            message,
+        )
+        .await?;
+        for route in selected {
+            self.signal(route)
+        }
+        ensure!(
+            db.load::<Value>(&key).await?.as_ref() == Some(&period),
+            "Очередь уведомлений заполнена. Проверьте доставку отчёта"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn summary_now(
         &self,
         db: &Store,
@@ -1489,6 +1555,50 @@ mod tests {
         assert_eq!(
             n.call(&node, "deliveries", json!({})).await?[0]["state"],
             "sent"
+        );
+        // The maintenance plan selects only the local TLS recipient. Neither
+        // duplicates nor a recipient replaced since approval get a message.
+        cfg.rules
+            .entry("local".into())
+            .or_default()
+            .routes
+            .insert("summary".into(), vec!["webhook".into(), "discord".into()]);
+        db.save("channels", &cfg).await?;
+        let recipients = vec!["webhook".into()];
+        let (_, hash) = Notifications::care_routes(&db, "local", &recipients).await?;
+        for _ in 0..2 {
+            n.care_report(
+                &db,
+                "local",
+                &recipients,
+                &hash,
+                json!("window-1"),
+                "План проверен".into(),
+            )
+            .await?;
+        }
+        n.drain(&node, &fleet, "webhook").await?;
+        assert_eq!(receive.try_recv()?["message"], "План проверен");
+        assert!(!n.drain(&node, &fleet, "discord").await?);
+        assert!(receive.try_recv().is_err());
+        cfg.channels.get_mut("webhook").unwrap().secret = format!("{base}/changed");
+        db.save("channels", &cfg).await?;
+        assert!(
+            n.care_report(
+                &db,
+                "local",
+                &recipients,
+                &hash,
+                json!("window-2"),
+                "stale".into()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            Notifications::care_routes(&db, "local", &["mail".into()])
+                .await
+                .is_err()
         );
         server.abort();
         Ok(())

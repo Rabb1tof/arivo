@@ -159,6 +159,13 @@ def main():
     status = panel.send("panel/check-release")["release"]
     assert status["configured"] and status["available"] == status["current"]
     assert "v" + status["current"] == os.environ["GITHUB_REF_NAME"]
+    assert status["official"] and status["prerelease_supported"] and status["track"]=="installed"
+    assert status["prerelease"] == status["available_prerelease"] == ("-" in status["current"].split("+")[0])
+    if status["prerelease"]:
+        assert status["pinned"]
+        assert panel.send("panel/release-track",{"track":"stable"})["release"]["available"] is None
+        assert panel.send("panel/release-track",{"track":"prerelease"})["release"]["available"] is None
+        assert panel.send("panel/release-track",{"track":"installed"})["release"]["available"]==status["current"]
     print("ok  public_curl_ui_owner_activation_and_signed_updates", platform.machine())
     uninstall(channel, role)
 

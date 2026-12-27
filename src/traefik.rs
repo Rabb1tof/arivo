@@ -402,7 +402,7 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
     let settings = settings("/run/arivo-traefik/config".into(), false, probe, secret)?;
     let mut config = Config::render(all, certs, &settings)?;
     if crate::requests::proxy::enabled(root) && !root.join("kept-apps").exists() {
-        crate::requests::proxy::traefik(&mut config.startup);
+        crate::requests::proxy::traefik(&mut config.startup, crate::requests::proxy::agents(root));
     }
     if std::env::var_os("ARIVO_TRAEFIK_CA_SERVER").is_none()
         && config.startup.get("certificatesResolvers").is_some()

@@ -39,7 +39,19 @@ async function run() {
     page.setDefaultTimeout(7500);
     page.on('pageerror', (err) => consoleErrors.push(err.message));
     let checkingInvalidCode = false;
+    let expectingMissingIndex = false;
+    const expectMissingIndex = () => {
+      expectingMissingIndex = true;
+    };
     page.on('console', (msg) => {
+      if (
+        expectingMissingIndex &&
+        msg.location().url.endsWith('/nodes/local/package-install-plan') &&
+        /Failed to load resource.*400/.test(msg.text())
+      ) {
+        expectingMissingIndex = false;
+        return;
+      }
       if (
         checkingInvalidCode &&
         msg.location().url.endsWith('/api/v1/auth/begin') &&
@@ -356,6 +368,7 @@ async function run() {
     await by('[data-action=go][data-id=integrations]').first().click();
     await by('.connectorgrid').waitFor();
     console.log('ok  browser_default_domain_events_usage_and_delivery_history');
+    await require('./team_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
     await require('./delegation_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
     await by('[data-action=channel][data-id=telegram]').click();
     await by('dialog [name=secret]').waitFor();
@@ -409,14 +422,37 @@ async function run() {
     await by('[data-action=storage][data-id="5"]').click();
     await by('[data-action=storage][data-id="5"][aria-pressed=true]').waitFor();
     await nav('updates');
+    await by('[data-action=arivo-versions]').click();
     await by('[data-action=check-release]').waitFor();
     await shot('updates');
     console.log('ok  browser_all_sections_and_storage_policy');
+    await require('./release_tracks.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./feedback_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./account_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./maintenance_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./automation_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./deploy_tools_browser.cjs')({
+      page,
+      nav,
+      shot,
+      assertNoOverflow,
+      expectMissingIndex,
+    });
+    assert.equal(expectingMissingIndex, false);
+    await require('./dependency_update_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./server_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./linux_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./insights_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
+    await require('./dependency_edit_browser.cjs')({
+      page,
+      nav,
+      shot,
+      assertNoOverflow,
+      saveCoverage,
+    });
     await require('./migration_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
     await nav('settings');
     await by('.section-links [data-id=appearance]').click();

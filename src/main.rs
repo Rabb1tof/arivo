@@ -15,7 +15,10 @@ mod compose;
 mod connections;
 mod containers;
 mod dependencies;
+mod dependency_edit;
+mod dependency_update;
 mod deploy;
+mod deploy_tools;
 mod diagnosis;
 mod disks;
 mod external;
@@ -25,6 +28,7 @@ mod gateway_tls;
 mod install;
 mod keys;
 mod lan;
+mod linux_accounts;
 mod logs;
 mod metrics;
 mod netchange;
@@ -45,12 +49,14 @@ mod schedule;
 mod services;
 mod software;
 mod sources;
+mod ssh_access;
 mod store;
 mod systemd;
 mod tasks;
 mod template_update;
 mod templates;
 mod timeline;
+mod topology;
 mod trace;
 mod traefik;
 mod uninstall;
@@ -153,6 +159,9 @@ enum Command {
     Update {
         #[arg(value_enum,default_value_t=update::Op::Apply)]
         action: update::Op,
+        /// Choose a signed release source without rewriting the installation channel.
+        #[arg(long,value_enum,default_value_t=update::Track::Installed)]
+        track: update::Track,
         #[arg(long)]
         expected: Option<String>,
         #[arg(long, hide = true)]
@@ -215,6 +224,11 @@ enum Command {
         ticket: Option<String>,
     },
     #[command(hide = true)]
+    SshPublic {
+        #[arg(long)]
+        user: String,
+    },
+    #[command(hide = true)]
     GatewayRenew,
     #[command(hide = true)]
     Broker {
@@ -266,14 +280,15 @@ async fn start(args: Cli) -> Result<()> {
         }
         Command::Update {
             action,
+            track,
             expected,
             request_id,
         } => {
-            let out = update::perform(action, expected.as_deref(), request_id).await?;
+            let out = update::perform(action, expected.as_deref(), request_id, track).await?;
             util::print_line(serde_json::to_string_pretty(&out)?)?;
         }
         Command::Rollback => {
-            update::perform(update::Op::Rollback, None, None).await?;
+            update::perform(update::Op::Rollback, None, None, update::Track::Installed).await?;
         }
         Command::Join {
             control,
@@ -330,6 +345,7 @@ async fn start(args: Cli) -> Result<()> {
             })
             .await?;
         }
+        Command::SshPublic { user } => ssh_access::read_public(&user).await?,
         Command::Bridge => bridge::serve().await?,
         Command::NetworkRecover { boot, ticket } => {
             netchange::recover(gateway::ROOT.as_ref(), ticket.as_deref(), boot).await?

@@ -45,17 +45,35 @@ pub enum Task {
         id: String,
     },
     MonitorSites,
+    Infrastructure,
+    LinuxAccounts {
+        action: String,
+        data: Value,
+    },
+    SshAccess {
+        action: String,
+        data: Value,
+    },
     Advisories {
         remote: bool,
+    },
+    DependencyEdit {
+        publish: bool,
+        data: Value,
     },
     Dependencies {
         id: String,
         release: String,
         links: bool,
     },
+    DependencyUpdate {
+        request: Box<crate::dependency_update::Request>,
+    },
     ApplicationUpdate {
         id: String,
         refresh: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        planned_copy: bool,
     },
     Packages {
         action: String,
@@ -70,10 +88,17 @@ pub enum Task {
     },
     Observe {
         settings: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_agent: bool,
     },
     Software,
     Inventory,
     DeploymentIndex,
+    DeployTools {
+        method: crate::deploy::Method,
+        git: bool,
+        ssh: bool,
+    },
     ReadDeployment {
         id: String,
         fingerprint: String,
@@ -106,6 +131,8 @@ pub enum Task {
     },
     Update {
         action: crate::update::Op,
+        #[serde(default, skip_serializing_if = "crate::update::Track::initial")]
+        track: crate::update::Track,
         expected: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<uuid::Uuid>,
@@ -311,8 +338,10 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
         Task::Deploy {
             accept_progress: true,
             ..
-        } | Task::Backup { .. }
+        } | Task::DependencyEdit { .. }
+            | Task::Backup { .. }
             | Task::RecipeUpdate { .. }
+            | Task::DependencyUpdate { .. }
             | Task::Packages { .. }
     );
     let work = execute(task, root);
@@ -489,23 +518,46 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
-        Task::Observe { settings } => crate::requests::proxy::handle(root, settings).await,
-        Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
+        Task::Observe {
+            settings,
+            user_agent,
+        } => crate::requests::proxy::handle(root, settings, user_agent).await,
+        Task::ApplicationUpdate {
+            id,
+            refresh,
+            planned_copy,
+        } => crate::versions::batch(root, &id, refresh, planned_copy).await,
         Task::Diagnosis { id } => crate::diagnosis::executor(root, &id).await,
         Task::Systemd { action, data } => {
             crate::systemd::executor(Some(root), &action, &data).await
         }
         Task::Disks { action, data } => crate::disks::executor(root, &action, &data).await,
         Task::MonitorSites => crate::observation::sites(root),
+        Task::LinuxAccounts { action, data } => {
+            crate::linux_accounts::executor(root, &action, &data).await
+        }
+        Task::SshAccess { action, data } => crate::ssh_access::executor(root, &action, &data).await,
+        Task::Infrastructure => {
+            crate::topology::executor(root, &inventory(root).await.unwrap_or_default())
+        }
         Task::Advisories { remote } => crate::advisories::host(remote).await,
+        Task::DependencyEdit { publish, data } => {
+            crate::dependency_edit::executor(root, publish, data).await
+        }
         Task::Dependencies { id, release, links } => {
             crate::dependencies::executor(root, &id, &release, links).await
         }
         Task::Packages { action, data } => crate::packages::execute(root, &action, &data).await,
         Task::RecipeUpdate { request } => crate::template_update::execute(root, *request).await,
+        Task::DependencyUpdate { request } => {
+            crate::dependency_update::execute(root, *request).await
+        }
         Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
         Task::Software => Ok(json!(crate::software::scan(true).await?)),
         Task::DeploymentIndex => Ok(json!(crate::runtime::deployment_index(root)?)),
+        Task::DeployTools { method, git, ssh } => {
+            crate::deploy_tools::inspect(method, git, ssh).await
+        }
         Task::ReadDeployment { id, fingerprint } => {
             let _guard = crate::runtime::lock_raw(root)?;
             let item = crate::runtime::active(root, &id)?;
@@ -531,7 +583,8 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             action,
             expected,
             request_id,
-        } => crate::update::broker(action, expected, request_id).await,
+            track,
+        } => crate::update::broker(action, expected, request_id, track).await,
         Task::PrivateAccess { enabled, host } => crate::lan::persist(root, enabled, host),
         Task::PanelDomain {
             active,
@@ -663,7 +716,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Security => security().await,
     }
 }
-fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
+pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     let v: Value = serde_json::from_slice(line).ok()?;
     let msg = v["MESSAGE"].as_str()?;
     let result = match kind {

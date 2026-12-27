@@ -63,6 +63,100 @@ fn verify(bytes: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<Manifest
     semver::Version::parse(&manifest.version)?;
     Ok(manifest)
 }
+// Public channels are resolved exclusively by the executor. A client
+// supplies a choice, never a download URL, signing key or filesystem path.
+const RELEASES: &str = "https://github.com/Rabb1tof/arivo/releases";
+const INDEX: &str = "https://api.github.com/repos/Rabb1tof/arivo/releases?per_page=50";
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Track {
+    #[default]
+    Installed,
+    Stable,
+    Prerelease,
+}
+impl Track {
+    pub fn parse(data: &Value) -> Result<Self> {
+        match data.get("track") {
+            None => Ok(Self::Installed),
+            Some(v) => {
+                serde_json::from_value(v.clone()).context("Выберите доступный канал обновлений")
+            }
+        }
+    }
+    pub fn initial(&self) -> bool {
+        *self == Self::Installed
+    }
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Stable => "stable",
+            Self::Prerelease => "prerelease",
+        }
+    }
+}
+pub fn preview(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| !v.pre.is_empty())
+}
+fn official(base: &str) -> bool {
+    base == format!("{RELEASES}/latest/download")
+        || base
+            .strip_prefix(&format!("{RELEASES}/download/v"))
+            .is_some_and(|s| semver::Version::parse(s).is_ok())
+}
+fn supports(base: &str) -> bool {
+    official(base)
+        || base
+            .strip_prefix("file://")
+            .is_some_and(|dir| Path::new(dir).join("prereleases.json").is_file())
+}
+fn candidate(index: &Value, arch: &str) -> Result<String> {
+    let rows = index.as_array().context("Нет списка выпусков")?;
+    let stem = format!("arivo-linux-{arch}.");
+    rows.iter()
+        .filter(|row| row["draft"] == false && row["prerelease"] == true)
+        .filter_map(|row| {
+            let tag = row["tag_name"].as_str()?.strip_prefix('v')?;
+            if tag.len() > 90 || tag.contains('+') {
+                return None;
+            }
+            let version = semver::Version::parse(tag).ok()?;
+            if version.pre.is_empty() {
+                return None;
+            }
+            let assets = row["assets"].as_array()?;
+            ["json", "sig", "gz"]
+                .iter()
+                .all(|ext| {
+                    assets
+                        .iter()
+                        .any(|a| a["name"] == format!("{stem}{ext}") && a["state"] == "uploaded")
+                })
+                .then_some(version)
+        })
+        .max()
+        .map(|v| v.to_string())
+        .context("Для этой архитектуры пока нет опубликованного предрелиза с подписью")
+}
+
+// Status is always tagged with its channel, so a failed refresh or a CLI
+// check cannot silently relabel a previously cached build.
+pub fn annotate(status: &mut Value, track: Track) {
+    status["track"] = json!(track);
+    let checked = status
+        .get("checked_track")
+        .and_then(Value::as_str)
+        .unwrap_or("installed");
+    if checked != track.flag() {
+        for key in ["available", "checked", "notes"] {
+            status[key] = Value::Null;
+        }
+    }
+    status["prerelease"] = json!(preview(status["current"].as_str().unwrap_or_default()));
+    status["available_prerelease"] =
+        json!(preview(status["available"].as_str().unwrap_or_default()));
+}
+
 struct Channel {
     base: String,
     key: VerifyingKey,
@@ -88,6 +182,80 @@ pub fn history(source: &str) -> Vec<Value> {
         .collect()
 }
 impl Channel {
+    async fn resolve(&mut self, track: Track) -> Result<Option<String>> {
+        let expected = match track {
+            Track::Installed => return Ok(None),
+            Track::Stable => {
+                ensure!(
+                    official(&self.base),
+                    "Для собственного источника используйте канал установки"
+                );
+                self.base = format!("{RELEASES}/latest/download");
+                return Ok(None);
+            }
+            Track::Prerelease => {
+                if let Some(dir) = self.base.strip_prefix("file://") {
+                    let bytes =
+                        read_limited(&Path::new(dir).join("prereleases.json"), 4 * 1024 * 1024)
+                            .context("В локальном источнике нет списка предрелизов")?;
+                    let version =
+                        candidate(&serde_json::from_slice(&bytes)?, std::env::consts::ARCH)?;
+                    self.base = format!("{}/previews/v{version}", self.base);
+                    version
+                } else {
+                    ensure!(
+                        official(&self.base),
+                        "Для этого источника предрелизы недоступны"
+                    );
+                    let client = reqwest::Client::builder()
+                        .https_only(true)
+                        .user_agent("Arivo signed releases")
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(Duration::from_secs(8))
+                        .timeout(Duration::from_secs(18))
+                        .build()?;
+                    let bytes = crate::recipes::download(
+                        &client,
+                        INDEX,
+                        4 * 1024 * 1024,
+                        "Список выпусков Arivo",
+                    )
+                    .await?;
+                    let version =
+                        candidate(&serde_json::from_slice(&bytes)?, std::env::consts::ARCH)?;
+                    self.base = format!("{RELEASES}/download/v{version}");
+                    version
+                }
+            }
+        };
+        Ok(Some(expected))
+    }
+    async fn checked(&mut self, track: Track, tmp: &Path) -> Result<Manifest> {
+        let published = self.resolve(track).await?;
+        let m = self.verify(tmp).await?;
+        ensure!(
+            published.as_ref().is_none_or(|v| *v == m.version),
+            "Версия пакета не соответствует выбранному предрелизу"
+        );
+        ensure!(
+            track != Track::Stable || !preview(&m.version),
+            "Стабильный канал вернул предрелиз. Установка отменена"
+        );
+        if track == Track::Installed && official(&self.base) {
+            if let Some(pinned) = self.base.strip_prefix(&format!("{RELEASES}/download/v")) {
+                ensure!(
+                    pinned == m.version,
+                    "Версия пакета не совпадает с закреплённым выпуском"
+                )
+            } else {
+                ensure!(
+                    !preview(&m.version),
+                    "Стабильный канал вернул предрелиз. Установка отменена"
+                )
+            }
+        }
+        Ok(m)
+    }
     fn load() -> Result<Self> {
         let base = fs::read_to_string("/etc/arivo/channel")
             .context("Канал релизов не настроен. Установите подписанный пакет")?;
@@ -232,10 +400,15 @@ fn status(root: &Path) -> Result<Value> {
     } else {
         json!({})
     };
-    Ok(
-        json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":Path::new("/etc/arivo/channel").is_file(),
-        "rollback":root.join("previous/arivo").is_file(),"last":last,"notes":cached["notes"]}),
-    )
+    let base = fs::read_to_string("/etc/arivo/channel").unwrap_or_default();
+    let base = base.trim().trim_end_matches('/');
+    let mut result = json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":!base.is_empty(),
+        "checked_track":cached.get("track").and_then(Value::as_str).unwrap_or("installed"),
+        "pinned":official(base)&&base.starts_with(&format!("{RELEASES}/download/v")),
+        "official":official(base),"prerelease_supported":supports(base),
+        "rollback":root.join("previous/arivo").is_file(),"last":last,"notes":cached["notes"]});
+    annotate(&mut result, Track::parse(&cached).unwrap_or_default());
+    Ok(result)
 }
 fn report(root: &Path, request_id: Uuid, state: &str, detail: &str) -> Result<()> {
     write_atomic(
@@ -409,7 +582,12 @@ async fn healthy(svc: &str) -> Result<()> {
     }
     bail!("Проверка новой версии не пройдена")
 }
-pub async fn perform(op: Op, expected: Option<&str>, request_id: Option<Uuid>) -> Result<Value> {
+pub async fn perform(
+    op: Op,
+    expected: Option<&str>,
+    request_id: Option<Uuid>,
+    track: Track,
+) -> Result<Value> {
     ensure!(
         crate::install::root(),
         "Запустите локальное обновление через sudo"
@@ -419,7 +597,7 @@ pub async fn perform(op: Op, expected: Option<&str>, request_id: Option<Uuid>) -
         return status(root);
     }
     let id = request_id.unwrap_or_else(Uuid::new_v4);
-    let result = run(root, op, expected, id).await;
+    let result = run(root, op, expected, id, track).await;
     if matches!(op, Op::Apply | Op::Rollback)
         && let Err(e) = &result
     {
@@ -427,7 +605,7 @@ pub async fn perform(op: Op, expected: Option<&str>, request_id: Option<Uuid>) -
     }
     result
 }
-async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid) -> Result<Value> {
+async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track) -> Result<Value> {
     let lock = fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -444,8 +622,12 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid) -> Result<Va
         ensure!(previous.join("arivo").is_file(), "Нет сохранённой версии");
         None
     } else {
-        let src = Channel::load()?;
-        let m = src.verify(tmp.path()).await?;
+        let mut src = Channel::load()?;
+        ensure!(
+            op != Op::Apply || track != Track::Prerelease || expected.is_some(),
+            "Укажите проверенную версию предрелиза"
+        );
+        let m = src.checked(track, tmp.path()).await?;
         ensure!(
             expected.is_none_or(|v| v == m.version),
             "Версия канала изменилась. Проверьте релиз заново"
@@ -465,7 +647,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid) -> Result<Va
         } else {
             None
         };
-        let check = json!({"checked":now(),"available":m.version,"newer":newer,"notes":notes});
+        let check = json!({"checked":now(),"track":track,"available":m.version,"newer":newer,"notes":notes});
         write_atomic(
             &root.join("release-check.json"),
             serde_json::to_vec(&check)?,
@@ -525,9 +707,14 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid) -> Result<Va
     }
     Ok(json!({"state":"done"}))
 }
-pub async fn broker(op: Op, expected: Option<String>, request_id: Option<Uuid>) -> Result<Value> {
+pub async fn broker(
+    op: Op,
+    expected: Option<String>,
+    request_id: Option<Uuid>,
+    track: Track,
+) -> Result<Value> {
     if matches!(op, Op::Status | Op::Check) {
-        return perform(op, None, None).await;
+        return perform(op, None, None, track).await;
     }
     let root = Path::new(ROOT);
     let id = request_id.unwrap_or_else(Uuid::new_v4);
@@ -544,6 +731,15 @@ pub async fn broker(op: Op, expected: Option<String>, request_id: Option<Uuid>) 
         run.arg("rollback");
     }
     run.arg("--request-id").arg(id.to_string());
+    if op == Op::Apply {
+        ensure!(
+            track != Track::Prerelease || expected.as_deref().is_some_and(preview),
+            "Для предрелиза требуется точная предварительная версия"
+        );
+        if !track.initial() {
+            run.arg("--track").arg(track.flag());
+        }
+    }
     if op == Op::Apply
         && let Some(ver) = expected
     {

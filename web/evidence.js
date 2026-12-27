@@ -21,6 +21,8 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh, go } from './client.js';
 import { nodeName } from './targets.js';
+import { branchPicker } from './dependency-branch.js';
+import { openDependencyUpdate, updateAction } from './dependency-update.js';
 
 const labels = {
   attention: 'Требуют внимания',
@@ -47,11 +49,14 @@ const hashes = new WeakMap();
 
 export async function dependencies(top, p, signal) {
   const initial = await call('dependencies', { id: p.id }, signal);
+  if (initial.release !== p.runtime.release)
+    throw Error('Релиз сменился во время проверки. Обновите карточку.');
   const title = (row) => row.label + ' · ' + short(row.artifact) + ' · ' + row.count;
   let current = initial;
   let generation = 0;
   function draw(data) {
     current = data;
+    const picker = branchPicker(p, data, draw);
     paint(
       '#dependency-list',
       html`<div class="col">
@@ -61,16 +66,19 @@ export async function dependencies(top, p, signal) {
           data.reported
             ? html`
                 <small>${data.files.join(' · ')} · ${stamp(data.checked)}</small>
-                <span role="status">Найдено · ${data.total}</span>
+                <div class="spread wrap">
+                  <span role="status">Найдено · ${data.total}</span>${picker.start}
+                </div>
+                ${picker.info}
                 ${data.items.map(
-                  (c) =>
+                  (c, index) =>
                     html`<div class="grant-row">
-                      <b class="break">${c.name} · ${c.version}</b>
+                      ${picker.row(c, index)}
                       <small>${c.ecosystem} · ${c.source}</small>
                       ${c.findings.map((f) => html`<small class="break ${f.state === 'resolved' ? '' : 'warn'}">${f.code} · ${labels[f.state]} · ${f.fixed ? 'Исправление в ' + f.fixed : 'Версия исправления неизвестна'}</small>`)}
                     </div>`,
                 )}
-                ${pager('dependency-page', data)}
+                ${pager('dependency-page', data)} ${picker.footer}
               `
             : empty(
                 'Для этой сборки нет отчёта. Загрузите SBOM из CI или разверните проект из Git с lock-файлом.',
@@ -92,7 +100,10 @@ export async function dependencies(top, p, signal) {
       },
       signal,
     );
-    if (f.isConnected && ticket === generation) draw(reply);
+    if (f.isConnected && ticket === generation) {
+      if (reply.release !== initial.release) return refresh();
+      draw(reply);
+    }
   }
   return {
     view: html`${top}
@@ -115,6 +126,7 @@ export async function dependencies(top, p, signal) {
               'Найти',
             )}
             <div class="actions">
+              ${updateAction(p)}
               ${initial.artifact ? button('dependency-add', 'Загрузить отчёт', { symbol: 'plus' }) : ''}
               ${initial.has_git ? button('dependency-pr', 'Найти PR и MR', { symbol: 'branch' }) : ''}
               ${button('insights-open', 'Безопасность', { symbol: 'security' })}
@@ -143,6 +155,12 @@ onForm('dependency-filter', () => deps().load());
 onChange('dependency-filter', () => deps().load());
 on('dependency-page', (i) => deps().load(Number(i)));
 on('dependency-open', (id) => go('dependencies', id));
+on('dependency-update', (commit) => {
+  const page = deps();
+  if (!page || (commit && (!page.p.repo || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commit))))
+    throw Error('Для обновления откройте зависимости выбранного проекта и проверьте коммит.');
+  openDependencyUpdate(page.p, commit || '');
+});
 on('dependency-add', () => {
   const data = deps().current();
   dialog(
@@ -225,7 +243,7 @@ function line(r) {
       >${r.code} · ${r.source} · ${trust[r.confidence] || 'Нет подтверждения'}</small
     >
     ${r.fixed ? html`<span class="break">${r.status === 'available' ? 'Предложена версия' : 'Версия с исправлением'} · ${r.fixed}${r.held ? ' · удерживается' : ''}</span>` : ''}
-    ${r.until ? html`<span>Стандартная поддержка до ${r.until}</span>` : ''}
+    ${r.until ? html`<span>Стандартная поддержка до ${r.until}</span><small>Расширенные подписки и исключения отдельных пакетов учитываются поставщиком отдельно.</small>` : ''}
     ${levels[r.severity] ? html`<small>Важность по отчёту · ${levels[r.severity]}</small>` : ''}
     ${r.deferred ? html`<small class="break">Отложено до ${stamp(r.deferred.until)} · ${r.deferred.reason}</small>` : ''}
     <div class="actions">
@@ -233,6 +251,73 @@ function line(r) {
       ${r.deferred ? button('advisory-resume', 'Вернуть', { id: r.key }) : needs ? button('advisory-mute', 'Отложить', { id: r.key }) : ''}
     </div>
   </article>`;
+}
+const securityScans = new Set();
+function sourceState(report) {
+  const checks = report.instance_checks || [];
+  const stopped = checks.filter((c) => c.stopped),
+    unavailable = checks.filter((c) => !c.stopped && c.unavailable);
+  const server = report.vendor || 'Поставщик';
+  const local = report.vendor_state === 'local';
+  const message =
+    report.vendor_state === 'checked'
+      ? server +
+        ' · получены бюллетени для ' +
+        (report.series || 'этой системы') +
+        ' · записей ' +
+        report.notices
+      : report.vendor_state === 'unsupported'
+        ? 'Для этой ОС используются данные пакетного менеджера.'
+        : local
+          ? 'Использованы локальные данные. Запрос бюллетеней выключен для этой проверки.'
+          : '';
+  const warnings = report.warnings
+    .filter((w) => !w.startsWith('Срок относится'))
+    .map((w) =>
+      w.startsWith('Инстансов без ответа')
+        ? 'Состав части инстансов не удалось проверить. Повторите проверку, чтобы увидеть названия.'
+        : w,
+    );
+  return html`<div class="col" data-security-sources>
+    ${message ? html`<small>${message}</small>` : ''}
+    ${report.vendor_error ? html`<div class="warn" role="status">${report.vendor_error}</div>` : ''}
+    ${warnings.map((w) => html`<small class="warn">${w}</small>`)}
+    ${
+      unavailable.length
+        ? html`<div class="col">
+            <b class="warn">Не удалось прочитать состав · ${unavailable.length}</b>
+            <small
+              >Это не проверка доступности. Откройте карточку инстанса и проверьте данные
+              сборки.</small
+            >
+            <div class="actions">
+              ${unavailable.map((row) => button('project', row.id, { id: row.id }))}
+            </div>
+          </div>`
+        : ''
+    }
+    ${
+      stopped.length
+        ? html`<div class="spread wrap">
+            <div>
+              <b>Остановлены · ${stopped.length}</b>
+              <p>Проверяются сохранённые сведения о сборках. Приложения не запускались.</p>
+            </div>
+            <div class="actions">
+              ${stopped.map((row) => button('project', row.id + (row.unavailable ? ' · нет состава' : ''), { id: row.id }))}
+            </div>
+          </div>`
+        : ''
+    }
+  </div>`;
+}
+const currentScan = () => securityScans.has(state.node);
+function scanActivity() {
+  const el = $('#advisory-activity');
+  const button = $('[data-action=advisory-scan]');
+  if (!el || !button) return;
+  button.disabled = currentScan();
+  el.hidden = !currentScan();
 }
 export async function advisories(signal) {
   const data = await call('advisories', {}, signal);
@@ -275,7 +360,10 @@ export async function advisories(signal) {
             >Для Ubuntu и Debian можно получить последние бюллетени поставщика. Список пакетов
             сервера останется на вашем узле. Отчёт CI требует сверки с текущей сборкой.</small
           >
-          ${data.warnings.map((w) => html`<small class="warn">${w}</small>`)}
+          <div id="advisory-activity" class="row" role="status" hidden>
+            <i class="task-ring" aria-hidden="true"></i>Проверяем пакеты и сборки на сервере…
+          </div>
+          ${sourceState(data)}
           ${form(
             'advisory-filter',
             html`<div class="grid2">
@@ -291,6 +379,7 @@ export async function advisories(signal) {
     mount() {
       draw(data);
       hashes.set($('#advisory-view'), load);
+      scanActivity();
     },
   };
 }
@@ -316,15 +405,39 @@ on('advisory-scan', () =>
   ),
 );
 onForm('advisory-check', async (d, f) => {
-  f.querySelector('[role=status]').textContent = 'Идёт проверка…';
+  const node = state.node;
+  if (securityScans.has(node)) return;
+  securityScans.add(node);
+  scanActivity();
+  const status = f.querySelector('[role=status]'),
+    submit = f.querySelector('[type=submit]');
+  submit.disabled = true;
+  paint(
+    status,
+    html`<span class="row"
+      ><i class="task-ring" aria-hidden="true"></i
+      >${d.vendor ? 'Читаем бюллетени и сверяем пакеты…' : 'Сверяем пакеты и данные сборок…'}</span
+    >`,
+  );
+  let response;
   try {
-    await mutate('advisory-check', { vendor: !!d.vendor });
+    response = await mutate('advisory-check', { vendor: !!d.vendor }, node);
   } finally {
-    f.querySelector('[role=status]').textContent = '';
+    securityScans.delete(node);
+    if (submit.isConnected) {
+      submit.disabled = false;
+      status.textContent = '';
+    }
+    if (state.node === node) scanActivity();
   }
-  if (f.isConnected) {
-    close();
-    refresh();
+  if (f.isConnected) close();
+  if (state.node === node && state.route === 'updates' && state.id === 'security') {
+    if (!$('#modal').open) refresh();
+    toast(
+      response.vendor_state === 'unavailable'
+        ? 'Проверка завершена частично. Бюллетени недоступны.'
+        : 'Проверка завершена · записей ' + response.count,
+    );
   }
 });
 on('advisory-mute', (key) =>

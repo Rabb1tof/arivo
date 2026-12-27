@@ -1,5 +1,6 @@
 //! All delegated calls use the same registry, grants and node dispatch as the
 //! UI. A key is never converted into an installation owner's browser session.
+use super::maintenance::automation;
 use super::{
     Grant, HeaderMap, IntoResponse, Json, NodeOperation, Operation, OperationInput, Path, Response,
     Router, State, StatusCode, Web, error, get, json_result, panel_call, post, unauthorized,
@@ -22,6 +23,7 @@ use uuid::Uuid;
 mod protocol;
 #[path = "control_queue.rs"]
 mod queue;
+pub(super) use queue::{ask_rule, cancel_trigger};
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
@@ -45,15 +47,17 @@ struct Actor {
     name: String,
     generation: u64,
     policy: Policy,
+    source: Option<Uuid>,
 }
-impl From<Member> for Actor {
-    fn from(m: Member) -> Self {
+impl Actor {
+    fn for_member(m: &Member, source: Option<Uuid>, policy: &Policy) -> Self {
         Self {
             id: m.id,
             kind: "user",
-            name: m.name,
+            name: m.name.clone(),
             generation: m.version,
-            policy: m.policy,
+            policy: policy.clone(),
+            source,
         }
     }
 }
@@ -65,6 +69,7 @@ impl From<Key> for Actor {
             name: k.name,
             generation: k.version,
             policy: k.policy,
+            source: None,
         }
     }
 }
@@ -82,10 +87,15 @@ impl Actor {
         Some(key.into())
     }
     async fn refresh(&self, s: &Web) -> Result<Self> {
+        if self.kind == "trigger" {
+            automation::check_proposal(s, self.id, self.generation).await?;
+            return Ok(self.clone());
+        }
         let current: Self = if self.kind == "key" {
             Key::active(&s.node.db, self.id).await?.into()
         } else {
-            s.auth.member(self.id).await?.into()
+            let member = s.auth.member(self.id).await?;
+            Self::for_member(&member, self.source, member.assignment(self.source)?)
         };
         ensure!(
             current.generation == self.generation,
@@ -206,7 +216,11 @@ pub(super) async fn member_call(
     action: &str,
     data: Value,
 ) -> Response {
-    respond(invoke(s, &Actor::from(m), scope, node, action, data).await)
+    let actors = m
+        .assignments()
+        .map(|(id, p)| Actor::for_member(&m, id, p))
+        .collect::<Vec<_>>();
+    respond(dispatch(s, &actors, scope, node, action, data).await)
 }
 fn respond(result: Result<Value>) -> Response {
     match &result {
@@ -247,7 +261,11 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
     }
-    if op.name.starts_with("package-") {
+    if op.name.starts_with("package-")
+        || op.name.starts_with("ssh-")
+        || op.name.starts_with("linux-account")
+        || op.name == "dependency-plan"
+    {
         return server["control"] == true;
     }
     if op.name == "system-update" {
@@ -278,30 +296,42 @@ async fn can_read_target(s: &Web, p: &Policy, node: &str, target: &str) -> Resul
 }
 
 pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Option<&str>) -> bool {
-    let Some(id) = g.member else { return true };
-    let Ok(member) = s.auth.member(id).await else {
+    if g.member.is_none() {
+        return true;
+    }
+    let Ok(member) = s.auth.current_member(g).await else {
         return false;
     };
     if member.role == "owner" {
         return true;
     }
-    let op = if let Some(value) = target {
-        if !can_read_target(s, &member.policy, node, value)
-            .await
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        "service-log-export"
-    } else {
-        "overview"
+    let Some(op) = permission::lookup(
+        "node",
+        if target.is_some() {
+            "service-log-export"
+        } else {
+            "overview"
+        },
+    ) else {
+        return false;
     };
-    permission::lookup("node", op)
-        .is_some_and(|o| member.policy.mode_for(o, node, "") == Mode::Allow)
+    for (_, p) in member.assignments() {
+        if p.mode_for(op, node, "") != Mode::Allow {
+            continue;
+        }
+        if let Some(value) = target
+            && !can_read_target(s, p, node, value).await.unwrap_or(false)
+        {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Result<Mode> {
     let p = &a.policy;
+    ensure!(p.operations.contains(&op.id()), Denied);
     let resource = permission::resource(op, data)?;
     let servers = s.fleet.nodes(&s.node).await?;
     let list = servers.as_array().context("Нет серверов")?;
@@ -337,6 +367,9 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             list.iter().all(|r| p.permits(field(r, "id"), "")),
             "Нужен доступ ко всем серверам"
         );
+    }
+    if op.scope == "panel" && automation::handles(op.name) {
+        automation::authorize(s, p, op.name, data).await?;
     }
     if matches!(op.name, "history" | "log-export" | "service-log-export") {
         let target = field(
@@ -466,6 +499,20 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             return Ok(Mode::Ask);
         }
     }
+    if op.name == "infrastructure-link" {
+        let other = text(data, "other_node")?;
+        let read = permission::lookup("panel", "infrastructure").context("Карта недоступна")?;
+        for key in [node, other] {
+            ensure!(
+                list.iter().any(|r| r["id"] == key)
+                    && p.permits(key, "")
+                    && p.mode_for(read, key, "") == Mode::Allow,
+                "Нужен доступ к обеим сторонам связи"
+            );
+            p.check(op, key, "", data)?;
+        }
+        return Ok(Mode::Ask);
+    }
     if op.name.starts_with("app-update-") {
         ensure!(
             p.templates.is_empty(),
@@ -477,6 +524,34 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             p.operations.iter().any(|id| id == "node.access-log"),
             "Нужно право просмотра обращений"
         );
+    }
+    if matches!(op.name, "dependency-branch-plan" | "dependency-branch") {
+        // These reuse the installation's read grant on the selected server.
+        // A per-resource deny or a lack of Git/plan access also blocks writes.
+        for action in ["source-access", "dependencies", "dependency-branch-plan"] {
+            let needed = permission::lookup("node", action).context("Неизвестная операция")?;
+            ensure!(
+                p.mode_for(needed, node, &resource) == Mode::Allow,
+                "Нужны права чтения зависимостей и подключений на сервере"
+            );
+        }
+    }
+    if matches!(op.name, "dependency-plan" | "dependency-apply") {
+        ensure!(
+            p.templates.is_empty(),
+            "Обновление готовой сборки недоступно при ограничении по шаблонам"
+        );
+        for name in ["project-version", "dependencies", "dependency-plan"] {
+            let read = permission::lookup("node", name).context("Проверка сборки недоступна")?;
+            ensure!(
+                p.check(read, node, &resource, data)? == Mode::Allow,
+                "Нужен доступ к версии и зависимостям инстанса"
+            );
+        }
+        if op.name == "dependency-apply" {
+            let deploy = permission::lookup("node", "deploy").context("Обновление недоступно")?;
+            p.check(deploy, node, &resource, &json!({"update_id":resource}))?;
+        }
     }
     if op.name == "dependency-requests"
         || data["config"].get("connections").is_some()
@@ -504,6 +579,17 @@ async fn invoke(
     name: &str,
     data: Value,
 ) -> Result<Value> {
+    dispatch(s, std::slice::from_ref(a), scope, node, name, data).await
+}
+
+async fn dispatch(
+    s: &Web,
+    actors: &[Actor],
+    scope: &str,
+    node: &str,
+    name: &str,
+    data: Value,
+) -> Result<Value> {
     let op = permission::lookup(scope, name).ok_or(Denied)?;
     ensure!(data.is_object(), "Ожидается объект JSON");
     let chosen = if scope == "panel" && op.per_server() {
@@ -513,14 +599,52 @@ async fn invoke(
         None
     };
     let node = chosen.as_deref().unwrap_or(node);
-    let mode = authorize(s, a, op, node, &data).await.map_err(|_| Denied)?;
+    // Each source must qualify on its own, including nested operations.
+    // Combine rows only for read-only lists after these independent checks.
+    let mut allowed = Vec::new();
+    let mut ask = None;
+    for a in actors {
+        match authorize(s, a, op, node, &data).await {
+            Ok(Mode::Allow) => {
+                allowed.push(a);
+                if !matches!(
+                    op.name,
+                    "nodes"
+                        | "projects"
+                        | "deployment-tasks"
+                        | "templates"
+                        | "package-list"
+                        | "package-requirements"
+                        | "backup-status"
+                        | "probe-list"
+                        | "diagnose"
+                        | "access-log"
+                        | "infrastructure"
+                ) {
+                    break;
+                }
+            }
+            Ok(Mode::Ask) if ask.is_none() => ask = Some(a),
+            _ => {}
+        }
+    }
+    let (a, mode) = if let Some(a) = allowed.first() {
+        (*a, Mode::Allow)
+    } else {
+        (ask.ok_or(Denied)?, Mode::Ask)
+    };
     if (op.right == "read" && mode == Mode::Allow)
         || matches!(
             op.name,
             "preview" | "detect" | "source-files" | "placement-review"
         )
     {
-        return execute(s, a, op, node, data, None).await;
+        let extra = allowed
+            .iter()
+            .skip(1)
+            .map(|a| &a.policy)
+            .collect::<Vec<_>>();
+        return execute(s, a, op, node, data, None, &extra).await;
     }
     queue::submit(s, a, op, node, data, mode).await
 }
@@ -531,19 +655,47 @@ async fn execute(
     node: &str,
     data: Value,
     human: Option<&Grant>,
+    extra: &[&Policy],
 ) -> Result<Value> {
     let p = &a.policy;
+    let readers = || std::iter::once(p).chain(extra.iter().copied());
     if op.name == "nodes" {
-        return Ok(p.visible(&s.fleet.nodes(&s.node).await?));
+        return Ok(Member::visible(&s.fleet.nodes(&s.node).await?, readers()));
     }
     let mut data = data;
-    if op.name == "access-log" && !p.permits(node, "") {
+    if op.name == "access-log" && !readers().any(|grant| grant.permits(node, "")) {
         data["allowed_targets"] = json!(
-            p.targets
-                .iter()
+            readers()
+                .flat_map(|grant| grant.targets.iter())
                 .filter(|t| t.node == node)
                 .collect::<Vec<_>>()
         );
+    }
+    if op.scope == "panel" && automation::handles(op.name) {
+        return automation::call(
+            s,
+            automation::Origin::delegated(
+                a.id,
+                a.generation,
+                a.kind == "key",
+                a.name.clone(),
+                a.source,
+            ),
+            op.name,
+            data,
+        )
+        .await;
+    }
+    if matches!(op.name, "infrastructure" | "infrastructure-link") {
+        return crate::topology::call_with_groups(
+            &s.node,
+            &s.fleet,
+            op.name,
+            &data,
+            Some(p),
+            extra,
+        )
+        .await;
     }
     let mut value = if op.scope == "node" {
         node_call(s, node, op.name, data).await?
@@ -563,7 +715,7 @@ async fn execute(
             let read = permission::lookup("panel", "probe-list").context("Проверки недоступны")?;
             if op.name == "diagnose"
                 && !permission::lookup("node", "access-log")
-                    .is_some_and(|o| p.mode_for(o, node, "") == Mode::Allow)
+                    .is_some_and(|o| readers().any(|p| p.mode_for(o, node, "") == Mode::Allow))
             {
                 value["access_log"] = json!(false);
             }
@@ -576,28 +728,44 @@ async fn execute(
             {
                 rows.retain(|r| {
                     let observer = field(r, "observer");
-                    p.permits(node, "")
-                        && p.permits(observer, "")
-                        && p.mode_for(read, node, "") == Mode::Allow
-                        && p.mode_for(read, observer, "") == Mode::Allow
+                    readers().any(|p| {
+                        p.permits(node, "")
+                            && p.permits(observer, "")
+                            && p.mode_for(read, node, "") == Mode::Allow
+                            && p.mode_for(read, observer, "") == Mode::Allow
+                    })
                 });
+            }
+        }
+        "package-requirements" => {
+            for tool in value["tools"].as_array_mut().into_iter().flatten() {
+                if let Some(choices) = tool["providers"].as_array_mut() {
+                    choices.retain(|name| {
+                        readers().any(|grant| grant.packages.iter().any(|allowed| name == allowed))
+                    });
+                }
             }
         }
         "package-list" => {
             if let Some(list) = value["choices"].as_array_mut() {
-                list.retain(|pck| p.packages.iter().any(|id| pck["name"] == *id));
+                list.retain(|pck| {
+                    readers().any(|p| p.packages.iter().any(|id| pck["name"] == *id))
+                });
             }
         }
         "backup-status" => {
             for key in ["items", "trials"] {
                 if let Some(items) = value[key].as_array_mut() {
                     items.retain(|row| {
-                        p.permits(node, field(row, "id"))
-                            && p.mode_for(op, node, field(row, "id")) == Mode::Allow
+                        readers().any(|p| {
+                            p.permits(node, field(row, "id"))
+                                && p.mode_for(op, node, field(row, "id")) == Mode::Allow
+                        })
                     });
                 }
             }
-            if !p.operations.iter().any(|id| id == "node.backup-save") || !p.permits(node, "") {
+            let save = permission::lookup("node", "backup-save").context("Хранилище недоступно")?;
+            if !readers().any(|p| p.permits(node, "") && p.mode_for(save, node, "") != Mode::Deny) {
                 value["configured"] = json!(value["settings"].is_object());
                 value["settings"] = Value::Null;
                 value["local"] = Value::Null;
@@ -611,8 +779,10 @@ async fn execute(
             };
             let rows = value.as_array_mut().context("Неверный ответ агента")?;
             rows.retain(|r| {
-                p.permits(node, field(r, attr))
-                    && p.mode_for(op, node, field(r, attr)) == Mode::Allow
+                readers().any(|p| {
+                    p.permits(node, field(r, attr))
+                        && p.mode_for(op, node, field(r, attr)) == Mode::Allow
+                })
             });
             for row in rows {
                 if let Some(obj) = row.as_object_mut() {
@@ -634,7 +804,9 @@ async fn execute(
         "templates" => {
             if let Some(rows) = value.as_array_mut() {
                 rows.retain(|v| {
-                    p.templates.is_empty() || p.templates.iter().any(|n| v["id"] == *n)
+                    readers().any(|p| {
+                        p.templates.is_empty() || p.templates.iter().any(|n| v["id"] == *n)
+                    })
                 });
                 for row in rows {
                     let id = field(row, "id").to_owned();
@@ -659,19 +831,79 @@ async fn execute(
     Ok(value)
 }
 
+// Check a single concrete target using the same policy and agent restrictions
+// as dispatch. There is deliberately no command execution or queue submission.
+async fn check_member(s: &Web, data: &Value, nodes: &Value) -> Result<Value> {
+    let id = Uuid::parse_str(text(data, "id")?)?;
+    let member = s.auth.member_for_review(id).await?;
+    ensure!(member.role != "owner", "Владелец управляет всеми серверами");
+    let node = text(data, "node")?;
+    let server = nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| n["id"] == node)
+        .context("Сервер не найден")?;
+    let op = permission::lookup("node", text(data, "operation")?).context("Выберите действие")?;
+    let mut args = json!({});
+    let target = match op.name {
+        "overview"
+        | "ssh-users"
+        | "ssh-apply"
+        | "linux-accounts"
+        | "linux-account-apply"
+        | "linux-account-delete" => String::new(),
+        "projects" | "lifecycle" | "deploy" | "remove-instance" | "verify-instance" => {
+            let project = text(data, "project")?;
+            let instance = text(data, "instance")?;
+            ensure!(
+                crate::deploy::slug(project) && crate::deploy::slug(instance),
+                "Проверьте проект и инстанс"
+            );
+            if op.name == "deploy" {
+                args["config"] = json!({"project":project,"instance":instance,"method":"docker"});
+            }
+            if op.name == "lifecycle" {
+                args["action"] = json!("restart");
+            }
+            format!("{project}:{instance}")
+        }
+        _ => bail!("Выберите доступное действие для проверки"),
+    };
+    let mut mode = Mode::Deny;
+    let mut sources = Vec::new();
+    if agent_allows(server, op) {
+        for (source, p) in member.assignments() {
+            let Ok(result) = p.check(op, node, &target, &args) else {
+                continue;
+            };
+            if result == Mode::Allow || mode == Mode::Deny {
+                mode = result;
+            }
+            let group = member.inherited.iter().find(|g| Some(g.id) == source);
+            sources.push(json!({"group":group.map(|g|&g.name),"mode":result}));
+        }
+    }
+    Ok(
+        json!({"mode":mode,"sources":sources,"target":target,"operation":op.title,
+       "observer":!agent_allows(server,op),"online":server["online"]}),
+    )
+}
+
 pub(super) async fn manage(s: &Web, g: &Grant, action: &str, data: Value) -> Response {
     let result = async {
         let member = match g.member {
-            Some(id) => Some(s.auth.member(id).await?),
+            Some(_) => Some(s.auth.current_member(g).await?),
             None => None,
         };
+        ensure!(!*g.revoked.borrow(), Denied);
         let primary = member.is_none();
         let owner = member.as_ref().is_none_or(|m| m.role == "owner");
         if action == "my-access" {
             let nodes = s.fleet.nodes(&s.node).await?;
             return Ok(match member {
                 Some(m) if m.role != "owner" => {
-                    json!({"role":m.role,"nodes":m.policy.visible(&nodes),"policy":m.policy})
+                    json!({"role":m.role,"nodes":Member::visible(&nodes,m.assignments().map(|(_,p)|p)),"policy":m.policy,"groups":m.inherited})
                 }
                 _ => json!({"role":"owner","primary":primary,"nodes":nodes}),
             });
@@ -684,7 +916,7 @@ pub(super) async fn manage(s: &Web, g: &Grant, action: &str, data: Value) -> Res
             return queue::decide(s, g, &data).await;
         }
         if action == "team" && field(&data, "action") == "password" && g.member.is_some() {
-            return s.auth.team(g, &data, &Value::Null).await;
+            return queue::team(s, g, data, Value::Null).await;
         }
         ensure!(owner, Denied);
         if action == "operations" {
@@ -693,7 +925,8 @@ pub(super) async fn manage(s: &Web, g: &Grant, action: &str, data: Value) -> Res
         let _admin = s.control.administration.lock().await;
         let nodes = s.fleet.nodes(&s.node).await?;
         match action {
-            "team" => s.auth.team(g, &data, &nodes).await,
+            "team" if field(&data,"action")=="check" => check_member(s,&data,&nodes).await,
+            "team" => queue::team(s, g, data, nodes).await,
             "api-keys" if primary => crate::keys::manage(&s.node.db, &data, &nodes).await,
             _ => bail!(Denied),
         }
