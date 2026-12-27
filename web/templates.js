@@ -10,12 +10,16 @@ import {
   onForm,
   form,
   dialog,
+  close,
+  stamp,
+  facts,
+  onChange,
   icon,
   empty,
   help,
   toast,
 } from './components.js';
-import { call, state, go } from './client.js';
+import { call, mutate, state, go, refresh } from './client.js';
 import { serverProxy } from './proxy.js';
 import { templateIcons } from './template-icons.js';
 import { containerPorts, readPorts } from './container-ports.js';
@@ -67,7 +71,11 @@ const detail = (t) =>
   ].join(' · ');
 const aliases = { telemt: 'тг телеграм tg mtproto', amneziawg: 'амнезия', outline: 'аутлайн' };
 export async function templates(signal) {
-  const [all, gateway] = await Promise.all([call('templates', {}, signal), serverProxy(signal)]);
+  const [all, gateway, status] = await Promise.all([
+    call('templates', {}, signal),
+    serverProxy(signal),
+    state.accessVersion >= 3 ? call('catalog-status', {}, signal).catch(() => null) : null,
+  ]);
   const snapshot = state.nodes.find((n) => n.id === state.node)?.snapshot || state.snapshot;
   const direct = gateway?.engine === 'none' && gateway.managed !== false;
   const categories = [...new Set(all.map((t) => t.category))];
@@ -98,8 +106,11 @@ export async function templates(signal) {
         </div>
       </div>
       <div class="spread wrap">
-        <span role="status" id="recipe-count"></span
-        >${button('go', 'Свой проект', { id: 'deploy', symbol: 'plus' })}
+        <span role="status" id="recipe-count"></span>
+        <div class="actions">
+          ${status ? button('catalog-show', status.available ? 'Доступен новый каталог' : 'Статус каталога', { symbol: 'list' }) : ''}
+          ${button('go', 'Свой проект', { id: 'deploy', symbol: 'plus' })}
+        </div>
       </div>
       <div class="recipe-grid"></div>
     </div>`,
@@ -148,7 +159,91 @@ export async function templates(signal) {
 }
 on('pick-template', (id) => go('deploy', id));
 
-export async function templateById(id, signal) {
+async function catalogStatus(node, result) {
+  const info = await call('catalog-status', {}, undefined, node);
+  if (state.node !== node || !$('#recipe-catalog')) return;
+  const next = info.available;
+  dialog(
+    'Каталог шаблонов',
+    html`<div class="col">
+      ${facts([
+        ['Используется', info.active.label],
+        ['Последняя проверка', info.checked ? stamp(info.checked) : 'Ещё не запускалась'],
+        ...(info.previous ? [['Предыдущий', info.previous.label]] : []),
+      ])}
+      ${info.warning ? html`<p class="warn">${info.warning}</p>` : ''}
+      ${
+        next
+          ? html`<div class="col">
+              <b>Доступен каталог ${next.label}</b>
+              <span
+                >${info.changes?.length ? 'Новые и изменённые шаблоны · ' + info.changes.join(', ') : 'Для этого сервера изменений в шаблонах нет.'}</span
+              >
+              <p>
+                Новые установки получат эту редакцию. Уже работающие приложения останутся на своих
+                версиях. Их можно обновить отдельно в карточке инстанса.
+              </p>
+              <div class="actions">
+                ${button('catalog-use', 'Принять каталог', { kind: 'primary', id: next.hash })}
+              </div>
+            </div>`
+          : result
+            ? html`<p role="status">Новых редакций нет.</p>`
+            : ''
+      }
+      <div class="actions">
+        ${button('catalog-check', 'Проверить сейчас', { symbol: 'rotate' })}
+        ${button('job-open', 'По расписанию', { id: 'catalog' })}
+      </div>
+      <details>
+        <summary>Загрузить без доступа к GitHub</summary>
+        <p>
+          Скачайте arivo-catalog.json из выпуска Arivo и выберите здесь. Перед применением проверим
+          подпись и совместимость.
+        </p>
+        <label class="col"
+          >Подписанный каталог<input
+            type="file"
+            accept=".json,application/json"
+            data-change="catalog-import"
+        /></label>
+      </details>
+    </div>`,
+  );
+}
+on('catalog-show', () => catalogStatus(state.node));
+async function checkCatalog(data = {}) {
+  const node = state.node;
+  const result = await mutate('catalog-check', data, node);
+  if (node !== state.node || !$('#modal').open || !$('#modal [data-action="catalog-check"]'))
+    return;
+  await catalogStatus(node, result);
+}
+on('catalog-check', () => checkCatalog());
+onChange('catalog-import', async (_, input) => {
+  const file = input.files[0];
+  if (!file) return;
+  input.value = '';
+  if (file.size > 608 * 1024)
+    throw Error('Файл больше 608 КиБ. Выберите arivo-catalog.json из выпуска Arivo.');
+  let bundle;
+  try {
+    bundle = JSON.parse(await file.text());
+  } catch {
+    throw Error('Проверьте файл. Нужен arivo-catalog.json из выпуска Arivo.');
+  }
+  if (!input.isConnected) return;
+  await checkCatalog({ package: bundle });
+});
+on('catalog-use', async (hash) => {
+  const result = await mutate('catalog-apply', { hash });
+  close();
+  toast('Каталог ' + result.version + ' принят. Установленные приложения не менялись.');
+  refresh();
+});
+
+export async function templateById(id, signal, instance = '') {
+  if (instance) return call('installed-recipe', { id: instance }, signal);
   const entry = (await call('templates', {}, signal)).find((t) => t.id === id);
   if (!entry) throw Error('Шаблон не найден на выбранном сервере.');
   return entry;

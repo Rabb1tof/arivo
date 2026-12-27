@@ -33,6 +33,7 @@ const kind = {
   app: 'Приложения',
   image: 'Образы',
   template: 'Шаблоны',
+  catalog: 'Каталог шаблонов',
 };
 const status = {
   unknown: 'Нет данных',
@@ -277,11 +278,13 @@ on('component-detail', (id) => {
   const row = current.filtered[Number(id)];
   const destination = row.project
     ? 'project'
-    : row.kind === 'panel'
-      ? 'updates'
-      : row.service
-        ? 'services'
-        : '';
+    : row.kind === 'catalog'
+      ? 'templates'
+      : row.kind === 'panel'
+        ? 'updates'
+        : row.service
+          ? 'services'
+          : '';
   dialog(
     row.name,
     html`<div class="col">
@@ -324,7 +327,7 @@ on('component-detail', (id) => {
           : ''
       }
       <div class="actions">
-        ${destination ? button('component-open', row.project ? 'Открыть инстанс' : row.kind === 'panel' ? 'Версия Arivo' : 'Открыть сервисы', { id }) : ''}
+        ${destination ? button('component-open', row.project ? 'Открыть инстанс' : row.kind === 'catalog' ? 'К шаблонам' : row.kind === 'panel' ? 'Версия Arivo' : 'Открыть сервисы', { id }) : ''}
         ${
           current.versions && (row.available || row.major || row.next_tag)
             ? row.snoozed
@@ -345,7 +348,13 @@ onForm('version-source', async ({ source }, _, idx) => {
 on('component-open', (id) => {
   const row = current.filtered[Number(id)];
   close();
-  const route = row.project ? 'project' : row.kind === 'panel' ? 'updates' : 'services';
+  const route = row.project
+    ? 'project'
+    : row.kind === 'catalog'
+      ? 'templates'
+      : row.kind === 'panel'
+        ? 'updates'
+        : 'services';
   if (row.node === state.node) go(route, row.project);
   else
     window.dispatchEvent(

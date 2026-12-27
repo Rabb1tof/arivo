@@ -121,7 +121,7 @@ function model(f) {
     method,
     repo,
     branch: recipe?.branch || (repo ? data.branch.trim() : ''),
-    ...(recipe ? { template: recipe.id } : {}),
+    ...(recipe ? { template: recipe.id, ...(recipe.recipe ? { recipe: recipe.recipe } : {}) } : {}),
     directory: repo ? data.directory.trim() : '',
     source: usesYaml(f) ? 'compose.yaml' : data.source.trim(),
     ...(usesYaml(f) && data.yaml ? { compose_yaml: data.yaml } : {}),
@@ -482,7 +482,9 @@ export async function editor(signal) {
   if ((edit || fork) && !p) throw Error('Базовый инстанс не найден');
   if (fork) p = items.find((v) => v.project === p.project && v.instance === 'prod') || p;
   const templateId = edit || fork ? p?.template : state.id;
-  const recipe = templateId ? await templateById(templateId, signal) : null;
+  const recipe = templateId
+    ? await templateById(templateId, signal, edit && p.template_hash ? p.id : '')
+    : null;
   if (recipe && !edit) {
     const defaults = templateDraft(recipe, items);
     p = fork ? { ...defaults, project: p.project, id: p.id } : defaults;

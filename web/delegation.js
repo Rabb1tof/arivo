@@ -43,6 +43,8 @@ const zones = {
   integrations: 'Интеграции',
   backup: 'Резервные копии',
   automation: 'Задания',
+  backups: 'Резервные копии',
+  'backup-storage': 'Хранилище копий',
 };
 const rights = { read: 'Чтение', change: 'Изменения', install: 'Установка', delete: 'Удаление' };
 const modes = { deny: 'Запрещено', ask: 'С подтверждением', allow: 'Сразу' };

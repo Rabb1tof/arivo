@@ -254,8 +254,14 @@ function control(p, last) {
   const id = p.id,
     run = p.runtime.running;
   return html`<div class="actions">
-    ${p.repo || p.method !== 'systemd' ? primary('check-project', 'Проверить обновления', 'rotate', id) : ''}
-    ${p.repo && !p.template ? button('update-git', 'Обновить из Git', { symbol: 'cloud', id }) : button('redeploy', 'Обновить', { id, symbol: 'cloud', kind: p.method === 'systemd' ? 'primary' : '' })}
+    ${
+      p.template && p.template !== 'plainstats' && state.accessVersion >= 3
+        ? primary('recipe-review', 'Обновить', 'rotate', id)
+        : html`
+            ${p.repo || p.method !== 'systemd' ? primary('check-project', 'Проверить обновления', 'rotate', id) : ''}
+            ${p.repo && !p.template ? button('update-git', 'Обновить из Git', { symbol: 'cloud', id }) : button('redeploy', 'Обновить', { id, symbol: 'cloud', kind: p.method === 'systemd' ? 'primary' : '' })}
+          `
+    }
     ${run ? button('restart', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     ${button(run ? 'stop' : 'start', run ? 'Остановить' : 'Запустить', { id, symbol: run ? 'pause' : 'play', kind: run ? 'danger' : '' })}
     ${p.runtime.previous ? button('rollback', 'Откатить релиз', { id, symbol: 'events' }) : ''}
@@ -318,6 +324,17 @@ export async function project(signal) {
                 ]
               : []),
             ['Ветка', p.branch || '—'],
+            ...(p.method === 'compose' && state.accessVersion >= 3
+              ? [
+                  [
+                    'Копии',
+                    html`<div class="actions">
+                      ${button('backup-start', 'Создать копию', { id: p.id })}
+                      ${button('backup-select-page', 'Восстановить', { id: p.id })}
+                    </div>`,
+                  ],
+                ]
+              : []),
             [
               'Обновление',
               html`<div class="actions">
