@@ -29,6 +29,7 @@ const path = (node, op) => 'nodes/' + encodeURIComponent(node) + '/' + op;
 const isActive = (t) => t.state === 'running';
 const operations = {
   deploy: 'Развёртывание',
+  'dependency-apply': 'Обновляем приложение и зависимости',
   'bind-domains': 'Сохраняем адреса',
   lifecycle: 'Меняем состояние',
   'remove-instance': 'Удаляем инстанс',
@@ -79,11 +80,13 @@ function draw() {
       const name = server?.name || server?.snapshot?.host?.name || 'Сервер';
       const label = isActive(t)
         ? taskLabel(t)
-        : t.cleanup_pending
-          ? 'Требует проверки'
-          : t.state === 'done'
-            ? 'Готово'
-            : 'Не выполнено';
+        : t.waiting
+          ? 'Ожидает подтверждения'
+          : t.cleanup_pending
+            ? 'Требует проверки'
+            : t.state === 'done'
+              ? 'Готово'
+              : 'Не выполнено';
       return html`<div class="task-notice" data-job="${t.id}" data-state="${t.state}">
         <button class="task-link" type="button" data-action="jump-task" data-id="${t.id}">
           ${isActive(t) ? html`<i class="task-ring"></i>` : icon(t.state === 'done' && !t.cleanup_pending ? 'check' : 'alerts', 20)}
@@ -149,6 +152,7 @@ function accept(node, task, notify = true) {
       'overview',
       'monitor',
       'projects',
+      'dependencies',
       'project',
       'project-logs',
       'project-metrics',
@@ -292,7 +296,9 @@ const interrupted = (error) =>
 async function sendTask({ node, id, operation }, payload) {
   const local =
     node === 'local' &&
-    ['deploy', 'bind-domains', 'lifecycle', 'remove-instance'].includes(operation);
+    ['deploy', 'dependency-apply', 'bind-domains', 'lifecycle', 'remove-instance'].includes(
+      operation,
+    );
   // This is the only write. The local proxy can close it even before the
   // acknowledgement reaches the browser when a listener is added or removed.
   try {
@@ -364,21 +370,31 @@ export async function submitTask(operation, payload, targetConfig, node = state.
   try {
     const result = await sendTask(task, payload);
     if (!tasks.has(id) || !signedIn()) return result;
-    const message =
-      operation === 'remove-instance'
-        ? result.message || 'Инстанс удалён'
-        : operation === 'bind-domains'
-          ? payload.publish && result.publish
-            ? 'Сохранён порт ' +
-              result.publish +
-              (result.runtime?.running ? '' : ' · откроется после запуска')
-            : 'Адреса сохранены'
-          : operation === 'deploy'
-            ? 'Версия ' + result.version
-            : operation === 'service-control' && result.updated != null
-              ? 'Обновлено контейнеров · ' + result.updated
-              : 'Изменения применены';
-    accept(node, { ...task, state: 'done', message, cleanup_pending: result.cleanup_pending });
+    const waiting = operation === 'dependency-apply' && result.state === 'pending';
+    const message = waiting
+      ? 'Запрос передан владельцу'
+      : operation === 'dependency-apply'
+        ? 'Приложение обновлено · ' + result.version
+        : operation === 'remove-instance'
+          ? result.message || 'Инстанс удалён'
+          : operation === 'bind-domains'
+            ? payload.publish && result.publish
+              ? 'Сохранён порт ' +
+                result.publish +
+                (result.runtime?.running ? '' : ' · откроется после запуска')
+              : 'Адреса сохранены'
+            : operation === 'deploy'
+              ? 'Версия ' + result.version
+              : operation === 'service-control' && result.updated != null
+                ? 'Обновлено контейнеров · ' + result.updated
+                : 'Изменения применены';
+    accept(node, {
+      ...task,
+      state: 'done',
+      message,
+      waiting,
+      cleanup_pending: result.cleanup_pending,
+    });
     const detachOnly =
       !payload.publish &&
       payload.previous_domains &&
@@ -420,7 +436,9 @@ on('jump-task', (id) => {
               ? 'projects'
               : t.operation === 'service-control'
                 ? 'workload'
-                : 'project',
+                : t.operation === 'dependency-apply'
+                  ? 'dependencies'
+                  : 'project',
         },
       }),
     );

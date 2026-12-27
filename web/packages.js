@@ -125,6 +125,18 @@ const labels = {
   'docker-compose-plugin': 'Docker Compose',
   'docker-compose-v2': 'Docker Compose',
   'docker-buildx-plugin': 'Сборка образов Docker',
+  'docker-buildx': 'Сборка образов Docker',
+  'docker-compose': 'Docker Compose',
+  'openssh-client': 'Клиент OpenSSH для Git',
+  'openssh-clients': 'Клиент OpenSSH для Git',
+  smartmontools: 'Диагностика дисков SMART',
+  python3: 'Запуск программ Python',
+  'python3-venv': 'Виртуальное окружение Python',
+  'python3-pip': 'Установка библиотек Python',
+  nodejs: 'Запуск приложений Node.js',
+  npm: 'Пакеты Node.js',
+  'dotnet-sdk-8.0': 'Сборка приложений .NET 8',
+  'dotnet-sdk-10.0': 'Сборка приложений .NET 10',
   podman: 'Контейнеры Podman',
   git: 'Репозитории Git',
   rsync: 'Синхронизация файлов',
@@ -219,6 +231,22 @@ function systemCard(system, pending, windowResult, refreshed) {
   );
 }
 
+function componentAction(data, p) {
+  const next = (data.updates || []).find((change) => change.id === p.id);
+  if (!p.current)
+    return button('install-preview', 'Проверить', {
+      id: p.name,
+      title: 'Проверить установку ' + p.name,
+      disabled: !p.trusted || p.held || !!data.pending,
+    });
+  if (!next) return html`<span class="good">Установлен</span>`;
+  return button('component-upgrade', 'Обновить…', {
+    id: next.id,
+    title: 'Проверить обновление ' + p.name,
+    disabled: !next.trusted || next.held || !!data.pending,
+  });
+}
+on('component-upgrade', (id) => review('upgrade', { packages: [id] }));
 function installOptions(data) {
   return card(
     'Установить компонент',
@@ -234,9 +262,14 @@ function installOptions(data) {
                 html`<div class="grant-row">
                   <div class="spread wrap">
                     <b>${labels[p.name] || p.name}</b>
-                    ${p.current ? button('os-updates', 'Установлен', { title: 'Проверить обновления ' + p.name }) : button('install-preview', 'Проверить', { id: p.name, title: 'Проверить установку ' + p.name, disabled: !p.trusted || !!data.pending })}
+                    ${componentAction(data, p)}
                   </div>
-                  <small class="break">${p.name} · ${p.current || p.version} · ${p.source}</small>
+                  <small class="break"
+                    >${p.name} ·
+                    ${p.current && p.current !== p.version ? versions(p) : p.current || p.version} ·
+                    ${p.source}</small
+                  >
+                  ${p.held ? html`<small class="warn">Версия удерживается на сервере.</small>` : ''}
                   ${p.trusted || p.current ? '' : html`<span class="warn">Не подтверждён источник</span>`}
                 </div>`,
             )
@@ -441,27 +474,82 @@ onForm('os-preview', async (d, f) => {
   await review('upgrade', request);
 });
 
-async function review(mode, request) {
-  const node = state.node;
+const packageActions = new WeakMap();
+on('os-back', (_, b) => packageActions.get(b)?.());
+on('os-retry-index', (_, b) => packageActions.get(b)?.());
+export async function review(mode, request, inline = null) {
+  const node = inline?.node || state.node;
+  const valid = () => (inline ? inline.valid() : node === state.node);
   dialog(
     'Проверка пакетов',
     html`<div id="os-wait" role="status">Менеджер пакетов проверяет версии и зависимости…</div>`,
   );
   const marker = $('#os-wait');
+  const footer = (canApply, offerIndex = false) =>
+    html`<div class="actions">
+      ${inline?.back ? button('os-back', 'Назад') : button('close', canApply ? 'Отмена' : 'Закрыть')}
+      ${offerIndex && inline?.back && mode === 'install' ? button('os-retry-index', 'Обновить список из репозиториев', { symbol: 'rotate' }) : ''}
+    </div>`;
+  function actions() {
+    const back = $('#modal [data-action=os-back]');
+    const index = $('#modal [data-action=os-retry-index]');
+    if (back) packageActions.set(back, inline.back);
+    if (index)
+      packageActions.set(index, () =>
+        confirmAction(
+          'Обновить список пакетов?',
+          nodeName(state.nodes.find((n) => n.id === node) || { id: node }) +
+            ' получит свежий список из репозиториев. Пакеты не изменятся.',
+          'Обновить список',
+          async () => {
+            if (!valid()) throw Error('Проверьте выбранный сервер заново.');
+            dialog(
+              'Проверка пакетов',
+              html`<div id="os-index-progress">${waiting('package-refresh')}</div>`,
+            );
+            const progress = $('#os-index-progress');
+            try {
+              const answer = await mutate('package-refresh', {}, node);
+              if (!progress.isConnected || !valid()) return;
+              if (answer.state === 'pending') {
+                progress.textContent = 'Запрос отправлен владельцу на подтверждение.';
+                return;
+              }
+              return review(mode, request, inline);
+            } catch (e) {
+              if (progress.isConnected)
+                paint(
+                  progress,
+                  html`<p role="alert">${e.message}</p>
+                    ${footer(false, true)}`,
+                );
+              actions();
+            }
+          },
+          'primary',
+        ),
+      );
+  }
   const op = 'package-' + mode;
   let r;
   try {
-    r = await call(op + '-plan', request);
+    r = await call(op + '-plan', request, undefined, node);
   } catch (e) {
-    if (marker.isConnected)
+    if (marker.isConnected) {
       dialog(
         'Не удалось построить план',
         html`<p role="alert">${e.message}</p>
-          ${button('close', 'Закрыть')}`,
+          ${footer(false, true)}`,
       );
+      actions();
+    }
     return;
   }
-  if (!marker.isConnected || node !== state.node) return;
+  if (!marker.isConnected) return;
+  if (!valid()) {
+    marker.textContent = 'Изменился сервер или способ запуска. Проверьте компоненты заново.';
+    return;
+  }
   const later = !!request.start;
   const canApply = r.changes.length > 0 && r.blocked.length === 0;
   const text = later ? 'Запланировать' : mode === 'install' ? 'Установить' : 'Обновить';
@@ -470,7 +558,7 @@ async function review(mode, request) {
     ['Зависимости', true],
   ];
   dialog(
-    'План · ' + target(),
+    'План · ' + nodeName(state.nodes.find((n) => n.id === node) || { id: node }),
     html`<div class="col">
       ${r.blocked.map((s) => html`<p class="warn" role="alert">${s}</p>`)}
       ${!r.changes.length && !r.blocked.length ? html`<p>Выбранная версия уже установлена. Изменений не требуется.</p>` : ''}
@@ -508,16 +596,20 @@ async function review(mode, request) {
             )
           : ''
       }
-      <div>${button('close', canApply ? 'Отмена' : 'Закрыть')}</div>
+      ${footer(canApply, !!r.blocked.length)}
     </div>`,
   );
-  if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request });
+  actions();
+  if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request, inline });
 }
 onForm('os-approve', async (d, f) => {
-  const { node, r, op, request } = plans.get(f);
-  if (node !== state.node) throw Error('Сервер изменился. Откройте расчёт повторно.');
+  const scope = plans.get(f);
+  if (!scope) throw Error('Откройте расчёт повторно.');
+  const { node, r, op, request, inline } = scope;
+  if (inline ? !inline.valid() : node !== state.node)
+    throw Error('Сервер или способ запуска изменился. Проверьте компоненты заново.');
   if (r.possible_reboot && !d.impact) throw Error('Подтвердите, что учли возможную перезагрузку.');
-  const reply = await runPackage(node, op, {
+  const payload = {
     ...request,
     start: r.start,
     end: r.end,
@@ -525,7 +617,9 @@ onForm('os-approve', async (d, f) => {
     transaction: r.transaction,
     confirm: true,
     impact: !!d.impact,
-  });
+  };
+  if (inline) return inline.apply(op, payload);
+  const reply = await runPackage(node, op, payload);
   if (!reply || node !== state.node) return;
   toast(
     reply.scheduled

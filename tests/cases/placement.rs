@@ -27,6 +27,35 @@ async fn done(c: &Cluster, store: &Placements, id: &Value) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn headscale_requires_an_independent_domain_and_identity_on_each_server() -> Result<()> {
+    use crate::deploy::{Config, Deployment};
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let cfg = json!({"template":"headscale","method":"compose","service":"app","project":"mesh",
+        "instance":"prod","port":8080,"source":"templates/headscale/compose.yaml","domains":["mesh.test"]});
+    let config: Config = serde_json::from_value(cfg.clone())?;
+    config.validate()?;
+    let item = Deployment {
+        config,
+        runtime: crate::deploy::Runtime::default(),
+    };
+    c.hub.node.db.save("instance:mesh:prod", &item).await?;
+    for data in [
+        json!({"mode":"deploy","targets":[c.first.id,c.second.id],"config":cfg}),
+        json!({"mode":"copy","source":"local","targets":[c.first.id],"instance":"mesh:prod","data_ready":true}),
+        json!({"mode":"move","source":"local","targets":[c.first.id],"instance":"mesh:prod","data_ready":true}),
+    ] {
+        let err = invoke(&c, &store, "placement-review", data)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Headscale"), "{err}");
+    }
+    assert!(c.first.machine.node.tasks.list().is_empty());
+    assert!(c.second.machine.node.tasks.list().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn fleet_deploy_preflights_every_grant_and_binds_the_confirmed_config() -> Result<()> {
     let c = Cluster::new(false, false).await?;
     let store = Placements::default();
@@ -308,5 +337,58 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
     assert!(!first.deployment(key).await?.runtime.running);
     assert!(second.deployment(key).await?.runtime.running);
     assert!(invoke(&c, &store, "placement-stop", stop).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn configuration_only_background_copy_requires_explicit_parallel_consent() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let mut config = draft();
+    config["port"] = json!(0);
+    let initial = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({
+            "mode":"deploy","targets":[c.first.id],"config":config
+        }),
+    )
+    .await?;
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":initial["id"],"config":config}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &initial["id"]).await?["state"], "done");
+    let plan=invoke(&c,&store,"placement-review",json!({
+        "source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"copy","data_ready":true
+    })).await?;
+    assert_eq!(plan["parallel_required"], true);
+    assert!(
+        invoke(&c, &store, "placement-start", json!({"id":plan["id"]}))
+            .await
+            .is_err()
+    );
+    assert!(c.second.machine.node.deployments().await?.is_empty());
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":plan["id"],"confirm_parallel":true}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &plan["id"]).await?["state"], "done");
+    assert!(
+        c.first
+            .machine
+            .node
+            .deployment("site:prod")
+            .await?
+            .runtime
+            .running
+    );
     Ok(())
 }

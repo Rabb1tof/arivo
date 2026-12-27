@@ -1,3 +1,4 @@
+import { dnsValues, dnsReview, checkDns } from './network-templates.js';
 import {
   $,
   html,
@@ -32,7 +33,18 @@ import {
   toast,
 } from './components.js';
 import { state, call, mutate, go, refresh, panel } from './client.js';
+import {
+  background,
+  checkDelivery,
+  clearProfile,
+  offerProfiles,
+  profileRequest,
+  syncProfile,
+  useProfile,
+} from './code-profiles.js';
+import { checkDraft, verifyDraft } from './deploy-tools.js';
 import { domainEditor, domainValues } from './domain-fields.js';
+import { freshDraft, freshFields, personalEnv, setupPersonal } from './personal.js';
 import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from './catalog.js';
 import { methods, header } from './projects.js';
 import { submitDeployment, submitTask, deploying } from './deployments.js';
@@ -98,6 +110,7 @@ function payloadFor(f, config) {
   const { redirect_aliases, ...base } = config;
   return {
     config: redirect_aliases ? config : base,
+    ...profileRequest(f),
     ...(keepYaml(f) ? { keep_compose: true } : {}),
     edit: f.existing,
     merge_env: f.existing,
@@ -112,7 +125,9 @@ function model(f) {
   const method = f.elements.method.value;
   const recipe = f.recipe;
   const repo = recipe?.repo || (data.repo?.trim() ? gitURL(data.repo) : '');
-  const env = readVariables(f, data.env);
+  const publication =
+    f.direct || background(f) ? { domains: [], redirect_aliases: false } : domainValues(f);
+  const env = personalEnv(f, readVariables(f, data.env), publication.domains[0]);
   const ports = recipe ? templatePorts(f) : method === 'systemd' ? [] : readPorts(f);
   return {
     project: data.project.trim(),
@@ -133,16 +148,17 @@ function model(f) {
     ...(!f.direct && method === 'compose' && data.paths.trim()
       ? { paths: readPaths(data.paths) }
       : {}),
-    port: Number(data.port),
+    port: background(f) ? 0 : Number(data.port),
     publish: data.expose ? Number(data.publish) : 0,
     ...(f.direct && data.expose ? { direct_public: true } : {}),
     bind: method !== 'systemd' ? Number(data.bind) : 0,
     ...(ports.length || f.hadPorts ? { ports } : {}),
+    ...(recipe?.id === 'adguard-home' ? { dns: dnsValues(f) } : {}),
     memory: Number(data.memory),
     cpu: Number(data.cpu),
     restart: data.restart,
-    ...(f.direct ? { domains: [], redirect_aliases: false } : domainValues(f)),
-    health: data.health.trim(),
+    ...publication,
+    health: background(f) ? '' : data.health.trim(),
   };
 }
 function settingsOnly(config) {
@@ -224,6 +240,7 @@ function sync(f) {
           : 'my-app';
   syncSources(f);
   syncConnections(f);
+  checkDraft(f);
   f.elements.port.closest('label').querySelector('span').textContent =
     method === 'systemd' ? (f.direct ? 'Порт приложения' : 'Локальный порт') : 'Порт контейнера';
   const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
@@ -238,7 +255,12 @@ function sync(f) {
   ]) {
     $(name).hidden =
       !!f.direct ||
-      !!(f.recipe && (name === '#compose-paths' || !f.recipe.port || f.recipe.id === 'adminer'));
+      !!(
+        f.recipe &&
+        (name === '#compose-paths' ||
+          !f.recipe.port ||
+          ['adminer', 'adguard-home'].includes(f.recipe.id))
+      );
   }
   $('#no-proxy-note').hidden = !f.direct || !!(f.recipe && !f.recipe.port);
   if (f.recipe) {
@@ -247,8 +269,9 @@ function sync(f) {
     expose.closest('label').hidden =
       !f.recipe.port ||
       f.recipe.domain ||
-      ['wg-easy', 'amneziawg', '3x-ui', 'adminer'].includes(f.recipe.id);
-    bind.closest('label').hidden = !f.recipe.port;
+      ['wg-easy', 'amneziawg', '3x-ui', 'adminer', 'adguard-home'].includes(f.recipe.id);
+    bind.closest('label').hidden = !f.recipe.port || f.recipe.id === 'headscale';
+    if (['headscale', 'adguard-home'].includes(f.recipe.id)) port.readOnly = true;
   }
   const publishing = expose.checked;
   const native = f.direct && method === 'systemd';
@@ -282,6 +305,7 @@ function sync(f) {
         : 'Только localhost:' + localPort
       : 'Без прокси · порт не задан';
   }
+  syncProfile(f);
   checkPort(f);
   syncPublicUrl(f);
   const paths = f.elements.paths.value.trim();
@@ -355,9 +379,12 @@ on('detect', async (_, el) => {
   let r;
   const title = el.innerHTML;
   el.disabled = true;
-  el.textContent = 'Читаем репозиторий…';
+  el.textContent = 'Проверяем компоненты…';
   try {
     const [target] = selected(f);
+    await verifyDraft(f, true);
+    if (!f.isConnected || sourceKey(f) !== at || selected(f)[0] !== target) return;
+    el.textContent = 'Читаем репозиторий…';
     r = await mutate(
       'detect',
       {
@@ -384,19 +411,28 @@ on('detect', async (_, el) => {
   suggestions.set(f, r.compose || {});
   reportImages(f, {}, { Dockerfile: r.base_images || [] });
   delete f.dataset.expanded;
+  const offers = offerProfiles(f, r);
   const ideas = [];
   for (const path of r.files) {
+    if (
+      offers &&
+      (['package.json', 'requirements.txt', 'pyproject.toml'].includes(path) ||
+        path.endsWith('.csproj'))
+    )
+      continue;
     if (/^(docker-)?compose([.-][\w.+-]+)?\.ya?ml$/.test(path)) ideas.push(['compose', path]);
     else if (path === 'Dockerfile') ideas.push(['docker', path]);
     else ideas.push(['systemd', path]);
   }
   paint(
     '#detected',
-    html`<div class="actions">
-      ${ideas.length ? ideas.map(([key, path]) => button('choose-detected', methods[key] + ' · ' + path + (path === r.recommended ? ' · Рекомендуем' : ''), { id: key + ':' + path, disabled: f.elements.method.disabled && key !== f.elements.method.value, title: r.compose?.[path]?.issue || path })) : html`<small>Выберите способ и задайте команды вручную.</small>`}
-    </div>`,
+    html`${offers}
+      <div class="actions">
+        ${ideas.length ? ideas.map(([key, path]) => button('choose-detected', methods[key] + ' · ' + path + (path === r.recommended ? ' · Рекомендуем' : ''), { id: key + ':' + path, disabled: f.elements.method.disabled && key !== f.elements.method.value, title: r.compose?.[path]?.issue || path })) : offers ? '' : html`<small>Выберите способ и задайте команды вручную.</small>`}
+      </div>`,
   );
   if (
+    !offers &&
     r.recommended &&
     !f.elements.method.disabled &&
     !f.elements.source.value.trim() &&
@@ -405,11 +441,47 @@ on('detect', async (_, el) => {
   )
     chooseFile('compose:' + r.recommended, el);
 });
+on('apply-profile', (id, b) => {
+  const f = b.form;
+  const item = f.codeChoices?.find((p) => p.id === id);
+  if (
+    !item ||
+    f.dataset.source !== 'git' ||
+    (f.elements.method.disabled && f.elements.method.value !== 'systemd')
+  )
+    throw Error('Определите файлы заново.');
+  f.elements.method.value = 'systemd';
+  resetLaunch(f);
+  useProfile(f, item, item.mode === 'bot' ? 'polling' : item.mode);
+  f.dataset.dirty = 'yes';
+  sync(f);
+  $('#code-profile').scrollIntoView({ block: 'nearest' });
+});
+on('bot-delivery', (mode, b) => {
+  const f = b.form;
+  useProfile(f, f.code.item, mode);
+  invalidatePreview(f);
+  sync(f);
+  f.querySelector('[data-action=bot-delivery][aria-pressed=true]')?.focus();
+});
+on('code-profile-edit', (_, b) => {
+  const f = b.form;
+  setMode(f, 'pro');
+  f.elements.start.focus();
+});
+on('clear-profile', (_, b) => {
+  const f = b.form;
+  clearProfile(f);
+  invalidatePreview(f);
+  setMode(f, 'pro');
+  f.elements.start.focus();
+});
 on('choose-detected', (id, b) => chooseFile(id, b));
 function chooseFile(id, b) {
   const [method, file] = id.split(':'),
     f = b.form;
   if (f.elements.method.disabled && f.elements.method.value !== method) return;
+  clearProfile(f);
   if (f.elements.method.value !== method) {
     f.elements.method.value = method;
     resetLaunch(f);
@@ -452,6 +524,7 @@ function invalidatePreview(f) {
     submit.textContent = f.existing ? 'Обновить инстанс' : 'Развернуть';
 }
 function resetLaunch(form) {
+  clearProfile(form);
   const controls = form.elements;
   controls.source.value = '';
   delete controls.source.dataset.auto;
@@ -481,10 +554,21 @@ export async function editor(signal) {
   let p = items.find((i) => i.id === state.id);
   if ((edit || fork) && !p) throw Error('Базовый инстанс не найден');
   if (fork) p = items.find((v) => v.project === p.project && v.instance === 'prod') || p;
-  const templateId = edit || fork ? p?.template : state.id;
+  const mine =
+    !edit && !fork && state.tab === 'mine'
+      ? await panel('personal-template', { id: state.id }, signal)
+      : null;
+  if (mine) p = freshDraft(mine, items);
+  const advanced = edit || !!(mine?.recipe.require_start || mine?.recipe.require_build);
+  const templateId = mine ? '' : edit || fork ? p?.template : state.id;
   const recipe = templateId
     ? await templateById(templateId, signal, edit && p.template_hash ? p.id : '')
     : null;
+  if (recipe?.id === 'adguard-home') {
+    recipe.dnsOptions = await call('dns-options', edit ? { id: p.id } : {}, signal).catch(
+      (error) => ({ error: error.message }),
+    );
+  }
   if (recipe && !edit) {
     const defaults = templateDraft(recipe, items);
     p = fork ? { ...defaults, project: p.project, id: p.id } : defaults;
@@ -499,7 +583,13 @@ export async function editor(signal) {
     domains: [],
   };
   const source = card(
-    edit ? 'Запуск инстанса' : recipe ? 'Установка из шаблона' : 'Источник и запуск',
+    edit
+      ? 'Запуск инстанса'
+      : mine
+        ? 'Независимая установка'
+        : recipe
+          ? 'Установка из шаблона'
+          : 'Источник и запуск',
     html` <div class="col" id="project-source">
       ${edit ? '' : recipe ? html`<div class="spread wrap"><small>Сервер · ${nodes.find((n) => n.id === state.node)?.snapshot?.host?.name || state.node}</small>${button('go', 'Другой шаблон', { id: 'templates' })}</div>` : destinations(nodes, state.node)}
       ${field('project', 'Название проекта', p.project, { required: true, maxLength: 40, readonly: edit || fork, placeholder: 'my-api' })}
@@ -507,10 +597,12 @@ export async function editor(signal) {
         ${field('instance', 'Имя инстанса', fork ? 'test' : p.instance, { required: true, readonly: edit, maxLength: 40 })}
       </div>
       ${recipe ? templateSetup(recipe, p, edit, gateway?.engine === 'none' && gateway.managed !== false) : ''}
-      <div class="col field-source" ${recipe ? 'hidden' : ''}>
+      ${mine ? freshFields(mine) : ''}
+      <div class="col field-source" ${recipe || mine ? 'hidden' : ''}>
         <span class="soft">Источник</span>
         ${sourceSelector(p, edit, fork)}
       </div>
+      <div data-deploy-tools hidden></div>
       <div data-repo class="col">
         ${field('repo', 'Ссылка на репозиторий Git', p.repo, { placeholder: 'https://github.com/team/app.git' })}
         ${linkFields('git')}
@@ -525,6 +617,7 @@ export async function editor(signal) {
             ></small>
           </div>
           <div id="detected" class="choose-options"></div>
+          <div id="code-profile"></div>
         </div>
       </div>
       <div class="col choose-options" ${recipe ? 'hidden' : ''}>
@@ -594,7 +687,7 @@ export async function editor(signal) {
         ['simple', 'Простой'],
         ['pro', 'Профи'],
       ],
-      edit ? 'pro' : 'simple',
+      advanced ? 'pro' : 'simple',
     ),
     'В простом режиме задайте имя и источник. Для сайта укажите порт. По умолчанию прямой доступ по IP закрыт. В «Профи» доступны команды, переменные, локальный порт и лимиты. При переключении заполненные поля сохраняются.',
   );
@@ -629,13 +722,13 @@ export async function editor(signal) {
         class="editor"
         data-form="deploy"
         id="deploy-form"
-        data-mode="${edit ? 'pro' : 'simple'}"
+        data-mode="${advanced ? 'pro' : 'simple'}"
         data-source="${recipe ? 'template' : p.repo ? 'git' : p.method}"
         data-compose="${p.inline_compose ? 'inline' : 'server'}"
       >
         <div class="col">${source}</div>
         <div data-pro class="col">
-          ${recipe && (!edit || !p.variables.length) ? '' : variables}${config}
+          ${recipe && (!edit || !p.variables.length || recipe.id === 'adguard-home') ? '' : variables}${config}
         </div>
         <div class="col deploy-bottom">
           <small data-simple id="advanced-note"></small>
@@ -655,6 +748,7 @@ export async function editor(signal) {
       f.recipe = recipe;
       f.savedYaml = edit && !!p.inline_compose;
       f.elements.method.disabled = edit || !!recipe;
+      if (mine) setupPersonal(f, mine);
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
       f.hadPorts = edit && !!p.ports?.length;
@@ -672,10 +766,13 @@ export async function editor(signal) {
             'Вы задали параметры в «Профи». Они сохранятся при запуске.';
         }
         const name = e.target.name;
+        if (['dnsIP', 'dnsClients'].includes(name) && f.elements.dnsConfirm)
+          f.elements.dnsConfirm.checked = false;
         if (!recipe && ['repo', 'branch', 'directory', 'source', 'yaml', 'method'].includes(name))
           reportImages(f);
         if (name === 'destination' || name === 'additional') {
           if (name === 'destination') {
+            clearProfile(f);
             f.elements.expose.checked = false;
             delete f.elements.publish.dataset.manual;
             delete f.serverIp;
@@ -687,6 +784,7 @@ export async function editor(signal) {
           syncDestinations(f);
         }
         if (['repo', 'branch', 'directory'].includes(name)) {
+          clearProfile(f);
           $('#detected').replaceChildren();
           suggestions.delete(f);
           if (f.elements.source.dataset.auto && !edit) {
@@ -798,6 +896,13 @@ async function preview(f) {
   const config = model(f);
   const payload = payloadFor(f, config);
   const [target] = selected(f);
+  await verifyDraft(f);
+  if (
+    !f.isConnected ||
+    target !== selected(f)[0] ||
+    JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f)))
+  )
+    throw Error('Настройки изменились. Проверьте запуск заново.');
   const result = await mutate('preview', payload, target);
   if (f.recipe && result.hash !== f.recipe.hash)
     throw Error('Шаблон изменился. Откройте каталог заново.');
@@ -843,7 +948,7 @@ async function preview(f) {
       ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
       ${telegram}
       ${usesYaml(f) ? html`<small>${serverTitle(target)} · После запуска проверенный файл Compose сохранится для обновлений.</small>` : ''}
-      ${connectionPreview(resolved)}
+      ${connectionPreview(resolved)} ${dnsReview(resolved.dns)}
       ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : !f.recipe && resolved.method === 'compose' ? html`<small>Исходный файл не публикует порты.</small>` : ''}
       ${resolved.ports?.map((p) => html`<div><span>Напрямую</span><code>${bindingLabel(p)}</code></div>`)}
       ${resolved.ports?.some((p) => p.public) ? html`<small class="warn">Доступ на всех IPv4 без прокси. Проверьте ограничения у провайдера и в Docker.</small>` : ''}
@@ -867,6 +972,7 @@ async function preview(f) {
   f.dataset.preview = 'confirmed';
   if (result.hash) f.dataset.hash = result.hash;
   return (
+    !!f.personal ||
     usesYaml(f) ||
     !!f.recipe ||
     result.changes.length > 0 ||
@@ -887,7 +993,9 @@ onForm('deploy', async (data, f) => {
   note.hidden = false;
   note.textContent = 'Проверяем настройки…';
   try {
+    checkDelivery(f);
     const draft = model(f);
+    checkDns(f, draft);
     const targets = selected(f);
     const current = () =>
       f.isConnected &&
@@ -929,6 +1037,11 @@ onForm('deploy', async (data, f) => {
       }
       return;
     }
+    note.textContent = 'Проверяем компоненты выбранных серверов…';
+    await verifyDraft(f);
+    if (!current()) return;
+    if (JSON.stringify(draft) !== JSON.stringify(model(f)))
+      throw Error('Настройки изменились. Проверьте запуск заново.');
     if (draft.method === 'systemd' && !draft.repo && targets.length === 1) {
       note.textContent = 'Проверяем файл на ' + serverTitle(targets[0]) + '…';
       await mutate('preview', payloadFor(f, draft), targets[0]);

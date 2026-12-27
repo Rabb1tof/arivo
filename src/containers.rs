@@ -245,6 +245,7 @@ pub async fn prepare(
             );
             item.config.service = plan.selected;
             let mut pins = BTreeMap::new();
+            let mut built = std::collections::BTreeSet::new();
             for (image, context, file) in plan.builds {
                 let base = if item.config.template.is_empty() {
                     compose_path(item)?
@@ -256,16 +257,28 @@ pub async fn prepare(
                 };
                 let dir = inside(&base, &context)?;
                 build(&dir, &file, &image, root, &item.config).await?;
+                built.insert(image);
             }
             // Pin a private local tag per service/release so a mutable tag cannot
             // turn an application rollback into an upgrade.
             for (service, v) in plan.model["services"].as_object_mut().unwrap() {
                 let id = if let Some(review) = reviewed {
-                    review
-                        .images
-                        .get(service)
-                        .context("Проверьте образы заново")?
-                        .clone()
+                    // A checked Git Compose can combine registry digests and
+                    // freshly built services. A missing pin never enables a pull.
+                    let local = format!("{name}-{}:{tag}", service.to_lowercase());
+                    if item.config.template.is_empty()
+                        && !item.config.repo.is_empty()
+                        && v["image"] == local
+                        && built.contains(&local)
+                    {
+                        pinned(&local, Pull::Never, &auth).await?
+                    } else {
+                        review
+                            .images
+                            .get(service)
+                            .context("Проверьте образы заново")?
+                            .clone()
+                    }
                 } else {
                     pinned(
                         v["image"].as_str().context("Нет образа")?,
@@ -331,6 +344,13 @@ pub(crate) fn sync_ports(root: &Path, item: &Deployment) -> Result<()> {
     }
     let path = dir.join("compose.json");
     let mut model: serde_json::Value = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
+    if matches!(c.template.as_str(), "adguard-home" | "headscale") {
+        // Recreate the current listener and policy on restart or rollback.
+        // Never restore the old DNS allow-list or control domain.
+        crate::network_templates::render(&mut model, c)?;
+        write_atomic(&path, serde_json::to_vec(&model)?, 0o600)?;
+        return Ok(());
+    }
     let service = model["services"]
         .get_mut(&c.service)
         .and_then(serde_json::Value::as_object_mut)
@@ -406,6 +426,9 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
         }
         Method::Compose => {
             sync_ports(root, item)?;
+            if item.config.template == "adguard-home" {
+                crate::network_templates::initialize(root, item).await?;
+            }
             command(
                 compose_cmd(root, item).args([
                     "up",

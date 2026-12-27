@@ -138,6 +138,16 @@ def main():
     candidate = panel.node("catalog-status")["available"]
     assert candidate["count"] >= 22
     assert panel.node("catalog-apply", {"hash": candidate["hash"], "request_id": str(uuid.uuid4())})["applied"]
+    for old in json.loads(signed["payload"])["entries"]:
+        assert json.loads(old["payload"])["id"] not in {"headscale", "adguard-home"}
+    signed = json.loads(check_download(channel + "/arivo-catalog-network.json", os.environ["CATALOG_NETWORK_HASH"]))
+    richer = panel.node("catalog-check", {"package": signed, "request_id": str(uuid.uuid4())})
+    assert richer["available"] and richer["label"] == tag
+    extended = panel.node("catalog-status")["available"]
+    assert extended["count"] == candidate["count"] + 2 and extended["revision"] > candidate["revision"]
+    assert panel.node("catalog-apply", {"hash": extended["hash"], "request_id": str(uuid.uuid4())})["applied"]
+    updated = {r["id"] for r in panel.node("templates") if r.get("catalog") == tag}
+    assert {"headscale", "adguard-home"} <= updated
     signed["payload"] += " "
     panel.node("catalog-check", {"package": signed, "request_id": str(uuid.uuid4())}, 400)
     assert panel.node("catalog-status")["active"]["label"] == tag

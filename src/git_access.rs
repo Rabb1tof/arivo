@@ -161,6 +161,118 @@ pub(super) async fn validate(c: &mut Credential, generate: bool, defer: bool) ->
     Ok(())
 }
 
+/// The saved read credential supplies TLS trust and provider identity only.
+/// Push always uses a different, transient token for exactly the reviewed repo.
+pub(crate) fn writer(
+    reader: Option<&Credential>,
+    repo: &str,
+    login: &str,
+    token: &str,
+) -> Result<Credential> {
+    check_repo(repo)?;
+    ensure!(
+        repo.starts_with("https://")
+            && validate_line(login, 160)
+            && !login.is_empty()
+            && !login.contains([':', ' '])
+            && validate_line(token, 8192)
+            && !token.trim().is_empty()
+            && token.trim() == token
+            && reader.is_none_or(|saved| saved.secret != token),
+        "Укажите логин и отдельный токен для записи. Ключ развёртывания не подойдёт"
+    );
+    Ok(Credential {
+        id: String::new(),
+        kind: "git".into(),
+        target: repo.to_owned(),
+        project: String::new(),
+        label: String::new(),
+        login: login.into(),
+        secret: token.into(),
+        known_host: String::new(),
+        public_key: String::new(),
+        ca: reader.map(|saved| saved.ca.clone()).unwrap_or_default(),
+        expires: 0,
+        provider: String::new(),
+        base: String::new(),
+    })
+}
+
+/// GitHub.com publishes a fixed SSH to HTTPS mapping. Never infer a
+/// credential destination from a self-hosted SSH hostname, path or port.
+pub(crate) fn branch_url(repo: &str) -> Result<String> {
+    check_repo(repo)?;
+    let url = Url::parse(repo)?;
+    ensure!(
+        repo == url.as_str()
+            && !url.path().contains("//")
+            && url
+                .path()
+                .trim_matches('/')
+                .split('/')
+                .all(|segment| !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))),
+        "Укажите прямую ссылку Git без специальных символов"
+    );
+    if url.scheme() == "https" {
+        return Ok(repo.to_owned());
+    }
+    let path = url.path().trim_start_matches('/');
+    ensure!(
+        url.host_str() == Some("github.com")
+            && url.port().is_none_or(|p| p == 22)
+            && path
+                .split_once('/')
+                .is_some_and(|(owner, name)| !owner.is_empty()
+                    && !name.contains('/')
+                    && !name.trim_end_matches(".git").is_empty()),
+        "Для своего Git-сервера используйте проверенное HTTPS-подключение к репозиторию"
+    );
+    Ok(format!("https://github.com/{path}"))
+}
+
+pub(crate) fn installation(
+    repo: &str,
+    reader: Option<&Credential>,
+) -> Result<(String, String, String)> {
+    let destination = branch_url(repo)?;
+    if destination != repo {
+        ensure!(
+            reader
+                .is_some_and(|c| c.known_host == GITHUB_HOST && c.matches(&c.project, "git", repo)),
+            "Проверьте SSH-ключ репозитория и подлинность GitHub.com"
+        );
+        return Ok((
+            "github".into(),
+            "https://github.com/".into(),
+            crate::util::digest(GITHUB_HOST),
+        ));
+    }
+    let url = Url::parse(repo)?;
+    let (provider, base) = if let Some(c) = reader {
+        (c.provider.clone(), c.base.clone())
+    } else {
+        let origin = &url[..Position::BeforePath];
+        (
+            match origin {
+                "https://github.com" => "github",
+                "https://gitlab.com" => "gitlab",
+                _ => "other",
+            }
+            .into(),
+            format!("{origin}/"),
+        )
+    };
+    ensure!(
+        repo.starts_with(&base),
+        "Сервер подключения Git не совпадает с проектом"
+    );
+    let trust = crate::util::digest(reader.map_or("", |saved| saved.ca.as_str()));
+    Ok((provider, base, trust))
+}
+
 pub fn provision(cmd: &mut Command, dir: &Path, c: &Credential) -> Result<()> {
     let mut add = |name: &str, content: &str| -> Result<()> {
         let path = dir.join(name);

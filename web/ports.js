@@ -21,6 +21,7 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh } from './client.js';
 import { nodeName } from './targets.js';
+import { dnsRules } from './network-templates.js';
 
 const protocols = [
   ['tcp', 'TCP'],
@@ -279,6 +280,7 @@ export async function ports(signal) {
         </div>
         ${!control ? html`<b>Только наблюдение · управление на этом сервере запрещено.</b>` : ''}
         ${data.reason ? html`<p>${data.reason}</p>` : ''} ${notes(data.warnings)}
+        ${dnsRules(data.dns, control)}
         <div class="spread wrap">
           <div id="port-tabs"></div>
           <input

@@ -1,0 +1,796 @@
+//! A profile is a portable allow-list of settings. Bindings and exceptions
+//! only belong to the target node. No SSH keys, recipients, credentials,
+//! deployment IDs or arbitrary commands are accepted in the definition.
+use super::super::jobs;
+use super::*;
+use crate::schedule::Schedule;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    cron: String,
+    zone: String,
+    verify: bool,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    name: String,
+    packages: Vec<String>,
+    minutes: Option<u32>,
+    retention: Option<u16>,
+    thresholds: Option<[u8; 3]>,
+    proxy: Option<String>,
+    managed_ssh: bool,
+    backup: Option<Backup>,
+}
+#[derive(Serialize, Deserialize)]
+struct Profile {
+    id: Uuid,
+    revision: Uuid,
+    settings: Settings,
+}
+
+impl Settings {
+    fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<_> = self
+            .packages
+            .iter()
+            .map(|name| format!("package:{name}"))
+            .collect();
+        for (key, enabled) in [
+            ("metrics", self.minutes.is_some()),
+            ("retention", self.retention.is_some()),
+            ("alerts", self.thresholds.is_some()),
+            ("proxy", self.proxy.is_some()),
+            ("ssh", self.managed_ssh),
+            ("backup", self.backup.is_some()),
+        ] {
+            if enabled {
+                keys.push(key.into())
+            }
+        }
+        keys
+    }
+    fn validate(&self) -> Result<()> {
+        named(&self.name)?;
+        ensure!(!self.keys().is_empty(), "Выберите хотя бы один параметр");
+        ensure!(
+            unique(&self.packages, 12)
+                && self
+                    .packages
+                    .iter()
+                    .all(|n| crate::packages::COMPONENTS.contains(&n.as_str())),
+            "Укажите до 12 разных компонентов из списка"
+        );
+        ensure!(
+            self.minutes.is_none_or(|m| matches!(m, 1 | 5)),
+            "Интервал метрик — 1 или 5 минут"
+        );
+        ensure!(
+            self.retention.is_none_or(|d| (1..=3650).contains(&d)),
+            "Хранение от 1 до 3650 дней"
+        );
+        ensure!(
+            self.thresholds
+                .as_ref()
+                .is_none_or(|t| t.iter().all(|v| (1..=100).contains(v))),
+            "Пороги в процентах от 1 до 100"
+        );
+        ensure!(
+            self.proxy
+                .as_deref()
+                .is_none_or(|e| matches!(e, "none" | "traefik" | "caddy")),
+            "Выберите режим прокси"
+        );
+        if let Some(b) = &self.backup {
+            Schedule::parse(&b.cron, &b.zone)?.next(now())?;
+        }
+        Ok(())
+    }
+    fn rights(&self, policy: &Policy, action: &str, data: &Value) -> Result<()> {
+        let node = text(data, "node")?;
+        let apply = action == "profile-apply";
+        let selection: Vec<String> = if apply {
+            serde_json::from_value(data["only"].clone())?
+        } else {
+            vec![]
+        };
+        let selected = |key: &str| selection.iter().any(|k| k == key);
+        let require = |scope, name, params: &Value| check(Some(policy), scope, name, node, params);
+        for component in &self.packages {
+            let arg = json!({"component":component});
+            require("node", "package-install-plan", &arg)?;
+            if selected(&format!("package:{component}")) {
+                require("node", "package-install", &arg)?;
+            }
+        }
+        for (enabled, key, scope, read, write) in [
+            (
+                self.minutes.is_some(),
+                "metrics",
+                "node",
+                "storage",
+                "save-storage",
+            ),
+            (
+                self.retention.is_some(),
+                "retention",
+                "node",
+                "cleanup-policy",
+                "save-cleanup",
+            ),
+            (
+                self.thresholds.is_some(),
+                "alerts",
+                "panel",
+                "channels",
+                "rules-set",
+            ),
+            (self.proxy.is_some(), "proxy", "node", "proxy", ""),
+            (self.managed_ssh, "ssh", "node", "ssh-users", ""),
+        ] {
+            if enabled {
+                require(scope, read, &json!({}))?;
+                if !write.is_empty() && selected(key) {
+                    require(scope, write, &json!({}))?;
+                }
+            }
+        }
+        if let Some(backup) = &self.backup {
+            for (scope, name) in [
+                ("node", "backup-status"),
+                ("node", "projects"),
+                ("panel", "jobs"),
+            ] {
+                require(scope, name, &json!({}))?;
+            }
+            if selected("backup") {
+                require("panel", "job-save", &json!({}))?;
+                let arg = json!({"id":text(data,"instance")?});
+                require("node", "backup-create", &arg)?;
+                if backup.verify {
+                    require("node", "backup-verify", &arg)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn load(s: &Web, id: Uuid) -> Result<Profile> {
+    s.node
+        .db
+        .load(&format!("profile:{id}"))
+        .await?
+        .context("Профиль удалён")
+}
+pub(super) async fn authorize(s: &Web, p: &Policy, action: &str, data: &Value) -> Result<()> {
+    if matches!(
+        action,
+        "profile-review" | "profile-exceptions" | "profile-apply"
+    ) {
+        let config = load(s, uuid(data)?).await?.settings;
+        config.rights(p, action, data)?;
+        if config.thresholds.is_some() || config.backup.is_some() {
+            // These nested operations are hub-wide in the base registry.
+            let nodes = s.fleet.nodes(&s.node).await?;
+            ensure!(
+                nodes
+                    .as_array()
+                    .is_some_and(|v| v.iter().all(|x| p.permits(field(x, "id"), ""))),
+                "Нужен доступ ко всем серверам для общих расписаний и оповещений"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Row {
+    key: String,
+    label: String,
+    before: String,
+    desired: String,
+    state: &'static str,
+    reason: String,
+    link: &'static str,
+    impact: bool,
+    #[serde(skip)]
+    request: Value,
+}
+impl Row {
+    fn new(key: &str, label: &str, before: &str, desired: &str) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            before: before.into(),
+            desired: desired.into(),
+            state: if before == desired {
+                "matched"
+            } else {
+                "change"
+            },
+            reason: String::new(),
+            link: "",
+            impact: false,
+            request: Value::Null,
+        }
+    }
+    fn manual(mut self, link: &'static str, message: &str) -> Self {
+        self.state = "manual";
+        self.link = link;
+        self.reason = message.into();
+        self
+    }
+}
+async fn package(s: &Web, node: &str, name: &str, created: i64) -> Result<Row> {
+    let p = command(
+        s,
+        node,
+        "package-install-plan",
+        json!({"component":name,"start":created,"end":created+1800}),
+    )
+    .await?;
+    let list = p["changes"]
+        .as_array()
+        .context("Установка на этой ОС недоступна")?;
+    let mut row = Row::new(
+        &format!("package:{name}"),
+        name,
+        "Отсутствует",
+        "Установлен",
+    );
+    if let Some(reason) = p["blocked"]
+        .as_array()
+        .and_then(|v| v.first())
+        .and_then(Value::as_str)
+    {
+        return Ok(row.manual("system", reason));
+    }
+    if list.is_empty() {
+        row.state = "matched";
+        row.before.clone_from(&row.desired);
+    } else {
+        row.desired = list
+            .iter()
+            .map(|x| format!("{} {}", field(x, "id"), field(x, "version")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        row.impact = p["possible_reboot"] == true;
+        row.reason = format!(
+            "Установка может затронуть службы. Будет изменено пакетов · {}",
+            list.len()
+        );
+        row.request = json!({"component":name,"transaction":p["transaction"],"plan":p["plan"],"start":p["start"],"end":p["end"],"confirm":true});
+    }
+    Ok(row)
+}
+
+fn schedule_matches(row: &Value, id: &str, server: &str) -> bool {
+    row["action"] == "backup" && row["instance"] == id && row["targets"] == json!([server])
+}
+
+async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
+    let mut row = Row::new(
+        "backup",
+        "Расписание копий",
+        "Не настроено",
+        &format!(
+            "{} · {} · {}",
+            goal.cron,
+            goal.zone,
+            if goal.verify {
+                "с проверкой"
+            } else {
+                "без проверки"
+            }
+        ),
+    );
+    if !instance(id) {
+        return Ok(row.manual(
+            "project",
+            "Выберите инстанс Compose на этом сервере. Профиль не содержит чужих инстансов",
+        ));
+    }
+    let projects = command(s, node, "projects", json!({})).await?;
+    ensure!(
+        projects.as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|p| p["id"] == id && p["method"] == "compose")),
+        "Выберите инстанс Compose на целевом сервере"
+    );
+    let status = command(s, node, "backup-status", json!({})).await?;
+    if status["installed"] != true || !status["settings"].is_object() {
+        return Ok(row.manual(
+            "backups",
+            "Сначала настройте хранилище и пароль для этого сервера",
+        ));
+    }
+    let current = s
+        .node
+        .db
+        .list::<Value>("job:")
+        .await?
+        .into_iter()
+        .find(|job| schedule_matches(job, id, node));
+    if let Some(job) = current {
+        if job["cron"] == goal.cron
+            && job["zone"] == goal.zone
+            && job["paused"] == false
+            && job["verify"] == goal.verify
+        {
+            row.state = "matched";
+            row.before.clone_from(&row.desired);
+        } else {
+            row.before = format!("{} · {}", field(&job, "cron"), field(&job, "zone"));
+            return Ok(row.manual("jobs","Существующее задание отличается. Чтобы не перезаписать местные настройки, измените его отдельно"));
+        }
+    } else {
+        row.impact = true;
+        row.reason = "При создании копии приложение ненадолго останавливается.".into();
+        row.request = json!({"job":{"title":format!("Резервная копия · {id}"),"targets":[node],"action":"backup","instance":id,"verify":goal.verify,
+            "cron":goal.cron,"zone":goal.zone,"paused":false,"notify":true}});
+    }
+    Ok(row)
+}
+
+async fn compare(
+    s: &Web,
+    node: &str,
+    id: &str,
+    settings: &Settings,
+    key: &str,
+    created: i64,
+) -> Result<Row> {
+    if let Some(name) = key.strip_prefix("package:") {
+        return package(s, node, name, created).await;
+    }
+    let row = match key {
+        "metrics" => {
+            let current = command(s, node, "storage", json!({})).await?;
+            let minutes = settings.minutes.context("Не задана частота записи")?;
+            let mut r = Row::new(
+                key,
+                "Запись истории",
+                &format!("{} мин", current["minutes"].as_u64().context("Нет данных")?),
+                &format!("{minutes} мин"),
+            );
+            r.request = json!({"minutes":minutes});
+            r
+        }
+        "retention" => {
+            let mut current =
+                command(s, node, "cleanup-policy", json!({})).await?["policy"].clone();
+            let days = settings.retention.context("Не указан срок хранения")?;
+            let periods = current["days"].as_array().context("Нет правил хранения")?;
+            let desired = format!("{days} дн.");
+            let before = if periods.iter().all(|d| *d == days) {
+                desired.clone()
+            } else {
+                ["Журналы", "образы", "временные файлы", "релизы"]
+                    .into_iter()
+                    .zip(periods)
+                    .map(|(name, v)| format!("{name} · {v} дн."))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut r = Row::new(key, "Сроки хранения", &before, &desired);
+            if current["mode"] == "auto" && r.state == "change" {
+                return Ok(r.manual(
+                    "cleanup",
+                    "На узле включено удаление по расписанию. Проверьте сроки отдельно",
+                ));
+            }
+            current["days"] = json!([days, days, days, days]);
+            r.request = json!({"policy":current});
+            r
+        }
+        "alerts" => {
+            let mut current = s
+                .notify
+                .call(&s.node, "channels", json!({"node":node}))
+                .await?["rules"]
+                .clone();
+            let desired = settings.thresholds.context("Не заданы пороги")?;
+            let thresholds = |items: &Value| {
+                format!(
+                    "CPU {}% · Память {}% · Диск {}%",
+                    items[0], items[1], items[2]
+                )
+            };
+            let mut r = Row::new(
+                key,
+                "Пороги оповещений",
+                &thresholds(&current["thresholds"]),
+                &thresholds(&json!(desired)),
+            );
+            current["thresholds"] = json!(desired);
+            r.request = json!({"node":node,"rules":current});
+            r
+        }
+        "ssh" => {
+            let status = command(s, node, "ssh-users", json!({})).await?;
+            if status["managed"] == true {
+                Row::new(key, "Временный доступ SSH", "Готов", "Готов")
+            } else {
+                let reason = field(&status, "reason");
+                let help = "Проверьте отдельный вход в «Пользователи и SSH». Ключи через профиль не выдаются.";
+                Row::new(key, "Временный доступ SSH", "Не настроен", "Готов")
+                    .manual("ssh-users", &format!("{reason} {help}"))
+            }
+        }
+        "proxy" => {
+            let status = command(s, node, "proxy", json!({})).await?;
+            let r = Row::new(
+                key,
+                "Прокси",
+                text(&status, "engine")?,
+                settings.proxy.as_deref().context("Не выбран прокси")?,
+            );
+            if r.state == "change" || status["pending"].is_object() {
+                r.manual("proxy","Перейдите в настройки сети и подтвердите соединение. Профиль не меняет прокси автоматически")
+            } else {
+                r
+            }
+        }
+        "backup" => {
+            backup(
+                s,
+                node,
+                id,
+                settings.backup.as_ref().context("Не выбрано расписание")?,
+            )
+            .await?
+        }
+        _ => bail!("Недоступный параметр профиля"),
+    };
+    Ok(row)
+}
+fn exception_key(profile: Uuid, node: &str) -> String {
+    format!("exceptions:{profile}:{node}")
+}
+
+struct Review {
+    profile: Profile,
+    server: String,
+    created: i64,
+    exceptions: Vec<String>,
+    rows: Vec<Row>,
+    plan: String,
+    bindings: Vec<String>,
+}
+impl Review {
+    fn public(&self) -> Value {
+        json!({"profile":self.profile,"name":self.server,"created":self.created,"exceptions":self.exceptions,
+            "rows":self.rows,"plan":self.plan,"instances":self.bindings})
+    }
+    fn selected(&self, data: &Value) -> Result<Vec<&Row>> {
+        ensure!(
+            data["plan"] == self.plan,
+            "Профиль, исключения или состояние сервера изменились. Сравните заново"
+        );
+        let choices: Vec<String> =
+            serde_json::from_value(data["only"].clone()).context("Выберите параметры")?;
+        ensure!(
+            !choices.is_empty() && unique(&choices, 24),
+            "Выберите разные параметры"
+        );
+        let rows: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|r| r.state == "change" && choices.contains(&r.key))
+            .collect();
+        ensure!(
+            choices.len() == rows.len(),
+            "Можно применить только доступные изменения"
+        );
+        ensure!(
+            data["confirm"] == true && (!rows.iter().any(|r| r.impact) || data["impact"] == true),
+            "Подтвердите изменения и возможный простой"
+        );
+        Ok(rows)
+    }
+}
+async fn review(s: &Web, data: &Value, profile: Profile) -> Result<Review> {
+    let node = text(data, "node")?;
+    let host = target(s, node).await?;
+    ensure!(
+        host["control"] == true && host["online"] == true,
+        "Нужен подключённый сервер с правом управления"
+    );
+    let id = field(data, "instance");
+    ensure!(
+        id.is_empty() || profile.settings.backup.is_some() && instance(id),
+        "Выберите инстанс на целевом сервере"
+    );
+    let created = data["created"].as_i64().unwrap_or_else(now);
+    ensure!(
+        (now() - 900..=now()).contains(&created),
+        "Сравнение устарело. Откройте его заново"
+    );
+    let exceptions: Vec<String> = s
+        .node
+        .db
+        .load(&exception_key(profile.id, node))
+        .await?
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for key in profile.settings.keys() {
+        let mut row = match compare(s, node, id, &profile.settings, &key, created).await {
+            Ok(row) => row,
+            Err(e) => {
+                let (name, link) = match key.as_str() {
+                    "ssh" => ("Временный доступ SSH", "ssh-users"),
+                    "proxy" => ("Прокси", "proxy"),
+                    "backup" => ("Расписание копий", "backups"),
+                    "alerts" => ("Пороги оповещений", "alerts"),
+                    "retention" => ("Сроки хранения", "cleanup"),
+                    "metrics" => ("Запись истории", "metric-settings"),
+                    _ => (key.trim_start_matches("package:"), "system"),
+                };
+                Row::new(&key, name, "Нет данных", "Проверить").manual(link, &short(&e))
+            }
+        };
+        if exceptions.contains(&key) {
+            row.state = "excluded";
+            row.reason = "Сохранено локальное исключение".into();
+        }
+        rows.push(row);
+    }
+    let bindings = if profile.settings.backup.is_some() {
+        command(s, node, "projects", json!({}))
+            .await
+            .unwrap_or_default()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["method"] == "compose")
+            .map(|p| field(p, "id").to_owned())
+            .collect()
+    } else {
+        vec![]
+    };
+    let plan = digest(serde_json::to_vec(&(
+        node,
+        id,
+        created,
+        &profile,
+        &exceptions,
+        &rows,
+        rows.iter().map(|r| &r.request).collect::<Vec<_>>(),
+    ))?);
+    Ok(Review {
+        profile,
+        server: host_name(&host),
+        created,
+        rows,
+        exceptions,
+        plan,
+        bindings,
+    })
+}
+
+async fn apply_one(s: &Web, source: &Origin, data: &Value, plan: &Review, row: &Row) -> Result<()> {
+    let node = text(data, "node")?;
+    let id = field(data, "instance");
+    let host = target(s, node).await?;
+    ensure!(
+        host["control"] == true && host["online"] == true,
+        "Сервер недоступен"
+    );
+    let settings = &plan.profile.settings;
+    let actual = compare(s, node, id, settings, &row.key, plan.created).await?;
+    if actual.state == "matched" {
+        return Ok(());
+    }
+    ensure!(
+        actual.state == "change" && actual.request == row.request,
+        "Значения изменились. Обновите сравнение"
+    );
+    if let Some(policy) = source.policy(s).await? {
+        check(Some(&policy), "panel", "profile-apply", node, data)?;
+        settings.rights(&policy, "profile-apply", data)?;
+    }
+    let mut request = row.request.clone();
+    match row.key.as_str() {
+        "metrics" => {
+            command(s, node, "save-storage", request).await?;
+        }
+        "retention" => {
+            command(s, node, "save-cleanup", request).await?;
+        }
+        "alerts" => {
+            s.notify.call(&s.node, "rules-set", request).await?;
+        }
+        "backup" => {
+            jobs::manage(s, "job-save", request).await?;
+        }
+        key if key.starts_with("package:") => {
+            request["impact"] = json!(data["impact"] == true);
+            let result = command(s, node, "package-install", request).await?;
+            ensure!(
+                result["unchanged"] == true || result["applied"] == true,
+                "Пакетный менеджер не подтвердил установку"
+            );
+        }
+        _ => bail!("Параметр доступен только для сравнения"),
+    }
+    let saved = compare(s, node, id, settings, &row.key, plan.created).await?;
+    ensure!(
+        saved.state == "matched",
+        "Проверка результата не пройдена. Обновите сравнение"
+    );
+    Ok(())
+}
+
+pub(super) async fn describe(
+    s: &Web,
+    action: &str,
+    data: &Value,
+    details: &mut Value,
+) -> Result<()> {
+    if action == "profile-save" {
+        let settings: Settings = serde_json::from_value(data["settings"].clone())?;
+        settings.validate()?;
+        details["Профиль"] = json!(settings.name);
+    } else if matches!(
+        action,
+        "profile-apply" | "profile-exceptions" | "profile-delete"
+    ) {
+        let profile = load(s, uuid(data)?).await?;
+        details["Профиль"] = json!(profile.settings.name);
+        if action == "profile-apply" {
+            let report = review(s, data, profile).await?;
+            let rows = report.selected(data)?;
+            details["Изменения"] = json!(
+                rows.iter()
+                    .map(|r| format!("{} · {} → {}", r.label, r.before, r.desired))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        } else if action == "profile-exceptions" {
+            let keys: Vec<String> = serde_json::from_value(data["exceptions"].clone())?;
+            ensure!(
+                keys.iter().all(|k| profile.settings.keys().contains(k)),
+                "Проверьте исключения"
+            );
+            details["Сохранить на узле"] = json!(keys.join(", "));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> Result<Value> {
+    let db = &s.node.db;
+    if action == "profile-list" {
+        return Ok(
+            json!({"profiles":db.list::<Profile>("profile:").await?,"components":crate::packages::COMPONENTS}),
+        );
+    }
+    let _hold = s.maintenance.profiles.lock().await;
+    if action == "profile-save" {
+        let settings: Settings = serde_json::from_value(data["settings"].clone()).context(
+            "Проверьте поля профиля. Секреты и настройки конкретного сервера недопустимы",
+        )?;
+        settings.validate()?;
+        let mut all = db.list::<Profile>("profile:").await?;
+        let id = if field(&data, "id").is_empty() {
+            ensure!(all.len() < 64, "Можно сохранить до 64 профилей");
+            Uuid::new_v4()
+        } else {
+            let id = uuid(&data)?;
+            let previous = all.iter().find(|p| p.id == id).context("Профиль удалён")?;
+            ensure!(
+                data["revision"] == json!(previous.revision),
+                "Профиль изменился"
+            );
+            all.retain(|p| p.id != id);
+            id
+        };
+        ensure!(
+            !all.iter().any(|p| p
+                .settings
+                .name
+                .trim()
+                .eq_ignore_ascii_case(settings.name.trim())),
+            "Профиль с таким названием уже есть"
+        );
+        let profile = Profile {
+            id,
+            settings,
+            revision: Uuid::new_v4(),
+        };
+        db.save(&format!("profile:{id}"), &profile).await?;
+        db.audit(
+            "schedule",
+            format!("Сохранён профиль · {}", profile.settings.name),
+        )
+        .await?;
+        return Ok(json!(profile));
+    }
+    let id = uuid(&data)?;
+    let profile = load(s, id).await?;
+    if action == "profile-delete" {
+        ensure!(
+            data["confirm"] == true && data["revision"] == json!(profile.revision),
+            "Подтвердите удаление актуального профиля"
+        );
+        db.run(move |c| {
+            c.execute(
+                "DELETE FROM kv WHERE k=? OR k LIKE ?",
+                [format!("profile:{id}"), format!("exceptions:{id}:%")],
+            )?;
+            Ok(())
+        })
+        .await?;
+        db.audit(
+            "schedule",
+            format!("Профиль удалён · {}", profile.settings.name),
+        )
+        .await?;
+        return Ok(json!({"ok":true}));
+    }
+    let node = text(&data, "node")?;
+    let report = review(s, &data, profile).await?;
+    match action {
+        "profile-review" => Ok(report.public()),
+        "profile-exceptions" => {
+            let exceptions: Vec<String> = serde_json::from_value(data["exceptions"].clone())?;
+            ensure!(
+                data["plan"] == report.plan
+                    && unique(&exceptions, 24)
+                    && exceptions
+                        .iter()
+                        .all(|k| report.rows.iter().any(|r| r.key == *k)),
+                "Проверьте список исключений и актуальность сравнения"
+            );
+            db.save(&exception_key(id, node), &exceptions).await?;
+            db.record(
+                "schedule",
+                Some((node, "owner", "done")),
+                format!(
+                    "Локальные исключения · {} · {}",
+                    report.profile.settings.name,
+                    exceptions.join(", ")
+                ),
+            )
+            .await?;
+            Ok(json!({"ok":true,"exceptions":exceptions}))
+        }
+        "profile-apply" => {
+            let selected = report.selected(&data)?;
+            let mut applied = vec![];
+            for row in selected {
+                let result = apply_one(s, &source, &data, &report, row).await;
+                let label = format!("Профиль {} · {}", report.profile.settings.name, row.label);
+                match result {
+                    Ok(()) => {
+                        applied.push(row.key.clone());
+                        db.record(
+                            "schedule",
+                            Some((node, "owner", "done")),
+                            format!("{label} · проверено"),
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        db.record(
+                            "schedule",
+                            Some((node, "owner", "failed")),
+                            format!("{label} · {}", short(&e)),
+                        )
+                        .await?;
+                        bail!(
+                            "{label} · {}. Уже проверено · {}. Сравните состояние заново",
+                            short(&e),
+                            applied.len()
+                        )
+                    }
+                }
+            }
+            Ok(json!({"ok":true,"applied":applied.len(),"verified":applied}))
+        }
+        _ => bail!("Неизвестное действие профиля"),
+    }
+}

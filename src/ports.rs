@@ -14,6 +14,22 @@ use std::{collections::BTreeSet, fs, net::IpAddr, path::Path};
 pub(crate) use ufw::rollback_rules;
 use ufw::{Change, Firewall, Plan, Rule, contains, ranges};
 
+/// Include both kernel-only Docker publications and local resolvers. Never
+/// expose process arguments or unrelated sockets in the DNS address picker.
+pub(crate) async fn dns_listeners(root: &Path) -> Vec<(std::net::Ipv4Addr, String, String)> {
+    inventory::inspect(root, Path::new("/"))
+        .await
+        .listeners
+        .into_iter()
+        .filter_map(|listener| {
+            let IpAddr::V4(address) = listener.ip()? else {
+                return None;
+            };
+            (listener.port == 53).then(|| (address, listener.protocol.clone(), listener.label()))
+        })
+        .collect()
+}
+
 pub(crate) async fn for_unit(name: &str) -> Result<Value> {
     let mut list = BTreeSet::new();
     for (family, flag) in ["-4", "-6"].into_iter().enumerate() {
@@ -314,6 +330,15 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
         }
         let mut result = view(&fw, &info, &dir)?;
         result["pending"] = netchange::pending(root)?;
+        result["dns"] = json!(
+            crate::runtime::reservations(root)?
+                .into_iter()
+                .filter_map(|r| {
+                    r.dns
+                        .map(|dns| json!({"id":r.owner,"running":r.running,"dns":dns}))
+                })
+                .collect::<Vec<_>>()
+        );
         result["time"] = json!(crate::now());
         return Ok(result);
     }

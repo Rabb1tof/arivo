@@ -106,7 +106,7 @@ export function setProfile(f, info, keep = false) {
       k,
     ),
   );
-  const unsaved = (key) => !f.savedVars.includes(key);
+  const unsaved = (key) => !f.savedVars.includes(key) && !f.personalKeys?.has(key);
   const keys = [...new Set([...required, ...common])].filter(unsaved);
   const rest = inputs.filter((k) => unsaved(k) && !keys.includes(k));
   const fields = $('#compose-vars');

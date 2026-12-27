@@ -690,7 +690,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         model["networks"][&name] = json!({})
     }
     if !cfg.template.is_empty() {
-        crate::templates::configure(&mut model, cfg);
+        crate::templates::configure(&mut model, cfg)?;
     }
     Ok(Plan {
         selected,

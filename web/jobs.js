@@ -23,8 +23,12 @@ import {
 } from './components.js';
 import { state, panel, refresh, go } from './client.js';
 import { nodeName } from './targets.js';
+import { hasWorkflows } from './profiles.js';
+import { rulesView, attachRules } from './triggers.js';
+import { care, planButton } from './care.js';
 
 const labels = {
+  maintenance: 'План обслуживания',
   availability: 'Доступность приложения',
   backup: 'Резервная копия',
   catalog: 'Проверить каталог шаблонов',
@@ -78,7 +82,11 @@ function lines(list) {
   </div>`;
 }
 export async function jobs(signal) {
-  const data = await panel('jobs', {}, signal);
+  if (hasWorkflows() && state.id === 'care') return care(signal);
+  const [data, rules] = await Promise.all([
+    panel('jobs', {}, signal),
+    hasWorkflows() ? panel('trigger-list', { node: state.node }, signal) : null,
+  ]);
   if (!signal.aborted) current = data;
   const rows = [...data.jobs, ...data.builtin];
   let tick;
@@ -97,9 +105,10 @@ export async function jobs(signal) {
           ${rows.length ? lines(rows) : empty('Расписаний пока нет.')}
         </div>`,
         html`<div class="actions">
-          ${state.accessVersion >= 3 ? button('go', 'Расписание копий', { id: 'backups' }) : ''}${primary('job-open', 'Добавить задание', 'plus', 'updates')}
+          ${state.accessVersion >= 3 ? button('go', 'Расписание копий', { id: 'backups' }) : ''}${rules ? planButton() : ''}${primary('job-open', 'Добавить задание', 'plus', 'updates')}
         </div>`,
       )}
+      ${rules ? rulesView(rules.items) : ''}
       ${card(
         'Последние события',
         data.events.length
@@ -116,6 +125,7 @@ export async function jobs(signal) {
       )}
     </div>`,
     mount() {
+      if (rules) attachRules(rules.items);
       if (data.jobs.some((j) => j.running))
         tick = setTimeout(() => {
           if (!$('#modal').open) refresh();
@@ -175,6 +185,7 @@ on('job-detail', (id) => {
 on('job-origin', (id) => {
   const j = current.builtin.find((j) => j.id === id);
   close();
+  if (j.builtin === 'maintenance') return go('jobs', 'care');
   if (j.targets[0] === state.node) go(j.builtin);
   else
     window.dispatchEvent(
@@ -272,12 +283,13 @@ function editJob(action, job, instance = job?.instance || '') {
     form(
       'scheduled-job',
       html`
+        ${hasWorkflows() && !job && !backup ? html`<div class="spread wrap"><b>Запуск по расписанию</b>${button('trigger-new', 'По событию')}</div>` : ''}
         ${select(
           'job_action',
           'Действие',
           Object.entries(labels).filter(
             ([id]) =>
-              !['panel', 'availability'].includes(id) &&
+              !['panel', 'availability', 'maintenance'].includes(id) &&
               (backup ? id === 'backup' : id !== 'backup'),
           ),
           action,

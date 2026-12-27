@@ -71,6 +71,37 @@ class Delegation(unittest.TestCase):
         self.owner.send("panel/release-track",{"track":"file:///other"},400)
         self.owner.node("system-update",dict(action="apply",version="5.6.7-rc.1",request_id=str(uuid.uuid4())),400)
 
+    def test_dns_settings_require_a_complete_grant_for_each_row_in_either_order(self):
+        dns=dict(interface="lan0",address="10.12.0.1",clients=["10.12.0.2/32"],confirm=True)
+        with sqlite3.connect(self.db) as conn:
+            for name in ("alpha","beta"):
+                cfg=dict(project=name,instance="prod",method="compose",template="adguard-home",
+                         source="templates/adguard-home/compose.yaml",dns=dns)
+                runtime=dict(release="a"*32,targets=[],running=False,changed=1,revision="")
+                conn.execute("INSERT INTO kv(k,v) VALUES(?,?)",
+                             ("instance:"+name+":prod",json.dumps(dict(config=cfg,runtime=runtime))))
+        self.assertEqual(len([r for r in self.owner.node("projects") if r.get("dns")]),2)
+        limited=policy(zones=["applications"])
+        combined=policy(zones=["applications","network"],rules=[
+            dict(node="local",operation="node.projects",resource="beta:prod",mode="deny")])
+        for i,(direct,other) in enumerate(((limited,combined),(combined,limited),
+                                           (limited,policy(zones=["network"])))):
+            name="reviewer"+str(i)
+            group=self.owner.send("panel/team",dict(action="group-create",name="group"+str(i),
+                                                    role="operator",policy=other))["group"]["id"]
+            invite=self.owner.send("panel/team",dict(action="invite",name=name,
+                role="operator",groups=[group],policy=direct))
+            guest=Panel(self.owner.base)
+            guest.token=guest.send("auth/join",dict(name=name,code=invite["code"],
+                password=uuid.uuid4().hex))["token"]
+            rows={r["id"]:r for r in guest.node("projects")}
+            self.assertEqual(set(rows),{"alpha:prod","beta:prod"})
+            self.assertNotIn("dns",rows["beta:prod"])
+            if i==2:
+                self.assertNotIn("dns",rows["alpha:prod"])
+            else:
+                self.assertEqual(rows["alpha:prod"]["dns"],dns)
+
     def test_scoped_login_invite_revoke_and_server_side_filters(self):
         for project in ("shop","other"):
             for instance in ("dev","prod"):
@@ -115,7 +146,11 @@ class Delegation(unittest.TestCase):
         guest.send("auth/logout",{"all":True})
         self.owner.node("overview")
         guest.token=guest.send("auth/member-login",login)["token"]
-        self.owner.send("panel/team",{"action":"revoke","id":invited["member"]["id"]})
+        revoke=dict(action="revoke",id=invited["member"]["id"])
+        self.owner.send("panel/team",revoke,400)
+        preview=self.owner.send("panel/team",revoke | {"preview":True})
+        self.assertEqual(preview["sessions"],1)
+        self.owner.send("panel/team",revoke | dict(plan=preview["plan"],confirm=True))
         guest.node("projects",expected=401)
         guest.send("auth/login",login,400)
         self.owner.send("panel/team",{"action":"revoke","id":"owner"},400)
@@ -162,7 +197,7 @@ class Delegation(unittest.TestCase):
     def test_application_installer_cannot_change_os_or_approve_its_own_queue(self):
         _,apps=self.issue(policy(zones=["applications"],rights=["read","install"],mode="allow",full_spec=True))
         spec=machine(self.owner,apps,"openapi.json")["paths"]
-        for op in ["package-list","package-install-plan","package-upgrade-plan","package-install",
+        for op in ["package-list","package-requirements","package-install-plan","package-upgrade-plan","package-install",
                    "package-upgrade","package-cancel","package-refresh","server-reboot","system-boot"]:
             self.assertIn("/nodes/{node}/"+op,spec)
             machine(self.owner,apps,"control/nodes/local/"+op,dict(component="restic"),403)
@@ -175,7 +210,17 @@ class Delegation(unittest.TestCase):
         caps=machine(self.owner,token,"control/capabilities")
         self.assertEqual(caps["packages"],["restic"])
         self.assertFalse(machine(self.owner,token,"control/nodes/local/package-list",{})["available"])
-        for component in ["tree","unzip","--force","https://example.test/untrusted"]:
+        check=dict(method="compose",git=True,ssh=True)
+        self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",check)["reason"])
+        self.owner.node("package-requirements",dict(method="shell"),400)
+        self.owner.node("package-requirements",dict(method="systemd",runtime="shell"),400)
+        self.owner.node("package-requirements",dict(method="docker",runtime="node"),400)
+        for runtime in ["python","python-venv","node","dotnet"]:
+            self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",dict(method="systemd",runtime=runtime))["reason"])
+        self.owner.node("package-requirements",dict(method="systemd",git="yes"),400)
+        self.owner.node("package-requirements",dict(method="systemd",command="unexpected"),400)
+        self.owner.node("package-requirements",dict(method="systemd",git=False,ssh=True),400)
+        for component in ["tree","unzip","--force","smartmontools","openssh-client","https://example.test/untrusted"]:
             machine(self.owner,token,"control/nodes/local/package-install-plan",dict(component=component),403)
         req=dict(request_id=str(uuid.uuid4()),component="restic",confirm=True)
         proposal=machine(self.owner,token,"control/nodes/local/package-install",req,202)
@@ -187,7 +232,8 @@ class Delegation(unittest.TestCase):
         def call(key,name,arguments):
             body=dict(jsonrpc="2.0",id=5,method="tools/call",params=dict(name=name,arguments=arguments))
             return machine(self.owner,key,"mcp",body)["result"]
-        for op,args in [("node_package_list",{"node":"local"}),("node_system_boot",{"node":"local"}),("panel_app_update_status",{})]:
+        for op,args in [("node_package_list",{"node":"local"}),("node_package_requirements",dict(node="local",**check)),
+                        ("node_system_boot",{"node":"local"}),("panel_app_update_status",{})]:
             self.assertTrue(call(apps,op,args)["isError"])
             self.assertFalse(call(token,op,args)["isError"])
         self.owner.send("panel/app-update-plan",{"targets":[]},400)
@@ -321,4 +367,5 @@ class Delegation(unittest.TestCase):
 
 
 if __name__=="__main__":
+    from identity_scenarios import Identities
     unittest.main(verbosity=2)

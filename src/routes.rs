@@ -257,6 +257,7 @@ pub fn check_addresses(root: &Path, config: &crate::deploy::Config) -> Result<()
         crate::runtime::reservations(root)?
     };
     check_container_ports(&reservations, config)?;
+    crate::network_templates::check_binding(config, &reservations)?;
     if crate::gateway::engine(root)? == crate::gateway::Engine::None {
         ensure!(
             config.domains.is_empty() && (config.publish == 0 || config.direct_public),

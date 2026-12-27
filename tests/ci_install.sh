@@ -78,12 +78,18 @@ if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     python3 -u tests/lab_clients.py
     python3 -u tests/lab_maintenance.py
     python3 -u tests/lab_systemd.py
+    python3 -u tests/lab_os_access.py
+    python3 -u tests/lab_linux_accounts.py
+    python3 -u tests/lab_migration.py
 fi
 if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${ARIVO_CONTAINER_TEST:-}" == yes ]]; then
     python3 -u tests/lab_backup.py
 fi
 python3 -u tests/lab_control.py
 python3 -u tests/lab_domains.py
+if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    python3 -u tests/lab_network_templates.py
+fi
 python3 -u tests/lab_remove_instance.py
 python3 -u tests/lab_access.py
 python3 -u tests/lab_git.py

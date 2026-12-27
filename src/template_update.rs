@@ -54,7 +54,7 @@ fn major(tag: &str) -> Option<u64> {
         .parse()
         .ok()
 }
-fn repository(image: &str) -> &str {
+pub(crate) fn repository(image: &str) -> &str {
     let base = image.split('@').next().unwrap_or("");
     base.rsplit_once(':')
         .filter(|(_, tag)| !tag.contains('/'))
@@ -165,7 +165,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     comparison.template.clear();
     comparison.recipe = None;
     let mut before = crate::compose::plan(source, &comparison, "review")?.model;
-    templates::configure(&mut before, old);
+    templates::configure(&mut before, old)?;
     let mut fields = Vec::new();
     let mut generated = Vec::new();
     let mut retired = Vec::new();
@@ -248,7 +248,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     raw.recipe = None;
     let mut after = crate::compose::plan(&bytes, &raw, "review")?.model;
     if cfg.ports.len() == meta.ports.len() || cfg.template == "3x-ui" {
-        templates::configure(&mut after, &cfg);
+        templates::configure(&mut after, &cfg)?;
     }
     let before_volumes = names(&before["volumes"]);
     let after_volumes = names(&after["volumes"]);
@@ -258,7 +258,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     }
     let report = json!({"id":old.id(),"template":old.template,"current":old.version,"next":meta.version,
         "installed":old.template_hash,"revision":req.revision,"legacy":legacy,
-        "domains":cfg.domains,"port":cfg.port,"bind":cfg.bind,"publish":cfg.publish,"ports":cfg.ports,"defaults":meta.ports,
+        "domains":cfg.domains,"port":cfg.port,"bind":cfg.bind,"publish":cfg.publish,"ports":cfg.ports,"defaults":meta.ports,"dns":cfg.dns,
         "retained":old.env.keys().collect::<Vec<_>>(),"added":fields,"generated":generated,"retired":retired,
         "volumes_before":before_volumes,"volumes_after":after_volumes,"disk":meta.disk,"arch":std::env::consts::ARCH});
     Ok(Proposed {
@@ -270,14 +270,41 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     })
 }
 #[derive(Clone, Serialize)]
-struct Pin {
-    service: String,
-    reference: String,
-    manifest: String,
-    config: String,
+pub(crate) struct Pin {
+    pub(crate) service: String,
+    pub(crate) reference: String,
+    pub(crate) manifest: String,
+    pub(crate) config: String,
 }
 impl Pin {
-    async fn resolve(auth: &Auth, service: &str, reference: &str) -> Result<Self> {
+    // Docker can expose either immutable ID for the reviewed platform.
+    // Preserve the actual local ID for both comparisons and execution.
+    pub(crate) fn target<'a>(&'a self, current: &'a str) -> &'a str {
+        if !self.manifest.is_empty() && current == self.manifest {
+            current
+        } else {
+            &self.config
+        }
+    }
+
+    fn checked_id(&self, image: &Value) -> Result<String> {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let id = field(image, "Id");
+        ensure!(
+            versions::image_id(id)
+                && id == self.target(id)
+                && image["Architecture"] == arch
+                && image["Os"] == "linux",
+            "Проверьте версию и платформу образа заново"
+        );
+        Ok(id.to_owned())
+    }
+
+    pub(crate) async fn resolve(auth: &Auth, service: &str, reference: &str) -> Result<Self> {
         ensure!(crate::deploy::image(reference), "Проверьте имя образа");
         let raw = auth
             .run(&["manifest", "inspect", "--verbose", "--", reference], 25)
@@ -302,10 +329,10 @@ impl Pin {
             config: config.into(),
         })
     }
-    async fn fetch(&self, auth: &Auth) -> Result<String> {
+    pub(crate) async fn fetch(&self, auth: &Auth) -> Result<String> {
         if self.manifest.is_empty() {
             let image = versions::inspect("image", &self.config).await?;
-            ensure!(image["Id"] == self.config, "Локальный образ изменился");
+            self.checked_id(&image)
         } else {
             let pinned = format!("{}@{}", repository(&self.reference), self.manifest);
             auth.pull(&pinned, 420).await.map_err(|error| {
@@ -315,17 +342,8 @@ impl Pin {
                 )
             })?;
             let got = versions::inspect("image", &pinned).await?;
-            let arch = match std::env::consts::ARCH {
-                "x86_64" => "amd64",
-                "aarch64" => "arm64",
-                other => other,
-            };
-            ensure!(
-                got["Id"] == self.config && got["Architecture"] == arch && got["Os"] == "linux",
-                "Проверьте версию и платформу образа заново"
-            );
+            self.checked_id(&got)
         }
-        Ok(self.config.clone())
     }
 }
 
@@ -403,9 +421,9 @@ async fn services(
                 }
             };
             if let Some(pin) = pin {
-                row["next_digest"] = json!(pin.config);
+                row["next_digest"] = json!(pin.target(old));
                 row["manifest"] = json!(pin.manifest);
-                if old != pin.config {
+                if old != pin.target(old) {
                     if image == prior {
                         row["change"] = json!("digest");
                     }
@@ -527,6 +545,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
             match crate::backups::require_verified(root, &item, req.approval.is_some()).await {
                 Ok(id) => id,
                 Err(e) => {
+                    changes.report["backup_only_block"] = json!(changes.reasons.is_empty());
                     changes.report["needs_backup"] = json!(true);
                     changes.reasons.push(format!(
                         "Потребуется проверенная копия текущего инстанса за последние сутки. {e}"
@@ -544,6 +563,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         .unwrap_or_else(|| crate::now() + 900);
     changes.report["plan"] = json!(stamp(&item, &req, &pins, &backup, expires)?);
     changes.report["basis"] = json!(stamp(&item, &req, &pins, &backup, 0)?);
+    changes.report["care_basis"] = json!(stamp(&item, &req, &pins, "", 0)?);
     changes.report["release"] = json!(item.runtime.release);
     changes.report["expires"] = json!(expires);
     let Some(approval) = req.approval else {
@@ -571,6 +591,47 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checked_images_match_only_the_reviewed_manifest_or_configuration_on_this_platform()
+    -> Result<()> {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let id = |c: &str| format!("sha256:{}", c.repeat(64));
+        let mut pin = Pin {
+            service: "service".into(),
+            reference: "service:1".into(),
+            manifest: id("a"),
+            config: id("b"),
+        };
+        for candidate in [&pin.manifest, &pin.config] {
+            let mut image = json!({"Id":candidate,"Os":"linux","Architecture":arch});
+            assert_eq!(pin.target(candidate), candidate);
+            assert_eq!(&pin.checked_id(&image)?, candidate);
+            image["Os"] = json!("windows");
+            assert!(pin.checked_id(&image).is_err());
+            image["Os"] = json!("linux");
+            image["Architecture"] = json!("elsewhere");
+            assert!(pin.checked_id(&image).is_err());
+        }
+        assert_eq!(pin.target(&id("c")), pin.config);
+        assert!(
+            pin.checked_id(&json!({"Id":id("c"),"Os":"linux","Architecture":arch}))
+                .is_err()
+        );
+        pin.manifest.clear();
+        assert!(
+            pin.checked_id(&json!({"Id":id("a"),"Os":"linux","Architecture":arch}))
+                .is_err()
+        );
+        assert!(
+            pin.checked_id(&json!({"Id":"","Os":"linux","Architecture":arch}))
+                .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn distinguishes_tags_moved_digests_configuration_and_major_migrations() {
         let src = json!({"image":"postgres:17.2-alpine@sha256:a","environment":{"APP_KEY":"do-not-return"}});
@@ -697,6 +758,45 @@ mod review_tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+    #[test]
+    fn network_recipes_preserve_domain_acls_and_hidden_credentials_on_update() -> Result<()> {
+        for id in ["headscale", "adguard-home"] {
+            let (mut current, request, source) = example(id)?;
+            if id == "adguard-home" {
+                current.config.bind = 18902;
+                current.config.domains.clear();
+                current.config.dns = Some(serde_json::from_value(
+                    json!({"interface":"wg0","address":"10.70.0.1",
+                    "clients":["10.70.0.22/32"],"confirm":true}),
+                )?);
+            }
+            // Model a prior release with a different pinned image.
+            let mut older = String::from_utf8(source)?;
+            let pos = older.find("@sha256:").unwrap() + 8;
+            older.replace_range(pos..pos + 64, &"b".repeat(64));
+            current.config.template_hash = digest(older.as_bytes());
+            let next = candidate(&current, older.as_bytes(), &request)?;
+            assert!(next.reasons.is_empty(), "{:?}", next.reasons);
+            assert!(next.cfg.dns == current.config.dns);
+            assert_eq!(next.cfg.domains, current.config.domains);
+            assert_eq!(next.cfg.bind, current.config.bind);
+            assert_eq!(next.cfg.env, current.config.env);
+            assert!(!next.report.to_string().contains(&"a".repeat(32)));
+            if id == "adguard-home" {
+                assert!(
+                    field(&next.after["configs"]["acl"], "content")
+                        .contains("allow net 10.70.0.22/32")
+                );
+                assert_eq!(next.after["services"]["app"]["network_mode"], "service:dns");
+            } else {
+                assert!(
+                    field(&next.after["configs"]["headscale"], "content")
+                        .contains("https://info.example.org")
+                );
+            }
+        }
         Ok(())
     }
     #[test]

@@ -108,6 +108,8 @@ pub struct Config {
     pub recipe: Option<crate::recipes::Signed>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<crate::network_templates::Access>,
     #[serde(default)]
     pub build: String,
     #[serde(default)]
@@ -241,6 +243,14 @@ impl Config {
     fn edit_variables(&mut self, saved: BTreeMap<String, String>, data: &Value) -> Result<()> {
         let merge = data["merge_env"] == true;
         let replace = data["replace_env"] == true;
+        if self.template == "adguard-home" {
+            ensure!(
+                self.env
+                    .get("ADMIN_PASSWORD")
+                    .is_none_or(|v| Some(v) == saved.get("ADMIN_PASSWORD")),
+                "Первый пароль AdGuard Home уже записан в том. Измените учётную запись в сохранённой конфигурации сервиса"
+            );
+        }
         let remove: Vec<String> = match data.get("remove_env") {
             Some(keys) => serde_json::from_value(keys.clone())
                 .context("Проверьте список удаляемых переменных")?,
@@ -315,6 +325,10 @@ impl Config {
                 "Каталог указывается только для Git"
             );
         }
+        ensure!(
+            self.dns.is_none() || self.template == "adguard-home",
+            "Правила DNS разрешены только для AdGuard Home"
+        );
         ensure!(
             self.bind == 0 || (self.bind >= 1024 && self.port != 0),
             "Для привязки нужен локальный порт от 1024"
@@ -477,6 +491,9 @@ impl Config {
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Runtime {
+    /// Registry manifests selected explicitly without rewriting shared local tags.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub registry_manifests: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub outline_fingerprint: String,
     pub release: String,
@@ -714,7 +731,7 @@ impl Node {
             .await?
             .context("Инстанс не найден")
     }
-    async fn persist_deploy(&self, item: &Deployment) -> Result<()> {
+    pub(crate) async fn persist_deploy(&self, item: &Deployment) -> Result<()> {
         self.save_instance(item).await?;
         self.refresh_services().await?;
         Ok(())
@@ -859,7 +876,12 @@ impl Node {
         }
         let _slot = if matches!(
             op,
-            "detect" | "preview" | "source-files" | "project-version" | "template-plan"
+            "detect"
+                | "preview"
+                | "source-files"
+                | "project-version"
+                | "template-plan"
+                | "dependency-plan"
         ) {
             self.checks
                 .try_acquire()
@@ -1024,6 +1046,9 @@ impl Node {
                     })
                     .await
             }
+            "dependency-plan" | "dependency-apply" => {
+                crate::dependency_update::call(self, op, data).await
+            }
             "template-plan" | "template-apply" => {
                 let _guard = if op == "template-apply" {
                     Some(
@@ -1159,6 +1184,7 @@ impl Node {
                     config.automatic = false;
                 }
                 config.validate()?;
+                crate::code_profiles::check(&config, &data)?;
                 if op == "preview" {
                     check_conflicts(&config, &self.deployments().await?)?;
                     return self

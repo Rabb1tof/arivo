@@ -135,7 +135,7 @@ pub(super) async fn assert_stopped(volume: &str) -> Result<()> {
     Ok(())
 }
 
-async fn live(item: &Deployment, model: &Value) -> Result<BTreeMap<String, String>> {
+pub(super) async fn live(item: &Deployment, model: &Value) -> Result<BTreeMap<String, String>> {
     let key = item.config.runtime();
     let report=docker(&["ps","-a","--no-trunc","--filter",&format!("label=com.docker.compose.project={key}"),"--format",
         r#"{{.ID}} {{.State}} {{.Label "com.docker.compose.service"}} {{.Label "io.arivo.instance"}} {{.Label "io.arivo.release"}}"#]).await?;
@@ -183,7 +183,10 @@ async fn stop(ids: Vec<&str>) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn capture(root: &Path, item: &Deployment, folder: &Path) -> Result<Snapshot> {
+pub(super) fn frozen(
+    root: &Path,
+    item: &Deployment,
+) -> Result<(Vec<u8>, crate::compose::Plan, BTreeMap<String, String>)> {
     let cfg = &item.config;
     ensure!(
         cfg.method == Method::Compose,
@@ -205,7 +208,8 @@ pub(super) async fn capture(root: &Path, item: &Deployment, folder: &Path) -> Re
         release.len() == 32 && release.bytes().all(|b| b.is_ascii_hexdigit()),
         "Неверная версия инстанса"
     );
-    let model = crate::compose::plan(&source, cfg, &release[..12])?.model;
+    let plan = crate::compose::plan(&source, cfg, &release[..12])?;
+    let model = &plan.model;
     let mut actual: Value =
         serde_json::from_slice(&regular(&frozen, "compose.json", 1024 * 1024)?)?;
     for (name, svc) in actual["services"]
@@ -220,12 +224,22 @@ pub(super) async fn capture(root: &Path, item: &Deployment, folder: &Path) -> Re
     let images = regular(&frozen, "compose-images.json", 65536)?;
     let recorded: BTreeMap<String, String> = serde_json::from_slice(&images)?;
     ensure!(
-        actual == model
+        &actual == model
             && model["services"].as_object().is_some_and(
                 |s| s.len() == recorded.len() && s.keys().all(|k| recorded.contains_key(k))
             ),
         "Описание Compose или состав томов изменились"
     );
+    Ok((source, plan, recorded))
+}
+
+pub(super) async fn capture(root: &Path, item: &Deployment, folder: &Path) -> Result<Snapshot> {
+    let cfg = &item.config;
+    let frozen = runtime::control_dir(root, item);
+    let release = &item.runtime.release;
+    let (source, plan, recorded) = self::frozen(root, item)?;
+    let model = plan.model;
+    let images = serde_json::to_vec(&recorded)?;
     write_atomic(
         &folder.join("deployment.json"),
         serde_json::to_vec(item)?,

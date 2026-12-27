@@ -69,11 +69,20 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["config"] = json!({"type":"object","required":["project","instance","method"],"properties":{
                 "project":{"type":"string"},"instance":{"type":"string"},"method":{"enum":["compose","docker","systemd"]},
                 "source":{"type":"string","description":"Образ, относительный путь на VPS или имя файла из Git"},
+                "build":{"type":"string","description":"Команда сборки профиля systemd"},
+                "start":{"type":"string","description":"Команда запуска из профиля или собственная команда"},
                 "template":{"type":"string"},"port":{"type":"integer"},"publish":{"type":"integer"},
                 "repo":{"type":"string"},"branch":{"type":"string"},"service":{"type":"string"},
                 "domains":{"type":"array","items":{"type":"string"}},"env":{"type":"object","writeOnly":true},
                 "connections":{"type":"object","description":"Только идентификаторы разрешённых подключений"}},
                 "example":{"project":"demo","instance":"test","method":"docker","source":"nginx:alpine","port":80}});
+            fields["config"]["properties"]["bind"] = json!({"type":"integer","oneOf":[{"const":0},{"minimum":1024,"maximum":65535}],"description":"0 или локальный порт. Для панели AdGuard Home нужен локальный порт от 1024 без внешней публикации и доменов"});
+            fields["config"]["properties"]["dns"] = json!({"type":"object","description":"Только adguard-home. Привязка TCP и UDP 53 к частному IPv4 из dns-options. При установке владелец подтверждает доступ.",
+                "required":["interface","address","clients","confirm"],"additionalProperties":false,
+                "properties":{"interface":{"type":"string"},"address":{"type":"string","format":"ipv4"},
+                    "clients":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Частные IPv4 и подсети CIDR клиентов без пересечений"},
+                    "confirm":{"const":true}}});
+            fields["config"]["properties"]["template"] = json!({"type":"string","description":"headscale требует один домен HTTPS и порт 8080. adguard-home требует bind, dns, порт 3000 и ADMIN_PASSWORD для первой установки"});
             fields["edit"] = json!({"type":"boolean"});
             fields["update_id"] = json!({"type":"string","description":"Вместо config для обновления ранее проверенной версии"});
             fields["preview"] = json!({"type":"string","description":"Хеш из ответа preview обязателен для Compose"});
@@ -153,6 +162,58 @@ fn parameters(op: &Op, tool: bool) -> Value {
     // Keep tool and HTTP request models in sync, including the optimistic
     // concurrency fields used by the existing UI.
     let extra: &[(&str, &str, bool)] = match op.name {
+        "profile-save" => &[
+            ("id", "string", false),
+            ("revision", "string", false),
+            ("settings", "object", true),
+        ],
+        "profile-delete" => &[
+            ("id", "string", true),
+            ("revision", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "profile-review" | "profile-exceptions" | "profile-apply" => &[
+            ("node", "string", true),
+            ("id", "string", true),
+            ("instance", "string", false),
+            ("created", "integer", op.name != "profile-review"),
+            ("plan", "string", op.name != "profile-review"),
+            ("only", "strings", op.name == "profile-apply"),
+            ("exceptions", "strings", op.name == "profile-exceptions"),
+            ("confirm", "boolean", op.name == "profile-apply"),
+            ("impact", "boolean", false),
+        ],
+        "trigger-list" | "care-options" => &[("node", "string", true)],
+        "trigger-test" | "trigger-save" => &[
+            ("node", "string", true),
+            ("id", "string", false),
+            ("generation", "integer", false),
+            ("rule", "object", true),
+            ("confirm", "boolean", false),
+        ],
+        "trigger-check" | "trigger-pause" | "trigger-delete" => &[
+            ("node", "string", true),
+            ("id", "string", true),
+            ("generation", "integer", true),
+            ("paused", "boolean", op.name == "trigger-pause"),
+            ("confirm", "boolean", op.name == "trigger-delete"),
+        ],
+        "care-plan" | "care-start" => &[
+            ("servers", "array", true),
+            ("min_free_mib", "integer", false),
+            ("created", "integer", op.name == "care-start"),
+            ("start", "integer", false),
+            ("end", "integer", false),
+            ("id", "string", op.name == "care-start"),
+            ("confirm", "boolean", op.name == "care-start"),
+            ("impact", "boolean", false),
+        ],
+        "care-resume" | "care-stop" => &[
+            ("id", "string", true),
+            ("cycle", "integer", true),
+            ("confirm", "boolean", true),
+            ("impact", "boolean", false),
+        ],
         "detect" => &[
             ("project", "string", false),
             ("git_access", "string", false),
@@ -166,6 +227,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("git_access", "string", false),
         ],
         "deploy" | "preview" => &[
+            ("delivery", "string", false),
+            ("external_https", "boolean", false),
             ("merge_env", "boolean", false),
             ("remove_env", "strings", false),
             ("keep_compose", "boolean", false),
@@ -198,6 +261,45 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("target", "string", true),
             ("plan", "string", op.name == "disk-mount"),
             ("confirm", "boolean", op.name == "disk-mount"),
+        ],
+        "linux-account-plan" | "linux-account-apply" | "linux-account-delete" => &[
+            ("action", "string", true),
+            ("name", "string", true),
+            ("group", "string", false),
+            ("next_name", "string", false),
+            ("login", "boolean", false),
+            ("label", "string", false),
+            ("prepared", "integer", op.right != "read"),
+            ("plan", "string", op.right != "read"),
+            ("confirm", "boolean", op.right != "read"),
+            ("confirm_name", "string", op.right == "delete"),
+        ],
+        "ssh-access" => &[("user", "string", true)],
+        "ssh-plan" | "ssh-apply" => &[
+            ("user", "string", true),
+            ("recovery", "string", true),
+            ("action", "string", true),
+            ("key", "string", false),
+            ("minutes", "integer", false),
+            ("id", "string", false),
+            ("prepared", "integer", op.name == "ssh-apply"),
+            ("plan", "string", op.name == "ssh-apply"),
+            ("verified_access", "boolean", op.name == "ssh-apply"),
+            ("confirm", "boolean", op.name == "ssh-apply"),
+        ],
+        "infrastructure" => &[
+            ("node", "string", true),
+            ("all", "boolean", false),
+            ("target", "string", false),
+            ("target_type", "string", false),
+            ("impact", "boolean", false),
+        ],
+        "infrastructure-link" => &[
+            ("node", "string", true),
+            ("other_node", "string", true),
+            ("from", "string", true),
+            ("to", "string", true),
+            ("action", "string", true),
         ],
         "unit-info" => &[("id", "string", true)],
         "unit-plan" | "unit-apply" => &[
@@ -348,6 +450,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("document", "object", true),
             ("confirm", "boolean", true),
         ],
+        "dns-options" => &[("id", "string", false)],
         "dependency-requests" => &[("id", "string", true)],
         "client-list" => &[("id", "string", true)],
         "client-plan" | "client-user" | "client-issue" | "client-revoke" => &[
@@ -359,11 +462,39 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("plan", "string", op.right != "read"),
             ("confirm", "boolean", op.right != "read"),
         ],
+        "dependency-plan" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("reference", "string", false),
+            ("expires", "integer", false),
+        ],
+        "dependency-apply" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("reference", "string", true),
+            ("expires", "integer", true),
+            ("plan", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "dependency-branch-plan" | "dependency-branch" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("artifact", "string", true),
+            ("base", "string", true),
+            ("changes", "array", true),
+            ("public_npm", "boolean", false),
+        ],
         "template-plan" => &[("id", "string", true), ("values", "object", false)],
         "template-apply" => &[
             ("id", "string", true),
             ("values", "object", false),
             ("approval", "object", true),
+        ],
+        "package-requirements" => &[
+            ("method", "string", true),
+            ("git", "boolean", false),
+            ("ssh", "boolean", false),
+            ("runtime", "string", false),
         ],
         "package-install-plan" => &[("component", "string", true)],
         "package-upgrade-plan" => &[
@@ -390,6 +521,23 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "catalog-check" => &[("package", "object", false)],
         "catalog-apply" => &[("hash", "string", true)],
         "installed-recipe" => &[("id", "string", true)],
+        "personal-preview" => &[("id", "string", true), ("release", "string", true)],
+        "personal-save" => &[
+            ("node", "string", true),
+            ("id", "string", true),
+            ("release", "string", true),
+            ("plan", "string", true),
+            ("name", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "personal-templates" => &[("node", "string", true)],
+        "personal-template" => &[("node", "string", true), ("id", "string", true)],
+        "personal-delete" => &[
+            ("node", "string", true),
+            ("id", "string", true),
+            ("plan", "string", true),
+            ("confirm", "boolean", true),
+        ],
         "save-cleanup" => &[("policy", "object", true)],
         "cleanup-preview" => &[("only", "strings", false)],
         "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
@@ -462,6 +610,28 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("updates", "boolean", false),
         ],
         "revoke" => &[("id", "string", true)],
+        "migration-review" => &[
+            ("source", "string", true),
+            ("node", "string", true),
+            ("mode", "string", true),
+            ("instance", "string", true),
+            ("as_instance", "string", false),
+            ("bind", "integer", false),
+        ],
+        "migration-start" => &[
+            ("id", "string", true),
+            ("source", "string", true),
+            ("node", "string", true),
+            ("confirm_data", "boolean", true),
+            ("confirm_pause", "boolean", false),
+            ("confirm_stop", "boolean", false),
+            ("confirm_parallel", "boolean", false),
+        ],
+        "migration-status" => &[
+            ("id", "string", true),
+            ("source", "string", true),
+            ("node", "string", true),
+        ],
         "placement-review" => &[
             ("mode", "string", true),
             ("targets", "strings", true),
@@ -470,7 +640,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("instance", "string", false),
             ("data_ready", "boolean", false),
         ],
-        "placement-start" => &[("id", "string", true), ("config", "object", false)],
+        "placement-start" => &[
+            ("id", "string", true),
+            ("config", "object", false),
+            ("confirm_parallel", "boolean", false),
+        ],
         "placement-stop" => &[("id", "string", true), ("confirm_stop", "boolean", true)],
         "placements" => &[("id", "string", false)],
         "update-checks" => &[("enabled", "boolean", false)],
@@ -496,6 +670,77 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
     }
     match op.name {
+        "linux-account-plan" | "linux-account-apply" | "linux-account-delete" => {
+            let mut actions = vec![];
+            if op.right != "delete" {
+                actions.extend([
+                    "user-create",
+                    "user-edit",
+                    "group-create",
+                    "group-rename",
+                    "join",
+                    "leave",
+                ]);
+            }
+            if op.right != "change" {
+                actions.extend(["user-delete", "group-delete"]);
+            }
+            fields["action"] = json!({"enum":actions});
+            fields["name"] = json!({"type":"string","pattern":"^[a-z][a-z0-9_-]{0,30}$","description":"Логин Linux или имя группы для операций group-*"});
+            fields["group"] = json!({"type":"string","description":"Основная группа для user-create, дополнительная для join и leave"});
+            fields["next_name"] =
+                json!({"type":"string","description":"Новое имя пустой группы для group-rename"});
+            fields["login"] = json!({"type":"boolean","description":"Для user-create и user-edit. Открыть интерактивную оболочку bash. Пароль не задаётся"});
+            fields["label"] = json!({"type":"string","maxLength":64,"description":"Краткое описание пользователя Linux. Не передавайте секреты"});
+            if op.right != "read" {
+                fields["confirm"] = json!({"const":true});
+                fields["prepared"] = json!({"type":"integer","description":"Время из linux-account-plan. План действует 15 минут"});
+            }
+            if op.right == "delete" {
+                fields["confirm_name"] =
+                    json!({"type":"string","description":"Повторите имя удаляемой записи"});
+            }
+        }
+        "ssh-plan" | "ssh-apply" => {
+            fields["action"] = json!({"enum":["grant","revoke"]});
+            fields["recovery"] = json!({"type":"string","description":"Локальный пользователь с другим постоянным ключом для резервного входа"});
+            fields["minutes"] = json!({"type":"integer","minimum":15,"maximum":1440,"description":"Срок доступа в минутах от времени предпросмотра, для grant"});
+            fields["key"] = json!({"type":"string","maxLength":16384,"description":"Одна строка публичного ключа для grant. Приватные ключи запрещены"});
+            fields["id"] = json!({"type":"string","format":"uuid","description":"Разрешение из ssh-access, для revoke"});
+            if op.name == "ssh-apply" {
+                fields["verified_access"] = json!({"const":true,"description":"Проверен независимый вход по резервному ключу"});
+                fields["confirm"] = json!({"const":true});
+            }
+        }
+        "infrastructure" => {
+            fields["target_type"] = json!({"enum":["instance","service","key"]});
+            fields["target"] = json!({"type":"string","description":"Ключ объекта или полное имя инстанса/службы согласно target_type"});
+        }
+        "infrastructure-link" => {
+            fields["action"] = json!({"enum":["add","remove"]});
+            fields["from"] = json!({"type":"string","description":"Ключ потребителя с карты"});
+            fields["to"] = json!({"type":"string","description":"Ключ зависимости с карты"});
+        }
+        "dependency-branch-plan" | "dependency-branch" => {
+            fields["base"] = json!({"type":"string","description":"Ветка, указывающая на установленный коммит Git"});
+            fields["artifact"] =
+                json!({"type":"string","description":"Полный SHA из dependencies"});
+            fields["changes"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{
+            "type":"object","required":["name","source","version","target"],"additionalProperties":false,
+            "properties":{
+                "source":{"enum":["requirements.txt","package-lock.json"]},
+                "name":{"type":"string"},"version":{"type":"string","description":"Текущая точная версия"},
+                "target":{"type":"string","description":"Новая точная числовая версия"}
+            }}});
+            fields["public_npm"] = json!({"type":"boolean","description":"Разрешить отправку названий и целевых версий выбранных публичных npm-пакетов в registry.npmjs.org"});
+            if op.name == "dependency-branch" {
+                required.extend(["confirm", "approval"]);
+                fields.insert("confirm".into(),json!({"const":true,"description":"Явное согласие на отдельную ветку. Токен вводит владелец при подтверждении в панели"}));
+                fields.insert("approval".into(),json!({"type":"object","description":"Объект approval из dependency-branch-plan без изменений",
+                    "required":["repo","branch","files","plan"],"additionalProperties":false,
+                    "properties":{"repo":{"type":"string"},"branch":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"plan":{"type":"string"}}}));
+            }
+        }
         "release-track" | "start-release" | "retry-release" | "system-update" => {
             if op.name != "retry-release" {
                 fields["track"] = json!({"enum":["installed","stable","prerelease"],"description":"Канал установщика, стабильные версии или предрелизы"});
@@ -507,14 +752,80 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 fields["action"] = json!({"enum":["status","check","apply","rollback"]});
             }
         }
+        "personal-save" | "personal-delete" => {
+            fields["plan"] = json!({"type":"string","description":"Действующий план из personal-preview для сохранения, из personal-template для удаления."});
+            fields["confirm"] = json!({"const":true});
+        }
+        "deploy" | "preview" => {
+            fields["delivery"] = json!({"enum":["polling","worker","webhook"],"description":"Для профиля из detect. Опрос и фоновый обработчик работают без публикации, а для вебхука нужны домен и порт."});
+            fields["external_https"] = json!({"type":"boolean","description":"Подтверждён собственный HTTPS-прокси для вебхука."});
+        }
         "unit-plan" | "unit-apply" => {
             fields["action"] = json!({"enum":["enable","disable","limits"]});
             fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{
                 "cpu_percent":{"type":"integer","minimum":0},"memory_high_mib":{"type":"integer","minimum":0},"tasks_max":{"type":"integer","minimum":0}
             }});
         }
+        "migration-review" | "migration-start" | "migration-status" => {
+            fields["source"] =
+                json!({"type":"string","description":"Идентификатор исходного сервера"});
+            fields["node"] =
+                json!({"type":"string","description":"Идентификатор другого, целевого сервера"});
+            if op.name == "migration-review" {
+                fields["mode"] = json!({"enum":["move","copy"],"description":"Перенос с остановкой источника или независимая копия"});
+                fields["instance"] = json!({"type":"string","description":"Инстанс на источнике, например store:prod"});
+                fields["as_instance"] = json!({"type":"string","description":"Новое имя инстанса без проекта. По умолчанию сохраняется прежнее имя"});
+                fields["bind"] = json!({"type":"integer","minimum":0,"maximum":65535,"description":"Локальный порт нового инстанса. Ноль оставляет выбор серверу"});
+            } else if op.name == "migration-start" {
+                fields["confirm_data"] = json!({"const":true,"description":"Согласие на передачу данных и ключей самого приложения"});
+                fields["confirm_pause"] =
+                    json!({"type":"boolean","description":"Обязательно для работающего источника"});
+                fields["confirm_stop"] = json!({"type":"boolean","description":"При move работающий источник останется остановленным"});
+                fields["confirm_parallel"] = json!({"type":"boolean","description":"При copy работающего инстанса разрешает два активных экземпляра"});
+            }
+        }
+        "profile-save" => {
+            fields["settings"] = json!({"type":"object","required":["name"],"additionalProperties":false,
+              "properties":{"name":{"type":"string","maxLength":80},"minutes":{"enum":[1,5]},"packages":{"type":"array","maxItems":12,"uniqueItems":true,"items":{"enum":crate::packages::COMPONENTS}},
+              "retention":{"type":"integer","minimum":1,"maximum":3650},"proxy":{"enum":["none","caddy","traefik"]},"managed_ssh":{"type":"boolean"},
+              "thresholds":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":1,"maximum":100}},
+              "backup":{"type":"object","additionalProperties":false,"required":["cron","zone","verify"],"properties":{"cron":{"type":"string"},"zone":{"type":"string"},"verify":{"type":"boolean"}}}}});
+        }
+        "trigger-test" | "trigger-save" => {
+            fields["rule"] = json!({"type":"object","required":["name","signal","action"],"additionalProperties":false,"properties":{
+                "name":{"type":"string","maxLength":80},"signal":{"enum":["service","disk","updates"]},"service":{"type":"string","description":"Идентификатор из списка services, для события service"},
+                "action":{"enum":["notify","restart","cleanup"]},"threshold":{"type":"integer","minimum":1,"maximum":100},
+                "delay":{"type":"integer","minimum":0,"maximum":1440},"cooldown":{"type":"integer","minimum":1,"maximum":10080},
+                "dry_run":{"type":"boolean","default":true},"ask":{"type":"boolean","description":"Запрашивать решение для перезапуска"}}});
+        }
+        "care-plan" | "care-start" => {
+            fields["servers"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["node"],"additionalProperties":false,"properties":{
+                "node":{"type":"string"},"services":{"type":"array","maxItems":32,"items":{"type":"string"}},
+                "backups":{"type":"array","maxItems":12,"items":{"type":"string"}},"packages":{"type":"array","maxItems":128,"items":{"type":"string","description":"Имя пакета вместе с архитектурой"}},
+                "apps":{"type":"array","maxItems":12,"items":{"type":"string"}},"channels":{"type":"array","items":{"enum":["telegram","discord","mail","webhook"]}}
+            }}});
+            fields["min_free_mib"] =
+                json!({"type":"integer","minimum":1,"maximum":1_000_000_000,"default":512});
+        }
         "app-update-plan" | "app-update-start" => {
             fields["targets"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["node","id"],"properties":{"node":{"type":"string"},"id":{"type":"string"}}}});
+        }
+        "dependency-plan" | "dependency-apply" => {
+            fields["reference"] = json!({"type":"string","maxLength":240,"description":"Ветка, тег или полный SHA Git. Для Docker образ из того же репозитория с тегом или digest. Для Compose без Git оставьте строку пустой."});
+            fields["release"] =
+                json!({"type":"string","description":"Действующий релиз из dependencies."});
+            fields["expires"] = json!({"type":"integer","description":"Срок действия плана в секундах Unix. Для новой проверки не передавайте."});
+            if op.name == "dependency-apply" {
+                fields["confirm"] = json!({"const":true});
+                fields["plan"] = json!({"type":"string","description":"Идентификатор из dependency-plan. Применяется только после одобрения владельца."});
+            }
+        }
+        "package-requirements" => {
+            fields["method"] = json!({"enum":["docker","compose","systemd"]});
+            fields["runtime"] = json!({"enum":["python","python-venv","node","dotnet"],"description":"Проверить инструменты для запуска системной службы. Команды проекта не выполняются."});
+            fields["git"] = json!({"type":"boolean","description":"Нужен репозиторий Git. URL и данные доступа не передаются."});
+            fields["ssh"] =
+                json!({"type":"boolean","description":"Нужен клиент OpenSSH для репозитория."});
         }
         "package-install-plan" | "package-install" => {
             fields["component"] = json!({"type":"string","enum":crate::packages::COMPONENTS});
@@ -571,7 +882,9 @@ fn parameters(op: &Op, tool: bool) -> Value {
         fields.insert("minutes".into(), json!({"type":"integer","enum":[1,5]}));
         required.push("minutes");
     }
-    json!({"type":"object","properties":fields,"required":required,"additionalProperties":op.zone!="clients"})
+    let extensible =
+        op.zone != "clients" && !matches!(op.name, "dependency-branch-plan" | "dependency-branch");
+    json!({"type":"object","properties":fields,"required":required,"additionalProperties":extensible})
 }
 
 fn contract(actor: &Actor) -> Value {
