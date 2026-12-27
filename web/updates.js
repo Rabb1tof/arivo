@@ -39,7 +39,7 @@ function tracks(r, pending) {
     r.track === 'prerelease'
       ? 'Предрелизы могут содержать ошибки. Установка только после подтверждения.'
       : r.track === 'installed' && r.pinned
-        ? 'Сейчас проверяется только версия установщика. Выберите канал, чтобы получать новые выпуски.'
+        ? 'Закреплённая версия действует на самой панели. У каждого агента свой источник. Для новых тестовых версий выберите «Предрелизы».'
         : previewVersion(r.current) && r.official
           ? 'Установлен предрелиз. Переход на стабильный выпуск станет доступен, когда он будет новее.'
           : !r.official
@@ -149,6 +149,13 @@ export async function updates(signal) {
   const steps = completed && r.plan.version !== release.current ? [] : r.plan?.steps || [];
   const pending = ['waiting', 'applying'].includes(steps.find((s) => s.state !== 'done')?.state);
   const failed = steps.find((s) => ['failed', 'unknown', 'reverted'].includes(s.state));
+  const blocked = r.nodes.some(
+    (n) => n.track_unsupported && n.online && n.control !== false && n.updates,
+  );
+  const retryBlocked =
+    failed &&
+    ((r.plan.track || 'installed') !== (release.track || 'installed') ||
+      r.nodes.some((n) => n.id === failed.id && n.track_unsupported));
   const parts = r.nodes.map((n) => {
     const allowed =
       n.online && n.control !== false && n.updates && n.update_available && !n.track_unsupported;
@@ -159,7 +166,7 @@ export async function updates(signal) {
         : !n.updates
           ? 'Обновления запрещены'
           : n.track_unsupported
-            ? 'Обновите агент до 0.11.0 через установщик'
+            ? n.track_reason || 'Обновите агент до 0.11.0 через установщик'
             : allowed
               ? (previewVersion(release.available) ? 'Предрелиз ' : 'Доступна ') + release.available
               : release.configured
@@ -198,9 +205,11 @@ export async function updates(signal) {
           ? previewVersion(release.available)
             ? 'Доступен предрелиз'
             : 'Доступно обновление'
-          : release.current !== release.available
-            ? 'Более новой версии нет'
-            : 'Установлена последняя версия';
+          : blocked
+            ? 'Проверьте канал агентов'
+            : release.current !== release.available
+              ? 'Более новой версии нет'
+              : 'Установлена последняя версия';
   const version = release.available || release.current;
   const result = html`<div class="release-layout">
       <div class="col">
@@ -215,7 +224,7 @@ export async function updates(signal) {
               </div>
             </div>
             <span
-              class="release-state ${available ? 'gold' : release.configured ? 'good' : 'muted'}"
+              class="release-state ${available || blocked ? 'gold' : release.configured ? 'good' : 'muted'}"
               >${title}</span
             >
           </div>
@@ -276,7 +285,7 @@ export async function updates(signal) {
                     </div>`,
                 )}
               </div>
-              ${failed ? html`<div class="actions end">${primary('retry-upgrade', 'Продолжить с этого узла', 'rotate')}</div>` : ''}`,
+              ${retryBlocked ? html`<small>Проверьте канал и запустите обновление заново. Предыдущий план не продолжится автоматически.</small>` : failed ? html`<div class="actions end">${primary('retry-upgrade', 'Продолжить с этого узла', 'rotate')}</div>` : ''}`,
           )
         : ''
     }`;
