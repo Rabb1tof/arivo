@@ -1,0 +1,227 @@
+const assert = require('node:assert/strict');
+
+// UI only. Package writes and reboot controls never reach the host.
+module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
+  const by = (s) => page.locator(s);
+  const act = (a, id) =>
+    by('[data-action="' + a + '"]' + (id ? '[data-id="' + id + '"]' : '') + ':visible').first();
+  const submit = (form) => by('[data-form="' + form + '"] [type=submit]').click();
+  const view = page.viewportSize();
+  const row = (name, settings = {}) => ({
+    id: name + ':amd64',
+    name,
+    arch: 'amd64',
+    dependency: false,
+    current: '1.0',
+    version: '1.1',
+    source: 'Ubuntu/noble',
+    trusted: true,
+    ...settings,
+  });
+  const choices = [
+    row('restic', { current: '' }),
+    row('git'),
+    row('tree', { current: '', trusted: false }),
+  ];
+  const updates = [
+    row('libssl3t64', { security: true }),
+    row('linux-image-generic', { kernel: true, security: true }),
+    row('curl', { held: true }),
+    row('nginx'),
+  ];
+  const system = {
+    kernel: '6.8.0-50-generic',
+    hostname: 'demo',
+    checked: 1770000000,
+    boot: 'boot-token',
+    last: null,
+  };
+  const response = { manager: 'apt', available: true, choices, updates, system };
+  const plan = {
+    system,
+    transaction: 'native-preview',
+    plan: 'bound-plan',
+    start: 1770000000,
+    end: 1770003600,
+    services: ['nginx.service'],
+    download: 56891234,
+    space: 67000202,
+    blocked: [],
+  };
+  const servers = ['test', 'north', 'south'].map((node) => ({
+    name: 'Сервер ' + node,
+    node,
+    items: [{ id: 'shop:prod', version: '1.0' }],
+  }));
+  let wave = null,
+    installed = false,
+    upgrade = false;
+  const paths =
+    /\/(?:nodes\/local\/(?:package-[a-z-]+|system-boot|server-reboot)|panel\/app-update-[a-z-]+)$/;
+  await page.route(paths, (route) => {
+    const op = route.request().url().split('/').pop();
+    const data = route.request().postDataJSON();
+    const send = (json) => route.fulfill({ json });
+    switch (op) {
+      case 'package-list':
+        return send(response);
+      case 'system-boot':
+        return send(system);
+      case 'package-install-plan':
+        assert.equal(data.component, 'restic');
+        return send({ ...plan, changes: [choices[0], row('libc6', { dependency: true })] });
+      case 'package-install':
+        assert.equal(data.plan, plan.plan);
+        assert.equal(data.transaction, plan.transaction);
+        assert(data.confirm && data.request_id);
+        installed = true;
+        choices[0].current = '1.1';
+        return send({ applied: true });
+      case 'package-upgrade-plan':
+        assert.deepEqual(
+          data.packages.sort(),
+          updates
+            .filter((p) => p.security)
+            .map((p) => p.id)
+            .sort(),
+        );
+        assert(data.start > 0 && data.end - data.start === 3600);
+        return send({
+          ...plan,
+          start: data.start,
+          end: data.end,
+          possible_reboot: true,
+          changes: updates.filter((p) => p.security),
+        });
+      case 'package-upgrade':
+        assert(data.impact && data.confirm);
+        upgrade = true;
+        response.pending = {
+          id: 'schedule',
+          packages: data.packages,
+          start: data.start,
+          end: data.end,
+        };
+        return send({ scheduled: true });
+      case 'package-cancel':
+        assert.equal(data.id, 'schedule');
+        response.pending = null;
+        return send({ cancelled: true });
+      case 'app-update-status':
+        return send({ plan: wave });
+      case 'app-update-options':
+        return send({ servers });
+      case 'app-update-plan':
+        assert.deepEqual(
+          data.targets.map((t) => t.node),
+          ['test', 'south', 'north'],
+        );
+        return send({
+          id: 'group',
+          created: 1770000000,
+          start: 1770000001,
+          end: 1770003600,
+          steps: data.targets.map((t) => ({
+            target: t,
+            server: t.node,
+            state: 'waiting',
+            from: '1.0',
+            to: '1.1',
+            warning: 'Сверьте совместимость',
+          })),
+        });
+      case 'app-update-start':
+        assert(data.confirm && data.reviewed);
+        wave = {
+          ...data,
+          state: 'paused',
+          steps: data.targets.map((t, i) => ({
+            target: t,
+            server: t.node,
+            state: ['done', 'failed', 'waiting'][i],
+            message: i === 1 ? 'Сервер недоступен' : '',
+            from: '1.0',
+            to: '1.1',
+          })),
+        };
+        return send(wave);
+      case 'app-update-resume':
+        assert(data.confirm && data.id === 'group');
+        wave.state = 'done';
+        wave.steps = wave.steps.map((r) => ({ ...r, state: 'done', message: 'Запуск проверен' }));
+        return send(wave);
+      default:
+        throw Error('Unexpected request ' + op);
+    }
+  });
+  try {
+    await nav('services');
+    await act('service-filter', 'components').click();
+    await act('os-install').click();
+    await act('install-preview', 'restic').waitFor();
+    assert(await act('install-preview', 'tree').isDisabled());
+    await act('install-preview', 'restic').click();
+    await by('dialog')
+      .getByText(/Зависимости/)
+      .waitFor();
+    await submit('os-approve');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    assert(installed);
+    await nav('updates');
+    await act('os-target').click();
+    await act('os-select', 'security').click();
+    assert.equal(await by('[name=packages]:checked').count(), 2);
+    assert(await by('input[value="curl:amd64"]').isDisabled());
+    await by('[data-form=os-preview] [name=when]').selectOption('later');
+    const tomorrow = await page.evaluate(() => {
+      const d = new Date(Date.now() + 86400000);
+      return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    });
+    await by('[data-form=os-preview] [name=at]').fill(tomorrow);
+    await submit('os-preview');
+    await by('dialog [name=impact]').waitFor();
+    await page.setViewportSize({ width: 375, height: 812 });
+    await assertNoOverflow(page);
+    await by('dialog')
+      .getByText(/linux-image-generic/)
+      .first()
+      .waitFor();
+    await shot('package-plan-mobile');
+    await submit('os-approve');
+    await by('dialog [role=alert]').filter({ hasText: 'Подтвердите' }).waitFor();
+    assert(!upgrade);
+    await by('dialog [name=impact]').check();
+    await submit('os-approve');
+    await act('package-cancel').click();
+    await act('confirm').click();
+    await act('package-cancel').waitFor({ state: 'detached' });
+    assert(upgrade);
+    await act('reboot-review').click();
+    await by('dialog [name=host]').fill('другой-сервер');
+    await by('dialog [name=confirm]').check();
+    await submit('reboot-approve');
+    await by('dialog [role=alert]').filter({ hasText: 'Сверьте имя' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.setViewportSize(view);
+    await nav('updates');
+    await act('wave-open').click();
+    for (let i = 0; i < 3; i++) await act('wave-add').click();
+    await act('wave-up', '2').click();
+    await submit('wave-setup');
+    await by('dialog [name=reviewed]').check();
+    await submit('wave-confirm');
+    await act('wave-resume').waitFor();
+    await assertNoOverflow(page);
+    await shot('app-rollout-pause');
+    await act('wave-resume').click();
+    await act('confirm').click();
+    await by('#view').getByText('Запуск проверен').first().waitFor();
+    assert.equal(wave.state, 'done');
+  } finally {
+    await page.unroute(paths);
+    await page.setViewportSize(view);
+  }
+  console.log(
+    'ok  OS package impact, window and cancellation, invalid reboot confirmation, group order and continuation',
+  );
+};

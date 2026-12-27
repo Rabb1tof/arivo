@@ -54,7 +54,7 @@ pub async fn manage(db: &Store, data: &Value, nodes: &Value) -> Result<Value> {
         let mut keys = db.list::<Key>("api-key:").await?;
         keys.sort_by_key(|k| std::cmp::Reverse(k.created));
         return Ok(
-            json!({"keys":keys.iter().map(Key::public).collect::<Vec<_>>(),"operations":OPS}),
+            json!({"keys":keys.iter().map(Key::public).collect::<Vec<_>>(),"operations":OPS,"components":crate::packages::COMPONENTS}),
         );
     }
     let mut key = if action == "create" {

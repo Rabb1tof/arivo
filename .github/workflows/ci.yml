@@ -28,7 +28,7 @@ jobs:
       RUST_TEST_THREADS: '1'
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,7 +45,7 @@ jobs:
       - name: Install disposable backup and catalog test tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends restic skopeo python3-yaml
+          sudo apt-get install -y --no-install-recommends restic skopeo python3-yaml python3-apt
       - name: Check formatting, lint and run Rust tests
         run: |
           cargo fmt --all -- --check
@@ -60,6 +60,7 @@ jobs:
           python3 tests/http_scenarios.py target/debug/arivo
           python3 tests/control_scenarios.py target/debug/arivo
           python3 tests/maintenance_scenarios.py target/debug/arivo
+          python3 tests/package_manager_test.py
           python3 tests/agent_scenarios.py target/debug/arivo
           sh tests/ufw.sh
       - name: Test UI components and workflows
@@ -188,7 +189,7 @@ jobs:
       - name: Install backup test tools on the disposable runner
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends restic
+          sudo apt-get install -y --no-install-recommends restic python3-apt
       - name: Install browser for live deployment checks
         run: |
           npm ci --ignore-scripts --no-fund --no-audit

@@ -1,0 +1,480 @@
+import {
+  $,
+  html,
+  stamp,
+  form,
+  button,
+  on,
+  onForm,
+  onChange,
+  field,
+  select,
+  card,
+  facts,
+  dialog,
+  close,
+  bytes,
+  toggle,
+  primary,
+  toast,
+  empty,
+  confirmAction,
+} from './components.js';
+import { state, call, mutate, go, refresh } from './client.js';
+import { nodeName } from './targets.js';
+
+const labels = {
+  restic: 'Резервные копии приложений',
+  'docker.io': 'Docker из репозитория системы',
+  'docker-ce': 'Docker Engine',
+  'docker-compose-plugin': 'Docker Compose',
+  'docker-compose-v2': 'Docker Compose',
+  'docker-buildx-plugin': 'Сборка образов Docker',
+  podman: 'Контейнеры Podman',
+  git: 'Репозитории Git',
+  rsync: 'Синхронизация файлов',
+  curl: 'HTTP-клиент',
+  jq: 'Разбор JSON',
+  nginx: 'Веб-сервер Nginx',
+  htop: 'Монитор процессов',
+  ncdu: 'Анализ места на диске',
+  tmux: 'Сеансы терминала',
+  unzip: 'Распаковка ZIP',
+  tree: 'Дерево каталогов',
+  logrotate: 'Ротация логов',
+  sqlite: 'Консоль SQLite',
+  sqlite3: 'Консоль SQLite',
+  lsof: 'Открытые файлы',
+  nano: 'Текстовый редактор',
+  'ca-certificates': 'Системные сертификаты',
+};
+const plans = new WeakMap();
+const target = () => nodeName(state.nodes.find((n) => n.id === state.node) || { id: state.node });
+const kind = (p) =>
+  [
+    p.security ? 'Безопасность' : '',
+    p.kernel ? 'Ядро' : '',
+    p.held ? 'Удержан' : '',
+    !p.trusted ? 'Источник не подтверждён' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+const versions = (p) => [p.current || 'Установка', p.version].filter(Boolean).join(' → ');
+const name = (p) =>
+  html`<div class="col">
+    <b class="break">${p.name} · ${p.arch}</b>
+    <small class="break">${versions(p)}</small>
+    <small class="break">${p.source}</small>
+    ${kind(p) ? html`<small class="${p.security || !p.trusted ? 'warn' : ''}">${kind(p)}</small>` : ''}
+  </div>`;
+function systemCard(system, pending, windowResult) {
+  const last = system.last;
+  const reboot = system.restart;
+  const bootState = {
+    pending: 'Ожидаем возвращения сервера',
+    returned: 'Сервер вернулся после перезагрузки',
+    unconfirmed: 'Возврат сервера не подтверждён',
+  };
+  return card(
+    'Состояние сервера',
+    html`<div class="col">
+      ${facts([
+        ['Текущее ядро', system.kernel],
+        ['Последняя проверка', stamp(system.checked)],
+        [
+          'Перезагрузка',
+          system.reboot_required
+            ? 'Требуется по данным системы'
+            : last?.possible_reboot
+              ? 'Проверьте необходимость по журналу ОС'
+              : 'Нет указаний системы',
+        ],
+      ])}
+      ${
+        last?.packages?.length
+          ? html`<details>
+              <summary>Проверено пакетов · ${last.packages.length} · ${stamp(last.at)}</summary>
+              <div class="col">
+                ${last.packages.map((r) => html`<small class="break">${r.id} · ${r.version}</small>`)}
+              </div>
+              ${last.services?.length ? html`<p class="break">Проверьте службы · ${last.services.join(', ')}</p>` : ''}
+            </details>`
+          : ''
+      }
+      ${reboot ? html`<p role="status">${bootState[reboot.state]} · ${stamp(reboot.at)} · ядро до запроса ${reboot.kernel}</p>` : ''}
+      ${
+        pending
+          ? html`<p>
+                Запланировано пакетов · ${pending.packages.length}. Начало ${stamp(pending.start)},
+                окончание окна ${stamp(pending.end)}.
+              </p>
+              ${button('package-cancel', 'Отменить окно', { id: pending.id })}`
+          : ''
+      }
+      ${windowResult ? html`<small class="break">Последнее окно · ${stamp(windowResult.start)} · ${windowResult.message || 'Запуск зарегистрирован. Проверьте версии перед повторной попыткой.'}</small>` : ''}
+      <div class="actions">
+        ${button('package-reload', 'Проверить состояние', { symbol: 'rotate' })}
+        ${button('reboot-review', 'Перезагрузить сервер…', { disabled: !!pending || reboot?.state === 'pending' })}
+      </div>
+    </div>`,
+  );
+}
+
+function installOptions(data) {
+  return card(
+    'Установить компонент',
+    html`<div class="col">
+      <small
+        >Доступны пакеты из настроенных источников. Перед установкой покажем версию, объём и
+        связанные пакеты.</small
+      >
+      ${
+        data.choices.length
+          ? data.choices.map(
+              (p) =>
+                html`<div class="grant-row">
+                  <div class="spread wrap">
+                    <b>${labels[p.name] || p.name}</b>
+                    ${p.current ? button('os-updates', 'Установлен', { title: 'Проверить обновления ' + p.name }) : button('install-preview', 'Проверить', { id: p.name, title: 'Проверить установку ' + p.name, disabled: !p.trusted || !!data.pending })}
+                  </div>
+                  <small class="break">${p.name} · ${p.current || p.version} · ${p.source}</small>
+                  ${p.trusted || p.current ? '' : html`<span class="warn">Не подтверждён источник</span>`}
+                </div>`,
+            )
+          : empty('Нет предложений. Проверьте метаданные системного репозитория.')
+      }
+    </div>`,
+  );
+}
+
+function upgradeList(data) {
+  const updates = data.updates
+    .slice()
+    .sort((a, b) => Number(b.security) - Number(a.security) || a.name.localeCompare(b.name));
+  return card(
+    'Обновить установленные пакеты',
+    updates.length
+      ? form(
+          'os-preview',
+          html`
+            <div class="actions">
+              ${button('os-select', 'Исправления безопасности', { id: 'security' })}
+              ${button('os-select', 'Все доступные', { id: 'all' })}
+              ${button('os-select', 'Снять выбор', { id: 'clear' })}
+            </div>
+            <p>
+              ${updates.length} в списке · ${updates.filter((p) => p.security).length} по
+              безопасности · ${updates.filter((p) => p.held).length} удержано
+            </p>
+            ${field('q', 'Найти пакет', '', { type: 'search', placeholder: 'Имя пакета' })}
+            <div class="os-picks">
+              ${updates.map(
+                (p) =>
+                  html`<label class="list-row" data-package-name="${p.name.toLowerCase()}">
+                    <input
+                      type="checkbox"
+                      name="packages"
+                      value="${p.id}"
+                      data-important="${p.security ? 'yes' : 'no'}"
+                      ${p.held || !p.trusted ? 'disabled' : ''}
+                    />
+                    ${name(p)}
+                  </label>`,
+              )}
+            </div>
+            <span data-count role="status">Выбрано пакетов · 0</span>
+            ${select(
+              'when',
+              'Когда начать',
+              [
+                ['now', 'После подтверждения'],
+                ['later', 'В окно обслуживания'],
+              ],
+              'now',
+              'os-window',
+            )}
+            <div data-window class="grid2" hidden>
+              ${field('at', 'Начало по времени браузера', '', { type: 'datetime-local' })}
+              ${select(
+                'minutes',
+                'Продолжительность окна',
+                [
+                  [30, '30 минут'],
+                  [60, '1 час'],
+                  [120, '2 часа'],
+                  [240, '4 часа'],
+                ],
+                60,
+              )}
+            </div>
+            <small
+              >Arivo не начнёт установку за пределами окна. Уже начатое обновление завершается
+              штатно. Перезагрузка всегда запрашивается отдельно.</small
+            >
+          `,
+          data.pending ? '' : 'Проверить изменения',
+        )
+      : empty(
+          'В текущих метаданных нет доступных обновлений. Если они устарели, обновите список из репозиториев.',
+        ),
+  );
+}
+
+export async function systemPackages(signal, install = false) {
+  const back = install ? 'components' : 'updates';
+  const actions = html`<div class="actions">
+    ${button('go', install ? 'К компонентам' : 'К обновлениям', { id: back })}
+    ${button('package-sync', 'Обновить список из репозиториев', { symbol: 'rotate' })}
+  </div>`;
+  let data;
+  try {
+    data = await call('package-list', {}, signal);
+  } catch (e) {
+    if (signal.aborted) throw e;
+    return {
+      view: card(
+        'Системные пакеты · ' + target(),
+        html`<p role="alert">${e.message}</p>
+          ${actions}`,
+      ),
+    };
+  }
+  if (!data.available)
+    return {
+      view: card(
+        'Системные пакеты',
+        html`<p>${data.reason}</p>
+          ${button('go', 'Вернуться', { id: back })}`,
+      ),
+    };
+  return {
+    view: html`<div class="col">
+      <div class="spread wrap"><b>${target()} · ${data.manager.toUpperCase()}</b>${actions}</div>
+      <div class="split setup">
+        ${install ? installOptions(data) : upgradeList(data)}
+        <div class="col">
+          ${systemCard(data.system, data.pending, data.window_result)}
+          <small
+            >Предложения основаны на локальном списке пакетов. Актуальность зависит от настроенных
+            источников. Автоматического отката пакетов нет.</small
+          >
+        </div>
+      </div>
+    </div>`,
+    mount() {
+      const f = $('[data-form=os-preview]');
+      if (f) {
+        f.oninput = () => {
+          const term = f.elements.q.value.trim().toLowerCase();
+          for (const row of f.querySelectorAll('[data-package-name]'))
+            row.hidden = !row.dataset.packageName.includes(term);
+          f.querySelector('[data-count]').textContent =
+            'Выбрано пакетов · ' + f.querySelectorAll('input[name=packages]:checked').length;
+        };
+      }
+    },
+  };
+}
+on('package-reload', refresh);
+on('os-updates', () => go('updates', 'system'));
+on('os-install', () => go('components', 'install'));
+on('package-sync', () =>
+  confirmAction(
+    'Обновить список пакетов?',
+    'Сервер ' +
+      target() +
+      ' загрузит сведения из подключённых репозиториев. Пакеты останутся без изменений.',
+    'Проверить источники',
+    async () => {
+      await mutate('package-refresh');
+      refresh();
+      toast('Список обновлён');
+    },
+    'primary',
+  ),
+);
+on('os-select', (kind, b) => {
+  const candidates = b.form.querySelectorAll('[name=packages]:not(:disabled)');
+  let count = 0;
+  for (const p of candidates) {
+    const select = kind === 'all' || (kind === 'security' && p.dataset.important === 'yes');
+    if (select) count++;
+    p.checked = select && count <= 256;
+  }
+  b.form.oninput();
+  if (count > 256) toast('Выбраны первые 256 пакетов. Остальные можно обновить следующим шагом.');
+});
+onChange('os-window', (value, el) => {
+  el.form.querySelector('[data-window]').hidden = value === 'now';
+});
+on('install-preview', (component) => review('install', { component }));
+onForm('os-preview', async (d, f) => {
+  const packages = new FormData(f).getAll('packages');
+  if (!packages.length || packages.length > 256) throw Error('Выберите от 1 до 256 пакетов.');
+  const request = { packages };
+  if (d.when === 'later') {
+    const start = Math.floor(Date.parse(d.at) / 1000);
+    if (
+      !Number.isFinite(start) ||
+      start < Math.floor(Date.now() / 1000) + 60 ||
+      start > Date.now() / 1000 + 7 * 86400
+    )
+      throw Error('Укажите начало от минуты до семи дней с текущего времени.');
+    Object.assign(request, { start, end: start + Number(d.minutes) * 60 });
+  }
+  await review('upgrade', request);
+});
+
+async function review(mode, request) {
+  const node = state.node;
+  dialog(
+    'Проверка пакетов',
+    html`<div id="os-wait" role="status">Менеджер пакетов проверяет версии и зависимости…</div>`,
+  );
+  const marker = $('#os-wait');
+  const op = 'package-' + mode;
+  let r;
+  try {
+    r = await call(op + '-plan', request);
+  } catch (e) {
+    if (marker.isConnected)
+      dialog(
+        'Не удалось построить план',
+        html`<p role="alert">${e.message}</p>
+          ${button('close', 'Закрыть')}`,
+      );
+    return;
+  }
+  if (!marker.isConnected || node !== state.node) return;
+  const later = !!request.start;
+  const canApply = r.changes.length > 0 && r.blocked.length === 0;
+  const text = later ? 'Запланировать' : mode === 'install' ? 'Установить' : 'Обновить';
+  const groups = [
+    ['Выбрано', false],
+    ['Зависимости', true],
+  ];
+  dialog(
+    'План · ' + target(),
+    html`<div class="col">
+      ${r.blocked.map((s) => html`<p class="warn" role="alert">${s}</p>`)}
+      ${!r.changes.length && !r.blocked.length ? html`<p>Выбранная версия уже установлена. Изменений не требуется.</p>` : ''}
+      ${groups.map(([label, dependency]) => {
+        const list = r.changes.filter((c) => Boolean(c.dependency) === dependency);
+        return list.length
+          ? html`<details ${list.length < 6 ? 'open' : ''}>
+              <summary>${label} · ${list.length}</summary>
+              ${list.map((p) => html`<div class="grant-row">${name(p)}</div>`)}
+            </details>`
+          : '';
+      })}
+      ${
+        r.changes.length
+          ? facts([
+              ['Скачать', bytes(r.download)],
+              ['Дополнительно на диске', bytes(r.space)],
+              ['Затронутые службы', r.services.join(', ') || 'Прямых связей не найдено'],
+              ['Окно запуска', stamp(r.start) + ' — ' + stamp(r.end)],
+              ['Ядро сейчас', r.system.kernel],
+            ])
+          : ''
+      }
+      ${
+        canApply
+          ? form(
+              'os-approve',
+              html` <small
+                  >При установке могут перезапуститься и зависимые службы. Не выключайте сервер во
+                  время работы менеджера пакетов. Универсального отката нет.</small
+                >
+                ${r.possible_reboot ? toggle('impact', 'Учитываю, что может понадобиться перезагрузка. Запрошу её отдельно.', false) : ''}
+                <span role="status"></span>`,
+              text,
+            )
+          : ''
+      }
+      <div>${button('close', canApply ? 'Отмена' : 'Закрыть')}</div>
+    </div>`,
+  );
+  if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request });
+}
+onForm('os-approve', async (d, f) => {
+  const { node, r, op, request } = plans.get(f);
+  if (node !== state.node) throw Error('Сервер изменился. Откройте расчёт повторно.');
+  if (r.possible_reboot && !d.impact) throw Error('Подтвердите, что учли возможную перезагрузку.');
+  const status = f.querySelector('[role=status]');
+  status.textContent = 'Повторно сверяем план и версии…';
+  let reply;
+  try {
+    reply = await mutate(
+      op,
+      {
+        ...request,
+        start: r.start,
+        end: r.end,
+        plan: r.plan,
+        transaction: r.transaction,
+        confirm: true,
+        impact: !!d.impact,
+      },
+      node,
+    );
+  } finally {
+    status.textContent = '';
+  }
+  if (f.isConnected) {
+    close();
+    refresh();
+  }
+  toast(
+    reply.scheduled
+      ? 'Окно обслуживания сохранено'
+      : reply.unchanged
+        ? 'Пакеты уже установлены'
+        : 'Пакеты установлены. Версии проверены.',
+  );
+});
+on('package-cancel', (id) =>
+  confirmAction(
+    'Отменить окно обслуживания?',
+    'Ожидающие обновления на сервере ' + target() + ' не запустятся.',
+    'Отменить обновление',
+    async () => {
+      await mutate('package-cancel', { id, confirm: true });
+      refresh();
+    },
+  ),
+);
+on('reboot-review', async () => {
+  const node = state.node;
+  const system = await call('system-boot');
+  if (node !== state.node) return;
+  dialog(
+    'Перезагрузить сервер?',
+    form(
+      'reboot-approve',
+      html`
+        <p>
+          Остановятся все службы на сервере ${target()}. На время перезагрузки связь с ним
+          прервётся.
+        </p>
+        <p>
+          Откройте «Системные пакеты» после возвращения сервера, чтобы подтвердить новую загрузку и
+          проверить ядро.
+        </p>
+        ${field('host', 'Введите имя сервера · ' + system.hostname, '', { required: true, autocomplete: 'off' })}
+        ${toggle('confirm', 'Согласовано время простоя', false)}
+      `,
+      'Запросить перезагрузку',
+    ),
+  );
+  plans.set($('[data-form=reboot-approve]'), { node, system });
+});
+onForm('reboot-approve', async (d, f) => {
+  const { node, system } = plans.get(f);
+  if (!d.confirm || node !== state.node || d.host !== system.hostname)
+    throw Error('Сверьте имя сервера и подтвердите время простоя.');
+  await mutate('server-reboot', { boot: system.boot, confirmation: d.host, confirm: true }, node);
+  close();
+  refresh();
+  toast('Перезагрузка запрошена. Связь прервётся примерно через 15 секунд.');
+});

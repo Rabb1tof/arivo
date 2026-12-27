@@ -26,6 +26,7 @@ mod metrics;
 mod netchange;
 mod node;
 mod notify;
+mod packages;
 mod peer;
 mod permission;
 mod placement;

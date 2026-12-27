@@ -69,6 +69,9 @@ fn summary(data: &Value) -> Value {
             "source",
             "update_id",
             "snapshot",
+            "component",
+            "impact",
+            "end",
             "release",
             "instance",
             "method",
@@ -272,6 +275,39 @@ pub(super) async fn submit(
         (String::new(), String::new())
     };
     let mut details = summary(&data);
+    if matches!(op.name, "package-install" | "package-upgrade") {
+        details["Начало окна"] = json!(data["start"].as_i64());
+        details["Пакеты"] = json!(
+            data["packages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .filter(|v| v
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-+:~".contains(&b)))
+                .take(256)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if op.name == "app-update-start" {
+        let targets = data["targets"]
+            .as_array()
+            .context("Укажите порядок обновления")?
+            .iter()
+            .take(16)
+            .map(|p| {
+                format!(
+                    "{} · {}",
+                    field(p, "node").chars().take(64).collect::<String>(),
+                    field(p, "id").chars().take(85).collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>();
+        details["Порядок обновления"] = json!(targets.join(" → "));
+        details["Начало окна"] = json!(data["start"].as_i64());
+    }
     if op.name == "template-apply" {
         details["Переход на основную версию"] = json!(data["approval"]["major"] == true);
         details["План действует до"] = data["approval"]["expires"].clone();

@@ -213,6 +213,26 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("action", "string", true),
             ("version", "string", true),
         ],
+        "app-update-plan" => &[
+            ("targets", "array", true),
+            ("start", "integer", false),
+            ("end", "integer", false),
+        ],
+        "app-update-start" => &[
+            ("targets", "array", true),
+            ("id", "string", true),
+            ("created", "integer", true),
+            ("start", "integer", true),
+            ("end", "integer", true),
+            ("confirm", "boolean", true),
+            ("reviewed", "boolean", false),
+        ],
+        "app-update-resume" | "app-update-stop" => &[
+            ("id", "string", true),
+            ("confirm", "boolean", true),
+            ("start", "integer", false),
+            ("end", "integer", false),
+        ],
         "job-preview" => &[("cron", "string", true), ("zone", "string", true)],
         "job-save" => &[("job", "object", true)],
         "job-pause" | "job-delete" | "job-run" => {
@@ -258,6 +278,28 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("id", "string", true),
             ("values", "object", false),
             ("approval", "object", true),
+        ],
+        "package-install-plan" => &[("component", "string", true)],
+        "package-upgrade-plan" => &[
+            ("packages", "strings", true),
+            ("start", "integer", false),
+            ("end", "integer", false),
+        ],
+        "package-install" | "package-upgrade" => &[
+            ("component", "string", op.name == "package-install"),
+            ("packages", "strings", op.name == "package-upgrade"),
+            ("plan", "string", true),
+            ("transaction", "string", true),
+            ("start", "integer", true),
+            ("end", "integer", true),
+            ("confirm", "boolean", true),
+            ("impact", "boolean", false),
+        ],
+        "package-cancel" => &[("id", "string", true), ("confirm", "boolean", true)],
+        "server-reboot" => &[
+            ("boot", "string", true),
+            ("confirmation", "string", true),
+            ("confirm", "boolean", true),
         ],
         "catalog-check" => &[("package", "object", false)],
         "catalog-apply" => &[("hash", "string", true)],
@@ -356,6 +398,12 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
     }
     match op.name {
+        "app-update-plan" | "app-update-start" => {
+            fields["targets"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["node","id"],"properties":{"node":{"type":"string"},"id":{"type":"string"}}}});
+        }
+        "package-install-plan" | "package-install" => {
+            fields["component"] = json!({"type":"string","enum":crate::packages::COMPONENTS});
+        }
         "backup-save" => {
             fields["settings"] = json!({"type":"object","required":["kind","namespace","keep","password"],
                 "properties":{"kind":{"enum":["local","s3","sftp"]},"namespace":{"type":"string","maxLength":40},"keep":{"type":"integer","minimum":1,"maximum":90},

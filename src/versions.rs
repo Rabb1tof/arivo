@@ -307,6 +307,95 @@ pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Res
     Ok(Reviewed { hash, images })
 }
 
+/// Group deployments only use a normal single-instance version check. They
+/// cannot supply new Compose, Docker arguments, credentials, or port mappings.
+pub(crate) async fn batch(root: &Path, id: &str, refresh: bool) -> Result<Value> {
+    let item = runtime::active(root, id)?;
+    let c = &item.config;
+    ensure!(
+        item.runtime.running && c.template.is_empty(),
+        "Проверьте тип и состояние инстанса"
+    );
+    let status = project(root, id).await?;
+    let changed = status["available"] == true;
+    let mut backup = String::new();
+    if c.method == Method::Compose {
+        let dir = runtime::control_dir(root, &item);
+        let installed: Value = serde_json::from_slice(&runtime::read_limited(
+            &dir.join("compose.json"),
+            1024 * 1024,
+        )?)?;
+        let source = dir.join("compose-source.yaml");
+        let previous = if source.try_exists()? {
+            runtime::read_limited(&source, 512 * 1024)?
+        } else {
+            runtime::compose_source(&item)?
+        };
+        ensure!(
+            digest(&previous) == digest(runtime::compose_source(&item)?),
+            "Файл Compose менялся. Проверьте проект отдельно"
+        );
+        if changed && !c.repo.is_empty() {
+            let preview = runtime::preview_on(root, c, true).await?;
+            ensure!(
+                preview["revision"] == status["latest"] && preview["hash"] == digest(&previous),
+                "Меняется Compose или коммит. Обновите инстанс отдельно."
+            );
+        }
+        if changed
+            && installed["volumes"]
+                .as_object()
+                .is_some_and(|v| !v.is_empty())
+        {
+            backup = crate::backups::require_verified(root, &item, refresh).await?;
+        }
+    }
+    let warning = if !c.repo.is_empty() && changed {
+        "Проверьте изменения коммита и отсутствие миграций данных."
+    } else if changed {
+        "Сверьте совместимость образов и отсутствие миграций данных."
+    } else {
+        ""
+    };
+    let label = if status["kind"] == "git" {
+        field(&status, "latest")
+            .chars()
+            .take(12)
+            .collect::<String>()
+    } else {
+        let mut list = Vec::new();
+        for row in status["items"]
+            .as_array()
+            .context("Нет сведений об образах")?
+        {
+            ensure!(
+                row["source"] != "unknown",
+                "Не удалось проверить один из образов"
+            );
+            if row["available"] == true {
+                list.push(format!(
+                    "{} · {}",
+                    field(row, "name"),
+                    field(row, "latest")
+                        .trim_start_matches("sha256:")
+                        .chars()
+                        .take(12)
+                        .collect::<String>()
+                ));
+            }
+        }
+        list.join(", ")
+    };
+    let basis = digest(serde_json::to_vec(&(
+        item.fingerprint()?,
+        &status["check"],
+        &backup,
+    ))?);
+    Ok(
+        json!({"release":item.runtime.release,"check":status["check"],"basis":basis,"current":c.version,"next":label,"changed":changed,"backup":backup,"warning":warning}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -65,6 +65,11 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   await shot('api-key-mobile');
   await page.setViewportSize(viewport);
   await action('grant-full').click();
+  assert(await by('dialog [name=packages][value=restic]').isChecked());
+  await action('grant-no-packages').click();
+  assert.equal(await by('dialog [name=packages]:checked').count(), 0);
+  await action('grant-packages').click();
+  assert((await by('dialog [name=packages]:checked').count()) > 10);
   assert.equal(await by('dialog [name=rights]:checked').count(), 4);
   assert.equal(await by('dialog [name=nodes]:checked').count(), 1);
   await field('mode').selectOption('ask');

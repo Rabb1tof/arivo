@@ -51,6 +51,14 @@ impl Op {
                 | "catalog-apply"
                 | "template-apply"
                 | "backup-save"
+                | "package-refresh"
+                | "package-install"
+                | "package-upgrade"
+                | "package-cancel"
+                | "server-reboot"
+                | "app-update-start"
+                | "app-update-resume"
+                | "app-update-stop"
                 | "backup-discard"
                 | "access-log-save"
                 | "access-log-clear"
@@ -103,6 +111,111 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "panel",
+        "app-update-options",
+        "app-updates",
+        "read",
+        "Получить инстансы для последовательного обновления",
+    ),
+    Op::new(
+        "panel",
+        "app-update-status",
+        "app-updates",
+        "read",
+        "Этапы, результаты и остановка очереди",
+    ),
+    Op::new(
+        "panel",
+        "app-update-plan",
+        "app-updates",
+        "read",
+        "Проверить выбранные версии и копии по порядку",
+    ),
+    Op::new(
+        "panel",
+        "app-update-start",
+        "app-updates",
+        "install",
+        "Начать последовательное обновление группы",
+    ),
+    Op::new(
+        "panel",
+        "app-update-resume",
+        "app-updates",
+        "install",
+        "Продолжить с первого незавершённого шага",
+    ),
+    Op::new(
+        "panel",
+        "app-update-stop",
+        "app-updates",
+        "change",
+        "Приостановить или отменить очередь обновлений",
+    ),
+    Op::new(
+        "node",
+        "package-list",
+        "components",
+        "read",
+        "Доступные компоненты и обновления пакетного менеджера",
+    ),
+    Op::new(
+        "node",
+        "package-refresh",
+        "os-updates",
+        "change",
+        "Обновить метаданные доверенных источников ОС",
+    ),
+    Op::new(
+        "node",
+        "package-install-plan",
+        "package-install",
+        "read",
+        "Рассчитать установку разрешённого компонента",
+    ),
+    Op::new(
+        "node",
+        "package-install",
+        "package-install",
+        "install",
+        "Установить выбранный компонент и проверить версию",
+    ),
+    Op::new(
+        "node",
+        "package-upgrade-plan",
+        "os-updates",
+        "read",
+        "Проверить зависимости, перезапуски и окно обновления",
+    ),
+    Op::new(
+        "node",
+        "package-upgrade",
+        "os-updates",
+        "change",
+        "Выполнить согласованный план обновления ОС",
+    ),
+    Op::new(
+        "node",
+        "package-cancel",
+        "os-updates",
+        "change",
+        "Отменить ожидающее обновление пакетов",
+    ),
+    Op::new(
+        "node",
+        "system-boot",
+        "servers",
+        "read",
+        "Текущее ядро и возврат после перезагрузки",
+    ),
+    Op::new(
+        "node",
+        "server-reboot",
+        "reboot",
+        "change",
+        "Перезагрузить выбранный сервер с отдельным подтверждением",
+    ),
     Op::new(
         "node",
         "template-plan",
@@ -909,6 +1022,7 @@ pub struct Policy {
     pub mode: Mode,
     pub rules: Vec<Rule>,
     pub templates: Vec<String>,
+    pub packages: Vec<String>,
     pub full_spec: bool,
     // Snapshot when issuing a key. The server always rebuilds it on input.
     pub operations: Vec<String>,
@@ -955,6 +1069,14 @@ impl Policy {
                     .iter()
                     .all(|id| id == "3x-ui" || crate::deploy::slug(id)),
             "Проверьте идентификатор шаблона"
+        );
+        ensure!(
+            self.packages.len() <= crate::packages::COMPONENTS.len()
+                && self
+                    .packages
+                    .iter()
+                    .all(|p| crate::packages::COMPONENTS.contains(&p.as_str())),
+            "Выберите разрешённые системные компоненты"
         );
         self.operations = OPS
             .iter()
@@ -1037,6 +1159,12 @@ impl Policy {
             mode != Mode::Deny && (resource.is_empty() || self.permits(node, resource)),
             "Нет прав на выбранное действие или объект"
         );
+        if matches!(op.name, "package-install" | "package-install-plan") {
+            ensure!(
+                self.packages.iter().any(|pkg| data["component"] == *pkg),
+                "Компонент не разрешён для этого ключа"
+            );
+        }
         if !self.templates.is_empty() && matches!(op.name, "deploy" | "preview") {
             let template = field(&data["config"], "template");
             ensure!(

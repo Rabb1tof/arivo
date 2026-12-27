@@ -21,6 +21,23 @@ class Maintenance(unittest.TestCase):
     def panel(self,endpoint,**kw):
         return self.owner.send("panel/"+endpoint,kw)
 
+    def test_second_queue_cannot_overwrite_saved_progress_or_contact_targets(self):
+        step=dict(target=dict(node="local",id="shop:prod"),server="local",release="old",template=False,
+                  basis="stamp",backup="",warning="",state="failed",after="ready",message="health",at=1,
+                  **{"from":"1","to":"2"})
+        old=dict(id="existing",created=1,start=1,end=2,steps=[step],boot=str(uuid.uuid4()))
+        for state in ("waiting","running","stopping","paused"):
+            saved=old|dict(state=state)
+            with sqlite3.connect(self.db) as con:
+                con.execute("INSERT OR REPLACE INTO kv VALUES(?,?)",("application-wave",json.dumps(saved)))
+            refusal=self.owner.send("panel/app-update-start",dict(id="new",confirm=True,
+                targets=[dict(node="unreachable",id="shop:test")]),400)
+            self.assertIn("текущее обновление",refusal["error"])
+            self.assertEqual(self.panel("app-update-status")["plan"],saved)
+        self.assertEqual(self.panel("app-update-stop",id="existing",confirm=True)["state"],"cancelled")
+        response=self.owner.send("panel/app-update-start",dict(id="new",confirm=True,targets=[]),400)
+        self.assertNotIn("текущее обновление",response["error"])
+
     def test_inventory_and_schedule(self):
         self.assertEqual(self.panel("software",node="local")["checked"],0)
         scan=self.panel("scan-software",node="local")

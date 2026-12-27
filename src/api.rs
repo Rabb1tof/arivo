@@ -453,7 +453,7 @@ async fn auth_handler(
     let g = grant(&s, &h).await;
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
-            info["access_version"] = json!(3);
+            info["access_version"] = json!(4);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});
                 if let Some(id) = g.member {
@@ -755,7 +755,10 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
     match action {
         "software" | "scan-software" | "scan-updates" | "update-center" | "version-source"
         | "version-reminder" | "jobs" | "job-preview" | "job-save" | "job-pause" | "job-delete"
-        | "job-run" => maintenance::call(s, action, data).await,
+        | "job-run" | "app-update-options" | "app-update-status" | "app-update-plan"
+        | "app-update-start" | "app-update-resume" | "app-update-stop" => {
+            maintenance::call(s, action, data).await
+        }
         "access" => Ok(s.access.describe(&s.node)),
         "access-check" => {
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;

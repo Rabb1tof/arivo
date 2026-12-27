@@ -13,7 +13,9 @@ import {
   toast,
   stamp,
 } from './components.js';
-import { panel, refresh, backgroundRefresh } from './client.js';
+import { panel, state, refresh, backgroundRefresh } from './client.js';
+import { systemPackages } from './packages.js';
+import { batches } from './batches.js';
 import { versionCenter } from './software.js';
 
 let data;
@@ -78,6 +80,8 @@ const labels = {
   queued: 'Задание принято',
 };
 export async function updates(signal) {
+  if (state.accessVersion >= 4 && state.id === 'system') return systemPackages(signal);
+  if (state.accessVersion >= 4 && state.id === 'apps') return batches(signal);
   const center = await versionCenter(signal);
   const r = (data = await panel('release', {}, signal)),
     release = r.release;

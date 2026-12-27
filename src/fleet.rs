@@ -167,7 +167,14 @@ impl Link {
             ensure!(replies.len() < 16, "Слишком много заданий на агенте");
             replies.insert(id, reply);
         }
-        let seconds = if Node::read_only(op) { 25 } else { 900 };
+        let seconds = match op {
+            "package-list" | "package-install-plan" | "package-upgrade-plan" | "template-plan" => {
+                220
+            }
+            "backup-create" | "backup-verify" | "package-upgrade" | "package-install" => 7500,
+            _ if Node::read_only(op) => 25,
+            _ => 900,
+        };
         self.send(id, op, serde_json::to_vec(data)?)?;
         let response = loop {
             let result = tokio::time::timeout(Duration::from_secs(seconds), rx.changed()).await;
@@ -371,6 +378,9 @@ impl Fleet {
         link.request(op, &payload).await
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
+        if op.starts_with("package-") {
+            return control;
+        }
         if op == "system-update" {
             return control && updates;
         }
