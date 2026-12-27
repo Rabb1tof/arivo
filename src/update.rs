@@ -98,11 +98,12 @@ impl Track {
 pub fn preview(version: &str) -> bool {
     semver::Version::parse(version).is_ok_and(|v| !v.pre.is_empty())
 }
+fn official_pin(base: &str) -> Option<&str> {
+    base.strip_prefix(&format!("{RELEASES}/download/v"))
+        .filter(|s| semver::Version::parse(s).is_ok())
+}
 fn official(base: &str) -> bool {
-    base == format!("{RELEASES}/latest/download")
-        || base
-            .strip_prefix(&format!("{RELEASES}/download/v"))
-            .is_some_and(|s| semver::Version::parse(s).is_ok())
+    base == format!("{RELEASES}/latest/download") || official_pin(base).is_some()
 }
 fn supports(base: &str) -> bool {
     official(base)
@@ -404,7 +405,7 @@ fn status(root: &Path) -> Result<Value> {
     let base = base.trim().trim_end_matches('/');
     let mut result = json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":!base.is_empty(),
         "checked_track":cached.get("track").and_then(Value::as_str).unwrap_or("installed"),
-        "pinned":official(base)&&base.starts_with(&format!("{RELEASES}/download/v")),
+        "pinned":official_pin(base).is_some(),"pinned_version":official_pin(base),
         "official":official(base),"prerelease_supported":supports(base),
         "rollback":root.join("previous/arivo").is_file(),"last":last,"notes":cached["notes"]});
     annotate(&mut result, Track::parse(&cached).unwrap_or_default());

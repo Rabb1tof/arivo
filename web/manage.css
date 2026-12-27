@@ -521,6 +521,10 @@ form .error:not(:empty) {
 .release-order {
   gap: 5px;
 }
+.release-component > span {
+  max-width: min(47%, 22rem);
+  overflow-wrap: anywhere;
+}
 .release-component .grow {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -544,6 +548,7 @@ form .error:not(:empty) {
     grid-template-columns: auto minmax(0, 1fr) auto;
   }
   .release-component > span {
+    max-width: none;
     grid-column: 2/-1;
   }
   .release-layout .spread .btn {

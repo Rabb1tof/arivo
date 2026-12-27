@@ -21,6 +21,7 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh, go } from './client.js';
 import { nodeName } from './targets.js';
+import { branchPicker } from './dependency-branch.js';
 import { openDependencyUpdate, updateAction } from './dependency-update.js';
 
 const labels = {
@@ -55,6 +56,7 @@ export async function dependencies(top, p, signal) {
   let generation = 0;
   function draw(data) {
     current = data;
+    const picker = branchPicker(p, data, draw);
     paint(
       '#dependency-list',
       html`<div class="col">
@@ -64,16 +66,19 @@ export async function dependencies(top, p, signal) {
           data.reported
             ? html`
                 <small>${data.files.join(' · ')} · ${stamp(data.checked)}</small>
-                <span role="status">Найдено · ${data.total}</span>
+                <div class="spread wrap">
+                  <span role="status">Найдено · ${data.total}</span>${picker.start}
+                </div>
+                ${picker.info}
                 ${data.items.map(
-                  (c) =>
+                  (c, index) =>
                     html`<div class="grant-row">
-                      <b class="break">${c.name} · ${c.version}</b>
+                      ${picker.row(c, index)}
                       <small>${c.ecosystem} · ${c.source}</small>
                       ${c.findings.map((f) => html`<small class="break ${f.state === 'resolved' ? '' : 'warn'}">${f.code} · ${labels[f.state]} · ${f.fixed ? 'Исправление в ' + f.fixed : 'Версия исправления неизвестна'}</small>`)}
                     </div>`,
                 )}
-                ${pager('dependency-page', data)}
+                ${pager('dependency-page', data)} ${picker.footer}
               `
             : empty(
                 'Для этой сборки нет отчёта. Загрузите SBOM из CI или разверните проект из Git с lock-файлом.',

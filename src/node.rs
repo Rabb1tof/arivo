@@ -221,6 +221,13 @@ impl Node {
                 .context("Уже выполняется проверка на этом узле")?;
             return crate::software::collect(self).await;
         }
+        if action == "dependency-branch-plan" {
+            let _slot = self
+                .checks
+                .try_acquire()
+                .context("Идёт проверка проекта. Повторите после её завершения")?;
+            return crate::dependency_edit::call(self, false, data).await;
+        }
         if action == "source-access" {
             let operation = text(&data, "action")?.to_owned();
             let _slot = self
@@ -685,6 +692,7 @@ impl Node {
             "advisories" | "advisory-check" | "advisory-defer" => {
                 crate::advisories::call(self, action, &data).await
             }
+            "dependency-branch" => crate::dependency_edit::call(self, true, data).await,
             "dependencies" | "dependency-attach" | "dependency-requests" => {
                 crate::dependencies::call(self, action, &data).await
             }

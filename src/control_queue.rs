@@ -275,6 +275,21 @@ pub(super) async fn submit(
         (String::new(), String::new())
     };
     let mut details = summary(&data);
+    if op.name == "dependency-branch" {
+        let query = crate::dependency_edit::review_query(&data)?;
+        let review = node_call(s, node, "dependency-branch-plan", query).await?;
+        ensure!(
+            mode == Mode::Ask
+                && review["approval"] == data["approval"]
+                && review["artifact"] == data["artifact"]
+                && review["base"] == data["base"]
+                && review["id"] == data["id"]
+                && review["release"] == data["release"],
+            "План записи Git изменился. Получите актуальное сравнение"
+        );
+        // Persist only the node's redacted diff, never a caller's file body.
+        details = json!({"git_change":review});
+    }
     if matches!(op.name, "package-install" | "package-upgrade") {
         details["Начало окна"] = json!(data["start"].as_i64());
         details["Пакеты"] = json!(
@@ -588,6 +603,10 @@ async fn run(
             if value["runtime"]["release"].is_string() {
                 out["release"] = value["runtime"]["release"].clone()
             }
+            if record.op == "node.dependency-branch" {
+                out = json!({"branch":value["branch"],"commit":value["commit"],
+                    "verified":value["verified"],"base_current":value["base_current"]});
+            }
             if request.operation.name == "dependency-apply" {
                 out["release"] = value["release"].clone();
                 out["revision"] = value["revision"].clone();
@@ -646,10 +665,18 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
         .get(&id)
         .context("План недоступен. Запросите его заново")?;
     ensure!(pending_request.expires > now(), "Срок запроса истёк");
+    let write = if approve && record.op == "node.dependency-branch" {
+        Some(crate::dependency_edit::owner_grant(data)?)
+    } else {
+        None
+    };
     record.resolved_by = Some(g.owner.clone());
     record.state = if approve { "running" } else { "rejected" }.into();
     record.save(s).await?;
-    let request = pending.remove(&id).context("План устарел")?;
+    let mut request = pending.remove(&id).context("План устарел")?;
+    if let Some(access) = write {
+        request.data["write"] = access;
+    }
     drop(pending);
     s.node
         .db

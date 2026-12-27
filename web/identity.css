@@ -117,6 +117,23 @@
   font-weight: 700;
   line-height: 1.25;
 }
+.dependency-diff {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  min-width: 0;
+  align-items: baseline;
+}
+.dependency-diff small {
+  flex: 1 1 160px;
+}
+.dependency-diff code {
+  max-width: 100%;
+  color: var(--red);
+}
+.dependency-diff code + code {
+  color: var(--green);
+}
 .grant-row,
 .grant-review {
   min-width: 0;

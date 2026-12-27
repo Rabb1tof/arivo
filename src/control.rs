@@ -456,6 +456,17 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нужно право просмотра обращений"
         );
     }
+    if matches!(op.name, "dependency-branch-plan" | "dependency-branch") {
+        // These reuse the installation's read grant on the selected server.
+        // A per-resource deny or a lack of Git/plan access also blocks writes.
+        for action in ["source-access", "dependencies", "dependency-branch-plan"] {
+            let needed = permission::lookup("node", action).context("Неизвестная операция")?;
+            ensure!(
+                p.mode_for(needed, node, &resource) == Mode::Allow,
+                "Нужны права чтения зависимостей и подключений на сервере"
+            );
+        }
+    }
     if matches!(op.name, "dependency-plan" | "dependency-apply") {
         ensure!(
             p.templates.is_empty(),
@@ -519,6 +530,25 @@ async fn invoke(
     }
     queue::submit(s, a, op, node, data, mode).await
 }
+
+// Lists and successful mutations both return instance metadata. Neither
+// grants a delegated caller the owner's source credentials or launch settings.
+fn redact_instance(value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        for key in [
+            "connections",
+            "build",
+            "start",
+            "env",
+            "variables",
+            "compose_yaml",
+            "dns",
+        ] {
+            obj.remove(key);
+        }
+    }
+}
+
 async fn execute(
     s: &Web,
     a: &Actor,
@@ -597,6 +627,16 @@ async fn execute(
                 value["local"] = Value::Null;
             }
         }
+        "deploy" | "lifecycle" | "bind-domains" | "template-apply" | "dependency-apply" => {
+            redact_instance(&mut value);
+        }
+        "template-plan" => {
+            // A newer agent may include private network bindings that
+            // this panel cannot authorize.
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("dns");
+            }
+        }
         "projects" | "deployment-tasks" => {
             let attr = if op.name == "projects" {
                 "id"
@@ -609,20 +649,7 @@ async fn execute(
                     && p.mode_for(op, node, field(r, attr)) == Mode::Allow
             });
             for row in rows {
-                if let Some(obj) = row.as_object_mut() {
-                    // A viewer may inspect public state, not reuse source grants
-                    // or recover private commands and variables.
-                    for k in [
-                        "connections",
-                        "build",
-                        "start",
-                        "env",
-                        "variables",
-                        "compose_yaml",
-                    ] {
-                        obj.remove(k);
-                    }
-                }
+                redact_instance(row);
             }
         }
         "templates" => {

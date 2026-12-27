@@ -353,6 +353,12 @@ impl Fleet {
                 "Обновите агент до 0.11.1 для проверки компонентов и обновления зависимостей"
             );
         }
+        if matches!(op, "dependency-branch-plan" | "dependency-branch") {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 2)),
+                "Обновите агент до 0.11.2 для подготовки изменений в Git"
+            );
+        }
         // Old agents accept optional fields they cannot enforce. Never report
         // a verified connection or a private-only result from such an agent.
         if op == "source-access" && Self::needs_git_verification(data) {

@@ -35,7 +35,8 @@ def join(home, invitation, *flags, accepted=True):
 class AgentTests(unittest.TestCase):
     def setUp(self):
         fixture = serve()
-        self.panel, code, _ = fixture.__enter__()
+        self.panel, code, args = fixture.__enter__()
+        self.hub_home = Path(args[-1])
         self.addCleanup(fixture.__exit__, None, None, None)
         self.panel.enroll(code)
         with socket.socket() as sock:
@@ -61,6 +62,10 @@ class AgentTests(unittest.TestCase):
                         return item
             time.sleep(.1)
         self.fail("Timed out waiting for agent state")
+
+    def test_dependency_changes_need_review_and_an_owner_token_over_mtls(self):
+        from dependency_scenarios import check_delegation
+        check_delegation(self, agent, join)
 
     def test_private_repository_listing_is_scoped_in_http_and_mcp(self):
         from control_scenarios import machine,policy
@@ -177,7 +182,8 @@ class AgentTests(unittest.TestCase):
             prefix = "nodes/" + current["id"] + "/"
             self.assertTrue(self.panel.send(prefix + "overview")["host"]["boot_id"])
             self.panel.send(prefix + "save-storage", operation(minutes=5), 400)
-            for action, args in [("remove-instance", {"delete_data": True}),
+            for action, args in [("dependency-branch-plan", {}), ("dependency-branch", {}),
+                                 ("remove-instance", {"delete_data": True}),
                                  ("bind-domains", {"domains": []}),
                                  ("lifecycle", {"action": "stop"})]:
                 denial = self.panel.send(prefix + action, operation(id="api:prod", **args), 400)
