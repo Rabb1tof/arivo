@@ -414,7 +414,7 @@ impl Review {
         pull: Pull,
     ) -> Result<()> {
         let pin = resolve(auth, name, reference, current, pull).await?;
-        self.record(name, current, &pin.config, &pin.manifest);
+        self.record(name, current, pin.target(current), &pin.manifest);
         self.pins.push(pin);
         Ok(())
     }

@@ -256,6 +256,7 @@ pub(super) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
         }
         return Ok(
             json!({"supported":Path::new(SMART).is_file(),"detected":result.is_ok(),
+            "smart_install":crate::packages::manager().is_ok(),
             "devices":result.unwrap_or_default(),"table":readable,"prepared":choices}),
         );
     }

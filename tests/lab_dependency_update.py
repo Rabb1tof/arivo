@@ -105,7 +105,10 @@ def registry_update(panel, item, server, versions, tag, digest):
     new = projects(panel)[item["id"]]
     report = panel.node("dependencies", dict(id=item["id"]))
     assert result["healthy"] and result["release"] == new["runtime"]["release"] == report["release"]
-    assert report["artifact"] == plan["artifacts"][0]["target"] and not report["reported"]
+    actual = root("docker", "image", "inspect", "-f", "{{.Id}}", tag.rsplit(":",1)[0]+"@"+digest(versions[2]))
+    assert actual in [plan["artifacts"][0]["target"], plan["artifacts"][0]["manifest"]]
+    assert report["artifact"] == actual and not report["reported"]
+    assert not panel.node("dependency-plan", dict(source,release=report["release"]))["changed"]
     assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == original_tag
     assert not mutate(panel, "project-version", id=item["id"])["available"]
     print("ok  private registry digest check with no layer reads, stale tag refusal, pinned image and fresh report")
