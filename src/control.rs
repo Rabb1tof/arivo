@@ -332,7 +332,16 @@ pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Optio
 async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Result<Mode> {
     let p = &a.policy;
     ensure!(p.operations.contains(&op.id()), Denied);
-    let resource = permission::resource(op, data)?;
+    let resource = if matches!(op.name, "personal-template" | "personal-delete") {
+        ensure!(p.templates.is_empty() && p.permits(node, ""), Denied);
+        // Missing rows must still allow replay of the caller's own completed
+        // deletion receipt. New requests re-read the saved row before approval.
+        crate::personal::saved_origin(&s.node, data)
+            .await?
+            .unwrap_or_default()
+    } else {
+        permission::resource(op, data)?
+    };
     let servers = s.fleet.nodes(&s.node).await?;
     let list = servers.as_array().context("Нет серверов")?;
     let node = if op.name == "nodes" {
@@ -343,7 +352,38 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     } else {
         node
     };
-    let mode = p.check(op, node, &resource, data)?;
+    let mode = if op.name.starts_with("migration-") {
+        let source = text(data, "source")?;
+        ensure!(
+            node != source
+                && p.templates.is_empty()
+                && p.permits(node, "")
+                && p.permits(source, "")
+                && list.iter().any(|r| r["id"] == source),
+            "Нужен доступ к обоим серверам"
+        );
+        if op.name != "migration-status" {
+            ensure!(
+                list.iter()
+                    .filter(|r| r["id"] == source || r["id"] == node)
+                    .all(|r| r["control"] == true),
+                "На одном из серверов разрешено только наблюдение"
+            );
+        }
+        let (source_id, target_id) = s
+            .placements
+            .migration_instances(&s.node, op.name, data)
+            .await?;
+        let source_mode = p.check(op, source, &source_id, data)?;
+        let target_mode = p.check(op, node, &target_id, data)?;
+        if source_mode == Mode::Ask {
+            Mode::Ask
+        } else {
+            target_mode
+        }
+    } else {
+        p.check(op, node, &resource, data)?
+    };
     let server = list
         .iter()
         .find(|r| r["id"] == node)
@@ -474,28 +514,6 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нужен доступ и к наблюдателю, и к целевому серверу"
         );
         if p.check(op, observer, "", data)? == Mode::Ask {
-            return Ok(Mode::Ask);
-        }
-    }
-    if op.name.starts_with("migration-") {
-        let source = text(data, "source")?;
-        ensure!(
-            node != source
-                && p.templates.is_empty()
-                && p.permits(node, "")
-                && p.permits(source, "")
-                && list.iter().any(|r| r["id"] == source),
-            "Нужен доступ к обоим серверам"
-        );
-        if op.name != "migration-status" {
-            ensure!(
-                list.iter()
-                    .filter(|r| r["id"] == source || r["id"] == node)
-                    .all(|r| r["control"] == true),
-                "На одном из серверов разрешено только наблюдение"
-            );
-        }
-        if p.check(op, source, "", data)? == Mode::Ask {
             return Ok(Mode::Ask);
         }
     }
@@ -649,6 +667,7 @@ async fn dispatch(
                         | "deployment-tasks"
                         | "templates"
                         | "template-plan"
+                        | "personal-templates"
                         | "package-list"
                         | "package-requirements"
                         | "backup-status"
@@ -739,6 +758,28 @@ async fn execute(
         panel_call(s, human, op.name, data).await?
     };
     match op.name {
+        "personal-templates" => {
+            let projects = permission::lookup("node", "projects")
+                .context("Нет операции просмотра проектов")?;
+            // Even the summary includes the origin, variable names and plan.
+            // A second grant cannot contribute missing rights to this row.
+            let detail = permission::lookup("panel", "personal-template")
+                .context("Нет операции просмотра шаблона")?;
+            let items = value["items"]
+                .as_array_mut()
+                .context("Нет списка личных шаблонов")?;
+            items.retain(|row| {
+                let origin = field(row, "origin");
+                row["node"] == node
+                    && !origin.is_empty()
+                    && readers().any(|grant| {
+                        grant.permits(node, origin)
+                            && grant.mode_for(projects, node, origin) == Mode::Allow
+                            && grant.mode_for(detail, node, origin) == Mode::Allow
+                            && grant.mode_for(op, node, origin) == Mode::Allow
+                    })
+            });
+        }
         "placements" => {
             // The migration capability is independent of ordinary deployments.
             if let Some(rows) = value.as_array_mut() {

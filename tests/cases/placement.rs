@@ -346,6 +346,26 @@ async fn configuration_only_background_copy_requires_explicit_parallel_consent()
     let store = Placements::default();
     let mut config = draft();
     config["port"] = json!(0);
+    let group = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"deploy","targets":[c.first.id,c.second.id],"config":config}),
+    )
+    .await?;
+    assert_eq!(group["parallel_required"], true);
+    assert!(
+        invoke(
+            &c,
+            &store,
+            "placement-start",
+            json!({"id":group["id"],"config":config}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(c.first.machine.node.tasks.list().is_empty());
+    assert!(c.second.machine.node.tasks.list().is_empty());
     let initial = invoke(
         &c,
         &store,
@@ -355,6 +375,7 @@ async fn configuration_only_background_copy_requires_explicit_parallel_consent()
         }),
     )
     .await?;
+    assert!(initial.get("parallel_required").is_none());
     invoke(
         &c,
         &store,

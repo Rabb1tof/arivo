@@ -13,7 +13,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 use uuid::Uuid;
 
 const PREFIX: &str = "personal:";
@@ -77,12 +80,7 @@ fn purpose(key: &str) -> &'static str {
     }
 }
 
-fn scrub_environment(
-    service: &str,
-    primary: bool,
-    env: &mut Value,
-    fields: &mut BTreeMap<String, String>,
-) -> Result<()> {
+fn environment_keys(env: &Value) -> Result<BTreeMap<String, Option<String>>> {
     let mut values = BTreeMap::new();
     if let Some(map) = env.as_object() {
         for (k, v) in map {
@@ -98,7 +96,7 @@ fn scrub_environment(
             values.insert(k.into(), v);
         }
     }
-    let mut safe = json!({});
+    let mut keys = BTreeMap::new();
     for (name, original) in values {
         ensure!(variable(&name), "Проверьте имя переменной Compose");
         // Preserve a plain interpolation but drop every default and message.
@@ -113,44 +111,103 @@ fn scrub_environment(
             reference.is_some() || !original.contains('$'),
             "Для личного шаблона задайте сложное значение через одну переменную или используйте Compose из Git"
         );
-        let key = if let Some(source) = reference {
-            source.to_owned()
-        } else if primary {
-            name.clone()
-        } else {
-            let base = format!(
-                "{}_{}",
-                service.replace(['.', '-'], "_").to_ascii_uppercase(),
-                name
-            );
-            let mut unique = base.clone();
-            for index in 2.. {
-                if !fields.contains_key(&unique) {
-                    break;
-                }
-                unique = format!("{base}_{index}");
-            }
-            unique
-        };
-        ensure!(variable(&key), "Сократите имя переменной Compose");
-        fields
-            .entry(key.clone())
-            .or_insert_with(|| format!("{service} · {name}"));
-        safe[&name] = json!(format!("${{{key}:?}}"));
+        keys.insert(name, reference.map(str::to_owned));
     }
-    *env = safe;
-    Ok(())
+    Ok(keys)
+}
+
+fn free_key(base: &str, used: &mut BTreeSet<String>) -> Result<String> {
+    ensure!(base.is_ascii(), "Проверьте название переменной Compose");
+    let mut candidate = base[..base.len().min(120)].to_owned();
+    let mut index = 1;
+    while !used.insert(candidate.clone()) {
+        index += 1;
+        let suffix = format!("_{index}");
+        candidate = format!("{}{}", &base[..base.len().min(120 - suffix.len())], suffix);
+    }
+    ensure!(
+        variable(&candidate),
+        "Проверьте название переменной Compose"
+    );
+    Ok(candidate)
+}
+
+fn scrub_environments(
+    services: &serde_json::Map<String, Value>,
+    primary: &str,
+    fields: &mut BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Value>> {
+    // Discover every reference first, including references in later services
+    // and expressions with defaults. Only variable names cross this boundary.
+    let mut inputs = BTreeMap::new();
+    let mut references = BTreeSet::new();
+    for (name, row) in services {
+        if let Some(environment) = row.get("environment") {
+            let keys = environment_keys(environment)?;
+            references.extend(keys.values().flatten().cloned());
+            inputs.insert(name.as_str(), keys);
+        }
+    }
+    let mut used = fields
+        .keys()
+        .chain(&references)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut aliases = BTreeMap::new();
+    if let Some(keys) = inputs.get(primary) {
+        // Compose overlays panel inputs onto same-named variables of the
+        // main service. Keep those names for their destinations and move
+        // conflicting references to a single, independent input.
+        used.extend(keys.keys().cloned());
+        for (name, source) in keys {
+            if references.contains(name) && source.as_ref() != Some(name) {
+                let alias = free_key(name, &mut used)?;
+                let label = fields.remove(name).unwrap_or_else(|| purpose(name).into());
+                fields.insert(alias.clone(), format!("{name} · {label}"));
+                aliases.insert(name.clone(), alias);
+            }
+        }
+    }
+    let mut result = BTreeMap::new();
+    for (service, variables) in inputs {
+        let mut safe = json!({});
+        for (name, source) in variables {
+            let key = if let Some(source) = source {
+                aliases.get(&source).cloned().unwrap_or(source)
+            } else if service == primary {
+                name.clone()
+            } else {
+                let mut base = format!(
+                    "{}_{}",
+                    service.replace(['.', '-'], "_").to_ascii_uppercase(),
+                    name
+                );
+                if base.starts_with(|c: char| c.is_ascii_digit()) {
+                    base.insert(0, '_')
+                }
+                free_key(&base, &mut used)?
+            };
+            fields
+                .entry(key.clone())
+                .or_insert_with(|| format!("{service} · {name}"));
+            ensure!(fields.len() <= 128, "Слишком много переменных Compose");
+            safe[&name] = json!(format!("${{{key}:?}}"));
+        }
+        result.insert(service.into(), safe);
+    }
+    Ok(result)
 }
 
 fn scrub_inline(
     source: &[u8],
-    cfg: &Config,
+    primary: &str,
     fields: &mut BTreeMap<String, String>,
 ) -> Result<Value> {
     let doc: Value = serde_saphyr::from_slice(source).context("Не удалось прочитать Compose")?;
     let services = doc["services"]
         .as_object()
         .context("Проверьте сервисы Compose")?;
+    let mut environments = scrub_environments(services, primary, fields)?;
     let mut safe = json!({"services":{}});
     for group in ["networks", "volumes"] {
         if let Some(names) = doc[group].as_object() {
@@ -167,9 +224,9 @@ fn scrub_inline(
         {
             let allowed = match k.as_str() {
                 "environment" => {
-                    let mut env = v.clone();
-                    scrub_environment(name, name == &cfg.service, &mut env, fields)?;
-                    service[k] = env;
+                    service[k] = environments
+                        .remove(name)
+                        .context("Проверьте переменные Compose")?;
                     continue;
                 }
                 "ports" | "container_name" => continue,
@@ -250,7 +307,7 @@ fn compose_draft(recipe: &mut Draft, old: &Config, bytes: &[u8]) -> Result<()> {
     let cfg = &mut recipe.config;
     cfg.source = "compose.yaml".into();
     let raw = if old.template.is_empty() {
-        scrub_inline(bytes, cfg, &mut recipe.fields)?
+        scrub_inline(bytes, &plan.selected, &mut recipe.fields)?
     } else {
         // Only the original public signed document, never the resolved model
         // or the environment used to launch the source instance.
@@ -564,6 +621,22 @@ async fn save(node: &Node, fleet: &Fleet, data: &Value) -> Result<Value> {
     Ok(row)
 }
 
+async fn saved(node: &Node, data: &Value) -> Result<Option<Saved>> {
+    let id = Uuid::parse_str(text(data, "id")?).context("Выберите личный шаблон")?;
+    let server = field(data, "node");
+    Ok(node
+        .db
+        .load::<Saved>(&format!("{PREFIX}{id}"))
+        .await?
+        .filter(|r| r.id == id && (server.is_empty() || r.node == server)))
+}
+
+// An instance can be removed or redeployed after the template was saved.
+// Only the immutable origin on the panel is authoritative for delegated access.
+pub(crate) async fn saved_origin(node: &Node, data: &Value) -> Result<Option<String>> {
+    Ok(saved(node, data).await?.map(|row| row.origin))
+}
+
 pub(crate) async fn panel(node: &Node, fleet: &Fleet, op: &str, data: &Value) -> Result<Value> {
     if op == "personal-save" {
         return save(node, fleet, data).await;
@@ -578,13 +651,8 @@ pub(crate) async fn panel(node: &Node, fleet: &Fleet, op: &str, data: &Value) ->
             json!({"items":items.iter().filter(|r|server.is_empty()||r.node==server).map(Saved::summary).collect::<Vec<_>>()}),
         );
     }
-    let id = Uuid::parse_str(text(data, "id")?).context("Выберите личный шаблон")?;
-    let key = format!("{PREFIX}{id}");
-    let saved = node
-        .db
-        .load::<Saved>(&key)
+    let saved = saved(node, data)
         .await?
-        .filter(|r| r.id == id && (server.is_empty() || r.node == server))
         .context("Личный шаблон не найден")?;
     if op == "personal-template" {
         ensure!(
@@ -600,7 +668,7 @@ pub(crate) async fn panel(node: &Node, fleet: &Fleet, op: &str, data: &Value) ->
         op == "personal-delete" && data["confirm"] == true && data["plan"] == saved.plan,
         "Проверьте выбранный шаблон и подтвердите удаление"
     );
-    node.db.delete(&key).await?;
+    node.db.delete(&format!("{PREFIX}{}", saved.id)).await?;
     node.db
         .audit("project", format!("Удалён личный шаблон · {}", saved.name))
         .await?;
@@ -684,6 +752,82 @@ x-note: private-note
         );
         assert!(preview(&old, "stale", None).is_err());
         assert_eq!(old.config.env["TOKEN"], "private-token");
+        Ok(())
+    }
+
+    #[test]
+    fn inline_literals_keep_separate_inputs_from_current_and_later_references() -> Result<()> {
+        let mut old = item(Method::Compose)?;
+        old.config.env = BTreeMap::from([
+            ("TOKEN".into(), "fixture-a".into()),
+            ("TOKEN_2".into(), "fixture-b".into()),
+            ("DB_VALUE_2".into(), "fixture-c".into()),
+        ]);
+        old.config.compose_yaml = r#"services:
+  db:
+    image: backend:test
+    environment: ['VALUE=fixture-d', 'SHARED=${TOKEN}']
+  web:
+    image: frontend:test
+    environment:
+      TOKEN: fixture-e
+      OTHER: ${TOKEN}
+      DB_VALUE_4: ${DISPLAY}
+  worker:
+    image: worker:test
+    environment:
+      REUSE: ${TOKEN:?fixture-f}
+      REF: ${DB_VALUE:-fixture-g}
+      TAKEN: ${DB_VALUE_3}
+      LATER: ${TOKEN_3}
+"#
+        .into();
+        let draft = proposal(&old, None)?;
+        assert!(!json!(draft).to_string().contains("fixture-"));
+        let doc: Value = serde_json::from_str(&draft.config.compose_yaml)?;
+        let env = |name: &str| &doc["services"][name]["environment"];
+        assert_ne!(env("web")["TOKEN"], env("web")["OTHER"]);
+        assert_eq!(env("web")["OTHER"], env("worker")["REUSE"]);
+        assert_eq!(env("web")["OTHER"], env("db")["SHARED"]);
+        assert_ne!(env("db")["VALUE"], env("worker")["REF"]);
+        assert_eq!(env("web")["OTHER"], "${TOKEN_4:?}");
+        assert_eq!(env("db")["VALUE"], "${DB_VALUE_5:?}");
+        assert_eq!(env("worker")["REF"], "${DB_VALUE:?}");
+        let mut cfg = draft.config;
+        for key in draft.fields.keys() {
+            cfg.env.insert(key.clone(), format!("input-{key}"));
+        }
+        let plan = compose::plan(cfg.compose_yaml.as_bytes(), &cfg, "new")?;
+        assert!(plan.missing.is_empty());
+        let services = &plan.model["services"];
+        assert_eq!(services["web"]["environment"]["TOKEN"], "input-TOKEN");
+        assert_eq!(services["web"]["environment"]["OTHER"], "${TOKEN_4:?}");
+        assert_eq!(services["web"]["environment"]["DB_VALUE_4"], "${DISPLAY:?}");
+        assert_eq!(services["db"]["environment"]["VALUE"], "${DB_VALUE_5:?}");
+        assert!(services["web"]["environment"].get("DB_VALUE_5").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_inputs_are_unique_after_normalizing_service_names_and_truncating() -> Result<()> {
+        let long = "X".repeat(120);
+        let services = json!({
+            "2-db":{"environment":{"USER":"first"}},
+            "2.db":{"environment":["USER=second"]},
+            "other":{"environment":{(long.clone()):"third",(format!("{}Z",&long[..119])):"fourth"}},
+            "web":{"environment":{"VALUE":"${_2_DB_USER}","KEEP":"${_2_DB_USER_2}","SAME":"${SAME}"}}
+        });
+        let mut fields = BTreeMap::new();
+        let vars = scrub_environments(services.as_object().unwrap(), "web", &mut fields)?;
+        assert_eq!(vars["2-db"]["USER"], "${_2_DB_USER_3:?}");
+        assert_eq!(vars["2.db"]["USER"], "${_2_DB_USER_4:?}");
+        assert_eq!(vars["web"]["SAME"], "${SAME:?}");
+        assert_ne!(
+            vars["other"][&long],
+            vars["other"][format!("{}Z", &long[..119])]
+        );
+        assert_eq!(fields.len(), 7);
+        assert!(fields.keys().all(|k| variable(k)));
         Ok(())
     }
 

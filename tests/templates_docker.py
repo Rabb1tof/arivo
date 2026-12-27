@@ -29,7 +29,10 @@ def diagnosis(stderr):
                "manifest unknown", "failed to resolve", "unexpected status", "timeout",
                "conflicting options", "network mode", "network namespace", "namespace of",
                "is not running", "not found", "no such container", "is unhealthy", "dependency failed",
-               "address already in use", "port is already allocated", "no space left", "exit code")
+               "address already in use", "port is already allocated", "no space left", "exit code",
+               "cannot join network", "cannot share", "cannot set", "cannot start", "no such network",
+               "listen tcp", "listen udp", "failed to bind", "parse error", "unknown directive",
+               "failed to load", "plugin/acl", "failed to read", "no files matching")
     lower = stderr.lower()
     return ", ".join(m for m in markers if m in lower) or "unclassified engine error"
 
@@ -118,6 +121,18 @@ def run(directory, recipe, plainstats):
                 return docker("compose", "--project-name", project, "--env-file", "env",
                               "-f", "compose.json", *args, cwd=work, timeout=900)
             except RuntimeError as err:
+                # Only classify known diagnostics of the isolated DNS gate.
+                # Neither messages nor Compose config go into the report.
+                if name == "adguard-home" and args[0] == "up":
+                    gate = compose("ps", "--all", "--quiet", "dns")
+                    if re.fullmatch(r"[a-f0-9]{12,64}", gate):
+                        state = json.loads(docker("inspect", "-f", "{{json .State}}", gate))
+                        if state.get("Status") in {"created","running","paused","exited","dead","restarting"}:
+                            print("DNS gate", state["Status"], int(state["ExitCode"]),
+                                  diagnosis(state["Error"]), flush=True)
+                        out = subprocess.run(["docker", "logs", "--tail", "10", gate],
+                                             timeout=15, capture_output=True, encoding="utf-8", errors="replace")
+                        print("DNS process diagnostics", diagnosis(out.stdout + out.stderr), flush=True)
                 raise RuntimeError(f"{name} · compose {args[0]} · {err}") from err
 
         try:
