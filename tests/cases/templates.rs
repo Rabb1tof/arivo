@@ -89,10 +89,17 @@ fn catalog_includes_original_and_all_new_installable_recipes() -> Result<()> {
                 assert!(service.get("network_mode").is_none());
             }
             assert!(!service["image"].as_str().unwrap().ends_with(":latest"));
-            assert_eq!(
-                service.get("cap_add").is_some(),
-                matches!(id, "wg-easy" | "amneziawg")
-            );
+            match (id, name.as_str()) {
+                ("wg-easy" | "amneziawg", "app") => {
+                    assert_eq!(service["cap_add"], json!(["NET_ADMIN"]))
+                }
+                ("adguard-home", "dns") => {
+                    assert_eq!(service["cap_drop"], json!(["ALL"]));
+                    assert_eq!(service["cap_add"], json!(["NET_BIND_SERVICE"]));
+                    assert_eq!(service["read_only"], true);
+                }
+                _ => assert!(service.get("cap_add").is_none()),
+            }
         }
         let public = Deployment {
             config: cfg,

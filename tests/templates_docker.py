@@ -19,12 +19,30 @@ PROBE = "busybox:1.37.0"
 VPN = {"wg-easy", "amneziawg"}
 
 
+def diagnosis(stderr):
+    # Print only known engine diagnostics. Even the last raw error line can
+    # contain an expanded environment value, a private path or a registry URL.
+    markers = ("read-only file system", "read-only rootfs", "permission denied", "operation not permitted",
+               "no such file", "file exists", "not a directory", "executable file not found",
+               "failed to create task", "oci runtime", "error mounting", "mount source", "failed to start",
+               "no matching manifest", "pull access denied", "toomanyrequests", "unauthorized",
+               "manifest unknown", "failed to resolve", "unexpected status", "timeout",
+               "conflicting options", "network mode", "network namespace", "namespace of",
+               "is not running", "not found", "no such container", "is unhealthy", "dependency failed",
+               "address already in use", "port is already allocated", "no space left", "exit code",
+               "cannot join network", "cannot share", "cannot set", "cannot start", "no such network",
+               "listen tcp", "listen udp", "failed to bind", "parse error", "unknown directive",
+               "failed to load", "plugin/acl", "failed to read", "no files matching")
+    lower = stderr.lower()
+    return ", ".join(m for m in markers if m in lower) or "unclassified engine error"
+
+
 def docker(*args, cwd=None, timeout=180, stdin=None):
     # Avoid logging command arguments, keys and container output on failures.
     result = subprocess.run(["docker", *args], cwd=cwd, input=stdin, capture_output=True,
                             timeout=timeout, encoding="utf-8", errors="replace")
     if result.returncode:
-        raise RuntimeError(f"docker {args[0]} failed with status {result.returncode}")
+        raise RuntimeError(f"docker {args[0]} failed with status {result.returncode}: {diagnosis(result.stderr)}")
     return result.stdout.strip()
 
 
@@ -70,6 +88,7 @@ def check_ready(compose, recipe, count):
 
 def run(directory, recipe, plainstats):
     name = recipe["id"]
+    print("Checking isolated Docker fixture", name, flush=True)
     project = "arivo-test-" + secrets.token_hex(8)
     model = json.loads((directory / "compose.json").read_text())
     model["networks"] = {"default": {"internal": True}}
@@ -82,7 +101,12 @@ def run(directory, recipe, plainstats):
         else:
             assert "network_mode" not in service
         assert all(mount.split(":")[0] in model["volumes"] for mount in service.get("volumes", []))
-        assert service.get("cap_add", []) == (["NET_ADMIN"] if name in VPN else [])
+        if name == "adguard-home" and component == "dns":
+            assert service["image"].startswith("coredns/coredns:")
+            assert service["cap_drop"] == ["ALL"] and service["cap_add"] == ["NET_BIND_SERVICE"]
+            assert service["read_only"] and service["security_opt"] == ["no-new-privileges:true"]
+        else:
+            assert service.get("cap_add", []) == (["NET_ADMIN"] if name in VPN else [])
         assert service.get("devices", []) == (["/dev/net/tun:/dev/net/tun"] if name == "amneziawg" else [])
         if name in VPN | {"headscale", "adguard-home"}:
             assert "@sha256:" in service["image"]
@@ -98,8 +122,23 @@ def run(directory, recipe, plainstats):
         (work / "compose.json").write_text(json.dumps(model))
 
         def compose(*args):
-            return docker("compose", "--project-name", project, "--env-file", "env",
-                          "-f", "compose.json", *args, cwd=work, timeout=900)
+            try:
+                return docker("compose", "--project-name", project, "--env-file", "env",
+                              "-f", "compose.json", *args, cwd=work, timeout=900)
+            except RuntimeError as err:
+                # Only classify known diagnostics of the isolated DNS gate.
+                # Neither messages nor Compose config go into the report.
+                if name == "adguard-home" and args[0] == "up":
+                    gate = compose("ps", "--all", "--quiet", "dns")
+                    if re.fullmatch(r"[a-f0-9]{12,64}", gate):
+                        state = json.loads(docker("inspect", "-f", "{{json .State}}", gate))
+                        if state.get("Status") in {"created","running","paused","exited","dead","restarting"}:
+                            print("DNS gate", state["Status"], int(state["ExitCode"]),
+                                  diagnosis(state["Error"]), flush=True)
+                        out = subprocess.run(["docker", "logs", "--tail", "10", gate],
+                                             timeout=15, capture_output=True, encoding="utf-8", errors="replace")
+                        print("DNS process diagnostics", diagnosis(out.stdout + out.stderr), flush=True)
+                raise RuntimeError(f"{name} · compose {args[0]} · {err}") from err
 
         try:
             if network:

@@ -305,6 +305,7 @@ impl Placements {
             config.repo.is_empty() || !revision.is_empty(),
             "Агенты не подтвердили ревизию Git. Обновите агент перед размещением"
         );
+        let parallel_required = config.port == 0 && (running || steps.len() > 1);
         let plan = Plan {
             id: Uuid::new_v4().to_string(),
             instance: config.id(),
@@ -322,7 +323,7 @@ impl Placements {
             revision,
             fingerprint,
             migration: None,
-            parallel_required: running && config.port == 0,
+            parallel_required,
         };
         self.remember(plan)
     }

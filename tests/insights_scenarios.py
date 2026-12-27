@@ -122,6 +122,98 @@ class Insights(unittest.TestCase):
         for mode,properties in [("webhook",{}),("worker",{"port":8080}),("polling",{"port":8080,"domains":["app.example.test"]})]:
             self.owner.node("preview",operation(config=cfg|properties,delivery=mode),400)
 
+    def test_saved_personal_templates_enforce_origin_exceptions_in_http_mcp_and_groups(self):
+        import secrets
+        from http_smoke import Panel
+
+        def save(source, name):
+            draft = self.owner.node("personal-preview", dict(id=source, release=self.release))
+            return self.owner.send("panel/personal-save", dict(node="local", id=source,
+                release=self.release, name=name, plan=draft["plan"], confirm=True))
+
+        def rights(blocked, operation="node.projects", write=False):
+            return policy(zones=["applications", "personal"],
+                          rights=["read", "delete"] if write else ["read"], mode="allow",
+                          rules=[dict(operation=operation, node="local", resource=blocked, mode="deny")])
+
+        def issue(access):
+            return self.owner.send("panel/api-keys", dict(action="create",
+                name="templates-"+uuid.uuid4().hex[:6], policy=access))["token"]
+
+        def api(token, name, args, status=200):
+            return machine(self.owner, token, "control/panel/personal-"+name, args, status)
+
+        def rpc(token, name, args, denied=False):
+            packet = dict(jsonrpc="2.0", id=11, method="tools/call",
+                params=dict(name="panel_personal_"+name, arguments=args))
+            result = machine(self.owner, token, "mcp", packet)["result"]
+            self.assertEqual(result["isError"], denied)
+            if not denied:
+                return json.loads(result["content"][0]["text"])
+
+        def member(direct, group_policy):
+            name = "reader"+uuid.uuid4().hex[:8]
+            group = self.owner.send("panel/team", dict(action="group-create", name=name,
+                role="operator", policy=group_policy))["group"]
+            invitation = self.owner.send("panel/team", dict(action="invite", name=name,
+                role="operator", policy=direct, groups=[group["id"]]))
+            guest = Panel(self.owner.base)
+            guest.token = guest.send("auth/join", dict(name=name, code=invitation["code"],
+                password=secrets.token_urlsafe(24)))["token"]
+            return guest
+
+        hidden = save(self.app, "Private origin")
+        sibling = "store:test"
+        with sqlite3.connect(self.db) as db:
+            record = json.loads(db.execute("SELECT v FROM kv WHERE k=?", ("instance:"+self.app,)).fetchone()[0])
+            record["config"]["instance"] = "test"
+            db.execute("INSERT INTO kv VALUES(?,?)", ("instance:"+sibling, json.dumps(record)))
+            # The saved origin, not a live instance or caller-supplied value, anchors access.
+            db.execute("DELETE FROM kv WHERE k=?", ("instance:"+self.app,))
+        visible = save(sibling, "Allowed origin")
+        scope = dict(node="local")
+        private = dict(**scope, id=hidden["id"])
+        public = dict(**scope, id=visible["id"])
+        remove = operation(**private, plan=hidden["plan"], confirm=True)
+        token = issue(rights(self.app, write=True))
+        items = api(token, "templates", scope)
+        self.assertEqual([row["id"] for row in items["items"]], [visible["id"]])
+        self.assertEqual(items, rpc(token, "templates", scope))
+        self.assertNotIn("Private origin", json.dumps(items))
+        api(token, "template", private | {"origin": sibling}, 403)
+        rpc(token, "template", private, True)
+        api(token, "delete", remove, 403)
+        rpc(token, "delete", remove, True)
+        self.assertEqual(api(token, "template", public)["origin"], sibling)
+        self.assertEqual(rpc(token, "template", public)["origin"], sibling)
+        self.assertEqual(self.owner.send("panel/personal-template", private)["origin"], self.app)
+        self.assertEqual(self.owner.send("panel/inbox")["decisions"], 0)
+
+        no_view = issue(rights(self.app, "panel.personal-template", True))
+        self.assertEqual(api(no_view, "templates", scope), items)
+        api(no_view, "template", private, 403)
+        api(no_view, "delete", remove, 403)
+        api(issue(rights(self.app, "panel.personal-delete", True)), "delete", remove, 403)
+        subset = api(issue(rights(self.app, "panel.personal-templates")), "templates", scope)
+        self.assertEqual([row["id"] for row in subset["items"]], [visible["id"]])
+        # Each grant is evaluated as a whole. A projects-only group cannot
+        # complete an otherwise forbidden personal assignment.
+        guest = member(rights(self.app), policy(zones=["applications"]))
+        guest.send("panel/personal-template", private, 403)
+        self.assertEqual(guest.send("panel/personal-templates", scope), items)
+        split = member(rights(self.app), rights(self.app, "panel.personal-template"))
+        self.assertEqual(split.send("panel/personal-templates", scope), items)
+        split.send("panel/personal-template", private, 403)
+        combined = member(rights(self.app), rights(sibling))
+        rows = combined.send("panel/personal-templates", scope)["items"]
+        self.assertEqual({row["id"] for row in rows}, {hidden["id"], visible["id"]})
+        self.assertEqual(combined.send("panel/personal-template", private)["origin"], self.app)
+        allowed = operation(**public, plan=visible["plan"], confirm=True)
+        self.assertEqual(api(token, "delete", allowed, 202)["state"], "pending")
+        self.owner.send("panel/decision", dict(id=allowed["request_id"], approve=True))
+        self.assertEqual(api(token, "delete", allowed)["state"], "done")
+        self.assertEqual(api(token, "templates", scope)["items"], [])
+
     def test_storage_and_systemd_scopes_do_not_expand_through_jobs_or_mcp(self):
         reader=self.token(["disks"])
         limited=self.token(["disks","systemd"],True)

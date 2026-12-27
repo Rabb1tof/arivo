@@ -128,8 +128,10 @@ def compose(panel):
         assert container != new_container
         root("docker", "exec", new_container, "/bin/busybox", "test", "!", "-e", "/data/existing")
         root("docker", "exec", container, "/bin/busybox", "test", "-e", "/data/existing")
-        assert root("docker", "exec", new_container, "/bin/busybox", "printenv", "TOKEN") == "fresh"
-        assert root("docker", "exec", container, "/bin/busybox", "printenv", "TOKEN") == secret
+        # The minimal test image includes ash but not the printenv applet.
+        # Read only our synthetic value from the actual running container.
+        for name, expected in ((new_container, "fresh"), (container, secret)):
+            assert root("docker", "exec", name, "/bin/sh", "-ec", 'printf "%s" "$TOKEN"') == expected
         discard(panel, entry)
         print("ok  reusable Compose contains no environment values, source volume untouched, fresh data required")
     finally:
