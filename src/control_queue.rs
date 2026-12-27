@@ -58,11 +58,18 @@ pub(super) struct Pending {
 
 fn summary(data: &Value) -> Value {
     let mut result = json!({});
-    for (name, src) in [("", data), ("config.", &data["config"])] {
+    for (name, src) in [
+        ("", data),
+        ("config.", &data["config"]),
+        ("settings.", &data["settings"]),
+        ("job.", &data["job"]),
+    ] {
         for key in [
             "project",
             "source",
             "update_id",
+            "snapshot",
+            "release",
             "instance",
             "method",
             "template",
@@ -79,6 +86,13 @@ fn summary(data: &Value) -> Value {
             "delete_data",
             "target",
             "domain",
+            "kind",
+            "endpoint",
+            "bucket",
+            "namespace",
+            "keep",
+            "cron",
+            "zone",
             "host",
             "mode",
             "engine",
@@ -258,6 +272,17 @@ pub(super) async fn submit(
         (String::new(), String::new())
     };
     let mut details = summary(&data);
+    if op.name == "template-apply" {
+        details["Переход на основную версию"] = json!(data["approval"]["major"] == true);
+        details["План действует до"] = data["approval"]["expires"].clone();
+        details["Старая установка"] = json!(data["approval"]["reviewed_legacy"] == true);
+    }
+    if op.name == "catalog-apply" {
+        let state = node_call(s, node, "catalog-status", json!({})).await?;
+        if state["available"]["hash"] == data["hash"] {
+            details["Каталог"] = state["available"]["label"].clone();
+        }
+    }
     if !revision.is_empty() && data["edit"] != true {
         details["revision"] = json!(revision);
         data["placement_revision"] = json!(revision);

@@ -39,10 +39,17 @@ fn example(id: &str) -> Result<Config> {
 }
 
 #[test]
-fn catalog_matches_the_twenty_two_installable_recipes() -> Result<()> {
+fn catalog_includes_original_and_all_new_installable_recipes() -> Result<()> {
     let listing = list()?;
     let records = listing.as_array().unwrap();
-    assert_eq!(records.len(), 22);
+    assert!(records.len() >= 22);
+    assert_eq!(
+        std::fs::read_dir("templates")?
+            .flatten()
+            .filter(|e| e.path().join("compose.yaml").is_file())
+            .count(),
+        records.len()
+    );
     let mut ids = std::collections::BTreeSet::new();
     for record in records {
         let id = record["id"].as_str().unwrap();

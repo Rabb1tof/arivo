@@ -183,6 +183,37 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
     }
 }
 
+async fn check_catalog(s: &Web, id: &str, send: bool) -> Result<Value> {
+    let reply = command(s, id, "catalog-check", json!({})).await?;
+    if send && reply["available"] == true {
+        let revision = reply["revision"].as_u64().context("Нет номера каталога")?;
+        let marker = format!("notified-catalog:{id}");
+        if s.node.db.load::<u64>(&marker).await?.unwrap_or_default() < revision {
+            let msg = format!(
+                "Доступен каталог шаблонов {} · изменений {}",
+                field(&reply, "label"),
+                reply["changes"].as_array().map_or(0, Vec::len)
+            );
+            s.notify
+                .scheduled(
+                    &s.node.db,
+                    id,
+                    "updates",
+                    format!("catalog:{id}"),
+                    json!(revision),
+                    msg.clone(),
+                )
+                .await?;
+            s.node
+                .db
+                .record("update", Some((id, "check", "done")), msg)
+                .await?;
+            s.node.db.save(&marker, &revision).await?;
+        }
+    }
+    Ok(reply)
+}
+
 async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value) -> Result<()> {
     let catalogue = command(s, &inv.node, "templates", json!({})).await?;
     for row in &mut inv.rows {
@@ -192,7 +223,27 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
                 .and_then(|list| list.iter().find(|r| r["id"] == row.name))
             {
                 compare(row, field(recipe, "version"));
-                row.detail="Версия из встроенного каталога. Обновление рабочей установки выполняется отдельно.".into();
+                if let Some(app) = apps
+                    .as_array()
+                    .and_then(|list| list.iter().find(|r| r["id"] == row.project))
+                {
+                    let hash = field(app, "template_hash");
+                    if hash.is_empty() {
+                        row.status = "unknown".into();
+                        row.detail =
+                            "Прежняя установка. Требуется сверка исходного шаблона.".into();
+                    } else if hash != field(recipe, "hash") {
+                        if row.available.is_empty() && row.major.is_empty() {
+                            row.candidate(&format!(
+                                "Редакция {}",
+                                field(recipe, "hash").chars().take(12).collect::<String>()
+                            ));
+                        }
+                        row.detail="Изменилась инструкция установки. Откройте сравнение в карточке инстанса.".into();
+                    } else {
+                        row.detail = "Редакция шаблона совпадает с текущим каталогом.".into();
+                    }
+                }
             } else {
                 row.status = "unknown".into();
                 row.detail = "Нет данных о шаблоне".into();
@@ -470,6 +521,20 @@ pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<
                 panel.detail =
                     "Проверка канала Arivo ещё не выполнена или канал не настроен".into();
             }
+        }
+        if let Ok(status) = command(s, id, "catalog-status", json!({})).await {
+            let mut catalog = Component::new(
+                "catalog",
+                "Каталог шаблонов",
+                field(&status["active"], "label"),
+                "Arivo",
+            );
+            let label = field(&status["available"], "label");
+            if !label.is_empty() {
+                catalog.candidate(label);
+            }
+            catalog.managed = true;
+            inv.rows.push(catalog);
         }
         apply_links(&mut inv);
         db.save(&format!("versions:{id}"), &inv).await?;

@@ -1,4 +1,5 @@
-//! Only recipes compiled into this executor can request extra container rights.
+//! Only whitelisted IDs and system privileges compiled into the executor are
+//! supported. Signed updates may only change a privileged image within its repository.
 //! A repository's x-arivo extension is ignored, even when it copies a known id.
 use crate::{
     deploy::{Config, ContainerPort, Deployment, Method, Protocol},
@@ -53,8 +54,8 @@ pub struct Recipe {
     pub version: String,
     cpu: u16,
     memory: u32,
-    disk: u32,
-    port: u16,
+    pub(crate) disk: u32,
+    pub(crate) port: u16,
     #[serde(default)]
     notice: String,
     #[serde(default)]
@@ -62,11 +63,11 @@ pub struct Recipe {
     #[serde(default)]
     amd64: bool,
     #[serde(default)]
-    ports: Vec<ContainerPort>,
+    pub(crate) ports: Vec<ContainerPort>,
     #[serde(default)]
-    secrets: Vec<String>,
+    pub(crate) secrets: Vec<String>,
     #[serde(default)]
-    fields: BTreeMap<String, String>,
+    pub(crate) fields: BTreeMap<String, String>,
 }
 
 pub fn source(id: &str) -> Result<&'static [u8]> {
@@ -78,12 +79,102 @@ pub fn source(id: &str) -> Result<&'static [u8]> {
 }
 
 pub fn get(id: &str) -> Result<Recipe> {
+    metadata(source(id)?)
+}
+
+pub fn metadata(bytes: &[u8]) -> Result<Recipe> {
     #[derive(Deserialize)]
     struct Definition {
         #[serde(rename = "x-arivo")]
         recipe: Recipe,
     }
-    Ok(serde_saphyr::from_slice::<Definition>(source(id)?)?.recipe)
+    Ok(serde_saphyr::from_slice::<Definition>(bytes)?.recipe)
+}
+
+/// Validate data, not just provenance. The two kernel-assisted recipes may
+/// change only their pinned app image, without changing its repository.
+pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
+    let meta = metadata(bytes)?;
+    let docs = url::Url::parse(&meta.docs)?;
+    ensure!(
+        docs.scheme() == "https"
+            && docs.username().is_empty()
+            && docs.password().is_none()
+            && !meta.version.is_empty()
+            && meta.version.len() <= 90
+            && !meta.version.chars().any(|c| c.is_control())
+            && meta.secrets.len() + meta.fields.len() <= 100
+            && meta.ports.len() <= 16
+            && meta
+                .secrets
+                .iter()
+                .chain(meta.fields.keys())
+                .all(|k| !k.is_empty()
+                    && k.len() < 80
+                    && !k.starts_with("ARIVO_")
+                    && k.bytes()
+                        .all(|v| v.is_ascii_uppercase() || v.is_ascii_digit() || v == b'_')),
+        "Проверьте описание, адрес документации и переменные шаблона"
+    );
+    ensure!(
+        !meta.amd64 || cfg!(target_arch = "x86_64"),
+        "Шаблон только для AMD64"
+    );
+    let recipe: Value = serde_saphyr::from_slice(bytes)?;
+    if matches!(
+        id,
+        "plainstats" | "wg-easy" | "amneziawg" | "outline" | "gost" | "telemt" | "3x-ui"
+    ) {
+        let mut original: Value = serde_saphyr::from_slice(source(id)?)?;
+        if id == "plainstats" {
+            ensure!(
+                bytes == source(id)?,
+                "Для новой сборки Plainstats обновите Arivo"
+            );
+        } else {
+            let image = crate::util::text(&recipe["services"]["app"], "image")?;
+            let before = crate::util::text(&original["services"]["app"], "image")?;
+            ensure!(
+                image.split(':').next() == before.split(':').next() && crate::deploy::image(image),
+                "Нельзя менять источник системного образа"
+            );
+            if matches!(id, "wg-easy" | "amneziawg") {
+                ensure!(
+                    image
+                        .split_once('@')
+                        .is_some_and(|(_, hash)| crate::versions::image_id(hash)),
+                    "Для сетевого шаблона обязателен точный digest"
+                );
+            }
+            original["services"]["app"]["image"] = json!(image);
+            original["x-arivo"]["version"] = json!(meta.version);
+            ensure!(
+                original == recipe,
+                "Изменение системного шаблона требует новой версии исполнителя"
+            );
+        }
+    }
+    let cfg: Config = serde_json::from_value(
+        json!({"project":"catalog","instance":"test","method":"compose","service":"app","source":"compose.yaml"}),
+    )?;
+    ensure!(
+        recipe["services"]
+            .as_object()
+            .is_some_and(|s| s.values().all(|v| v
+                .get("image")
+                .is_none_or(|i| i.as_str().is_some_and(crate::deploy::image)))),
+        "Образ каталога должен быть задан явно"
+    );
+    let plan = crate::compose::plan(bytes, &cfg, "review")?;
+    ensure!(
+        id == "plainstats" || plan.builds.is_empty(),
+        "В каталоге разрешены только готовые образы"
+    );
+    ensure!(
+        recipe["services"]["app"].is_object(),
+        "Нет основного сервиса app"
+    );
+    Ok(())
 }
 
 pub fn list() -> Result<Value> {
@@ -104,7 +195,7 @@ pub fn list() -> Result<Value> {
 
 pub fn validate(cfg: &Config) -> Result<()> {
     let id = cfg.template.as_str();
-    let entry = get(id)?;
+    let entry = crate::recipes::meta(cfg)?;
     ensure!(
         cfg.method == Method::Compose
             && cfg.service == "app"
@@ -185,9 +276,11 @@ fn endpoint(host: &str) -> Result<()> {
 /// Check the merged variables, after saved credentials have been restored on edit.
 pub fn check_inputs(cfg: &Config, bytes: &[u8]) -> Result<()> {
     validate(cfg)?;
-    let id = cfg.template.as_str();
-    ensure!(source(id)? == bytes, "Содержимое шаблона изменилось");
-    let meta = get(id)?;
+    ensure!(
+        crate::recipes::bytes(cfg)?.as_ref() == bytes,
+        "Содержимое шаблона изменилось"
+    );
+    let meta = crate::recipes::meta(cfg)?;
     for key in meta.secrets.iter().chain(meta.fields.keys()) {
         let value = cfg
             .env
@@ -220,6 +313,10 @@ pub fn check_inputs(cfg: &Config, bytes: &[u8]) -> Result<()> {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b)),
                 "Проверьте часовой пояс"
+            ),
+            _ if meta.fields.contains_key(key) => ensure!(
+                value.len() <= 512 && !value.contains(['\n', '\r', '\0']),
+                "Проверьте значение {key}"
             ),
             _ => ensure!(
                 (16..=128).contains(&value.len())
@@ -287,7 +384,7 @@ pub fn configure(model: &mut Value, cfg: &Config) {
 
 pub fn check_host(cfg: &Config) -> Result<()> {
     ensure!(
-        !get(&cfg.template)?.amd64 || cfg!(target_arch = "x86_64"),
+        !crate::recipes::meta(cfg)?.amd64 || cfg!(target_arch = "x86_64"),
         "Для выбранной версии шаблона опубликован только образ AMD64"
     );
     if cfg.template == "amneziawg" {

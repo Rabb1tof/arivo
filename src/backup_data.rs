@@ -1,0 +1,379 @@
+//! Capture only after every writer to the selected Compose volumes has stopped.
+//! Resume the original installation before encrypting or uploading the copy.
+use super::*;
+use std::io::Read;
+use std::process::Stdio;
+
+pub(super) fn database(image: &str) -> Option<&'static str> {
+    match image.split([':', '@']).next()? {
+        "postgres" | "docker.io/library/postgres" | "ghcr.io/immich-app/postgres" => {
+            Some("postgres")
+        }
+        "mariadb" | "docker.io/library/mariadb" => Some("mariadb"),
+        _ => None,
+    }
+}
+pub(super) async fn docker(args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(
+        output(program("/usr/bin/docker").args(args), 90, 2 * 1024 * 1024).await?,
+    )?
+    .trim()
+    .to_owned())
+}
+pub(super) async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    ensure!(
+        from.canonicalize()? == from && fs::symlink_metadata(from)?.is_dir() && !to.try_exists()?,
+        "Неверная папка данных"
+    );
+    crate::uninstall::check_tree(from)?;
+    output(
+        program("/usr/bin/cp")
+            .args(["--archive", "--one-file-system", "--reflink=auto", "--"])
+            .arg(from)
+            .arg(to),
+        3600,
+        1024,
+    )
+    .await
+    .context("Не удалось скопировать том. Проверьте свободное место")?;
+    Ok(())
+}
+async fn dump(service: &str, id: &str, db: &str, dir: &Path) -> Result<String> {
+    let file = format!("{service}-{db}.sql");
+    ident(&file)?;
+    let dest = dir.join(&file);
+    let stream = fs::File::create_new(&dest)?;
+    let script = if db == "postgres" {
+        r#"export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_dumpall --no-password -U "${POSTGRES_USER:-postgres}""#
+    } else {
+        r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; exec mariadb-dump -uroot --all-databases --single-transaction --quick --events --routines --triggers"#
+    };
+    let status = tokio::time::timeout(
+        Duration::from_secs(1800),
+        program("/usr/bin/docker")
+            .args(["exec", id, "sh", "-ec", script])
+            .stdout(Stdio::from(stream))
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .context("Истекло время создания дампа")??;
+    ensure!(
+        status.success() && fs::metadata(dest)?.len() > 0,
+        "Не удалось получить дамп {db} из {service}. Проверьте доступ к базе"
+    );
+    Ok(file)
+}
+
+fn sqlite_copy(source: &Path, out: &Path) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path = source.as_os_str().to_owned();
+        path.push(suffix);
+        match fs::symlink_metadata(path) {
+            Ok(m) => ensure!(m.is_file(), "Рядом с базой SQLite обнаружена ссылка"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let db = Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+    let status: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    ensure!(status == "ok", "База SQLite не прошла проверку");
+    db.backup("main", out, None::<fn(rusqlite::backup::Progress)>)?;
+    Ok(())
+}
+fn sqlite_dumps(base: &Path, dest: &Path) -> Result<Vec<String>> {
+    let mut list = Vec::new();
+    let mut stack = vec![base.to_owned()];
+    let mut mapping = BTreeMap::new();
+    while let Some(dir) = stack.pop() {
+        for file in fs::read_dir(dir)? {
+            let file = file?;
+            let ty = file.file_type()?;
+            if ty.is_dir() {
+                stack.push(file.path());
+                continue;
+            }
+            if !ty.is_file() || file.metadata()?.len() < 100 {
+                continue;
+            }
+            let mut magic = [0; 16];
+            fs::File::open(file.path())?.read_exact(&mut magic)?;
+            if magic != *b"SQLite format 3\0" {
+                continue;
+            }
+            ensure!(list.len() < 480, "Слишком много отдельных файлов SQLite");
+            let name = format!("sqlite-{}.db", list.len() + 1);
+            let source = file.path();
+            sqlite_copy(&source, &dest.join(&name))
+                .context("Не удалось создать согласованную копию SQLite")?;
+            mapping.insert(
+                name.clone(),
+                source.strip_prefix(base)?.to_string_lossy().to_string(),
+            );
+            list.push(name);
+        }
+    }
+    write_atomic(
+        &dest.join("sqlite.json"),
+        serde_json::to_vec(&mapping)?,
+        0o600,
+    )?;
+    Ok(list)
+}
+
+pub(super) async fn assert_stopped(volume: &str) -> Result<()> {
+    let writers = docker(&["ps", "--filter", &format!("volume={volume}"), "--quiet"]).await?;
+    ensure!(
+        writers.is_empty(),
+        "Том {volume} используется работающим контейнером"
+    );
+    Ok(())
+}
+
+async fn live(item: &Deployment, model: &Value) -> Result<BTreeMap<String, String>> {
+    let key = item.config.runtime();
+    let report=docker(&["ps","-a","--no-trunc","--filter",&format!("label=com.docker.compose.project={key}"),"--format",
+        r#"{{.ID}} {{.State}} {{.Label "com.docker.compose.service"}} {{.Label "io.arivo.instance"}} {{.Label "io.arivo.release"}}"#]).await?;
+    let mut running = BTreeMap::new();
+    for line in report.lines() {
+        let parts: Vec<_> = line.split_ascii_whitespace().collect();
+        ensure!(
+            parts.len() == 5
+                && valid_hash(parts[0])
+                && parts[3] == key
+                && parts[4] == &item.runtime.release[..12]
+                && model["services"].get(parts[2]).is_some(),
+            "Не подтверждён владелец контейнера"
+        );
+        ensure!(
+            parts[1] == "running"
+                && running
+                    .insert(parts[2].to_owned(), parts[0].to_owned())
+                    .is_none(),
+            "Сначала приведите все службы инстанса в рабочее состояние"
+        );
+    }
+    if item.runtime.running {
+        ensure!(
+            running.len() == model["services"].as_object().context("Нет служб")?.len(),
+            "Запущены не все службы приложения"
+        );
+    } else {
+        ensure!(running.is_empty(), "Проверьте состояние инстанса");
+    }
+    Ok(running)
+}
+async fn stop(ids: Vec<&str>) -> Result<()> {
+    if !ids.is_empty() {
+        output(
+            program("/usr/bin/docker")
+                .args(["stop", "--time", "40"])
+                .args(ids),
+            180,
+            128 * 1024,
+        )
+        .await
+        .context("Не удалось остановить запись данных")?;
+    }
+    Ok(())
+}
+
+pub(super) async fn capture(root: &Path, item: &Deployment, folder: &Path) -> Result<Snapshot> {
+    let cfg = &item.config;
+    ensure!(
+        cfg.method == Method::Compose,
+        "Выберите приложение Compose или приложение из шаблона"
+    );
+    let frozen = runtime::control_dir(root, item);
+    let file = if cfg.template.is_empty() {
+        "compose-source.yaml"
+    } else {
+        "template.yaml"
+    };
+    let source = if frozen.join(file).try_exists()? {
+        regular(&frozen, file, 512 * 1024)?
+    } else {
+        runtime::compose_source(item)?
+    };
+    let release = &item.runtime.release;
+    ensure!(
+        release.len() == 32 && release.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Неверная версия инстанса"
+    );
+    let model = crate::compose::plan(&source, cfg, &release[..12])?.model;
+    let mut actual: Value =
+        serde_json::from_slice(&regular(&frozen, "compose.json", 1024 * 1024)?)?;
+    for (name, svc) in actual["services"]
+        .as_object_mut()
+        .context("Нет записанных служб Compose")?
+    {
+        svc["image"] = model["services"][name]["image"].clone();
+        svc.as_object_mut()
+            .context("Проверьте установленный сервис")?
+            .remove("labels");
+    }
+    let images = regular(&frozen, "compose-images.json", 65536)?;
+    let recorded: BTreeMap<String, String> = serde_json::from_slice(&images)?;
+    ensure!(
+        actual == model
+            && model["services"].as_object().is_some_and(
+                |s| s.len() == recorded.len() && s.keys().all(|k| recorded.contains_key(k))
+            ),
+        "Описание Compose или состав томов изменились"
+    );
+    write_atomic(
+        &folder.join("deployment.json"),
+        serde_json::to_vec(item)?,
+        0o600,
+    )?;
+    write_atomic(&folder.join("source.yaml"), source, 0o600)?;
+    write_atomic(&folder.join("images.json"), images, 0o600)?;
+    for name in ["outline.crt", "outline.key"] {
+        if frozen.join(name).try_exists()? {
+            write_atomic(&folder.join(name), regular(&frozen, name, 65536)?, 0o600)?;
+        }
+    }
+    let key = cfg.runtime();
+    let volumes = folder.join("volumes");
+    let dumps = folder.join("dumps");
+    fs::create_dir(&volumes)?;
+    fs::create_dir(&dumps)?;
+    let mut sources = BTreeMap::new();
+    for name in model["volumes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|v| v.keys())
+    {
+        let label = format!("{key}_{name}");
+        let record = crate::uninstall::volume_stamp(&key, &label).await?;
+        sources.insert(name.clone(), record);
+    }
+    let running = live(item, &model).await?;
+    let engine = |name: &str| database(field(&model["services"][name], "image"));
+    let mut exports = Vec::new();
+    let capture: Result<()> = async {
+        stop(
+            running
+                .iter()
+                .filter(|(k, _)| engine(k).is_none())
+                .map(|(_, v)| v.as_str())
+                .collect(),
+        )
+        .await?;
+        for (name, container) in &running {
+            if let Some(db) = engine(name) {
+                exports.push(dump(name, container, db, &dumps).await?);
+            }
+        }
+        stop(
+            running
+                .iter()
+                .filter(|(k, _)| engine(k).is_some())
+                .map(|(_, v)| v.as_str())
+                .collect(),
+        )
+        .await?;
+        for (name, (stamp, source)) in &sources {
+            let label = format!("{key}_{name}");
+            assert_stopped(&label).await?;
+            ensure!(
+                crate::uninstall::volume_stamp(&key, &label).await?.0 == *stamp,
+                "Том заменён во время копирования"
+            );
+            copy_tree(source, &volumes.join(name)).await?;
+            assert_stopped(&label).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if !running.is_empty() {
+        output(
+            crate::containers::compose_cmd(root, item).args([
+                "up",
+                "--detach",
+                "--no-recreate",
+                "--no-build",
+                "--pull",
+                "never",
+                "--wait",
+                "--wait-timeout",
+                "120",
+            ]),
+            165,
+            256 * 1024,
+        )
+        .await
+        .context("Не удалось возобновить приложение. Проверьте состояние в «Проекты»")?;
+        ensure!(
+            crate::containers::running(item).await?,
+            "Проверьте запуск приложения после создания копии"
+        );
+    }
+    capture?;
+    exports.extend(tokio::task::spawn_blocking(move || sqlite_dumps(&volumes, &dumps)).await??);
+    let raw = output(
+        program("/usr/bin/du")
+            .args(["--summarize", "--bytes", "--"])
+            .arg(folder),
+        300,
+        4096,
+    )
+    .await?;
+    let size = std::str::from_utf8(&raw)?
+        .split_whitespace()
+        .next()
+        .context("Нет размера копии")?
+        .parse::<u64>()?;
+    Ok(Snapshot {
+        id: cfg.id(),
+        release: release.clone(),
+        fingerprint: item.fingerprint()?,
+        created: now(),
+        volumes: sources.into_keys().collect(),
+        exports,
+        bytes: size,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn read_sqlite_export_and_ignore_unrelated_links() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("files");
+        let out = root.path().join("dumps");
+        fs::create_dir(&dir)?;
+        fs::create_dir(&out)?;
+        let db = rusqlite::Connection::open(dir.join("app.sqlite"))?;
+        db.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE test(v TEXT);INSERT INTO test VALUES('from-volume');")?;
+        std::os::unix::fs::symlink(dir.join("app.sqlite"), dir.join("linked"))?;
+        let exports = sqlite_dumps(&dir, &out)?;
+        assert_eq!(exports, vec!["sqlite-1.db"]);
+        let restored = rusqlite::Connection::open(out.join(&exports[0]))?;
+        assert_eq!(
+            restored.query_row("SELECT v FROM test", [], |r| r.get::<_, String>(0))?,
+            "from-volume"
+        );
+        assert_eq!(database("postgres:17.2-alpine"), Some("postgres"));
+        assert_eq!(database("mariadb:11"), Some("mariadb"));
+        assert_eq!(database("example.org/user/postgres:17"), None);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn dump_target_is_validated_before_the_docker_call() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(
+            dump("../foreign", "none", "postgres", root.path())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+}

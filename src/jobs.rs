@@ -15,6 +15,8 @@ struct Job {
     notify: bool,
     paused: bool,
     source: String,
+    instance: String,
+    verify: bool,
     next: Vec<i64>,
     last_slot: i64,
     running: Option<Uuid>,
@@ -64,7 +66,7 @@ async fn validate(s: &Web, job: &Job) -> Result<()> {
     ensure!(
         matches!(
             job.action.as_str(),
-            "updates" | "inventory" | "cleanup" | "summary"
+            "updates" | "inventory" | "cleanup" | "summary" | "catalog" | "backup"
         ),
         "Выберите штатное действие Arivo"
     );
@@ -83,6 +85,25 @@ async fn validate(s: &Web, job: &Job) -> Result<()> {
             && job.targets.len() <= 16
             && job.targets.iter().collect::<BTreeSet<_>>().len() == job.targets.len(),
         "Выберите от 1 до 16 разных серверов"
+    );
+    if job.action == "backup" {
+        ensure!(
+            job.targets.len() == 1
+                && job
+                    .instance
+                    .split_once(':')
+                    .is_some_and(|(p, i)| crate::deploy::slug(p) && crate::deploy::slug(i)),
+            "Выберите один сервер и инстанс"
+        );
+    } else {
+        ensure!(
+            job.instance.is_empty() && !job.verify,
+            "Настройка относится к резервным копиям"
+        );
+    }
+    ensure!(
+        job.action == "updates" || job.source.is_empty(),
+        "Выбор источника доступен только для проверки версий"
     );
     let nodes = s.fleet.nodes(&s.node).await?;
     let list = nodes.as_array().context("Нет узлов")?;
@@ -174,6 +195,7 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
             ensure!(
                 other.action != j.action
                     || other.source != j.source
+                    || other.instance != j.instance
                     || !j.targets.iter().any(|id| other.targets.contains(id)),
                 "Такое задание уже есть. Измените его в списке заданий"
             );
@@ -186,6 +208,10 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 .context("Задание удалено")?
         };
         prior.clean(s.maintenance.boot);
+        ensure!(
+            prior.id.is_empty() || ((prior.action == "backup") == (j.action == "backup")),
+            "Создайте отдельное задание для резервного копирования"
+        );
         ensure!(prior.running.is_none(), "Дождитесь завершения задания");
         if j.id.is_empty() {
             j.id = Uuid::new_v4().to_string()
@@ -246,6 +272,43 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64) -> Result<String> {
         "Агент в режиме наблюдения"
     );
     match j.action.as_str() {
+        "backup" => {
+            let projects = command(s, id, "projects", json!({})).await?;
+            let current = projects
+                .as_array()
+                .and_then(|list| {
+                    list.iter()
+                        .find(|r| r["id"] == j.instance && r["method"] == "compose")
+                })
+                .context("Инстанс для резервного копирования не найден")?;
+            let saved = command(
+                s,
+                id,
+                "backup-create",
+                json!({"id":j.instance,"release":current["runtime"]["release"],"confirm":true}),
+            )
+            .await?;
+            if j.verify {
+                command(
+                    s,
+                    id,
+                    "backup-verify",
+                    json!({"id":j.instance,"snapshot":saved["snapshot"],"confirm":true}),
+                )
+                .await?;
+                Ok(format!("{} · копия создана и проверена", j.instance))
+            } else {
+                Ok(format!("{} · копия создана", j.instance))
+            }
+        }
+        "catalog" => {
+            let result = super::check_catalog(s, id, j.notify).await?;
+            Ok(format!(
+                "Каталог · {} · изменений {}",
+                field(&result, "label"),
+                result["changes"].as_array().map_or(0, Vec::len)
+            ))
+        }
         "inventory" | "updates" => {
             let src = if j.action == "inventory" {
                 "inventory"
@@ -295,6 +358,27 @@ async fn finish(s: &Web, j: &Job, run: Uuid, at: i64, actor: &str) -> Result<()>
         let ok = result.is_ok();
         failed |= !ok;
         let msg = result.unwrap_or_else(|e| e.to_string().chars().take(240).collect());
+        if !ok && j.notify && j.action == "backup" {
+            let warning = format!("Ошибка резервной копии · {} · {id} · {msg}", j.instance);
+            if let Err(e) = s
+                .notify
+                .scheduled(
+                    &s.node.db,
+                    id,
+                    "urgent",
+                    format!("backup-failed:{}", j.id),
+                    json!(run),
+                    warning,
+                )
+                .await
+            {
+                let _ = s
+                    .node
+                    .db
+                    .audit("error", format!("Уведомление о сбое копирования · {e}"))
+                    .await;
+            }
+        }
         s.node
             .db
             .record(

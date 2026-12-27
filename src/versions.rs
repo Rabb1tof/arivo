@@ -36,7 +36,7 @@ pub fn field<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
-fn manifest<'a>(v: &'a Value, arch: &str) -> Option<(&'a str, &'a str)> {
+pub(crate) fn manifest<'a>(v: &'a Value, arch: &str) -> Option<(&'a str, &'a str)> {
     let rows = v
         .as_array()
         .map(Vec::as_slice)

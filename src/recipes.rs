@@ -1,0 +1,598 @@
+//! Independent, signed catalog. Both the index and individual documents are
+//! signed. A deployment keeps just its own verifiable document, never a link
+//! to a mutable on-disk YAML file.
+use crate::{
+    deploy::Config,
+    node::Node,
+    now, templates,
+    util::{digest, field, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use ed25519_dalek::{Signature, VerifyingKey, pkcs8::DecodePublicKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+const KEY: &str = include_str!("../packaging/release.pub");
+const INDEX: &str = "https://api.github.com/repos/Rabb1tof/arivo/releases?per_page=50";
+const LIMIT: usize = 480 * 1024;
+const ACTIVE: &str = "recipes:active";
+const PRIOR: &str = "recipes:previous";
+const NEXT: &str = "recipes:candidate";
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signed {
+    pub payload: String,
+    pub signature: String,
+}
+impl Signed {
+    fn verify(&self, key: &VerifyingKey) -> Result<()> {
+        let sig = data_encoding::BASE64
+            .decode(self.signature.as_bytes())
+            .context("Неверный формат подписи")?;
+        key.verify_strict(self.payload.as_bytes(), &Signature::from_slice(&sig)?)
+            .context("Неверная подпись каталога или шаблона")
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Bundle {
+    format: String,
+    revision: u64,
+    label: String,
+    minimum: String,
+    entries: Vec<Signed>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Document {
+    format: String,
+    pub id: String,
+    pub yaml: String,
+    minimum: String,
+    platforms: Vec<String>,
+}
+fn compatible(minimum: &str) -> Result<()> {
+    let required = semver::Version::parse(minimum)?;
+    ensure!(
+        semver::Version::parse(env!("CARGO_PKG_VERSION"))? >= required,
+        "Для этой схемы нужен Arivo {required} или новее"
+    );
+    Ok(())
+}
+fn document(proof: &Signed, key: &VerifyingKey) -> Result<Document> {
+    ensure!(
+        proof.payload.len() <= 112 * 1024,
+        "Описание шаблона слишком велико"
+    );
+    proof.verify(key)?;
+    let doc: Document = serde_json::from_str(&proof.payload)?;
+    ensure!(
+        doc.format == "arivo.recipe.v1"
+            && doc.yaml.len() <= 96 * 1024
+            && !doc.id.is_empty()
+            && doc.id.len() <= 40
+            && doc
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            && (doc.id == "3x-ui" || crate::deploy::slug(&doc.id)),
+        "Неподдерживаемое описание шаблона"
+    );
+    compatible(&doc.minimum)?;
+    ensure!(
+        doc.platforms
+            .iter()
+            .any(|arch| arch == std::env::consts::ARCH),
+        "Шаблон не поддерживает эту архитектуру"
+    );
+    templates::validate_document(&doc.id, doc.yaml.as_bytes())?;
+    Ok(doc)
+}
+
+pub fn bytes(cfg: &Config) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if let Some(proof) = &cfg.recipe {
+        let doc = document(proof, &VerifyingKey::from_public_key_pem(KEY)?)?;
+        ensure!(
+            doc.id == cfg.template,
+            "Подпись относится к другому шаблону"
+        );
+        Ok(std::borrow::Cow::Owned(doc.yaml.into_bytes()))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(templates::source(
+            &cfg.template,
+        )?))
+    }
+}
+pub fn meta(cfg: &Config) -> Result<templates::Recipe> {
+    templates::metadata(&bytes(cfg)?)
+}
+
+fn parse(envelope: &Signed, key: &VerifyingKey) -> Result<Bundle> {
+    ensure!(
+        envelope.payload.len() <= LIMIT,
+        "Файл каталога слишком велик"
+    );
+    envelope.verify(key)?;
+    let catalog: Bundle = serde_json::from_str(&envelope.payload)?;
+    ensure!(
+        catalog.format == "arivo.catalog.v1"
+            && catalog.revision > 0
+            && !catalog.entries.is_empty()
+            && catalog.entries.len() <= 128,
+        "Неподдерживаемая версия каталога"
+    );
+    compatible(&catalog.minimum)?;
+    ensure!(
+        !catalog.label.is_empty()
+            && catalog.label.len() < 64
+            && catalog
+                .label
+                .bytes()
+                .all(|v| v.is_ascii_alphanumeric() || b".-_".contains(&v)),
+        "Проверьте версию каталога"
+    );
+    let mut ids = BTreeSet::new();
+    for proof in &catalog.entries {
+        proof.verify(key)?;
+        let item: Document = serde_json::from_str(&proof.payload)?;
+        ensure!(ids.insert(item.id.clone()), "Шаблон повторяется");
+        ensure!(
+            item.format == "arivo.recipe.v1"
+                && !item.platforms.is_empty()
+                && item
+                    .platforms
+                    .iter()
+                    .all(|v| matches!(v.as_str(), "x86_64" | "aarch64")),
+            "Неизвестный формат или архитектура"
+        );
+        if item.platforms.iter().any(|a| a == std::env::consts::ARCH) {
+            document(proof, key)?;
+        }
+    }
+    Ok(catalog)
+}
+
+fn overlay(bundle: &Bundle, key: &VerifyingKey) -> Result<Vec<Value>> {
+    let mut items = templates::list()?
+        .as_array()
+        .context("Нет встроенных рецептов")?
+        .clone();
+    for proof in &bundle.entries {
+        let data: Document = serde_json::from_str(&proof.payload)?;
+        if !data.platforms.iter().any(|a| a == std::env::consts::ARCH) {
+            continue;
+        }
+        let doc = document(proof, key)?;
+        let mut row = json!(templates::metadata(doc.yaml.as_bytes())?);
+        row["id"] = json!(doc.id);
+        row["hash"] = json!(digest(&doc.yaml));
+        row["catalog"] = json!(bundle.label);
+        row["recipe"] = json!(proof);
+        if doc.id == "plainstats" {
+            row["repo"] = json!(templates::PLAINSTATS_REPO);
+            row["branch"] = json!(format!("v{}", field(&row, "version")));
+        }
+        if let Some(current) = items.iter_mut().find(|r| r["id"] == doc.id) {
+            *current = row
+        } else {
+            items.push(row)
+        }
+    }
+    ensure!(
+        serde_json::to_vec(&items)?.len() < 800 * 1024,
+        "Каталог не помещается в ответ агента"
+    );
+    Ok(items)
+}
+pub async fn available(node: &Node) -> Result<Value> {
+    let key = VerifyingKey::from_public_key_pem(KEY)?;
+    for slot in [ACTIVE, PRIOR] {
+        if let Ok(Some(blob)) = node.db.load::<Signed>(slot).await
+            && let Ok(bundle) = parse(&blob, &key)
+            && let Ok(items) = overlay(&bundle, &key)
+        {
+            return Ok(Value::Array(items));
+        }
+    }
+    templates::list()
+}
+pub async fn selected(node: &Node, id: &str) -> Result<Value> {
+    available(node)
+        .await?
+        .as_array()
+        .and_then(|list| list.iter().find(|r| r["id"] == id).cloned())
+        .context("Нет такого шаблона на сервере")
+}
+pub fn applied(cfg: &Config) -> Result<Value> {
+    let mut row = json!(meta(cfg)?);
+    row["id"] = json!(cfg.template);
+    row["hash"] = json!(digest(bytes(cfg)?));
+    if let Some(proof) = &cfg.recipe {
+        row["recipe"] = json!(proof);
+    }
+    if !cfg.repo.is_empty() {
+        row["repo"] = json!(cfg.repo);
+        row["branch"] = json!(cfg.branch);
+    }
+    Ok(row)
+}
+
+async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut reply = client
+        .get(url)
+        .send()
+        .await
+        .context("Нет связи с официальным каталогом Arivo")?
+        .error_for_status()
+        .context("Каталог недоступен. Проверьте сеть и лимит GitHub")?;
+    let mut body = Vec::new();
+    while let Some(chunk) = reply.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= limit,
+            "Слишком большой ответ каталога"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+fn release(index: &Value, preview: bool) -> Option<String> {
+    index
+        .as_array()?
+        .iter()
+        .filter_map(|row| {
+            let tag = field(row, "tag_name");
+            if (!tag.starts_with("catalog-") && !tag.starts_with('v'))
+                || tag.len() > 90
+                || !tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+                || row["draft"] == true
+                || (!preview && row["prerelease"] == true)
+            {
+                return None;
+            }
+            row["assets"]
+                .as_array()?
+                .iter()
+                .any(|a| a["name"] == "arivo-catalog.json")
+                .then_some((field(row, "published_at"), tag))
+        })
+        .max_by_key(|r| r.0)
+        .map(|r| r.1.to_owned())
+}
+async fn latest(client: &reqwest::Client, index: &str, base: &str) -> Result<Signed> {
+    let rows: Value = serde_json::from_slice(&download(client, index, 2 * 1024 * 1024).await?)?;
+    let tag = release(&rows, env!("CARGO_PKG_VERSION").contains('-'))
+        .context("Подписанный каталог ещё не опубликован. Встроенный каталог доступен")?;
+    let url = format!("{base}/{tag}/arivo-catalog.json");
+    Ok(serde_json::from_slice(
+        &download(client, &url, LIMIT + 128 * 1024).await?,
+    )?)
+}
+
+async fn status(node: &Node) -> Result<Value> {
+    let key = VerifyingKey::from_public_key_pem(KEY)?;
+    let mut result = json!({"checked":node.db.load::<i64>("recipes:checked").await?,
+        "active":{"label":format!("Встроенный · {}",env!("CARGO_PKG_VERSION")),"revision":0}});
+    for (name, slot) in [("active", ACTIVE), ("available", NEXT), ("previous", PRIOR)] {
+        let loaded = node.db.load::<Signed>(slot).await;
+        if matches!(loaded, Ok(None)) {
+            continue;
+        }
+        if let Ok(Some(payload)) = loaded
+            && let Ok(bundle) = parse(&payload, &key)
+            && overlay(&bundle, &key).is_ok()
+        {
+            let description = json!({"label":bundle.label,"revision":bundle.revision,"count":bundle.entries.len(),"hash":digest(&payload.payload)});
+            if name == "previous" && result["active"]["revision"] == 0 {
+                result["active"] = description;
+            } else {
+                result[name] = description;
+            }
+        } else {
+            result["warning"] = json!(
+                "Одна из редакций повреждена или несовместима. Для установки выбран последний проверенный каталог."
+            );
+        }
+    }
+    Ok(result)
+}
+async fn stage(node: &Node, candidate: &Signed, key: &VerifyingKey) -> Result<Value> {
+    let bundle = parse(candidate, key)?;
+    let package = overlay(&bundle, key)?;
+    let mut changes = Vec::new();
+    let existing = available(node).await?;
+    let old: BTreeMap<_, _> = existing
+        .as_array()
+        .context("Нет шаблонов")?
+        .iter()
+        .map(|r| (field(r, "id"), field(r, "hash")))
+        .collect();
+    for row in package {
+        let id = field(&row, "id");
+        if old.get(id).copied() != Some(field(&row, "hash")) {
+            changes.push(id.to_owned());
+        }
+    }
+    let highest = node
+        .db
+        .load::<u64>("recipes:highest")
+        .await?
+        .unwrap_or_default();
+    if bundle.revision > highest {
+        if let Ok(Some(prior)) = node.db.load::<Signed>(NEXT).await
+            && let Ok(next) = parse(&prior, key)
+        {
+            ensure!(
+                next.revision <= bundle.revision,
+                "Доступна более новая редакция каталога"
+            );
+        }
+        node.db.save(NEXT, candidate).await?;
+        node.db.save("recipes:changes", &changes).await?;
+    }
+    node.db.save("recipes:checked", &now()).await?;
+    Ok(
+        json!({"label":bundle.label,"revision":bundle.revision,"changes":changes,"available":bundle.revision>highest}),
+    )
+}
+async fn publish(node: &Node, key: &VerifyingKey, hash: &str) -> Result<Value> {
+    let candidate = node
+        .db
+        .load::<Signed>(NEXT)
+        .await?
+        .context("Сначала проверьте каталог")?;
+    ensure!(
+        digest(&candidate.payload) == hash,
+        "Каталог изменился. Повторите проверку"
+    );
+    let bundle = parse(&candidate, key)?;
+    let _ = overlay(&bundle, key)?;
+    let verifier = *key;
+    node.db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            let current = crate::store::get::<u64>(&tx, "recipes:highest")?.unwrap_or_default();
+            ensure!(
+                bundle.revision > current,
+                "Эта версия уже установлена или устарела"
+            );
+            if let Ok(Some(known)) = crate::store::get::<Signed>(&tx, ACTIVE)
+                && parse(&known, &verifier).is_ok()
+            {
+                crate::store::put(&tx, PRIOR, &known)?;
+            }
+            let pending = crate::store::get::<Signed>(&tx, NEXT)?.context("Обновление устарело")?;
+            ensure!(
+                candidate.payload == pending.payload && candidate.signature == pending.signature,
+                "Каталог изменился"
+            );
+            crate::store::put(&tx, ACTIVE, &candidate)?;
+            crate::store::put(&tx, "recipes:highest", &bundle.revision)?;
+            tx.execute("DELETE FROM kv WHERE k='recipes:candidate'", [])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    node.db
+        .audit(
+            "update",
+            format!(
+                "Обновлён каталог · {}. Установленные приложения не изменялись",
+                bundle.label
+            ),
+        )
+        .await?;
+    Ok(json!({"applied":true,"version":bundle.label}))
+}
+
+pub async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
+    if op == "templates" {
+        return available(node).await;
+    }
+    if op == "installed-recipe" {
+        let item = node.deployment(text(data, "id")?).await?;
+        return applied(&item.config);
+    }
+    if op == "catalog-status" {
+        let mut info = status(node).await?;
+        if !info["available"].is_null() {
+            info["changes"] = json!(
+                node.db
+                    .load::<Vec<String>>("recipes:changes")
+                    .await?
+                    .unwrap_or_default()
+            );
+        }
+        return Ok(info);
+    }
+    let _slot = node
+        .checks
+        .try_acquire()
+        .context("Идёт проверка приложений")?;
+    let key = VerifyingKey::from_public_key_pem(KEY)?;
+    match op {
+        "catalog-check" => {
+            let candidate = match data.get("package") {
+                Some(package) => serde_json::from_value(package.clone())
+                    .context("Выберите подписанный файл arivo-catalog.json")?,
+                None => {
+                    let client = reqwest::Client::builder()
+                        .user_agent("Arivo catalog")
+                        .https_only(true)
+                        .timeout(Duration::from_secs(30))
+                        .build()?;
+                    latest(
+                        &client,
+                        INDEX,
+                        "https://github.com/Rabb1tof/arivo/releases/download",
+                    )
+                    .await?
+                }
+            };
+            stage(node, &candidate, &key).await
+        }
+        "catalog-apply" => publish(node, &key, text(data, "hash")?).await,
+        _ => bail!("Неизвестная операция каталога"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    fn signed(key: &SigningKey, value: Value) -> Signed {
+        let payload = value.to_string();
+        Signed {
+            signature: data_encoding::BASE64.encode(&key.sign(payload.as_bytes()).to_bytes()),
+            payload,
+        }
+    }
+    fn bundle(key: &SigningKey, yaml: &str, revision: u64) -> Signed {
+        let doc = signed(
+            key,
+            json!({"format":"arivo.recipe.v1","id":"demo","yaml":yaml,"minimum":"0.4.0","platforms":["x86_64","aarch64"]}),
+        );
+        signed(
+            key,
+            json!({"format":"arivo.catalog.v1","minimum":"0.4.0","label":"catalog-test","revision":revision,"entries":[doc]}),
+        )
+    }
+    #[tokio::test]
+    async fn unsigned_incompatible_or_stale_documents_cannot_replace_a_verified_catalog()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let node = Node::new(
+            crate::store::Store::open(&dir.path().join("db"))?,
+            dir.path().into(),
+            None,
+        );
+        let key = SigningKey::from_bytes(&rand::random());
+        let public = key.verifying_key();
+        let body = std::str::from_utf8(templates::source("uptime-kuma")?)?;
+        let pkg = bundle(&key, body, 12);
+        let added = overlay(&parse(&pkg, &public)?, &public)?;
+        assert!(added.iter().any(|r| r["id"] == "demo"));
+        assert!(parse(&pkg, &VerifyingKey::from_public_key_pem(KEY)?).is_err());
+        let mut changed = pkg.clone();
+        changed.payload.push(' ');
+        assert!(parse(&changed, &public).is_err());
+        assert!(compatible("999.0.0").is_err());
+        assert!(
+            parse(
+                &bundle(
+                    &key,
+                    &body.replace("image:", "privileged: true\n    image:"),
+                    13
+                ),
+                &public
+            )
+            .is_err()
+        );
+        let review = stage(&node, &pkg, &public).await?;
+        assert_eq!(review["available"], true);
+        assert!(publish(&node, &public, "changed").await.is_err());
+        publish(&node, &public, &digest(&pkg.payload)).await?;
+        assert_eq!(
+            stage(&node, &bundle(&key, body, 11), &public).await?["available"],
+            false
+        );
+        assert_eq!(node.db.load::<u64>("recipes:highest").await?, Some(12));
+        assert!(status(&node).await?["warning"].is_string());
+        assert_eq!(available(&node).await?, templates::list()?);
+        node.db.save(ACTIVE, &json!({"truncated":true})).await?;
+        assert_eq!(available(&node).await?, templates::list()?);
+        assert!(status(&node).await?["warning"].is_string());
+        assert!(node.deployments().await?.is_empty());
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires a catalog signed with a disposable key"]
+    fn packaged_catalog_is_accepted() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var("ARIVO_CATALOG_FIXTURE")?);
+        let key =
+            VerifyingKey::from_public_key_pem(&std::fs::read_to_string(path.join("public"))?)?;
+        let index: Signed = serde_json::from_slice(&std::fs::read(path.join("catalog.json"))?)?;
+        let bundle = parse(&index, &key)?;
+        assert_eq!(bundle.label, "catalog-test");
+        let rows = overlay(&bundle, &key)?;
+        for item in templates::list()?.as_array().unwrap() {
+            let id = text(item, "id")?;
+            if item["amd64"] == true && cfg!(target_arch = "aarch64") {
+                continue;
+            }
+            let candidate = rows
+                .iter()
+                .find(|r| r["id"] == id)
+                .context("Missing template")?;
+            ensure!(
+                candidate["hash"] == item["hash"] && candidate["catalog"] == "catalog-test",
+                "Mismatched recipe {id}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_recipes_meet_catalog_restrictions() -> Result<()> {
+        for item in templates::list()?.as_array().unwrap() {
+            let id = text(item, "id")?;
+            if item["amd64"] == true && cfg!(target_arch = "aarch64") {
+                continue;
+            }
+            templates::validate_document(id, templates::source(id)?)
+                .with_context(|| format!("Rejected built-in {id}"))?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_separate_signed_release_is_downloaded_and_checked_before_use() -> Result<()> {
+        use axum::{Json, Router, routing::get};
+        let signer = SigningKey::from_bytes(&rand::random());
+        let package = bundle(
+            &signer,
+            std::str::from_utf8(templates::source("uptime-kuma")?)?,
+            23,
+        );
+        let router = Router::new()
+            .route(
+                "/releases",
+                get(|| async {
+                    Json(
+                        json!([{"tag_name":"catalog-23","assets":[{"name":"arivo-catalog.json"}]}]),
+                    )
+                }),
+            )
+            .route(
+                "/catalog-23/arivo-catalog.json",
+                get(move || async move { Json(package) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let worker = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let fetched = latest(
+            &reqwest::Client::builder().no_proxy().build()?,
+            &format!("{base}/releases"),
+            &base,
+        )
+        .await?;
+        worker.abort();
+        assert_eq!(parse(&fetched, &signer.verifying_key())?.revision, 23);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_published_catalog_asset_can_be_used() {
+        let index = json!([{"tag_name":"v0.7.0-rc.1","prerelease":true,"assets":[{"name":"arivo-catalog.json"}]},
+            {"tag_name":"../attacker","assets":[{"name":"arivo-catalog.json"}]}]);
+        assert!(release(&index, false).is_none());
+        assert_eq!(release(&index, true).as_deref(), Some("v0.7.0-rc.1"));
+    }
+}

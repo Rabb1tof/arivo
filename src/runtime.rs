@@ -646,7 +646,7 @@ pub fn compose_source(item: &Deployment) -> Result<Vec<u8>> {
     if item.config.template.is_empty() {
         read_limited(&compose_path(item)?, 256 * 1024)
     } else {
-        Ok(crate::templates::source(&item.config.template)?.to_vec())
+        Ok(crate::recipes::bytes(&item.config)?.into_owned())
     }
 }
 pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Value> {
@@ -661,7 +661,7 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
     }
     if !cfg.template.is_empty() {
         crate::templates::check_host(cfg)?;
-        let mut result = crate::compose::preview(crate::templates::source(&cfg.template)?, cfg)?;
+        let mut result = crate::compose::preview(&crate::recipes::bytes(cfg)?, cfg)?;
         if placement && cfg.template == "plainstats" {
             // This recipe uses a pinned tag, not a branch. Stage verifies its checkout.
             result["revision"] = json!(crate::templates::PLAINSTATS_COMMIT);
@@ -1191,13 +1191,14 @@ pub async fn deploy(
     }
     if !cfg.template.is_empty() {
         crate::templates::check_host(&cfg)?;
-        let source = crate::templates::source(&cfg.template)?;
-        crate::templates::check_inputs(&cfg, source)?;
+        let source = crate::recipes::bytes(&cfg)?.into_owned();
+        crate::templates::check_inputs(&cfg, &source)?;
+        cfg.template_hash = digest(&source);
         ensure!(
             preview.is_some() || check.is_some(),
             "Сначала проверьте параметры шаблона"
         );
-        cfg.version = crate::templates::get(&cfg.template)?.version;
+        cfg.version = crate::recipes::meta(&cfg)?.version;
     }
     let old = if state_dir(root, &cfg.id()).join("active.json").is_file() {
         Some(active(root, &cfg.id())?)
@@ -1214,6 +1215,10 @@ pub async fn deploy(
         }
     }
     if let Some(prev) = &old {
+        ensure!(
+            prev.config.template_hash.is_empty() || prev.config.template_hash == cfg.template_hash,
+            "Проверьте новую редакцию шаблона в карточке инстанса"
+        );
         ensure!(
             prev.config.method == cfg.method && prev.config.template == cfg.template,
             "Нельзя сменить способ запуска существующего инстанса"
@@ -1249,6 +1254,38 @@ pub async fn deploy(
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
+/// The caller owns deployment.lock, the active release and the reviewed pins.
+pub(crate) async fn apply_template(
+    root: &Path,
+    old: Deployment,
+    mut cfg: Config,
+    review: &crate::versions::Reviewed,
+) -> Result<Deployment> {
+    ensure!(
+        !cfg.template.is_empty()
+            && cfg.id() == old.config.id()
+            && cfg.template == old.config.template
+            && cfg.template_hash == review.hash,
+        "Изменилось назначение обновления"
+    );
+    cfg.validate()?;
+    crate::templates::check_host(&cfg)?;
+    crate::templates::check_inputs(&cfg, &crate::recipes::bytes(&cfg)?)?;
+    configure_access(root, &mut cfg)?;
+    crate::routes::check_addresses(root, &cfg)?;
+    let next = stage(
+        root,
+        cfg,
+        Some(old.runtime.release.clone()),
+        Some(&review.hash),
+        None,
+        Some(review),
+        None,
+    )
+    .await?;
+    switch(root, next, Some(old)).await
+}
+
 fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()> {
     ensure!(
         old.template == current.template,
@@ -1392,8 +1429,7 @@ pub async fn bind_addresses(
     let mut item = active(root, id)?;
     let previous = item.clone();
     if !item.config.template.is_empty()
-        && (crate::templates::get(&item.config.template)?.domain
-            || item.config.template == "wg-easy")
+        && (crate::recipes::meta(&item.config)?.domain || item.config.template == "wg-easy")
     {
         ensure!(
             domains.first() == item.config.domains.first(),
