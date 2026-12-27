@@ -5,6 +5,9 @@ use super::*;
 use data::docker;
 use tokio::process::Command;
 
+#[path = "recovery_network.rs"]
+mod network;
+
 fn compose(dir: &Path, key: &str) -> Command {
     let mut cmd = program("/usr/bin/docker");
     cmd.current_dir(dir).args([
@@ -25,6 +28,7 @@ async fn probe(
     db: Option<&str>,
     port: u16,
     health: &str,
+    private: Option<(&network::Check, &str)>,
 ) -> Result<()> {
     let result = output(compose(dir, key).args(["ps", "--quiet", service]), 20, 2048).await?;
     let id = std::str::from_utf8(&result)?.trim();
@@ -50,6 +54,14 @@ async fn probe(
         .await?
         .parse::<std::net::Ipv4Addr>()?;
         ensure!(addr.is_private(), "Ожидался частный адрес тестовой сети");
+        if let Some((check, pin)) = private {
+            ensure!(
+                docker(&["inspect", "--format", "{{.Image}}", id]).await? == pin
+                    && docker(&["port", id]).await?.is_empty(),
+                "Не совпали образ или изоляция тестового контейнера"
+            );
+            return check.probe(addr, port).await;
+        }
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
@@ -81,10 +93,9 @@ async fn probe(
     Ok(())
 }
 
-pub(super) fn model(
-    dir: &Path,
-    row: &Snapshot,
-) -> Result<(Deployment, Value, BTreeMap<String, String>)> {
+type Restored = (Deployment, Value, BTreeMap<String, String>);
+
+fn payload(dir: &Path, row: &Snapshot) -> Result<Restored> {
     let item: Deployment = serde_json::from_slice(&regular(dir, "deployment.json", 1024 * 1024)?)?;
     let cfg = &item.config;
     ensure!(
@@ -96,7 +107,7 @@ pub(super) fn model(
     );
     cfg.validate()?;
     let source = regular(dir, "source.yaml", 512 * 1024)?;
-    let mut model = crate::compose::plan(&source, cfg, "recovery")?.model;
+    let model = crate::compose::plan(&source, cfg, "recovery")?.model;
     let images: BTreeMap<String, String> =
         serde_json::from_slice(&regular(dir, "images.json", 65536)?)?;
     let vols = model["volumes"]
@@ -109,7 +120,13 @@ pub(super) fn model(
         vols == row.volumes.iter().cloned().collect(),
         "Восстановлены не все тома"
     );
-    quarantine(&mut model, &vols, &images)?;
+    Ok((item, model, images))
+}
+
+// Plans for migration always pass through the full generic quarantine.
+pub(super) fn model(dir: &Path, row: &Snapshot) -> Result<Restored> {
+    let (item, mut model, images) = payload(dir, row)?;
+    quarantine(&mut model, &row.volumes.iter().cloned().collect(), &images)?;
     Ok((item, model, images))
 }
 
@@ -219,20 +236,57 @@ async fn load_volume(dir: &Path, key: &str, name: &str, volumes: &mut Vec<String
 }
 
 pub(super) async fn verify(dir: &Path, row: &Snapshot, keep: bool) -> Result<Value> {
+    launch(dir, row, keep, model(dir, row)?, None).await
+}
+
+pub(super) async fn verify_saved(
+    root: &Path,
+    dir: &Path,
+    row: &Snapshot,
+    keep: bool,
+) -> Result<Value> {
+    let (item, mut model, mut images) = payload(dir, row)?;
+    let special = network::Check::for_template(&item.config.template)?;
+    if let Some(kind) = &special {
+        ensure!(
+            !keep,
+            "Для этого шаблона выключите сохранение тестового инстанса. Проверка всегда удаляет временные данные"
+        );
+        kind.prepare(root, dir, &item, &mut model, &mut images)
+            .await?;
+    }
+    quarantine(&mut model, &row.volumes.iter().cloned().collect(), &images)?;
+    launch(dir, row, keep, (item, model, images), special).await
+}
+
+async fn launch(
+    dir: &Path,
+    row: &Snapshot,
+    keep: bool,
+    (item, mut model, images): Restored,
+    special: Option<network::Check>,
+) -> Result<Value> {
     let base = dir.parent().context("Нет временной папки")?;
     ensure!(
         !keep || trials(base)?.len() < 5,
         "Сначала удалите один из предыдущих тестовых инстансов"
     );
-    let (item, mut model, images) = model(dir, row)?;
     let temp = tempfile::Builder::new()
         .prefix("rehearsal-")
         .tempdir_in(dir.parent().context("Нет временной папки")?)?;
     let work = temp.path();
+    if let Some(kind) = &special {
+        kind.mounts(work, &mut model)?;
+    }
     let key = format!("arivo-check-{}", uuid::Uuid::new_v4().simple());
     let mut tags = Vec::new();
     let mut volumes = Vec::new();
     let mut launched = false;
+    let main_port = if matches!(special, Some(network::Check::Outline { .. })) {
+        9091
+    } else {
+        item.config.port
+    };
     let result:Result<Value>=async{
         for name in &row.volumes{
             load_volume(dir,&key,name,&mut volumes).await?;
@@ -248,15 +302,17 @@ pub(super) async fn verify(dir: &Path, row: &Snapshot, keep: bool) -> Result<Val
             tags.push(tag);
         }
         write_atomic(&work.join("compose.json"),serde_json::to_vec(&model)?,0o600)?;
-        write_atomic(&work.join("env"),item.config.env_text(),0o600)?;
+        let env=if special.is_some(){String::new()}else{item.config.env_text()};
+        write_atomic(&work.join("env"),env,0o600)?;
         launched=true;
         output(compose(work,&key).args(["up","--detach","--no-build","--pull","never","--wait","--wait-timeout","120"]),165,256*1024).await.context("Временная копия не прошла проверку запуска Compose")?;
         for (service,db) in &engines{
-            let port=if *service==item.config.service{item.config.port}else{0};
-            probe(work,&key,service,*db,port,&item.config.health).await?;
+            let port=if *service==item.config.service{main_port}else{0};
+            let private=special.as_ref().map(|kind|(kind,images[service].as_str()));
+            probe(work,&key,service,*db,port,&item.config.health,private).await?;
         }
         Ok(json!({"isolated":true,"services":images.len(),"databases":engines.values().flatten().count(),
-            "volumes":row.volumes.len(),"port":item.config.port,"exports":row.exports.len()}))
+            "volumes":row.volumes.len(),"port":main_port,"exports":row.exports.len()}))
     }.await;
     if result.is_ok() && keep {
         let marker = Trial {

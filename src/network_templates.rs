@@ -281,24 +281,28 @@ pub(crate) fn check_binding(cfg: &Config, reservations: &[Reservation]) -> Resul
     )
 }
 
+pub(crate) fn existing_settings(bytes: &[u8]) -> Result<()> {
+    let config: Value = serde_saphyr::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!("Проверьте сохранённую конфигурацию AdGuard Home"))?;
+    ensure!(
+        config["http"]["address"] == "0.0.0.0:3000"
+            && config["dns"]["port"] == 5353
+            && config["dns"]["bind_hosts"] == json!(["127.0.0.1"])
+            && config["users"].as_array().is_some_and(|a| !a.is_empty()
+                && a.iter().all(|u| !field(u, "name").is_empty()
+                    && field(u, "password").parse::<bcrypt::HashParts>().is_ok())),
+        "Восстановите безопасные привязки и учётную запись в сохранённой конфигурации AdGuard Home"
+    );
+    Ok(())
+}
+
 // The installer never listens. Seed the verified, local Compose volume before
 // starting either service, and never replace settings from a prior release.
 pub(crate) fn seed(directory: &Path, password: &str) -> Result<()> {
     let path = directory.join("AdGuardHome.yaml");
     if path.try_exists()? {
         let bytes = runtime::read_limited(&path, 4 * 1024 * 1024)?;
-        let config: Value = serde_saphyr::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("Проверьте сохранённую конфигурацию AdGuard Home"))?;
-        ensure!(
-            config["http"]["address"] == "0.0.0.0:3000"
-                && config["dns"]["port"] == 5353
-                && config["dns"]["bind_hosts"] == json!(["127.0.0.1"])
-                && config["users"].as_array().is_some_and(|a| !a.is_empty()
-                    && a.iter().all(|u| !field(u, "name").is_empty()
-                        && field(u, "password").parse::<bcrypt::HashParts>().is_ok())),
-            "Восстановите безопасные привязки и учётную запись в сохранённой конфигурации AdGuard Home"
-        );
-        return Ok(());
+        return existing_settings(&bytes);
     }
     ensure!(
         (16..=72).contains(&password.len()),
