@@ -270,3 +270,29 @@ input.rel-pick {
     display: none;
   }
 }
+
+.os-picks {
+  display: grid;
+  max-height: min(440px, 42vh);
+  overflow: auto;
+  padding-inline-end: 4px;
+  min-width: 0;
+}
+.os-picks .list-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+}
+.os-picks .list-row[hidden] {
+  display: none;
+}
+.os-picks .col {
+  gap: 4px;
+}
+.os-picks input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}

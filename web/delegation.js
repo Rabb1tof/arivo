@@ -38,6 +38,11 @@ const zones = {
   network: 'Сеть',
   panel: 'Панель',
   updates: 'Обновления',
+  components: 'Список системных пакетов',
+  'app-updates': 'Групповое обновление приложений',
+  'package-install': 'Установка пакетов ОС',
+  'os-updates': 'Обновление пакетов ОС',
+  reboot: 'Перезагрузка сервера',
   logs: 'Журналы',
   access: 'Управление доступом',
   integrations: 'Интеграции',
@@ -145,7 +150,13 @@ async function directory(type) {
       ${rows.length ? rows : html`<small>${api ? 'Ключей пока нет.' : 'Приглашений пока нет.'}</small>`}
     </div>`,
   );
-  contexts.set($('#delegation'), { list, type, api, ops: (definitions || result).operations });
+  contexts.set($('#delegation'), {
+    list,
+    type,
+    api,
+    ops: (definitions || result).operations,
+    components: (definitions || result).components || [],
+  });
 }
 on('members', () => directory('team'));
 on('manage-api', () => directory('api-keys'));
@@ -237,6 +248,26 @@ function editGrant(ctx, row) {
             </div>
             ${choices('zones', known, p.zones || ['applications'])}
           </fieldset>
+          ${
+            ctx.components.length
+              ? html`<fieldset data-package-grant hidden>
+                  <legend>Разрешённые пакеты ОС</legend>
+                  <small
+                    >Без выбора установка пакетов запрещена. Ключ сможет запросить установку только
+                    выбранных компонентов и необходимых зависимостей. Изменения подтверждает
+                    владелец.</small
+                  >
+                  <div class="actions">
+                    ${button('grant-packages', 'Выбрать все пакеты')}${button('grant-no-packages', 'Очистить')}
+                  </div>
+                  ${choices(
+                    'packages',
+                    ctx.components.map((name) => [name, name]),
+                    p.packages || [],
+                  )}
+                </fieldset>`
+              : ''
+          }
           <fieldset data-writes>
             <legend>Что можно делать</legend>
             ${choices('rights', Object.entries(rights), p.rights || ['read'])}
@@ -303,6 +334,8 @@ function summarize(f) {
   f.querySelector('[data-viewer]').hidden = !viewer;
   const zonesChosen = data.getAll('zones');
   const actions = viewer ? ['read'] : data.getAll('rights');
+  const grants = f.querySelector('[data-package-grant]');
+  if (grants) grants.hidden = viewer || !zonesChosen.includes('package-install');
   paint(
     f.querySelector('[data-review]'),
     html`<b>Итог</b>
@@ -326,9 +359,17 @@ on('grant-none', (_, b) => {
   for (const el of b.form.querySelectorAll('[name=zones]')) el.checked = false;
   summarize(b.form);
 });
+for (const action of ['grant-packages', 'grant-no-packages']) {
+  on(action, (_, b) => {
+    for (const el of b.form.querySelectorAll('[name=packages]'))
+      el.checked = action === 'grant-packages';
+    summarize(b.form);
+  });
+}
 on('grant-full', (_, b) => {
   const f = b.form;
-  for (const el of f.querySelectorAll('[name=zones],[name=rights]')) el.checked = true;
+  for (const el of f.querySelectorAll('[name=zones],[name=rights],[name=packages]'))
+    el.checked = true;
   f.elements.mode.value = 'allow';
   summarize(f);
 });
@@ -386,6 +427,13 @@ onForm('access-policy', async (d, f) => {
     rights: values.getAll('rights'),
     mode: d.mode,
     full_spec: !!d.full_spec,
+    ...(state.accessVersion >= 4
+      ? {
+          packages: values.getAll('zones').includes('package-install')
+            ? values.getAll('packages')
+            : [],
+        }
+      : {}),
     templates: (d.template_ids || '')
       .split(',')
       .map((s) => s.trim())

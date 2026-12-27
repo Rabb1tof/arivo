@@ -22,6 +22,7 @@ import {
 import { state, call, panel, go, refresh } from './client.js';
 import { nodeName } from './targets.js';
 import { refreshBell } from './delegation.js';
+import { systemPackages } from './packages.js';
 
 const kind = {
   system: 'ОС и ядро',
@@ -150,7 +151,7 @@ function listView(servers, versions) {
   const filtered = state.route === 'updates' && state.id === 'project' ? state.tab : '';
   const actions = versions
     ? html`${button('software-check', 'Проверить версии', { kind: 'primary', id: 'updates', symbol: 'rotate' })}${button('job-open', 'По расписанию', { id: 'updates' })}${button('arivo-versions', 'Панель и агенты')}`
-    : html`${button('software-check', 'Обновить список', { kind: 'primary', id: 'inventory', symbol: 'rotate' })}${button('job-open', 'По расписанию', { id: 'inventory' })}`;
+    : html`${button('software-check', 'Обновить список', { kind: 'primary', id: 'inventory', symbol: 'rotate' })}${button('job-open', 'По расписанию', { id: 'inventory' })}${state.accessVersion >= 4 ? button('os-install', 'Установить', { symbol: 'plus' }) : ''}`;
   const pending = rows.filter(ready);
   const fields = html`<form
     id="component-filters"
@@ -189,6 +190,14 @@ function listView(servers, versions) {
         >
         <div class="actions">${actions}</div>
       </div>
+      ${
+        versions && state.accessVersion >= 4
+          ? html`<div class="actions">
+              ${button('os-target', 'Системные пакеты', { symbol: 'layers' })}
+              ${button('wave-open', 'Выбрать приложения', { symbol: 'projects' })}
+            </div>`
+          : ''
+      }
       <div class="col">
         ${servers.map(
           (s) =>
@@ -219,7 +228,16 @@ function listView(servers, versions) {
     },
   };
 }
+on('os-target', () => {
+  const selected = $('#component-filters')?.elements.node?.value || state.node;
+  if (selected === state.node) go('updates', 'system');
+  else
+    window.dispatchEvent(
+      new CustomEvent('task-open', { detail: { node: selected, route: 'updates', id: 'system' } }),
+    );
+});
 export async function software(signal) {
+  if (state.accessVersion >= 4 && state.id === 'install') return systemPackages(signal, true);
   const snapshot = await panel('software', { node: state.node }, signal);
   return listView([snapshot], false);
 }
