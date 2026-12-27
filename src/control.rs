@@ -247,6 +247,9 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
     }
+    if op.name == "personal-preview" {
+        return server["control"] == true;
+    }
     if op.name.starts_with("package-") {
         return server["control"] == true;
     }
@@ -449,6 +452,30 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             p.templates.is_empty(),
             "Групповое обновление требует доступа к приложениям без ограничения по шаблону"
         );
+    }
+    if op.name.starts_with("personal-") {
+        ensure!(
+            p.templates.is_empty() && p.permits(node, ""),
+            "Нужен доступ к шаблонам всего выбранного сервера"
+        );
+        let read =
+            permission::lookup("node", "projects").context("Нет операции просмотра проектов")?;
+        ensure!(
+            p.check(read, node, &resource, data)? == Mode::Allow,
+            "Нужен доступ к проектам на выбранном сервере"
+        );
+        if op.name == "personal-save" || op.name == "personal-delete" {
+            let view = if op.name == "personal-save" {
+                permission::lookup("node", "personal-preview")
+            } else {
+                permission::lookup("panel", "personal-template")
+            }
+            .context("Предпросмотр недоступен")?;
+            ensure!(
+                p.check(view, node, &resource, data)? == Mode::Allow,
+                "Нужен доступ к предпросмотру шаблона"
+            );
+        }
     }
     if op.name == "access-log-full" {
         ensure!(

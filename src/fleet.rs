@@ -401,6 +401,9 @@ impl Fleet {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
+        if op == "personal-preview" {
+            return control;
+        }
         if op.starts_with("package-") {
             return control;
         }

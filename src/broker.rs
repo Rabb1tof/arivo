@@ -42,6 +42,10 @@ pub enum Task {
     Advisories {
         remote: bool,
     },
+    PersonalPreview {
+        id: String,
+        release: String,
+    },
     Dependencies {
         id: String,
         release: String,
@@ -479,6 +483,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Disks { action, data } => crate::disks::executor(root, &action, &data).await,
         Task::MonitorSites => crate::observation::sites(root),
         Task::Advisories { remote } => crate::advisories::host(remote).await,
+        Task::PersonalPreview { id, release } => crate::personal::executor(root, &id, &release),
         Task::Dependencies { id, release, links } => {
             crate::dependencies::executor(root, &id, &release, links).await
         }

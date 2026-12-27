@@ -146,6 +146,7 @@ impl Node {
                 | "service-log-export"
                 | "projects"
                 | "templates"
+                | "code-profiles"
                 | "catalog-status"
                 | "backup-status"
                 | "system-boot"
@@ -156,6 +157,7 @@ impl Node {
                 | "package-install-plan"
                 | "package-upgrade-plan"
                 | "installed-recipe"
+                | "personal-preview"
                 | "dependencies"
                 | "advisories"
                 | "template-plan"
@@ -683,6 +685,8 @@ impl Node {
             "dependencies" | "dependency-attach" | "dependency-requests" => {
                 crate::dependencies::call(self, action, &data).await
             }
+            "personal-preview" => crate::personal::source(self, &data).await,
+            "code-profiles" => Ok(crate::code_profiles::samples()),
             "templates" | "catalog-status" | "catalog-check" | "catalog-apply"
             | "installed-recipe" => crate::recipes::call(self, action, &data).await,
             "template-plan" | "template-apply" | "source-files" | "port-status"

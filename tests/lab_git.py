@@ -14,6 +14,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib import error, request, parse
 from lab_services import connect, root, mutate, snapshot_log
+from lab_personal import polling, compose
 from lab_remove_instance import remove
 
 
@@ -392,6 +393,8 @@ def main():
                 try:
                     server.repo = f"https://localhost:{server.server_port}/team/sample.git"
                     private_repository(panel, server, (Path(folder) / "cert.pem").read_text())
+                    polling(panel, server.repo, repo, run, commit)
+                    compose(panel)
                     check_actions(panel, server.repo, repo)
                 finally:
                     server.shutdown()

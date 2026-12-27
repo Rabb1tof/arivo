@@ -618,7 +618,10 @@ fn discover_files(path: &Path, revision: &str) -> Result<Value> {
         .map(|(_, _, s)| s.clone());
     let mut ordered = ranked.into_iter().map(|(_, _, s)| s).collect::<Vec<_>>();
     ordered.extend(files);
-    Ok(json!({"files":ordered,"commit":revision,"compose":compose,"recommended":recommended}))
+    let profiles = crate::code_profiles::detect(path, &ordered);
+    Ok(
+        json!({"files":ordered,"commit":revision,"compose":compose,"recommended":recommended,"profiles":profiles}),
+    )
 }
 
 pub fn working_dir(item: &Deployment) -> Result<PathBuf> {

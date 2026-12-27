@@ -38,6 +38,7 @@ const zones = {
   addresses: 'Полные IP обращений',
   servers: 'Серверы',
   applications: 'Приложения',
+  personal: 'Личные шаблоны',
   services: 'Сервисы',
   systemd: 'Автозапуск и лимиты systemd',
   disks: 'Замеры дисков и SMART',
