@@ -253,7 +253,7 @@ fn group(path: &Path) -> Option<Counters> {
         tx,
     })
 }
-pub fn space(path: &Path) -> Result<(u64, u64, u64, u64)> {
+pub(crate) fn filesystem(path: &Path) -> Result<libc::statvfs> {
     use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
     let path = CString::new(path.as_os_str().as_bytes())?;
     let mut out = MaybeUninit::<libc::statvfs>::uninit();
@@ -264,6 +264,10 @@ pub fn space(path: &Path) -> Result<(u64, u64, u64, u64)> {
         }
         out.assume_init()
     };
+    Ok(st)
+}
+pub fn space(path: &Path) -> Result<(u64, u64, u64, u64)> {
+    let st = filesystem(path)?;
     Ok((
         st.f_blocks * st.f_frsize,
         (st.f_blocks - st.f_bfree) * st.f_frsize,

@@ -131,6 +131,24 @@ def main():
         assert root("docker", "inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", web) == "on-failure"
         assert not root("docker", "port", web)
         root("docker", "exec", web, "/bin/sh", "-ec", "echo persisted >/data/proof")
+        def measured():
+            report=mutate(p,"disk-scan")
+            assert any(row["name"]=="/" and row["free"] is not None for row in report["items"])
+            assert any(row["kind"]=="project" and row["project"]==created[0] for row in report["items"])
+            found=[row for row in report["items"] if row["kind"]=="volume" and row["project"]==created[0]]
+            assert len(found)==1 and found[0]["used"] is not None,(found,report["warnings"])
+            return found[0]
+        before=measured()
+        root("docker","exec",web,"/bin/busybox","dd","if=/dev/zero","of=/data/growth","bs=1048576","count=4")
+        after=measured()
+        assert before["key"]==after["key"]
+        assert after["change"]==after["used"]-before["used"] and after["change"]>=4*1024*1024
+        assert p.node("disk-history",{"key":after["key"]})["points"][-1]["bytes"]==after["used"]
+        assert p.node("disk-overview")["checked"]
+        assert "devices" in mutate(p,"disk-devices")
+        mutate(p,"disk-mount-plan",target="/var",expected=400)
+        root("docker","exec",web,"/bin/busybox","rm","/data/growth")
+        print("ok  Docker volume growth attributed to the deployed instance, history and disk-device boundary")
         if p.node("backup-status")["installed"]:
             from lab_backup import file_backup
             file_backup(p, web, projects[created[0]])

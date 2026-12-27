@@ -79,6 +79,8 @@ impl Op {
                 | "system-update"
                 | "channel-set"
                 | "service-config"
+                | "unit-apply"
+                | "disk-mount"
                 | "invite"
                 | "revoke"
                 | "disable-fleet"
@@ -120,6 +122,69 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "node",
+        "disk-overview",
+        "disks",
+        "read",
+        "Последний замер разделов, томов, приложений и журналов",
+    ),
+    Op::new(
+        "node",
+        "disk-history",
+        "disks",
+        "read",
+        "История размера по ключу из замера",
+    ),
+    Op::new(
+        "node",
+        "disk-scan",
+        "disks",
+        "change",
+        "Снять показания дисков и измерить рост данных",
+    ),
+    Op::new(
+        "node",
+        "disk-devices",
+        "disks",
+        "read",
+        "SMART и подготовленные точки подключения",
+    ),
+    Op::new(
+        "node",
+        "disk-mount-plan",
+        "mounts",
+        "read",
+        "Проверить подготовленное подключение только для чтения",
+    ),
+    Op::new(
+        "node",
+        "disk-mount",
+        "mounts",
+        "change",
+        "Подключить подготовленное хранилище только для чтения",
+    ),
+    Op::new(
+        "node",
+        "unit-info",
+        "services",
+        "read",
+        "Состояние, автозапуск, порты и таймеры systemd",
+    ),
+    Op::new(
+        "node",
+        "unit-plan",
+        "systemd",
+        "read",
+        "Предпросмотр автозапуска и системных лимитов службы",
+    ),
+    Op::new(
+        "node",
+        "unit-apply",
+        "systemd",
+        "change",
+        "Изменить автозапуск или лимиты разрешённой службы",
+    ),
     Op::new(
         "panel",
         "probe-options",

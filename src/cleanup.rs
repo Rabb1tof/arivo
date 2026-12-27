@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -93,7 +94,8 @@ impl Candidate {
     ) -> Result<Self> {
         let control = dir.join(name);
         let tags = crate::containers::release_images(&control, instance, name)?;
-        let id = digest(serde_json::to_vec(&(instance, name, &tags))?);
+        let mut signature = Sha256::new();
+        signature.update(serde_json::to_vec(&(instance, name, &tags))?);
         let mut paths = vec![control];
         let base = apps.join(instance);
         for p in [base.join(name), base.join(format!("{name}.sh"))] {
@@ -102,8 +104,9 @@ impl Candidate {
             }
         }
         let bytes = paths.iter().try_fold(0u64, |sum, path| {
-            total(path, 0, &mut 100_000).map(|size| sum.saturating_add(size))
+            total(path, 0, &mut 100_000, &mut signature).map(|size| sum.saturating_add(size))
         })?;
+        let id = data_encoding::HEXLOWER.encode(&signature.finalize());
         let kind = if version.is_some() { 3 } else { 2 };
         let mut name = format!(
             "{owner} · {}",
@@ -126,20 +129,47 @@ impl Candidate {
 fn age(meta: &fs::Metadata) -> i64 {
     (now() - meta.mtime()).max(0) / 86400
 }
-fn total(dir: &Path, depth: u8, left: &mut usize) -> Result<u64> {
+fn total(dir: &Path, depth: u8, left: &mut usize, state: &mut Sha256) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
     ensure!(
         depth < 40 && *left > 0,
         "Слишком большой каталог для автоочистки"
     );
     *left -= 1;
-    let meta = fs::symlink_metadata(dir)?;
-    let mut size = meta.blocks() * 512;
-    if meta.is_dir() {
-        for f in fs::read_dir(dir)? {
-            size += total(&f?.path(), depth + 1, left)?;
+    let m = fs::symlink_metadata(dir)?;
+    let path = dir.as_os_str().as_bytes();
+    state.update((path.len() as u64).to_le_bytes());
+    state.update(path);
+    for value in [
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.blocks(),
+        m.ctime() as u64,
+        m.ctime_nsec() as u64,
+        m.mtime() as u64,
+        m.mtime_nsec() as u64,
+    ] {
+        state.update(value.to_le_bytes());
+    }
+    let mut bytes = m.blocks().saturating_mul(512);
+    if m.is_dir() {
+        if depth == 0 {
+            crate::uninstall::check_tree(dir)?;
+        }
+        let mut files = fs::read_dir(dir)?
+            .take(*left + 1)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        ensure!(
+            files.len() <= *left,
+            "Слишком много объектов в каталоге очистки"
+        );
+        files.sort_by_key(|f| f.file_name());
+        for file in files {
+            bytes = bytes.saturating_add(total(&file.path(), depth + 1, left, state)?);
         }
     }
-    Ok(size)
+    Ok(bytes)
 }
 fn directories(path: &Path) -> Result<Vec<PathBuf>> {
     if !path.exists() {
@@ -164,6 +194,7 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
         if !dir.is_dir() {
             continue;
         }
+        ensure!(dir.canonicalize()? == dir, "Каталог очистки перенаправлен");
         for e in fs::read_dir(dir)?.take(10000) {
             let f = e?;
             let name = f.file_name().to_string_lossy().to_string();
@@ -175,9 +206,13 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
                 continue;
             }
             let id = digest(format!(
-                "{kind}:{name}:{}:{}:{}",
+                "{kind}:{name}:{}:{}:{}:{}:{}:{}:{}",
+                m.dev(),
                 m.ino(),
                 m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
                 m.len()
             ));
             out.push(Candidate {
@@ -363,6 +398,15 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
     Ok(rows)
 }
 pub async fn execute(root: &Path, rules: Policy, confirm: Option<String>) -> Result<Value> {
+    selected(root, rules, confirm, None).await
+}
+
+pub(crate) async fn selected(
+    root: &Path,
+    rules: Policy,
+    confirm: Option<String>,
+    only: Option<Vec<String>>,
+) -> Result<Value> {
     rules.validate()?;
     let guard = fs::OpenOptions::new()
         .create(true)
@@ -378,9 +422,30 @@ pub async fn execute(root: &Path, rules: Policy, confirm: Option<String>) -> Res
     items.retain(|v| rules.selected[v.kind]);
     items.sort_by(|a, b| a.id.cmp(&b.id));
     let remaining = items.len().saturating_sub(1000);
+    let all = digest(serde_json::to_vec(&(&rules, &items))?);
     items.truncate(1000);
-    let hash = digest(serde_json::to_vec(&(&rules, &items))?);
-    let bytes = items.iter().map(|c| c.bytes).sum::<u64>();
+    // A selected preview is tied to both the full candidate snapshot and
+    // the exact selected IDs. Dropping "only" invalidates its token.
+    let hash = if let Some(ids) = only {
+        ensure!(
+            !ids.is_empty() && ids.len() <= 1000,
+            "Выберите хотя бы один объект"
+        );
+        let choices = ids.iter().collect::<BTreeSet<_>>();
+        ensure!(choices.len() == ids.len(), "В списке есть повторы");
+        items.retain(|candidate| choices.contains(&candidate.id));
+        ensure!(
+            items.len() == choices.len(),
+            "Состав изменился. Откройте предпросмотр заново"
+        );
+        digest(serde_json::to_vec(&(&all, choices))?)
+    } else {
+        all.clone()
+    };
+    let bytes = items
+        .iter()
+        .map(|c| c.bytes)
+        .fold(0u64, u64::saturating_add);
     if let Some(expected) = confirm {
         ensure!(
             hash == expected,
@@ -410,7 +475,7 @@ pub async fn execute(root: &Path, rules: Policy, confirm: Option<String>) -> Res
         return Ok(json!({"count":items.len(),"bytes":bytes,"remaining":remaining}));
     }
     Ok(
-        json!({"items":items,"confirmed":hash,"bytes":bytes,"count":items.len(),"remaining":remaining}),
+        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"selectable":true}),
     )
 }
 impl Node {
@@ -446,13 +511,25 @@ impl Node {
                 } else {
                     None
                 };
-                let r = self
-                    .broker
-                    .run(Task::Cleanup {
+                let task = if let Some(only) = data.get("only") {
+                    let ids: Vec<String> = serde_json::from_value(only.clone())
+                        .context("Выберите объекты по идентификаторам из предпросмотра")?;
+                    ensure!(
+                        !ids.is_empty() && ids.len() <= 1000 && ids.iter().all(|id| id.len() <= 72),
+                        "Проверьте выбранные объекты"
+                    );
+                    Task::SelectedCleanup {
                         rules: policy,
                         confirm,
-                    })
-                    .await?;
+                        only: ids,
+                    }
+                } else {
+                    Task::Cleanup {
+                        rules: policy,
+                        confirm,
+                    }
+                };
+                let r = self.broker.run(task).await?;
                 if op == "cleanup-run" {
                     self.db
                         .audit("cleanup", format!("Удалено объектов: {}", r["count"]))

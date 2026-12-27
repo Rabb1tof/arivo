@@ -36,6 +36,36 @@ class Insights(unittest.TestCase):
         return self.owner.send("panel/api-keys",dict(action="create",name="reader-"+uuid.uuid4().hex[:8],
             policy=policy(zones=zones,targets=[target],full_spec=True)))["token"]
 
+    def test_storage_and_systemd_scopes_do_not_expand_through_jobs_or_mcp(self):
+        reader=self.token(["disks"])
+        limited=self.token(["disks","systemd"],True)
+        denied=self.token(["applications"])
+        def api(key,op,body,status=200):
+            return machine(self.owner,key,"control/nodes/local/"+op,body,status)
+        self.assertEqual(api(reader,"disk-overview",{})["items"],[])
+        api(reader,"disk-history",{"key":"missing"},400)
+        for key in [limited,denied]:
+            api(key,"disk-overview",{},403)
+        paths=machine(self.owner,denied,"openapi.json")["paths"]
+        ops=["disk-overview","disk-history","disk-scan","disk-devices","disk-mount-plan",
+             "disk-mount","unit-info","unit-plan","unit-apply"]
+        for op in ops:
+            self.assertIn("/nodes/{node}/"+op,paths)
+            api(denied,op,{"request_id":str(uuid.uuid4())},403)
+        for op in ["disk-scan","disk-mount","unit-apply"]:
+            api(reader,op,{"request_id":str(uuid.uuid4())},403)
+        for key,allowed in [(reader,True),(denied,False),(limited,False)]:
+            rpc=dict(jsonrpc="2.0",id=45,method="tools/call",params=dict(name="node_disk_overview",arguments={"node":"local"}))
+            self.assertEqual(machine(self.owner,key,"mcp",rpc)["result"]["isError"],not allowed)
+        job=dict(title="Measure",action="disks",targets=["local"],cron="0 5 * * *",zone="UTC",paused=True)
+        scheduler=self.owner.send("panel/api-keys",dict(action="create",name="calendar",
+            policy=policy(zones=["automation"],rights=["read","change"],mode="allow")))["token"]
+        machine(self.owner,scheduler,"control/panel/job-save",dict(job=job,request_id=str(uuid.uuid4())),403)
+        saved=self.owner.send("panel/job-save",{"job":job})
+        for op in ["job-pause","job-run"]:
+            machine(self.owner,scheduler,"control/panel/"+op,dict(id=saved["id"],request_id=str(uuid.uuid4())),403)
+        self.owner.send("panel/job-delete",{"id":saved["id"]})
+
     def test_build_bound_reports_defer_and_replacement(self):
         node=self.owner.node
         self.assertFalse(node("dependencies",dict(id=self.app))["reported"])

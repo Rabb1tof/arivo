@@ -172,6 +172,50 @@ class Delegation(unittest.TestCase):
         self.owner.send("panel/api-keys",dict(action="create",name="blocked",
             policy=policy(packages=["anything;else"])),400)
 
+    def test_all_zones_have_matching_http_and_mcp_schemas_and_restricted_tools(self):
+        registry = self.owner.send("panel/operations")
+        ops = registry["operations"]
+        zones = sorted({row["zone"] for row in ops})
+        _, full = self.issue(policy(zones=zones, rights=["read", "change", "install", "delete"],
+                                    mode="allow", full_spec=True, packages=registry["components"]))
+
+        def tools(token):
+            rpc = dict(jsonrpc="2.0", id=3, method="tools/list", params={})
+            entries = machine(self.owner, token, "mcp", rpc)["result"]["tools"]
+            result = {entry["name"]: entry["inputSchema"] for entry in entries}
+            self.assertEqual(len(result), len(entries))
+            return result
+
+        spec = machine(self.owner, full, "openapi.json")
+        self.assertEqual(spec["x-operation-count"], len(ops))
+        schemas = tools(full)
+        for row in ops:
+            node = row["scope"] == "node"
+            name = row["scope"] + "_" + row["name"].replace("-", "_")
+            path = ("/nodes/{node}/" if node else "/panel/") + row["name"]
+            with self.subTest(operation=name):
+                http = spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                tool = schemas[name]
+                for schema in [http, tool]:
+                    required = schema.get("required", [])
+                    self.assertEqual(len(set(required)), len(required))
+                    self.assertTrue(set(required) <= set(schema["properties"]))
+                for field in ["properties", "required"]:
+                    expected = set(http.get(field, []))
+                    if node:
+                        expected.add("node")
+                    self.assertEqual(set(tool.get(field, [])), expected)
+        _, limited = self.issue(policy(zones=["disks"], full_spec=True))
+        self.assertEqual(machine(self.owner, limited, "openapi.json")["x-operation-count"], len(ops))
+        visible = tools(limited)
+        self.assertIn("node_disk_overview", visible)
+        for op in ["node_unit_apply", "node_disk_scan", "node_cleanup_run", "node_deploy",
+                   "node_package_install", "node_disk_mount"]:
+            self.assertNotIn(op, visible)
+            rpc = dict(jsonrpc="2.0", id=4, method="tools/call",
+                       params=dict(name=op, arguments=dict(node="local")))
+            self.assertTrue(machine(self.owner, limited, "mcp", rpc)["result"]["isError"])
+
     def test_full_schema_is_not_authority_key_rotation_and_protocol(self):
         identifier,token=self.issue(policy(zones=["servers"],full_spec=True))
         def api(path,body=None,expected=200,**extra):

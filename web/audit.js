@@ -1,4 +1,4 @@
-import { html, icon, stamp, empty, button } from './components.js';
+import { html, icon, stamp, empty, button, bytes } from './components.js';
 
 const labels = {
   security: 'Arivo',
@@ -6,6 +6,7 @@ const labels = {
   firewall: 'Межсетевой экран',
   service: 'Службы',
   cleanup: 'Очистка',
+  'disk-mount': 'Подключение диска',
   project: 'Инстансы',
   deploy: 'Деплой',
   integration: 'Оповещения',
@@ -48,6 +49,11 @@ const names = {
   restart: 'Перезапуск',
   enabled: 'Включено',
   autostart: 'Автозапуск',
+  sub: 'Подробное состояние',
+  cpu_percent: 'Процессор, %',
+  tasks_max: 'Лимит задач',
+  memory_high: 'Порог памяти',
+  memory_max: 'Предел памяти',
   kernel: 'Ядро',
   packages: 'Пакеты',
   available: 'Доступно',
@@ -55,6 +61,12 @@ const names = {
 function show(value, key) {
   if (value == null || value === '') return '—';
   if (typeof value === 'boolean') return value ? 'Да' : 'Нет';
+  if (key === 'autostart')
+    return (
+      { enabled: 'Включён', disabled: 'Отключён', 'enabled-runtime': 'До перезагрузки' }[value] ||
+      value
+    );
+  if (['memory_high', 'memory_max'].includes(key)) return bytes(value);
   if (Array.isArray(value))
     return (
       value

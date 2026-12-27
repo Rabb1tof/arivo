@@ -22,6 +22,19 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
+    Disks {
+        action: String,
+        data: Value,
+    },
+    SelectedCleanup {
+        rules: crate::cleanup::Policy,
+        confirm: Option<String>,
+        only: Vec<String>,
+    },
+    Systemd {
+        action: String,
+        data: Value,
+    },
     Diagnosis {
         id: String,
     },
@@ -329,7 +342,7 @@ pub async fn output(cmd: &mut Command, secs: u64, cap: usize) -> Result<Vec<u8>>
     .await
     .context("Превышено время ожидания команды")?
 }
-fn unit(target: &str) -> Result<(&str, &str)> {
+pub(crate) fn unit(target: &str) -> Result<(&str, &str)> {
     let (kind, id) = target.split_once(':').context("Требуется тип цели")?;
     match kind {
         "systemd" => ensure!(
@@ -353,19 +366,7 @@ pub(crate) fn restart_target(target: &str) -> Result<(&str, &str)> {
     let (kind, id) = unit(target)?;
     if kind == "systemd" {
         ensure!(
-            !id.starts_with("arivo")
-                && !id.starts_with("systemd-")
-                && ![
-                    "sshd.service",
-                    "ssh.service",
-                    "dbus.service",
-                    "docker.service",
-                    "containerd.service",
-                    "networking.service",
-                    "NetworkManager.service",
-                    "wsl-pro.service"
-                ]
-                .contains(&id),
+            !crate::systemd::protected(id) && !id.ends_with("@.service"),
             "Для этой службы перезапуск из панели запрещён"
         );
     } else {
@@ -465,6 +466,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Observe { settings } => crate::requests::proxy::handle(root, settings).await,
         Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
         Task::Diagnosis { id } => crate::diagnosis::executor(root, &id).await,
+        Task::Systemd { action, data } => {
+            crate::systemd::executor(Some(root), &action, &data).await
+        }
+        Task::Disks { action, data } => crate::disks::executor(root, &action, &data).await,
         Task::MonitorSites => crate::observation::sites(root),
         Task::Advisories { remote } => crate::advisories::host(remote).await,
         Task::Dependencies { id, release, links } => {
@@ -490,6 +495,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             destination,
         } => Ok(json!(crate::peer::gateway_peer(source, destination))),
         Task::SystemUnits => crate::services::host_units().await,
+        Task::SelectedCleanup {
+            rules,
+            confirm,
+            only,
+        } => crate::cleanup::selected(root, rules, confirm, Some(only)).await,
         Task::Cleanup { rules, confirm } => crate::cleanup::execute(root, rules, confirm).await,
         Task::Update {
             action,
@@ -588,7 +598,13 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             access,
         } => crate::runtime::detect(root, &repo, &branch, &directory, &project, &access).await,
         Task::AllowRestart { target, allowed } => {
-            restart_target(&target)?;
+            let (kind, id) = unit(&target)?;
+            if allowed {
+                restart_target(&target)?;
+                if kind == "systemd" {
+                    crate::systemd::check_target(id).await?;
+                }
+            }
             let dir = root.join("grants");
             std::fs::create_dir_all(&dir)?;
             let path = dir.join(digest(&target));
@@ -605,6 +621,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                 .unwrap_or_default();
             ensure!(grant == target, "Нет разрешения на перезапуск этой службы");
             if kind == "systemd" {
+                crate::systemd::check_target(id).await?;
                 output(
                     program("/usr/bin/systemctl").args(["restart", "--", id]),
                     90,

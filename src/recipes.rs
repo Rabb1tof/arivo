@@ -221,25 +221,62 @@ pub fn applied(cfg: &Config) -> Result<Value> {
     Ok(row)
 }
 
-async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut reply = client
-        .get(url)
-        .send()
-        .await
-        .context("Нет связи с официальным каталогом Arivo")?
-        .error_for_status()
-        .context("Каталог недоступен. Проверьте сеть и лимит GitHub")?;
-    let mut body = Vec::new();
-    while let Some(chunk) = reply.chunk().await? {
-        ensure!(
-            body.len() + chunk.len() <= limit,
-            "Слишком большой ответ каталога"
-        );
-        body.extend_from_slice(&chunk);
+// Fetching a release or asset is idempotent. Only repeat transient reads,
+// never a validation, activation, policy denial or rate limit.
+async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    limit: usize,
+    source: &str,
+) -> Result<Vec<u8>> {
+    let transfer = || async {
+        let mut reply = client.get(url).send().await?.error_for_status()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = reply.chunk().await? {
+            ensure!(
+                body.len() + chunk.len() <= limit,
+                "Слишком большой ответ каталога"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, anyhow::Error>(body)
+    };
+    let mut result = transfer().await;
+    for delay in [300, 900] {
+        let Some(error) = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<reqwest::Error>())
+        else {
+            break;
+        };
+        if !error.is_connect()
+            && !error.is_timeout()
+            && !error.is_body()
+            && !error
+                .status()
+                .is_some_and(|s| matches!(s.as_u16(), 502..=504))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        result = transfer().await;
     }
-    Ok(body)
+    result.map_err(|error| {
+        let Some(e) = error.downcast_ref::<reqwest::Error>() else {
+            return error;
+        };
+        let reason = match e.status() {
+            Some(code) => format!("HTTP {}. Проверьте доступ и лимит GitHub", code.as_u16()),
+            None if e.is_timeout() => "истекло время ожидания ответа GitHub".into(),
+            None => "нет связи с GitHub".into(),
+        };
+        anyhow::anyhow!(
+            "{source} · {reason}. Повторите проверку позже или загрузите подписанный файл вручную"
+        )
+    })
 }
-fn release(index: &Value, preview: bool) -> Option<String> {
+fn release(index: &Value, preview: bool) -> Option<(&str, &str)> {
     index
         .as_array()?
         .iter()
@@ -255,23 +292,43 @@ fn release(index: &Value, preview: bool) -> Option<String> {
             {
                 return None;
             }
-            row["assets"]
+            let asset = row["assets"]
                 .as_array()?
                 .iter()
-                .any(|a| a["name"] == "arivo-catalog.json")
-                .then_some((field(row, "published_at"), tag))
+                .find(|a| a["name"] == "arivo-catalog.json")?;
+            Some((field(row, "published_at"), tag, field(asset, "digest")))
         })
         .max_by_key(|r| r.0)
-        .map(|r| r.1.to_owned())
+        .map(|(_, tag, hash)| (tag, hash))
 }
-async fn latest(client: &reqwest::Client, index: &str, base: &str) -> Result<Signed> {
-    let rows: Value = serde_json::from_slice(&download(client, index, 2 * 1024 * 1024).await?)?;
-    let tag = release(&rows, env!("CARGO_PKG_VERSION").contains('-'))
+async fn latest(
+    client: &reqwest::Client,
+    index: &str,
+    base: &str,
+    cached: [Option<Signed>; 2],
+) -> Result<Signed> {
+    let rows: Value = serde_json::from_slice(
+        &download(client, index, 2 * 1024 * 1024, "Список выпусков Arivo").await?,
+    )?;
+    let (tag, asset) = release(&rows, env!("CARGO_PKG_VERSION").contains('-'))
         .context("Подписанный каталог ещё не опубликован. Встроенный каталог доступен")?;
+    let expected = asset.strip_prefix("sha256:");
+    // A cached envelope still goes through stage(), including the index
+    // and recipe signatures, compatibility and monotonic revision checks.
+    if let Some(expected) = expected {
+        for saved in cached.into_iter().flatten() {
+            if digest(serde_json::to_vec(&saved)?) == expected {
+                return Ok(saved);
+            }
+        }
+    }
     let url = format!("{base}/{tag}/arivo-catalog.json");
-    Ok(serde_json::from_slice(
-        &download(client, &url, LIMIT + 128 * 1024).await?,
-    )?)
+    let bytes = download(client, &url, LIMIT + 128 * 1024, "Файл каталога Arivo").await?;
+    ensure!(
+        expected.is_none_or(|value| value == digest(&bytes)),
+        "Файл каталога не совпадает с опубликованной суммой. Повторите проверку позже"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 async fn status(node: &Node) -> Result<Value> {
@@ -424,14 +481,21 @@ pub async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
                     let client = reqwest::Client::builder()
                         .user_agent("Arivo catalog")
                         .https_only(true)
-                        .timeout(Duration::from_secs(30))
+                        .connect_timeout(Duration::from_secs(7))
+                        .timeout(Duration::from_secs(20))
                         .build()?;
-                    latest(
+                    let fetch = latest(
                         &client,
                         INDEX,
                         "https://github.com/Rabb1tof/arivo/releases/download",
-                    )
-                    .await?
+                        [
+                            node.db.load(NEXT).await.ok().flatten(),
+                            node.db.load(ACTIVE).await.ok().flatten(),
+                        ],
+                    );
+                    tokio::time::timeout(Duration::from_secs(50), fetch)
+                        .await
+                        .context("GitHub не ответил вовремя. Повторите проверку или загрузите подписанный каталог вручную")??
                 }
             };
             stage(node, &candidate, &key).await
@@ -559,32 +623,89 @@ mod tests {
             std::str::from_utf8(templates::source("uptime-kuma")?)?,
             23,
         );
+        let hash = format!("sha256:{}", digest(serde_json::to_vec(&package)?));
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = reads.clone();
         let router = Router::new()
-            .route(
-                "/releases",
-                get(|| async {
-                    Json(
-                        json!([{"tag_name":"catalog-23","assets":[{"name":"arivo-catalog.json"}]}]),
-                    )
-                }),
-            )
-            .route(
-                "/catalog-23/arivo-catalog.json",
-                get(move || async move { Json(package) }),
-            );
+            .route("/releases",get(move ||async move{
+                Json(json!([{"tag_name":"catalog-23","assets":[{"name":"arivo-catalog.json","digest":hash}]}]))
+            }))
+            .route("/catalog-23/arivo-catalog.json",get(move ||async move{
+                requests.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                Json(package)
+            }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         let worker = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        let fetched = latest(
-            &reqwest::Client::builder().no_proxy().build()?,
-            &format!("{base}/releases"),
-            &base,
-        )
-        .await?;
-        worker.abort();
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let index = format!("{base}/releases");
+        let fetched = latest(&client, &index, &base, [None, None]).await?;
         assert_eq!(parse(&fetched, &signer.verifying_key())?.revision, 23);
+        let saved = latest(&client, &index, &base, [None, Some(fetched.clone())]).await?;
+        assert_eq!(parse(&saved, &signer.verifying_key())?.revision, 23);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut tampered = saved;
+        tampered.payload.push(' ');
+        let recovered = latest(&client, &index, &base, [Some(tampered), None]).await?;
+        assert_eq!(parse(&recovered, &signer.verifying_key())?.revision, 23);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        worker.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_retries_transient_reads_only_and_preserves_size_limit() -> Result<()> {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let router = Router::new().route(
+            "/{case}",
+            get(
+                move |axum::extract::Path(case): axum::extract::Path<String>| async move {
+                    let tries = count.fetch_add(1, Ordering::SeqCst);
+                    match case.as_str() {
+                        "transient" if tries == 0 => (StatusCode::SERVICE_UNAVAILABLE, "temporary"),
+                        "denied" => (StatusCode::FORBIDDEN, "private denial"),
+                        "limit" => (StatusCode::TOO_MANY_REQUESTS, "rate limit"),
+                        _ => (StatusCode::OK, "content"),
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let worker = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        assert_eq!(
+            download(&client, &format!("{base}/transient"), 32, "Релизы").await?,
+            b"content"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        for (path, reason) in [
+            ("denied", "403"),
+            ("limit", "429"),
+            ("size", "Слишком большой"),
+        ] {
+            let before = calls.load(Ordering::SeqCst);
+            let e = download(&client, &format!("{base}/{path}"), 3, "Файл")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(reason) && !e.contains("private denial") && !e.contains(&base),
+                "{e}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        }
+        worker.abort();
         Ok(())
     }
 
@@ -593,6 +714,6 @@ mod tests {
         let index = json!([{"tag_name":"v0.7.0-rc.1","prerelease":true,"assets":[{"name":"arivo-catalog.json"}]},
             {"tag_name":"../attacker","assets":[{"name":"arivo-catalog.json"}]}]);
         assert!(release(&index, false).is_none());
-        assert_eq!(release(&index, true).as_deref(), Some("v0.7.0-rc.1"));
+        assert_eq!(release(&index, true), Some(("v0.7.0-rc.1", "")));
     }
 }

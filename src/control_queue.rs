@@ -306,6 +306,86 @@ pub(super) async fn submit(
             ));
         }
     }
+    if op.name == "disk-mount" {
+        let target = text(&data, "target")?;
+        crate::disks::mount_unit(target)?;
+        let checked = node_call(s, node, "disk-mount-plan", json!({"target":target})).await?;
+        ensure!(
+            data["confirm"] == true && text(&data, "plan")? == text(&checked, "plan")?,
+            "План подключения устарел"
+        );
+        details["Каталог только для чтения"] = json!(target);
+        details["UUID раздела"] = checked["uuid"].clone();
+    }
+    if op.name == "cleanup-run" {
+        let mut query = json!({});
+        if let Some(only) = data.get("only") {
+            query["only"] = only.clone();
+        }
+        let preview = node_call(s, node, "cleanup-preview", query).await?;
+        ensure!(
+            data.get("only").is_none() || preview["selectable"] == true,
+            "Для выборочной очистки обновите агент"
+        );
+        ensure!(
+            text(&data, "confirmed")? == text(&preview, "confirmed")?,
+            "Список изменился. Откройте предпросмотр заново"
+        );
+        let files = preview["items"]
+            .as_array()
+            .context("Требуется предпросмотр очистки")?;
+        details["Будет удалено объектов"] = json!(files.len());
+        details["Оценка в байтах"] = preview["bytes"].clone();
+        let names = files
+            .iter()
+            .take(20)
+            .map(|item| field(item, "name"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        details[if files.len() > 20 {
+            "Первые 20 объектов"
+        } else {
+            "Объекты"
+        }] = json!(names);
+    }
+    if op.name == "unit-apply" {
+        let id = text(&data, "id")?;
+        let action = text(&data, "action")?;
+        let checked = node_call(
+            s,
+            node,
+            "unit-plan",
+            json!({"id":id,"action":action,"limits":data["limits"]}),
+        )
+        .await?;
+        ensure!(
+            data["confirm"] == true && text(&data, "plan")? == text(&checked, "plan")?,
+            "План изменения службы устарел"
+        );
+        details.as_object_mut().unwrap().remove("id");
+        details.as_object_mut().unwrap().remove("action");
+        details["Служба"] = json!(text(&checked, "id")?);
+        details["Изменение"] = json!(match action {
+            "enable" => "Включить автозапуск",
+            "disable" => "Отключить автозапуск",
+            _ => "Изменить лимиты",
+        });
+        if action == "limits" {
+            for (field, title) in [
+                ("memory_high_mib", "Порог памяти, МиБ"),
+                ("cpu_percent", "Процессор, %"),
+                ("tasks_max", "Лимит задач"),
+            ] {
+                if let Some(n) = data["limits"][field].as_u64() {
+                    details[title] = if n == 0 {
+                        json!("Снять ограничение")
+                    } else {
+                        json!(n)
+                    };
+                }
+            }
+        }
+    }
     if op.name == "app-update-start" {
         let targets = data["targets"]
             .as_array()

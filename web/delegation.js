@@ -39,6 +39,9 @@ const zones = {
   servers: 'Серверы',
   applications: 'Приложения',
   services: 'Сервисы',
+  systemd: 'Автозапуск и лимиты systemd',
+  disks: 'Замеры дисков и SMART',
+  mounts: 'Подключение хранилищ только для чтения',
   network: 'Сеть',
   panel: 'Панель',
   updates: 'Обновления',
@@ -836,6 +839,12 @@ on('review-op', (id) => {
   );
 });
 function impact(row) {
+  if (row.operation === 'node.cleanup-run')
+    return 'Удаление необратимо. Изменение состава или правил отменит этот план.';
+  if (row.operation === 'node.disk-mount')
+    return 'Раздел станет доступен для чтения с системными правами до перезагрузки.';
+  if (row.operation === 'node.unit-apply')
+    return 'Автозапуск влияет на будущие загрузки. Лимиты применяются сразу и могут повлиять на работающую службу.';
   if (row.operation === 'node.remove-instance')
     return row.summary.delete_data
       ? 'Инстанс и связанные данные будут удалены. Проверьте копию перед подтверждением.'

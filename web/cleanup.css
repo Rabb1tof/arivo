@@ -141,3 +141,38 @@
 .cleanRow > .grow > label {
   flex-wrap: wrap;
 }
+
+.disk-group {
+  border-top: 1px solid var(--rule);
+}
+.disk-group > summary {
+  cursor: pointer;
+  padding-block: 12px;
+  font-weight: 600;
+}
+.disk-group p,
+.disk-group small,
+.clean-confirm {
+  display: block;
+  margin-block: 4px;
+  overflow-wrap: anywhere;
+}
+.disk-amount {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.disk-points {
+  max-height: min(45vh, 28rem);
+  overflow: auto;
+}
+.cleanFile input {
+  flex-shrink: 0;
+}
+@media (max-width: 620px) {
+  .disk-area .grow {
+    min-width: 40%;
+  }
+  .disk-area .actions {
+    flex-basis: 100%;
+  }
+}

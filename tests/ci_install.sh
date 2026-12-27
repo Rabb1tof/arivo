@@ -76,6 +76,7 @@ python3 -u tests/lab_deploy.py
 if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     python3 -u tests/lab_catalog.py
     python3 -u tests/lab_maintenance.py
+    python3 -u tests/lab_systemd.py
 fi
 if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${ARIVO_CONTAINER_TEST:-}" == yes ]]; then
     python3 -u tests/lab_backup.py

@@ -90,7 +90,7 @@ const routes = {
   dependencies: ['Зависимости', project],
   'project-metrics': ['Метрики', project],
   services: ['Сервисы', services],
-  workload: ['Метрики сервиса', workload],
+  workload: ['Состояние и метрики сервиса', workload],
   security: ['Безопасность', security],
   logs: ['Логи', logs],
   journal: ['Логи сервера', journal],
