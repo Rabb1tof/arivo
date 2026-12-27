@@ -1,23 +1,97 @@
 """Report only the measured lines in production Rust modules from LLVM LCOV."""
+from bisect import bisect_right
+from functools import lru_cache
 import re
 import sys
 from pathlib import Path
 
 
+# Keep line numbers and Rust delimiters intact while ignoring braces and
+# attributes in comments, raw strings, quoted strings and character literals.
+_LITERAL = re.compile(
+    r'//[^\n]*|/\*|\b(?:br|cr|r)(?P<hash>#{0,255})"|'
+    r'"(?:\\.|[^"\\])*"|'
+    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'", re.S
+)
+_COMMENT = re.compile(r'/\*|\*/')
+_TEST = re.compile(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]')
+_DELIMITER = re.compile(r'[()[\]{},;]')
+_PAIR = {'(': ')', '[': ']', '{': '}'}
+
+
+def rust_code(text):
+    pieces = []
+    pos = 0
+    while match := _LITERAL.search(text, pos):
+        pieces.append(text[pos:match.start()])
+        end = match.end()
+        if match.group('hash') is not None:
+            terminator = '"' + match.group('hash')
+            close = text.find(terminator, end)
+            if close < 0:
+                raise ValueError("Unclosed raw string in Rust source")
+            end = close + len(terminator)
+        elif match.group() == "/*":
+            depth = 1
+            for marker in _COMMENT.finditer(text, end):
+                depth += 1 if marker.group() == "/*" else -1
+                if not depth:
+                    end = marker.end()
+                    break
+            else:
+                raise ValueError("Unclosed Rust comment")
+        pieces.append(re.sub(r"[^\n]", " ", text[match.start():end]))
+        pos = end
+    return "".join(pieces) + text[pos:]
+
+
+def item_end(code, start):
+    """Stop at the end of one cfg-gated item, statement or struct field."""
+    head = re.compile(r'(?:\s*#\s*\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?').match(code, start)
+    prefix = code[head.end():head.end()+256]
+    statement = re.match(r'(?:let|use|static|type|const(?!\s+fn))\b', prefix)
+    field = re.match(r'\w+\s*:(?!:)', prefix)
+    stack = []
+    for token in _DELIMITER.finditer(code, start):
+        char = token.group()
+        if char in _PAIR:
+            stack.append(_PAIR[char])
+        elif char in ')]}':
+            if not stack or stack.pop() != char:
+                raise ValueError("Unbalanced cfg(test) element in Rust source")
+            if char == '}' and not stack and not statement:
+                if not re.match(r'\s*else\b', code[token.end():token.end()+128]):
+                    return token.end()
+        elif not stack and (char == ';' or (field and char == ',')):
+            return token.end()
+    raise ValueError("Cannot delimit cfg(test) element in Rust source")
+
+
+@lru_cache(maxsize=256)
+def production_source(text):
+    code = rust_code(text)
+    starts = [0] + [nl.end() for nl in re.finditer("\n", code)]
+    excluded = set()
+    end = 0
+    for attribute in _TEST.finditer(code):
+        if attribute.start() < end:
+            continue
+        end = item_end(code, attribute.end())
+        first = bisect_right(starts, attribute.start())
+        last = bisect_right(starts, end - 1)
+        excluded.update(range(first, last + 1))
+    return code.splitlines(), frozenset(excluded)
+
+
 def source_mapping(path):
-    # Only use src/*.rs. Each file keeps any inline test module at its end.
     file = Path(path)
     if file.suffix != '.rs' or file.parent.name != 'src':
         return None
     local = Path("src") / file.name
     if not local.is_file():
         return None
-    limit = 1 << 31
-    for index, line in enumerate(local.read_text().splitlines(), 1):
-        if line.startswith("#[cfg(test)]"):
-            limit = index
-            break
-    return (file.name, limit)
+    lines, excluded = production_source(local.read_text(encoding="utf-8"))
+    return file.name, lines, excluded
 
 
 def production(file):
@@ -28,8 +102,8 @@ def production(file):
             current = source_mapping(line[3:].strip())
         elif line.startswith("DA:") and current:
             num, hits = map(int, line[3:].split(",")[:2])
-            name, limit = current
-            if num < limit:
+            name, _, excluded = current
+            if num not in excluded:
                 counts = modules.setdefault(name, {})
                 counts[num] = counts.get(num, 0) + hits
         elif line.startswith("end_of_record"):
@@ -60,11 +134,10 @@ def functions(file, require_all=False):
     items = {}
     signatures = {}
     for path in sorted(Path("src").glob("*.rs")):
-        name, limit = source_mapping(path)
-        lines = path.read_text().splitlines()
+        name, lines, excluded = source_mapping(path)
         for i, line in enumerate(lines, 1):
-            if i >= limit:
-                break
+            if i in excluded:
+                continue
             match = definition.match(line)
             if match:
                 items[name, i] = {"name": match.group(1), "seen": False, "hit": False}
@@ -100,7 +173,7 @@ def functions(file, require_all=False):
     print()
     print(f"Executed **{reached}/{len(items)}** declarations. LLVM emitted matching counters "
           f"for {measured}. Methods count once per declaration. Closures, generated code and "
-          "test modules are excluded. Execution does not establish branch or scenario coverage.")
+          "test-only code are excluded. Execution does not establish branch or scenario coverage.")
     print()
     pending = [(name, i, v) for (name, i), v in items.items() if not v["hit"]]
     if pending:

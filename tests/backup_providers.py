@@ -1,7 +1,7 @@
-"""Opt-in restic round trips with ephemeral loopback-only S3 and SFTP servers.
+"""Required restic round trips with ephemeral loopback-only S3 and SFTP servers.
 
-Run in an isolated Python environment with moto[s3], flask, flask-cors and
-asyncssh. The executable selected for the Rust test never receives real keys.
+Use tests/check_backup_providers.sh in CI. The Rust test must never receive
+real provider or SSH credentials.
 """
 import asyncio
 import logging
@@ -34,8 +34,6 @@ elif dest.startswith("sftp:archive@backup.invalid:"):
     args[index]=args[index].replace("/etc/arivo/backup_ed25519",{str(work / 'client')!r}).replace("/etc/arivo/backup_known_hosts",{str(work / 'known')!r})+" -p {ssh}"
 else:
     raise SystemExit("fixture only")
-log=os.open({str(work/'result.log')!r},os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
-os.dup2(log,2)
 os.execv({restic!r},["restic",*args])
 """,encoding="utf-8")
     launch.chmod(0o700)
@@ -72,23 +70,30 @@ async def run(work):
         program = wrapper(work,restic,s3.server_port,port)
         env=os.environ.copy()
         env.update(ARIVO_TEST_RESTIC=str(program),ARIVO_TEST_S3_PORT=str(s3.server_port))
-        proc=await asyncio.create_subprocess_exec("cargo","test","--offline","--locked","loopback_only_providers","--","--ignored",env=env)
+        proc=await asyncio.create_subprocess_exec(
+            "cargo", "test", "--offline", "--locked", "backups::store::tests::loopback_only_providers",
+            "--", "--ignored", "--exact", env=env)
         rc=await proc.wait()
         if rc:
-            if (work/"result.log").exists():
-                print((work/"result.log").read_text()[-600:])
             raise SystemExit(rc)
-        assert any(files.rglob("config"))
-        assert access.list_objects_v2(Bucket="arivo-fixture")["KeyCount"]>0
+        if not any(files.rglob("config")) or not access.list_objects_v2(Bucket="arivo-fixture")["KeyCount"]:
+            raise SystemExit("Both local repositories must contain a real restic backup")
         print("ok  HTTPS S3 and verified-host-key SFTP, reindex from repository, verified restoration")
     finally:
         s3.shutdown()
+        s3.server_close()
         server.close()
         await server.wait_closed()
 
 
 if __name__=="__main__":
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
-    os.environ["NO_PROXY"]="localhost,127.0.0.1"
+    for name in list(os.environ):
+        if name.startswith(("AWS_", "RESTIC_", "BOTO_")) and name != "RESTIC_BINARY":
+            del os.environ[name]
+    os.environ.pop("SSH_AUTH_SOCK", None)
+    os.environ.update(NO_PROXY="localhost,127.0.0.1", no_proxy="localhost,127.0.0.1",
+                      AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+                      AWS_EC2_METADATA_DISABLED="true", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true")
     with tempfile.TemporaryDirectory() as d:
         asyncio.run(run(Path(d)))
