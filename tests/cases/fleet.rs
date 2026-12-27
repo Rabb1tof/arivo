@@ -15,6 +15,8 @@ struct Machine {
     _dir: tempfile::TempDir,
     node: Node,
     upgrades: Arc<AtomicUsize>,
+    status_reads: Arc<AtomicUsize>,
+    release_status: Arc<std::sync::Mutex<Value>>,
     socket: tokio::task::JoinHandle<()>,
 }
 impl Drop for Machine {
@@ -34,6 +36,10 @@ impl Machine {
         );
         let upgrades = Arc::new(AtomicUsize::new(0));
         let count = upgrades.clone();
+        let status_reads = Arc::new(AtomicUsize::new(0));
+        let reads = status_reads.clone();
+        let release_status = Arc::new(std::sync::Mutex::new(json!({})));
+        let status = release_status.clone();
         let socket = tokio::spawn(async move {
             let mut last = "idle";
             let mut attempt = None;
@@ -130,7 +136,16 @@ impl Machine {
                     Task::Update {
                         action: Op::Status, ..
                     } => {
-                        json!({"current":if last=="done"{TARGET}else{env!("CARGO_PKG_VERSION")},"configured":true,"available":TARGET,"last":{"state":last,"time":now()-15,"request_id":attempt}})
+                        let mut result = json!({"current":if last=="done"{TARGET}else{env!("CARGO_PKG_VERSION")},"configured":true,"available":TARGET,"last":{"state":last,"time":now()-15,"request_id":attempt}});
+                        reads.fetch_add(1, O::SeqCst);
+                        let custom = status.lock().unwrap().clone();
+                        if custom["slow"] == true {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
+                        for (key, value) in custom.as_object().unwrap() {
+                            result[key] = value.clone();
+                        }
+                        result
                     }
                     Task::Update {
                         action: Op::Apply,
@@ -160,6 +175,8 @@ impl Machine {
             _dir: dir,
             node,
             upgrades,
+            status_reads,
+            release_status,
             socket,
         })
     }
@@ -623,4 +640,137 @@ async fn telegram_selected_agent_uses_its_own_metrics_history_projects_traffic_a
         hub.db.audit(kind, format!("hub-only-{kind}")).await?;
     }
     crate::notify::Notifications::check_connected_bot(hub, &c.fleet, edge, &name).await
+}
+
+#[tokio::test]
+async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dispatch() -> Result<()>
+{
+    let c = Cluster::new(false, false).await?;
+    let driver = c.driver();
+    let target = "99.0.0-rc.3";
+    *c.hub.release_status.lock().unwrap() = json!({"official":true,"pinned":true,"pinned_version":target,"available":target,"prerelease_supported":true});
+    *c.first.machine.release_status.lock().unwrap() = json!({"official":true,"pinned":true,
+        "available":target,"checked_track":"installed","pinned_version":"0.11.0-rc.1"});
+    *c.second.machine.release_status.lock().unwrap() =
+        json!({"official":false,"pinned":false,"prerelease_supported":false});
+    let view = driver.call("release", json!({})).await?;
+    let nodes = view["nodes"].as_array().unwrap();
+    let first = nodes.iter().find(|r| r["id"] == c.first.id).unwrap();
+    assert!(
+        first["track_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Предрелизы")
+    );
+    assert!(first["track_unsupported"] == true && first["update_available"] == false);
+    assert!(
+        nodes
+            .iter()
+            .any(|r| r["id"] == c.second.id && r["update_available"] == true)
+    );
+    let payload = json!({"version":target,"ids":["local",c.first.id],"track":"installed","accept_prerelease":true});
+    assert!(
+        driver
+            .call("start-release", payload.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Предрелизы")
+    );
+    assert!(driver.call("release", json!({})).await?["plan"].is_null());
+    // Simulate an interrupted queue produced before this guard existed.
+    c.hub
+        .node
+        .db
+        .save(
+            "rollout",
+            &json!({"version":target,"track":"installed",
+        "steps":[{"id":c.first.id,"name":"old pin","state":"waiting","since":0,"message":""}]}),
+        )
+        .await?;
+    assert!(!driver.tick().await?);
+    assert_eq!(
+        driver.call("release", json!({})).await?["plan"]["steps"][0]["state"],
+        "failed"
+    );
+    assert!(
+        driver
+            .call("retry-release", json!({"accept_prerelease":true}))
+            .await
+            .is_err()
+    );
+    assert_eq!(c.counts(), [0, 0, 0]);
+    *c.first.machine.release_status.lock().unwrap() =
+        json!({"official":true,"pinned":true,"pinned_version":target});
+    let next = driver.call("start-release", payload).await?;
+    assert_eq!(next["plan"]["steps"][1]["id"], c.first.id);
+    // A changed installer source invalidates the waiting step too.
+    *c.first.machine.release_status.lock().unwrap() = json!({"official":true,"pinned":false});
+    let mut plan = next["plan"].clone();
+    plan["steps"][0]["state"] = json!("done");
+    c.hub.node.db.save("rollout", &plan).await?;
+    assert!(!driver.tick().await?);
+    let response = driver
+        .call("release-track", json!({"track":"prerelease"}))
+        .await?;
+    assert!(response["release"]["available"].is_null());
+    *c.hub.release_status.lock().unwrap() =
+        json!({"official":true,"pinned":true,"available":target,"checked_track":"prerelease"});
+    let rejected = driver
+        .call(
+            "start-release",
+            json!({"version":target,"ids":["local",c.second.id],
+        "track":"prerelease","accept_prerelease":true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(rejected.to_string().contains("не поддерживает предрелизы"));
+    let selected = driver
+        .call(
+            "start-release",
+            json!({"version":target,"ids":["local",c.first.id],
+        "track":"prerelease","accept_prerelease":true}),
+        )
+        .await?;
+    assert_eq!(selected["plan"]["track"], "prerelease");
+    assert_eq!(c.counts(), [0, 0, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prerelease_status_only_probes_candidates_and_waits_for_slow_agents_in_parallel()
+-> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let driver = c.driver();
+    let local = env!("CARGO_PKG_VERSION");
+    *c.hub.release_status.lock().unwrap() = json!({"official":true,"prerelease_supported":true,
+        "available":local,"checked_track":"prerelease"});
+    driver
+        .call("release-track", json!({"track":"prerelease"}))
+        .await?;
+    for agent in [&c.first, &c.second] {
+        assert_eq!(agent.machine.status_reads.load(O::SeqCst), 0);
+        *agent.machine.release_status.lock().unwrap() = json!({"slow":true});
+    }
+    *c.hub.release_status.lock().unwrap() = json!({"official":true,"prerelease_supported":true,
+        "available":"99.0.0-rc.3","checked_track":"prerelease"});
+    let result = tokio::time::timeout(
+        Duration::from_millis(3600),
+        driver.call("release", json!({})),
+    )
+    .await??;
+    assert_eq!(result["nodes"][0]["update_available"], true);
+    for agent in [&c.first, &c.second] {
+        assert_eq!(agent.machine.status_reads.load(O::SeqCst), 1);
+        let row = result["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == agent.id)
+            .unwrap();
+        assert_eq!(row["update_available"], false);
+        assert!(crate::util::field(row, "track_reason").contains("подключение"));
+    }
+    assert_eq!(c.counts(), [0, 0, 0]);
+    Ok(())
 }
