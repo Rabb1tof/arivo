@@ -92,8 +92,69 @@ pub(crate) async fn host_units() -> Result<Value> {
         && let Ok(files) = serde_json::from_slice::<Vec<Value>>(&files)
     {
         crate::systemd::merge_files(&mut rows, files);
+        // After disable --now systemd can unload the unit immediately. Its
+        // file records autostart, not whether the application is running.
+        // Ask for all such managed units at once and retain unknown on error.
+        let names = unloaded_apps(&rows);
+        if !names.is_empty()
+            && let Ok(bytes) = broker::output(
+                broker::program("/usr/bin/systemctl")
+                    .args([
+                        "show",
+                        "--no-pager",
+                        "--property=Id,LoadState,ActiveState,SubState",
+                        "--",
+                    ])
+                    .args(names),
+                8,
+                512 * 1024,
+            )
+            .await
+            && let Ok(report) = std::str::from_utf8(&bytes)
+        {
+            confirm_units(&mut rows, report);
+        }
     }
     Ok(Value::Array(rows))
+}
+
+fn unloaded_apps(rows: &[Value]) -> Vec<&str> {
+    rows.iter()
+        .take(2048)
+        .filter(|r| r["sub"] == "not-loaded")
+        .filter_map(|row| {
+            let name = row["unit"].as_str()?;
+            let id = name.strip_prefix("arivo-")?.strip_suffix(".service")?;
+            (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+        })
+        .collect()
+}
+
+fn confirm_units(rows: &mut [Value], report: &str) {
+    let mut confirmed = BTreeMap::new();
+    for block in report.split("\n\n") {
+        let properties = block
+            .lines()
+            .filter_map(|s| s.split_once('='))
+            .collect::<BTreeMap<_, _>>();
+        let value = |key| properties.get(key).copied().unwrap_or_default();
+        let active = value("ActiveState");
+        let sub = value("SubState");
+        if value("LoadState") == "loaded"
+            && matches!(
+                (active, sub),
+                ("inactive", "dead") | ("failed", "failed") | ("active", "running" | "exited")
+            )
+        {
+            confirmed.insert(value("Id"), (active, sub));
+        }
+    }
+    for row in rows.iter_mut().filter(|r| r["sub"] == "not-loaded") {
+        if let Some((active, sub)) = row["unit"].as_str().and_then(|id| confirmed.get(id)) {
+            row["active"] = json!(active);
+            row["sub"] = json!(sub);
+        }
+    }
 }
 
 async fn system_units(client: &broker::Client) -> Result<(Vec<Service>, bool)> {
@@ -695,6 +756,46 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unloaded_app_requires_live_confirmation_before_offering_start() {
+        let name = format!("{}.service", crate::runtime::workload_id("ui:nightly"));
+        let target = format!("systemd:{name}");
+        let mut rows = vec![];
+        crate::systemd::merge_files(
+            &mut rows,
+            vec![
+                json!({"unit_file":name,"state":"disabled"}),
+                json!({"unit_file":"other.service","state":"disabled"}),
+            ],
+        );
+        assert_eq!(unloaded_apps(&rows), vec![name.as_str()]);
+        let observed = |rows: Vec<Value>| {
+            let (all, _) = unit_rows(rows);
+            let unit = all.iter().find(|r| r.id == target).unwrap();
+            (unknown(&target, Some(unit), ""), unit.running)
+        };
+        assert_eq!(observed(rows.clone()), (true, false));
+        for (load, active, sub, expected) in [
+            ("loaded", "inactive", "dead", (false, false)),
+            ("loaded", "active", "running", (false, true)),
+            ("not-found", "inactive", "dead", (true, false)),
+            ("loaded", "activating", "start", (true, false)),
+        ] {
+            let mut sample = rows.clone();
+            confirm_units(
+                &mut sample,
+                &format!(
+                    "Id=other.service\nLoadState=loaded\nActiveState=active\nSubState=running\n\nId={name}\nLoadState={load}\nActiveState={active}\nSubState={sub}\n"
+                ),
+            );
+            assert_eq!(observed(sample), expected);
+        }
+        confirm_units(
+            &mut rows,
+            "Id=unrelated.service\nActiveState=inactive\nSubState=dead\n",
+        );
+        assert_eq!(observed(rows), (true, false));
+    }
     #[tokio::test]
     async fn automatic_start_declines_an_unapproved_service_before_any_system_call() -> Result<()> {
         let root = tempfile::tempdir()?;

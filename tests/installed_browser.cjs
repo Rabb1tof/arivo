@@ -60,7 +60,21 @@ async function run() {
   async function stop(instance) {
     await act('stop', project + ':' + instance).click();
     await act('confirm').click();
-    await act('start', project + ':' + instance).waitFor();
+    try {
+      await act('start', project + ':' + instance).waitFor();
+    } catch (error) {
+      const current = project + ':' + instance;
+      console.error('Stop not reflected in card', {
+        instance,
+        stopAvailable: await act('stop', current).isVisible(),
+        unknown: await act('reload-project').isVisible(),
+        pending: await by('#deploy-dock [data-state=running]').count(),
+        failed: await by('#deploy-dock [data-state=failed]').count(),
+      });
+      throw error;
+    }
+    if (instance === 'nightly')
+      console.log('ok  stopped native unit has a verified state and offers Start');
   }
   const shot = async (label) => {
     await by('#toast.show').waitFor({ state: 'hidden' });

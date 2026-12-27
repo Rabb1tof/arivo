@@ -176,7 +176,8 @@ def main():
             else:
                 root("systemctl", "stop", target)
             p.node("services", {"refresh": True})
-            assert not next(item for item in p.node("projects") if item["id"] == created[idx])["runtime"]["running"]
+            state=next(item for item in p.node("projects") if item["id"] == created[idx])["runtime"]
+            assert not state["running"] and not state.get("unknown"), "Stopped instance requires a live state"
             mutate(p, "lifecycle", id=created[idx], action="start")
             status = {item["id"]: item for item in p.node("projects")}
             assert status[created[idx]]["runtime"]["running"]
