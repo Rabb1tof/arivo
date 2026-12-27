@@ -84,7 +84,7 @@ fn old_mapping_cannot_restore_previous_dns_clients_or_skip_acl() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let old_name = crate::util::text(&model["services"]["dns"]["configs"][0], "source")?.to_owned();
     assert_eq!(model["configs"][&old_name], json!({"file":"./Corefile"}));
-    write_acl(&dir, &item.config)?;
+    write_config(&dir, &item.config)?;
     let path = dir.join("Corefile");
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o444);
     assert!(fs::read_to_string(&path)?.contains("drop net *"));
@@ -191,7 +191,20 @@ fn signed_editions_can_only_change_approved_images_and_keep_private_endpoints() 
             let mut model = json!({"services":{"app":{"ports":["0.0.0.0:8080:8080"]}}});
             render(&mut model, &cfg)?;
             assert!(model["services"]["app"].get("ports").is_none());
-            assert!(field(&model["configs"]["headscale"], "content").contains("https://mesh.test"));
+            let source = field(&model["services"]["app"]["configs"][0], "source").to_owned();
+            assert_eq!(
+                model["configs"][&source],
+                json!({"file":"./headscale.yaml"})
+            );
+            let folder = tempfile::tempdir()?;
+            write_config(folder.path(), &cfg)?;
+            let path = folder.path().join("headscale.yaml");
+            assert!(fs::read_to_string(&path)?.contains("https://mesh.test"));
+            cfg.domains[0] = "changed.test".into();
+            render(&mut model, &cfg)?;
+            write_config(folder.path(), &cfg)?;
+            assert!(model["configs"].get(&source).is_none());
+            assert!(fs::read_to_string(path)?.contains("https://changed.test"));
             cfg.domains.push("secondary.test".into());
             assert!(cfg.validate().is_err());
         }

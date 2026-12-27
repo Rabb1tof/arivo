@@ -137,31 +137,45 @@ pub(crate) fn validate(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Compose can mount a file into a read-only container, but cannot copy an
-/// inline config there. The release directory is private to the executor.
-pub(crate) fn write_acl(dir: &Path, cfg: &Config) -> Result<()> {
-    if cfg.template == "adguard-home" {
-        let access = cfg.dns.as_ref().context("Нет правил DNS")?;
-        access.check()?;
-        // The bind mount must also be readable by the image's non-root UID.
-        crate::util::write_atomic(&dir.join("Corefile"), access.corefile(), 0o444)?;
-    }
-    Ok(())
+/// The executor owns the file and mount. Compose copies inline configs
+/// into a writable layer, which cannot prove a read-only mount to clients.
+pub(crate) fn headscale_config(cfg: &Config) -> Result<String> {
+    ensure!(cfg.template == "headscale", "Требуется шаблон Headscale");
+    validate(cfg)?;
+    Ok(include_str!("../templates/headscale/config.yaml")
+        .replace("${ARIVO_DOMAIN}", &cfg.domains[0]))
+}
+
+pub(crate) fn write_config(dir: &Path, cfg: &Config) -> Result<()> {
+    let (name, body) = match cfg.template.as_str() {
+        "adguard-home" => {
+            let access = cfg.dns.as_ref().context("Нет правил DNS")?;
+            access.check()?;
+            ("Corefile", access.corefile())
+        }
+        "headscale" => ("headscale.yaml", headscale_config(cfg)?),
+        _ => return Ok(()),
+    };
+    // Only the executor can traverse the release directory. The bind mount
+    // must also be readable by the image's non-root UID.
+    crate::util::write_atomic(&dir.join(name), body, 0o444)
 }
 
 pub(crate) fn render(model: &mut Value, cfg: &Config) -> Result<()> {
     validate(cfg)?;
     match cfg.template.as_str() {
         "headscale" => {
-            let source = include_str!("../templates/headscale/config.yaml")
-                .replace("${ARIVO_DOMAIN}", &cfg.domains[0]);
+            let source = format!(
+                "headscale-{}",
+                &crate::util::digest(headscale_config(cfg)?)[..16]
+            );
             model["services"]["app"]
                 .as_object_mut()
                 .context("В шаблоне нет Headscale")?
                 .remove("ports");
             model["services"]["app"]["configs"] =
-                json!([{"source":"headscale","target":"/etc/headscale/config.yaml"}]);
-            model["configs"]["headscale"] = json!({"content":source});
+                json!([{"source":source,"target":"/etc/headscale/config.yaml"}]);
+            model["configs"] = json!({ (source): {"file":"./headscale.yaml"} });
         }
         "adguard-home" => {
             let access = cfg.dns.as_ref().context("Нет правил DNS")?;

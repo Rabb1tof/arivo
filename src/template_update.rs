@@ -789,15 +789,20 @@ mod review_tests {
                 assert!(name.starts_with("acl-"));
                 assert_eq!(next.after["configs"][name], json!({"file":"./Corefile"}));
                 let dir = tempfile::tempdir()?;
-                crate::network_templates::write_acl(dir.path(), &next.cfg)?;
+                crate::network_templates::write_config(dir.path(), &next.cfg)?;
                 assert!(
                     std::fs::read_to_string(dir.path().join("Corefile"))?
                         .contains("allow net 10.70.0.22/32")
                 );
                 assert_eq!(next.after["services"]["app"]["network_mode"], "service:dns");
             } else {
+                let name = field(&next.after["services"]["app"]["configs"][0], "source");
+                assert_eq!(
+                    next.after["configs"][name],
+                    json!({"file":"./headscale.yaml"})
+                );
                 assert!(
-                    field(&next.after["configs"]["headscale"], "content")
+                    crate::network_templates::headscale_config(&next.cfg)?
                         .contains("https://info.example.org")
                 );
             }

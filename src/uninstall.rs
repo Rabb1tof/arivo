@@ -59,7 +59,7 @@ struct App {
     tags: BTreeSet<String>,
     images: BTreeMap<String, String>,
     releases: BTreeSet<String>,
-    dns_files: BTreeSet<String>,
+    network_configs: BTreeMap<String, &'static str>,
     kept_work: BTreeSet<String>,
     kept_volumes: BTreeMap<String, String>,
     clones: BTreeSet<String>,
@@ -267,16 +267,23 @@ impl App {
             );
             self.tags.insert(tag);
         }
-        // The ACL is generated only for the verified CoreDNS service.
-        // Bind it to this exact release, including a failed Compose start
-        // which may not have an active manifest yet.
+        // Authorize only the generated file mounted by this exact release.
+        // A failed Compose start may not have an active manifest yet.
         let mount = &model["services"]["dns"]["configs"][0];
         if model["services"]["app"]["network_mode"] == "service:dns"
             && mount["target"] == "/etc/coredns/Corefile"
             && let Some(source) = mount["source"].as_str()
             && model["configs"][source]["file"] == "./Corefile"
         {
-            self.dns_files.insert(rel.into());
+            self.network_configs.insert(rel.into(), "Corefile");
+        }
+        let mount = &model["services"]["app"]["configs"][0];
+        if services.len() == 1
+            && mount["target"] == "/etc/headscale/config.yaml"
+            && let Some(source) = mount["source"].as_str()
+            && model["configs"][source]["file"] == "./headscale.yaml"
+        {
+            self.network_configs.insert(rel.into(), "headscale.yaml");
         }
         if let Some(volumes) = model["volumes"].as_object() {
             for (name, options) in volumes {
@@ -925,11 +932,11 @@ fn check_control(dir: &Path, app: &App) -> Result<()> {
                                 | "outline.crt"
                                 | "outline.key"
                         )
-                    ) || (file.file_name() == "Corefile"
-                        && entry
-                            .file_name()
-                            .to_str()
-                            .is_some_and(|rel| app.dns_files.contains(rel))
+                    ) || (entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|rel| app.network_configs.get(rel))
+                        .is_some_and(|name| file.file_name() == *name)
                         && meta.mode() & 0o777 == 0o444))
                         && meta.is_file()
                         && meta.uid() == 0
