@@ -89,6 +89,7 @@ function nodeCard(n) {
     <div class="actions">
       ${button('switch-node', active ? 'Открыть обзор' : 'Выбрать сервер', { id: n.id, symbol: 'overview', kind: active ? 'primary' : '', disabled: !n.online })}
       ${n.control ? button('node-components', 'Компоненты', { id: n.id }) : ''}
+      ${state.serverTools && n.control ? button('ssh-open', 'Пользователи и SSH', { id: n.id, disabled: !n.online }) : ''}
       ${!n.local ? button('revoke', 'Отключить', { kind: 'danger', id: n.id }) : ''}
     </div>
   </section>`;
@@ -123,7 +124,7 @@ export async function nodes(signal) {
     dispose() {
       clearTimeout(timer);
     },
-    view: html`${heading(html`<span id="fleet-count">В сети · ${list.filter((n) => n.online).length} из ${list.length}</span>`, html`<div class="actions">${iconButton('retry', 'Обновить', 'rotate')}${primary('invite', 'Добавить сервер', 'plus')}</div>`, 'Агент сам подключается к панели. Если связь прервалась, проекты продолжают работать, а устаревшие команды не отправляются повторно.')}
+    view: html`${heading(html`<span id="fleet-count">В сети · ${list.filter((n) => n.online).length} из ${list.length}</span>`, html`<div class="actions">${iconButton('retry', 'Обновить', 'rotate')}${state.serverTools ? button('go', 'Карта', { id: 'infrastructure', symbol: 'projects' }) : ''}${primary('invite', 'Добавить сервер', 'plus')}</div>`, 'Агент сам подключается к панели. Если связь прервалась, проекты продолжают работать, а устаревшие команды не отправляются повторно.')}
       <div class="col" id="fleet-content">${infrastructure(list)}</div>
       <div class="actions">
         ${button('stop-fleet', 'Закрыть порт агентов', { symbol: 'lock' })}

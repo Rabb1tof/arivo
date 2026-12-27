@@ -441,6 +441,7 @@ async function run() {
     });
     assert.equal(expectingMissingIndex, false);
     await require('./dependency_update_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./server_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./insights_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
     await require('./dependency_edit_browser.cjs')({
       page,

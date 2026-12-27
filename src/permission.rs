@@ -35,7 +35,10 @@ impl Op {
     pub fn per_server(&self) -> bool {
         self.scope == "node"
             || self.name.starts_with("probe-")
-            || self.name == "diagnose"
+            || matches!(
+                self.name,
+                "diagnose" | "infrastructure" | "infrastructure-link"
+            )
             || matches!(
                 self.name,
                 "software"
@@ -63,6 +66,8 @@ impl Op {
                 | "app-update-resume"
                 | "app-update-stop"
                 | "probe-save"
+                | "infrastructure-link"
+                | "ssh-apply"
                 | "probe-delete"
                 | "backup-discard"
                 | "access-log-save"
@@ -118,6 +123,7 @@ impl Op {
                     | "events"
                     | "timeline"
                     | "diagnose"
+                    | "infrastructure"
                     | "deployment-tasks"
                     | "log-export"
                     | "service-log-export"
@@ -127,6 +133,48 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "node",
+        "ssh-users",
+        "ssh",
+        "read",
+        "Пользователи Linux и открытые сеансы",
+    ),
+    Op::new(
+        "node",
+        "ssh-access",
+        "ssh",
+        "read",
+        "Отпечатки публичных ключей, сеансы и история SSH",
+    ),
+    Op::new(
+        "node",
+        "ssh-plan",
+        "ssh",
+        "read",
+        "Проверить срок временного SSH-доступа и запасной способ входа",
+    ),
+    Op::new(
+        "node",
+        "ssh-apply",
+        "ssh",
+        "change",
+        "Выдать или отозвать временный доступ SSH",
+    ),
+    Op::new(
+        "panel",
+        "infrastructure",
+        "infrastructure",
+        "read",
+        "Карта доступных сервисов и последствия остановки",
+    ),
+    Op::new(
+        "panel",
+        "infrastructure-link",
+        "infrastructure",
+        "change",
+        "Добавить или убрать ручную связь компонентов",
+    ),
     Op::new(
         "node",
         "disk-overview",
@@ -1341,6 +1389,14 @@ impl Policy {
         self.targets.iter().any(|t| t.node == node)
     }
     pub fn mode_for(&self, op: &Op, node: &str, resource: &str) -> Mode {
+        // A plan can be copied from a second grant. The assignment authorizing
+        // the change must independently allow reviewing the same server.
+        if op.name == "ssh-apply"
+            && !lookup("node", "ssh-plan")
+                .is_some_and(|read| self.mode_for(read, node, "") == Mode::Allow)
+        {
+            return Mode::Deny;
+        }
         if !self.includes(node)
             || !self.operations.contains(&op.id())
             || !op.applicable(self.permits(node, ""))

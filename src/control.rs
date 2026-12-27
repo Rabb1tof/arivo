@@ -247,7 +247,10 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
     }
-    if op.name.starts_with("package-") || op.name == "dependency-plan" {
+    if op.name.starts_with("package-")
+        || op.name.starts_with("ssh-")
+        || op.name == "dependency-plan"
+    {
         return server["control"] == true;
     }
     if op.name == "system-update" {
@@ -444,6 +447,20 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             return Ok(Mode::Ask);
         }
     }
+    if op.name == "infrastructure-link" {
+        let other = text(data, "other_node")?;
+        let read = permission::lookup("panel", "infrastructure").context("Карта недоступна")?;
+        for key in [node, other] {
+            ensure!(
+                list.iter().any(|r| r["id"] == key)
+                    && p.permits(key, "")
+                    && p.mode_for(read, key, "") == Mode::Allow,
+                "Нужен доступ к обеим сторонам связи"
+            );
+            p.check(op, key, "", data)?;
+        }
+        return Ok(Mode::Ask);
+    }
     if op.name.starts_with("app-update-") {
         ensure!(
             p.templates.is_empty(),
@@ -569,6 +586,9 @@ async fn execute(
                 .filter(|t| t.node == node)
                 .collect::<Vec<_>>()
         );
+    }
+    if matches!(op.name, "infrastructure" | "infrastructure-link") {
+        return crate::topology::call(&s.node, &s.fleet, op.name, &data, Some(p)).await;
     }
     let mut value = if op.scope == "node" {
         node_call(s, node, op.name, data).await?

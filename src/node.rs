@@ -150,6 +150,10 @@ impl Node {
                 | "backup-status"
                 | "system-boot"
                 | "unit-info"
+                | "monitor-infrastructure"
+                | "ssh-users"
+                | "ssh-access"
+                | "ssh-plan"
                 | "disk-overview"
                 | "disk-history"
                 | "package-list"
@@ -186,6 +190,9 @@ impl Node {
                 .requests
                 .call(&self.db, &self.broker, action, data)
                 .await;
+        }
+        if action == "monitor-infrastructure" {
+            return crate::topology::local(self).await;
         }
         if action == "monitor-sites" {
             if !self.broker.enabled() {
@@ -481,6 +488,7 @@ impl Node {
                         "package-install" => "Установка компонента",
                         "package-upgrade" => "Обновление системных пакетов",
                         "unit-plan" | "unit-apply" => "Настройки службы systemd",
+                        "ssh-apply" => "Временный доступ SSH",
                         "disk-mount" | "disk-mount-plan" => "Подключение диска",
                         "disk-scan" | "disk-devices" => "Проверка дисков",
                         "bind-domains" => "Обновление адресов",
@@ -737,6 +745,9 @@ impl Node {
                         .traffic(iface, data["days"].as_i64().unwrap_or(30))
                         .await
                 }
+            }
+            "ssh-users" | "ssh-access" | "ssh-plan" | "ssh-apply" => {
+                crate::ssh_access::call(self, action, data).await
             }
             "unit-info" | "unit-plan" | "unit-apply" => {
                 crate::systemd::call(self, action, data).await
