@@ -62,6 +62,50 @@ class AgentTests(unittest.TestCase):
             time.sleep(.1)
         self.fail("Timed out waiting for agent state")
 
+    def test_private_repository_listing_is_scoped_in_http_and_mcp(self):
+        from control_scenarios import machine,policy
+        requests=[]
+        class Broker(socketserver.StreamRequestHandler):
+            def handle(self):
+                size=self.rfile.read(4)
+                if len(size)!=4:return
+                message=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
+                response={"error":"No host services"}
+                if message.get("op")=="source_access":
+                    requests.append(message)
+                    response={"data":{"repositories":[{"name":"team/project","private":True}],"page":2,"more":False}}
+                raw=json.dumps(response).encode()
+                self.wfile.write(struct.pack(">I",len(raw))+raw)
+        sock=str(self.home/"git.sock")
+        broker=socketserver.ThreadingUnixStreamServer(sock,Broker)
+        threading.Thread(target=broker.serve_forever,daemon=True).start()
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        join(self.home,self.invite(),"--control")
+        with agent(self.home,"--broker",sock):
+            node=self.wait_for()["id"]
+            path="control/nodes/"+node+"/source-access"
+            query=dict(action="repositories",id="fixture",page=2,private=True)
+            for zone in ("applications","integrations"):
+                allowed=zone=="integrations"
+                grant=policy(targets=[dict(node=node)],zones=[zone],full_spec=True)
+                token=self.panel.send("panel/api-keys",dict(action="create",name=zone,policy=grant))["token"]
+                for args in [query,dict(action="save",verify_account=True),dict(action="confirm-host"),dict(action="revoke")]:
+                    permitted=allowed and args==query
+                    result=machine(self.panel,token,path,args,200 if permitted else 403)
+                    packet=dict(jsonrpc="2.0",id=3,method="tools/call",
+                                params=dict(name="node_source_access",arguments=dict(node=node,**args)))
+                    reply=machine(self.panel,token,"mcp",packet)["result"]
+                    self.assertEqual(reply["isError"],not permitted)
+                    if permitted:
+                        self.assertEqual(json.loads(reply["content"][0]["text"]),result)
+                        self.assertEqual(result["repositories"][0]["name"],"team/project")
+            self.assertEqual(len(requests),2)
+            for record in requests:
+                self.assertEqual(record["action"],"repositories")
+                self.assertTrue(record["data"]["private"])
+                self.assertEqual(record["data"]["page"],2)
+
     def test_observer_grants_and_no_measurement_after_the_observer_leaves(self):
         from control_scenarios import machine,policy
         approved=dict(host="example.invalid",port=443,kind="dns",instance="sample:prod",code=0,expected=None)
