@@ -44,6 +44,9 @@ use rpc::{
 
 const HUB_NAME: &str = "arivo-hub.internal";
 const TIMEOUT: u64 = 35;
+#[path = "migration_link.rs"]
+mod migration_link;
+pub(crate) use migration_link::Tunnel;
 const LIMIT: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 struct IdentityFiles {
@@ -171,6 +174,10 @@ impl Link {
             "package-list" | "package-install-plan" | "package-upgrade-plan" | "template-plan" => {
                 220
             }
+            "transfer-data" => match crate::util::field(data, "op") {
+                "pull" | "block" | "pulse" => 45,
+                _ => 7500,
+            },
             "care-receipt" => 25,
             "dependency-plan" => 900,
             "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
@@ -331,7 +338,7 @@ impl Fleet {
     }
     pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
         ensure!(
-            !matches!(op, "transfer-source" | "care-receipt"),
+            !matches!(op, "transfer-source" | "transfer-data" | "care-receipt"),
             "Недоступная операция"
         );
         let d = self.device(id).await?;
@@ -988,6 +995,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     let mut live: Option<crate::metrics::Feed> = None;
     let mut expires = 0;
     let mut next = tokio::time::Instant::now();
+    let tunnel = Tunnel::default();
     let mut tasks = ReaderTasks(HashMap::new());
     let readers = &mut tasks.0;
     let permits = Arc::new(tokio::sync::Semaphore::new(8));
@@ -1051,14 +1059,16 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                 let Ok(permit)=permits.clone().try_acquire_owned()else{
                     tx.send(Frame{id,kind:"error".into(),payload:"Узел занят".as_bytes().to_vec(),..Default::default()}).await?;continue
                 };
-                let node=node.clone();let tx=tx.clone();
+                let node=node.clone();let tx=tx.clone();let tunnel=tunnel.clone();
                 tokio::spawn(async move{
                     let _permit=permit;
                     let result=match serde_json::from_slice::<Value>(&f.payload){
                         Ok(mut data)=>{
                             let trace=data.as_object_mut().and_then(|o|o.remove("_arivo_request"))
                               .and_then(|s|serde_json::from_value::<crate::trace::Trace>(s).ok()).unwrap_or_default();
-                            if f.kind=="transfer-source" {
+                            if f.kind=="transfer-data"{
+                                trace.scope(tunnel.dispatch(&node,data)).await
+                            }else if f.kind=="transfer-source" {
                                 // This frame is checked against the agent's own control grant above.
                                 match node.deployment(crate::util::field(&data,"id")).await {
                                     Ok(item)=>serde_json::to_value(item).map_err(Into::into),

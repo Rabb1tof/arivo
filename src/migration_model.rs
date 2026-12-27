@@ -1,0 +1,697 @@
+//! Preflight always uses a frozen Compose definition, exact image identities,
+//! and actual volume ownership. No environment values are sent during review.
+use super::super::*;
+use crate::{
+    deploy::{Config, ContainerPort, Protocol},
+    versions,
+};
+use serde::Deserialize;
+
+const MIN_SPACE: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    pub id: String,
+    pub target: String,
+    pub bind: u16,
+    pub moving: bool,
+}
+
+impl Request {
+    fn validate(&self) -> Result<()> {
+        valid_id(&self.id)?;
+        valid_id(&self.target)?;
+        ensure!(
+            self.id.split(':').next() == self.target.split(':').next(),
+            "Имя проекта при переносе не меняется"
+        );
+        ensure!(
+            self.bind == 0 || self.bind >= 1024 && !matches!(self.bind,8731..=8733 | 28731..=28732),
+            "Выберите свободный локальный порт от 1024, вне портов Arivo"
+        );
+        Ok(())
+    }
+
+    pub(super) fn private_config(&self, original: &Config, source: &[u8]) -> Result<Config> {
+        self.validate()?;
+        ensure!(
+            original.id() == self.id && original.method == Method::Compose,
+            "Перенос данных доступен для Compose с именованными томами"
+        );
+        let mut cfg = original.clone();
+        cfg.instance = self
+            .target
+            .split_once(':')
+            .context("Нет имени инстанса")?
+            .1
+            .to_owned();
+        cfg.connections = Default::default();
+        cfg.repo.clear();
+        cfg.branch.clear();
+        cfg.directory.clear();
+        cfg.start.clear();
+        cfg.build.clear();
+        cfg.automatic = false;
+        cfg.direct = false;
+        cfg.direct_public = false;
+        cfg.publish = 0;
+        cfg.domains.clear();
+        cfg.paths.clear();
+        cfg.redirect_aliases = false;
+        if cfg.template.is_empty() {
+            cfg.compose_yaml = std::str::from_utf8(source)?.to_owned();
+            cfg.source = "compose.yaml".into();
+            cfg.ports.clear();
+        } else {
+            ensure!(
+                cfg.ports.is_empty()
+                    || matches!(cfg.template.as_str(), "postgres" | "mariadb" | "redis"),
+                "Шаблон с особыми портами требует отдельной настройки. Выберите перенос только настроек"
+            );
+            ensure!(
+                crate::recipes::bytes(&cfg)?.as_ref() == source
+                    && cfg.template_hash == digest(source),
+                "Сохранённая редакция шаблона недоступна на сервере"
+            );
+            for port in &mut cfg.ports {
+                port.public = false;
+            }
+        }
+        cfg.bind = if cfg.port > 0 { self.bind } else { 0 };
+        if cfg.port == 0 && self.bind > 0 {
+            let port = cfg
+                .ports
+                .first_mut()
+                .context("Фоновой службе локальный порт не нужен")?;
+            port.host = self.bind;
+        }
+        runtime::validate_received(&cfg).context("Шаблон нельзя запустить без внешнего адреса или специальных разрешений. Выберите перенос настроек")?;
+        let plan = crate::compose::plan(source, &cfg, "migration")?;
+        ensure!(
+            plan.builds.is_empty() && plan.missing.is_empty(),
+            "Для переноса нужен самодостаточный Compose без сборки и незаданных переменных"
+        );
+        Ok(cfg)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+struct Image {
+    id: String,
+    fetch: String,
+    bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Source {
+    pub request: Request,
+    pub running: bool,
+    pub version: String,
+    pub arch: String,
+    pub docker: String,
+    pub compose: String,
+    pub restic: String,
+    pub service: String,
+    pub template: String,
+    pub vars: Vec<String>,
+    pub domains: Vec<String>,
+    pub original_ports: Vec<ContainerPort>,
+    pub publish: u16,
+    pub port: u16,
+    pub local_port: u16,
+    pub health: String,
+    pub git: bool,
+    pub registries: usize,
+    pub volumes: BTreeMap<String, u64>,
+    pub bytes: u64,
+    pub free: u64,
+    pub databases: usize,
+    pub release: String,
+    pub identity: String,
+    pub stamp: String,
+    pub archive_hash: String,
+    images: BTreeMap<String, Image>,
+}
+impl Source {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.request.validate()?;
+        ensure!(
+            matches!(self.arch.as_str(), "x86_64" | "aarch64"),
+            "Архитектура не поддерживается"
+        );
+        ensure!(
+            self.release.len() == 32
+                && self.release.bytes().all(|c| c.is_ascii_hexdigit())
+                && valid_hash(&self.identity)
+                && valid_hash(&self.stamp)
+                && valid_hash(&self.archive_hash),
+            "Неверная версия инстанса"
+        );
+        ensure!(
+            !self.volumes.is_empty()
+                && self.volumes.len() <= 128
+                && self
+                    .volumes
+                    .values()
+                    .try_fold(0u64, |acc, n| acc.checked_add(*n))
+                    == Some(self.bytes),
+            "Объём томов не подтверждён"
+        );
+        for name in self.volumes.keys() {
+            ident(name)?;
+        }
+        ensure!(
+            !self.images.is_empty() && self.images.len() <= 128,
+            "Некорректный список образов"
+        );
+        for (service, img) in &self.images {
+            ident(service)?;
+            ensure!(
+                versions::image_id(&img.id),
+                "Не удалось подтвердить образ {service}"
+            );
+            if !img.fetch.is_empty() {
+                ensure!(
+                    digest_ref(&img.fetch),
+                    "Требуется образ по неизменяемой ссылке"
+                );
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn validate_payload(
+        &self,
+        item: &Deployment,
+        yaml: &[u8],
+        images: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        ensure!(
+            self.request.id == item.config.id()
+                && self.release == item.runtime.release
+                && self.archive_hash == payload_hash(&item.config, yaml, images)?
+                && self.images.len() == images.len()
+                && self
+                    .images
+                    .iter()
+                    .all(|(k, img)| images.get(k) == Some(&img.id)),
+            "Состав приложения в копии не совпадает с проверенным"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn check_snapshot(&self, dir: &Path, item: &Deployment) -> Result<()> {
+        let yaml = regular(dir, "source.yaml", 512 * 1024)?;
+        let images = serde_json::from_slice(&regular(dir, "images.json", 65536)?)?;
+        self.validate_payload(item, &yaml, &images)?;
+        let mut stamps = BTreeMap::new();
+        let key = item.config.runtime();
+        for name in self.volumes.keys() {
+            let (stamp, _) = crate::uninstall::volume_stamp(&key, &format!("{key}_{name}")).await?;
+            stamps.insert(name, stamp);
+        }
+        ensure!(
+            self.stamp
+                == digest(serde_json::to_vec(&(
+                    &self.archive_hash,
+                    &stamps,
+                    &self.images
+                ))?),
+            "Во время создания копии изменились тома или описание источника"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn limit(&self) -> u64 {
+        self.bytes.saturating_mul(2).saturating_add(MIN_SPACE)
+    }
+    pub(crate) fn unchanged(&self, other: &Self) -> Result<()> {
+        ensure!(
+            self.request.id == other.request.id
+                && self.release == other.release
+                && self.images == other.images
+                && self.archive_hash == other.archive_hash
+                && self.stamp == other.stamp
+                && self.identity == other.identity
+                && self.request.target == other.request.target
+                && self.running == other.running
+                && self.arch == other.arch
+                && self.compose == other.compose
+                && self.docker == other.docker
+                && self.restic == other.restic
+                && self.request.bind == other.request.bind
+                && self.request.moving == other.request.moving,
+            "Источник, его тома или версии изменились. Проверьте перенос заново"
+        );
+        ensure!(
+            other.bytes
+                <= self
+                    .bytes
+                    .saturating_add((self.bytes / 10).max(16 * 1024 * 1024)),
+            "Данные заметно выросли. Повторите оценку свободного места"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Target {
+    pub arch: String,
+    pub docker: String,
+    pub compose: String,
+    pub restic: String,
+    pub missing: usize,
+    pub free: u64,
+    pub required: u64,
+    pub bind: u16,
+    pub proxy: String,
+}
+
+pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
+    ensure!(
+        a.arch == b.arch
+            && a.docker == b.docker
+            && a.compose == b.compose
+            && a.restic == b.restic
+            && a.bind == b.bind
+            && a.proxy == b.proxy
+            && b.missing <= a.missing,
+        "Параметры нового сервера изменились. Нужна повторная проверка"
+    );
+    Ok(())
+}
+
+fn payload_hash(cfg: &Config, yaml: &[u8], images: &BTreeMap<String, String>) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&(cfg, digest(yaml), images))?))
+}
+
+fn digest_ref(v: &str) -> bool {
+    // Do not turn a remote receipt into a request to an arbitrary host.
+    // Other registries are supported via a preloaded, matching image ID.
+    let Some((repo, sha)) = v.split_once('@') else {
+        return false;
+    };
+    crate::deploy::image(v)
+        && versions::image_id(sha)
+        && !repo.contains(['@', ':'])
+        && matches!(
+            crate::connections::registry::host(repo),
+            "docker.io" | "ghcr.io" | "quay.io" | "registry.k8s.io"
+        )
+}
+
+pub(super) async fn tools() -> Result<(String, String, String)> {
+    let docker = data::docker(&["version", "--format", "{{.Server.Version}}"])
+        .await
+        .context("Нет доступа к Docker")?;
+    let compose = data::docker(&["compose", "version", "--short"])
+        .await
+        .context("Не найден Docker Compose v2")?;
+    let raw = output(
+        program(
+            store::restic()
+                .to_str()
+                .context("Проверьте путь к restic")?,
+        )
+        .arg("version"),
+        10,
+        8192,
+    )
+    .await
+    .context("Установите restic на обоих серверах через «Сервисы → Компоненты»")?;
+    let restic = std::str::from_utf8(&raw)?
+        .split_whitespace()
+        .nth(1)
+        .context("Не удалось определить версию restic")?
+        .to_owned();
+    ensure!(
+        crate::dependencies::tag(&docker)
+            && crate::dependencies::tag(&compose)
+            && crate::dependencies::tag(&restic)
+            && semver::Version::parse(compose.trim_start_matches('v')).is_ok_and(|v| v.major >= 2)
+            && semver::Version::parse(&restic).is_ok_and(|v| v >= semver::Version::new(0, 16, 0)),
+        "Для переноса нужны Docker Compose 2 или новее и restic 0.16 или новее"
+    );
+    Ok((docker, compose, restic))
+}
+
+fn platform(v: &Value, id: &str) -> Result<()> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    ensure!(
+        v["Id"] == id && v["Os"] == "linux" && v["Architecture"] == arch,
+        "Проверьте архитектуру и версию образа"
+    );
+    Ok(())
+}
+
+pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
+    request.validate()?;
+    let app = runtime::active(root, &request.id)?;
+    let cfg = &app.config;
+    cfg.validate()?;
+    let (yaml, plan, images) = data::frozen(root, &app)?;
+    let mut model = plan.model;
+    let private = request.private_config(cfg, &yaml)?;
+    let living = data::live(&app, &model).await?;
+    let volume_names = model["volumes"]
+        .as_object()
+        .context("В приложении нет именованных томов. Выберите перенос настроек")?
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        !volume_names.is_empty(),
+        "Для приложения без томов выберите перенос настроек"
+    );
+    let mut pins = BTreeMap::new();
+    let mut databases = 0;
+    for (name, id) in &images {
+        ensure!(versions::image_id(id), "Сохранённый образ не найден");
+        if let Some(container) = living.get(name) {
+            ensure!(
+                data::docker(&[
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{.Image}}",
+                    "--",
+                    container
+                ])
+                .await?
+                    == *id,
+                "Запущенный образ не совпадает с закреплённой версией службы"
+            );
+        }
+        let image = versions::inspect("image", id)
+            .await
+            .context("Не найден исходный образ Docker")?;
+        platform(&image, id)?;
+        let raw = field(&model["services"][name], "image");
+        if data::database(raw).is_some() {
+            databases += 1;
+        }
+        let fetch = image["RepoDigests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|v| {
+                !matches!(plan.pull.get(name), Some(crate::compose::Pull::Never))
+                    && digest_ref(v)
+                    && crate::connections::registry::host(v)
+                        == crate::connections::registry::host(raw)
+            })
+            .unwrap_or_default()
+            .to_owned();
+        pins.insert(
+            name.to_owned(),
+            Image {
+                id: id.clone(),
+                fetch,
+                bytes: image["Size"].as_u64().unwrap_or_default(),
+            },
+        );
+    }
+    recovery::quarantine(&mut model, &volume_names, &images)?;
+    let (docker, compose, restic) = tools().await?;
+    let mut volumes = BTreeMap::new();
+    let mut stamps = BTreeMap::new();
+    let key = cfg.runtime();
+    let mut bytes = 0u64;
+    for name in volume_names {
+        let full = format!("{key}_{name}");
+        let (stamp, path) = crate::uninstall::volume_stamp(&key, &full).await?;
+        let size = output(
+            program("/usr/bin/du")
+                .args(["--summarize", "--bytes", "--one-file-system", "--"])
+                .arg(&path),
+            60,
+            4096,
+        )
+        .await
+        .context("Не удалось оценить объём тома")?;
+        let size = std::str::from_utf8(&size)?
+            .split_whitespace()
+            .next()
+            .context("Нет размера тома")?
+            .parse::<u64>()?;
+        bytes = bytes
+            .checked_add(size)
+            .context("Слишком большой объём данных")?;
+        volumes.insert(name.clone(), size);
+        stamps.insert(name, stamp);
+    }
+    let identity = crate::placement::identity(&app)?;
+    let archive_hash = payload_hash(cfg, &yaml, &images)?;
+    let stamp = digest(serde_json::to_vec(&(&archive_hash, &stamps, &pins))?);
+    let free = crate::metrics::space(root)?.2;
+    ensure!(
+        free > bytes.saturating_mul(4).saturating_add(MIN_SPACE),
+        "На источнике мало места для временной копии. Освободите место в разделе исполнителя"
+    );
+    let info = Source {
+        request,
+        running: app.runtime.running,
+        release: app.runtime.release.clone(),
+        identity,
+        stamp,
+        archive_hash,
+        version: if crate::dependencies::tag(&cfg.version) {
+            cfg.version.clone()
+        } else {
+            String::new()
+        },
+        arch: std::env::consts::ARCH.into(),
+        docker,
+        compose,
+        restic,
+        service: cfg.service.clone(),
+        template: cfg.template.clone(),
+        vars: cfg.env.keys().cloned().collect(),
+        domains: cfg.domains.clone(),
+        publish: cfg.publish,
+        original_ports: cfg.ports.clone(),
+        port: cfg.port,
+        local_port: private.ports.first().map_or(private.bind, |p| p.host),
+        health: cfg.health.clone(),
+        git: !cfg.repo.is_empty(),
+        registries: cfg.connections.registries.len(),
+        volumes,
+        bytes,
+        free,
+        databases,
+        images: pins,
+    };
+    info.validate()?;
+    Ok(info)
+}
+
+pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
+    let id = &info.request.target;
+    let key = runtime::workload_id(id);
+    let dir = runtime::state_dir(root, id);
+    ensure!(
+        !dir.join("active.json").try_exists()? && !dir.join("retained.json").try_exists()?,
+        "На новом сервере уже есть инстанс или сохранённые данные с таким именем. Укажите другое имя"
+    );
+    let names = data::docker(&[
+        "volume",
+        "ls",
+        "--quiet",
+        "--filter",
+        &format!("name=^{key}_"),
+    ])
+    .await?;
+    ensure!(
+        names.is_empty(),
+        "Найден посторонний том с именем нового проекта. Выберите другое имя инстанса"
+    );
+    let names = data::docker(&[
+        "ps",
+        "-aq",
+        "--filter",
+        &format!("label=com.docker.compose.project={key}"),
+    ])
+    .await?;
+    ensure!(names.is_empty(), "Проект Docker уже занят на новом сервере");
+    let direct = crate::gateway::engine(root)? == crate::gateway::Engine::None;
+    let port = Method::Compose.host_port(info.port, info.local_port, direct);
+    if port > 0 {
+        ensure!(
+            port >= 1024 && !matches!(port,8731..=8733|28731..=28732),
+            "Запрещённый локальный порт"
+        );
+        let all = runtime::reservations(root)?;
+        ensure!(
+            !all.iter().any(|r| r.host == port
+                || r.published == port
+                || r.ports
+                    .iter()
+                    .any(|p| p.protocol == Protocol::Tcp && p.host == port)),
+            "Локальный порт {port} уже закреплён за другим инстансом"
+        );
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).with_context(|| {
+            format!("Локальный порт {port} занят на новом сервере. Выберите другой")
+        })?;
+    }
+    Ok(port)
+}
+
+pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Result<Target> {
+    info.validate()?;
+    ensure!(
+        info.arch == std::env::consts::ARCH,
+        "Архитектура серверов различается. Подготовьте совместимую сборку вручную"
+    );
+    let (docker, compose, restic) = tools().await?;
+    let bind = ensure_empty(root, info).await?;
+    let storage = data::docker(&["info", "--format", "{{.DockerRootDir}}"]).await?;
+    let storage = Path::new(&storage);
+    ensure!(
+        storage.is_absolute() && storage.is_dir(),
+        "Не найдено локальное хранилище Docker"
+    );
+    let mut free = crate::metrics::space(root)?
+        .2
+        .min(crate::metrics::space(storage)?.2);
+    let mut missing = Vec::new();
+    let mut required = info.bytes.saturating_mul(5).saturating_add(MIN_SPACE);
+    for (name, img) in &info.images {
+        if let Ok(local) = versions::inspect("image", &img.id).await {
+            platform(&local, &img.id)?;
+            continue;
+        }
+        ensure!(
+            !img.fetch.is_empty(),
+            "Установите на новом сервере исходный образ службы {name} с ID {} и повторите проверку",
+            &img.id[..19]
+        );
+        required = required.saturating_add(img.bytes);
+        missing.push(img);
+    }
+    ensure!(
+        free > required,
+        "Недостаточно места для копии, её проверки и томов. Требуется минимум {} МиБ",
+        required / 1024 / 1024 + 1
+    );
+    let count = missing.len();
+    if pull && !missing.is_empty() {
+        for img in missing {
+            versions::docker(&["image","pull","--quiet","--",&img.fetch],480).await
+                .context("Не удалось получить точный образ. Для закрытого реестра заранее загрузите его на новый сервер")?;
+            platform(&versions::inspect("image", &img.id).await?, &img.id)?;
+        }
+        free = crate::metrics::space(root)?
+            .2
+            .min(crate::metrics::space(storage)?.2);
+        ensure!(
+            free > info.bytes.saturating_mul(5).saturating_add(MIN_SPACE),
+            "После загрузки образов на новом сервере недостаточно места для данных"
+        );
+    }
+    Ok(Target {
+        arch: std::env::consts::ARCH.into(),
+        docker,
+        compose,
+        restic,
+        missing: count,
+        free,
+        required,
+        bind,
+        proxy: crate::gateway::engine(root)?.as_str().into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migrate_one_frozen_compose_without_reusing_publications_or_host_grants() -> Result<()> {
+        let cfg: Config = serde_json::from_value(json!({
+            "project":"store","instance":"prod","method":"compose","service":"web","source":"app.yaml",
+            "repo":"https://git.example.test/team/demo","branch":"main","port":8080,
+            "domains":["live.example.test"],"publish":19100,"connections":{"git":"opaque"},
+            "env":{"PRIVATE":"must-stay-in-executor"},"ports":[{"host":15432,"target":5432,"public":true,"protocol":"tcp"}]
+        }))?;
+        let source=b"services:\n  web:\n    image: demo:1\n    volumes: [data:/data]\nvolumes:\n  data: {}\n";
+        let mut req = Request {
+            id: cfg.id(),
+            target: "store:copy".into(),
+            bind: 12444,
+            moving: false,
+        };
+        let candidate = req.private_config(&cfg, source)?;
+        assert_eq!(candidate.id(), "store:copy");
+        assert_eq!(candidate.compose_yaml.as_bytes(), source);
+        assert!(
+            candidate.domains.is_empty() && candidate.publish == 0 && candidate.ports.is_empty()
+        );
+        assert_eq!(candidate.mappings(), ["127.0.0.1:12444:8080"]);
+        assert!(candidate.repo.is_empty() && candidate.connections.is_empty());
+        assert_eq!(candidate.env, cfg.env);
+        assert!(
+            req.private_config(&cfg, b"services:\n  web:\n    build: .\n")
+                .is_err()
+        );
+        for bind in [80, 8731, 28731] {
+            req.bind = bind;
+            assert!(req.validate().is_err());
+        }
+        req.bind = 0;
+        for target in ["other:prod", "store:../foreign", "store:", "bad"] {
+            req.target = target.into();
+            assert!(req.validate().is_err());
+        }
+        let sha = format!("sha256:{}", "1".repeat(64));
+        for key in ["app", "team/image", "ghcr.io/a/b", "quay.io/a/b"] {
+            assert!(digest_ref(&format!("{key}@{sha}")));
+        }
+        for key in [
+            "team/image:changing",
+            "http://no",
+            "localhost:8080/unknown",
+            "127.0.0.1/app",
+            "bad@allowed",
+        ] {
+            assert!(!digest_ref(&format!("{key}@{sha}")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn protected_local_database_port_can_be_reassigned_without_new_exposure() -> Result<()> {
+        let raw = crate::templates::source("postgres")?;
+        let cfg: Config = serde_json::from_value(json!({
+            "project":"store","instance":"prod","method":"compose","service":"app","source":"templates/postgres/compose.yaml",
+            "template":"postgres","template_hash":digest(raw),"env":{"POSTGRES_PASSWORD":crate::util::random_token(18)},
+            "ports":[{"host":5432,"target":5432,"public":false,"protocol":"tcp"}]
+        }))?;
+        let req = Request {
+            id: cfg.id(),
+            target: "store:shadow".into(),
+            bind: 25432,
+            moving: true,
+        };
+        let mut candidate = req.private_config(&cfg, raw)?;
+        assert_eq!(candidate.mappings(), ["127.0.0.1:25432:5432/tcp"]);
+        runtime::validate_received(&candidate)?;
+        candidate.ports[0].public = true;
+        assert!(runtime::validate_received(&candidate).is_err());
+        candidate.ports[0].public = false;
+        candidate.ports[0].target = 5433;
+        assert!(runtime::validate_received(&candidate).is_err());
+        candidate.ports[0].target = 5432;
+        candidate.template.clear();
+        candidate.template_hash.clear();
+        candidate.source = "compose.yaml".into();
+        assert!(runtime::validate_received(&candidate).is_err());
+        assert!(req.private_config(&cfg, b"other recipe").is_err());
+        Ok(())
+    }
+}

@@ -512,6 +512,64 @@ select.nodeSelect {
   }
 }
 
+.migration-mode {
+  min-width: 0;
+  padding: 0;
+  border: none;
+}
+.migration-mode legend {
+  margin-bottom: 8px;
+  padding: 0;
+}
+.migration-mode .placement-option {
+  cursor: pointer;
+  align-items: flex-start;
+}
+.migration-mode small,
+.migration-list small {
+  display: block;
+  line-height: 1.55;
+  margin-top: 4px;
+}
+.migration-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  line-height: 1.45;
+  cursor: pointer;
+  min-height: 36px;
+}
+.migration-consent input,
+.migration-mode input {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  accent-color: var(--cta);
+}
+.migration-progress {
+  width: 100%;
+  accent-color: var(--cta);
+}
+[data-form='migration-review'] .also-deploy .field {
+  margin-top: 12px;
+}
+.migration-list {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+@media (max-width: 520px) {
+  [data-form='migration-start'] dl > div {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    padding-block: 6px;
+  }
+  [data-form='migration-start'] dd {
+    max-width: 100%;
+    margin-inline-start: auto;
+  }
+}
+
 .map-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

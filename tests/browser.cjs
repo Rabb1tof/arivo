@@ -455,6 +455,7 @@ async function run() {
       assertNoOverflow,
       saveCoverage,
     });
+    await require('./migration_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
     await nav('settings');
     await by('.section-links [data-id=appearance]').click();
     await by('[data-action=palette][data-id="1"]').click();

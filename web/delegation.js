@@ -1063,6 +1063,8 @@ on('review-op', (id) => {
   );
 });
 function impact(row) {
+  if (row.operation === 'panel.migration-start')
+    return 'Приложение может быть временно недоступно. Проверьте серверы, режим переноса и необходимость второго запуска.';
   if (row.operation === 'panel.care-start' || row.operation === 'panel.care-resume')
     return 'Подтверждается только показанный порядок работ. При сбое план остановится. Перезагрузка требует отдельного решения.';
   if (row.operation === 'panel.profile-apply')

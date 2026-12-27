@@ -35,6 +35,7 @@ export const zones = {
   ssh: 'Временный доступ SSH',
   'linux-accounts': 'Пользователи и группы Linux',
   applications: 'Приложения',
+  migration: 'Перенос с данными между серверами',
   services: 'Сервисы',
   systemd: 'Автозапуск и лимиты systemd',
   disks: 'Замеры дисков и SMART',

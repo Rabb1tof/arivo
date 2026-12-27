@@ -35,6 +35,7 @@ impl Op {
     pub fn per_server(&self) -> bool {
         self.scope == "node"
             || self.name.starts_with("probe-")
+            || self.name.starts_with("migration-")
             || matches!(
                 self.name,
                 "diagnose" | "infrastructure" | "infrastructure-link"
@@ -116,6 +117,7 @@ impl Op {
                 | "invite"
                 | "revoke"
                 | "disable-fleet"
+                | "migration-start"
                 | "placement-stop"
                 | "dependency-branch"
         ) || (self.name.starts_with("access") && self.right != "read")
@@ -967,6 +969,27 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "panel",
+        "migration-review",
+        "migration",
+        "read",
+        "Проверить перенос инстанса с томами и ключами приложения",
+    ),
+    Op::new(
+        "panel",
+        "migration-start",
+        "migration",
+        "install",
+        "Передать данные и запустить проверенную копию",
+    ),
+    Op::new(
+        "panel",
+        "migration-status",
+        "migration",
+        "read",
+        "Состояние и результат переноса с данными",
+    ),
+    Op::new(
+        "panel",
         "placement-review",
         "applications",
         "install",
@@ -1731,6 +1754,7 @@ mod tests {
         }
         assert!(lookup("panel", "api-keys").is_none());
         assert!(lookup("node", "transfer-source").is_none());
+        assert!(lookup("node", "transfer-data").is_none());
     }
     #[test]
     fn template_and_service_scope_cannot_be_bypassed_by_an_alternative_payload() -> Result<()> {

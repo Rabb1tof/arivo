@@ -38,6 +38,7 @@ class AgentTests(LinuxFixture, unittest.TestCase):
         fixture = serve()
         self.panel, code, args = fixture.__enter__()
         self.hub_home = Path(args[-1])
+        self.database = self.hub_home / 'arivo.sqlite'
         self.addCleanup(fixture.__exit__, None, None, None)
         self.panel.enroll(code)
         with socket.socket() as sock:
@@ -166,6 +167,62 @@ class AgentTests(LinuxFixture, unittest.TestCase):
                 self.assertIsNone(missing["last"]["ok"])
                 self.assertTrue(missing["down_since"])
                 send("delete",request|dict(confirm=True))
+
+    def test_migration_state_requires_both_nodes_and_does_not_expose_wire_commands(self):
+        import sqlite3
+        import uuid
+        from control_scenarios import machine, policy
+        join(self.home, self.invite("peer"), "--control")
+        with agent(self.home):
+            target = self.wait_for("peer")["id"]
+            self.panel.send("nodes/local/transfer-data", {}, 403)
+            self.panel.send("nodes/"+target+"/transfer-data", {}, 403)
+            ticket = str(uuid.uuid4())
+            row = dict(id=ticket, source="local", targets=[dict(node=target)], instance="shop:spare",
+                       mode="move", migration={"source_instance":"shop:prod"}, state="done")
+            with sqlite3.connect(self.database) as db:
+                db.execute("INSERT INTO kv VALUES(?,?)", ("migration-history-v1", json.dumps([row])))
+            def key(servers, zones, rules=None):
+                reply = self.panel.send("panel/api-keys", dict(action="create", name=uuid.uuid4().hex,
+                    policy=policy(targets=[dict(node=server) for server in servers], zones=zones,
+                                  rights=["read","install"] if rules else ["read"], rules=rules or [], full_spec=True)))
+                return reply["token"]
+            allowed = key(["local",target],["migration"])
+            missing = key([target],["migration"])
+            normal = key(["local",target],["applications"])
+            path = "control/panel/migration-status"
+            args = dict(source="local", node=target, id=ticket)
+            self.assertEqual(machine(self.panel,allowed,path,args), row)
+            for server,blocked in [("local","shop:prod"),(target,"shop:spare")]:
+                private = key(["local",target],["migration"],[
+                    dict(node=server, operation="panel.migration-"+name, resource=blocked, mode="deny")
+                    for name in ("review","start","status")])
+                # Only the stored plan determines source and destination for status and start.
+                for payload in [args,args | dict(instance="shop:other",as_instance="other")]:
+                    machine(self.panel,private,path,payload,403)
+                    machine(self.panel,private,"control/panel/migration-start",operation(**payload),403)
+                review = dict(source="local",node=target,mode="move",instance="shop:prod",as_instance="spare")
+                machine(self.panel,private,"control/panel/migration-review",review,403)
+                if server=="local":
+                    missing_name=dict(review,instance="shop:prod",as_instance="")
+                    machine(self.panel,private,"control/panel/migration-review",missing_name,403)
+            unrelated = key(["local",target],["migration"],[
+                dict(node=target,operation="panel.migration-status",resource="shop:prod",mode="deny")])
+            self.assertEqual(machine(self.panel,unrelated,path,args),row)
+            machine(self.panel,allowed,path,args | dict(node="local",source=target),403)
+            machine(self.panel,allowed,"control/panel/migration-start",operation(**args),403)
+            self.assertEqual(machine(self.panel,normal,"control/panel/placements",{}),[])
+            machine(self.panel,normal,"control/panel/placements",{"id":ticket},403)
+            for token in [missing,normal]:
+                machine(self.panel,token,path,args,403)
+            rpc = dict(jsonrpc="2.0",id=3,method="tools/call",
+                       params=dict(name="panel_migration_status",arguments=args))
+            self.assertFalse(machine(self.panel,allowed,"mcp",rpc)["result"]["isError"])
+            for token in [missing,normal]:
+                self.assertTrue(machine(self.panel,token,"mcp",rpc)["result"]["isError"])
+            for name in ["review","start","status"]:
+                path="/panel/migration-"+name
+                self.assertIn(path,machine(self.panel,normal,"openapi.json")["paths"])
 
     def test_remote_map_cross_node_links_and_ssh_confirmation_are_independently_scoped(self):
         from control_scenarios import machine,policy

@@ -5,6 +5,7 @@ const labels = {
   ssh: 'SSH',
   firewall: 'Межсетевой экран',
   service: 'Службы',
+  migration: 'Перенос с данными',
   infrastructure: 'Карта инфраструктуры',
   'ssh-access': 'Временный доступ SSH',
   'linux-accounts': 'Пользователи и группы Linux',

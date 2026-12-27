@@ -1278,6 +1278,54 @@ pub async fn deploy(
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
+/// Checks shared by preflight and activation. A catalog database uses a
+/// private TCP binding in ports even when its primary web port is zero.
+pub(crate) fn validate_received(cfg: &Config) -> Result<()> {
+    cfg.validate()?;
+    let local_database = matches!(cfg.template.as_str(), "postgres" | "mariadb" | "redis")
+        && cfg.ports.len() == 1
+        && !cfg.ports[0].public
+        && cfg.ports[0].protocol == crate::deploy::Protocol::Tcp;
+    ensure!(
+        cfg.method == Method::Compose
+            && cfg.repo.is_empty()
+            && !cfg.automatic
+            && !cfg.direct_public
+            && cfg.publish == 0
+            && cfg.domains.is_empty()
+            && (cfg.ports.is_empty() || local_database)
+            && cfg.connections.is_empty(),
+        "Проверьте параметры переноса"
+    );
+    Ok(())
+}
+
+/// A migration can only create a new, private Compose deployment. The broker
+/// holds deployment.lock while revalidating and copying the named volumes.
+pub(crate) async fn stage_received(
+    root: &Path,
+    mut cfg: Config,
+    pins: &crate::versions::Reviewed,
+) -> Result<Deployment> {
+    validate_received(&cfg)?;
+    configure_access(root, &mut cfg)?;
+    check_destination(root, &cfg)?;
+    if !cfg.template.is_empty() {
+        crate::templates::check_host(&cfg)?;
+        crate::templates::check_inputs(&cfg, &crate::recipes::bytes(&cfg)?)?;
+        ensure!(
+            cfg.template_hash == pins.hash,
+            "Редакция шаблона изменилась"
+        );
+    }
+    stage(root, cfg, None, Some(&pins.hash), None, Some(pins), None).await
+}
+
+pub(crate) async fn launch_received(root: &Path, item: Deployment) -> Result<Deployment> {
+    check_destination(root, &item.config)?;
+    switch(root, item, None).await
+}
+
 /// Only called with the executor's recomputed candidate under deployment.lock.
 pub(crate) async fn apply_dependency_update(
     root: &Path,
@@ -1396,6 +1444,11 @@ pub(crate) async fn remove_instance(
 
 pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
     let _lock = lock(root)?;
+    lifecycle_locked(root, id, action).await
+}
+
+/// The caller already owns deployment.lock for the full source pause.
+pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> Result<Value> {
     let mut item = active(root, id)?;
     match action {
         Change::Stop => {

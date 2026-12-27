@@ -310,3 +310,77 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
     assert!(invoke(&c, &store, "placement-stop", stop).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn configuration_only_background_copy_requires_explicit_parallel_consent() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let mut config = draft();
+    config["port"] = json!(0);
+    let group = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"deploy","targets":[c.first.id,c.second.id],"config":config}),
+    )
+    .await?;
+    assert_eq!(group["parallel_required"], true);
+    assert!(
+        invoke(
+            &c,
+            &store,
+            "placement-start",
+            json!({"id":group["id"],"config":config}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(c.first.machine.node.tasks.list().is_empty());
+    assert!(c.second.machine.node.tasks.list().is_empty());
+    let initial = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({
+            "mode":"deploy","targets":[c.first.id],"config":config
+        }),
+    )
+    .await?;
+    assert!(initial.get("parallel_required").is_none());
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":initial["id"],"config":config}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &initial["id"]).await?["state"], "done");
+    let plan=invoke(&c,&store,"placement-review",json!({
+        "source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"copy","data_ready":true
+    })).await?;
+    assert_eq!(plan["parallel_required"], true);
+    assert!(
+        invoke(&c, &store, "placement-start", json!({"id":plan["id"]}))
+            .await
+            .is_err()
+    );
+    assert!(c.second.machine.node.deployments().await?.is_empty());
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":plan["id"],"confirm_parallel":true}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &plan["id"]).await?["state"], "done");
+    assert!(
+        c.first
+            .machine
+            .node
+            .deployment("site:prod")
+            .await?
+            .runtime
+            .running
+    );
+    Ok(())
+}

@@ -352,7 +352,38 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     } else {
         node
     };
-    let mode = p.check(op, node, &resource, data)?;
+    let mode = if op.name.starts_with("migration-") {
+        let source = text(data, "source")?;
+        ensure!(
+            node != source
+                && p.templates.is_empty()
+                && p.permits(node, "")
+                && p.permits(source, "")
+                && list.iter().any(|r| r["id"] == source),
+            "Нужен доступ к обоим серверам"
+        );
+        if op.name != "migration-status" {
+            ensure!(
+                list.iter()
+                    .filter(|r| r["id"] == source || r["id"] == node)
+                    .all(|r| r["control"] == true),
+                "На одном из серверов разрешено только наблюдение"
+            );
+        }
+        let (source_id, target_id) = s
+            .placements
+            .migration_instances(&s.node, op.name, data)
+            .await?;
+        let source_mode = p.check(op, source, &source_id, data)?;
+        let target_mode = p.check(op, node, &target_id, data)?;
+        if source_mode == Mode::Ask {
+            Mode::Ask
+        } else {
+            target_mode
+        }
+    } else {
+        p.check(op, node, &resource, data)?
+    };
     let server = list
         .iter()
         .find(|r| r["id"] == node)
@@ -697,6 +728,14 @@ async fn execute(
         panel_call(s, human, op.name, data).await?
     };
     match op.name {
+        "placements" => {
+            // The migration capability is independent of ordinary deployments.
+            if let Some(rows) = value.as_array_mut() {
+                rows.retain(|p| p.get("migration").is_none());
+            } else if value.get("migration").is_some() {
+                return Err(Denied.into());
+            }
+        }
         "probe-list" | "diagnose" => {
             let read = permission::lookup("panel", "probe-list").context("Проверки недоступны")?;
             if op.name == "diagnose"

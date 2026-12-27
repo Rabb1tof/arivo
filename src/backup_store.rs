@@ -7,7 +7,7 @@ use tokio::process::Command;
 const TAG: &str = "arivo-backup-v1";
 const INDEX: &str = "snapshots.json";
 const SETTINGS: &str = "destination.json";
-fn restic() -> PathBuf {
+pub(super) fn restic() -> PathBuf {
     #[cfg(test)]
     if let Some(bin) = std::env::var_os("ARIVO_TEST_RESTIC") {
         return bin.into();
@@ -164,6 +164,41 @@ pub(super) struct Repository {
     pass: tempfile::NamedTempFile,
 }
 impl Repository {
+    /// A single-use repository for a placement. Never use the node's configured
+    /// bucket, password, retention policy or snapshot index for this operation.
+    pub(super) async fn temporary(dir: &Path, password: &str, create: bool) -> Result<Self> {
+        use std::io::Write;
+        directory(dir)?;
+        ensure!(
+            restic().is_file(),
+            "Для переноса нужен restic на обоих серверах"
+        );
+        let settings = Settings {
+            kind: "temporary".into(),
+            namespace: "transfer".into(),
+            keep: 1,
+            ..Default::default()
+        };
+        let mut pass = tempfile::NamedTempFile::new_in(dir)?;
+        pass.write_all(password.as_bytes())?;
+        let location = dir.join("repo").display().to_string();
+        let repo = Self {
+            settings,
+            dir: dir.to_owned(),
+            location,
+            pass,
+        };
+        if create {
+            output(
+                repo.command().args(["init", "--repository-version", "2"]),
+                180,
+                16384,
+            )
+            .await
+            .context("Не удалось подготовить зашифрованную копию для переноса")?;
+        }
+        Ok(repo)
+    }
     pub fn open(root: &Path) -> Result<Self> {
         Self::new(root, Settings::load(root)?)
     }
@@ -346,6 +381,34 @@ impl Repository {
         }
         Ok(row)
     }
+    // Do not trust the encrypted size or the remote estimate. Ask restic
+    // about the actual snapshot before creating any restored files.
+    pub(super) async fn transfer_capacity(&self, row: &Snapshot, limit: u64) -> Result<()> {
+        ensure!(valid_hash(&row.snapshot), "Проверьте идентификатор копии");
+        let raw = output(
+            self.command()
+                .args(["stats", "--mode", "restore-size", "--json", &row.snapshot]),
+            900,
+            16384,
+        )
+        .await
+        .context("Не удалось проверить состав снимка")?;
+        let stats: Value = serde_json::from_slice(&raw)?;
+        let bytes = stats["total_size"].as_u64().context("Нет размера снимка")?;
+        ensure!(
+            bytes <= limit
+                && stats["total_file_count"]
+                    .as_u64()
+                    .is_some_and(|n| n <= 1_000_000),
+            "Размер копии или число файлов превышают подтверждённый предел"
+        );
+        ensure!(
+            crate::metrics::space(&self.dir)?.2 > bytes.saturating_add(100 * 1024 * 1024),
+            "Недостаточно места для распаковки снимка"
+        );
+        Ok(())
+    }
+
     pub async fn unpack(&self, row: &Snapshot, dir: &Path) -> Result<()> {
         ensure!(valid_hash(&row.snapshot), "Нет номера копии");
         row.validate()?;

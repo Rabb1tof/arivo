@@ -9,6 +9,8 @@ use tokio::{
 };
 
 const TARGET: &str = "99.0.0";
+#[path = "migration.rs"]
+mod migration;
 #[path = "placement.rs"]
 mod placement;
 struct Machine {
@@ -17,6 +19,7 @@ struct Machine {
     upgrades: Arc<AtomicUsize>,
     status_reads: Arc<AtomicUsize>,
     release_status: Arc<std::sync::Mutex<Value>>,
+    migrations: Arc<migration::Counter>,
     socket: tokio::task::JoinHandle<()>,
 }
 impl Drop for Machine {
@@ -40,6 +43,8 @@ impl Machine {
         let reads = status_reads.clone();
         let release_status = Arc::new(std::sync::Mutex::new(json!({})));
         let status = release_status.clone();
+        let migrations = Arc::new(migration::Counter::default());
+        let transfers = migrations.clone();
         let socket = tokio::spawn(async move {
             let mut last = "idle";
             let mut attempt = None;
@@ -50,6 +55,13 @@ impl Machine {
                 let mut buf = vec![0; len as usize];
                 stream.read_exact(&mut buf).await.unwrap();
                 let call: Task = serde_json::from_slice(&buf).unwrap();
+                if let Task::Migration { operation, data } = call {
+                    let counters = transfers.clone();
+                    tokio::spawn(async move {
+                        let _ = migration::serve(stream, operation, data, counters).await;
+                    });
+                    continue;
+                }
                 if let Task::Logs { target } = &call {
                     assert!(matches!(
                         target.as_str(),
@@ -64,6 +76,10 @@ impl Machine {
                         .unwrap();
                     // Closing this stream simulates the end of one journal source.
                     continue;
+                }
+                let deployment = transfers.deployment.lock().unwrap().clone();
+                if let Some(item) = &deployment {
+                    active.insert(item.config.id(), item.clone());
                 }
                 let r = match call {
                     Task::DeploymentIndex => json!(
@@ -119,6 +135,11 @@ impl Machine {
                         };
                         assert!(active.insert(k, result.clone()).is_none());
                         json!(result)
+                    }
+                    Task::Inventory if deployment.is_some() => {
+                        let running = deployment.unwrap().runtime.running;
+                        json!([{"name":"shop-web","container":"0".repeat(64),"image":"sample:1",
+                            "state":if running{"running"}else{"exited"}}])
                     }
                     Task::Inventory | Task::SystemUnits => json!([]),
                     Task::CheckInstance { id, release } => {
@@ -177,6 +198,7 @@ impl Machine {
             upgrades,
             status_reads,
             release_status,
+            migrations,
             socket,
         })
     }
