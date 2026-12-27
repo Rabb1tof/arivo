@@ -109,6 +109,15 @@ pub(super) fn model(
         vols == row.volumes.iter().cloned().collect(),
         "Восстановлены не все тома"
     );
+    quarantine(&mut model, &vols, &images)?;
+    Ok((item, model, images))
+}
+
+pub(super) fn quarantine(
+    model: &mut Value,
+    vols: &BTreeSet<String>,
+    images: &BTreeMap<String, String>,
+) -> Result<()> {
     let services = model["services"]
         .as_object_mut()
         .context("Нет служб для проверки")?;
@@ -167,7 +176,7 @@ pub(super) fn model(
         s.insert("restart".into(), json!("no"));
     }
     model["networks"] = json!({"default":{"internal":true}});
-    Ok((item, model, images))
+    Ok(())
 }
 
 async fn load_volume(dir: &Path, key: &str, name: &str, volumes: &mut Vec<String>) -> Result<()> {

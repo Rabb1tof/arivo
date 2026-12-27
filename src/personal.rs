@@ -1,0 +1,765 @@
+//! Personal templates are detached launch drafts, never trusted catalog entries.
+//! Project values, connection IDs, host bindings and generated privileges are
+//! absent from the draft, its receipt, the panel DB and API responses.
+use crate::{
+    broker::Task,
+    code_profiles, compose,
+    deploy::{self, Config, Deployment, Method},
+    fleet::Fleet,
+    node::Node,
+    runtime,
+    util::{digest, field, safe_file, text},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::Path};
+use uuid::Uuid;
+
+const PREFIX: &str = "personal:";
+const MAX_TEMPLATES: usize = 64;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Draft {
+    format: String,
+    config: Config,
+    fields: BTreeMap<String, String>,
+    services: Vec<String>,
+    volumes: Vec<String>,
+    registries: Vec<String>,
+    git_access: bool,
+    require_start: bool,
+    require_build: bool,
+    domain: bool,
+    derived: Vec<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    id: Uuid,
+    name: String,
+    node: String,
+    origin: String,
+    release: String,
+    created: i64,
+    plan: String,
+    recipe: Draft,
+}
+
+fn image(value: &str) -> bool {
+    deploy::image(value)
+        && !value.starts_with("sha256:")
+        && value
+            .split_once('@')
+            .is_none_or(|(_, hash)| crate::versions::image_id(hash))
+}
+fn variable(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 120
+        && !key.as_bytes()[0].is_ascii_digit()
+        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+fn purpose(key: &str) -> &'static str {
+    let upper = key.to_ascii_uppercase();
+    if upper.contains("PASSWORD") {
+        "Пароль"
+    } else if upper.contains("TOKEN") {
+        "Токен"
+    } else if upper.contains("SECRET") || upper.ends_with("_KEY") {
+        "Секретный ключ"
+    } else if upper.ends_with("_URL") {
+        "Адрес подключения"
+    } else if upper == "TZ" {
+        "Часовой пояс"
+    } else {
+        "Значение приложения"
+    }
+}
+
+fn scrub_environment(
+    service: &str,
+    primary: bool,
+    env: &mut Value,
+    fields: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let mut values = BTreeMap::new();
+    if let Some(map) = env.as_object() {
+        for (k, v) in map {
+            values.insert(k.clone(), v.as_str().unwrap_or_default());
+        }
+    } else {
+        for row in env
+            .as_array()
+            .context("Укажите переменные Compose в виде списка или объекта")?
+        {
+            let raw = row.as_str().context("Проверьте переменные Compose")?;
+            let (k, v) = raw.split_once('=').unwrap_or((raw, ""));
+            values.insert(k.into(), v);
+        }
+    }
+    let mut safe = json!({});
+    for (name, original) in values {
+        ensure!(variable(&name), "Проверьте имя переменной Compose");
+        // Preserve a plain interpolation but drop every default and message.
+        // Each former literal becomes an independent, empty input.
+        let reference = original
+            .strip_prefix("${")
+            .and_then(|v| v.strip_suffix('}'))
+            .filter(|s| !s.contains(['{', '}']))
+            .and_then(|s| s.split([':', '?', '-']).next())
+            .filter(|s| variable(s));
+        ensure!(
+            reference.is_some() || !original.contains('$'),
+            "Для личного шаблона задайте сложное значение через одну переменную или используйте Compose из Git"
+        );
+        let key = if let Some(source) = reference {
+            source.to_owned()
+        } else if primary {
+            name.clone()
+        } else {
+            let base = format!(
+                "{}_{}",
+                service.replace(['.', '-'], "_").to_ascii_uppercase(),
+                name
+            );
+            let mut unique = base.clone();
+            for index in 2.. {
+                if !fields.contains_key(&unique) {
+                    break;
+                }
+                unique = format!("{base}_{index}");
+            }
+            unique
+        };
+        ensure!(variable(&key), "Сократите имя переменной Compose");
+        fields
+            .entry(key.clone())
+            .or_insert_with(|| format!("{service} · {name}"));
+        safe[&name] = json!(format!("${{{key}:?}}"));
+    }
+    *env = safe;
+    Ok(())
+}
+
+fn scrub_inline(
+    source: &[u8],
+    cfg: &Config,
+    fields: &mut BTreeMap<String, String>,
+) -> Result<Value> {
+    let doc: Value = serde_saphyr::from_slice(source).context("Не удалось прочитать Compose")?;
+    let services = doc["services"]
+        .as_object()
+        .context("Проверьте сервисы Compose")?;
+    let mut safe = json!({"services":{}});
+    for group in ["networks", "volumes"] {
+        if let Some(names) = doc[group].as_object() {
+            for name in names.keys() {
+                crate::util::ident(name)?;
+                safe[group][name] = json!({});
+            }
+        }
+    }
+    for (name, row) in services {
+        crate::util::ident(name)?;
+        let mut service = json!({});
+        for (k, v) in row.as_object().context("Проверьте описание сервиса")?
+        {
+            let allowed = match k.as_str() {
+                "environment" => {
+                    let mut env = v.clone();
+                    scrub_environment(name, name == &cfg.service, &mut env, fields)?;
+                    service[k] = env;
+                    continue;
+                }
+                "ports" | "container_name" => continue,
+                "image" => v.as_str().is_some_and(image),
+                "init" | "read_only" | "tty" | "stdin_open" => v.is_boolean(),
+                "restart" => matches!(
+                    v.as_str(),
+                    Some("no" | "always" | "unless-stopped" | "on-failure")
+                ),
+                "pull_policy" => matches!(
+                    v.as_str(),
+                    Some("always" | "never" | "missing" | "if_not_present")
+                ),
+                "networks" => v.as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .all(|s| s.as_str().is_some_and(|n| safe["networks"][n].is_object()))
+                }),
+                "volumes" => v.as_array().is_some_and(|rows| {
+                    rows.iter().all(|value| {
+                        let Some((volume, path)) = value.as_str().and_then(|s| s.split_once(':'))
+                        else {
+                            return false;
+                        };
+                        let path = path
+                            .split(':')
+                            .next()
+                            .unwrap_or_default()
+                            .trim_start_matches('/');
+                        safe["volumes"][volume].is_object() && safe_file(path).is_ok()
+                    })
+                }),
+                "expose" => v.as_array().is_some_and(|list| {
+                    list.iter().all(|p| {
+                        p.as_str().is_some_and(|s| s.parse::<u16>().is_ok())
+                            || p.as_u64().is_some_and(|n| n <= 65535)
+                    })
+                }),
+                "depends_on" => v.as_array().is_some_and(|list| {
+                    list.iter()
+                        .all(|s| s.as_str().is_some_and(|k| services.contains_key(k)))
+                }),
+                "cap_drop" => v
+                    .as_array()
+                    .is_some_and(|list| list.iter().all(|s| s == "ALL")),
+                "stop_grace_period" => v.as_str().is_some_and(|s| {
+                    s.len() <= 12 && s.bytes().all(|c| c.is_ascii_digit() || b"hms".contains(&c))
+                }),
+                "cpus" => v.is_number(),
+                _ => false,
+            };
+            ensure!(
+                allowed,
+                "Встроенный файл содержит команду или параметры, которые могут раскрыть секрет. Вынесите их в образ или используйте Compose из Git"
+            );
+            service[k] = v.clone();
+        }
+        safe["services"][name] = service;
+    }
+    Ok(safe)
+}
+
+fn compose_draft(recipe: &mut Draft, old: &Config, bytes: &[u8]) -> Result<()> {
+    let plan = compose::plan(bytes, old, "source")
+        .context("Исходный Compose требует проверки. Сверьте сервисы, тома и параметры запуска")?;
+    recipe.volumes = plan.model["volumes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys().cloned())
+        .collect();
+    recipe.services = plan.model["services"]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys().cloned())
+        .collect();
+    if old.template.is_empty() && old.compose_yaml.is_empty() {
+        return Ok(());
+    }
+    let cfg = &mut recipe.config;
+    cfg.source = "compose.yaml".into();
+    let raw = if old.template.is_empty() {
+        scrub_inline(bytes, cfg, &mut recipe.fields)?
+    } else {
+        // Only the original public signed document, never the resolved model
+        // or the environment used to launch the source instance.
+        let mut raw: Value =
+            serde_saphyr::from_slice(bytes).context("Не удалось прочитать шаблон")?;
+        raw.as_object_mut()
+            .context("Проверьте шаблон")?
+            .retain(|k, _| matches!(k.as_str(), "services" | "networks" | "volumes"));
+        for service in raw["services"]
+            .as_object_mut()
+            .context("Не найдены сервисы")?
+            .values_mut()
+        {
+            if let Some(obj) = service.as_object_mut() {
+                obj.remove("ports");
+                obj.remove("container_name");
+            }
+        }
+        recipe.domain = crate::recipes::meta(old)?.domain;
+        raw
+    };
+    cfg.compose_yaml = serde_json::to_string_pretty(&raw)?;
+    let checked = compose::plan(cfg.compose_yaml.as_bytes(), cfg, "personal").context(
+        "Этот шаблон требует специальных прав. Установите приложение из официального каталога",
+    )?;
+    ensure!(
+        checked.builds.is_empty(),
+        "Вставленный Compose должен содержать готовые образы"
+    );
+    for key in checked.missing {
+        if !old.template.is_empty() && matches!(key.as_str(), "ARIVO_DOMAIN" | "ARIVO_LOCAL_HTTP") {
+            recipe.domain |= key == "ARIVO_DOMAIN";
+            recipe.derived.push(key);
+        } else {
+            ensure!(variable(&key), "Проверьте названия переменных шаблона");
+            recipe
+                .fields
+                .entry(key.clone())
+                .or_insert_with(|| purpose(&key).into());
+        }
+    }
+    Ok(())
+}
+
+fn proposal(item: &Deployment, source: Option<&[u8]>) -> Result<Draft> {
+    let old = &item.config;
+    ensure!(
+        !matches!(
+            old.template.as_str(),
+            "wg-easy"
+                | "amneziawg"
+                | "telemt"
+                | "gost"
+                | "3x-ui"
+                | "outline"
+                | "plainstats"
+                | "adminer"
+        ),
+        "У приложения особые требования к сети, доступу или сборке. Создайте новый инстанс через официальный каталог"
+    );
+    let mut project = old.project.chars().take(34).collect::<String>();
+    project = format!("{}-copy", project.trim_end_matches('-'));
+    let mut cfg: Config = serde_json::from_value(json!({
+        "method":old.method,"project":project,"instance":"prod","repo":old.repo,
+        "source":old.source,"port":old.port,"cpu":old.cpu,"memory":old.memory,"restart":old.restart,
+    }))?;
+    if !old.repo.is_empty() {
+        cfg.branch = old.branch.clone();
+        cfg.directory = old.directory.clone();
+    } else if old.method == Method::Docker {
+        ensure!(
+            image(&old.source),
+            "Проверьте ссылку на образ. Укажите тег без данных авторизации"
+        );
+    }
+    if old.method == Method::Compose {
+        cfg.service = old.service.clone();
+    }
+    if matches!(
+        old.health.as_str(),
+        "/" | "/health" | "/ready" | "/status" | "/healthz" | "/api/health"
+    ) {
+        cfg.health = old.health.clone();
+    }
+    if code_profiles::reusable(&old.start) {
+        cfg.start = old.start.clone();
+    }
+    if code_profiles::reusable(&old.build) {
+        cfg.build = old.build.clone();
+    }
+    let mut recipe = Draft {
+        format: "arivo.personal.v1".into(),
+        require_start: cfg.start != old.start,
+        require_build: cfg.build != old.build,
+        registries: old.connections.registries.keys().cloned().collect(),
+        git_access: !old.connections.git.is_empty(),
+        fields: old
+            .env
+            .keys()
+            .map(|name| (name.clone(), purpose(name).into()))
+            .collect(),
+        services: vec![],
+        volumes: vec![],
+        derived: vec![],
+        domain: false,
+        config: cfg,
+    };
+    if old.method == Method::Compose {
+        if !old.template.is_empty() {
+            compose_draft(&mut recipe, old, &crate::recipes::bytes(old)?)?;
+        } else if !old.compose_yaml.is_empty() {
+            compose_draft(&mut recipe, old, old.compose_yaml.as_bytes())?;
+        } else if let Some(bytes) = source {
+            compose_draft(&mut recipe, old, bytes)?;
+        }
+    }
+    validate(&recipe)?;
+    Ok(recipe)
+}
+
+fn validate(recipe: &Draft) -> Result<()> {
+    let mut check = recipe.config.clone();
+    if recipe.require_start {
+        check.start = "false".into();
+    }
+    check.validate()?;
+    ensure!(
+        recipe.fields.len() <= 128
+            && recipe.fields.keys().all(|k| variable(k))
+            && serde_json::to_vec(recipe)?.len() <= 320 * 1024,
+        "Слишком много переменных или большой шаблон. Сократите описание проекта"
+    );
+    let config = &recipe.config;
+    ensure!(
+        recipe.format == "arivo.personal.v1"
+            && config.env.is_empty()
+            && config.connections.is_empty()
+            && config.domains.is_empty()
+            && config.ports.is_empty()
+            && config.paths.is_empty()
+            && config.publish == 0
+            && config.bind == 0
+            && !config.direct_public
+            && !config.direct
+            && config.template.is_empty()
+            && config.recipe.is_none()
+            && code_profiles::reusable(&config.start)
+            && code_profiles::reusable(&config.build),
+        "Шаблон содержит настройки, которые нельзя переносить"
+    );
+    if !config.compose_yaml.is_empty() {
+        compose::plan(config.compose_yaml.as_bytes(), config, "review")
+            .context("Проверьте ограничения Compose")?;
+    }
+    Ok(())
+}
+
+fn ticket(id: &str, release: &str, recipe: &Draft) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&(id, release, recipe))?))
+}
+
+fn preview(item: &Deployment, release: &str, source: Option<&[u8]>) -> Result<Value> {
+    ensure!(
+        item.runtime.release == release,
+        "Релиз сменился. Откройте карточку заново"
+    );
+    let id = item.config.id();
+    let recipe = proposal(item, source)?;
+    Ok(json!({"id":id,"release":release,"plan":ticket(&id,release,&recipe)?,"recipe":recipe}))
+}
+
+pub(crate) fn executor(root: &Path, id: &str, release: &str) -> Result<Value> {
+    let _lock = runtime::lock(root)?;
+    let item = runtime::active(root, id)?;
+    let cfg = &item.config;
+    let source = if cfg.method == Method::Compose
+        && cfg.compose_yaml.is_empty()
+        && cfg.template.is_empty()
+    {
+        let path = runtime::control_dir(root, &item).join("compose-source.yaml");
+        Some(runtime::read_limited(&path,256*1024).context("Для этого релиза нет сохранённого Compose. Сначала обновите инстанс через настройки запуска")?)
+    } else {
+        None
+    };
+    preview(&item, release, source.as_deref())
+}
+pub(crate) async fn source(node: &Node, data: &Value) -> Result<Value> {
+    let id = text(data, "id")?;
+    let release = text(data, "release")?;
+    if node.broker.enabled() {
+        return node
+            .broker
+            .run(Task::PersonalPreview {
+                id: id.into(),
+                release: release.into(),
+            })
+            .await;
+    }
+    preview(&node.deployment(id).await?, release, None)
+}
+
+impl Saved {
+    fn summary(&self) -> Value {
+        let metadata = crate::templates::personal(
+            &self.name,
+            &self.recipe.config,
+            self.recipe.fields.keys().cloned().collect(),
+            self.recipe.domain,
+        );
+        let mut summary = json!(metadata);
+        summary["id"] = json!(self.id);
+        summary["created"] = json!(self.created);
+        summary["node"] = json!(self.node);
+        summary["origin"] = json!(self.origin);
+        summary["plan"] = json!(self.plan);
+        summary["hash"] = json!(self.plan);
+        summary["method"] = json!(self.recipe.config.method);
+        summary["git"] = json!(!self.recipe.config.repo.is_empty());
+        summary["volumes"] = json!(self.recipe.volumes.len());
+        summary
+    }
+}
+async fn save(node: &Node, fleet: &Fleet, data: &Value) -> Result<Value> {
+    let server = text(data, "node")?;
+    let name = text(data, "name")?.trim();
+    ensure!(
+        (1..=64).contains(&name.chars().count())
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || " ._-()".contains(c)),
+        "Укажите название до 64 символов без ссылок и служебных знаков"
+    );
+    ensure!(
+        data["confirm"] == true
+            && data.as_object().is_some_and(|o| o.keys().all(|k| matches!(
+                k.as_str(),
+                "id" | "node" | "release" | "name" | "plan" | "confirm"
+            ))),
+        "Подтвердите сохранение предварительно проверенного шаблона"
+    );
+    let origin = text(data, "id")?;
+    let release = text(data, "release")?;
+    let request = json!({"id":origin,"release":release});
+    let mut result = if server == "local" {
+        source(node, &request).await?
+    } else {
+        fleet.call(server, "personal-preview", &request).await?
+    };
+    let recipe: Draft = serde_json::from_value(result["recipe"].take())
+        .context("Обновите агент для поддержки личных шаблонов")?;
+    let plan = ticket(origin, release, &recipe)?;
+    ensure!(
+        result["id"] == origin
+            && result["release"] == release
+            && data["plan"] == plan
+            && result["plan"] == plan,
+        "Состав шаблона изменился. Откройте предпросмотр заново"
+    );
+    validate(&recipe)?;
+    let saved = Saved {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        node: server.into(),
+        created: crate::now(),
+        origin: origin.into(),
+        release: release.into(),
+        plan,
+        recipe,
+    };
+    let row = node
+        .db
+        .run(move |db| {
+            let tx = db.transaction()?;
+            let existing: Vec<Saved> = {
+                let mut query = tx.prepare("SELECT v FROM kv WHERE k LIKE 'personal:%'")?;
+                query
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .map(|r| Ok(serde_json::from_str(&r?)?))
+                    .collect::<Result<_>>()?
+            };
+            if let Some(old) = existing
+                .iter()
+                .find(|r| r.name.to_lowercase() == saved.name.to_lowercase())
+            {
+                ensure!(
+                    old.plan == saved.plan && old.node == saved.node,
+                    "Такое имя уже занято. Выберите другое название"
+                );
+                return Ok(old.summary());
+            }
+            ensure!(
+                existing.len() < MAX_TEMPLATES,
+                "Сохранено 64 личных шаблона. Удалите ненужный перед добавлением нового"
+            );
+            tx.execute(
+                "INSERT INTO kv(k,v) VALUES(?1,?2)",
+                rusqlite::params![
+                    format!("{PREFIX}{}", saved.id),
+                    serde_json::to_string(&saved)?
+                ],
+            )?;
+            tx.commit()?;
+            Ok(saved.summary())
+        })
+        .await?;
+    node.db
+        .audit("project", format!("Сохранён личный шаблон · {name}"))
+        .await?;
+    Ok(row)
+}
+
+pub(crate) async fn panel(node: &Node, fleet: &Fleet, op: &str, data: &Value) -> Result<Value> {
+    if op == "personal-save" {
+        return save(node, fleet, data).await;
+    }
+    // Authenticated API/MCP calls always specify their permitted source node.
+    // Owners can also browse all their templates and use them elsewhere.
+    let server = field(data, "node");
+    if op == "personal-templates" {
+        let mut items = node.db.list::<Saved>(PREFIX).await?;
+        items.sort_by_key(|r| std::cmp::Reverse(r.created));
+        return Ok(
+            json!({"items":items.iter().filter(|r|server.is_empty()||r.node==server).map(Saved::summary).collect::<Vec<_>>()}),
+        );
+    }
+    let id = Uuid::parse_str(text(data, "id")?).context("Выберите личный шаблон")?;
+    let key = format!("{PREFIX}{id}");
+    let saved = node
+        .db
+        .load::<Saved>(&key)
+        .await?
+        .filter(|r| r.id == id && (server.is_empty() || r.node == server))
+        .context("Личный шаблон не найден")?;
+    if op == "personal-template" {
+        ensure!(
+            ticket(&saved.origin, &saved.release, &saved.recipe)? == saved.plan,
+            "Состав сохранённого шаблона изменился. Создайте его заново из инстанса"
+        );
+        validate(&saved.recipe)?;
+        let mut detail = saved.summary();
+        detail["recipe"] = json!(saved.recipe);
+        return Ok(detail);
+    }
+    ensure!(
+        op == "personal-delete" && data["confirm"] == true && data["plan"] == saved.plan,
+        "Проверьте выбранный шаблон и подтвердите удаление"
+    );
+    node.db.delete(&key).await?;
+    node.db
+        .audit("project", format!("Удалён личный шаблон · {}", saved.name))
+        .await?;
+    Ok(json!({"removed":true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn item(method: Method) -> Result<Deployment> {
+        let config = serde_json::from_value(
+            json!({"project":"store","instance":"prod","method":method,"service":"web",
+            "source":"compose.yaml","port":8080,"memory":256,"cpu":0.5,"restart":"on-failure",
+            "domains":["private.example.test"],"publish":18080,"bind":13000,
+            "env":{"TOKEN":"private-token","PASSWORD":"private-password"},"health":"/check?token=private-value"}),
+        )?;
+        Ok(Deployment {
+            config,
+            runtime: crate::deploy::Runtime {
+                release: "1".repeat(32),
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn removes_interpolation_defaults_literals_public_ports_and_unrelated_extensions() -> Result<()>
+    {
+        let mut old = item(Method::Compose)?;
+        old.config.compose_yaml = r#"services:
+  web:
+    image: site:test
+    environment:
+      TOKEN: ${TOKEN:-private-default}
+      LABEL: private-label
+      URL: https://user:private-pass@db.invalid
+    volumes: [cache:/data]
+    ports: ['8900:8080']
+    depends_on: [database]
+  database:
+    image: db:test
+    environment: ['DB_PASS=private-db', 'DB_USER=${USER:?}']
+volumes:
+  cache: {}
+x-note: private-note
+"#
+        .into();
+        let data = preview(&old, &old.runtime.release, None)?;
+        let result = &data["recipe"];
+        assert!(!result.to_string().contains("private"));
+        assert!(!result.to_string().contains("8900"));
+        assert_eq!(result["volumes"], json!(["cache"]));
+        assert_eq!(result["config"]["publish"], 0);
+        assert_eq!(result["config"]["bind"], 0);
+        assert_eq!(result["config"]["domains"], json!([]));
+        assert_eq!(result["config"]["env"], json!({}));
+        assert_eq!(result["config"]["cpu"], 0.5);
+        assert_eq!(result["config"]["memory"], 256);
+        assert!(result["fields"]["DATABASE_DB_PASS"].is_string());
+        assert!(result["fields"]["TOKEN"].is_string());
+        let mut cfg: Config = serde_json::from_value(result["config"].clone())?;
+        assert_ne!(cfg.id(), old.config.id());
+        let source = cfg.compose_yaml.clone();
+        let missing = compose::plan(source.as_bytes(), &cfg, "new")?.missing;
+        assert!(missing.iter().any(|v| v == "TOKEN"));
+        for key in missing {
+            cfg.env.insert(key, "fresh".into());
+        }
+        assert!(
+            compose::plan(source.as_bytes(), &cfg, "new")?
+                .missing
+                .is_empty()
+        );
+        let old_ticket = data["plan"].clone();
+        old.config.cpu = 0.25;
+        assert_ne!(
+            preview(&old, &old.runtime.release, None)?["plan"],
+            old_ticket
+        );
+        assert!(preview(&old, "stale", None).is_err());
+        assert_eq!(old.config.env["TOKEN"], "private-token");
+        Ok(())
+    }
+
+    #[test]
+    fn cannot_promote_custom_commands_or_inherit_catalog_privileges() -> Result<()> {
+        let mut old = item(Method::Docker)?;
+        old.config.source = "registry.example.test/team/app:1".into();
+        old.config
+            .connections
+            .registries
+            .insert("registry.example.test".into(), "hidden-credential".into());
+        old.config.start = "exec run --token private-token".into();
+        let draft = proposal(&old, None)?;
+        assert!(
+            draft.require_start
+                && draft.config.start.is_empty()
+                && draft.config.connections.is_empty()
+        );
+        assert_eq!(draft.registries, ["registry.example.test"]);
+        assert!(!json!(draft).to_string().contains("hidden-credential"));
+        old.config.source = "bad:token@private.invalid/image".into();
+        assert!(proposal(&old, None).is_err());
+        let mut app = item(Method::Compose)?;
+        for extra in [
+            "privileged: true",
+            "cap_add: [NET_ADMIN]",
+            "command: hidden",
+            "volumes: [/tmp:/private]",
+        ] {
+            app.config.compose_yaml =
+                format!("services:\n  web:\n    image: demo:1\n    {extra}\n");
+            assert!(proposal(&app, None).is_err());
+        }
+        app.config.template = "wg-easy".into();
+        assert!(proposal(&app, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn official_recipe_becomes_plain_compose_without_user_values_or_special_rights() -> Result<()> {
+        let mut app = item(Method::Compose)?;
+        app.config.service = "app".into();
+        app.config.port = 0;
+        app.config.publish = 0;
+        app.config.bind = 0;
+        app.config.domains.clear();
+        app.config.health.clear();
+        app.config.env =
+            BTreeMap::from([("POSTGRES_PASSWORD".into(), "never-reuse-test-only".into())]);
+        app.config.template = "postgres".into();
+        app.config.source = "templates/postgres/compose.yaml".into();
+        app.config.ports = crate::templates::get("postgres")?.ports;
+        let draft = proposal(&app, None)?;
+        assert!(draft.config.template.is_empty() && draft.config.recipe.is_none());
+        assert_eq!(draft.fields["POSTGRES_PASSWORD"], "Пароль");
+        assert!(!draft.config.compose_yaml.contains("never-reuse"));
+        assert!(draft.config.ports.is_empty());
+        assert_eq!(draft.volumes, ["data"]);
+        Ok(())
+    }
+
+    #[test]
+    fn executor_reads_only_the_frozen_source_and_preserves_a_file_reference() -> Result<()> {
+        let old = item(Method::Compose)?;
+        let root = tempfile::tempdir()?;
+        let dir = runtime::control_dir(root.path(), &old);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.parent().unwrap().join("active.json"),
+            serde_json::to_vec(&old)?,
+        )?;
+        let source = "services:\n  web:\n    image: site:1\n    command: private-command\n    volumes: [store:/data]\nvolumes:\n  store: {}\n";
+        fs::write(dir.join("compose-source.yaml"), source)?;
+        let value = executor(root.path(), &old.config.id(), &old.runtime.release)?;
+        assert!(!value.to_string().contains("private"));
+        assert_eq!(value["recipe"]["config"]["source"], "compose.yaml");
+        assert_eq!(value["recipe"]["volumes"], json!(["store"]));
+        assert!(value["recipe"]["config"].get("compose_yaml").is_none());
+        Ok(())
+    }
+}

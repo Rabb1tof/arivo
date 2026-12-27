@@ -11,11 +11,15 @@ mod catalog;
 mod cert;
 mod chart;
 mod cleanup;
+mod code_profiles;
 mod compose;
 mod connections;
 mod containers;
 mod dependencies;
+mod dependency_edit;
+mod dependency_update;
 mod deploy;
+mod deploy_tools;
 mod diagnosis;
 mod disks;
 mod external;
@@ -25,6 +29,7 @@ mod gateway_tls;
 mod install;
 mod keys;
 mod lan;
+mod linux_accounts;
 mod logs;
 mod metrics;
 mod netchange;
@@ -35,6 +40,7 @@ mod observation;
 mod packages;
 mod peer;
 mod permission;
+mod personal;
 mod placement;
 mod ports;
 mod recipes;
@@ -46,12 +52,14 @@ mod schedule;
 mod services;
 mod software;
 mod sources;
+mod ssh_access;
 mod store;
 mod systemd;
 mod tasks;
 mod template_update;
 mod templates;
 mod timeline;
+mod topology;
 mod trace;
 mod traefik;
 mod uninstall;
@@ -219,6 +227,11 @@ enum Command {
         ticket: Option<String>,
     },
     #[command(hide = true)]
+    SshPublic {
+        #[arg(long)]
+        user: String,
+    },
+    #[command(hide = true)]
     GatewayRenew,
     #[command(hide = true)]
     Broker {
@@ -335,6 +348,7 @@ async fn start(args: Cli) -> Result<()> {
             })
             .await?;
         }
+        Command::SshPublic { user } => ssh_access::read_public(&user).await?,
         Command::Bridge => bridge::serve().await?,
         Command::NetworkRecover { boot, ticket } => {
             netchange::recover(gateway::ROOT.as_ref(), ticket.as_deref(), boot).await?

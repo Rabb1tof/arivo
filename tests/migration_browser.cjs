@@ -1,0 +1,291 @@
+// Real browser against a disposable panel. Controlled replies exercise
+// network loss, consent and mobile layout, not host operations.
+const assert = require('node:assert/strict');
+
+module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => {
+  const wide = page.viewportSize();
+  const by = (s) => page.locator(s);
+  const act = (name, id) =>
+    by('[data-action="' + name + '"]' + (id ? '[data-id="' + id + '"]' : '') + ':visible').first();
+  const send = (name) => by('[data-form="' + name + '"] button[type=submit]').click();
+  const field = (name) => by('dialog [name="' + name + '"]');
+  const id = 'notes:prod';
+  const app = {
+    id,
+    version: '1.2.0',
+    project: 'notes',
+    instance: 'prod',
+    method: 'compose',
+    service: 'web',
+    repo: 'https://git.example.test/team/notes',
+    branch: 'main',
+    source: 'compose.yaml',
+    port: 8080,
+    publish: 9040,
+    domains: ['notes.example.test'],
+    ports: [],
+    variables: ['APP_KEY'],
+    runtime: { release: 'a'.repeat(32), running: true, targets: [], changed: 1770000000 },
+  };
+  const config = { arch: 'x86_64', docker: '29.1.0', compose: '2.37.1', restic: '0.16.4' };
+  const installed = [];
+  let submitted = [],
+    reviews = [],
+    job,
+    polls = 0;
+  const routes =
+    /\/(?:nodes\/local\/projects|nodes\/(?:local|target)\/(?:backup-status|package-install(?:-plan)?)|panel\/(?:nodes|migration-(?:review|start)|placements))$/;
+  await page.route(routes, async (r) => {
+    const op = r.request().url().split('/').pop();
+    const data = r.request().postDataJSON();
+    const send = (json) => r.fulfill({ json });
+    if (op === 'nodes') {
+      const original = await (await r.fetch()).json();
+      return send([
+        ...original,
+        {
+          ...original[0],
+          local: false,
+          id: 'observer',
+          name: 'Наблюдатель',
+          online: true,
+          control: false,
+        },
+        {
+          ...original[0],
+          local: false,
+          id: 'target',
+          name: 'Другая площадка',
+          online: true,
+          control: true,
+        },
+      ]);
+    }
+    if (op === 'projects') return send([app]);
+    const node = r.request().url().split('/').at(-2);
+    if (op === 'backup-status')
+      return send({
+        executor: true,
+        installed: installed.includes(node),
+        settings: null,
+        items: [],
+        trials: [],
+      });
+    if (op === 'package-install-plan') {
+      assert.deepEqual(data, { component: 'restic' });
+      return send({
+        changes: [
+          {
+            name: 'restic',
+            id: 'restic:amd64',
+            arch: 'amd64',
+            source: 'Ubuntu',
+            version: '0.16.4',
+          },
+        ],
+        blocked: [],
+        services: [],
+        plan: 'for-' + node,
+        transaction: 'fixed',
+        start: 1770000000,
+        end: 1770001500,
+        download: 1024,
+        space: 1024,
+        system: { kernel: '6.8.0' },
+      });
+    }
+    if (op === 'package-install') {
+      assert(data.request_id && data.confirm);
+      assert.equal(data.component, 'restic');
+      assert.equal(data.plan, 'for-' + node);
+      assert(!installed.includes(node));
+      installed.push(node);
+      return send({ applied: true });
+    }
+    if (op === 'migration-review') {
+      reviews.push(data);
+      job = {
+        id: 'review-' + reviews.length,
+        state: 'review',
+        mode: data.mode,
+        method: 'compose',
+        source: 'local',
+        instance: 'notes:' + (data.as_instance || 'prod'),
+        created: 1770000000,
+        targets: [{ node: 'target', name: 'Другая площадка', state: 'ready' }],
+        domains: app.domains,
+        ports: [],
+        publish: 9040,
+        health: '/ready',
+        parallel_required: data.mode === 'copy',
+        migration: {
+          source_instance: id,
+          from: 'Исходный сервер',
+          source_running: true,
+          volume_bytes: 1048576,
+          volumes: { records: 1048576 },
+          variables: app.variables,
+          git: true,
+          registries: 1,
+          source_free: 1073741824,
+          source_profile: config,
+          target_profile: {
+            ...config,
+            bind: data.bind || 9041,
+            missing: 1,
+            free: 2147483648,
+            required: 268435456,
+          },
+          sample_speed: 7340032,
+          phase: 'review',
+        },
+      };
+      return send(job);
+    }
+    if (op === 'migration-start') {
+      submitted.push(data);
+      job.state = 'running';
+      job.targets[0].state = 'running';
+      job.targets[0].message = 'Передаём копию';
+      Object.assign(job.migration, { phase: 'copy', total: 2048, sent: 1024 });
+      return send(job);
+    }
+    if (op === 'placements') {
+      if (!data.id) return send(job ? [job] : []);
+      polls++;
+      if (polls > 1) {
+        job.state = job.targets[0].state = 'done';
+        job.targets[0].message = 'Проверено';
+        Object.assign(job.migration, {
+          phase: 'done',
+          source_running: false,
+          sent: 2048,
+          speed: 87000,
+          checks: { databases: 1, volumes: 1 },
+        });
+      }
+      return send(job);
+    }
+    return r.abort();
+  });
+  try {
+    await saveCoverage(true);
+    await page.reload();
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await nav('backups');
+    await act('backup-install').click();
+    assert(!installed.length);
+    await send('os-approve');
+    await act('backup-setup').waitFor();
+    assert.deepEqual(installed, ['local']);
+    await nav('projects');
+    await act('project', id).click();
+    await act('transfer', id).click();
+    await by('[data-form=migration-review]').waitFor();
+    assert.equal(await field('node').inputValue(), 'target');
+    assert(await by('dialog option[value=observer]').evaluate((el) => el.disabled));
+    await act('migration-settings').click();
+    await by('[data-form=transfer]').waitFor();
+    await act('migration-data').click();
+    await by('[data-form=migration-review]').waitFor();
+    await by('dialog [name=mode][value=copy]').check();
+    await by('dialog details summary').click();
+    await field('as_instance').fill('copy-a');
+    await field('bind').fill('9041');
+    await act('migration-restic', 'target').click();
+    await by('dialog')
+      .getByText(/План · Другая площадка/)
+      .waitFor();
+    assert.deepEqual(installed, ['local']);
+    await act('os-back').click();
+    await act('migration-restic', 'target').click();
+    await send('os-approve');
+    await by('[data-form=migration-review]').waitFor();
+    await by('[data-restic-check]').waitFor({ state: 'hidden' });
+    assert.deepEqual(installed, ['local', 'target']);
+    assert.equal(await field('as_instance').inputValue(), 'copy-a');
+    assert.equal(await field('bind').inputValue(), '9041');
+    assert(await by('dialog [name=mode][value=copy]').isChecked());
+    assert(!submitted.length && !reviews.length);
+    await send('migration-review');
+    await field('confirm_data').check();
+    await field('confirm_pause').check();
+    await send('migration-start');
+    assert(await field('confirm_parallel').evaluate((e) => e.validity.valueMissing));
+    assert.equal(submitted.length, 0);
+    await shot('migration-copy-review');
+    await act('migration-edit').click();
+    assert.equal(await field('as_instance').inputValue(), 'copy-a');
+    await by('dialog [name=mode][value=move]').check();
+    await page.setViewportSize({ width: 375, height: 815 });
+    await assertNoOverflow(page);
+    await shot('migration-mobile');
+    await send('migration-review');
+    await by('[data-form=migration-start]').waitFor();
+    assert.equal(await field('confirm_parallel').count(), 0);
+    assert.equal(await by('dialog [name=confirm_data]').isChecked(), false);
+    assert.equal(submitted.length, 0);
+    await assertNoOverflow(page);
+    assert(await by('dialog').evaluate((e) => e.scrollWidth <= e.clientWidth + 1));
+    assert.equal(await by('dialog').evaluate((el) => el.scrollTop), 0);
+    await shot('migration-review-mobile');
+    await page.setViewportSize({ width: 320, height: 730 });
+    await assertNoOverflow(page);
+    const binding = by('dialog dd').filter({ hasText: '127.0.0.1:9041' });
+    assert(
+      await binding.evaluate(
+        (el) => el.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight)),
+      ),
+      'Local address should fit on a single line on a small phone',
+    );
+    assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await field('confirm_data').focus();
+    await page.keyboard.press('Space');
+    await field('confirm_pause').check();
+    await send('migration-start');
+    await by('#placement-state progress').waitFor();
+    assert.equal(submitted.length, 1);
+    assert.deepEqual(reviews.at(-1), {
+      source: 'local',
+      node: 'target',
+      bind: 9041,
+      as_instance: 'copy-a',
+      mode: 'move',
+      instance: id,
+    });
+    assert.deepEqual(submitted[0], {
+      source: 'local',
+      node: 'target',
+      id: job.id,
+      confirm_pause: true,
+      confirm_data: true,
+      confirm_stop: true,
+      confirm_parallel: false,
+    });
+    await by('.migration-list')
+      .getByText(/Вебхуки/)
+      .waitFor();
+    const text = await by('#placement-state').innerText();
+    assert.match(text, /notes.example.test/);
+    assert.match(text, /APP_KEY/);
+    assert.match(text, /Данные сохранены/i);
+    assert.match(text, /127\.0\.0\.1:9041/);
+    assert.equal(await act('stop-source').count(), 0);
+    await assertNoOverflow(page);
+    await shot('migration-checklist-mobile');
+    await page.setViewportSize(wide);
+    await act('migration-instance', 'local').click();
+    await act('transfer', id).waitFor();
+    assert.equal(submitted.length, 1);
+    await nav('overview');
+  } finally {
+    await page.unroute(routes);
+    await page.setViewportSize(wide);
+    await saveCoverage(true);
+    await page.reload();
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+  }
+  console.log(
+    'ok  migration source and target selection, explicit parallel consent, progress and mobile switch checklist',
+  );
+};

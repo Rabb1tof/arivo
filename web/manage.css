@@ -725,6 +725,65 @@ input[aria-invalid='true'] {
 #project-source {
   gap: 15px;
 }
+.personal-file {
+  max-height: 16rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+#code-profile:empty,
+#code-choices + .actions:empty {
+  display: none;
+}
+#code-choices [aria-pressed='true'] {
+  border-color: var(--cta);
+}
+.launch-profile {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: 12px;
+  border-radius: 12px;
+}
+.launch-profile label span,
+.launch-profile small {
+  overflow-wrap: anywhere;
+}
+.launch-profile p {
+  margin: 0;
+}
+.launch-profile .seg {
+  flex-wrap: wrap;
+}
+.deploy-tools {
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.deploy-tools summary {
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.deploy-tools[open] summary {
+  margin-bottom: 12px;
+}
+.deploy-tools summary.gold {
+  color: var(--gold);
+}
+.deploy-tools small {
+  display: block;
+}
+.deploy-tools .list-row {
+  flex-wrap: wrap;
+  padding-block: 8px;
+  gap: 8px;
+}
+.deploy-tools .list-row .grow {
+  flex: 1 1 11rem;
+}
+#instance-tools {
+  margin-top: 12px;
+}
 #command-hint {
   display: grid;
   gap: 4px;

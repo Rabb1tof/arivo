@@ -44,6 +44,9 @@ use rpc::{
 
 const HUB_NAME: &str = "arivo-hub.internal";
 const TIMEOUT: u64 = 35;
+#[path = "migration_link.rs"]
+mod migration_link;
+pub(crate) use migration_link::Tunnel;
 const LIMIT: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 struct IdentityFiles {
@@ -171,7 +174,13 @@ impl Link {
             "package-list" | "package-install-plan" | "package-upgrade-plan" | "template-plan" => {
                 220
             }
-            "backup-create" | "backup-verify" | "package-upgrade" | "package-install" => 7500,
+            "transfer-data" => match crate::util::field(data, "op") {
+                "pull" | "block" | "pulse" => 45,
+                _ => 7500,
+            },
+            "dependency-plan" => 900,
+            "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
+            | "package-install" => 7500,
             _ if Node::read_only(op) => 25,
             _ => 900,
         };
@@ -318,16 +327,99 @@ impl Fleet {
     }
 
     pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
-        ensure!(op != "transfer-source", "Недоступная операция");
+        ensure!(
+            !matches!(op, "transfer-source" | "transfer-data"),
+            "Недоступная операция"
+        );
         let d = self.device(id).await?;
         ensure!(
             Self::allowed(op, d.control, d.updates),
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if matches!(op, "personal-preview" | "code-profiles")
+            || data.get("delivery").is_some() && matches!(op, "deploy" | "preview")
+            || (op == "package-requirements" && data.get("runtime").is_some())
+            || (matches!(op, "package-install-plan" | "package-install")
+                && matches!(
+                    data["component"].as_str(),
+                    Some(
+                        "python3"
+                            | "python3-venv"
+                            | "python3-pip"
+                            | "nodejs"
+                            | "npm"
+                            | "dotnet-sdk-8.0"
+                            | "dotnet-sdk-10.0"
+                    )
+                ))
+        {
+            ensure!(
+                Self::at_least(&link.version, (0, 15, 0)),
+                "Обновите агент до 0.15.0 для личных шаблонов и профилей запуска"
+            );
+        }
+        if op.starts_with("linux-account") {
+            ensure!(
+                Self::at_least(&link.version, (0, 12, 1)),
+                "Обновите агент до 0.12.1 для управления пользователями и группами Linux"
+            );
+        }
+        if op.starts_with("ssh-") || op == "monitor-infrastructure" {
+            ensure!(
+                Self::at_least(&link.version, (0, 12, 0)),
+                "Обновите агент до 0.12.0 для карты сервисов и временного доступа по SSH"
+            );
+        }
+        if matches!(op, "package-install-plan" | "package-install")
+            && matches!(
+                data["component"].as_str(),
+                Some(
+                    "smartmontools"
+                        | "openssh-client"
+                        | "openssh-clients"
+                        | "docker-buildx"
+                        | "docker-compose"
+                )
+            )
+        {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 1)),
+                "Для этого компонента обновите агент до 0.11.1"
+            );
+        }
+        if matches!(
+            op,
+            "package-requirements" | "dependency-plan" | "dependency-apply"
+        ) {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 1)),
+                "Обновите агент до 0.11.1 для проверки компонентов и обновления зависимостей"
+            );
+        }
+        if matches!(op, "dependency-branch-plan" | "dependency-branch") {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 2)),
+                "Обновите агент до 0.11.2 для подготовки изменений в Git"
+            );
+        }
+        // Old agents accept optional fields they cannot enforce. Never report
+        // a verified connection or a private-only result from such an agent.
+        if op == "source-access" && Self::needs_git_verification(data) {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 0)),
+                "Обновите агент до 0.11.0 для проверки аккаунта и ключей Git"
+            );
+        }
+        if op == "access-log-save" && data["settings"]["user_agent"] == true {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 0)),
+                "Обновите агент до 0.11.0 для распознавания User-Agent"
+            );
+        }
         if op == "system-update" && !crate::update::Track::parse(data)?.initial() {
             ensure!(
-                Self::supports_tracks(&link.version),
+                Self::at_least(&link.version, (0, 11, 0)),
                 "Выбор канала требует агента 0.11.0 или новее"
             );
         }
@@ -394,14 +486,29 @@ impl Fleet {
         }
         link.request(op, &payload).await
     }
-    pub(crate) fn supports_tracks(version: &str) -> bool {
-        semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 11))
+    fn needs_git_verification(data: &Value) -> bool {
+        match data["action"].as_str() {
+            Some("save") => data["verify_account"] == true || data["defer_host"] == true,
+            Some("confirm-host") => true,
+            Some("repositories") => {
+                data["private"] == true || data["page"].as_u64().unwrap_or(1) > 1
+            }
+            _ => false,
+        }
+    }
+    // Prereleases of a feature version already implement its wire format.
+    pub(crate) fn at_least(version: &str, required: (u64, u64, u64)) -> bool {
+        semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor, v.patch) >= required)
     }
     fn supports_storage(version: &str) -> bool {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
-        if op.starts_with("package-") {
+        if op.starts_with("package-")
+            || op.starts_with("ssh-")
+            || op.starts_with("linux-account")
+            || matches!(op, "dependency-plan" | "personal-preview")
+        {
             return control;
         }
         if op == "system-update" {
@@ -456,7 +563,7 @@ impl Fleet {
     }
     pub async fn nodes(&self, node: &Node) -> Result<Value> {
         let mut list = vec![
-            json!({"id":"local","local":true,"online":true,"control":true,"updates":true,
+            json!({"id":"local","local":true,"online":true,"control":true,"updates":true,"workflows":true,
             "version":env!("CARGO_PKG_VERSION"),"snapshot":node.metrics.latest.borrow().as_ref()}),
         ];
         let devices = self.db.list::<Device>("device:").await?;
@@ -900,6 +1007,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     let mut live: Option<crate::metrics::Feed> = None;
     let mut expires = 0;
     let mut next = tokio::time::Instant::now();
+    let tunnel = Tunnel::default();
     let mut tasks = ReaderTasks(HashMap::new());
     let readers = &mut tasks.0;
     let permits = Arc::new(tokio::sync::Semaphore::new(8));
@@ -963,14 +1071,16 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                 let Ok(permit)=permits.clone().try_acquire_owned()else{
                     tx.send(Frame{id,kind:"error".into(),payload:"Узел занят".as_bytes().to_vec(),..Default::default()}).await?;continue
                 };
-                let node=node.clone();let tx=tx.clone();
+                let node=node.clone();let tx=tx.clone();let tunnel=tunnel.clone();
                 tokio::spawn(async move{
                     let _permit=permit;
                     let result=match serde_json::from_slice::<Value>(&f.payload){
                         Ok(mut data)=>{
                             let trace=data.as_object_mut().and_then(|o|o.remove("_arivo_request"))
                               .and_then(|s|serde_json::from_value::<crate::trace::Trace>(s).ok()).unwrap_or_default();
-                            if f.kind=="transfer-source" {
+                            if f.kind=="transfer-data"{
+                                trace.scope(tunnel.dispatch(&node,data)).await
+                            }else if f.kind=="transfer-source" {
                                 // This frame is checked against the agent's own control grant above.
                                 match node.deployment(crate::util::field(&data,"id")).await {
                                     Ok(item)=>serde_json::to_value(item).map_err(Into::into),

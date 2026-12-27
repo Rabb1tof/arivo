@@ -72,6 +72,28 @@ pub struct Recipe {
     pub(crate) fields: BTreeMap<String, String>,
 }
 
+/// Reuse the catalog metadata format without creating a signed entry or
+/// granting privileges. Exact deployment limits remain in the draft.
+pub(crate) fn personal(name: &str, cfg: &Config, secrets: Vec<String>, domain: bool) -> Recipe {
+    Recipe {
+        name: name.into(),
+        category: "Мои".into(),
+        about: "Независимая установка из настроек проекта".into(),
+        docs: "https://github.com/Rabb1tof/arivo".into(),
+        version: "1".into(),
+        cpu: cfg.cpu.ceil() as u16,
+        memory: cfg.memory,
+        disk: 0,
+        port: cfg.port,
+        notice: "Задайте новые значения переменных и подключения на выбранном сервере".into(),
+        domain,
+        amd64: false,
+        ports: vec![],
+        secrets,
+        fields: BTreeMap::new(),
+    }
+}
+
 pub fn source(id: &str) -> Result<&'static [u8]> {
     RECIPES
         .iter()

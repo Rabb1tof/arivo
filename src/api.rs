@@ -489,6 +489,7 @@ async fn auth_handler(
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
             info["access_version"] = json!(6);
+            info["server_tools"] = json!(true);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});
                 if let Some(id) = g.member {
@@ -710,8 +711,8 @@ async fn call(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
-    if let Some(id) = g.member {
-        let Ok(member) = s.auth.member(id).await else {
+    if g.member.is_some() {
+        let Ok(member) = s.auth.current_member(&g).await else {
             return unauthorized();
         };
         if member.role != "owner" {
@@ -719,6 +720,12 @@ async fn call(
         }
     }
     // Only the hub may dispatch an already validated managed destination.
+    if action == "transfer-data" {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Используйте план размещения через панель",
+        );
+    }
     if action.starts_with("monitor-") || action == "app-update-check" {
         return (
             StatusCode::FORBIDDEN,
@@ -733,7 +740,7 @@ async fn call(
     } else if h.get("x-arivo-task").is_some_and(|v| v == "1")
         && matches!(
             action.as_str(),
-            "deploy" | "bind-domains" | "lifecycle" | "remove-instance"
+            "deploy" | "dependency-apply" | "bind-domains" | "lifecycle" | "remove-instance"
         )
     {
         s.node.write_operation(&action, data, true).await
@@ -785,13 +792,16 @@ async fn panel(
     ) {
         return control::manage(&s, &g, &action, data).await;
     }
-    if let Some(id) = g.member {
-        let Ok(member) = s.auth.member(id).await else {
+    if g.member.is_some() {
+        let Ok(member) = s.auth.current_member(&g).await else {
             return unauthorized();
         };
         if member.role != "owner" {
             return control::member_call(&s, member, "panel", "local", &action, data).await;
         }
+    }
+    if maintenance::automation::handles(&action) {
+        return json_result(maintenance::automation::owner(&s, &g, &action, data).await);
     }
     json_result(panel_call(&s, Some(&g), &action, data).await)
 }
@@ -805,6 +815,12 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         | "app-update-start" | "app-update-resume" | "app-update-stop" | "probe-list"
         | "probe-options" | "probe-save" | "probe-run" | "probe-delete" | "probe-pause"
         | "diagnose" => maintenance::call(s, action, data).await,
+        "personal-save" | "personal-delete" | "personal-template" | "personal-templates" => {
+            crate::personal::panel(&s.node, &s.fleet, action, &data).await
+        }
+        "infrastructure" | "infrastructure-link" => {
+            crate::topology::call(&s.node, &s.fleet, action, &data, None).await
+        }
         "access" => Ok(s.access.describe(&s.node)),
         "access-check" => {
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;
@@ -826,7 +842,8 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         }
         "channels" | "channel-set" | "rules-set" | "test-channel" | "deliveries"
         | "retry-delivery" => s.notify.call(&s.node, action, data).await,
-        "placement-review" | "placement-start" | "placement-stop" | "placements" => {
+        "placement-review" | "placement-start" | "placement-stop" | "placements"
+        | "migration-review" | "migration-start" | "migration-status" => {
             s.placements.call(&s.node, &s.fleet, action, data).await
         }
         "rollback-panel" => {

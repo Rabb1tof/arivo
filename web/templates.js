@@ -23,6 +23,7 @@ import { call, mutate, state, go, refresh } from './client.js';
 import { serverProxy } from './proxy.js';
 import { templateIcons } from './template-icons.js';
 import { dnsForm } from './network-templates.js';
+import { savedTemplates } from './personal.js';
 import { containerPorts, readPorts } from './container-ports.js';
 
 const symbols = {
@@ -75,6 +76,7 @@ const detail = (t) =>
   ].join(' · ');
 const aliases = { telemt: 'тг телеграм tg mtproto', amneziawg: 'амнезия', outline: 'аутлайн' };
 export async function templates(signal) {
+  if (state.id === 'mine') return savedTemplates(signal);
   const [all, gateway, status] = await Promise.all([
     call('templates', {}, signal),
     serverProxy(signal),
@@ -113,6 +115,7 @@ export async function templates(signal) {
         <span role="status" id="recipe-count"></span>
         <div class="actions">
           ${status ? button('catalog-show', status.available ? 'Доступен новый каталог' : 'Статус каталога', { symbol: 'list' }) : ''}
+          ${state.accessVersion >= 6 ? button('personal-templates', 'Мои', { symbol: 'projects', title: 'Мои шаблоны' }) : ''}
           ${button('go', 'Свой проект', { id: 'deploy', symbol: 'plus' })}
         </div>
       </div>

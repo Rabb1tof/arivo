@@ -18,6 +18,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "migration.rs"]
+mod migration;
+
 #[derive(Default, Clone)]
 pub struct Placements(Arc<Mutex<VecDeque<Plan>>>);
 
@@ -74,6 +77,10 @@ struct Plan {
     revision: String,
     #[serde(skip)]
     fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration: Option<migration::Details>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    parallel_required: bool,
 }
 
 pub(crate) fn identity(item: &Deployment) -> Result<String> {
@@ -109,7 +116,7 @@ async fn config_for(
     source: Option<&str>,
     id: Option<&str>,
     draft: Option<Config>,
-) -> Result<(Config, String, String)> {
+) -> Result<(Config, String, String, bool)> {
     if let Some(server) = source {
         ensure!(
             draft.is_none(),
@@ -130,7 +137,7 @@ async fn config_for(
             "Для DNS укажите интерфейс и клиентов отдельно на целевом сервере"
         );
         ensure!(cfg.id() == instance, "Исходный инстанс изменился");
-        Ok((cfg, mark, item.runtime.revision))
+        Ok((cfg, mark, item.runtime.revision, item.runtime.running))
     } else {
         let mut cfg = draft.context("Проверьте параметры проекта")?;
         cfg.automatic = false;
@@ -140,7 +147,7 @@ async fn config_for(
             "Для DNS укажите интерфейс и клиентов отдельно на целевом сервере"
         );
         let mark = digest(serde_json::to_vec(&cfg)?);
-        Ok((cfg, mark, String::new()))
+        Ok((cfg, mark, String::new(), false))
     }
 }
 
@@ -217,7 +224,7 @@ impl Placements {
                 release: String::new(),
             });
         }
-        let (config, fingerprint, mut revision) = config_for(
+        let (config, fingerprint, mut revision, running) = config_for(
             node,
             fleet,
             input.source.as_deref(),
@@ -309,8 +316,17 @@ impl Placements {
             health: config.health,
             revision,
             fingerprint,
+            migration: None,
+            parallel_required: running && config.port == 0,
         };
-        let mut state = self.0.lock().unwrap();
+        self.remember(plan)
+    }
+
+    fn remember(&self, plan: Plan) -> Result<Value> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Планы размещений недоступны"))?;
         state.retain(|p| p.state != "review" || p.created + 600 > now());
         if state.len() >= 64 {
             let i = state
@@ -355,7 +371,7 @@ impl Placements {
         if let Some(src) = &plan.source {
             server_name(&nodes, src)?;
         }
-        let (cfg, signature, _) = config_for(
+        let (cfg, signature, _, _) = config_for(
             node,
             fleet,
             plan.source.as_deref(),
@@ -506,19 +522,34 @@ impl Placements {
                 )
                 .await;
         }
-        if op == "placements" && data.get("id").is_none() {
-            let list = self.0.lock().unwrap();
-            return Ok(serde_json::to_value(
-                list.iter()
-                    .filter(|p| p.state != "review")
-                    .take(20)
-                    .collect::<Vec<_>>(),
-            )?);
+        if op == "migration-review" {
+            return self.migration_review(node, fleet, data).await;
         }
-        let plan = self.get(text(&data, "id")?)?;
+        if op == "placements" && data.get("id").is_none() {
+            return self.history(node).await;
+        }
+        let id = text(&data, "id")?;
+        if matches!(op, "placements" | "migration-status") {
+            let result = self.status(node, id).await?;
+            if op == "migration-status" {
+                migration::match_servers(&result, &data)?;
+            }
+            return Ok(result);
+        }
+        let plan = self.get(id)?;
+        if op == "migration-start" {
+            return self.migration_start(node, fleet, plan, data).await;
+        }
+        ensure!(
+            plan.migration.is_none(),
+            "Подтвердите перенос данных через его собственный план"
+        );
         match op {
-            "placements" => Ok(serde_json::to_value(plan)?),
             "placement-start" => {
+                ensure!(
+                    !plan.parallel_required || data["confirm_parallel"] == true,
+                    "Подтвердите второй запуск фонового процесса"
+                );
                 let draft = serde_json::from_value(data["config"].clone())
                     .context("Проверьте настройки проекта")?;
                 self.start(node, fleet, plan, draft).await

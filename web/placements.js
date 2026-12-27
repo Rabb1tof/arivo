@@ -24,6 +24,7 @@ import { state, panel, call, go, refresh } from './client.js';
 import { nodeName, unavailable } from './targets.js';
 import { observePlacement } from './deployments.js';
 import { bindingLabel } from './container-ports.js';
+import { withData, migrationForm, migrationResult, rememberConfiguration } from './migration.js';
 
 const label = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const block = (n) =>
@@ -135,14 +136,22 @@ export async function reviewPlacement(input, f) {
       ['Проверка', result.health || 'Состояние процессов'],
     ])}
   </div>`;
+  const consent = result.parallel_required
+    ? html`<label class="migration-consent"
+        ><input type="checkbox" name="confirm_parallel" required /><span
+          >Разрешаю параллельный запуск фонового процесса. Внешние задачи могут обработаться
+          дважды.</span
+        ></label
+      >`
+    : '';
   dialog(
     'Подтвердите размещение',
-    form('start-placement', data, 'Запустить · ' + targets.length, result.id),
+    form('start-placement', html`${data}${consent}`, 'Запустить · ' + targets.length, result.id),
   );
   if (input.config)
     drafts.set($('#modal [data-form=start-placement]'), { config: input.config, sourceForm: f });
 }
-onForm('start-placement', async (_, f, id) => {
+onForm('start-placement', async (values, f, id) => {
   const submit = f.querySelector('button[type=submit]');
   const original = submit.textContent;
   submit.disabled = true;
@@ -153,7 +162,11 @@ onForm('start-placement', async (_, f, id) => {
   if (draft) draft.sourceForm.submittedAccess = true;
   let plan;
   try {
-    plan = await panel('placement-start', { id, config: draft?.config });
+    plan = await panel('placement-start', {
+      id,
+      config: draft?.config,
+      ...(values.confirm_parallel ? { confirm_parallel: true } : {}),
+    });
   } finally {
     submit.disabled = false;
     submit.textContent = original;
@@ -174,30 +187,48 @@ on('transfer', async (id, el) => {
   const from = nodes.find((n) => n.id === source);
   if (block(from)) throw Error(block(from));
   const candidates = nodes.filter((n) => n.id !== source);
-  dialog(
-    'Перенос и копии',
-    form(
-      'transfer',
-      html`
-        <div class="row">
-          <h3 class="break">${id} · ${label(source)}</h3>
-          ${help('Выберите один сервер для переноса или несколько для копий. Настройки запуска, адреса и переменные будут переданы выбранным серверам.', 'Как выбрать серверы')}
-        </div>
-        ${multiple(candidates)}
-        ${!app.repo && app.method !== 'docker' ? html`<div class="row"><small class="break">Исходный файл · ${app.source}</small>${help('Заранее поместите исходный файл в /srv/arivo/sources на каждом сервере.', 'Куда поместить исходный файл')}</div>` : ''}
-        <div class="placement-warning">
-          Содержимое томов, базы данных и локальные файлы не копируются. Проверьте подключения к БД
-          и исключите двойную запись. Исходный инстанс продолжит работу.
-        </div>
-        <label class="row"
-          ><input type="checkbox" name="data_ready" required />Данные готовы или не требуются.
-          Разрешаю передать переменные.</label
-        >
-      `,
-      'Проверить серверы',
-      id,
-    ),
-  );
+  const context = {
+    app,
+    source,
+    candidates,
+    configuration: () => {
+      dialog(
+        'Перенос и копии',
+        form(
+          'transfer',
+          html`
+            <div class="spread wrap">
+              <h3 class="break">${id} · ${label(source)}</h3>
+              ${withData(app) ? button('migration-data', 'С данными') : ''}
+            </div>
+            <p>
+              Настройки запуска и переменные передаются выбранным серверам. При выборе одного
+              сервера исходник можно будет остановить отдельно.
+            </p>
+            ${multiple(candidates)}
+            ${!app.repo && app.method !== 'docker' && !app.inline_compose && !app.template ? html`<small class="break">Заранее поместите файл ${app.source} в /srv/arivo/sources на каждом сервере.</small>` : ''}
+            <div class="placement-warning">
+              Тома, базы данных и локальные файлы не копируются. Проверьте подключения к базе и
+              исключите двойную запись. Исходный инстанс продолжит работу.
+              ${app.method !== 'compose' ? 'Автоматический перенос данных доступен для Compose с именованными томами.' : ''}
+            </div>
+            <label class="migration-consent"
+              ><input type="checkbox" name="data_ready" required />
+              <span
+                >Данные готовы или не требуются. Разрешаю передать переменные и запустить ещё один
+                экземпляр.</span
+              ></label
+            >
+          `,
+          'Проверить серверы',
+          id,
+        ),
+      );
+      rememberConfiguration(context);
+    },
+  };
+  if (withData(app)) migrationForm(context);
+  else context.configuration();
 });
 onForm('transfer', async (data, f, id) => {
   const targets = new FormData(f).getAll('additional');
@@ -220,6 +251,7 @@ const phases = {
   done: 'Готово',
   partial: 'Частичный успех',
   failed: 'Ошибка запуска',
+  unknown: 'Проверьте оба сервера',
   stopping: 'Останавливаем исходный инстанс',
   stopped: 'Перенос завершён',
 };
@@ -227,6 +259,7 @@ const active = (plan) => ['running', 'stopping'].includes(plan.state);
 const titles = { deploy: 'Групповой деплой', move: 'Перенос', copy: 'Копирование' };
 
 function resultCard(plan) {
+  if (plan.migration) return migrationResult(plan);
   return card(
     plan.instance,
     html`<div class="col">
@@ -304,7 +337,7 @@ export async function placements(signal) {
     try {
       const plan = await panel('placements', { id }, signal);
       if (signal.aborted) return;
-      observePlacement(plan);
+      if (!plan.migration) observePlacement(plan);
       paint('#placement-state', render(plan));
       if (!active(plan)) return;
     } catch (error) {
@@ -332,8 +365,8 @@ export async function placements(signal) {
                       <div>
                         <b class="break">${plan.instance}</b>
                         <div class="soft">
-                          ${titles[plan.mode]} · ${stamp(plan.created)} · Серверов
-                          ${plan.targets.length}
+                          ${titles[plan.mode]}${plan.migration ? ' с данными' : ''} ·
+                          ${stamp(plan.created)} · Серверов ${plan.targets.length}
                         </div>
                       </div>
                       <div class="actions">

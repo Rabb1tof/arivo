@@ -36,6 +36,92 @@ class Insights(unittest.TestCase):
         return self.owner.send("panel/api-keys",dict(action="create",name="reader-"+uuid.uuid4().hex[:8],
             policy=policy(zones=zones,targets=[target],full_spec=True)))["token"]
 
+    def test_personal_templates_and_code_profiles(self):
+        reader=self.token(["applications","personal"])
+        denied=self.token(["applications"])
+        unrelated=self.token(["servers"])
+        limited=self.token(["applications","personal"],True)
+        writer=self.owner.send("panel/api-keys",dict(action="create",name="my-templates",policy=policy(
+            zones=["applications","personal"],rights=["read","change","delete"],mode="allow")))["token"]
+        def api(key,op,body,status=200):
+            return machine(self.owner,key,"control/"+op,body,status)
+        def rpc(key,name,body,error=False):
+            packet=dict(jsonrpc="2.0",id=19,method="tools/call",params=dict(name=name,arguments=body))
+            result=machine(self.owner,key,"mcp",packet)["result"]
+            self.assertEqual(result["isError"],error,result)
+            if not error:
+                return json.loads(result["content"][0]["text"])
+        template=dict(id=self.app,release=self.release)
+        scope=dict(node="local")
+        for key in [denied,limited,unrelated]:
+            api(key,"nodes/local/personal-preview",template,403)
+            api(key,"panel/personal-templates",scope,403)
+            rpc(key,"node_personal_preview",scope|template,True)
+            rpc(key,"panel_personal_templates",scope,True)
+        profiles=api(reader,"nodes/local/code-profiles",{})
+        self.assertIn("python-bot",[r["id"] for r in profiles["profiles"]])
+        self.assertEqual(profiles,rpc(reader,"node_code_profiles",scope))
+        api(unrelated,"nodes/local/code-profiles",{},403)
+        rpc(unrelated,"node_code_profiles",scope,True)
+        preview=api(reader,"nodes/local/personal-preview",template)
+        self.assertEqual(preview,rpc(reader,"node_personal_preview",scope|template))
+        self.assertNotIn("never-public",json.dumps(preview))
+        self.assertEqual(preview["recipe"]["config"]["env"],{})
+        self.assertIn("TOKEN",preview["recipe"]["fields"])
+        self.assertEqual(api(reader,"panel/personal-templates",scope)["items"],[])
+        create=dict(**scope,**template,plan=preview["plan"],name="Web app",confirm=True)
+        for override in [dict(confirm=False),dict(plan="stale"),dict(release="stale"),dict(config=dict(start="wrong"))]:
+            self.owner.send("panel/personal-save",create|override,400)
+        request=operation(**create)
+        api(reader,"panel/personal-save",request,403)
+        rpc(reader,"panel_personal_save",request,True)
+        proposal=rpc(writer,"panel_personal_save",request)
+        self.assertEqual(proposal["state"],"pending")
+        self.assertEqual(api(reader,"panel/personal-templates",scope)["items"],[])
+        self.owner.send("panel/decision",dict(id=request["request_id"],approve=True))
+        items=rpc(reader,"panel_personal_templates",scope)["items"]
+        self.assertEqual(len(items),1)
+        item=items[0]
+        self.assertEqual(item["name"],"Web app")
+        self.assertEqual(item["secrets"],["TOKEN"])
+        self.assertEqual(item["fields"],{})
+        self.assertEqual(item["category"],"Мои")
+        self.assertEqual(self.owner.send("panel/personal-save",create)["id"],item["id"])
+        target=dict(**scope,id=item["id"])
+        saved=api(reader,"panel/personal-template",target)
+        self.assertEqual(saved,rpc(reader,"panel_personal_template",target))
+        self.assertEqual(saved["recipe"],preview["recipe"])
+        self.assertNotIn("never-public",json.dumps(saved))
+        catalog=self.owner.node("templates")
+        self.assertTrue(catalog)
+        self.assertFalse(any(row["id"]==item["id"] for row in catalog))
+        # A corrupt saved row must not become deployable or return its values.
+        with sqlite3.connect(self.db) as con:
+            storage_key="personal:"+item["id"]
+            original=con.execute("SELECT v FROM kv WHERE k=?",(storage_key,)).fetchone()[0]
+            self.assertNotIn("never-public",original)
+            changed=json.loads(original)
+            changed["recipe"]["config"]["env"]={"TOKEN":"not-to-be-returned"}
+            con.execute("UPDATE kv SET v=? WHERE k=?",(json.dumps(changed),storage_key))
+        self.assertNotIn("not-to-be-returned",json.dumps(api(reader,"panel/personal-template",target,400)))
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE kv SET v=? WHERE k=?",(original,storage_key))
+        self.assertEqual(self.owner.node("dependencies",dict(id=self.app))["release"],self.release)
+        self.set_active("f"*32,"5"*40)
+        self.owner.send("panel/personal-save",create,400)
+        self.assertEqual(api(reader,"panel/personal-template",target),saved)
+        delete=operation(**target,confirm=True,plan=saved["plan"])
+        self.owner.send("panel/personal-delete",delete|dict(plan="stale"),400)
+        rpc(denied,"panel_personal_delete",delete,True)
+        api(denied,"panel/personal-delete",delete,403)
+        self.assertEqual(api(writer,"panel/personal-delete",delete,202)["state"],"pending")
+        self.owner.send("panel/decision",dict(id=delete["request_id"],approve=True))
+        self.assertEqual(self.owner.send("panel/personal-templates")["items"],[])
+        cfg=dict(project="new",instance="prod",method="systemd",repo="https://git.example.test/team/bot",
+                 branch="main",start="exec python3 bot.py")
+        for mode,properties in [("webhook",{}),("worker",{"port":8080}),("polling",{"port":8080,"domains":["app.example.test"]})]:
+            self.owner.node("preview",operation(config=cfg|properties,delivery=mode),400)
+
     def test_storage_and_systemd_scopes_do_not_expand_through_jobs_or_mcp(self):
         reader=self.token(["disks"])
         limited=self.token(["disks","systemd"],True)
@@ -65,6 +151,52 @@ class Insights(unittest.TestCase):
         for op in ["job-pause","job-run"]:
             machine(self.owner,scheduler,"control/panel/"+op,dict(id=saved["id"],request_id=str(uuid.uuid4())),403)
         self.owner.send("panel/job-delete",{"id":saved["id"]})
+
+    def test_map_scope_hides_unrelated_vertices_links_and_impact_for_http_and_mcp(self):
+        other = "private:prod"
+        config = dict(project="private", instance="prod", method="docker", source="postgres:17",
+                      env={"DATABASE_URL": "not-a-public-value"})
+        runtime = dict(release="b"*32, revision="", targets=["docker:other-db"], running=True, changed=self.now)
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT INTO kv VALUES(?,?)", ("instance:"+other, json.dumps(dict(config=config,runtime=runtime))))
+        path, target = "control/panel/infrastructure", {"node":"local"}
+        self.owner.node("monitor-infrastructure", {}, 403)
+        tree = self.owner.send("panel/infrastructure", target)
+        self.assertNotIn("not-a-public-value",json.dumps(tree))
+        self.assertNotIn("never-public", json.dumps(tree))
+        by_owner = {r["owner"]:k for k,r in tree["objects"].items() if r["kind"]=="instance"}
+        link = {"node":"local", "other_node":"local", "action":"add",
+                "from":by_owner[other],"to":by_owner[self.app]}
+        reader = self.token(["infrastructure"],True)
+        denied = self.token(["applications"])
+        writer = self.owner.send("panel/api-keys",dict(action="create", name="map-author",
+            policy=policy(zones=["infrastructure"],rights=["read","change"],mode="allow")))["token"]
+        for key in [reader,denied]:
+            machine(self.owner,key,path+"-link",operation(**link),403)
+        machine(self.owner,denied,path,target,403)
+        proposal=machine(self.owner,writer,path+"-link",operation(**link),202)
+        self.assertEqual(proposal["state"],"pending")
+        self.assertIn(other,proposal["summary"]["Потребитель"])
+        inspect=target|dict(target_type="instance",target=self.app,impact=True)
+        self.assertFalse(machine(self.owner,writer,path,inspect)["affected"])
+        self.owner.send("panel/decision",dict(id=proposal["operation_id"],approve=True))
+        self.assertEqual(machine(self.owner,writer,path,inspect)["affected"][0]["label"],other)
+        self.assertFalse(machine(self.owner,reader,path,inspect)["affected"])
+        selected=machine(self.owner,reader,path,target|dict(all=True,target=other,target_type="instance"))
+        self.assertIsNone(selected["selected"])
+        self.assertTrue(all(r["owner"]==self.app for r in selected["objects"].values()))
+        self.assertNotIn(by_owner[other],json.dumps(selected))
+        for key,allowed in [(reader,True),(denied,False)]:
+            rpc=dict(jsonrpc="2.0",id=4,method="tools/call",params=dict(name="panel_infrastructure",arguments=target))
+            result=machine(self.owner,key,"mcp",rpc)["result"]
+            self.assertEqual(result["isError"],not allowed)
+            self.assertNotIn(other,json.dumps(result))
+        self.owner.send("panel/infrastructure-link",link|dict(action="remove"))
+        self.assertFalse(machine(self.owner,writer,path,inspect)["affected"])
+        paths=machine(self.owner,reader,"openapi.json")["paths"]
+        for op in ["ssh-users","ssh-access","ssh-plan","ssh-apply"]:
+            self.assertIn("/nodes/{node}/"+op,paths)
+            machine(self.owner,reader,"control/nodes/local/"+op,{},403)
 
     def test_stopped_instance_is_not_an_outage_and_missing_data_is_scoped_to_its_release(self):
         node = self.owner.node
@@ -105,6 +237,42 @@ class Insights(unittest.TestCase):
         self.assertFalse(node("dependencies",dict(id=self.app))["reported"])
         self.assertEqual(node("advisories",dict(query="example-lib"))["total"],0)
         node("dependency-attach",operation(**body),400)
+
+    def test_review_and_apply_need_the_same_instance_and_separate_deploy_authority(self):
+        reader=self.token(["applications","dependencies"],True)
+        apps=self.token(["applications"],True)
+        reports=self.token(["dependencies"],True)
+        installer=self.owner.send("panel/api-keys",dict(action="create",name="dep-updater",
+            policy=policy(zones=["applications","dependencies"],rights=["read","install"],mode="allow",
+                          targets=[dict(node="local",project="store",instance="prod")],full_spec=True)))["token"]
+        check=dict(id=self.app,release=self.release,reference="release/latest")
+        apply=operation(**check,expires=self.now+800,plan="stale",confirm=True)
+        def api(key,op,body,status):
+            return machine(self.owner,key,"control/nodes/local/"+op,body,status)
+        def rpc(key,op,args):
+            body=dict(jsonrpc="2.0",id=17,method="tools/call",
+                      params=dict(name="node_"+op.replace("-","_"),arguments=dict(node="local",**args)))
+            return machine(self.owner,key,"mcp",body)["result"]
+        spec=machine(self.owner,apps,"openapi.json")["paths"]
+        for op,body in [("dependency-plan",check),("dependency-apply",apply)]:
+            self.assertIn("/nodes/{node}/"+op,spec)
+            for key in [apps,reports]:
+                api(key,op,body,403)
+                self.assertTrue(rpc(key,op,body)["isError"])
+            for key in [reader,installer]:
+                api(key,op,body|dict(id="other:prod"),403)
+                self.assertTrue(rpc(key,op,body|dict(id="other:prod"))["isError"])
+        api(reader,"dependency-apply",apply,403)
+        self.assertTrue(rpc(reader,"dependency-apply",apply)["isError"])
+        # A checked target with no executor cannot become an approved operation.
+        api(reader,"dependency-plan",check,400)
+        api(installer,"dependency-apply",apply,400)
+        self.assertTrue(rpc(installer,"dependency-apply",apply)["isError"])
+        self.owner.node("dependency-plan",check|dict(confirm=True),400)
+        self.owner.node("dependency-plan",check|dict(release="old"),400)
+        self.owner.node("dependency-plan",check|dict(config={"start":"changed"}),400)
+        self.owner.node("dependency-apply",operation(**check,plan="stale",confirm=False,expires=self.now+30),400)
+        self.assertEqual(self.owner.node("dependencies",dict(id=self.app))["release"],self.release)
 
     def test_scoped_api_mcp_and_time_correlation(self):
         token=self.token(["logs","diagnostics","dependencies"],True)

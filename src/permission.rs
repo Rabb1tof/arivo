@@ -34,8 +34,26 @@ impl Op {
     }
     pub fn per_server(&self) -> bool {
         self.scope == "node"
+            || self.name.starts_with("personal-")
             || self.name.starts_with("probe-")
-            || self.name == "diagnose"
+            || self.name.starts_with("migration-")
+            || matches!(
+                self.name,
+                "diagnose" | "infrastructure" | "infrastructure-link"
+            )
+            || matches!(
+                self.name,
+                "profile-review"
+                    | "profile-exceptions"
+                    | "profile-apply"
+                    | "trigger-list"
+                    | "trigger-test"
+                    | "trigger-save"
+                    | "trigger-check"
+                    | "trigger-pause"
+                    | "trigger-delete"
+                    | "care-options"
+            )
             || matches!(
                 self.name,
                 "software"
@@ -49,9 +67,22 @@ impl Op {
     pub fn needs_human(&self) -> bool {
         matches!(
             self.name,
-            "ports-apply"
+            "profile-apply"
+                | "profile-exceptions"
+                | "profile-delete"
+                | "trigger-save"
+                | "trigger-check"
+                | "trigger-pause"
+                | "trigger-delete"
+                | "care-start"
+                | "care-resume"
+                | "care-stop"
+                | "ports-apply"
                 | "catalog-apply"
+                | "personal-save"
+                | "personal-delete"
                 | "template-apply"
+                | "dependency-apply"
                 | "backup-save"
                 | "package-refresh"
                 | "package-install"
@@ -62,6 +93,10 @@ impl Op {
                 | "app-update-resume"
                 | "app-update-stop"
                 | "probe-save"
+                | "infrastructure-link"
+                | "ssh-apply"
+                | "linux-account-apply"
+                | "linux-account-delete"
                 | "probe-delete"
                 | "backup-discard"
                 | "access-log-save"
@@ -85,7 +120,9 @@ impl Op {
                 | "invite"
                 | "revoke"
                 | "disable-fleet"
+                | "migration-start"
                 | "placement-stop"
+                | "dependency-branch"
         ) || (self.name.starts_with("access") && self.right != "read")
     }
     pub fn applicable(&self, whole_node: bool) -> bool {
@@ -95,10 +132,13 @@ impl Op {
                 "nodes"
                     | "projects"
                     | "templates"
+                    | "code-profiles"
                     | "installed-recipe"
                     | "dependencies"
                     | "dependency-attach"
                     | "dependency-requests"
+                    | "dependency-plan"
+                    | "dependency-apply"
                     | "template-plan"
                     | "template-apply"
                     | "backup-status"
@@ -114,6 +154,7 @@ impl Op {
                     | "events"
                     | "timeline"
                     | "diagnose"
+                    | "infrastructure"
                     | "deployment-tasks"
                     | "log-export"
                     | "service-log-export"
@@ -123,6 +164,202 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "panel",
+        "profile-list",
+        "profiles",
+        "read",
+        "Профили подготовки серверов",
+    ),
+    Op::new(
+        "panel",
+        "profile-save",
+        "profiles",
+        "change",
+        "Сохранить профиль без секретов",
+    ),
+    Op::new(
+        "panel",
+        "profile-delete",
+        "profiles",
+        "delete",
+        "Удалить профиль и локальные исключения",
+    ),
+    Op::new(
+        "panel",
+        "profile-review",
+        "profiles",
+        "read",
+        "Сравнить профиль с выбранным сервером",
+    ),
+    Op::new(
+        "panel",
+        "profile-exceptions",
+        "profiles",
+        "change",
+        "Изменить локальные исключения профиля",
+    ),
+    Op::new(
+        "panel",
+        "profile-apply",
+        "profiles",
+        "change",
+        "Применить выбранные настройки профиля",
+    ),
+    Op::new(
+        "panel",
+        "trigger-list",
+        "triggers",
+        "read",
+        "Правила по событиям и результаты",
+    ),
+    Op::new(
+        "panel",
+        "trigger-test",
+        "triggers",
+        "read",
+        "Проверить условие без запуска действия",
+    ),
+    Op::new(
+        "panel",
+        "trigger-save",
+        "triggers",
+        "change",
+        "Сохранить правило по событию",
+    ),
+    Op::new(
+        "panel",
+        "trigger-check",
+        "triggers",
+        "change",
+        "Проверить правило с учётом срока и паузы",
+    ),
+    Op::new(
+        "panel",
+        "trigger-pause",
+        "triggers",
+        "change",
+        "Приостановить или возобновить правило",
+    ),
+    Op::new(
+        "panel",
+        "trigger-delete",
+        "triggers",
+        "delete",
+        "Удалить правило по событию",
+    ),
+    Op::new(
+        "panel",
+        "care-options",
+        "maintenance",
+        "read",
+        "Доступные этапы обслуживания сервера",
+    ),
+    Op::new(
+        "panel",
+        "care-plan",
+        "maintenance",
+        "read",
+        "Подготовить план обслуживания без изменений",
+    ),
+    Op::new(
+        "panel",
+        "care-start",
+        "maintenance",
+        "change",
+        "Запустить подтверждённый план обслуживания",
+    ),
+    Op::new(
+        "panel",
+        "care-status",
+        "maintenance",
+        "read",
+        "Проверить состояние плана обслуживания",
+    ),
+    Op::new(
+        "panel",
+        "care-resume",
+        "maintenance",
+        "change",
+        "Продолжить проверенный план с безопасного шага",
+    ),
+    Op::new(
+        "panel",
+        "care-stop",
+        "maintenance",
+        "change",
+        "Остановить план после текущего действия",
+    ),
+    Op::new(
+        "node",
+        "linux-accounts",
+        "linux-accounts",
+        "read",
+        "Пользователи, группы и сеансы Linux",
+    ),
+    Op::new(
+        "node",
+        "linux-account-plan",
+        "linux-accounts",
+        "read",
+        "Проверить изменение локальной записи Linux",
+    ),
+    Op::new(
+        "node",
+        "linux-account-apply",
+        "linux-accounts",
+        "change",
+        "Создать или изменить пользователя, группу или членство в Linux",
+    ),
+    Op::new(
+        "node",
+        "linux-account-delete",
+        "linux-accounts",
+        "delete",
+        "Удалить пользователя или пустую группу Linux без файлов",
+    ),
+    Op::new(
+        "node",
+        "ssh-users",
+        "ssh",
+        "read",
+        "Пользователи Linux и открытые сеансы",
+    ),
+    Op::new(
+        "node",
+        "ssh-access",
+        "ssh",
+        "read",
+        "Отпечатки публичных ключей, сеансы и история SSH",
+    ),
+    Op::new(
+        "node",
+        "ssh-plan",
+        "ssh",
+        "read",
+        "Проверить срок временного SSH-доступа и запасной способ входа",
+    ),
+    Op::new(
+        "node",
+        "ssh-apply",
+        "ssh",
+        "change",
+        "Выдать или отозвать временный доступ SSH",
+    ),
+    Op::new(
+        "panel",
+        "infrastructure",
+        "infrastructure",
+        "read",
+        "Карта доступных сервисов и последствия остановки",
+    ),
+    Op::new(
+        "panel",
+        "infrastructure-link",
+        "infrastructure",
+        "change",
+        "Добавить или убрать ручную связь компонентов",
+    ),
     Op::new(
         "node",
         "disk-overview",
@@ -279,6 +516,34 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "node",
+        "dependency-plan",
+        "dependencies",
+        "read",
+        "Сравнить установленную сборку с готовым коммитом или образом",
+    ),
+    Op::new(
+        "node",
+        "dependency-apply",
+        "dependencies",
+        "install",
+        "Обновить приложение из проверенной сборки с подтверждением владельца",
+    ),
+    Op::new(
+        "node",
+        "dependency-branch-plan",
+        "dependencies",
+        "read",
+        "Проверить исходный коммит и сравнить точные изменения зависимостей Git",
+    ),
+    Op::new(
+        "node",
+        "dependency-branch",
+        "git-write",
+        "change",
+        "Создать ветку обновления зависимостей с отдельным токеном владельца",
+    ),
+    Op::new(
+        "node",
         "dependency-requests",
         "dependencies",
         "change",
@@ -325,6 +590,13 @@ pub static OPS: &[Op] = &[
         "app-updates",
         "change",
         "Приостановить или отменить очередь обновлений",
+    ),
+    Op::new(
+        "node",
+        "package-requirements",
+        "components",
+        "read",
+        "Проверить компоненты сервера для выбранного способа развёртывания",
     ),
     Op::new(
         "node",
@@ -701,6 +973,27 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "panel",
+        "migration-review",
+        "migration",
+        "read",
+        "Проверить перенос инстанса с томами и ключами приложения",
+    ),
+    Op::new(
+        "panel",
+        "migration-start",
+        "migration",
+        "install",
+        "Передать данные и запустить проверенную копию",
+    ),
+    Op::new(
+        "panel",
+        "migration-status",
+        "migration",
+        "read",
+        "Состояние и результат переноса с данными",
+    ),
+    Op::new(
+        "panel",
         "placement-review",
         "applications",
         "install",
@@ -1058,6 +1351,48 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "node",
+        "personal-preview",
+        "personal",
+        "read",
+        "Показать переносимые настройки инстанса без секретов",
+    ),
+    Op::new(
+        "panel",
+        "personal-save",
+        "personal",
+        "change",
+        "Сохранить проверенный личный шаблон",
+    ),
+    Op::new(
+        "panel",
+        "personal-templates",
+        "personal",
+        "read",
+        "Список личных шаблонов",
+    ),
+    Op::new(
+        "panel",
+        "personal-template",
+        "personal",
+        "read",
+        "Открыть настройки для независимой установки",
+    ),
+    Op::new(
+        "panel",
+        "personal-delete",
+        "personal",
+        "delete",
+        "Удалить личный шаблон без изменения инстансов",
+    ),
+    Op::new(
+        "node",
+        "code-profiles",
+        "applications",
+        "read",
+        "Пресеты запуска ботов, обработчиков и сайтов из Git",
+    ),
+    Op::new(
+        "node",
         "deployment-tasks",
         "applications",
         "read",
@@ -1082,7 +1417,7 @@ pub static OPS: &[Op] = &[
         "detect",
         "applications",
         "install",
-        "Определить способ запуска из Git",
+        "Проверить файлы Git и получить настройки запуска без исполнения кода",
     ),
     Op::new(
         "node",
@@ -1315,6 +1650,12 @@ impl Policy {
         {
             return Mode::Deny;
         }
+        if matches!(op.name, "linux-account-apply" | "linux-account-delete")
+            && !lookup("node", "linux-account-plan")
+                .is_some_and(|read| self.mode_for(read, node, "") == Mode::Allow)
+        {
+            return Mode::Deny;
+        }
         let applicable = |r: &&Rule| {
             r.operation == op.id()
                 && r.node == node
@@ -1340,7 +1681,7 @@ impl Policy {
     pub fn visible(&self, nodes: &Value) -> Value {
         Value::Array(nodes.as_array().into_iter().flatten().filter(|entry|self.includes(field(entry,"id"))).map(|entry|{
             let mut item=json!({"id":entry["id"],"name":entry["name"],"online":entry["online"],"local":entry["local"],"version":entry["version"],"control":entry["control"],"updates":entry["updates"]});
-            if self.permits(field(entry,"id"),"")&&self.zones.iter().any(|z|z=="servers")&&self.rights.iter().any(|r|r=="read"){
+            if lookup("node","overview").is_some_and(|op|self.mode_for(op,field(entry,"id"),"")==Mode::Allow){
                 item["snapshot"]=entry["snapshot"].clone();
             }
             item
@@ -1409,7 +1750,7 @@ impl Policy {
 }
 pub fn resource(op: &Op, data: &Value) -> Result<String> {
     Ok(match op.name {
-        "diagnose" => crate::util::text(data, "id")?.into(),
+        "personal-preview" | "personal-save" | "diagnose" => crate::util::text(data, "id")?.into(),
         "timeline" => field(data, "target").into(),
         "deploy" if data.get("update_id").is_some() => crate::util::text(data, "update_id")?.into(),
         "deploy" | "preview" => {
@@ -1424,6 +1765,10 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
         "dependencies"
         | "dependency-attach"
         | "dependency-requests"
+        | "dependency-plan"
+        | "dependency-apply"
+        | "dependency-branch-plan"
+        | "dependency-branch"
         | "template-plan"
         | "template-apply"
         | "backup-create"
@@ -1454,6 +1799,7 @@ mod tests {
         }
         assert!(lookup("panel", "api-keys").is_none());
         assert!(lookup("node", "transfer-source").is_none());
+        assert!(lookup("node", "transfer-data").is_none());
     }
     #[test]
     fn template_and_service_scope_cannot_be_bypassed_by_an_alternative_payload() -> Result<()> {

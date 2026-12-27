@@ -245,6 +245,7 @@ pub async fn prepare(
             );
             item.config.service = plan.selected;
             let mut pins = BTreeMap::new();
+            let mut built = std::collections::BTreeSet::new();
             for (image, context, file) in plan.builds {
                 let base = if item.config.template.is_empty() {
                     compose_path(item)?
@@ -256,16 +257,28 @@ pub async fn prepare(
                 };
                 let dir = inside(&base, &context)?;
                 build(&dir, &file, &image, root, &item.config).await?;
+                built.insert(image);
             }
             // Pin a private local tag per service/release so a mutable tag cannot
             // turn an application rollback into an upgrade.
             for (service, v) in plan.model["services"].as_object_mut().unwrap() {
                 let id = if let Some(review) = reviewed {
-                    review
-                        .images
-                        .get(service)
-                        .context("Проверьте образы заново")?
-                        .clone()
+                    // A checked Git Compose can combine registry digests and
+                    // freshly built services. A missing pin never enables a pull.
+                    let local = format!("{name}-{}:{tag}", service.to_lowercase());
+                    if item.config.template.is_empty()
+                        && !item.config.repo.is_empty()
+                        && v["image"] == local
+                        && built.contains(&local)
+                    {
+                        pinned(&local, Pull::Never, &auth).await?
+                    } else {
+                        review
+                            .images
+                            .get(service)
+                            .context("Проверьте образы заново")?
+                            .clone()
+                    }
                 } else {
                     pinned(
                         v["image"].as_str().context("Нет образа")?,
