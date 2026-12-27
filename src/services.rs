@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -40,6 +40,7 @@ pub struct Service {
 #[derive(Clone)]
 pub struct Inventory {
     pub all: Arc<RwLock<Vec<Service>>>,
+    invalidated: Arc<AtomicU64>,
     pub refreshed: Arc<Notify>,
     pub lock: Arc<Mutex<()>>,
     pub warning: Arc<RwLock<String>>,
@@ -48,10 +49,21 @@ impl Default for Inventory {
     fn default() -> Self {
         Self {
             all: Default::default(),
+            invalidated: Default::default(),
             refreshed: Default::default(),
             lock: Default::default(),
             warning: Arc::new(RwLock::new("Нет данных Docker и systemd".into())),
         }
+    }
+}
+
+impl Inventory {
+    pub(crate) fn invalidate(&self) {
+        self.invalidated.fetch_add(1, Ordering::AcqRel);
+        self.refreshed.notify_one();
+    }
+    pub(crate) fn needs_refresh(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire) != 0
     }
 }
 
@@ -262,6 +274,7 @@ pub(crate) async fn automatic_restart(root: &std::path::Path, target: &str) -> R
 impl Node {
     pub async fn refresh_services(&self) -> Result<()> {
         let _lock = self.services.lock.lock().await;
+        let revision = self.services.invalidated.load(Ordering::Acquire);
         let mut warning = vec![];
         let mut grants = std::collections::BTreeSet::new();
         let mut units = match system_units(&self.broker).await {
@@ -406,6 +419,16 @@ impl Node {
         }
         drop(previous_warning);
         drop(current);
+        // A sample started before an interrupted switch can still contain
+        // the transient state of a stopped release. Keep a newer mark intact.
+        if revision != 0 {
+            let _ = self.services.invalidated.compare_exchange(
+                revision,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         for (id, old, new) in observed.into_iter().take(24) {
             let _ = self
                 .db
@@ -535,7 +558,7 @@ impl Node {
     }
     pub async fn service_call(&self, action: &str, data: Value) -> Result<Value> {
         if action == "services" {
-            if data["refresh"] == true {
+            if data["refresh"] == true || self.services.needs_refresh() {
                 self.refresh_services().await?
             }
             let list = self.services.all.read().await;

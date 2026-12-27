@@ -823,6 +823,7 @@ impl Node {
             Ok(value) => value,
             Err(error) => {
                 crate::trace::Trace::failure("deploy", &error);
+                self.services.invalidate();
                 task.finish(false, &error.to_string());
                 self.db
                     .record(
@@ -860,7 +861,8 @@ impl Node {
             // An uninitialized inventory does not mean every service stopped.
             if !list.is_empty()
                 && self.broker.enabled()
-                && self.metrics.inventory_version.load(Ordering::Acquire) == 0
+                && (self.metrics.inventory_version.load(Ordering::Acquire) == 0
+                    || self.services.needs_refresh())
             {
                 self.refresh_services().await?;
             }
@@ -978,6 +980,21 @@ impl Node {
             _ => None,
         };
         let result = self.run_project_call(op, data).await;
+        if result.is_err()
+            && matches!(
+                op,
+                "template-apply"
+                    | "dependency-apply"
+                    | "bind-domains"
+                    | "lifecycle"
+                    | "remove-instance"
+            )
+            && self.sync_instances.load(Ordering::Acquire)
+        {
+            // The executor may already have restored the previous release.
+            // Its manifest can be identical even when the containers changed.
+            self.services.invalidate();
+        }
         if let Some(task) = task {
             match &result {
                 Ok(value) => {

@@ -585,3 +585,74 @@ async fn returning_to_an_old_git_revision_is_not_a_repeat_of_the_original_delive
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_update_invalidates_a_mid_switch_snapshot_even_when_the_manifest_is_unchanged()
+-> Result<()> {
+    for restored in [true, false] {
+        let home = tempfile::tempdir()?;
+        let db = Store::open(&home.path().join("db"))?;
+        let socket = home.path().join("broker.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let mut original = deployment()?;
+        original.config.method = Method::Compose;
+        original.config.repo.clear();
+        original.config.branch.clear();
+        original.config.source = "compose.yaml".into();
+        original.config.service = "web".into();
+        db.save("instance:api:prod", &original).await?;
+        let node = Node::new(db, home.path().to_owned(), Some(socket));
+        let mut inventory_reads = 0;
+        let mut mutations = 0;
+        let run = async {
+            let request = json!({"id":"api:prod","release":original.runtime.release,"request_id":uuid::Uuid::new_v4(),
+                "expires":now()+600,"plan":"fixture","confirm":true});
+            assert!(
+                node.project_call("dependency-apply", request)
+                    .await
+                    .is_err()
+            );
+            for _ in 0..2 {
+                let items = node.call("projects", json!({})).await?;
+                assert_eq!(items[0]["runtime"]["release"], original.runtime.release);
+                assert_eq!(items[0]["runtime"]["running"], restored);
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        let fake = async {
+            loop {
+                let (mut client, task) = packet(&listener).await?;
+                match task {
+                    Task::DeploymentIndex => {
+                        respond(client, json!({"api:prod":original.fingerprint()?})).await?
+                    }
+                    Task::DependencyUpdate { .. } => {
+                        mutations += 1;
+                        // Background discovery sampled the interval between Stop
+                        // and the restoration of the previous release.
+                        node.services.all.write().await.clear();
+                        node.services.warning.write().await.clear();
+                        node.metrics.inventory_version.store(1, Ordering::Release);
+                        let msg = serde_json::to_vec(&json!({"error":"Сбой переключения"}))?;
+                        client.write_u32(msg.len() as u32).await?;
+                        client.write_all(&msg).await?;
+                    }
+                    Task::SystemUnits => respond(client, json!([])).await?,
+                    Task::Inventory => {
+                        inventory_reads += 1;
+                        respond(client,json!([{"name":"api","container":"a".repeat(64),"state":if restored{"running"}else{"exited"}}])).await?;
+                    }
+                    _ => panic!("unexpected request while reconciling services"),
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::select! {result=run=>result,result=fake=>result}
+        })
+        .await??;
+        assert_eq!((mutations, inventory_reads), (1, 1));
+    }
+    Ok(())
+}

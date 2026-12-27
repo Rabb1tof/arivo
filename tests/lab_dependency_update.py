@@ -133,13 +133,17 @@ def registry_update(panel, item, server, versions, tag, digest):
 def local_compose_update(panel, item, image, build, info):
     require_guest()
     source = dict(id=item["id"], release=item["runtime"]["release"], reference="")
+    original_image = info(item["runtime"]["primary"].split(":", 1)[1])["Image"]
     build(image, "4", broken=True)
     broken = panel.node("dependency-plan", source)
     assert broken["changed"]
     failure = mutate(panel, "dependency-apply", expected=400, **confirm(broken))
     assert "восстановлен" in failure["error"], failure
     active = projects(panel)[item["id"]]
+    restored = info(active["runtime"]["primary"].split(":", 1)[1])
+    assert restored["State"]["Running"] and restored["Image"] == original_image
     assert active["runtime"]["running"] and active["runtime"]["release"] == source["release"]
+    print("ok  first project read after failed Compose update matches the restored container")
     target = build(image, "5")
     plan = panel.node("dependency-plan", source)
     assert plan["artifacts"][0]["target"] == target
