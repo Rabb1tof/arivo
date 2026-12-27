@@ -23,8 +23,7 @@ async function run() {
     const submit = async (root = 'dialog') => by(root + ' button[type=submit]').click();
     const ready = async () => by('#view[aria-busy]').waitFor({ state: 'detached' });
     async function nav(id) {
-      await by('#side [data-rail][data-id="' + id + '"]').click();
-      await by('#side [aria-current=page][data-id="' + id + '"]').waitFor();
+      await require('./navigate.cjs')(page, id);
       await ready();
       assert.equal(await by('.page-error').count(), 0);
     }
@@ -825,8 +824,7 @@ async function run() {
     await dismiss();
     console.log('ok  browser_discord_images_are_optional_and_delivery_details_keep_lines');
 
-    await nav('settings');
-    await act('go', 'updates').click();
+    await nav('updates');
     await by('[data-change=update-checks]').uncheck();
     // The check triggers a second request and replaces the whole view. Wait
     // for the new release data before reading labels or measuring the layout.
@@ -891,8 +889,7 @@ async function run() {
     assert.equal(api.commands('panel/rollback-panel').length, 1);
     console.log('ok  browser_contract_rollout_order_observer_exclusion_retry_and_rollback');
     api.historicRollout();
-    await nav('settings');
-    await act('go', 'updates').click();
+    await nav('updates');
     await by('.release-state').filter({ hasText: 'Установлена последняя версия' }).waitFor();
     assert.equal(await by('.release-versions b').innerText(), '0.2.0');
     assert.doesNotMatch(await by('#view').innerText(), /Обновление (до |завершено · )0\.1\.6/);

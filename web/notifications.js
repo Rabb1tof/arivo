@@ -28,6 +28,7 @@ import {
 import { state, panel, refresh, go } from './client.js';
 import { periods } from './charts.js';
 import { sourceManager } from './connections.js';
+import { automationEntry } from './delegation.js';
 
 const names = { telegram: 'Telegram', discord: 'Discord', mail: 'Почта', webhook: 'Webhook' };
 const visuals = {
@@ -77,7 +78,7 @@ export async function integrations(signal) {
         <h2>Правила для ${state.snapshot?.host?.name}</h2>
         ${primary('go', 'Оповещения', 'alerts', 'alerts')}
       </div>
-      ${sourceManager()}`,
+      ${sourceManager()}${automationEntry()}`,
   };
 }
 on('channel', (id) => {

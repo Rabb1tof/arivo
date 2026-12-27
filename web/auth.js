@@ -129,6 +129,14 @@ function chooseLogin() {
         ${status.has_key ? button('passkey-login', 'Войти с ключом доступа', { symbol: 'lock', kind: 'primary' }) : ''}
         ${status.password ? form('login', html`${loginField()}${passwordField(false)}${status.totp ? otpField() : ''}`, 'Войти') : ''}
         ${
+          status.access_version
+            ? html`<div class="actions">
+                ${button('member-login', 'Войти как участник')}
+                ${button('join-team', 'У меня есть приглашение')}
+              </div>`
+            : ''
+        }
+        ${
           status.activation
             ? button('recover', 'Восстановить вход по коду из SSH')
             : html`<details class="lost-key">
@@ -182,13 +190,43 @@ export async function showLogin() {
 }
 function finish(data) {
   setup = null;
-  setSession(data);
+  setSession({ ...data, access_version: status.access_version });
   document.body.classList.remove('first-run');
   $('#view').replaceChildren();
   window.dispatchEvent(new Event('signed-in'));
 }
 on('retry-auth', showLogin);
 on('recover', showCode);
+function memberLogin(join) {
+  paint(
+    '#view',
+    frame(
+      join ? 'Принять приглашение' : 'Вход участника',
+      html`
+        ${form(
+          'member-signin',
+          html`
+            ${field('name', 'Логин', '', { required: true, autocomplete: 'username' })}
+            ${join ? field('code', 'Код приглашения', '', { type: 'password', required: true, autocomplete: 'one-time-code' }) : ''}
+            ${passwordField(join)}
+            ${join ? field('repeat', 'Повторите пароль', '', { type: 'password', required: true, autocomplete: 'new-password' }) : ''}
+          `,
+          join ? 'Создать пароль и войти' : 'Войти',
+          join ? 'join' : 'member-login',
+        )}
+        ${button('back-login', 'Назад')}
+      `,
+    ),
+  );
+  $('#view [name=name]').focus();
+}
+on('member-login', () => memberLogin(false));
+on('join-team', () => memberLogin(true));
+on('back-login', chooseLogin);
+onForm('member-signin', async (data, _, kind) => {
+  if (kind === 'join' && data.password !== data.repeat) throw Error('Пароли не совпадают');
+  finish(await auth(kind, { name: data.name.trim(), password: data.password, code: data.code }));
+});
 function methods() {
   const passkeyReady = !!(setup.options && window.PublicKeyCredential);
   const option = (action, id, symbol, title, description, disabled = false) =>

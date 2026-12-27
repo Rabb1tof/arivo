@@ -62,8 +62,7 @@ async function run() {
         await page.screenshot({ path: path.join(process.env.ARIVO_SCREENSHOTS, name + '.png') });
     };
     const nav = async (k) => {
-      await by('#side .navitem[data-action=go][data-id="' + k + '"]').click();
-      await by('#side [aria-current=page][data-id="' + k + '"]').waitFor();
+      await require('./navigate.cjs')(page, k);
       await page.waitForFunction(() => !document.querySelector('#view[aria-busy]'));
       assert.equal(await by('.page-error').count(), 0, 'page load failed: ' + k);
     };
@@ -352,12 +351,12 @@ async function run() {
     await nav('overview');
     await by('[data-action=go][data-id=events]').first().click();
     await by('#view').filter({ hasText: 'Журнал событий' }).waitFor();
-    await nav('integrations');
-    await by('[data-action=go][data-id=deliveries]').click();
+    await nav('deliveries');
     await by('#view').filter({ hasText: 'Последние отправки' }).waitFor();
     await by('[data-action=go][data-id=integrations]').first().click();
     await by('.connectorgrid').waitFor();
     console.log('ok  browser_default_domain_events_usage_and_delivery_history');
+    await require('./delegation_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
     await by('[data-action=channel][data-id=telegram]').click();
     await by('dialog [name=secret]').waitFor();
     assert.equal(await by('dialog [name=delete_commands]').isChecked(), true);
@@ -409,7 +408,7 @@ async function run() {
     await by('.section-links [data-id=metric-settings]').click();
     await by('[data-action=storage][data-id="5"]').click();
     await by('[data-action=storage][data-id="5"][aria-pressed=true]').waitFor();
-    await by('[data-action=go][data-id=updates]').click();
+    await nav('updates');
     await by('[data-action=check-release]').waitFor();
     await shot('updates');
     console.log('ok  browser_all_sections_and_storage_policy');

@@ -251,6 +251,7 @@ async fn public_ip_survives_confirmation_toggle_and_restart_without_reopening_le
     assert!(panel.permits("localhost:8733", false, None));
     assert!(panel.permits("other.example.org", false, None));
     let mut grant = Grant {
+        member: None,
         origin: origin.clone(),
         owner: "test".into(),
         expires: crate::now() + 240,

@@ -31,7 +31,7 @@ async function run() {
     by('[data-action="' + name + '"]' + (id ? '[data-id="' + id + '"]' : '')).first();
   const input = (name) => by('#deploy-form [name="' + name + '"]');
   const nav = async (id) => {
-    await by('#side [data-rail][data-id="' + id + '"]').click();
+    await require('./navigate.cjs')(page, id);
   };
   async function saveLogs(pattern, expected) {
     await by('#save-logs').click();

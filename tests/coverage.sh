@@ -73,6 +73,7 @@ root=$PWD
     fi
     python3 "$root/tests/http_smoke.py" "$app"
     python3 "$root/tests/http_scenarios.py" "$app"
+    python3 "$root/tests/control_scenarios.py" "$app"
     python3 "$root/tests/agent_scenarios.py" "$app"
 )
 if [[ "${ARIVO_BROWSER_TESTS:-}" == yes ]]; then

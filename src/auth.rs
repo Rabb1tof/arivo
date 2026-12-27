@@ -21,6 +21,8 @@ use webauthn_rs::prelude::*;
 
 #[path = "account.rs"]
 mod account;
+#[path = "members.rs"]
+pub mod members;
 
 const SESSION_SECS: i64 = 12 * 3600;
 const INVALID: &str = "Проверьте данные для входа";
@@ -66,6 +68,7 @@ struct Challenge {
     auth: PasskeyAuthentication,
 }
 struct Session {
+    member: Option<Uuid>,
     change: Option<account::Change>,
     proof: Option<account::Proof>,
     pair_until: i64,
@@ -77,6 +80,7 @@ struct Session {
 }
 #[derive(Clone)]
 pub struct Grant {
+    pub member: Option<Uuid>,
     pub origin: String,
     pub owner: String,
     pub expires: i64,
@@ -299,6 +303,7 @@ impl Auth {
             }
         }
         Some(Grant {
+            member: s.member,
             origin: origin.into(),
             owner: s.owner.clone(),
             expires: s.expires,
@@ -308,7 +313,9 @@ impl Auth {
     }
     pub async fn logout(&self, grant: &Grant, all: bool) {
         let mut state = self.inner.lock().await;
-        if all {
+        if all && let Some(id) = grant.member {
+            state.revoke_member(id)
+        } else if all {
             state.revoke()
         } else if let Some(s) = state.sessions.remove(&grant.key) {
             s.revoked.send_replace(true);
@@ -316,6 +323,7 @@ impl Auth {
     }
 
     pub async fn create_handoff(&self, grant: &Grant, origin: &str) -> Result<String> {
+        ensure!(grant.member.is_none(), INVALID);
         let mut state = self.inner.lock().await;
         ensure!(state.sessions.contains_key(&grant.key), INVALID);
         let token = random_token(24);
@@ -380,6 +388,7 @@ impl Auth {
             .context("Попробуйте ещё раз через несколько секунд")?;
         if action.starts_with("account") {
             let g = grant.context(INVALID)?;
+            ensure!(g.member.is_none(), INVALID);
             return self.account(action, origin, data, &g).await;
         }
         {
@@ -416,6 +425,15 @@ impl Auth {
 
     async fn login(&self, action: &str, origin: &str, data: &Value) -> Result<Value> {
         let mut owner = self.db.load::<Owner>("owner").await?;
+        if matches!(action, "join" | "member-login")
+            || (action == "login"
+                && owner
+                    .as_ref()
+                    .is_some_and(|o| o.name != field(data, "name")))
+        {
+            let (id, name) = self.member_login(action, data).await?;
+            return self.create_session(origin, &name, Some(id), false).await;
+        }
         Trace::reason(match action {
             "begin" => "Код активации неверен, уже использован или истёк",
             "activate" => "Запрос настройки истёк или принадлежит другому адресу",
@@ -628,6 +646,17 @@ impl Auth {
         };
         Trace::method(method);
         Trace::reason(reason);
+        self.create_session(origin, &owner.name, None, action == "handoff")
+            .await
+    }
+
+    async fn create_session(
+        &self,
+        origin: &str,
+        name: &str,
+        member: Option<Uuid>,
+        handoff: bool,
+    ) -> Result<Value> {
         let token = random_token(32);
         let mut state = self.inner.lock().await;
         state.attempts.clear();
@@ -643,11 +672,12 @@ impl Auth {
         state.sessions.insert(
             digest(&token),
             Session {
+                member,
                 change: None,
                 proof: None,
-                pair_until: if action == "handoff" { now() + 120 } else { 0 },
+                pair_until: if handoff { now() + 120 } else { 0 },
                 expires: now() + SESSION_SECS,
-                owner: owner.name.clone(),
+                owner: name.into(),
                 cookie_hash: None,
                 origin: origin.into(),
                 revoked: watch::channel(false).0,
@@ -657,11 +687,26 @@ impl Auth {
         self.db
             .record(
                 "security",
-                Some(("login", "owner", "done")),
-                format!("Вход владельца · {}", owner.name),
+                Some((
+                    "login",
+                    if member.is_some() { "member" } else { "owner" },
+                    "done",
+                )),
+                format!(
+                    "{} · {name}",
+                    if member.is_some() {
+                        "Вход пользователя"
+                    } else {
+                        "Вход владельца"
+                    }
+                ),
             )
             .await?;
-        Ok(json!({"token":token,"owner":owner.name,"expires":now()+SESSION_SECS}))
+        let mut info = json!({"token":token,"owner":name,"expires":now()+SESSION_SECS});
+        if let Some(id) = member {
+            info["member"] = json!(id);
+        }
+        Ok(info)
     }
 }
 
@@ -711,6 +756,7 @@ mod tests {
         let (revoke, rx) = watch::channel(false);
         let key = digest(&token);
         let expired = Grant {
+            member: None,
             owner: "owner".into(),
             key: key.clone(),
             origin: URL.into(),
@@ -722,6 +768,7 @@ mod tests {
             state.sessions.insert(
                 key,
                 Session {
+                    member: None,
                     change: None,
                     proof: None,
                     pair_until: 0,

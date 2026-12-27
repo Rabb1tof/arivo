@@ -1,0 +1,466 @@
+//! Stateless Streamable HTTP MCP. Discovery is deliberately separate from
+//! authorization: the same actor is checked again on every call.
+use super::{Actor, OPS, OperationInput, Web, available, invoke, queue, unauthorized};
+use crate::{
+    permission::{Mode, Op},
+    util::{field, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const PROTOCOL: &str = "2025-11-25";
+const SCHEMA: &str = "arivo://openapi";
+
+fn visible(actor: &Actor, op: &Op) -> bool {
+    actor.policy.targets.iter().any(|t| {
+        let id = format!("{}:{}", t.project, t.instance);
+        actor.policy.mode_for(op, &t.node, &id) != Mode::Deny
+            && (op.scope == "node" || op.name == "nodes" || t.node == "local")
+    })
+}
+
+fn parameters(op: &Op, tool: bool) -> Value {
+    let mut fields = json!({});
+    let mut required = vec![];
+    if op.scope == "node" && tool {
+        fields["node"] = json!({"type":"string","description":"Идентификатор из списка серверов, например local"});
+        required.push("node");
+    }
+    if op.right != "read" {
+        fields["request_id"] = json!({"type":"string","format":"uuid","description":"Один UUID на изменение. При повторе отправьте тот же UUID и параметры."});
+        if !matches!(
+            op.name,
+            "preview" | "detect" | "source-files" | "placement-review"
+        ) {
+            required.push("request_id")
+        }
+    }
+    for key in [
+        "id",
+        "version",
+        "check",
+        "target",
+        "domain",
+        "project",
+        "instance",
+        "action",
+        "name",
+        "channel",
+        "repo",
+        "branch",
+        "directory",
+        "series",
+        "template",
+        "preview",
+        "release",
+        "confirmation",
+    ] {
+        fields[key] = json!({"type":"string"});
+    }
+    match op.name {
+        "deploy" | "preview" => {
+            fields["config"] = json!({"type":"object","required":["project","instance","method"],"properties":{
+                "project":{"type":"string"},"instance":{"type":"string"},"method":{"enum":["compose","docker","systemd"]},
+                "source":{"type":"string","description":"Образ, относительный путь на VPS или имя файла из Git"},
+                "template":{"type":"string"},"port":{"type":"integer"},"publish":{"type":"integer"},
+                "repo":{"type":"string"},"branch":{"type":"string"},"service":{"type":"string"},
+                "domains":{"type":"array","items":{"type":"string"}},"env":{"type":"object","writeOnly":true},
+                "connections":{"type":"object","description":"Только идентификаторы разрешённых подключений"}},
+                "example":{"project":"demo","instance":"test","method":"docker","source":"nginx:alpine","port":80}});
+            fields["edit"] = json!({"type":"boolean"});
+            fields["update_id"] = json!({"type":"string","description":"Вместо config для обновления ранее проверенной версии"});
+            fields["preview"] = json!({"type":"string","description":"Хеш из ответа preview обязателен для Compose"});
+            if op.name == "preview" {
+                required.push("config")
+            }
+        }
+        "lifecycle" => {
+            required.extend(["id", "action"]);
+            fields["action"] = json!({"enum":["start","stop","restart","rollback"]});
+        }
+        "service-control" => {
+            required.extend(["id", "action"]);
+            fields["action"] = json!({"enum":["start","stop","restart","check","update"]});
+        }
+        "service-restart" | "service-config" | "project-version" | "verify-instance"
+        | "remove-instance" | "bind-domains" => {
+            required.push("id");
+            fields["id"] =
+                json!({"type":"string","description":"Идентификатор из projects или services"});
+            if op.name == "remove-instance" {
+                required.extend([
+                    "confirmation",
+                    "expected_release",
+                    "expected_changed",
+                    "expected_publish",
+                    "expected_others",
+                    "previous_domains",
+                    "delete_data",
+                ]);
+                fields["delete_data"] =
+                    json!({"type":"boolean","description":"Явно выберите, удалять ли данные"});
+            }
+        }
+        "detect" => {
+            required.extend(["repo", "branch"]);
+        }
+        "log-export" | "service-log-export" => {
+            required.push("target");
+            fields["lines"] = json!({"enum":[500,2000,10000]});
+        }
+        "history" => {
+            fields["range"] = json!({"type":"integer","description":"Период в секундах"});
+        }
+        "start-release" => {
+            required.extend(["ids", "version"]);
+            fields["ids"] = json!({"type":"array","items":{"type":"string"}});
+        }
+        "source-access" => {
+            fields["action"] = json!({"enum":["list","image","repositories","refs"]});
+            required.push("action");
+        }
+        "test-channel" | "channel-set" => {
+            required.push("channel");
+            fields["channel"] = json!({"enum":["telegram","discord","mail","webhook"]});
+        }
+        _ => {}
+    }
+    // Do not suggest parameters unrelated to this operation.
+    let fields = fields.as_object_mut().unwrap();
+    fields.retain(|name, _| {
+        required.contains(&name.as_str())
+            || name == "request_id"
+            || match op.name {
+                "deploy" | "preview" => matches!(
+                    name.as_str(),
+                    "config" | "update_id" | "edit" | "check" | "preview"
+                ),
+                "events" | "log-export" | "service-log-export" | "history" => {
+                    matches!(name.as_str(), "target" | "lines" | "series" | "range")
+                }
+                "detect" => name == "directory",
+                "source-access" => matches!(name.as_str(), "id" | "repo" | "project"),
+                _ => false,
+            }
+    });
+    // Keep tool and HTTP request models in sync, including the optimistic
+    // concurrency fields used by the existing UI.
+    let extra: &[(&str, &str, bool)] = match op.name {
+        "detect" => &[
+            ("project", "string", false),
+            ("git_access", "string", false),
+        ],
+        "source-files" => &[("directory", "string", false), ("method", "string", true)],
+        "source-access" => &[
+            ("image", "string", false),
+            ("query", "string", false),
+            ("git_access", "string", false),
+        ],
+        "deploy" | "preview" => &[
+            ("merge_env", "boolean", false),
+            ("remove_env", "strings", false),
+            ("keep_compose", "boolean", false),
+        ],
+        "bind-domains" => &[
+            ("domains", "strings", false),
+            ("previous_domains", "strings", false),
+            ("publish", "integer", false),
+            ("redirect_aliases", "boolean", false),
+            ("direct_public", "boolean", false),
+        ],
+        "verify-instance" => &[("release", "string", true)],
+        "remove-instance" => &[
+            ("expected_release", "string", true),
+            ("expected_changed", "integer", true),
+            ("expected_publish", "integer", true),
+            ("expected_others", "strings", true),
+            ("previous_domains", "strings", true),
+        ],
+        "git-rule" => &[("project", "string", true)],
+        "save-rule" => &[("project", "string", true), ("rule", "object", true)],
+        "services" => &[("refresh", "boolean", false)],
+        "service-config" => &[
+            ("monitor", "boolean", false),
+            ("restart", "boolean", false),
+            ("manage", "boolean", false),
+        ],
+        "service-control" => &[("project", "boolean", false), ("check", "string", false)],
+        "events" => &[("kind", "string", false), ("after", "integer", false)],
+        "traffic" => &[
+            ("iface", "string", false),
+            ("days", "integer", false),
+            ("period", "string", false),
+        ],
+        "save-cleanup" => &[("policy", "object", true)],
+        "cleanup-run" => &[("confirmed", "string", true)],
+        "system-update" => &[("action", "string", true), ("version", "string", false)],
+        "access-stage" | "access-check" | "domain-check" => &[("domain", "string", true)],
+        "access-ip" => &[("enabled", "boolean", true)],
+        "access-lan" => &[("enabled", "boolean", true), ("host", "string", false)],
+        "access-mode" => &[("mode", "string", true)],
+        "access-domain" => &[
+            ("domain", "string", true),
+            ("action", "string", true),
+            ("enabled", "boolean", false),
+        ],
+        "port-status" => &[
+            ("port", "integer", true),
+            ("id", "string", false),
+            ("local", "integer", false),
+            ("preferred", "integer", false),
+        ],
+        "ports-preview" => &[("change", "object", true)],
+        "ports-apply" => &[
+            ("change", "object", true),
+            ("acknowledged", "boolean", true),
+            ("key", "string", true),
+        ],
+        "proxy-preview" => &[("engine", "string", true)],
+        "proxy-apply" => &[
+            ("engine", "string", true),
+            ("acknowledged", "boolean", true),
+            ("key", "string", true),
+        ],
+        "proxy-confirm" | "proxy-cancel" | "ports-confirm" | "ports-cancel" => {
+            &[("ticket", "string", true)]
+        }
+        "route-save" => &[
+            ("host", "string", true),
+            ("target", "string", true),
+            ("port", "integer", true),
+            ("kind", "string", true),
+            ("enabled", "boolean", true),
+            ("previous", "string", false),
+        ],
+        "route-check" => &[("host", "string", true)],
+        "route-delete" => &[("host", "string", true), ("expected", "object", true)],
+        "route-firewall" => &[
+            ("target", "string", true),
+            ("confirmation", "string", false),
+        ],
+        "retry-https" => &[("domain", "string", true), ("confirm", "boolean", true)],
+        "channels" | "test-channel" => &[("node", "string", false)],
+        "channel-set" => &[("config", "object", true)],
+        "retry-delivery" => &[("id", "integer", true), ("channel", "string", true)],
+        "rules-set" => &[("node", "string", false), ("rules", "object", true)],
+        "invite" => &[
+            ("name", "string", true),
+            ("address", "string", true),
+            ("local", "boolean", false),
+            ("control", "boolean", false),
+            ("updates", "boolean", false),
+        ],
+        "revoke" => &[("id", "string", true)],
+        "placement-review" => &[
+            ("mode", "string", true),
+            ("targets", "strings", true),
+            ("config", "object", false),
+            ("source", "string", false),
+            ("instance", "string", false),
+            ("data_ready", "boolean", false),
+        ],
+        "placement-start" => &[("id", "string", true), ("config", "object", false)],
+        "placement-stop" => &[("id", "string", true), ("confirm_stop", "boolean", true)],
+        "placements" => &[("id", "string", false)],
+        "update-checks" => &[("enabled", "boolean", false)],
+        "domain-catalog" => &[
+            ("node", "string", false),
+            ("action", "string", false),
+            ("zones", "boolean", false),
+            ("names", "strings", false),
+        ],
+        _ => &[],
+    };
+    for &(key, kind, mandatory) in extra {
+        fields.insert(
+            key.into(),
+            if kind == "strings" {
+                json!({"type":"array","items":{"type":"string"}})
+            } else {
+                json!({"type":kind})
+            },
+        );
+        if mandatory && !required.contains(&key) {
+            required.push(key)
+        }
+    }
+    if op.name == "save-storage" {
+        fields.insert("minutes".into(), json!({"type":"integer","enum":[1,5]}));
+        required.push("minutes");
+    }
+    json!({"type":"object","properties":fields,"required":required,"additionalProperties":true})
+}
+
+fn contract(actor: &Actor) -> Value {
+    let mut paths = json!({});
+    let mut ids = std::collections::BTreeSet::new();
+    for op in OPS
+        .iter()
+        .filter(|o| actor.policy.full_spec || visible(actor, o))
+    {
+        let mut params = vec![];
+        let path = if op.scope == "node" {
+            params.push(
+                json!({"name":"node","in":"path","required":true,"schema":{"type":"string"}}),
+            );
+            format!("/nodes/{{node}}/{}", op.name)
+        } else {
+            format!("/panel/{}", op.name)
+        };
+        let name = op.id();
+        ids.insert(name.clone());
+        paths[path] = json!({"post":{"operationId":name,"tags":[op.zone],"summary":op.title,
+            "x-action":op.right,"x-requires-confirmation":op.needs_human(),
+            "parameters":params,"requestBody":{"required":true,"content":{"application/json":{"schema":parameters(op,false)}}},
+            "responses":{"200":{"description":"Данные или результат операции"},"202":{"description":"Ожидает решения или выполняется. Проверьте operation_id."},
+            "400":{"description":"Проверьте параметры, актуальность версии и состояние задачи"},"401":{"description":"Срок ключа истёк или ключ отозван"},
+            "403":{"description":"Доступ не выдан для этой цели или действия"}}}});
+    }
+    paths["/capabilities"] = json!({"get":{"operationId":"capabilities","summary":"Права этого ключа на каждой цели","responses":{"200":{"description":"Цели, операции и режимы"}}}});
+    paths["/operations/{id}"] = json!({"get":{"operationId":"result","summary":"Проверить операцию","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}],"responses":{"200":{"description":"Состояние и результат без секретов"}}}});
+    json!({"openapi":"3.1.0","info":{"title":"Arivo API","version":env!("CARGO_PKG_VERSION"),"description":"Список операций описывает протокол. Права и режимы определяет GET /capabilities. Для записи используйте request_id либо заголовок Idempotency-Key."},
+        "servers":[{"url":"/api/v1/control"}],"components":{"securitySchemes":{"apiKey":{"type":"http","scheme":"bearer"}}},"security":[{"apiKey":[]}],"paths":paths,"x-operation-count":ids.len()})
+}
+pub(super) async fn spec(State(s): State<Web>, h: HeaderMap) -> Response {
+    let Some(a) = Actor::lookup(&s, &h).await else {
+        return unauthorized();
+    };
+    Json(contract(&a)).into_response()
+}
+
+fn tool_name(op: &Op) -> String {
+    format!("{}_{}", op.scope, op.name.replace('-', "_"))
+}
+
+async fn rpc(s: &Web, a: &Actor, method: &str, params: &Value) -> Result<Value> {
+    match method {
+        "initialize" => {
+            let version = match field(params, "protocolVersion") {
+                "2025-03-26" => "2025-03-26",
+                "2025-06-18" => "2025-06-18",
+                _ => PROTOCOL,
+            };
+            Ok(
+                json!({"protocolVersion":version,"capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"arivo","version":env!("CARGO_PKG_VERSION")},
+                "instructions":"Запросите capabilities и спецификацию arivo://openapi. Согласование выполняет человек. Перед повтором изменения проверьте его номер."}),
+            )
+        }
+        "ping" => Ok(json!({})),
+        "resources/list" => Ok(
+            json!({"resources":[{"name":"Arivo OpenAPI","uri":SCHEMA,"mimeType":"application/json","description":if a.policy.full_spec{"Все операции панели"}else{"Операции текущего ключа"}}]}),
+        ),
+        "resources/read" => {
+            let uri = text(params, "uri")?;
+            let spec = contract(a);
+            let result = if uri == SCHEMA {
+                spec
+            } else {
+                let zone = uri
+                    .strip_prefix("arivo://openapi/")
+                    .context("Неизвестный ресурс")?;
+                let mut spec = spec;
+                spec["paths"]
+                    .as_object_mut()
+                    .context("Контракт недоступен")?
+                    .retain(|_, v| v["post"]["tags"][0] == zone);
+                ensure!(
+                    spec["paths"].as_object().is_some_and(|p| !p.is_empty()),
+                    "Неизвестная зона"
+                );
+                spec
+            };
+            Ok(
+                json!({"contents":[{"uri":uri,"mimeType":"application/json","text":result.to_string()}]}),
+            )
+        }
+        "resources/templates/list" => Ok(
+            json!({"resourceTemplates":[{"name":"OpenAPI по зонам","uriTemplate":"arivo://openapi/{zone}","mimeType":"application/json"}]}),
+        ),
+        "tools/list" => {
+            let mut tools = vec![
+                json!({"name":"capabilities","description":"Доступные цели и ограничения","inputSchema":{"type":"object","properties":{}}}),
+                json!({"name":"operation_result","description":"Статус запроса","inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}}),
+            ];
+            for op in OPS.iter().filter(|o| visible(a, o)) {
+                tools.push(json!({"name":tool_name(op),"description":op.title,"inputSchema":parameters(op,true),
+                    "annotations":{"readOnlyHint":op.right=="read","destructiveHint":op.right=="delete"}}));
+            }
+            Ok(json!({"tools":tools}))
+        }
+        "tools/call" => {
+            let name = text(params, "name")?;
+            let mut args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let answer: Result<Value> = async {
+                if name == "capabilities" {
+                    return available(s, a).await;
+                }
+                if name == "operation_result" {
+                    return queue::status(s, a, Uuid::parse_str(text(&args, "id")?)?).await;
+                }
+                let op = OPS
+                    .iter()
+                    .find(|o| tool_name(o) == name)
+                    .context("Неизвестный инструмент")?;
+                let node = if op.scope == "node" {
+                    text(&args, "node")?.to_owned()
+                } else {
+                    "local".into()
+                };
+                if op.scope == "node" {
+                    args.as_object_mut()
+                        .context("Укажите параметры вызова")?
+                        .remove("node");
+                }
+                invoke(s, a, op.scope, &node, op.name, args).await
+            }
+            .await;
+            let (is_error, answer) = match answer {
+                Ok(value) => (false, value.to_string()),
+                Err(e) => (true, e.to_string()),
+            };
+            Ok(json!({"content":[{"type":"text","text":answer}],"isError":is_error}))
+        }
+        _ => bail!("Метод не поддерживается"),
+    }
+}
+
+pub(super) async fn mcp(
+    State(s): State<Web>,
+    h: HeaderMap,
+    OperationInput(body): OperationInput,
+) -> Response {
+    let Some(a) = Actor::lookup(&s, &h).await else {
+        return unauthorized();
+    };
+    if h.get("mcp-protocol-version")
+        .is_some_and(|v| !matches!(v.to_str(), Ok(PROTOCOL | "2025-03-26" | "2025-06-18")))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let id = &body["id"];
+    let method = field(&body, "method");
+    if body["jsonrpc"] != "2.0"
+        || method.is_empty()
+        || (!id.is_null() && !id.is_string() && !id.is_i64())
+    {
+        return Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Неверный запрос JSON-RPC"}})).into_response();
+    }
+    if body.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let result = rpc(&s, &a, method, &body["params"]).await;
+    Json(match result{
+        Ok(v)=>json!({"jsonrpc":"2.0","id":id,"result":v}),
+        Err(e)=>json!({"jsonrpc":"2.0","id":id,"error":{"code":if e.to_string()=="Метод не поддерживается"{-32601}else{-32602},"message":e.to_string()}}),
+    }).into_response()
+}

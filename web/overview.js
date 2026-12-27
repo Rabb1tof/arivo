@@ -149,7 +149,7 @@ export async function overview(signal) {
 export async function activity(signal) {
   const items = await call('events', {}, signal);
   return {
-    view: html`${overviewTabs()}${card('Журнал событий', eventList(items), iconButton('retry', 'Обновить', 'rotate'))}`,
+    view: html`${card('Журнал событий', eventList(items), iconButton('retry', 'Обновить', 'rotate'))}`,
   };
 }
 export function appearance() {
