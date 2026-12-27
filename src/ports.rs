@@ -14,6 +14,27 @@ use std::{collections::BTreeSet, fs, net::IpAddr, path::Path};
 pub(crate) use ufw::rollback_rules;
 use ufw::{Change, Firewall, Plan, Rule, contains, ranges};
 
+pub(crate) async fn for_unit(name: &str) -> Result<Value> {
+    let mut list = BTreeSet::new();
+    for (family, flag) in ["-4", "-6"].into_iter().enumerate() {
+        let raw = crate::broker::output(
+            crate::broker::program("/usr/bin/ss").args(["-H", "-lntup", flag]),
+            5,
+            2 * 1024 * 1024,
+        )
+        .await?;
+        for entry in String::from_utf8_lossy(&raw)
+            .lines()
+            .filter_map(|line| inventory::socket(line, family, Path::new("/proc")))
+        {
+            if entry.service == name {
+                list.insert((entry.protocol, entry.address, entry.port));
+            }
+        }
+    }
+    Ok(json!(list.into_iter().take(128).map(|(protocol,address,port)|json!({"protocol":protocol,"address":address,"port":port})).collect::<Vec<_>>()))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {

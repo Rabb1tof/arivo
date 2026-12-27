@@ -453,7 +453,7 @@ async fn auth_handler(
     let g = grant(&s, &h).await;
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
-            info["access_version"] = json!(5);
+            info["access_version"] = json!(6);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});
                 if let Some(id) = g.member {
@@ -653,6 +653,8 @@ impl FromRequest<Web> for OperationInput {
                     | "source-access"
                     | "catalog-check"
                     | "dependency-attach"
+                    | "cleanup-preview"
+                    | "cleanup-run"
                     | "mcp"
             )
         ) {

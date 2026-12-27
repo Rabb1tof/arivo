@@ -325,6 +325,17 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        // Older agents ignore unrecognized JSON fields on cleanup-run.
+        // Never allow a subset to turn into a full cleanup on that wire.
+        if op.starts_with("disk-")
+            || op.starts_with("unit-")
+            || (matches!(op, "cleanup-preview" | "cleanup-run") && data.get("only").is_some())
+        {
+            ensure!(
+                Self::supports_storage(&link.version),
+                "Обновите агент до 0.10.0 для замеров дисков, выборочной очистки и настроек systemd"
+            );
+        }
         if matches!(op, "source-files" | "source-access")
             || data["config"].get("compose_yaml").is_some()
             || data["config"].get("connections").is_some()
@@ -376,6 +387,9 @@ impl Fleet {
             );
         }
         link.request(op, &payload).await
+    }
+    fn supports_storage(version: &str) -> bool {
+        semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
         if op.starts_with("package-") {

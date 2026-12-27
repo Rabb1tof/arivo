@@ -383,8 +383,19 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                 .await?
                 .unwrap_or_default()
         };
-        let mut backup = false;
+        let mut need_approval = false;
         for job in [&saved, &data["job"]] {
+            if job["action"] == "disks" {
+                let required =
+                    permission::lookup("node", "disk-scan").context("Неизвестное действие")?;
+                let targets = job["targets"].as_array().context("Выберите сервер")?;
+                for target in targets {
+                    let server = target.as_str().context("Проверьте сервер")?;
+                    if p.check(required, server, "", &json!({}))? == Mode::Ask {
+                        need_approval = true;
+                    }
+                }
+            }
             if job["action"] != "backup" {
                 continue;
             }
@@ -398,9 +409,9 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                     permission::lookup("node", action).context("Неизвестное действие")?;
                 p.check(required, server, resource, &json!({}))?;
             }
-            backup = true;
+            need_approval = true;
         }
-        if backup {
+        if need_approval {
             return Ok(Mode::Ask);
         }
     }

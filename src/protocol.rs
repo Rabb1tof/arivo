@@ -191,6 +191,20 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("restart", "boolean", false),
             ("manage", "boolean", false),
         ],
+        "disk-history" => &[("key", "string", true)],
+        "disk-mount-plan" | "disk-mount" => &[
+            ("target", "string", true),
+            ("plan", "string", op.name == "disk-mount"),
+            ("confirm", "boolean", op.name == "disk-mount"),
+        ],
+        "unit-info" => &[("id", "string", true)],
+        "unit-plan" | "unit-apply" => &[
+            ("id", "string", true),
+            ("action", "string", true),
+            ("limits", "object", false),
+            ("plan", "string", op.name == "unit-apply"),
+            ("confirm", "boolean", op.name == "unit-apply"),
+        ],
         "service-control" => &[("project", "boolean", false), ("check", "string", false)],
         "timeline" => &[
             ("kind", "string", false),
@@ -363,7 +377,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "catalog-apply" => &[("hash", "string", true)],
         "installed-recipe" => &[("id", "string", true)],
         "save-cleanup" => &[("policy", "object", true)],
-        "cleanup-run" => &[("confirmed", "string", true)],
+        "cleanup-preview" => &[("only", "strings", false)],
+        "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
         "system-update" => &[("action", "string", true), ("version", "string", false)],
         "access-stage" | "access-check" | "domain-check" => &[("domain", "string", true)],
         "access-ip" => &[("enabled", "boolean", true)],
@@ -456,6 +471,12 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
     }
     match op.name {
+        "unit-plan" | "unit-apply" => {
+            fields["action"] = json!({"enum":["enable","disable","limits"]});
+            fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{
+                "cpu_percent":{"type":"integer","minimum":0},"memory_high_mib":{"type":"integer","minimum":0},"tasks_max":{"type":"integer","minimum":0}
+            }});
+        }
         "app-update-plan" | "app-update-start" => {
             fields["targets"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["node","id"],"properties":{"node":{"type":"string"},"id":{"type":"string"}}}});
         }
@@ -479,7 +500,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "job-save" => {
             fields["job"] = json!({"type":"object","required":["action","targets","cron","zone","title"],"properties":{
-                "action":{"enum":["updates","inventory","catalog","cleanup","summary","backup"]},"instance":{"type":"string"},
+                "action":{"enum":["updates","inventory","catalog","disks","cleanup","summary","backup"]},"instance":{"type":"string"},
                 "verify":{"type":"boolean"},"targets":{"type":"array","items":{"type":"string"}},"zone":{"type":"string"},"cron":{"type":"string"},"title":{"type":"string"}}});
         }
         _ => {}

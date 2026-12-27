@@ -59,7 +59,7 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
             .iter()
             .any(|r| r.kind == 2 && r.paths == [abandoned.clone()])
     );
-    assert!(total(&store, 0, &mut 1).is_err());
+    assert!(total(&store, 0, &mut 1, &mut Sha256::new()).is_err());
     assert_eq!(fs::read_to_string(data)?, "must stay");
     Ok(())
 }
@@ -147,5 +147,81 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_preview_binds_all_candidates_policy_and_exact_subset() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let cache = root.join("cache");
+    fs::create_dir(&cache)?;
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 86400);
+    let expired = |name: &str, data: &[u8]| -> Result<()> {
+        let file = cache.join(name);
+        fs::write(&file, data)?;
+        fs::File::open(file)?.set_modified(old)?;
+        Ok(())
+    };
+    expired("one.tmp", b"1234")?;
+    expired("keep.tmp", b"56789")?;
+    let rules = Policy {
+        selected: [false, false, true, false],
+        ..Default::default()
+    };
+    let all = execute(root, rules.clone(), None).await?;
+    assert_eq!(all["count"], 2);
+    let id = field(
+        all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "one.tmp")
+            .unwrap(),
+        "id",
+    )
+    .to_owned();
+    for invalid in [vec![], vec![id.clone(), id.clone()], vec!["wrong".into()]] {
+        assert!(
+            selected(root, rules.clone(), None, Some(invalid))
+                .await
+                .is_err()
+        );
+    }
+    let only = Some(vec![id]);
+    let first = selected(root, rules.clone(), None, only.clone()).await?;
+    assert_eq!(first["count"], 1);
+    assert_eq!(first["bytes"], 4);
+    assert_eq!(first["snapshot"], all["confirmed"]);
+    assert_ne!(first["confirmed"], all["confirmed"]);
+    let confirm = |p: &Value| Some(field(p, "confirmed").to_owned());
+    assert!(execute(root, rules.clone(), confirm(&first)).await.is_err());
+    assert!(
+        selected(root, rules.clone(), confirm(&all), only.clone())
+            .await
+            .is_err()
+    );
+    let mut changed = rules.clone();
+    changed.hour = (changed.hour + 1) % 24;
+    assert!(
+        selected(root, changed, confirm(&first), only.clone())
+            .await
+            .is_err()
+    );
+    // Replace a different candidate, preserving name, length and mtime.
+    // The full snapshot changes despite an identical selected file.
+    fs::rename(cache.join("keep.tmp"), cache.join("replaced"))?;
+    expired("keep.tmp", b"abcd5")?;
+    assert!(
+        selected(root, rules.clone(), confirm(&first), only.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(cache.join("one.tmp"))?, b"1234");
+    let next = selected(root, rules.clone(), None, only.clone()).await?;
+    let done = selected(root, rules, confirm(&next), only).await?;
+    assert_eq!(done["count"], 1);
+    assert!(!cache.join("one.tmp").exists());
+    assert_eq!(fs::read(cache.join("keep.tmp"))?, b"abcd5");
     Ok(())
 }

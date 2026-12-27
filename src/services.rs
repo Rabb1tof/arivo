@@ -27,6 +27,8 @@ pub struct Service {
     pub name: String,
     pub description: String,
     pub state: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub autostart: String,
     pub stack: String,
     pub running: bool,
     pub managed_by: Option<String>,
@@ -53,7 +55,23 @@ pub(crate) async fn host_units() -> Result<Value> {
         "--output=json",
     ]);
     let raw = broker::output(&mut cmd, 10, 1024 * 1024).await?;
-    Ok(serde_json::from_slice(&raw)?)
+    let mut rows: Vec<Value> = serde_json::from_slice(&raw)?;
+    if let Ok(files) = broker::output(
+        broker::program("/usr/bin/systemctl").args([
+            "list-unit-files",
+            "--no-pager",
+            "--type=service",
+            "--output=json",
+        ]),
+        12,
+        1024 * 1024,
+    )
+    .await
+        && let Ok(files) = serde_json::from_slice::<Vec<Value>>(&files)
+    {
+        crate::systemd::merge_files(&mut rows, files);
+    }
+    Ok(Value::Array(rows))
 }
 
 async fn system_units(client: &broker::Client) -> Result<Vec<Service>> {
@@ -91,6 +109,7 @@ async fn system_units(client: &broker::Client) -> Result<Vec<Service>> {
             name: name.into(),
             description: description.into(),
             state: unit["sub"].as_str().unwrap_or(state).into(),
+            autostart: unit["autostart"].as_str().unwrap_or_default().into(),
             stack: String::new(),
             running: state == "active" && unit["sub"] != "exited",
             managed_by: None,
@@ -134,6 +153,7 @@ impl Node {
                             name: name.into(),
                             description: text(&row, "image").unwrap_or_default().into(),
                             state: text(&row, "state")?.into(),
+                            autostart: String::new(),
                             stack: row["stack"].as_str().unwrap_or_default().into(),
                             running: row["state"] == "running",
                             managed_by: None,
@@ -161,6 +181,7 @@ impl Node {
                     name: name.into(),
                     description: String::new(),
                     state: "inactive".into(),
+                    autostart: String::new(),
                     stack: String::new(),
                     running: false,
                     managed_by: None,

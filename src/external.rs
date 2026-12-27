@@ -79,7 +79,11 @@ pub async fn execute(
     project: bool,
     check: Option<&str>,
 ) -> Result<Value> {
-    let (kind, name) = restart_target(target)?;
+    let (kind, name) = if op == Operation::Revoke {
+        crate::broker::unit(target)?
+    } else {
+        restart_target(target)?
+    };
     let _guard = runtime::lock(root)?;
     if op == Operation::Revoke {
         crate::bindings::park(root, target).await?;
@@ -88,6 +92,9 @@ pub async fn execute(
             fs::remove_file(file)?;
         }
         return Ok(json!(true));
+    }
+    if kind == "systemd" {
+        crate::systemd::check_target(name).await?;
     }
     let container = if kind == "docker" {
         Some(find(name).await?)

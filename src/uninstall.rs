@@ -484,10 +484,14 @@ fn compose_label(value: &Value, key: &str, name: &str, kind: &str) -> Result<()>
     Ok(())
 }
 
-fn volume_identity(v: &Value, key: &str, name: &str) -> Result<(String, PathBuf)> {
+pub(crate) fn volume_identity(v: &Value, key: &str, name: &str) -> Result<(String, PathBuf)> {
     compose_label(v, key, name, "volume")?;
+    local_volume(v, name)
+}
+pub(crate) fn local_volume(v: &Value, name: &str) -> Result<(String, PathBuf)> {
     ensure!(
-        v["Driver"] == "local"
+        v["Name"] == name
+            && v["Driver"] == "local"
             && v["Scope"] == "local"
             && (v["Options"].is_null() || v["Options"].as_object().is_some_and(|o| o.is_empty())),
         "Том {name} имеет нестандартное хранилище"

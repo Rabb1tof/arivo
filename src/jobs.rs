@@ -66,7 +66,7 @@ async fn validate(s: &Web, job: &Job) -> Result<()> {
     ensure!(
         matches!(
             job.action.as_str(),
-            "updates" | "inventory" | "cleanup" | "summary" | "catalog" | "backup"
+            "updates" | "inventory" | "cleanup" | "summary" | "catalog" | "backup" | "disks"
         ),
         "Выберите штатное действие Arivo"
     );
@@ -326,6 +326,40 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64) -> Result<String> {
                 .summary_now(&s.node.db, id, &node, minute, j.notify)
                 .await?;
             Ok("Сводка подготовлена".into())
+        }
+        "disks" => {
+            let v = command(s, id, "disk-scan", json!({})).await?;
+            let closest = v["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["trend"]["days_left"].as_u64())
+                .min();
+            let mut message = format!(
+                "Проверено каталогов и томов · {} из {}",
+                v["visited"], v["total"]
+            );
+            if let Some(days) = closest {
+                message.push_str(&format!(
+                    " · ближайшее заполнение примерно через {days} дн."
+                ));
+            }
+            if v["warnings"].as_array().is_some_and(|v| !v.is_empty()) {
+                message.push_str(" · часть данных недоступна");
+            }
+            if j.notify {
+                s.notify
+                    .scheduled(
+                        &s.node.db,
+                        id,
+                        "summary",
+                        format!("disks:{id}"),
+                        json!(minute),
+                        message.clone(),
+                    )
+                    .await?;
+            }
+            Ok(message)
         }
         "cleanup" => {
             let v = command(s, id, "cleanup-preview", json!({})).await?;

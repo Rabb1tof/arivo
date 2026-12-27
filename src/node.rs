@@ -146,6 +146,9 @@ impl Node {
                 | "catalog-status"
                 | "backup-status"
                 | "system-boot"
+                | "unit-info"
+                | "disk-overview"
+                | "disk-history"
                 | "package-list"
                 | "package-install-plan"
                 | "package-upgrade-plan"
@@ -425,6 +428,10 @@ impl Node {
         }
         // Only persist validated identifiers, never request bodies, passwords or Git URLs.
         let target = match action.as_str() {
+            "unit-plan" | "unit-apply" => crate::broker::unit(field(&data, "id"))
+                .ok()
+                .filter(|(k, _)| *k == "systemd")
+                .map(|_| field(&data, "id").to_owned()),
             "domain-check" | "retry-https" => crate::util::hostname(field(&data, "domain"))
                 .ok()
                 .map(str::to_owned),
@@ -456,6 +463,9 @@ impl Node {
                         "project-version" => "Проверка версии инстанса",
                         "detect" => "Определение способа запуска",
                         "cleanup-run" => "Очистка диска",
+                        "unit-plan" | "unit-apply" => "Настройки службы systemd",
+                        "disk-mount" | "disk-mount-plan" => "Подключение диска",
+                        "disk-scan" | "disk-devices" => "Проверка дисков",
                         "bind-domains" => "Обновление адресов",
                         "route-firewall" => "Проверка портов UFW",
                         "ports-apply" | "ports-confirm" | "ports-cancel" | "ports-preview" => {
@@ -536,6 +546,8 @@ impl Node {
             "security" => self.security().await,
             "security-summary" => self.db.security_summary().await,
             "deployment-tasks" => Ok(json!(self.tasks.list())),
+            "disk-overview" | "disk-history" | "disk-scan" | "disk-devices" | "disk-mount-plan"
+            | "disk-mount" => crate::disks::call(self, action, data).await,
             "cleanup-policy" | "cleanup-preview" | "save-cleanup" | "cleanup-run" => {
                 self.maintenance(action, data).await
             }
@@ -697,6 +709,9 @@ impl Node {
                         .traffic(iface, data["days"].as_i64().unwrap_or(30))
                         .await
                 }
+            }
+            "unit-info" | "unit-plan" | "unit-apply" => {
+                crate::systemd::call(self, action, data).await
             }
             "timeline" => crate::timeline::query(self, data).await,
             "events" => {

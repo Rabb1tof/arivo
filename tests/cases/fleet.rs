@@ -329,8 +329,23 @@ async fn expired_invite_is_rejected_before_connection() -> Result<()> {
 }
 #[tokio::test]
 async fn monitoring_and_update_grants_are_separate() {
+    for version in ["0.9.9", "0.3.3", "unknown"] {
+        assert!(!Fleet::supports_storage(version));
+    }
+    for version in ["0.10.0-rc.1", "0.10.0", "1.0.0"] {
+        assert!(Fleet::supports_storage(version));
+    }
     for op in [
-        "overview", "history", "traffic", "services", "usage", "events", "projects",
+        "overview",
+        "history",
+        "traffic",
+        "services",
+        "usage",
+        "events",
+        "projects",
+        "unit-info",
+        "disk-overview",
+        "disk-history",
     ] {
         assert!(Fleet::allowed(op, false, false), "{op}");
     }
@@ -341,6 +356,10 @@ async fn monitoring_and_update_grants_are_separate() {
         "service-config",
         "service-restart",
         "cleanup-run",
+        "unit-apply",
+        "disk-mount",
+        "disk-scan",
+        "disk-devices",
         "system-update",
         "bind-domains",
     ] {
@@ -362,6 +381,7 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
         running: true,
         description: "sample".into(),
         state: "running".into(),
+        autostart: String::new(),
         stack: String::new(),
         managed_by: None,
         group: Default::default(),
