@@ -26,6 +26,22 @@ def version(binary):
     return subprocess.check_output([binary, "--version"], text=True).split()[1]
 
 
+def login_owner(panel, password, secret, previous=None):
+    """Keep replay protection across a binary switch and use a fresh TOTP step."""
+    data = {"name": "owner", "password": password}
+    if previous is not None:
+        used, step = previous
+        panel.send("auth/login", data | {"otp": used}, 400)
+        # A quick rollback can complete in the same 30-second step. Only
+        # wait for the remaining part, including a small scheduling margin.
+        delay = (step + 1) * 30 + .1 - time.time()
+        if delay > 0:
+            time.sleep(delay)
+    otp = code_for(secret)
+    panel.token = panel.send("auth/login", data | {"otp": otp})["token"]
+    return otp, int(time.time()) // 30
+
+
 def wait_until(check, timeout=70):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -170,19 +186,19 @@ def main():
             result = json.loads(root("arivo", "update", "status"))
             return result["current"] == target and result["last"].get("state") == "done"
 
-        def check_owner(zone="staging.example.org"):
+        def check_owner(zone="staging.example.org", previous_login=None):
             panel.node("overview", expected=401)
             panel.token = None
-            login = {"name": "owner", "password": password, "otp": code_for(secret)}
-            panel.token = panel.send("auth/login", login)["token"]
+            used = login_owner(panel, password, secret, previous_login)
             assert panel.send("panel/settings")["zone"] == zone
             first = next(row for row in panel.node("projects") if row["id"] == app["id"])
             assert first["runtime"]["running"] and first["runtime"]["release"] == app["runtime"]["release"]
             assert pid() == original_pid
+            return used
 
         wait_until(upgraded)
         assert filecmp.cmp(current, INSTALLED, shallow=False)
-        check_owner()
+        first_login = check_owner()
         print("ok  first_project_list_after_upgrade_reports_live_instance")
         assert not panel.send("panel/release")["nodes"][0]["update_available"]
         wait_until(lambda: panel.send("panel/release")["plan"]["steps"][0]["state"] == "done")
@@ -209,7 +225,8 @@ def main():
         root("arivo", "rollback")
         assert filecmp.cmp(previous, INSTALLED, shallow=False)
         assert json.loads(root("arivo", "update", "status"))["last"]["state"] == "rolled_back"
-        check_owner("changed.example.org")
+        check_owner("changed.example.org", first_login)
+        print("ok  rollback rejects a previously used code and accepts a fresh owner login")
         machine(panel,access["token"],"control/nodes/local/storage",{},401)
         assert next(row for row in panel.send("panel/team",dict(action="list"))["groups"] if row["id"]==team["id"])["role"]=="viewer"
         assert not any(row["id"]==job for row in panel.send("panel/jobs")["jobs"])

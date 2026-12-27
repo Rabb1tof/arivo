@@ -15,13 +15,12 @@ import secrets
 import subprocess
 import sys
 import tempfile
-import time
 
 from control_scenarios import machine, policy
-from http_smoke import Panel, code_for
+from http_smoke import Panel
 from lab_deploy import place
 from lab_services import mutate, require_guest, root
-from lab_upgrade import INSTALLED, publish_fixture, publish_preview, version, wait_until
+from lab_upgrade import INSTALLED, login_owner, publish_fixture, publish_preview, version, wait_until
 
 SCHEMAS = {"v0.3.3": 4, "v0.14.0-rc.1": 6}
 MAX_BYTES = 64 * 1024 * 1024
@@ -275,24 +274,21 @@ def exercise(work, old, current, tag):
         check_access(panel, access, marker)
     schema, event = db_checkpoint()
     assert schema == SCHEMAS[tag]
+    restored_login = None
     if tag=="v0.3.3":
         check_installer_failure(work,old,current,target,schema,event)
         panel.token=None
-        panel.token=panel.send("auth/login",dict(name="owner",password=password,otp=code_for(secret)))["token"]
+        restored_login = login_owner(panel, password, secret)
         check_applications(panel,apps,marker)
         assert panel.send("panel/settings")["zone"]=="staging.example.org"
         assert panel.node("storage")["minutes"]==5
-        # A fresh step prevents a false failure from correct TOTP replay rejection.
-        used_step=int(time.time())//30
     publish_fixture(current, key, folder, channel)
     update(panel, tag, target, work, folder, channel)
     assert filecmp.cmp(current, INSTALLED, shallow=False)
     assert root("cat", "/etc/arivo/panel-mode") == "native"
     panel.node("overview", expected=401)
     panel.token = None
-    if tag=="v0.3.3" and int(time.time())//30 == used_step:
-        time.sleep(31-time.time()%30)
-    panel.token = panel.send("auth/login", dict(name="owner", password=password, otp=code_for(secret)))["token"]
+    login_owner(panel, password, secret, restored_login)
     wait_until(lambda: panel.send("panel/release")["plan"]["steps"][0]["state"] == "done")
     assert panel.send("panel/settings")["zone"] == "staging.example.org"
     assert panel.node("storage")["minutes"] == 5
