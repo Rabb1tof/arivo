@@ -22,6 +22,7 @@ import {
 } from './components.js';
 import { panel, state, call, refresh } from './client.js';
 import { nodeName } from './targets.js';
+import { memberWorkflow, canRule, availableSignal, workflowWrite } from './workflow-access.js';
 
 const signals = [
   ['service', 'Сервис остановлен'],
@@ -52,8 +53,10 @@ const find = (id) => source().items.find((item) => item.id === id);
 const ref = (r) => ({ id: r.id, node: r.node, generation: r.generation });
 
 export function rulesView(items) {
+  const available = signals.filter(([id]) => availableSignal(id));
+  const canCreate = available.some(([signal]) => canRule('save', { signal, action: 'notify' }));
   return card(
-    'По событию · ' + host(),
+    memberWorkflow() ? 'Мои правила' : 'По событию · ' + host(),
     html`<div id="trigger-rules" class="col">
       ${
         items.length
@@ -73,12 +76,20 @@ export function rulesView(items) {
                 </button>`,
             )
           : empty(
-              'Нет правил. Можно сообщить об остановке службы, заполнении диска или новых версиях.',
+              !canRule('list')
+                ? 'Нет права на просмотр списка правил.'
+                : memberWorkflow()
+                  ? 'У вас пока нет правил на этом сервере.'
+                  : 'Нет правил. Можно сообщить об остановке службы, заполнении диска или новых версиях.',
             )
       }
-      <small>Проверка раз в минуту. Пока причина не устранена, то же действие не повторится.</small>
+      ${available.length ? html`<small>Проверка раз в минуту. Пока причина не устранена, то же действие не повторится.</small>` : html`<small>Доступен только список. Для проверки и создания правил нужен доступ к событию и его источнику в одном назначении.</small>`}
     </div>`,
-    button('trigger-new', 'Создать правило', { symbol: 'plus' }),
+    available.length
+      ? button('trigger-new', canCreate ? 'Создать правило' : 'Проверить условие', {
+          symbol: canCreate ? 'plus' : 'monitor',
+        })
+      : '',
   );
 }
 export function attachRules(items) {
@@ -109,10 +120,10 @@ function showRule(r) {
       ])}
       ${r.pending ? html`<small>Откройте колокольчик, чтобы проверить запрос. Перед выполнением панель ещё раз сверит условие и права.</small>` : ''}
       <div class="actions">
-        ${button('trigger-check', 'Проверить сейчас', { id: r.id, disabled: r.paused || !!r.pending, kind: 'primary' })}
-        ${button('trigger-pause', r.paused ? 'Продолжить' : 'Пауза', { id: r.id })}
-        ${button('trigger-edit', 'Изменить', { id: r.id, disabled: !!r.pending })}
-        ${button('trigger-delete', 'Удалить', { id: r.id, kind: 'danger' })}
+        ${canRule('check', r.rule) ? button('trigger-check', 'Проверить сейчас', { id: r.id, disabled: r.paused || !!r.pending, kind: 'primary' }) : ''}
+        ${canRule('pause', r.rule) ? button('trigger-pause', r.paused ? 'Продолжить' : 'Пауза', { id: r.id }) : ''}
+        ${canRule('save', r.rule) ? button('trigger-edit', 'Изменить', { id: r.id, disabled: !!r.pending }) : ''}
+        ${canRule('delete', r.rule) ? button('trigger-delete', 'Удалить', { id: r.id, kind: 'danger' }) : ''}
       </div>
     </div>`,
   );
@@ -125,14 +136,14 @@ on('trigger-delete', (id) => {
     r.name + '. Запросы этого правила больше нельзя будет выполнить.',
     'Удалить',
     async () => {
-      await panel('trigger-delete', { ...ref(r), confirm: true });
+      if (!(await workflowWrite('trigger-delete', { ...ref(r), confirm: true }))) return;
       refresh();
     },
   );
 });
 on('trigger-pause', async (id, b) => {
   const r = find(id);
-  await panel('trigger-pause', { ...ref(r), paused: !r.paused });
+  if (!(await workflowWrite('trigger-pause', { ...ref(r), paused: !r.paused }))) return;
   if (b.isConnected) {
     close();
     refresh();
@@ -141,8 +152,8 @@ on('trigger-pause', async (id, b) => {
 on('trigger-check', async (id) => {
   const r = find(id);
   const check = async () => {
-    const next = await panel('trigger-check', ref(r));
-    if (state.node !== r.node || state.route !== 'jobs') return;
+    const next = await workflowWrite('trigger-check', ref(r));
+    if (!next || state.node !== r.node || !['jobs', 'workflows'].includes(state.route)) return;
     close();
     toast(next.last?.message || next.reason);
     refresh();
@@ -159,9 +170,9 @@ on('trigger-check', async (id) => {
 });
 
 const operations = (signal) =>
-  ['notify', ...(signal === 'service' ? ['restart'] : signal === 'disk' ? ['cleanup'] : [])].map(
-    (k) => [k, actions[k]],
-  );
+  ['notify', ...(signal === 'service' ? ['restart'] : signal === 'disk' ? ['cleanup'] : [])]
+    .filter((action) => action === 'notify' || canRule('save', { signal, action, dry_run: false }))
+    .map((k) => [k, actions[k]]);
 function choices(f, signal, action, selected) {
   const { services, issue } = contexts.get(f);
   const where = f.querySelector('[data-rule-condition]');
@@ -233,23 +244,27 @@ function advice(f) {
 async function edit(r, b) {
   const node = state.node;
   const initial = r?.rule || {};
+  const offered = signals.filter(([id]) => availableSignal(id));
+  if (!offered.length) throw Error('Для проверки события нужны права на источник данных.');
+  const signal = initial.signal || offered[0][0];
+  const canSave = offered.some(([signal]) => canRule('save', { signal, action: 'notify' }));
   let services = [],
     issue = '';
   try {
-    services = (await call('services')).items;
+    if (offered.some(([id]) => id === 'service')) services = (await call('services')).items;
   } catch (e) {
     if (!b.isConnected) return;
     issue = 'Не удалось получить службы. ' + e.message;
   }
   if (!b.isConnected || node !== state.node) return;
   dialog(
-    r ? 'Изменить правило' : 'Новое правило по событию',
+    r ? 'Изменить правило' : canSave ? 'Новое правило по событию' : 'Проверить условие',
     form(
       'trigger-save',
       html`
         <strong class="break">${host()}</strong>
         ${field('name', 'Название', initial.name || '', { required: true, maxLength: 80, placeholder: 'Например, остановка обработчика' })}
-        ${select('signal', 'Событие', signals, initial.signal || 'service', 'trigger-signal')}
+        ${select('signal', 'Событие', offered, signal, 'trigger-signal')}
         <div class="col" data-rule-condition></div>
         <div class="grid2">
           ${field('delay', 'Ждать, мин', initial.delay ?? 2, { type: 'number', min: 0, max: 1440, required: true, hint: 'Действие выполняется, только если сигнал сохраняется всё это время. Ноль — при первой проверке.' })}
@@ -257,12 +272,13 @@ async function edit(r, b) {
         </div>
         ${toggle('dry_run', 'Тестовый режим', initial.dry_run ?? true, 'trigger-dry')}
         <small data-rule-mode></small>
+        ${memberWorkflow() ? html`<small data-member-rule></small>` : ''}
         <div class="actions">
           ${button('trigger-test', 'Проверить без запуска', { symbol: 'monitor' })}
         </div>
         <div class="grant-review" role="status" data-rule-preview hidden></div>
       `,
-      'Сохранить правило',
+      canSave ? (memberWorkflow() ? 'Отправить владельцу' : 'Сохранить правило') : '',
       r?.id || '',
     ),
   );
@@ -270,7 +286,7 @@ async function edit(r, b) {
   contexts.set(f, { r, node, services, issue, ask: initial.ask ?? true, ticket: 0 });
   choices(
     f,
-    initial.signal || 'service',
+    signal,
     initial.action || 'notify',
     initial.signal === 'disk' ? initial.threshold : initial.service,
   );
@@ -283,14 +299,34 @@ async function edit(r, b) {
   });
 }
 function showMode(f) {
+  if (memberWorkflow()) {
+    const rule = {
+      signal: f.elements.signal.value,
+      action: f.elements.action.value,
+      dry_run: f.elements.dry_run.checked,
+    };
+    const save = canRule('save', rule),
+      submit = f.querySelector('[type=submit]');
+    if (submit) submit.hidden = !save;
+    f.querySelector('[data-action=trigger-test]').hidden = !canRule('test', rule);
+    f.querySelector('[data-member-rule]').textContent = save
+      ? 'Сохранение подтвердит владелец. Решение появится в уведомлениях.'
+      : 'Доступна проверка без сохранения и запуска действия.';
+  }
   f.querySelector('[data-rule-mode]').textContent = f.elements.dry_run.checked
     ? 'Запишем результат в журнал. Ничего не изменится, уведомления не отправятся.'
     : 'При выполнении условия действие будет запущено с проверкой прав автора.';
 }
 onChange('trigger-dry', (_, el) => showMode(el.form));
-onChange('trigger-signal', (value, el) => choices(el.form, value, 'notify'));
+onChange('trigger-signal', (value, el) => {
+  choices(el.form, value, 'notify');
+  showMode(el.form);
+});
 onChange('trigger-service', (_, el) => advice(el.form));
-onChange('trigger-action', (_, el) => advice(el.form));
+onChange('trigger-action', (_, el) => {
+  advice(el.form);
+  showMode(el.form);
+});
 on('trigger-new', (_, b) => edit(null, b));
 on('trigger-edit', (id, b) => edit(find(id), b));
 function payload(f) {
@@ -321,7 +357,9 @@ on('trigger-test', async (_, b) => {
   const msg = f.querySelector('[data-rule-preview]');
   msg.textContent = 'Проверяем состояние…';
   msg.hidden = false;
-  const response = await panel('trigger-test', payload(f));
+  const request = payload(f);
+  if (!canRule('test', request.rule)) throw Error('Недостаточно прав для этой проверки.');
+  const response = await panel('trigger-test', request);
   if (!f.isConnected || ctx.ticket !== ticket) return;
   const title =
     response.active == null
@@ -337,8 +375,10 @@ on('trigger-test', async (_, b) => {
 });
 onForm('trigger-save', async (_, f) => {
   const body = payload(f);
+  if (!canRule('save', body.rule))
+    throw Error('Для этого действия необходимы права на условие и результат в одном назначении.');
   const save = async () => {
-    await panel('trigger-save', { ...body, confirm: true });
+    if (!(await workflowWrite('trigger-save', { ...body, confirm: true }))) return;
     close();
     toast('Правило сохранено');
     refresh();

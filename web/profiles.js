@@ -21,6 +21,12 @@ import {
 } from './components.js';
 import { state, panel, go, refresh } from './client.js';
 import { nodeName, unavailable } from './targets.js';
+import {
+  memberWorkflow,
+  canProfile,
+  canPreviewSchedule,
+  workflowWrite,
+} from './workflow-access.js';
 
 export const hasWorkflows = () => state.nodes.some((n) => n.local && n.workflows === true);
 
@@ -63,8 +69,9 @@ function explain(settings) {
 }
 
 export async function profiles(nodes, signal) {
-  const list = await panel('profile-list', {}, signal);
-  const id = state.tab || state.node;
+  const catalog = canProfile('list');
+  const list = catalog ? await panel('profile-list', {}, signal) : { profiles: [], components: [] };
+  const id = memberWorkflow() ? state.node : state.tab || state.node;
   const host = nodes.find((n) => n.id === id);
   const why = host ? unavailable(host) : 'Сервер больше не подключён';
   const title = host ? nodeName(host) : id;
@@ -78,33 +85,51 @@ export async function profiles(nodes, signal) {
             Профиль сравнивает выбранные параметры с настройками одного сервера. Вы сами решаете,
             что менять.
           </p>
-          ${select(
-            'profile-node',
-            'Применить к серверу',
-            nodes.map((n) => [n.id, nodeName(n) + (unavailable(n) ? ' · ' + unavailable(n) : '')]),
-            id,
-            'profile-node',
-          )}
+          ${
+            memberWorkflow()
+              ? ''
+              : select(
+                  'profile-node',
+                  'Применить к серверу',
+                  nodes.map((n) => [
+                    n.id,
+                    nodeName(n) + (unavailable(n) ? ' · ' + unavailable(n) : ''),
+                  ]),
+                  id,
+                  'profile-node',
+                )
+          }
           ${why ? html`<p class="warn" role="status">${why}. Выберите другой сервер.</p>` : ''}
           ${
-            !list.profiles.length
-              ? empty('Пока нет профилей. Задайте настройки для повторяющихся установок.')
-              : list.profiles.map(
-                  (p) =>
-                    html`<article class="list-row">
-                      <div class="grow break">
-                        <b>${p.settings.name}</b><small>${explain(p.settings)}</small>
-                      </div>
-                      <div class="actions">
-                        ${button('profile-edit', 'Изменить', { id: p.id, title: 'Изменить ' + p.settings.name })}
-                        ${button('profile-review', 'Сравнить', { id: p.id, kind: 'primary', disabled: !!why, title: 'Сравнить ' + p.settings.name + ' с ' + title })}
-                      </div>
-                    </article>`,
-                )
+            !catalog
+              ? canProfile('review', null, id)
+                ? form(
+                    'profile-by-id',
+                    html`<small
+                        >Вы можете сравнить профиль на этом сервере. Попросите владельца открыть
+                        профиль и передать его код.</small
+                      >${field('id', 'Код профиля', '', { required: true, maxLength: 36 })}`,
+                    'Сравнить',
+                  )
+                : empty('Список профилей доступен с разрешением на все серверы.')
+              : !list.profiles.length
+                ? empty('На этом сервере нет доступных профилей.')
+                : list.profiles.map(
+                    (p) =>
+                      html`<article class="list-row">
+                        <div class="grow break">
+                          <b>${p.settings.name}</b><small>${explain(p.settings)}</small>
+                        </div>
+                        <div class="actions">
+                          ${canProfile('save') ? button('profile-edit', 'Изменить', { id: p.id, title: 'Изменить ' + p.settings.name }) : canProfile('delete') ? button('profile-delete', 'Удалить профиль', { id: p.id, kind: 'danger' }) : ''}
+                          ${canProfile('review', p.settings, id) ? button('profile-review', 'Сравнить', { id: p.id, kind: 'primary', disabled: !!why, title: 'Сравнить ' + p.settings.name + ' с ' + title }) : html`<small>Для сравнения нужны права на все параметры профиля.</small>`}
+                        </div>
+                      </article>`,
+                  )
           }
         </div>`,
         html`<div class="actions">
-          ${button('go', 'Все серверы', { id: 'nodes' })}${primary('profile-edit', 'Новый профиль', 'plus')}
+          ${memberWorkflow() ? '' : button('go', 'Все серверы', { id: 'nodes' })}${canProfile('save') ? primary('profile-edit', 'Новый профиль', 'plus') : ''}
         </div>`,
       )}
       <div id="profile-comparison" aria-live="polite"></div>
@@ -127,6 +152,14 @@ on('profile-edit', (id) => {
     form(
       'profile-save',
       html`
+        ${
+          entry
+            ? html`<details>
+                <summary>Код профиля для сравнения</summary>
+                <code class="break">${entry.id}</code>
+              </details>`
+            : ''
+        }
         <small
           >Пустые поля сохраняют текущие настройки. Пароли, ключи и данные приложений в профиль не
           входят.</small
@@ -179,7 +212,7 @@ on('profile-edit', (id) => {
           ${field('cron', 'Пять полей cron', s.backup?.cron || '0 5 * * *', { required: true, maxLength: 160, hint: 'Минуты, часы, день месяца, месяц, день недели. Например, 0 5 * * * запускает копирование каждый день в 05:00.' })}
           ${field('zone', 'Часовой пояс', s.backup?.zone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', { required: true, maxLength: 80 })}
           ${toggle('verify', 'Проверять восстановление копии', s.backup?.verify ?? true)}
-          ${button('profile-schedule', 'Ближайшие запуски')}
+          ${canPreviewSchedule() ? button('profile-schedule', 'Ближайшие запуски') : ''}
           <small id="profile-dates" role="status"></small>
         </div>
         <details class="workflow-details" ${s.managed_ssh || s.proxy ? 'open' : ''}>
@@ -190,7 +223,7 @@ on('profile-edit', (id) => {
             <small>Доступ и сеть меняются отдельно с проверкой соединения.</small>
           </div>
         </details>
-        ${entry ? html`<div>${button('profile-delete', 'Удалить профиль', { kind: 'danger', id })}</div>` : ''}
+        ${entry && canProfile('delete') ? html`<div>${button('profile-delete', 'Удалить профиль', { kind: 'danger', id })}</div>` : ''}
       `,
       'Сохранить профиль',
       id,
@@ -238,7 +271,7 @@ onForm('profile-save', async (d, f, id) => {
         : {}),
     },
   };
-  await panel('profile-save', request);
+  if (!(await workflowWrite('profile-save', request))) return;
   if (!f.isConnected || profilesRoot() !== ctx) return;
   close();
   toast('Профиль сохранён. Теперь сравните его с сервером.');
@@ -252,7 +285,8 @@ on('profile-delete', (id) => {
       '. Серверы и созданные задания сохранят настройки. Исключения профиля будут удалены.',
     'Удалить',
     async () => {
-      await panel('profile-delete', { id, revision: entry.revision, confirm: true });
+      if (!(await workflowWrite('profile-delete', { id, revision: entry.revision, confirm: true })))
+        return;
       refresh();
     },
   );
@@ -261,7 +295,7 @@ on('profile-delete', (id) => {
 function item(row) {
   const enabled = row.state === 'change';
   const path = destinations[row.link];
-  const link = row.state === 'manual' && path;
+  const link = row.state === 'manual' && path && (!memberWorkflow() || row.link === 'ssh-users');
   return html`<article class="workflow-change">
     <div class="grow break">
       <strong>${row.label}</strong>
@@ -300,7 +334,17 @@ async function compare(ctx, id, instance = '') {
     return;
   }
   if (key !== ctx.ticket || !section.isConnected || profilesRoot() !== ctx) return;
-  const rows = response.rows;
+  const settings = response.profile.settings;
+  const rows = response.rows.map((r) =>
+    r.state === 'change' && !canProfile('apply', settings, ctx.node, [r.key], instance)
+      ? {
+          ...r,
+          state: 'manual',
+          link: '',
+          reason: 'Доступно только сравнение. Для изменения нужны дополнительные права.',
+        }
+      : r,
+  );
   const available = rows.filter((r) => r.state === 'change');
   const warnings = rows.filter((r) => r.state === 'manual');
   const done = rows.filter((r) => ['matched', 'excluded'].includes(r.state));
@@ -340,7 +384,7 @@ async function compare(ctx, id, instance = '') {
                 : ''
             }
             <div class="actions">
-              ${button('profile-exceptions', 'Местные исключения')}${button('profile-refresh', 'Сравнить заново', { symbol: 'rotate' })}
+              ${canProfile('exceptions', settings, ctx.node, [], instance) ? button('profile-exceptions', 'Местные исключения') : ''}${button('profile-refresh', 'Сравнить заново', { symbol: 'rotate' })}
             </div>
           `,
           available.length ? 'Проверить выбранное' : '',
@@ -351,6 +395,7 @@ async function compare(ctx, id, instance = '') {
   current.set(section, context);
   section.scrollIntoView({ block: 'start' });
 }
+onForm('profile-by-id', (d) => compare(profilesRoot(), d.id.trim()));
 on('profile-review', (id) => compare(profilesRoot(), id));
 const compared = () => current.get($('#profile-comparison'));
 on('profile-refresh', () => {
@@ -396,7 +441,8 @@ on('profile-exceptions', () => {
 onForm('profile-skip', async (_, f) => {
   const p = current.get(f);
   if (p !== compared()) throw Error('Сравнение изменилось. Откройте его заново.');
-  await panel('profile-exceptions', { ...p.request, exceptions: picked(f, 'skip') });
+  if (!(await workflowWrite('profile-exceptions', { ...p.request, exceptions: picked(f, 'skip') })))
+    return;
   if (!f.isConnected) return;
   close();
   await compare(p.ctx, p.id, p.instance);
@@ -405,6 +451,10 @@ onForm('apply-profile', (_, f) => {
   const p = compared();
   const only = picked(f, 'only');
   if (!only.length) throw Error('Отметьте хотя бы одно изменение.');
+  if (!canProfile('apply', p.response.profile.settings, p.ctx.node, only, p.instance))
+    throw Error(
+      'Для выбранных настроек нужны права в одном назначении. Примените их по отдельности.',
+    );
   const selected = p.response.rows.filter((r) => only.includes(r.key));
   dialog(
     'Применить профиль · ' + p.ctx.title,
@@ -418,7 +468,7 @@ onForm('apply-profile', (_, f) => {
         >
         ${selected.some((r) => r.impact) ? toggle('impact', 'Учитываю возможный простой и перезапуск служб', false) : ''}
       `,
-      'Применить выбранное',
+      memberWorkflow() ? 'Отправить владельцу' : 'Применить выбранное',
     ),
   );
   current.set($('[data-form=profile-confirm]'), { p, only });
@@ -427,13 +477,13 @@ onForm('profile-confirm', async (d, f) => {
   const { p, only } = current.get(f);
   if (p !== compared() || p.ctx !== profilesRoot())
     throw Error('Сервер или профиль изменился. Сравните заново.');
-  const result = await panel('profile-apply', {
+  const result = await workflowWrite('profile-apply', {
     ...p.request,
     only,
     impact: !!d.impact,
     confirm: true,
   });
-  if (!f.isConnected) return;
+  if (!result || !f.isConnected) return;
   close();
   toast('Применено и проверено · ' + result.applied);
   await compare(p.ctx, p.id, p.instance);
