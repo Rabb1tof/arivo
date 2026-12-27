@@ -116,6 +116,19 @@ try:
 finally:
     root("unlink", "/srv/arivo/sources/" + source)
 gateway = Gateway(panel.node("proxy-ca")["pem"])
+mutate(panel, "access-log-save", confirm=True,
+       settings=dict(enabled=True, proxy=True, panel=False, domains=[host]))
+def observed():
+    entries = panel.node("access-log", {"host":host})["items"]
+    assert entries and entries[0]["status"] == 200 and entries[0]["instance"] == app["id"]
+    assert entries[0]["origin"] == "traefik" and "×" in entries[0]["client"]
+    assert "private-request-marker" not in json.dumps(entries)
+
+eventually(lambda: gateway.request(host, "/ready", headers={"X-Test": "private-request-marker"}))
+eventually(observed)
+mutate(panel, "access-log-save", confirm=True, settings=dict(enabled=False))
+mutate(panel, "access-log-clear", confirm=True)
+print("ok  optional_traefik_access_collection_masks_addresses_and_excludes_headers")
 unit = app["runtime"]["primary"].split(":", 1)[1]
 def processes():
     return [int(root("systemctl", "show", u, "-p", "MainPID", "--value"))

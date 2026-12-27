@@ -25,7 +25,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
 
 const IDS: [&str; 4] = ["telegram", "discord", "mail", "webhook"];
-const TOPICS: [&str; 4] = ["urgent", "load", "deploy", "summary"];
+const TOPICS: [&str; 5] = ["urgent", "load", "deploy", "summary", "updates"];
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Channel {
@@ -371,6 +371,62 @@ async fn queue(store: &Store, channel: &str, node: &str, message: String) -> Res
 }
 
 impl Notifications {
+    pub(crate) async fn scheduled(
+        &self,
+        db: &Store,
+        server: &str,
+        topic: &'static str,
+        key: String,
+        period: Value,
+        message: String,
+    ) -> Result<()> {
+        let cfg = db.load::<Config>("channels").await?.unwrap_or_default();
+        if let Some(rules) = cfg.rules.get(server) {
+            queue_periodic(db, rules, server, topic, key, period, message).await?;
+            for dest in rules.routes.get(topic).into_iter().flatten() {
+                self.signal(dest);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn summary_now(
+        &self,
+        db: &Store,
+        server: &str,
+        node: &Value,
+        period: i64,
+        send: bool,
+    ) -> Result<()> {
+        let snapshot: crate::metrics::Snapshot = serde_json::from_value(node["snapshot"].clone())
+            .context("Нет свежего состояния сервера")?;
+        let name = node["name"].as_str().unwrap_or(&snapshot.host.name);
+        let message = server_summary(&snapshot, name);
+        db.record(
+            "schedule",
+            Some((server, "scheduler", "done")),
+            message.clone(),
+        )
+        .await?;
+        if !send {
+            return Ok(());
+        }
+        self.scheduled(
+            db,
+            server,
+            "summary",
+            format!("summary:{server}"),
+            json!(period),
+            message,
+        )
+        .await
+    }
+
+    pub(crate) async fn daily_schedules(&self, db: &Store) -> Result<Vec<Value>> {
+        let cfg = db.load::<Config>("channels").await?.unwrap_or_default();
+        Ok(cfg.rules.into_iter().filter(|(_,r)|r.daily).map(|(node,r)|
+            json!({"action":"summary","id":format!("summary-{node}"),"targets":[node],"title":"Ежедневная сводка","cron":format!("{} {} * * *",r.minute,r.hour),"zone":"Europe/Moscow","builtin":"alerts"})).collect())
+    }
     async fn client(&self) -> Result<&reqwest::Client> {
         self.client
             .get_or_try_init(|| async {

@@ -1,0 +1,111 @@
+"""Black-box checks against an unprivileged panel and its temporary database."""
+import json
+from pathlib import Path
+import sqlite3
+import time
+import unittest
+import uuid
+
+from control_scenarios import machine, policy
+from http_scenarios import serve, raw, operation
+
+
+class Maintenance(unittest.TestCase):
+    def setUp(self):
+        fixture=serve()
+        self.owner, code, args=fixture.__enter__()
+        self.addCleanup(fixture.__exit__,None,None,None)
+        self.owner.enroll(code)
+        self.db=Path(args[-1])/"arivo.sqlite"
+
+    def panel(self,endpoint,**kw):
+        return self.owner.send("panel/"+endpoint,kw)
+
+    def test_inventory_and_schedule(self):
+        self.assertEqual(self.panel("software",node="local")["checked"],0)
+        scan=self.panel("scan-software",node="local")
+        self.assertGreaterEqual(scan["count"],3)
+        info=self.panel("software",node="local")
+        self.assertTrue(info["os"] and info["checked"] and info["arch"])
+        self.assertTrue(any(row["kind"]=="panel" and row["managed"] for row in info["rows"]))
+        self.panel("scan-updates",node="local",source="packages")
+        center=self.panel("update-center")
+        self.assertEqual([x["node"] for x in center["servers"]],["local"])
+        self.assertTrue(center["servers"][0]["checked"])
+        self.owner.send("panel/job-preview",dict(cron="0 35 * * *",zone="UTC"),400)
+        self.owner.send("panel/job-preview",dict(cron="* * * * *",zone="Bad/Zone"),400)
+        cron={"cron":"15 9 * * 1-5","zone":"Europe/Moscow"}
+        preview=self.panel("job-preview",**cron)
+        self.assertEqual(len(preview["next"]),3)
+        self.assertTrue(all(b>a for a,b in zip(preview["next"],preview["next"][1:])))
+        spec=dict(**cron,action="inventory",title="Inventory",targets=["local"])
+        self.owner.send("panel/job-save",{"job":spec|{"action":"shell"}},400)
+        self.owner.send("panel/job-save",{"job":spec|{"targets":["local","local"]}},400)
+        job=self.panel("job-save",job=spec)
+        self.owner.send("panel/job-save",{"job":spec},400)
+        self.assertEqual(job["next"],preview["next"])
+        self.panel("job-pause",id=job["id"],paused=True)
+        self.assertTrue(self.panel("jobs")["jobs"][0]["paused"])
+        self.panel("job-run",id=job["id"])
+        for _ in range(120):
+            row=self.panel("jobs")["jobs"][0]
+            if not row["running"]:
+                break
+            time.sleep(.2)
+        self.assertEqual(row["last"]["state"],"done",row)
+        self.assertTrue(row["paused"])
+        self.panel("job-delete",id=job["id"])
+        self.assertEqual(self.panel("jobs")["jobs"],[])
+        summary=self.panel("job-save",job=spec|{"action":"summary","notify":False})
+        self.panel("job-run",id=summary["id"])
+        for _ in range(120):
+            entry=self.panel("jobs")["jobs"][0]
+            if not entry["running"]:
+                break
+            time.sleep(.1)
+        self.assertEqual(entry["last"]["state"],"done",entry)
+        self.panel("job-delete",id=summary["id"])
+        token=self.panel("api-keys",action="create",name="view",policy=policy(zones=["automation"]))["token"]
+        machine(self.owner,token,"control/panel/job-preview",cron)
+        machine(self.owner,token,"control/panel/job-save",operation(job=spec),403)
+        machine(self.owner,token,"control/panel/software",{"node":"local"},403)
+
+    def test_traffic_omits_raw_urls_masks_ip_and_requires_distinct_grants(self):
+        def set_policy(**kw):
+            return self.owner.node("access-log-save",operation(settings=kw,confirm=True))
+        self.assertFalse(self.owner.node("access-log-settings")["settings"]["enabled"])
+        self.owner.node("projects")
+        self.assertEqual(self.owner.node("access-log")["items"],[])
+        set_policy(enabled=True,panel=True,identify=True,network=True)
+        with raw(self.owner,"/api/v1/nodes/local/projects?private=never-save-this",b"{}",
+                 {"X-Forwarded-For":"203.0.113.76","Cookie":"marker=never-save-this"}) as resp:
+            self.assertEqual(resp.status,200)
+        with raw(self.owner,"/api/v1/nodes/local/overview",b"{}",session=False) as resp:
+            self.assertEqual(resp.status,401)
+        rows=self.owner.node("access-log")["items"]
+        self.assertEqual({row["status"] for row in rows},{200,401})
+        self.assertNotIn("never-save-this",json.dumps(rows))
+        self.assertNotIn("203.0.113",json.dumps(rows))
+        self.assertTrue(all(row["client"]=="127.0.0.×" and not row["trusted_proxy"] for row in rows))
+        self.assertEqual(next(row for row in rows if row["status"]==200)["actor"],"owner")
+        self.assertEqual(next(row for row in rows if row["status"]==401)["actor"],"")
+        self.owner.node("access-log-full",expected=400)
+        set_policy(enabled=True,panel=True,identify=True,network=True,full_ip=True)
+        self.owner.node("overview")
+        self.assertTrue(any(row["client"]=="127.0.0.1" for row in self.owner.node("access-log-full")["items"]))
+        token=self.panel("api-keys",action="create",name="logs",policy=policy(zones=["requests"]))["token"]
+        machine(self.owner,token,"control/nodes/local/access-log-full",{},403)
+        masked=machine(self.owner,token,"control/nodes/local/access-log",{})
+        self.assertTrue(all("×" in row["client"] for row in masked["items"]))
+        limited=self.panel("api-keys",action="create",name="one-app",policy=policy(zones=["requests"],targets=[{"node":"local","project":"app"}]))["token"]
+        self.assertEqual(machine(self.owner,limited,"control/nodes/local/access-log",{})["items"],[])
+        set_policy(enabled=False)
+        self.owner.node("overview")
+        self.assertEqual(self.owner.node("access-log")["items"],[])
+        self.owner.node("access-log-clear",operation(confirm=True))
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM requests").fetchone()[0],0)
+
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

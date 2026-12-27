@@ -32,10 +32,25 @@ impl Op {
     pub fn id(&self) -> String {
         format!("{}.{}", self.scope, self.name)
     }
+    pub fn per_server(&self) -> bool {
+        self.scope == "node"
+            || matches!(
+                self.name,
+                "software"
+                    | "scan-software"
+                    | "scan-updates"
+                    | "version-source"
+                    | "version-reminder"
+                    | "update-center"
+            )
+    }
     pub fn needs_human(&self) -> bool {
         matches!(
             self.name,
             "ports-apply"
+                | "access-log-save"
+                | "access-log-clear"
+                | "job-delete"
                 | "ports-confirm"
                 | "proxy-apply"
                 | "proxy-confirm"
@@ -71,11 +86,131 @@ impl Op {
                     | "deployment-tasks"
                     | "log-export"
                     | "service-log-export"
+                    | "access-log"
                     | "remove-instance"
             )
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "node",
+        "access-log",
+        "requests",
+        "read",
+        "История входящих обращений со скрытыми IP",
+    ),
+    Op::new(
+        "node",
+        "access-log-full",
+        "addresses",
+        "read",
+        "Полные адреса входящих обращений",
+    ),
+    Op::new(
+        "node",
+        "access-log-settings",
+        "requests",
+        "read",
+        "Параметры сбора и хранения обращений",
+    ),
+    Op::new(
+        "node",
+        "access-log-save",
+        "requests",
+        "change",
+        "Настроить сбор обращений",
+    ),
+    Op::new(
+        "node",
+        "access-log-clear",
+        "requests",
+        "delete",
+        "Очистить историю обращений",
+    ),
+    Op::new(
+        "panel",
+        "software",
+        "servers",
+        "read",
+        "Инвентаризация установленного ПО",
+    ),
+    Op::new(
+        "panel",
+        "scan-software",
+        "servers",
+        "change",
+        "Обновить снимок программ",
+    ),
+    Op::new(
+        "panel",
+        "scan-updates",
+        "updates",
+        "change",
+        "Проверить доступные версии",
+    ),
+    Op::new(
+        "panel",
+        "update-center",
+        "updates",
+        "read",
+        "Сводка обновлений",
+    ),
+    Op::new(
+        "panel",
+        "version-source",
+        "updates",
+        "change",
+        "Назначить источник версии",
+    ),
+    Op::new(
+        "panel",
+        "version-reminder",
+        "updates",
+        "change",
+        "Отложить или пропустить версию",
+    ),
+    Op::new(
+        "panel",
+        "jobs",
+        "automation",
+        "read",
+        "Расписания и результаты заданий",
+    ),
+    Op::new(
+        "panel",
+        "job-preview",
+        "automation",
+        "read",
+        "Ближайшие запуски расписания",
+    ),
+    Op::new(
+        "panel",
+        "job-save",
+        "automation",
+        "change",
+        "Сохранить задание",
+    ),
+    Op::new(
+        "panel",
+        "job-pause",
+        "automation",
+        "change",
+        "Приостановить или продолжить задание",
+    ),
+    Op::new(
+        "panel",
+        "job-delete",
+        "automation",
+        "delete",
+        "Удалить задание",
+    ),
+    Op::new(
+        "panel",
+        "job-run",
+        "automation",
+        "change",
+        "Запустить задание сейчас",
+    ),
     Op::new(
         "panel",
         "nodes",

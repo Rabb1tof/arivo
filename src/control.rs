@@ -77,6 +77,7 @@ impl Actor {
             .strip_prefix("Bearer ")?;
         let key = Key::authenticate(&s.node.db, token).await?;
         Trace::user(&key.name);
+        crate::requests::identity(&format!("API · {}", key.name));
         Trace::method("API");
         Some(key.into())
     }
@@ -129,7 +130,7 @@ async fn available(s: &Web, a: &Actor) -> Result<Value> {
         let allowed = OPS
             .iter()
             .filter_map(|op| {
-                if op.scope == "panel" && t.node != "local" && op.name != "nodes" {
+                if !op.per_server() && t.node != "local" && op.name != "nodes" {
                     return None;
                 }
                 let mode = a.policy.mode_for(op, &t.node, &resource);
@@ -317,7 +318,7 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     ensure!(agent_allows(server, op), "Агент в режиме наблюдения");
     // Fleet-wide requests must not smuggle an unrelated server through a
     // nested placement, delivery target, retry, or previously saved plan.
-    if op.scope == "panel"
+    if !op.per_server()
         && !matches!(
             op.name,
             "nodes"
@@ -354,6 +355,12 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нет доступа к журналу проекта"
         );
     }
+    if op.name == "access-log-full" {
+        ensure!(
+            p.operations.iter().any(|id| id == "node.access-log"),
+            "Нужно право просмотра обращений"
+        );
+    }
     if data["config"].get("connections").is_some() || data.get("git_access").is_some() {
         ensure!(
             p.operations.iter().any(|v| v == "node.source-access"),
@@ -379,6 +386,13 @@ async fn invoke(
 ) -> Result<Value> {
     let op = permission::lookup(scope, name).ok_or(Denied)?;
     ensure!(data.is_object(), "Ожидается объект JSON");
+    let chosen = if scope == "panel" && op.per_server() {
+        // A delegated aggregate may only request the named node.
+        Some(text(&data, "node").map_err(|_| Denied)?.to_owned())
+    } else {
+        None
+    };
+    let node = chosen.as_deref().unwrap_or(node);
     let mode = authorize(s, a, op, node, &data).await.map_err(|_| Denied)?;
     if (op.right == "read" && mode == Mode::Allow)
         || matches!(
@@ -401,6 +415,15 @@ async fn execute(
     let p = &a.policy;
     if op.name == "nodes" {
         return Ok(p.visible(&s.fleet.nodes(&s.node).await?));
+    }
+    let mut data = data;
+    if op.name == "access-log" && !p.permits(node, "") {
+        data["allowed_targets"] = json!(
+            p.targets
+                .iter()
+                .filter(|t| t.node == node)
+                .collect::<Vec<_>>()
+        );
     }
     let mut value = if op.scope == "node" {
         node_call(s, node, op.name, data).await?

@@ -31,7 +31,7 @@ impl Store {
             PRAGMA trusted_schema=OFF;",
         )?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version <= 4, "Database is newer than this binary");
+        ensure!(version <= 5, "Database is newer than this binary");
         if version == 0 {
             c.execute_batch(include_str!("../schema.sql"))?;
         }
@@ -43,6 +43,9 @@ impl Store {
         }
         if version < 4 {
             c.execute_batch(include_str!("../migrations/004-audit.sql"))?;
+        }
+        if version < 5 {
+            c.execute_batch(include_str!("../migrations/005-requests.sql"))?;
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(c)),

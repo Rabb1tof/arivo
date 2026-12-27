@@ -490,7 +490,10 @@ async fn traefik_live() -> Result<()> {
     ]);
     let hosts = ["panel.test", "alias.test", "web.test", "app.test"];
     let certs = tls(dir, &hosts)?;
-    let config = Config::render(&all, &certs, &params)?;
+    let mut config = Config::render(&all, &certs, &params)?;
+    let requests = dir.join("access.jsonl");
+    crate::requests::proxy::traefik(&mut config.startup);
+    config.startup["accessLog"]["filePath"] = json!(requests);
     let secure = config.address("secure")?;
     let private = config.address("control")?;
     config.assets(dir)?;
@@ -566,6 +569,17 @@ async fn traefik_live() -> Result<()> {
             response.text().await?,
             format!("{name} {path} app=preserved")
         );
+    }
+    let log_rows = fs::read_to_string(&requests)?;
+    assert!(log_rows.contains("DownstreamStatus") && log_rows.contains("ClientAddr"));
+    for field in [
+        "RequestPath",
+        "Cookie",
+        "Authorization",
+        "a=b&c=d",
+        "app=preserved",
+    ] {
+        assert!(!log_rows.contains(field), "{field}");
     }
     let direct = format!("http://{}/", config.address("port18080")?);
     assert_eq!(

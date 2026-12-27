@@ -22,9 +22,12 @@ use tokio::sync::{Semaphore, watch};
 
 #[path = "control.rs"]
 mod control;
+#[path = "maintenance.rs"]
+mod maintenance;
 
 #[derive(Clone)]
 struct Web {
+    listen: SocketAddr,
     node: Node,
     auth: Auth,
     notify: crate::notify::Notifications,
@@ -36,6 +39,7 @@ struct Web {
     streams: Arc<Semaphore>,
     transition: watch::Sender<Option<ProxyTransition>>,
     control: control::Control,
+    maintenance: maintenance::Maintenance,
 }
 #[derive(Clone, Copy)]
 pub struct TlsListener;
@@ -70,7 +74,11 @@ pub async fn router(
     });
     let rollout = crate::rollout::Rollout::new(node.clone(), fleet.clone());
     tokio::spawn(rollout.clone().run());
+    node.requests
+        .start(node.db.clone(), node.broker.clone())
+        .await?;
     let state = Web {
+        listen,
         placements: crate::placement::Placements::default(),
         rollout,
         fleet,
@@ -82,7 +90,9 @@ pub async fn router(
         streams: Arc::new(Semaphore::new(20)),
         transition: watch::channel(None).0,
         control: control::Control::default(),
+        maintenance: maintenance::Maintenance::default(),
     };
+    tokio::spawn(maintenance::run(state.clone()));
     let app = routes(state.clone());
     if lan.is_some() {
         state.access.start_lan(lan, app.clone())?;
@@ -202,7 +212,36 @@ fn normalize_host(req: &mut Request) -> Option<String> {
     req.headers_mut().insert(header::HOST, name.parse().ok()?);
     Some(name)
 }
-async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response {
+async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
+    if !s.node.requests.panel() || req.uri().path().contains("/access-log") {
+        return secure_inner(s, req, next).await;
+    }
+    let address = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|r| r.0)
+        .or_else(|| {
+            req.extensions()
+                .get::<axum::extract::ConnectInfo<crate::peer::Connection>>()
+                .map(|r| r.0.socket)
+        });
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let event = crate::requests::panel_event(
+        host,
+        address,
+        s.listen,
+        req.method().as_str(),
+        req.uri().path(),
+        req.extensions().get::<TlsListener>().is_some(),
+    );
+    let log = s.node.requests.clone();
+    crate::requests::capture(&log, event, secure_inner(s, req, next)).await
+}
+async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     let Ok(_permit) = s.connections.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -281,6 +320,9 @@ async fn secure(State(s): State<Web>, mut req: Request, next: Next) -> Response 
     } else {
         peer
     };
+    if let Some(ip) = audit_ip {
+        crate::requests::trusted(ip);
+    }
     let trace = crate::trace::Trace::from_peer(audit_ip, agent);
     let mut res = trace.scope(next.run(req)).await;
     let h = res.headers_mut();
@@ -374,6 +416,7 @@ async fn grant(s: &Web, h: &HeaderMap) -> Option<Grant> {
         .join("; ");
     let grant = s.auth.check(token, &origin(s, h)?, &cookies).await?;
     crate::trace::Trace::user(&grant.owner);
+    crate::requests::identity(&grant.owner);
     Some(grant)
 }
 fn session_cookie(response: &mut Response, token: &str, value: &str, origin: &str, scoped: bool) {
@@ -410,7 +453,7 @@ async fn auth_handler(
     let g = grant(&s, &h).await;
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
-            info["access_version"] = json!(1);
+            info["access_version"] = json!(2);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});
                 if let Some(id) = g.member {
@@ -472,6 +515,12 @@ async fn auth_handler(
         return response;
     }
     let result = s.auth.handle(&action, &origin, &data, g).await;
+    if let Ok(v) = &result
+        && v["token"].is_string()
+        && let Some(name) = v["owner"].as_str()
+    {
+        crate::requests::identity(name);
+    }
     if browser
         && let Ok(info) = &result
         && let Some(token) = info["token"].as_str()
@@ -703,6 +752,9 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
     let db = &s.node.db;
     let human = || grant.ok_or_else(|| anyhow::anyhow!("Потребуется подтверждение владельца"));
     match action {
+        "software" | "scan-software" | "scan-updates" | "update-center" | "version-source"
+        | "version-reminder" | "jobs" | "job-preview" | "job-save" | "job-pause" | "job-delete"
+        | "job-run" => maintenance::call(s, action, data).await,
         "access" => Ok(s.access.describe(&s.node)),
         "access-check" => {
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;

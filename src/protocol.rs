@@ -22,7 +22,7 @@ fn visible(actor: &Actor, op: &Op) -> bool {
     actor.policy.targets.iter().any(|t| {
         let id = format!("{}:{}", t.project, t.instance);
         actor.policy.mode_for(op, &t.node, &id) != Mode::Deny
-            && (op.scope == "node" || op.name == "nodes" || t.node == "local")
+            && (op.per_server() || op.name == "nodes" || t.node == "local")
     })
 }
 
@@ -198,6 +198,40 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("days", "integer", false),
             ("period", "string", false),
         ],
+        "software" | "scan-software" | "scan-updates" => {
+            &[("node", "string", true), ("source", "string", false)]
+        }
+        "update-center" => &[("node", "string", true)],
+        "version-source" => &[
+            ("node", "string", true),
+            ("key", "string", true),
+            ("source", "string", true),
+        ],
+        "version-reminder" => &[
+            ("node", "string", true),
+            ("key", "string", true),
+            ("action", "string", true),
+            ("version", "string", true),
+        ],
+        "job-preview" => &[("cron", "string", true), ("zone", "string", true)],
+        "job-save" => &[("job", "object", true)],
+        "job-pause" | "job-delete" | "job-run" => {
+            &[("id", "string", true), ("paused", "boolean", false)]
+        }
+        "access-log" | "access-log-full" => &[
+            ("from", "integer", false),
+            ("to", "integer", false),
+            ("before", "integer", false),
+            ("host", "string", false),
+            ("address", "string", false),
+            ("port", "integer", false),
+            ("status", "integer", false),
+            ("instance", "string", false),
+            ("origin", "string", false),
+            ("limit", "integer", false),
+        ],
+        "access-log-save" => &[("settings", "object", true), ("confirm", "boolean", true)],
+        "access-log-clear" => &[("confirm", "boolean", true)],
         "save-cleanup" => &[("policy", "object", true)],
         "cleanup-run" => &[("confirmed", "string", true)],
         "system-update" => &[("action", "string", true), ("version", "string", false)],
