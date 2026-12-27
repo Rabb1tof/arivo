@@ -53,6 +53,22 @@ def packages(panel):
     print("ok  trusted component dependency review, API restriction, install, exact version, repeat and no reboot")
 
 
+def smart(panel):
+    # Keep system changes confined to the same disposable hosted Linux worker.
+    before=mutate(panel,"disk-devices")
+    if not before["supported"]:
+        plan=panel.node("package-install-plan",dict(component="smartmontools"))
+        assert not plan["blocked"] and any(p["name"]=="smartmontools" and p["trusted"] for p in plan["changes"])
+        request={k:plan[k] for k in ("transaction","plan","start","end")}
+        request.update(component="smartmontools",confirm=True,impact=plan["possible_reboot"])
+        assert mutate(panel,"package-install",**request)["applied"]
+    after=mutate(panel,"disk-devices")
+    assert after["supported"] and isinstance(after["devices"],list)
+    assert all("serial_number" not in p and "serial_number" not in (p.get("smart") or {}) for p in after["devices"])
+    assert root("dpkg-query","-W","-f="+chr(36)+"{Status}","smartmontools")=="install ok installed"
+    print("ok  SMART component package and device recheck on a virtual machine, installed now:",not before["supported"])
+
+
 def wait_for(panel, desired):
     deadline=time.monotonic()+145
     while time.monotonic()<deadline:
@@ -115,4 +131,5 @@ if __name__=="__main__":
     assert os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
     panel=connect()
     packages(panel)
+    smart(panel)
     sequential(panel)

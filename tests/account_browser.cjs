@@ -13,6 +13,55 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     browsed = [];
   const routes = /\/nodes\/local\/source-access$/;
   const access = 'fixture-value-only-in-request';
+  const packages = /\/nodes\/local\/package-[a-z-]+$/;
+  const packageCalls = [];
+  let hasSSH = false;
+  await page.route(packages, async (r) => {
+    const op = r.request().url().split('/').pop();
+    const data = r.request().postDataJSON();
+    packageCalls.push({ op, data });
+    const send = (json) => r.fulfill({ json });
+    if (op === 'package-requirements')
+      return send({
+        manager: 'apt',
+        tools: [
+          {
+            kind: 'ssh',
+            required: data.ssh,
+            ready: hasSSH,
+            providers: ['openssh-client'],
+            reason: 'Для создания ключа нужен OpenSSH.',
+          },
+        ],
+      });
+    assert.equal(data.component, 'openssh-client');
+    if (op === 'package-install-plan')
+      return send({
+        changes: [
+          {
+            id: 'openssh-client:amd64',
+            arch: 'amd64',
+            name: 'openssh-client',
+            version: '9.6p1',
+            source: 'Ubuntu',
+          },
+        ],
+        blocked: [],
+        plan: 'ssh-client',
+        transaction: 'checked',
+        start: 1770000000,
+        end: 1770001800,
+        services: [],
+        system: { kernel: '6.8.0' },
+        download: 1024,
+        space: 1024,
+      });
+    assert.equal(op, 'package-install');
+    assert.equal(data.plan, 'ssh-client');
+    assert.equal(data.confirm, true);
+    hasSSH = true;
+    return send({ applied: true });
+  });
   await page.route(routes, async (r) => {
     const data = r.request().postDataJSON();
     const send = (json) => r.fulfill({ json });
@@ -79,6 +128,24 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('deploy-key').click();
     await by('[data-form=create-git-key]').waitFor();
     await page.setViewportSize({ width: 375, height: 815 });
+    await assertNoOverflow(page);
+    await dlg('remember').uncheck();
+    await submit('create-git-key');
+    await act('key-plan-component').click();
+    await act('os-back').click();
+    assert.equal(await dlg('remember').isChecked(), false);
+    assert.equal(await dlg('url').inputValue(), 'https://github.com/group/private');
+    assert(!hasSSH && saved.length === 0);
+    await dlg('remember').check();
+    await submit('create-git-key');
+    await act('key-plan-component').click();
+    await submit('os-approve');
+    await by('[data-progress]').filter({ hasText: 'openssh-client установлен' }).waitFor();
+    assert.equal(await dlg('remember').isChecked(), true);
+    assert.equal(await dlg('url').inputValue(), 'https://github.com/group/private');
+    assert(hasSSH && saved.length === 0);
+    assert.equal(packageCalls.filter((p) => p.op === 'package-install').length, 1);
+    assert(!JSON.stringify(packageCalls).includes('github.com'));
     await assertNoOverflow(page);
     await submit('create-git-key');
     await by('#ssh-copy').waitFor();
@@ -150,6 +217,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     );
     await shot('github-project-chosen');
   } finally {
+    await page.unroute(packages);
     await page.unroute(routes);
     await page.setViewportSize(wide);
     await nav('overview');

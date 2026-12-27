@@ -467,6 +467,9 @@ onForm('os-preview', async (d, f) => {
   await review('upgrade', request);
 });
 
+const packageActions = new WeakMap();
+on('os-back', (_, b) => packageActions.get(b)?.());
+on('os-retry-index', (_, b) => packageActions.get(b)?.());
 export async function review(mode, request, inline = null) {
   const node = inline?.node || state.node;
   const valid = () => (inline ? inline.valid() : node === state.node);
@@ -475,17 +478,64 @@ export async function review(mode, request, inline = null) {
     html`<div id="os-wait" role="status">Менеджер пакетов проверяет версии и зависимости…</div>`,
   );
   const marker = $('#os-wait');
+  const footer = (canApply, offerIndex = false) =>
+    html`<div class="actions">
+      ${inline?.back ? button('os-back', 'Назад') : button('close', canApply ? 'Отмена' : 'Закрыть')}
+      ${offerIndex && inline?.back && mode === 'install' ? button('os-retry-index', 'Обновить список из репозиториев', { symbol: 'rotate' }) : ''}
+    </div>`;
+  function actions() {
+    const back = $('#modal [data-action=os-back]');
+    const index = $('#modal [data-action=os-retry-index]');
+    if (back) packageActions.set(back, inline.back);
+    if (index)
+      packageActions.set(index, () =>
+        confirmAction(
+          'Обновить список пакетов?',
+          nodeName(state.nodes.find((n) => n.id === node) || { id: node }) +
+            ' получит свежий список из репозиториев. Пакеты не изменятся.',
+          'Обновить список',
+          async () => {
+            if (!valid()) throw Error('Проверьте выбранный сервер заново.');
+            dialog(
+              'Проверка пакетов',
+              html`<div id="os-index-progress">${waiting('package-refresh')}</div>`,
+            );
+            const progress = $('#os-index-progress');
+            try {
+              const answer = await mutate('package-refresh', {}, node);
+              if (!progress.isConnected || !valid()) return;
+              if (answer.state === 'pending') {
+                progress.textContent = 'Запрос отправлен владельцу на подтверждение.';
+                return;
+              }
+              return review(mode, request, inline);
+            } catch (e) {
+              if (progress.isConnected)
+                paint(
+                  progress,
+                  html`<p role="alert">${e.message}</p>
+                    ${footer(false, true)}`,
+                );
+              actions();
+            }
+          },
+          'primary',
+        ),
+      );
+  }
   const op = 'package-' + mode;
   let r;
   try {
     r = await call(op + '-plan', request, undefined, node);
   } catch (e) {
-    if (marker.isConnected)
+    if (marker.isConnected) {
       dialog(
         'Не удалось построить план',
         html`<p role="alert">${e.message}</p>
-          ${button('close', 'Закрыть')}`,
+          ${footer(false, true)}`,
       );
+      actions();
+    }
     return;
   }
   if (!marker.isConnected) return;
@@ -539,33 +589,20 @@ export async function review(mode, request, inline = null) {
             )
           : ''
       }
-      <div>${button('close', canApply ? 'Отмена' : 'Закрыть')}</div>
+      ${footer(canApply, !!r.blocked.length)}
     </div>`,
   );
+  actions();
   if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request, inline });
 }
 onForm('os-approve', async (d, f) => {
   const scope = plans.get(f);
-  if (scope?.inline) {
-    if (!scope.inline.valid())
-      throw Error('Сервер или способ запуска изменился. Проверьте компоненты заново.');
-    const { r, op, request } = scope;
-    if (r.possible_reboot && !d.impact)
-      throw Error('Подтвердите, что учли возможную перезагрузку.');
-    return scope.inline.apply(op, {
-      ...request,
-      start: r.start,
-      end: r.end,
-      plan: r.plan,
-      transaction: r.transaction,
-      confirm: true,
-      impact: !!d.impact,
-    });
-  }
-  const { node, r, op, request } = plans.get(f);
-  if (node !== state.node) throw Error('Сервер изменился. Откройте расчёт повторно.');
+  if (!scope) throw Error('Откройте расчёт повторно.');
+  const { node, r, op, request, inline } = scope;
+  if (inline ? !inline.valid() : node !== state.node)
+    throw Error('Сервер или способ запуска изменился. Проверьте компоненты заново.');
   if (r.possible_reboot && !d.impact) throw Error('Подтвердите, что учли возможную перезагрузку.');
-  const reply = await runPackage(node, op, {
+  const payload = {
     ...request,
     start: r.start,
     end: r.end,
@@ -573,7 +610,9 @@ onForm('os-approve', async (d, f) => {
     transaction: r.transaction,
     confirm: true,
     impact: !!d.impact,
-  });
+  };
+  if (inline) return inline.apply(op, payload);
+  const reply = await runPackage(node, op, payload);
   if (!reply || node !== state.node) return;
   toast(
     reply.scheduled

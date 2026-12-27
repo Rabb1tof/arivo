@@ -1,7 +1,7 @@
 // Test only fixture replies. No host package manager or disk device is contacted.
 const assert = require('node:assert/strict');
 
-module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
+module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex }) => {
   const wide = page.viewportSize(),
     mobile = { width: 360, height: 800 };
   const by = (s) => page.locator(s);
@@ -16,6 +16,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     smart = false,
     upgraded = false,
     smartReads = 0,
+    refreshed = 0,
     blocked = true,
     unlock;
   const wait = new Promise((resolve) => {
@@ -62,7 +63,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         choices: [pkg('openssh-client'), git],
         updates: upgraded ? [] : [git],
       });
+    if (op === 'package-refresh') return send({ refreshed: ++refreshed });
     if (op === 'package-install-plan' || op === 'package-upgrade-plan') {
+      if (d.component === 'smartmontools' && !refreshed) {
+        expectMissingIndex();
+        return r.fulfill({ status: 400, json: { error: 'В локальном индексе нет smartmontools' } });
+      }
       const changes = [
         d.packages ? git : pkg(d.component),
         { ...pkg('libfixture'), dependency: true },
@@ -178,8 +184,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('disk-devices').click();
     await act('smart-install').click();
     await by('dialog')
+      .getByText(/В локальном индексе нет smartmontools/)
+      .waitFor();
+    await act('os-retry-index').click();
+    assert.equal(refreshed, 0);
+    await act('confirm').click();
+    await by('dialog')
       .getByText(/smartmontools · amd64/)
       .waitFor();
+    assert.equal(refreshed, 1);
     assert.equal(writes.length, 2);
     await by('[data-form=os-approve] [type=submit]').click();
     await by('dialog')

@@ -18,7 +18,8 @@ import {
   confirmAction,
   stamp,
 } from './components.js';
-import { state, mutate, requestId } from './client.js';
+import { state, call, mutate, requestId, signedIn } from './client.js';
+import { review } from './packages.js';
 import { selected } from './placements.js';
 import { serverTitle } from './sources.js';
 import {
@@ -346,7 +347,7 @@ function keyLink(item, original) {
   }
   return option;
 }
-function keySetup(f, initial = '') {
+function keySetup(f, initial = '', previous = null) {
   const nodes = targets(f);
   if (!nodes.length) throw Error('Сначала выберите сервер.');
   const original = initial ? gitURL(initial) : '';
@@ -365,7 +366,7 @@ function keySetup(f, initial = '') {
         ${select('provider', 'Git-сервер', gitProviders, provider)}
         ${
           f
-            ? html`${toggle('remember', 'Сохранить для обновлений этого проекта', true)}
+            ? html`${toggle('remember', 'Сохранить для обновлений этого проекта', previous ? previous.remember : true)}
                 <small
                   >Если снять отметку, доступ истечёт через 15 минут или после первого
                   деплоя.</small
@@ -374,6 +375,7 @@ function keySetup(f, initial = '') {
                 >Подключение сохранится на выбранном сервере только для этого репозитория.</small
               >`
         }
+        <div data-key-tools role="status"></div>
         <small data-progress role="status"></small>
       `,
       'Создать SSH-ключ',
@@ -408,8 +410,96 @@ function keySetup(f, initial = '') {
     }
   }
   update();
+  if (previous) {
+    d.elements.provider.value = previous.provider;
+    d.querySelector('[data-progress]').textContent = previous.message;
+  }
   d.elements.url.addEventListener('input', update);
 }
+// A pasted HTTPS link can turn into an SSH clone here. Check all destinations
+// before generating even the first key. No repository URL is needed to do so.
+async function keyTools(form, nodes) {
+  const setup = forms.get(form);
+  const slot = form.querySelector('[data-key-tools]');
+  slot.replaceChildren();
+  for (const node of nodes) {
+    form.querySelector('[data-progress]').textContent =
+      'Проверяем Git и OpenSSH · ' + serverTitle(node);
+    // Older agents may already have the tools but no requirements endpoint.
+    const report = await call(
+      'package-requirements',
+      { method: 'systemd', git: true, ssh: true },
+      undefined,
+      node,
+    ).catch(() => null);
+    if (!form.isConnected || !current(setup.f, nodes)) return false;
+    const missing = report?.tools?.find(
+      (t) => ['ssh', 'git'].includes(t.kind) && t.required && !t.ready,
+    );
+    if (!missing) continue;
+    const pkg = missing.providers?.find((p) =>
+      ['git', 'openssh-client', 'openssh-clients'].includes(p),
+    );
+    setup.missing = { node, pkg };
+    paint(
+      slot,
+      html`<p>${serverTitle(node)} · ${missing.reason}</p>
+        ${report.manager && pkg ? button('key-plan-component', 'Проверить установку ' + pkg) : html`<small>Проверьте доступ к пакетам и поддержку APT или DNF.</small>`}`,
+    );
+    return false;
+  }
+  return true;
+}
+on('key-plan-component', (_, b) => {
+  const form = b.form;
+  const {
+    f,
+    nodes,
+    missing: { node, pkg },
+  } = forms.get(form);
+  const valid = () => signedIn() && current(f, nodes);
+  if (!valid()) throw Error('Выберите исходный сервер.');
+  const original = gitURL(form.elements.url.value);
+  const previous = {
+    provider: form.elements.provider.value,
+    remember: !!form.elements.remember?.checked,
+  };
+  const restore = (message) => {
+    if (valid()) keySetup(f, original, { ...previous, message });
+  };
+  return review(
+    'install',
+    { component: pkg },
+    {
+      node,
+      valid,
+      back: () => restore(''),
+      async apply(op, payload) {
+        dialog(
+          'Установка компонента',
+          html`<p id="key-install-progress" role="status">
+            Устанавливаем ${pkg} и проверяем версию на ${serverTitle(node)}…
+          </p>`,
+        );
+        const progress = $('#key-install-progress');
+        let note;
+        try {
+          const answer = await mutate(op, payload, node);
+          note =
+            answer.state === 'pending'
+              ? 'Запрос на установку отправлен владельцу.'
+              : pkg + ' установлен. Можно продолжить создание ключа.';
+        } catch (e) {
+          note = e.message;
+        }
+        if (!valid()) return;
+        if (f) f.querySelector('[data-action=recheck-tools]')?.click();
+        if (progress.isConnected) restore(note);
+        else toast(note);
+      },
+    },
+  );
+});
 on('deploy-key', (_, b) => {
   const f =
     b.form?.id === 'deploy-form' ? b.form : forms.get(b.form)?.f || profilesView()?.f || null;
@@ -441,6 +531,14 @@ onForm('create-git-key', async (d, form) => {
   const submit = form.querySelector('button[type=submit]');
   submit.disabled = true;
   try {
+    if (!(await keyTools(form, nodes))) return;
+    if (
+      gitURL(form.elements.url.value) !== original ||
+      form.elements.provider.value !== d.provider ||
+      (f && !!form.elements.remember.checked !== !!d.remember)
+    ) {
+      throw Error('Параметры изменились. Проверьте ссылку и нажмите «Создать SSH-ключ» ещё раз.');
+    }
     for (const node of nodes) {
       busy.textContent = 'Создаём ключ · ' + serverTitle(node);
       const key = await request(node, 'save', payload);

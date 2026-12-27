@@ -149,10 +149,10 @@ export async function diskPanel(signal) {
               <details class="disk-group">
                 <summary>Расширенные настройки</summary>
                 <p>
-                  При наличии smartctl можно проверить состояние накопителей. Здесь же можно
-                  подключить подготовленный раздел только для чтения.
+                  Проверьте состояние накопителей по SMART. Если нужна утилита smartctl, панель
+                  предложит её установить. Здесь же можно подключить раздел для чтения.
                 </p>
-                ${button('disk-devices', 'Проверить накопители', { symbol: 'disk' })}
+                ${button('disk-devices', 'Накопители и SMART', { symbol: 'disk' })}
               </details>`
       }
     </div>`,
@@ -274,20 +274,22 @@ function devicesReport(report, note = '') {
             >`
           : ''
       }
-      <h3>Подключение для чтения</h3>
-      ${report.prepared.map(
-        (row) =>
-          html`<article class="grant-row">
-            <b>${row.target}</b><small class="break">${row.fs} · UUID ${row.uuid}</small>
-            ${button('disk-review', 'Проверить подключение', { id: row.target })}
-          </article>`,
-      )}
-      ${report.prepared.length ? '' : empty(report.table ? 'Нет подготовленных точек подключения.' : 'Не удалось проверить /etc/fstab.')}
-      <small
-        >Доступны подготовленные администратором разделы ext4 по UUID с пустым каталогом в /mnt.
-        Обязательные параметры в /etc/fstab — noauto,ro,nodev,noexec,nosuid,noload и 0 0. Панель не
-        меняет разметку и не форматирует диски.</small
-      >
+      <details ${report.prepared.length ? 'open' : ''}>
+        <summary>Подключить раздел для чтения</summary>
+        ${report.prepared.map(
+          (row) =>
+            html`<article class="grant-row">
+              <b>${row.target}</b><small class="break">${row.fs} · UUID ${row.uuid}</small>
+              ${button('disk-review', 'Проверить подключение', { id: row.target })}
+            </article>`,
+        )}
+        ${report.prepared.length ? '' : empty(report.table ? 'Нет подготовленных точек подключения.' : 'Не удалось проверить /etc/fstab.')}
+        <small
+          >Доступны подготовленные администратором разделы ext4 по UUID с пустым каталогом в /mnt.
+          Обязательные параметры в /etc/fstab — noauto,ro,nodev,noexec,nosuid,noload и 0 0. Панель
+          не меняет разметку и не форматирует диски.</small
+        >
+      </details>
     </div>`,
   );
 }
@@ -303,6 +305,9 @@ on('smart-install', () => {
     {
       node,
       valid,
+      back: () => {
+        if (valid()) anchor.click();
+      },
       async apply(op, payload) {
         dialog(
           'Диагностика дисков',
