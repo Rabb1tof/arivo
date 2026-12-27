@@ -136,6 +136,7 @@ impl Machine {
                         action: Op::Apply,
                         expected,
                         request_id,
+                        ..
                     } => {
                         assert_eq!(expected.as_deref(), Some(TARGET));
                         assert!(request_id.is_some() && request_id != attempt);

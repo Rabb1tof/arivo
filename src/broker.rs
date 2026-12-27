@@ -67,6 +67,8 @@ pub enum Task {
     },
     Observe {
         settings: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_agent: bool,
     },
     Software,
     Inventory,
@@ -108,6 +110,8 @@ pub enum Task {
     },
     Update {
         action: crate::update::Op,
+        #[serde(default, skip_serializing_if = "crate::update::Track::initial")]
+        track: crate::update::Track,
         expected: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<uuid::Uuid>,
@@ -472,7 +476,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
-        Task::Observe { settings } => crate::requests::proxy::handle(root, settings).await,
+        Task::Observe {
+            settings,
+            user_agent,
+        } => crate::requests::proxy::handle(root, settings, user_agent).await,
         Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
         Task::Diagnosis { id } => crate::diagnosis::executor(root, &id).await,
         Task::Systemd { action, data } => {
@@ -520,7 +527,8 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             action,
             expected,
             request_id,
-        } => crate::update::broker(action, expected, request_id).await,
+            track,
+        } => crate::update::broker(action, expected, request_id, track).await,
         Task::PrivateAccess { enabled, host } => crate::lan::persist(root, enabled, host),
         Task::PanelDomain {
             active,

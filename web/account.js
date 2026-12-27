@@ -93,6 +93,17 @@ export async function accountSettings() {
       </div>
       <div class="col">
         ${teamEntry()}
+        ${
+          !state.member
+            ? html`<div class="card pad spread wrap">
+                <div>
+                  <h2>Подключения к Git</h2>
+                  <small>GitHub, личные серверы и ключи репозиториев</small>
+                </div>
+                ${button('source-profiles', 'Настроить Git', { symbol: 'branch' })}
+              </div>`
+            : ''
+        }
         ${card(
           'Владелец',
           html`${facts([

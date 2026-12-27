@@ -45,6 +45,32 @@ class Delegation(unittest.TestCase):
         self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
         return reply["key"]["id"],reply["token"]
 
+    def test_prerelease_track_requires_permission_and_cannot_self_approve(self):
+        _, read = self.issue(policy(zones=["updates"]))
+        _, admin = self.issue(policy(zones=["updates"], rights=["read", "change", "install"],mode="allow"))
+        _, blocked = self.issue(policy(zones=["applications"]))
+        prefix = "control/panel/"
+        self.assertEqual(machine(self.owner,read,prefix+"release",{})["release"]["track"],"installed")
+        machine(self.owner,blocked,prefix+"release",{},403)
+        args=dict(track="prerelease",request_id=str(uuid.uuid4()))
+        machine(self.owner,read,prefix+"release-track",args,403)
+        machine(self.owner,admin,prefix+"release-track",dict(args,track="other"),400)
+        pending=machine(self.owner,admin,prefix+"release-track",args,202)
+        self.assertEqual(pending["state"],"pending")
+        self.assertIn("Предрелизы",pending["summary"].values())
+        self.assertEqual(self.owner.send("panel/release")["release"]["track"],"installed")
+        self.owner.send("panel/decision",dict(id=args["request_id"],approve=False))
+        for key,ok in [(admin,True),(read,False),(blocked,False)]:
+            packet=dict(jsonrpc="2.0",id=62,method="tools/call",params=dict(name="panel_release_track",
+                arguments=dict(track="stable",request_id=str(uuid.uuid4()))))
+            reply=machine(self.owner,key,"mcp",packet)["result"]
+            self.assertEqual(reply["isError"],not ok)
+            if ok:
+                proposal=json.loads(reply["content"][0]["text"])
+                self.assertEqual(proposal["state"],"pending")
+        self.owner.send("panel/release-track",{"track":"file:///other"},400)
+        self.owner.node("system-update",dict(action="apply",version="5.6.7-rc.1",request_id=str(uuid.uuid4())),400)
+
     def test_scoped_login_invite_revoke_and_server_side_filters(self):
         for project in ("shop","other"):
             for instance in ("dev","prod"):

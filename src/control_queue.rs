@@ -306,6 +306,23 @@ pub(super) async fn submit(
             ));
         }
     }
+    if matches!(
+        op.name,
+        "release-track" | "start-release" | "retry-release" | "system-update"
+    ) {
+        if let Some(track) = data.get("track") {
+            let name: crate::update::Track =
+                serde_json::from_value(track.clone()).context("Выберите канал")?;
+            details["Канал"] = json!(match name {
+                crate::update::Track::Installed => "Канал установщика",
+                crate::update::Track::Stable => "Стабильные выпуски",
+                crate::update::Track::Prerelease => "Предрелизы",
+            });
+        }
+        if crate::update::preview(field(&data, "version")) || data["accept_prerelease"] == true {
+            details["Тип выпуска"] = json!("Предрелиз. Возможны ошибки");
+        }
+    }
     if op.name == "disk-mount" {
         let target = text(&data, "target")?;
         crate::disks::mount_unit(target)?;
@@ -689,7 +706,20 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                 field(&event, "kind"),
                 "update" | "error" | "deploy" | "security" | "alert" | "backup" | "schedule"
             ) {
-                messages.push(json!({"id":format!("event-{}",event["id"]),"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info"}));
+                let target = field(&event, "target");
+                let node = if event["kind"] == "update"
+                    && (target == "local" || Uuid::parse_str(target).is_ok())
+                {
+                    target
+                } else {
+                    ""
+                };
+                let destination = if event["actor"] == "advisory" {
+                    "security"
+                } else {
+                    ""
+                };
+                messages.push(json!({"id":format!("event-{}",event["id"]),"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
             }
         }
     }

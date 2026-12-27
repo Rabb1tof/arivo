@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { gitURL, grantLink, guess, registryOf } from '../web/source-links.js';
+import { gitURL, grantLink, guess, registryOf, sshRepository } from '../web/source-links.js';
 
 test('Private Git links keep subgroups, installation prefix and custom port', () => {
   const links = [
@@ -78,4 +78,16 @@ test('Registry grants are scoped to the explicit host including port', () => {
   assert.equal(a.href, 'https://gitlab.example/team/private/-/settings/repository');
   assert.match(a.help, /read_registry/);
   assert.throws(() => grantLink({ kind: 'registry', target: 'example.org/path/with/token' }));
+});
+
+test('Single-project access converts a pasted HTTPS link and preserves explicit SSH ports', () => {
+  assert.equal(sshRepository('https://github.com/team/app'), 'ssh://git@github.com/team/app.git');
+  assert.equal(sshRepository('git@github.com:team/app.git'), 'ssh://git@github.com/team/app.git');
+  assert.equal(
+    sshRepository('ssh://git@code.example.org:2222/team/sub/app.git'),
+    'ssh://git@code.example.org:2222/team/sub/app.git',
+  );
+  assert.throws(() => sshRepository('https://github.com/owner'));
+  assert.throws(() => sshRepository('https://github.com/owner/app/issues'));
+  assert.throws(() => sshRepository('https://owner:secret@github.com/owner/app'));
 });

@@ -1016,3 +1016,25 @@ input[aria-invalid='true'] {
     flex-basis: 100%;
   }
 }
+
+.release-track {
+  display: grid;
+  gap: 8px;
+  padding-block: 14px;
+  border-block: 1px solid var(--rule);
+}
+.release-component code small {
+  display: block;
+  margin-top: 3px;
+  font-family: inherit;
+  font-size: 0.79rem;
+}
+.release-component code,
+.release-versions b,
+.release-versions strong {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.release-track .field {
+  min-width: 0;
+}

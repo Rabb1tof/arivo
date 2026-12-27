@@ -34,6 +34,29 @@ class GitEndpoint(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if access and path.path == "/api/v3/user/repos":
+            if self.headers.get("Authorization") != "Bearer " + self.server.access:
+                self.send_error(403)
+                return
+            params = parse.parse_qs(path.query)
+            if params.get("visibility") != ["private"] or params.get("per_page") != ["100"]:
+                self.send_error(400)
+                return
+            page = int(params["page"][0])
+            group = "second" if page == 2 else "sample"
+            body = json.dumps([
+                {"full_name":"team/"+group,"clone_url":self.server.repo.replace("sample.git",group+".git"),"private":True,"default_branch":"main"},
+                {"full_name":"fake","clone_url":"https://other.invalid/private.git","private":True},
+                {"full_name":"public","clone_url":self.server.repo,"private":False}
+            ]).encode()
+            self.send_response(200)
+            if page == 1:
+                self.send_header("Link", '<https://other.invalid/never-follow>; rel="next"')
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if access and path.path == "/api/v1/user/repos":
             if self.headers.get("Authorization") != "token " + self.server.access:
                 self.send_error(403)
@@ -270,6 +293,30 @@ def private_repository(panel, server, ca):
     request = dict(kind="git", provider="gitea", project=project, target=repo,
                    login="reader", secret=server.access, ca=ca)
     mutate(panel, "detect", repo=repo, branch="main", expected=400)
+    origin = repo.split("/team/")[0]+"/"
+    github = mutate(panel, "source-access", action="save", scope="server",
+                    **(request|dict(provider="github",target=origin,base=origin)))
+    try:
+        for page,project_name in [(1,"sample"),(2,"second")]:
+            result=mutate(panel,"source-access",action="repositories",id=github["id"],page=page,private=True)
+            assert result["page"]==page and result["more"]==(page==1)
+            assert [r["name"] for r in result["repositories"]]==["team/"+project_name]
+            assert server.access not in json.dumps(result)
+        print("ok  GitHub API profile accesses only its own server, pages and private repositories")
+    finally:
+        mutate(panel,"source-access",action="revoke",id=github["id"])
+    ssh="ssh://git@github.com/sample/fixture.git"
+    generated=mutate(panel,"source-access",action="save",scope="server",kind="git",
+                     target=ssh,provider="github",generate=True,defer_host=True)
+    try:
+        assert generated["public_key"].startswith("ssh-ed25519 ") and not generated["needs_host_key"]
+        assert "PRIVATE KEY" not in json.dumps(mutate(panel,"source-access",action="list"))
+        # Refusal is local, before invoking Git on another repository.
+        mutate(panel,"source-access",action="refs",repo=ssh.replace("fixture","unrelated"),
+               git_access=generated["id"],project="wrong",expected=400)
+        print("ok  generated read-only project key is not reusable for a different repository")
+    finally:
+        mutate(panel,"source-access",action="revoke",id=generated["id"])
     account = mutate(panel, "source-access", action="save", scope="server", **request)
     try:
         rows = mutate(panel, "source-access", action="repositories", id=account["id"])

@@ -17,7 +17,9 @@ def packages(panel):
     assert tools["docker"]["ready"] and tools["compose"]["ready"],tools
     assert "docker-compose-plugin" in tools["compose"]["providers"]
     review=mutate(panel,"advisory-check",vendor=True)
-    assert review["count"]>=1 and panel.node("advisories")["checked"]==review["checked"]
+    evidence=panel.node("advisories")
+    assert review["count"]>=1 and evidence["checked"]==review["checked"]
+    assert evidence["vendor_state"] in ("checked","unavailable") and "HTTP 422" not in evidence["vendor_error"]
     key=panel.send("panel/api-keys",dict(action="create",name="package-test",policy=policy(
         zones=["package-install","components"],rights=["read","install"],packages=["tree"],mode="allow")))["token"]
     granted=machine(panel,key,"control/nodes/local/package-list",{})

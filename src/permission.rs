@@ -75,6 +75,7 @@ impl Op {
                 | "remove-instance"
                 | "cleanup-run"
                 | "rollback-panel"
+                | "release-track"
                 | "start-release"
                 | "retry-release"
                 | "system-update"
@@ -773,6 +774,13 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "panel",
+        "release-track",
+        "updates",
+        "change",
+        "Выбрать канал обновлений панели и агентов",
+    ),
+    Op::new(
+        "panel",
         "start-release",
         "updates",
         "install",
@@ -1245,7 +1253,13 @@ impl Policy {
         }
         ensure!(
             !self.zones.is_empty()
-                && self.zones.len() <= 32
+                && self.zones.len() <= OPS.len()
+                && self
+                    .zones
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == self.zones.len()
                 && self.zones.iter().all(|z| OPS.iter().any(|op| op.zone == z)),
             "Выберите доступные зоны"
         );

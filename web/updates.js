@@ -3,6 +3,7 @@ import {
   html,
   help,
   toggle,
+  select,
   on,
   onChange,
   button,
@@ -20,6 +21,58 @@ import { advisories } from './evidence.js';
 import { versionCenter } from './software.js';
 
 let data;
+const previewVersion = (v) => /^\d+\.\d+\.\d+-/.test(v || '');
+const labelFor = (v) => (previewVersion(v) ? 'Предрелиз' : 'Стабильный выпуск');
+function tracks(r, pending) {
+  if (!r.configured || !r.track) return '';
+  const options = [
+    [
+      'installed',
+      r.pinned ? 'Закреплённая версия' : r.official ? 'Стабильные выпуски' : 'Канал установки',
+    ],
+  ];
+  if (r.official && r.pinned) options.push(['stable', 'Стабильные выпуски']);
+  if (r.prerelease_supported) options.push(['prerelease', 'Предрелизы']);
+  if (!options.some(([k]) => k === r.track))
+    options.push([r.track, r.track === 'stable' ? 'Стабильные выпуски' : 'Канал недоступен']);
+  const note =
+    r.track === 'prerelease'
+      ? 'Предрелизы могут содержать ошибки. Установка только после подтверждения.'
+      : r.track === 'installed' && r.pinned
+        ? 'Сейчас проверяется только версия установщика. Выберите канал, чтобы получать новые выпуски.'
+        : previewVersion(r.current) && r.official
+          ? 'Установлен предрелиз. Переход на стабильный выпуск станет доступен, когда он будет новее.'
+          : !r.official
+            ? 'Источник указан при установке на сервере.'
+            : 'Доступны только опубликованные стабильные версии.';
+  return html`<div class="release-track">
+    ${options.length > 1 && !pending ? select('track', 'Канал обновлений', options, r.track, 'release-track') : html`<b>${options.find(([k]) => k === r.track)?.[1]}</b>`}
+    <small class="break" role="status">${note}</small>
+  </div>`;
+}
+onChange('release-track', async (track, el) => {
+  const before = data.release.track;
+  if (track === before) return;
+  const root = el.closest('.release-hero');
+  const install = $('[data-action=plan-release]');
+  if (install) install.disabled = true;
+  el.disabled = true;
+  let changed = false;
+  try {
+    await panel('release-track', { track });
+    changed = true;
+    if (root?.isConnected) {
+      toast('Канал сохранён. Проверяем выпуски…');
+      await panel('check-release');
+    }
+  } finally {
+    if (!changed) {
+      el.value = before;
+      el.disabled = false;
+      selection();
+    } else if (root?.isConnected) refresh();
+  }
+});
 function changeList(notes) {
   return html`<ul class="release-changes">
     ${notes.changes.map((line) => html`<li>${line}</li>`)}
@@ -34,7 +87,7 @@ function history(release) {
   return html`<section class="card pad col release-history">
     <div class="spread wrap">
       <h2>Что нового</h2>
-      <span class="tag">v${target}</span>
+      <span class="tag">${labelFor(target)} · v${target}</span>
     </div>
     ${notes ? changeList(notes) : html`<small>Описания этой версии пока нет в канале обновлений.</small>`}
     ${
@@ -43,7 +96,9 @@ function history(release) {
             <summary>История версий · ${rest.length}</summary>
             ${rest.map(
               (item) =>
-                html`<h3>Arivo ${item.version}</h3>
+                html`<h3>
+                    Arivo ${item.version}${previewVersion(item.version) ? ' · Предрелиз' : ''}
+                  </h3>
                   ${changeList(item)}`,
             )}
           </details>`
@@ -84,7 +139,8 @@ export async function updates(signal) {
   if (state.accessVersion >= 4 && state.id === 'system') return systemPackages(signal);
   if (state.accessVersion >= 4 && state.id === 'apps') return batches(signal);
   if (state.accessVersion >= 5 && state.id === 'security') return advisories(signal);
-  const center = await versionCenter(signal);
+  const separate = state.accessVersion >= 2;
+  if (separate && state.id !== 'panel') return versionCenter(signal);
   const r = (data = await panel('release', {}, signal)),
     release = r.release;
   const needsHub = r.nodes.some((n) => n.local && n.update_available);
@@ -94,18 +150,21 @@ export async function updates(signal) {
   const pending = ['waiting', 'applying'].includes(steps.find((s) => s.state !== 'done')?.state);
   const failed = steps.find((s) => ['failed', 'unknown', 'reverted'].includes(s.state));
   const parts = r.nodes.map((n) => {
-    const allowed = n.online && n.control !== false && n.updates && n.update_available;
+    const allowed =
+      n.online && n.control !== false && n.updates && n.update_available && !n.track_unsupported;
     const reason = !n.online
       ? 'Нет связи'
       : !n.control
         ? 'Только наблюдение'
         : !n.updates
           ? 'Обновления запрещены'
-          : allowed
-            ? 'Доступна ' + release.available
-            : release.configured
-              ? 'Текущая версия'
-              : 'Локальная сборка';
+          : n.track_unsupported
+            ? 'Обновите агент до 0.11.0 через установщик'
+            : allowed
+              ? (previewVersion(release.available) ? 'Предрелиз ' : 'Доступна ') + release.available
+              : release.configured
+                ? 'Текущая версия'
+                : 'Локальная сборка';
     return html`<label class="list-row release-component"
       ><input
         type="checkbox"
@@ -120,11 +179,15 @@ export async function updates(signal) {
         <b>${n.name || n.snapshot?.host?.name || 'Arivo'}</b>
         <div class="subtle">${n.local ? name(n) : 'Агент'}</div>
       </div>
-      <code>${n.version || '—'}</code
+      <code
+        >${n.version || '—'}${previewVersion(n.version) ? html`<small class="gold">Предрелиз</small>` : ''}</code
       ><span class="${allowed ? 'good' : 'muted'}">${reason}</span></label
     >`;
   });
-  const available = r.nodes.some((n) => n.update_available);
+  const available = r.nodes.some(
+    (n) =>
+      n.update_available && !n.track_unsupported && n.online && n.control !== false && n.updates,
+  );
   const title = pending
     ? 'Идёт обновление'
     : !release.configured
@@ -132,8 +195,12 @@ export async function updates(signal) {
       : !release.available
         ? 'Проверьте наличие обновлений'
         : available
-          ? 'Доступно обновление'
-          : 'Установлена последняя версия';
+          ? previewVersion(release.available)
+            ? 'Доступен предрелиз'
+            : 'Доступно обновление'
+          : release.current !== release.available
+            ? 'Более новой версии нет'
+            : 'Установлена последняя версия';
   const version = release.available || release.current;
   const result = html`<div class="release-layout">
       <div class="col">
@@ -141,7 +208,7 @@ export async function updates(signal) {
           <div class="row">
             <img alt="" src="/panel.svg" width="48" height="48" />
             <div class="grow">
-              <small>Панель Arivo</small>
+              <small>Панель Arivo · ${labelFor(release.current)}</small>
               <div class="release-versions">
                 <b>${release.current}</b
                 >${needsHub ? html`<span aria-label="Новая версия">→</span><strong>${version}</strong>` : ''}
@@ -152,6 +219,7 @@ export async function updates(signal) {
               >${title}</span
             >
           </div>
+          ${tracks(release, pending)}
           <div class="spread wrap">
             <small
               >${release.checked ? 'Проверено ' + stamp(release.checked) : release.configured ? 'Ещё не проверяли' : 'Для обновления установите подписанный пакет'}</small
@@ -179,7 +247,7 @@ export async function updates(signal) {
                         >${r.nodes.length > 1 ? 'Сначала панель, затем агенты по одному' : 'Панель ненадолго перезапустится'}</small
                       >
                     </div>
-                    ${button('plan-release', pending ? 'Устанавливаем ' + version + '…' : 'Обновить до ' + version, { kind: 'primary', symbol: 'cloud', disabled: pending || !release.configured })}
+                    ${button('plan-release', pending ? 'Устанавливаем ' + version + '…' : (previewVersion(version) ? 'Установить предрелиз ' : 'Обновить до ') + version, { kind: 'primary', symbol: 'cloud', disabled: pending || !release.configured })}
                   </div>`
                 : ''
             }
@@ -191,7 +259,9 @@ export async function updates(signal) {
     ${
       steps.length
         ? card(
-            (completed ? 'Обновление завершено · ' : 'Обновление до ') + r.plan.version,
+            (completed ? 'Обновление завершено · ' : 'Обновление до ') +
+              r.plan.version +
+              (previewVersion(r.plan.version) ? ' · Предрелиз' : ''),
             html`<div>
                 ${steps.map(
                   (s) =>
@@ -212,9 +282,17 @@ export async function updates(signal) {
     }`;
   let timer;
   return {
-    view: html`<div class="col">${center?.view}${result}</div>`,
+    view: html`<div class="col">
+      ${
+        separate
+          ? html`<div class="spread wrap">
+              <h2>Панель и агенты</h2>
+              ${button('go', 'К обновлениям', { id: 'updates' })}
+            </div>`
+          : ''
+      }${result}
+    </div>`,
     mount() {
-      center?.mount();
       selection();
       if (pending) timer = setTimeout(backgroundRefresh, 5500);
     },
@@ -243,31 +321,44 @@ on('plan-release', () => {
   const names = data.nodes.filter((v) => ids.includes(v.id)).map(name);
   if (!ids.length) throw Error('Выберите узлы для обновления');
   const version = data.release.available;
+  const track = data.release.track;
+  const preview = previewVersion(version);
   confirmAction(
-    'Обновить до ' + version + '?',
-    names.join(' → ') +
-      '. После проверки подписи служба временно перезапустится. Проекты продолжат работать. При сбое очередь остановится.',
-    'Установить ' + version,
+    preview ? 'Установить предрелиз ' + version + '?' : 'Обновить до ' + version + '?',
+    html`${names.join(' → ')}.
+    ${preview ? html`<strong class="gold">Предрелиз может работать нестабильно.</strong> ` : ''}После
+    проверки подписи служба временно перезапустится. Проекты продолжат работать. При сбое очередь
+    остановится.`,
+    (preview ? 'Установить предрелиз ' : 'Установить ') + version,
     async () => {
-      await panel('start-release', { ids, version });
+      await panel('start-release', {
+        ids,
+        version,
+        ...(track ? { track } : {}),
+        ...(preview ? { accept_prerelease: true } : {}),
+      });
       toast('Запущено обновление до ' + version);
       refresh();
     },
     'primary',
   );
 });
-on('retry-upgrade', () =>
-  confirmAction(
-    'Продолжить обновление до ' + data.plan.version + '?',
+on('retry-upgrade', () => {
+  const plan = data.plan;
+  const preview = previewVersion(plan.version);
+  return confirmAction(
+    (preview ? 'Продолжить установку предрелиза ' : 'Продолжить обновление до ') +
+      plan.version +
+      '?',
     'Успешно обновлённые серверы будут пропущены.',
     'Продолжить',
     async () => {
-      await panel('retry-release');
+      await panel('retry-release', preview ? { accept_prerelease: true } : {});
       refresh();
     },
     'primary',
-  ),
-);
+  );
+});
 on('rollback-panel', () =>
   confirmAction(
     'Вернуть предыдущую версию?',

@@ -219,7 +219,9 @@ def apt_operation(data):
         if data["mode"]=="list":
             choices=[describe(cache[n]) for n in data["catalog"] if n in cache and cache[n].candidate]
             updates=[describe(p) for p in cache if p.is_installed and (p.is_upgradable or held(p))]
-            return dict(choices=choices,updates=updates,notices=distro_fixes(cache,data.get("notices",[]),apt_pkg.version_compare,insecure))
+            indexed=any(f.index_type=="Debian Package Index" and f.archive!="now" for f in cache._cache.file_list)
+            return dict(choices=choices,updates=updates,indexed=indexed,
+                        notices=distro_fixes(cache,data.get("notices",[]),apt_pkg.version_compare,insecure))
         pending=[]
         warnings=[]
         for name in data["names"]:
