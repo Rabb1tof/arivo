@@ -82,6 +82,17 @@ export async function timeline(signal) {
     view: card(
       'Журнал событий',
       html`<div class="col">
+        ${
+          projects.some((p) => p.id === target)
+            ? html`<div class="actions">
+                ${button('project', 'Вернуться к инстансу · ' + target, { id: target, symbol: 'projects' })}
+              </div>`
+            : target.startsWith('systemd:') || target.startsWith('docker:')
+              ? html`<div class="actions">
+                  ${button('service-view', 'Вернуться к сервису', { id: target, symbol: 'monitor' })}
+                </div>`
+              : ''
+        }
         ${at ? html`<div class="spread wrap"><b>Рядом с точкой графика · ${stamp(at)}</b>${button('go', 'За последние сутки', { id: 'events' })}</div>` : ''}
         ${form(
           'timeline-filter',

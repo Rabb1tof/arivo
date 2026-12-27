@@ -461,9 +461,19 @@ async function run() {
     await save('prod');
     assert.match(await by('#view').innerText(), /STATUS/);
     await act('release-history', project + ':prod').click();
-    await by('#release-history').filter({ hasText: 'Развёрнута версия 1.0' }).waitFor();
-    assert.match(await by('#release-history').innerText(), /Владелец/);
-    await page.keyboard.press('Escape');
+    const releaseEvent = by('#timeline-list .audit-row').filter({
+      hasText: project + ':prod · Развёрнута версия 1.0',
+    });
+    await releaseEvent.waitFor();
+    assert.equal(
+      await by('[data-form=timeline-filter] [name=target]').inputValue(),
+      project + ':prod',
+    );
+    assert.match(await releaseEvent.locator('.audit-meta').innerText(), /owner|Владелец/);
+    assert.match(await releaseEvent.locator('.audit-time').innerText(), /Выполнено/);
+    await releaseEvent.locator('summary').filter({ hasText: 'Что изменилось' }).click();
+    assert.match(await releaseEvent.innerText(), /Версия.*1\.0/);
+    await act('project', project + ':prod').click();
     await act('project-metrics', project + ':prod')
       .first()
       .click();
