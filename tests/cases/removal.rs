@@ -361,6 +361,37 @@ fn rejects_binds_hidden_from_host_mountinfo_and_replaced_or_external_volumes() -
 }
 
 #[test]
+fn dns_file_is_owned_only_by_the_release_with_the_exact_gate_mount() -> Result<()> {
+    let key = "arivo-0123456789abcdef";
+    let service = |id: &str| {
+        json!({"image":format!("{key}-{id}:{}",&RELEASE[..12]),
+        "labels":{"io.arivo.instance":key,"io.arivo.release":&RELEASE[..12]}})
+    };
+    let mut model = json!({"services":{"dns":service("dns"),"app":service("app")},
+        "configs":{"acl-1234":{"file":"./Corefile"}}});
+    model["services"]["app"]["network_mode"] = json!("service:dns");
+    model["services"]["dns"]["configs"] =
+        json!([{"target":"/etc/coredns/Corefile","source":"acl-1234"}]);
+    let mut app = App::default();
+    app.compose_assets(key, RELEASE, &model)?;
+    assert!(app.dns_files.contains(RELEASE));
+    assert!(!app.dns_files.contains(&"a".repeat(32)));
+    for (field, invalid) in [
+        ("/services/app/network_mode", "host"),
+        ("/services/dns/configs/0/target", "/other"),
+        ("/services/dns/configs/0/source", "missing"),
+        ("/configs/acl-1234/file", "../Corefile"),
+    ] {
+        let mut bad = model.clone();
+        *bad.pointer_mut(field).unwrap() = json!(invalid);
+        let mut app = App::default();
+        app.compose_assets(key, RELEASE, &bad)?;
+        assert!(app.dns_files.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn unchanged_project_name_does_not_authorize_another_instance_or_modified_compose_definition()
 -> Result<()> {
     let own = deployment(Method::Compose, "prod")?;
