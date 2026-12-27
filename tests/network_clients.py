@@ -192,10 +192,14 @@ class NetworkFixture:
         else:
             # Use a private HTTPS endpoint with exactly the server_url from the
             # renderer. A local DERP document keeps the fixture off the Internet.
-            content = model["configs"]["headscale"]
-            assert "https://app.example.org" in content["content"]
-            content["content"] = content["content"].replace(
-                "https://controlplane.tailscale.com/derpmap/default", "http://app.example.org:9080/map")
+            source = model["services"]["app"]["configs"][0]["source"]
+            assert source.startswith("headscale-") and model["configs"][source] == {"file":"./headscale.yaml"}
+            content = (directory / "headscale.yaml").read_text()
+            assert "https://app.example.org" in content
+            settings = work / "headscale.yaml"
+            settings.write_text(content.replace(
+                "https://controlplane.tailscale.com/derpmap/default", "http://app.example.org:9080/map"))
+            settings.chmod(0o444)
             node = {"Name":"999a", "RegionID":999, "HostName":"app.example.org", "STUNPort":-1, "DERPPort":443}
             region = {"RegionID":999, "RegionCode":"lab", "RegionName":"Local test", "Nodes":[node]}
             (work / "map").write_text(json.dumps({"Regions":{"999":region}}))
@@ -237,6 +241,9 @@ https://app.example.org {
                 self.clients.closed(target)
                 print("ok  DNS TCP and UDP allowed, other client silent, stopped gate fails closed")
         elif second:
+            mounts = json.loads(self.docker("inspect", "-f", "{{json .Mounts}}", app))
+            assert any(m["Type"] == "bind" and m["Destination"] == "/etc/headscale/config.yaml"
+                       and not m["RW"] and m["Source"] == str(self.work / "headscale.yaml") for m in mounts)
             registered(self.docker, app, self.member)
             print("ok  HTTPS user-space Tailscale node registration and retained Headscale node")
         else:

@@ -374,8 +374,8 @@ fn dns_file_is_owned_only_by_the_release_with_the_exact_gate_mount() -> Result<(
         json!([{"target":"/etc/coredns/Corefile","source":"acl-1234"}]);
     let mut app = App::default();
     app.compose_assets(key, RELEASE, &model)?;
-    assert!(app.dns_files.contains(RELEASE));
-    assert!(!app.dns_files.contains(&"a".repeat(32)));
+    assert_eq!(app.network_configs.get(RELEASE), Some(&"Corefile"));
+    assert!(!app.network_configs.contains_key(&"a".repeat(32)));
     for (field, invalid) in [
         ("/services/app/network_mode", "host"),
         ("/services/dns/configs/0/target", "/other"),
@@ -386,8 +386,18 @@ fn dns_file_is_owned_only_by_the_release_with_the_exact_gate_mount() -> Result<(
         *bad.pointer_mut(field).unwrap() = json!(invalid);
         let mut app = App::default();
         app.compose_assets(key, RELEASE, &bad)?;
-        assert!(app.dns_files.is_empty());
+        assert!(app.network_configs.is_empty());
     }
+    let mut app = App::default();
+    let mut head = json!({"services":{"app":service("app")},"configs":{"control":{"file":"./headscale.yaml"}}});
+    head["services"]["app"]["configs"] =
+        json!([{"target":"/etc/headscale/config.yaml","source":"control"}]);
+    app.compose_assets(key, RELEASE, &head)?;
+    assert_eq!(app.network_configs.get(RELEASE), Some(&"headscale.yaml"));
+    head["configs"]["control"]["file"] = json!("../headscale.yaml");
+    let mut other = App::default();
+    other.compose_assets(key, RELEASE, &head)?;
+    assert!(other.network_configs.is_empty());
     Ok(())
 }
 
