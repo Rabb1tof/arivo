@@ -21,6 +21,26 @@ class Transactions(unittest.TestCase):
     def plan(self, *items):
         return packages.details(self.data,list(items),[],set())
 
+    def test_backport_is_compared_to_its_distribution_fix_not_upstream(self):
+        from types import SimpleNamespace
+        try:
+            import apt_pkg
+        except ModuleNotFoundError:
+            self.skipTest("requires Debian version comparison")
+        apt_pkg.init_system()
+        origin=SimpleNamespace(archive="stable-security",site="deb.debian.org",trusted=True,origin="Debian")
+        def version(n):
+            return SimpleNamespace(origins=[origin],version=n,source_name="sample",source_version=n)
+        package=SimpleNamespace(shortname="sample-bin",is_installed=True,
+            installed=version("1:1.0-1+deb12u7"),candidate=version("1:1.0-1+deb12u9"))
+        fixes=[dict(name="sample",source=True,vendor="Debian",fixed="1:1.0-1+deb12u6",code="DSA-1"),
+               dict(name="sample",source=True,vendor="Debian",fixed="1:1.0-1+deb12u8",code="DSA-2")]
+        results=packages.distro_fixes([package],fixes,apt_pkg.version_compare,set())
+        self.assertEqual([x["status"] for x in results],["resolved","vendor"])
+        origin.trusted=False
+        uncertain=packages.distro_fixes([package],fixes,apt_pkg.version_compare,set())
+        self.assertEqual([x["status"] for x in uncertain],["review","review"])
+
     def test_signed_mirror_list_can_have_an_empty_site(self):
         from types import SimpleNamespace
         version=SimpleNamespace(uri="mirror+file:/etc/apt/apt-mirrors.txt/pool/universe/t/tree.deb")

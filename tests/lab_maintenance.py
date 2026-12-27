@@ -11,6 +11,8 @@ from control_scenarios import machine, policy
 def packages(panel):
     status=panel.node("package-list")
     assert status["manager"]=="apt" and status["available"]
+    review=mutate(panel,"advisory-check",vendor=True)
+    assert review["count"]>=1 and panel.node("advisories")["checked"]==review["checked"]
     key=panel.send("panel/api-keys",dict(action="create",name="package-test",policy=policy(
         zones=["package-install","components"],rights=["read","install"],packages=["tree"],mode="allow")))["token"]
     granted=machine(panel,key,"control/nodes/local/package-list",{})
@@ -62,6 +64,10 @@ def sequential(panel):
             build(ref,"v1")
             apps.append(mutate(panel,"deploy",config=dict(project=project,instance="slot"+str(i),
                                                             method="docker",source=ref)))
+        report=panel.send("panel/diagnose",dict(node="local",id=apps[0]["id"]))
+        assert report["type"]=="worker"
+        assert not any(v["area"] in ("DNS","TLS","Порт приложения") for v in report["items"])
+        assert "sites" in panel.send("panel/probe-options",{"node":"local"})
         candidates=[build(ref,"v2") for ref in refs]
         # Pin the intended second tag before changing the tag that Arivo will observe.
         root("docker","image","tag",candidates[1],project+":approved")

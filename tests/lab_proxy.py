@@ -985,6 +985,10 @@ def managed(panel, credentials, project, options):
     mutate(panel, "bind-domains", id=app["id"], domains=[PANEL_ALIAS], expected=400)
     stack = deploy_stack(panel, project)
     eventually(gateway.stack, 25)
+    report=panel.send("panel/diagnose",{"node":"local","id":stack["id"]})
+    assert report["type"]=="web"
+    assert any(step["area"]=="Прокси" and step["status"]=="ok" for step in report["items"]),report
+    assert any(step["area"]=="Проверка приложения" and step["status"]=="ok" for step in report["items"]),report
     external(panel, gateway, project)
     rotate(panel, credentials, stack, gateway)
     root("systemctl", "restart", "arivo-broker.socket")
