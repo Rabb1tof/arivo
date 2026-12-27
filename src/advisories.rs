@@ -79,13 +79,20 @@ fn release_notes(vendor: &str, series: &str, raw: &[u8]) -> Result<Vec<Value>> {
             if !code.starts_with("USN-") || notice["is_hidden"] == true {
                 continue;
             }
-            for p in notice["release_packages"][series]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                if p["is_source"] != true {
-                    add(code, field(p, "name"), field(p, "version"), false);
+            let Some(packages) = notice["release_packages"][series].as_array() else {
+                continue;
+            };
+            // A single Linux advisory can contain hundreds of binary
+            // packages. Prefer the fixed source version and compare it to
+            // dpkg's source package field. Use binaries for binary-only USNs.
+            let by_source = packages.iter().any(|p| {
+                p["is_source"] == true
+                    && dependencies::name_ok(field(p, "name"))
+                    && dependencies::tag(field(p, "version"))
+            });
+            for p in packages {
+                if (p["is_source"] == true) == by_source {
+                    add(code, field(p, "name"), field(p, "version"), by_source);
                 }
             }
         }
@@ -118,7 +125,7 @@ fn release_notes(vendor: &str, series: &str, raw: &[u8]) -> Result<Vec<Value>> {
     }
     Ok(list)
 }
-async fn fetch(vendor: &str, series: &str) -> Result<Vec<Value>> {
+fn url(vendor: &str, series: &str) -> Result<String> {
     ensure!(
         !series.is_empty()
             && series.len() < 48
@@ -127,32 +134,44 @@ async fn fetch(vendor: &str, series: &str) -> Result<Vec<Value>> {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
         "Нет кода выпуска ОС"
     );
-    let endpoint = match vendor {
-        "Ubuntu" => "https://ubuntu.com/security/notices.json?limit=60",
-        "Debian" => {
-            "https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/DSA/list"
-        }
-        _ => bail!("Используйте бюллетени менеджера пакетов"),
-    };
-    let mut res = reqwest::Client::builder()
+    Ok(match vendor{
+        "Ubuntu"=>format!("https://ubuntu.com/security/notices.json?release={series}&limit=20"),
+        "Debian"=>"https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/DSA/list".into(),
+        _=>bail!("Используйте бюллетени менеджера пакетов"),
+    })
+}
+async fn fetch(vendor: &str, series: &str) -> Result<Vec<Value>> {
+    let endpoint = url(vendor, series)?;
+    let client = reqwest::Client::builder()
         .user_agent("Arivo software maintenance")
+        .connect_timeout(std::time::Duration::from_secs(7))
         .timeout(std::time::Duration::from_secs(18))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
-        .build()?
-        .get(endpoint)
-        .send()
-        .await?
-        .error_for_status()?;
-    let mut input = Vec::new();
-    while let Some(part) = res.chunk().await? {
-        ensure!(
-            input.len() + part.len() <= 8 * 1024 * 1024,
-            "Ограничение размера списка бюллетеней"
-        );
-        input.extend(part);
+        .build()?;
+    let transfer = || async {
+        let mut res = client.get(&endpoint).send().await?.error_for_status()?;
+        ensure!(res.status().is_success(), "Поставщик изменил адрес");
+        let mut input = Vec::new();
+        while let Some(part) = res.chunk().await? {
+            ensure!(
+                input.len() + part.len() <= 16 * 1024 * 1024,
+                "Ограничение размера списка бюллетеней"
+            );
+            input.extend(part);
+        }
+        release_notes(vendor, series, &input)
+    };
+    let mut result = transfer().await;
+    if result.as_ref().is_err_and(|e| {
+        e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.is_connect() || e.is_timeout() || e.status().is_some_and(|s| s.is_server_error())
+        })
+    }) {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        result = transfer().await;
     }
-    release_notes(vendor, series, &input)
+    result
 }
 pub async fn host(remote: bool) -> Result<Value> {
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
@@ -171,20 +190,36 @@ pub async fn host(remote: bool) -> Result<Value> {
         &today,
     )];
     let series = distro(&os, "VERSION_CODENAME");
+    let mut vendor_state = "local";
+    let mut vendor_error = String::new();
     let records = if remote && !vendor.is_empty() {
         match fetch(vendor, &series).await {
-            Ok(data) => data,
-            Err(_) => {
-                warnings.push("Не удалось получить свежие бюллетени. Показаны сведения из локальных источников.");
+            Ok(data) => {
+                vendor_state = "checked";
+                data
+            }
+            Err(error) => {
+                vendor_state = "unavailable";
+                let why = match error.downcast_ref::<reqwest::Error>() {
+                    Some(e) if e.status().is_some() => {
+                        format!("HTTP {}", e.status().unwrap().as_u16())
+                    }
+                    Some(e) if e.is_timeout() => "истекло время ожидания".into(),
+                    Some(_) => "нет связи с источником".into(),
+                    None => "источник не вернул подходящие данные".into(),
+                };
+                vendor_error = format!(
+                    "{vendor} · {why}. Локальная проверка выполнена. Повторите запрос бюллетеней позже."
+                );
                 Vec::new()
             }
         }
     } else {
+        if remote {
+            vendor_state = "unsupported";
+        }
         Vec::new()
     };
-    if !vendor.is_empty() {
-        warnings.push("Срок относится к стандартной поддержке выпуска. Расширенные подписки и исключения отдельных пакетов требуют сверки.");
-    }
     match crate::packages::advisories(&records).await {
         Ok(report) => {
             let mut covered = BTreeSet::new();
@@ -240,7 +275,7 @@ pub async fn host(remote: bool) -> Result<Value> {
         }
     }
     Ok(
-        json!({"items":list,"warnings":warnings,"notices":records.len(),"vendor":vendor,"series":series,"remote":remote}),
+        json!({"items":list,"warnings":warnings,"notices":records.len(),"vendor":vendor,"series":series,"remote":remote,"vendor_state":vendor_state,"vendor_error":vendor_error}),
     )
 }
 
@@ -312,16 +347,21 @@ async fn refresh(node: &Node, remote: bool) -> Result<Value> {
         host(false).await?
     };
     let mut groups = BTreeMap::new();
-    let mut missing = 0;
+    let mut missing = Vec::new();
+    let mut stopped = Vec::new();
     for app in node.deployments().await? {
-        observed["releases"][app.config.id()] = json!(app.runtime.release);
+        let id = app.config.id();
+        observed["releases"][&id] = json!(app.runtime.release);
+        if !app.runtime.running {
+            stopped.push(id.clone());
+        }
         match dependencies::inventory(node, &app).await {
             Ok(items) => {
                 for (artifact, label, r, _) in items {
                     append_report(&mut groups, &app.config.id(), &artifact, &label, &r);
                 }
             }
-            Err(_) => missing += 1,
+            Err(_) => missing.push(id),
         }
     }
     let entries = observed["items"]
@@ -346,12 +386,8 @@ async fn refresh(node: &Node, remote: bool) -> Result<Value> {
         .iter()
         .filter(|v| matches!(field(v, "status"), "ended" | "vendor"))
         .count();
-    if missing > 0 {
-        observed["warnings"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(format!("Инстансов без ответа · {missing}")));
-    }
+    observed["unavailable"] = json!(missing);
+    observed["stopped"] = json!(stopped);
     if count >= 2000 {
         observed["warnings"].as_array_mut().unwrap().push(json!(
             "Сводка ограничена по объёму. Подробности доступны в проектах."
@@ -360,14 +396,17 @@ async fn refresh(node: &Node, remote: bool) -> Result<Value> {
     observed["checked"] = json!(now());
     node.db.save(CACHE, &observed).await?;
     node.db
-        .audit(
+        .record(
             "update",
+            Some(("local", "advisory", "done")),
             format!(
                 "Проверено записей поддержки и безопасности · {count}. Требуют внимания · {urgent}"
             ),
         )
         .await?;
-    Ok(json!({"checked":observed["checked"],"count":count,"urgent":urgent}))
+    Ok(
+        json!({"checked":observed["checked"],"count":count,"urgent":urgent,"vendor_state":observed["vendor_state"],"missing":missing.len(),"stopped":stopped.len()}),
+    )
 }
 
 pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
@@ -423,12 +462,26 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
     let q = field(data, "query").to_lowercase();
     ensure!(q.len() <= 150, "Сократите запрос");
     let offset = data["offset"].as_u64().unwrap_or_default() as usize;
-    let active = node
-        .deployments()
-        .await?
-        .into_iter()
-        .map(|d| (d.config.id(), d.runtime.release))
+    let apps = node.deployments().await?;
+    let active = apps
+        .iter()
+        .map(|d| (d.config.id(), d.runtime.release.clone()))
         .collect::<BTreeMap<_, _>>();
+    let missing = snapshot["unavailable"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<BTreeSet<_>>();
+    let coverage=apps.iter().filter_map(|app|{
+        let id=app.config.id();
+        let same=snapshot["releases"][&id]==app.runtime.release;
+        if !same||(!missing.contains(id.as_str())&&app.runtime.running){return None}
+        Some(json!({"id":id,"stopped":!app.runtime.running,"unavailable":missing.contains(id.as_str())}))
+    }).take(100).collect::<Vec<_>>();
+    snapshot.as_object_mut().unwrap().remove("unavailable");
+    snapshot.as_object_mut().unwrap().remove("stopped");
+    snapshot["instance_checks"] = json!(coverage);
     let mut rows = snapshot["items"]
         .take()
         .as_array()
@@ -486,6 +539,32 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supported_ubuntu_query_is_scoped_and_one_source_cannot_crowd_out_other_notices() -> Result<()>
+    {
+        let request = url("Ubuntu", "noble")?;
+        assert_eq!(
+            request,
+            "https://ubuntu.com/security/notices.json?release=noble&limit=20"
+        );
+        assert!(url("Ubuntu", "noble&limit=60").is_err());
+        let mut pkgs = vec![json!({"name":"kernel","version":"6.9.0","is_source":true})];
+        pkgs.extend(
+            (0..780)
+                .map(|i| json!({"name":format!("linux-{i}"),"version":"6.9.0","is_source":false})),
+        );
+        let example = json!({"notices":[{"id":"USN-77-1","release_packages":{"noble":pkgs}},{"id":"USN-83-1","release_packages":{"noble":[{"name":"demo","version":"1.0-2ubuntu0.2","is_source":false}]}}]});
+        let notes = release_notes("Ubuntu", "noble", &serde_json::to_vec(&example)?)?;
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0]["source"], true);
+        assert_eq!(notes[1]["name"], "demo");
+        if let Ok(path) = std::env::var("ARIVO_TEST_USN") {
+            let records = release_notes("Ubuntu", "noble", &std::fs::read(path)?)?;
+            assert!(!records.is_empty() && records.iter().all(|r| r["vendor"] == "Ubuntu"));
+            assert!(serde_json::to_vec(&records)?.len() < 100 * 1024);
+        }
+        Ok(())
+    }
     #[test]
     fn exact_release_and_end_date_are_required() -> Result<()> {
         let example = r#"{"notices":[{"id":"USN-77-1","release_packages":{"noble":[{"name":"demo","version":"1.0-2ubuntu0.2","is_source":false}],"other":[{"name":"wrong","version":"5"}]}}]}"#;

@@ -226,7 +226,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     );
     await check();
     await shot('dependency-created-mobile');
-    await act('close').click();
+    await act('dependency-update', commit).click();
+    await by('[data-form=dependency-choose]').waitFor();
+    assert.equal(await by('dialog [name=reference]').inputValue(), commit);
+    await check();
+    assert.equal(writes.length, 1);
+    await page.keyboard.press('Escape');
     await page.setViewportSize(view);
     await act('inbox').click();
     await act('review-op').click();

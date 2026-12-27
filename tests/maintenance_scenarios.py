@@ -87,6 +87,40 @@ class Maintenance(unittest.TestCase):
         machine(self.owner,token,"control/panel/job-save",operation(job=spec),403)
         machine(self.owner,token,"control/panel/software",{"node":"local"},403)
 
+    def test_clients_are_claims_and_denied_requests_have_a_verified_stage(self):
+        node = self.owner.node
+        settings = dict(enabled=True, panel=True, user_agent=True, identify=True)
+        node("access-log-save",operation(settings=settings,confirm=True))
+        headers={"User-Agent":"Mozilla/5.0 (compatible; Googlebot/2.1; never-log-agent-data)",
+                 "Origin":"https://unrelated.invalid", "X-Forwarded-For":"203.0.113.222"}
+        with raw(self.owner, "/api/v1/nodes/local/overview?key=never-log-agent-data", b"{}", headers) as r:
+            self.assertEqual(r.status,403)
+        with raw(self.owner, "/api/v1/nodes/local/projects", b"{}", {"User-Agent":"curl/8.1"},session=False) as r:
+            self.assertEqual(r.status,401)
+        with raw(self.owner, "/robots.txt?private=never-log-agent-data",headers={"User-Agent":"TelegramBot/1.1"}) as r:
+            self.assertIn(r.status,[200,404])
+        rows = node("access-log",{"denied":True})["items"]
+        self.assertEqual({row["status"] for row in rows},{401,403})
+        failed=node("access-log",{"agent":"google"})["items"]
+        self.assertEqual(len(failed),1)
+        self.assertEqual(failed[0]["user_agent"],"Googlebot")
+        self.assertEqual(failed[0]["actor"],"")
+        self.assertEqual(failed[0]["stage"],"Панель Arivo")
+        self.assertIn("источника API",failed[0]["reason"])
+        self.assertTrue(failed[0]["path"].endswith("/overview"))
+        self.assertEqual(failed[0]["client"],"127.0.0.×")
+        self.assertEqual(node("access-log",{"agent":"telegrambot"})["items"][0]["path"],"/robots.txt")
+        with sqlite3.connect(self.db) as db:
+            data=json.dumps(db.execute("SELECT body FROM requests").fetchall())
+        for marker in ["never-log-agent-data","203.0.113.222","unrelated.invalid","Mozilla/5.0"]:
+            self.assertNotIn(marker,data)
+        node("access-log-save",operation(settings=settings|{"user_agent":False},confirm=True))
+        self.assertEqual(node("access-log")["items"],[])
+        with raw(self.owner, "/api/v1/nodes/local/overview", b"{}", {"User-Agent":"Googlebot/2.0"}) as r:
+            self.assertEqual(r.status,200)
+        self.assertEqual(node("access-log")["items"][0]["user_agent"],"")
+        self.assertEqual(node("access-log",{"agent":"google"})["items"],[])
+
     def test_traffic_omits_raw_urls_masks_ip_and_requires_distinct_grants(self):
         def set_policy(**kw):
             return self.owner.node("access-log-save",operation(settings=kw,confirm=True))

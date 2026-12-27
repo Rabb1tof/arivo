@@ -492,7 +492,7 @@ async fn traefik_live() -> Result<()> {
     let certs = tls(dir, &hosts)?;
     let mut config = Config::render(&all, &certs, &params)?;
     let requests = dir.join("access.jsonl");
-    crate::requests::proxy::traefik(&mut config.startup);
+    crate::requests::proxy::traefik(&mut config.startup, true);
     config.startup["accessLog"]["filePath"] = json!(requests);
     let secure = config.address("secure")?;
     let private = config.address("control")?;
@@ -558,6 +558,7 @@ async fn traefik_live() -> Result<()> {
     ] {
         let response = http
             .get(url("app.test", path))
+            .header("User-Agent", "TelegramBot/1.3")
             .header("Cookie", "arivo_aabb=private; app=preserved")
             .header("X-Forwarded-Uri", "/apix")
             .header("X-Arivo-Bridge", "caller-value")
@@ -572,6 +573,7 @@ async fn traefik_live() -> Result<()> {
     }
     let log_rows = fs::read_to_string(&requests)?;
     assert!(log_rows.contains("DownstreamStatus") && log_rows.contains("ClientAddr"));
+    assert!(log_rows.contains("request_User-Agent") && log_rows.contains("TelegramBot/1.3"));
     for field in [
         "RequestPath",
         "Cookie",

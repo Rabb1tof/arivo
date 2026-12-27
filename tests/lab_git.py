@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib import error, request, parse
 from lab_services import connect, root, mutate, snapshot_log
 from lab_remove_instance import remove
+from lab_dependency_update import private_update, confirm
 
 
 class GitEndpoint(BaseHTTPRequestHandler):
@@ -28,6 +29,29 @@ class GitEndpoint(BaseHTTPRequestHandler):
             body=json.dumps([{"user":{"login":"renovate[bot]"},"head":{"ref":"renovate/sample-2.x"},"base":{"ref":"main"},"number":71,"html_url":"https://other.invalid/fake"},
                              {"user":{"login":"visitor"},"head":{"ref":"dependabot/fake"},"base":{"ref":"main"},"number":72}]).encode()
             self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if access and path.path == "/api/v3/user/repos":
+            if self.headers.get("Authorization") != "Bearer " + self.server.access:
+                self.send_error(403)
+                return
+            params = parse.parse_qs(path.query)
+            if params.get("visibility") != ["private"] or params.get("per_page") != ["100"]:
+                self.send_error(400)
+                return
+            page = int(params["page"][0])
+            group = "second" if page == 2 else "sample"
+            body = json.dumps([
+                {"full_name":"team/"+group,"clone_url":self.server.repo.replace("sample.git",group+".git"),"private":True,"default_branch":"main"},
+                {"full_name":"fake","clone_url":"https://other.invalid/private.git","private":True},
+                {"full_name":"public","clone_url":self.server.repo,"private":False}
+            ]).encode()
+            self.send_response(200)
+            if page == 1:
+                self.send_header("Link", '<https://other.invalid/never-follow>; rel="next"')
             self.send_header("Content-Type","application/json")
             self.send_header("Content-Length",str(len(body)))
             self.end_headers()
@@ -252,6 +276,10 @@ def check_actions(p, url, path):
             "FROM arivo-test:local\n"
             "RUN echo snapshot-marker >&2; echo PASSWORD=sensitive-fixture >&2; exit 23\n")
         commit(path, "intentionally failing Dockerfile")
+        update = p.node("dependency-plan", dict(id=final["id"], release=final["runtime"]["release"], reference="dev"))
+        assert update["changed"] and "snapshot-marker" not in snapshot_log(p, target)
+        failure = mutate(p, "dependency-apply", expected=400, **confirm(update))
+        assert "собрать Docker-образ" in failure["error"] and project_rows()["test"] == final
         failure = mutate(p, "deploy", update_id=final["id"], expected=400)
         assert "собрать Docker-образ" in failure["error"]
         saved = snapshot_log(p, target)
@@ -289,6 +317,11 @@ def dependency_branch(panel, server, item, found):
     assert run(path, "git", "diff", "--name-only", "main", branch) == "manual/requirements.txt"
     assert run(path, "git", "show", branch + ":manual/requirements.txt") == run(
         path, "git", "show", "main:manual/requirements.txt").replace("1.0.1", "1.0.2")
+    ready = panel.node("dependency-plan", dict(id=item["id"], release=found["release"], reference=done["commit"]))
+    assert ready["artifacts"][0]["target"] == done["commit"]
+    assert ready["changed"] and ready["diff"]["count"] == 1
+    assert ready["diff"]["rows"][0]["after"] == "1.0.2"
+    assert server.writes == 1
     assert next(row for row in panel.node("projects") if row["id"] == item["id"]) == item
     for secret in [server.writer, server.access]:
         assert secret not in json.dumps([checked, done, panel.node("events", {"target": item["id"]})])
@@ -304,6 +337,30 @@ def private_repository(panel, server, ca):
     request = dict(kind="git", provider="gitea", project=project, target=repo,
                    login="reader", secret=server.access, ca=ca)
     mutate(panel, "detect", repo=repo, branch="main", expected=400)
+    origin = repo.split("/team/")[0]+"/"
+    github = mutate(panel, "source-access", action="save", scope="server",
+                    **(request|dict(provider="github",target=origin,base=origin)))
+    try:
+        for page,project_name in [(1,"sample"),(2,"second")]:
+            result=mutate(panel,"source-access",action="repositories",id=github["id"],page=page,private=True)
+            assert result["page"]==page and result["more"]==(page==1)
+            assert [r["name"] for r in result["repositories"]]==["team/"+project_name]
+            assert server.access not in json.dumps(result)
+        print("ok  GitHub API profile accesses only its own server, pages and private repositories")
+    finally:
+        mutate(panel,"source-access",action="revoke",id=github["id"])
+    ssh="ssh://git@github.com/sample/fixture.git"
+    generated=mutate(panel,"source-access",action="save",scope="server",kind="git",
+                     target=ssh,provider="github",generate=True,defer_host=True)
+    try:
+        assert generated["public_key"].startswith("ssh-ed25519 ") and not generated["needs_host_key"]
+        assert "PRIVATE KEY" not in json.dumps(mutate(panel,"source-access",action="list"))
+        # Refusal is local, before invoking Git on another repository.
+        mutate(panel,"source-access",action="refs",repo=ssh.replace("fixture","unrelated"),
+               git_access=generated["id"],project="wrong",expected=400)
+        print("ok  generated read-only project key is not reusable for a different repository")
+    finally:
+        mutate(panel,"source-access",action="revoke",id=generated["id"])
     account = mutate(panel, "source-access", action="save", scope="server", **request)
     try:
         rows = mutate(panel, "source-access", action="repositories", id=account["id"])
@@ -322,8 +379,8 @@ def private_repository(panel, server, ca):
         assert item["runtime"]["running"] and "connections" not in item
         assert server.access not in json.dumps([scan,refs,item,profile,account,panel.node("projects")])
         mutate(panel, "detect", branch="main", expected=400, **args)
-        cfg.update(branch="main", connections={"git":account["id"]})
-        item = mutate(panel, "deploy", edit=True, config=cfg)
+        cfg.update(branch="main", connections={"git":account["id"]}, env={"MARKER":"app-secret-marker"})
+        item = mutate(panel, "deploy", edit=True, merge_env=True, config=cfg)
         assert not mutate(panel, "project-version", id=item["id"])["available"]
         found=panel.node("dependencies",dict(id=item["id"]))
         assert found["reported"] and found["artifact"]==item["runtime"]["revision"]
@@ -337,6 +394,7 @@ def private_repository(panel, server, ca):
         assert server.access not in json.dumps(events) and "do-not-export" not in json.dumps(events)
         print("ok  exact private commit lock file, sanitized Git update links and change history")
         dependency_branch(panel, server, item, found)
+        item = private_update(panel, item, Path(server.base) / "team" / "sample.git", run, commit, server.access)
         remove(panel, item, True)
         print("ok  private_git_one_time_access_filtered_repository_list_pinned_commit_and_saved_update")
     finally:

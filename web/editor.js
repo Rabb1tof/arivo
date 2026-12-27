@@ -32,6 +32,7 @@ import {
   toast,
 } from './components.js';
 import { state, call, mutate, go, refresh, panel } from './client.js';
+import { checkDraft, verifyDraft } from './deploy-tools.js';
 import { domainEditor, domainValues } from './domain-fields.js';
 import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from './catalog.js';
 import { methods, header } from './projects.js';
@@ -224,6 +225,7 @@ function sync(f) {
           : 'my-app';
   syncSources(f);
   syncConnections(f);
+  checkDraft(f);
   f.elements.port.closest('label').querySelector('span').textContent =
     method === 'systemd' ? (f.direct ? 'Порт приложения' : 'Локальный порт') : 'Порт контейнера';
   const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
@@ -358,6 +360,7 @@ on('detect', async (_, el) => {
   el.textContent = 'Читаем репозиторий…';
   try {
     const [target] = selected(f);
+    verifyDraft(f, true);
     r = await mutate(
       'detect',
       {
@@ -511,6 +514,7 @@ export async function editor(signal) {
         <span class="soft">Источник</span>
         ${sourceSelector(p, edit, fork)}
       </div>
+      <div data-deploy-tools hidden></div>
       <div data-repo class="col">
         ${field('repo', 'Ссылка на репозиторий Git', p.repo, { placeholder: 'https://github.com/team/app.git' })}
         ${linkFields('git')}
@@ -795,6 +799,7 @@ onChange('launch-method', (_, el) => {
   sync(el.form);
 });
 async function preview(f) {
+  verifyDraft(f);
   const config = model(f);
   const payload = payloadFor(f, config);
   const [target] = selected(f);
@@ -929,6 +934,7 @@ onForm('deploy', async (data, f) => {
       }
       return;
     }
+    verifyDraft(f);
     if (draft.method === 'systemd' && !draft.repo && targets.length === 1) {
       note.textContent = 'Проверяем файл на ' + serverTitle(targets[0]) + '…';
       await mutate('preview', payloadFor(f, draft), targets[0]);

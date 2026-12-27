@@ -52,6 +52,7 @@ impl Op {
             "ports-apply"
                 | "catalog-apply"
                 | "template-apply"
+                | "dependency-apply"
                 | "backup-save"
                 | "package-refresh"
                 | "package-install"
@@ -74,6 +75,7 @@ impl Op {
                 | "remove-instance"
                 | "cleanup-run"
                 | "rollback-panel"
+                | "release-track"
                 | "start-release"
                 | "retry-release"
                 | "system-update"
@@ -99,6 +101,8 @@ impl Op {
                     | "dependencies"
                     | "dependency-attach"
                     | "dependency-requests"
+                    | "dependency-plan"
+                    | "dependency-apply"
                     | "template-plan"
                     | "template-apply"
                     | "backup-status"
@@ -279,6 +283,20 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "node",
+        "dependency-plan",
+        "dependencies",
+        "read",
+        "Сравнить установленную сборку с готовым коммитом или образом",
+    ),
+    Op::new(
+        "node",
+        "dependency-apply",
+        "dependencies",
+        "install",
+        "Обновить приложение из проверенной сборки с подтверждением владельца",
+    ),
+    Op::new(
+        "node",
         "dependency-branch-plan",
         "dependencies",
         "read",
@@ -339,6 +357,13 @@ pub static OPS: &[Op] = &[
         "app-updates",
         "change",
         "Приостановить или отменить очередь обновлений",
+    ),
+    Op::new(
+        "node",
+        "package-requirements",
+        "components",
+        "read",
+        "Проверить компоненты сервера для выбранного способа развёртывания",
     ),
     Op::new(
         "node",
@@ -761,6 +786,13 @@ pub static OPS: &[Op] = &[
         "updates",
         "read",
         "Проверить наличие выпуска",
+    ),
+    Op::new(
+        "panel",
+        "release-track",
+        "updates",
+        "change",
+        "Выбрать канал обновлений панели и агентов",
     ),
     Op::new(
         "panel",
@@ -1236,7 +1268,13 @@ impl Policy {
         }
         ensure!(
             !self.zones.is_empty()
-                && self.zones.len() <= 32
+                && self.zones.len() <= OPS.len()
+                && self
+                    .zones
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == self.zones.len()
                 && self.zones.iter().all(|z| OPS.iter().any(|op| op.zone == z)),
             "Выберите доступные зоны"
         );
@@ -1418,6 +1456,8 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
         "dependencies"
         | "dependency-attach"
         | "dependency-requests"
+        | "dependency-plan"
+        | "dependency-apply"
         | "dependency-branch-plan"
         | "dependency-branch"
         | "template-plan"
