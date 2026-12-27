@@ -64,6 +64,13 @@ fn client_net(value: &str) -> Result<(u32, u32)> {
 }
 
 impl Access {
+    fn corefile(&self) -> String {
+        let clients = self.clients.join(" ");
+        format!(
+            ".:1053 {{\n  acl {{\n    allow net {clients}\n    drop net *\n  }}\n  forward . 127.0.0.1:5353 {{\n    max_concurrent 256\n  }}\n}}\n"
+        )
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             self.confirm,
@@ -130,6 +137,18 @@ pub(crate) fn validate(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Compose can mount a file into a read-only container, but cannot copy an
+/// inline config there. The release directory is private to the executor.
+pub(crate) fn write_acl(dir: &Path, cfg: &Config) -> Result<()> {
+    if cfg.template == "adguard-home" {
+        let access = cfg.dns.as_ref().context("Нет правил DNS")?;
+        access.check()?;
+        // The bind mount must also be readable by the image's non-root UID.
+        crate::util::write_atomic(&dir.join("Corefile"), access.corefile(), 0o444)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn render(model: &mut Value, cfg: &Config) -> Result<()> {
     validate(cfg)?;
     match cfg.template.as_str() {
@@ -146,10 +165,9 @@ pub(crate) fn render(model: &mut Value, cfg: &Config) -> Result<()> {
         }
         "adguard-home" => {
             let access = cfg.dns.as_ref().context("Нет правил DNS")?;
-            let clients = access.clients.join(" ");
-            let corefile = format!(
-                ".:1053 {{\n  acl {{\n    allow net {clients}\n    drop net *\n  }}\n  forward . 127.0.0.1:5353 {{\n    max_concurrent 256\n  }}\n}}\n"
-            );
+            // Change the service's config reference as well as the file, so
+            // Compose recreates the gate on allow-list changes.
+            let acl = format!("acl-{}", &crate::util::digest(access.corefile())[..16]);
             let mut bindings = cfg.mappings();
             for protocol in ["tcp", "udp"] {
                 bindings.push(format!("{}:53:1053/{protocol}", access.address));
@@ -167,8 +185,8 @@ pub(crate) fn render(model: &mut Value, cfg: &Config) -> Result<()> {
             );
             model["services"]["dns"]["ports"] = json!(bindings);
             model["services"]["dns"]["configs"] =
-                json!([{"source":"acl","target":"/etc/coredns/Corefile"}]);
-            model["configs"]["acl"] = json!({"content":corefile});
+                json!([{"source":acl,"target":"/etc/coredns/Corefile"}]);
+            model["configs"] = json!({ (acl): {"file":"./Corefile"} });
         }
         _ => {}
     }

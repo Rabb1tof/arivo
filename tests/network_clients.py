@@ -179,9 +179,12 @@ class NetworkFixture:
         model["networks"] = {"default": {"external": True, "name": network}}
         if name == "adguard-home":
             self.clients = DnsClients(stack, docker, network)
-            policy = model["configs"]["acl"]
-            assert "allow net 192.168.10.2/32" in policy["content"] and "drop net *" in policy["content"]
-            policy["content"] = policy["content"].replace("192.168.10.2/32", self.clients.address + "/32")
+            source = model["services"]["dns"]["configs"][0]["source"]
+            assert source.startswith("acl-") and model["configs"][source] == {"file":"./Corefile"}
+            policy = (directory / "Corefile").read_text()
+            assert "allow net 192.168.10.2/32" in policy and "drop net *" in policy
+            (work / "Corefile").write_text(policy.replace("192.168.10.2/32", self.clients.address + "/32"))
+            (work / "Corefile").chmod(0o444)
             config = json.loads((directory / "AdGuardHome.yaml").read_text())
             config["dns"]["upstream_dns"] = [self.clients.upstream]
             config["filters"] = []
@@ -225,6 +228,8 @@ https://app.example.org {
         app = compose("ps", "--all", "--quiet", "app")
         if self.name == "adguard-home":
             gate = compose("ps", "--all", "--quiet", "dns")
+            mounts = json.loads(self.docker("inspect", "-f", "{{json .Mounts}}", gate))
+            assert any(m["Destination"] == "/etc/coredns/Corefile" and not m["RW"] for m in mounts)
             target = ip(self.docker, gate)
             self.clients.check(target)
             if second:

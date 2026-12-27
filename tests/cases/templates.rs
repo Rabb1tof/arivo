@@ -287,6 +287,7 @@ fn docker_compose_validates_each_rendered_template() -> Result<()> {
         }
         if id == "adguard-home" {
             crate::network_templates::seed(&dir, &item.config.env["ADMIN_PASSWORD"])?;
+            crate::network_templates::write_acl(&dir, &item.config)?;
         }
         write_atomic(&dir.join("env"), item.config.env_text(), 0o600)?;
         write_atomic(

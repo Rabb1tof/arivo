@@ -22,7 +22,8 @@ VPN = {"wg-easy", "amneziawg"}
 def diagnosis(stderr):
     # Print only known engine diagnostics. Even the last raw error line can
     # contain an expanded environment value, a private path or a registry URL.
-    markers = ("read-only file system", "read-only rootfs", "permission denied", "operation not permitted",
+    markers = ("read-only file system", "read-only service", "cannot create config", "read-only rootfs",
+               "permission denied", "operation not permitted",
                "no such file", "file exists", "not a directory", "executable file not found",
                "failed to create task", "oci runtime", "error mounting", "mount source", "failed to start",
                "no matching manifest", "pull access denied", "toomanyrequests", "unauthorized",
