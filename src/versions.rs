@@ -81,6 +81,7 @@ impl Image {
             current,
             platform_digest,
             local_only,
+            false,
             &Auth::default(),
         )
         .await
@@ -92,6 +93,7 @@ impl Image {
         current: &str,
         platform_digest: &str,
         local_only: bool,
+        from_registry: bool,
         auth: &Auth,
     ) -> Result<Self> {
         ensure!(
@@ -111,7 +113,13 @@ impl Image {
         {
             return Ok(row);
         }
-        let local = inspect("image", image).await.ok();
+        // A digest-only update deliberately does not move a tag shared with
+        // other projects. Its older cached image is not an available update.
+        let local = if from_registry {
+            None
+        } else {
+            inspect("image", image).await.ok()
+        };
         if let Some(tag) = &local {
             let id = field(tag, "Id");
             if image_id(id) && id != current {
@@ -124,9 +132,10 @@ impl Image {
         // A rebuild can remove the old image record while its container
         // continues running. Compare the tag first using the container ID.
         let running = inspect("image", current).await.unwrap_or_default();
-        let pulled = running["RepoDigests"]
-            .as_array()
-            .is_some_and(|d| !d.is_empty());
+        let pulled = from_registry
+            || running["RepoDigests"]
+                .as_array()
+                .is_some_and(|d| !d.is_empty());
         if local_only || !pulled || image.ends_with(":local") {
             row.source = if local.is_some() { "local" } else { "unknown" };
             return Ok(row);
@@ -219,9 +228,18 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
     match cfg.method {
         Method::Docker => {
             let current = std::fs::read_to_string(dir.join("image"))?;
+            let manifest = item.runtime.registry_manifests.get(&cfg.instance);
             items.push(
-                Image::with_access(&cfg.instance, &cfg.source, current.trim(), "", false, &auth)
-                    .await?,
+                Image::with_access(
+                    &cfg.instance,
+                    &cfg.source,
+                    current.trim(),
+                    manifest.map_or("", String::as_str),
+                    false,
+                    manifest.is_some(),
+                    &auth,
+                )
+                .await?,
             );
         }
         Method::Compose => {
@@ -246,13 +264,19 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
                 let pin = field(&saved["services"][name], "image");
                 let current = inspect("image", pin).await?;
                 let local_only = matches!(plan.pull.get(name), Some(crate::compose::Pull::Never));
+                let manifest = item
+                    .runtime
+                    .registry_manifests
+                    .get(name)
+                    .filter(|_| !local_only);
                 items.push(
                     Image::with_access(
                         name,
                         field(service, "image"),
                         field(&current, "Id"),
-                        "",
+                        manifest.map_or("", String::as_str),
                         local_only,
+                        manifest.is_some(),
                         &auth,
                     )
                     .await?,
@@ -309,7 +333,12 @@ pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Res
 
 /// Group deployments only use a normal single-instance version check. They
 /// cannot supply new Compose, Docker arguments, credentials, or port mappings.
-pub(crate) async fn batch(root: &Path, id: &str, refresh: bool) -> Result<Value> {
+pub(crate) async fn batch(
+    root: &Path,
+    id: &str,
+    refresh: bool,
+    planned_copy: bool,
+) -> Result<Value> {
     let item = runtime::active(root, id)?;
     let c = &item.config;
     ensure!(
@@ -347,7 +376,11 @@ pub(crate) async fn batch(root: &Path, id: &str, refresh: bool) -> Result<Value>
                 .as_object()
                 .is_some_and(|v| !v.is_empty())
         {
-            backup = crate::backups::require_verified(root, &item, refresh).await?;
+            // A maintenance draft may place verification in an earlier step.
+            // Every real update must re-check the verified snapshot at dispatch.
+            if refresh || !planned_copy {
+                backup = crate::backups::require_verified(root, &item, refresh).await?;
+            }
         }
     }
     let warning = if !c.repo.is_empty() && changed {
@@ -386,13 +419,17 @@ pub(crate) async fn batch(root: &Path, id: &str, refresh: bool) -> Result<Value>
         }
         list.join(", ")
     };
+    let care_basis = digest(serde_json::to_vec(&(
+        item.fingerprint()?,
+        &status["check"],
+    ))?);
     let basis = digest(serde_json::to_vec(&(
         item.fingerprint()?,
         &status["check"],
         &backup,
     ))?);
     Ok(
-        json!({"release":item.runtime.release,"check":status["check"],"basis":basis,"current":c.version,"next":label,"changed":changed,"backup":backup,"warning":warning}),
+        json!({"release":item.runtime.release,"check":status["check"],"basis":basis,"care_basis":care_basis,"current":c.version,"next":label,"changed":changed,"backup":backup,"warning":warning}),
     )
 }
 

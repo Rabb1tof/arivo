@@ -42,7 +42,8 @@ async def serve(check, work):
     listener = await asyncssh.listen("127.0.0.1", 0, server_factory=Server,
         server_host_keys=[host], process_factory=refs, encoding=None)
     try:
-        port = listener.get_port()
+        # Ubuntu 24.04's AsyncSSH wraps asyncio.Server without get_port().
+        port = listener.sockets[0].getsockname()[1]
         repo_url = f"ssh://git@127.0.0.1:{port}/team/shop.git"
         await asyncio.to_thread(check, repo_url, host.export_public_key().decode().strip(), authorized, head)
         assert commands == [["git-upload-pack", "/team/shop.git"]]

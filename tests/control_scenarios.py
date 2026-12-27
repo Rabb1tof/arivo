@@ -115,7 +115,11 @@ class Delegation(unittest.TestCase):
         guest.send("auth/logout",{"all":True})
         self.owner.node("overview")
         guest.token=guest.send("auth/member-login",login)["token"]
-        self.owner.send("panel/team",{"action":"revoke","id":invited["member"]["id"]})
+        revoke=dict(action="revoke",id=invited["member"]["id"])
+        self.owner.send("panel/team",revoke,400)
+        preview=self.owner.send("panel/team",revoke | {"preview":True})
+        self.assertEqual(preview["sessions"],1)
+        self.owner.send("panel/team",revoke | dict(plan=preview["plan"],confirm=True))
         guest.node("projects",expected=401)
         guest.send("auth/login",login,400)
         self.owner.send("panel/team",{"action":"revoke","id":"owner"},400)
@@ -162,7 +166,7 @@ class Delegation(unittest.TestCase):
     def test_application_installer_cannot_change_os_or_approve_its_own_queue(self):
         _,apps=self.issue(policy(zones=["applications"],rights=["read","install"],mode="allow",full_spec=True))
         spec=machine(self.owner,apps,"openapi.json")["paths"]
-        for op in ["package-list","package-install-plan","package-upgrade-plan","package-install",
+        for op in ["package-list","package-requirements","package-install-plan","package-upgrade-plan","package-install",
                    "package-upgrade","package-cancel","package-refresh","server-reboot","system-boot"]:
             self.assertIn("/nodes/{node}/"+op,spec)
             machine(self.owner,apps,"control/nodes/local/"+op,dict(component="restic"),403)
@@ -175,7 +179,13 @@ class Delegation(unittest.TestCase):
         caps=machine(self.owner,token,"control/capabilities")
         self.assertEqual(caps["packages"],["restic"])
         self.assertFalse(machine(self.owner,token,"control/nodes/local/package-list",{})["available"])
-        for component in ["tree","unzip","--force","https://example.test/untrusted"]:
+        check=dict(method="compose",git=True,ssh=True)
+        self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",check)["reason"])
+        self.owner.node("package-requirements",dict(method="shell"),400)
+        self.owner.node("package-requirements",dict(method="systemd",git="yes"),400)
+        self.owner.node("package-requirements",dict(method="systemd",command="unexpected"),400)
+        self.owner.node("package-requirements",dict(method="systemd",git=False,ssh=True),400)
+        for component in ["tree","unzip","--force","smartmontools","openssh-client","https://example.test/untrusted"]:
             machine(self.owner,token,"control/nodes/local/package-install-plan",dict(component=component),403)
         req=dict(request_id=str(uuid.uuid4()),component="restic",confirm=True)
         proposal=machine(self.owner,token,"control/nodes/local/package-install",req,202)
@@ -187,7 +197,8 @@ class Delegation(unittest.TestCase):
         def call(key,name,arguments):
             body=dict(jsonrpc="2.0",id=5,method="tools/call",params=dict(name=name,arguments=arguments))
             return machine(self.owner,key,"mcp",body)["result"]
-        for op,args in [("node_package_list",{"node":"local"}),("node_system_boot",{"node":"local"}),("panel_app_update_status",{})]:
+        for op,args in [("node_package_list",{"node":"local"}),("node_package_requirements",dict(node="local",**check)),
+                        ("node_system_boot",{"node":"local"}),("panel_app_update_status",{})]:
             self.assertTrue(call(apps,op,args)["isError"])
             self.assertFalse(call(token,op,args)["isError"])
         self.owner.send("panel/app-update-plan",{"targets":[]},400)
@@ -321,4 +332,5 @@ class Delegation(unittest.TestCase):
 
 
 if __name__=="__main__":
+    from identity_scenarios import Identities
     unittest.main(verbosity=2)

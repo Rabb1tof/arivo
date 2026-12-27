@@ -20,6 +20,11 @@ pub const COMPONENTS: &[&str] = &[
     "docker-compose-plugin",
     "docker-compose-v2",
     "docker-buildx-plugin",
+    "docker-buildx",
+    "docker-compose",
+    "openssh-client",
+    "openssh-clients",
+    "smartmontools",
     "podman",
     "git",
     "rsync",
@@ -43,7 +48,7 @@ const PENDING: &str = "os-maintenance-window";
 const RECEIPT: &str = "packages-last.json";
 const RESTART: &str = "requested-restart.json";
 
-fn manager() -> Result<&'static str> {
+pub(crate) fn manager() -> Result<&'static str> {
     if Path::new("/usr/bin/apt-get").is_file() && Path::new("/var/lib/dpkg/status").is_file() {
         return Ok("apt");
     }
@@ -268,6 +273,10 @@ async fn transact(
     let current = boot();
     let scheduled = choice.start > now;
     if apply {
+        ensure!(
+            !scheduled || data["immediate_only"] != true,
+            "Время сервера вне окна обслуживания"
+        );
         ensure!(
             choice.confirm
                 && !choice.transaction.is_empty()

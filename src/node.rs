@@ -151,14 +151,22 @@ impl Node {
                 | "backup-status"
                 | "system-boot"
                 | "unit-info"
+                | "monitor-infrastructure"
+                | "linux-accounts"
+                | "linux-account-plan"
+                | "ssh-users"
+                | "ssh-access"
+                | "ssh-plan"
                 | "disk-overview"
                 | "disk-history"
                 | "package-list"
+                | "package-requirements"
                 | "package-install-plan"
                 | "package-upgrade-plan"
                 | "installed-recipe"
                 | "personal-preview"
                 | "dependencies"
+                | "dependency-plan"
                 | "advisories"
                 | "template-plan"
                 | "deployment-tasks"
@@ -187,6 +195,9 @@ impl Node {
                 .call(&self.db, &self.broker, action, data)
                 .await;
         }
+        if action == "monitor-infrastructure" {
+            return crate::topology::local(self).await;
+        }
         if action == "monitor-sites" {
             if !self.broker.enabled() {
                 return Ok(json!([]));
@@ -211,6 +222,7 @@ impl Node {
                 .run(crate::broker::Task::ApplicationUpdate {
                     id: text(&data, "id")?.into(),
                     refresh: data["refresh"] == true,
+                    planned_copy: data["planned_copy"] == true,
                 })
                 .await;
         }
@@ -220,6 +232,13 @@ impl Node {
                 .try_acquire()
                 .context("Уже выполняется проверка на этом узле")?;
             return crate::software::collect(self).await;
+        }
+        if action == "dependency-branch-plan" {
+            let _slot = self
+                .checks
+                .try_acquire()
+                .context("Идёт проверка проекта. Повторите после её завершения")?;
+            return crate::dependency_edit::call(self, false, data).await;
         }
         if action == "source-access" {
             let operation = text(&data, "action")?.to_owned();
@@ -441,7 +460,8 @@ impl Node {
                 .ok()
                 .map(str::to_owned),
             "service-control" | "service-config" | "service-restart" | "bind-domains"
-            | "lifecycle" | "remove-instance" | "project-version" | "template-apply" => {
+            | "lifecycle" | "remove-instance" | "project-version" | "template-apply"
+            | "dependency-apply" => {
                 let id = field(&data, "id");
                 (id.len() <= 150
                     && id.split(':').count() <= 2
@@ -459,6 +479,7 @@ impl Node {
                     crate::trace::Trace::failure(&action, e);
                     let label = match action.as_str() {
                         "deploy" => "Развёртывание",
+                        "dependency-apply" => "Обновление приложения и зависимостей",
                         "preview" => "Предпросмотр Compose",
                         "lifecycle" => "Изменение состояния инстанса",
                         "remove-instance" => "Удаление инстанса",
@@ -472,6 +493,10 @@ impl Node {
                         "package-install" => "Установка компонента",
                         "package-upgrade" => "Обновление системных пакетов",
                         "unit-plan" | "unit-apply" => "Настройки службы systemd",
+                        "linux-account-apply" | "linux-account-delete" => {
+                            "Пользователи и группы Linux"
+                        }
+                        "ssh-apply" => "Временный доступ SSH",
                         "disk-mount" | "disk-mount-plan" => "Подключение диска",
                         "disk-scan" | "disk-devices" => "Проверка дисков",
                         "bind-domains" => "Обновление адресов",
@@ -668,6 +693,7 @@ impl Node {
                     .run(crate::broker::Task::CheckInstance { id, release })
                     .await
             }
+            "package-requirements" => crate::deploy_tools::call(self, &data).await,
             "package-list"
             | "package-install-plan"
             | "package-upgrade-plan"
@@ -682,6 +708,7 @@ impl Node {
             "advisories" | "advisory-check" | "advisory-defer" => {
                 crate::advisories::call(self, action, &data).await
             }
+            "dependency-branch" => crate::dependency_edit::call(self, true, data).await,
             "dependencies" | "dependency-attach" | "dependency-requests" => {
                 crate::dependencies::call(self, action, &data).await
             }
@@ -689,11 +716,10 @@ impl Node {
             "code-profiles" => Ok(crate::code_profiles::samples()),
             "templates" | "catalog-status" | "catalog-check" | "catalog-apply"
             | "installed-recipe" => crate::recipes::call(self, action, &data).await,
-            "template-plan" | "template-apply" | "source-files" | "port-status"
-            | "project-version" | "bind-domains" | "projects" | "preview" | "deploy" | "detect"
-            | "lifecycle" | "remove-instance" | "git-rule" | "save-rule" => {
-                self.project_call(action, data).await
-            }
+            "dependency-plan" | "dependency-apply" | "template-plan" | "template-apply"
+            | "source-files" | "port-status" | "project-version" | "bind-domains" | "projects"
+            | "preview" | "deploy" | "detect" | "lifecycle" | "remove-instance" | "git-rule"
+            | "save-rule" => self.project_call(action, data).await,
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
             "save-storage" => {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();
@@ -729,6 +755,13 @@ impl Node {
                         .traffic(iface, data["days"].as_i64().unwrap_or(30))
                         .await
                 }
+            }
+            "linux-accounts"
+            | "linux-account-plan"
+            | "linux-account-apply"
+            | "linux-account-delete" => crate::linux_accounts::call(self, action, data).await,
+            "ssh-users" | "ssh-access" | "ssh-plan" | "ssh-apply" => {
+                crate::ssh_access::call(self, action, data).await
             }
             "unit-info" | "unit-plan" | "unit-apply" => {
                 crate::systemd::call(self, action, data).await

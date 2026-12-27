@@ -18,6 +18,7 @@ COMPOSE = """services:
     ports: ["8180:8900"]
   worker:
     image: arivo-test:local
+    depends_on: [web]
     init: true
     command: ["/bin/busybox", "sleep", "86400"]
     ports: ["8180:9908"]
@@ -138,6 +139,14 @@ def main():
             found=[row for row in report["items"] if row["kind"]=="volume" and row["project"]==created[0]]
             assert len(found)==1 and found[0]["used"] is not None,(found,report["warnings"])
             return found[0]
+        tree=p.send("panel/infrastructure",dict(node="local",target=created[0],target_type="instance"))
+        vertices=tree["objects"]
+        local={v["label"]:k for k,v in vertices.items() if v["owner"]==created[0]}
+        for source,target in [("web","data"),("worker","web")]:
+            assert any(e["from"]==local[source] and e["to"]==local[target] and
+                       e["evidence"]=="confirmed" for e in tree["links"])
+        assert "internal-test-value" not in json.dumps(tree)
+        print("ok  installed Compose map keeps declared dependencies and volume ownership without environment values")
         before=measured()
         root("docker","exec",web,"/bin/busybox","dd","if=/dev/zero","of=/data/growth","bs=1048576","count=4")
         after=measured()

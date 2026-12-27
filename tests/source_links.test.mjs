@@ -1,6 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { gitURL, grantLink, guess, registryOf, sshRepository } from '../web/source-links.js';
+import {
+  gitURL,
+  grantLink,
+  guess,
+  registryOf,
+  sshRepository,
+  branchURL,
+} from '../web/source-links.js';
+
+test('Review branch token stays on HTTPS for the same GitHub repository', () => {
+  const https = 'https://github.com/team/private.git';
+  assert.equal(branchURL(https), https);
+  assert.equal(branchURL(gitURL('git@github.com:team/private.git')), https);
+  assert.equal(branchURL('ssh://git@github.com:22/team/private.git'), https);
+  for (const host of ['github.com:2200', 'github.com.invalid', 'git.lan'])
+    assert.equal(branchURL('ssh://git@' + host + '/team/private.git'), '');
+  assert.equal(branchURL('ssh://git@github.com/team/deep/private.git'), '');
+});
 
 test('Private Git links keep subgroups, installation prefix and custom port', () => {
   const links = [
@@ -42,6 +59,30 @@ test('Private Git links keep subgroups, installation prefix and custom port', ()
       provider: 'gitea',
       target: links[1][1],
       base: 'https://another.test/git/',
+    }),
+  );
+});
+
+test('GitLab account links keep the installation prefix and request API and repository read scopes', () => {
+  for (const target of ['https://gitlab.com', 'https://git.example.test:8443/prefix']) {
+    const option = grantLink({
+      kind: 'git',
+      target,
+      provider: 'gitlab',
+      base: target + '/',
+      account: true,
+    });
+    const url = new URL(option.href);
+    assert.equal(url.origin + url.pathname, target + '/-/user_settings/personal_access_tokens');
+    assert.equal(url.searchParams.get('scopes'), 'read_api,read_repository');
+  }
+  assert.throws(() =>
+    grantLink({
+      kind: 'git',
+      target: 'https://gitlab.com/',
+      provider: 'gitlab',
+      base: 'https://other.invalid/',
+      account: true,
     }),
   );
 });

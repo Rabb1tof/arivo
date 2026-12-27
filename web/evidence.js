@@ -21,6 +21,8 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh, go } from './client.js';
 import { nodeName } from './targets.js';
+import { branchPicker } from './dependency-branch.js';
+import { openDependencyUpdate, updateAction } from './dependency-update.js';
 
 const labels = {
   attention: 'Требуют внимания',
@@ -47,11 +49,14 @@ const hashes = new WeakMap();
 
 export async function dependencies(top, p, signal) {
   const initial = await call('dependencies', { id: p.id }, signal);
+  if (initial.release !== p.runtime.release)
+    throw Error('Релиз сменился во время проверки. Обновите карточку.');
   const title = (row) => row.label + ' · ' + short(row.artifact) + ' · ' + row.count;
   let current = initial;
   let generation = 0;
   function draw(data) {
     current = data;
+    const picker = branchPicker(p, data, draw);
     paint(
       '#dependency-list',
       html`<div class="col">
@@ -61,16 +66,19 @@ export async function dependencies(top, p, signal) {
           data.reported
             ? html`
                 <small>${data.files.join(' · ')} · ${stamp(data.checked)}</small>
-                <span role="status">Найдено · ${data.total}</span>
+                <div class="spread wrap">
+                  <span role="status">Найдено · ${data.total}</span>${picker.start}
+                </div>
+                ${picker.info}
                 ${data.items.map(
-                  (c) =>
+                  (c, index) =>
                     html`<div class="grant-row">
-                      <b class="break">${c.name} · ${c.version}</b>
+                      ${picker.row(c, index)}
                       <small>${c.ecosystem} · ${c.source}</small>
                       ${c.findings.map((f) => html`<small class="break ${f.state === 'resolved' ? '' : 'warn'}">${f.code} · ${labels[f.state]} · ${f.fixed ? 'Исправление в ' + f.fixed : 'Версия исправления неизвестна'}</small>`)}
                     </div>`,
                 )}
-                ${pager('dependency-page', data)}
+                ${pager('dependency-page', data)} ${picker.footer}
               `
             : empty(
                 'Для этой сборки нет отчёта. Загрузите SBOM из CI или разверните проект из Git с lock-файлом.',
@@ -92,7 +100,10 @@ export async function dependencies(top, p, signal) {
       },
       signal,
     );
-    if (f.isConnected && ticket === generation) draw(reply);
+    if (f.isConnected && ticket === generation) {
+      if (reply.release !== initial.release) return refresh();
+      draw(reply);
+    }
   }
   return {
     view: html`${top}
@@ -115,6 +126,7 @@ export async function dependencies(top, p, signal) {
               'Найти',
             )}
             <div class="actions">
+              ${updateAction(p)}
               ${initial.artifact ? button('dependency-add', 'Загрузить отчёт', { symbol: 'plus' }) : ''}
               ${initial.has_git ? button('dependency-pr', 'Найти PR и MR', { symbol: 'branch' }) : ''}
               ${button('insights-open', 'Безопасность', { symbol: 'security' })}
@@ -143,6 +155,12 @@ onForm('dependency-filter', () => deps().load());
 onChange('dependency-filter', () => deps().load());
 on('dependency-page', (i) => deps().load(Number(i)));
 on('dependency-open', (id) => go('dependencies', id));
+on('dependency-update', (commit) => {
+  const page = deps();
+  if (!page || (commit && (!page.p.repo || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commit))))
+    throw Error('Для обновления откройте зависимости выбранного проекта и проверьте коммит.');
+  openDependencyUpdate(page.p, commit || '');
+});
 on('dependency-add', () => {
   const data = deps().current();
   dialog(

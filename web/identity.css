@@ -117,6 +117,23 @@
   font-weight: 700;
   line-height: 1.25;
 }
+.dependency-diff {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  min-width: 0;
+  align-items: baseline;
+}
+.dependency-diff small {
+  flex: 1 1 160px;
+}
+.dependency-diff code {
+  max-width: 100%;
+  color: var(--red);
+}
+.dependency-diff code + code {
+  color: var(--green);
+}
 .grant-row,
 .grant-review {
   min-width: 0;
@@ -132,6 +149,42 @@
   padding: 14px;
   border-radius: 10px;
   font-size: 0.875rem;
+}
+.team-directory {
+  display: grid;
+  gap: 24px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.team-directory > section {
+  min-width: 0;
+  align-content: start;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 880px) {
+  #modal:has(.team-directory) {
+    width: min(64rem, 94vw);
+  }
+  .team-directory {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  }
+  .team-directory > section + section {
+    border-left: 1px solid var(--line);
+    padding-left: 24px;
+  }
+}
+.team-sources > b {
+  display: block;
+  margin: 12px 0 6px;
+}
+.team-sources .grant-review {
+  margin-bottom: 8px;
+}
+.team-sources summary,
+.team-group summary {
+  padding-block: 6px;
+}
+[data-team-impact] .grant-row {
+  padding-block: 6px;
 }
 #modal[open]:has(#inbox) {
   display: flex;

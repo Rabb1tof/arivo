@@ -8,6 +8,7 @@ from pathlib import Path
 from lab_domains import free_port
 from lab_services import connect, mutate, require_guest, root
 from lab_deploy import place
+from lab_dependency_update import local_compose_update
 
 
 def build(ref, version, broken=False):
@@ -208,6 +209,7 @@ def run():
     changed = mutate(p, "deploy", update_id=bundle["id"], check=check["check"])
     assert changed["runtime"]["previous"] == bundle["runtime"]["release"]
     assert info(changed["runtime"]["primary"].split(":", 1)[1])["Image"] == candidate
+    local_compose_update(p, changed, image, build, info)
     mutate(p, "lifecycle", id=bundle["id"], action="stop")
     print("ok  managed_compose_updates_reviewed_local_images_without_registry_pull")
 

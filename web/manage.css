@@ -754,6 +754,36 @@ input[aria-invalid='true'] {
 .launch-profile .seg {
   flex-wrap: wrap;
 }
+.deploy-tools {
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.deploy-tools summary {
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.deploy-tools[open] summary {
+  margin-bottom: 12px;
+}
+.deploy-tools summary.gold {
+  color: var(--gold);
+}
+.deploy-tools small {
+  display: block;
+}
+.deploy-tools .list-row {
+  flex-wrap: wrap;
+  padding-block: 8px;
+  gap: 8px;
+}
+.deploy-tools .list-row .grow {
+  flex: 1 1 11rem;
+}
+#instance-tools {
+  margin-top: 12px;
+}
 #command-hint {
   display: grid;
   gap: 4px;

@@ -22,6 +22,12 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
+    // Internal hub/agent stream. No transfer payload ever enters Node's
+    // idempotency table or a JSON response to an API client.
+    Migration {
+        operation: String,
+        data: Value,
+    },
     Disks {
         action: String,
         data: Value,
@@ -39,6 +45,15 @@ pub enum Task {
         id: String,
     },
     MonitorSites,
+    Infrastructure,
+    LinuxAccounts {
+        action: String,
+        data: Value,
+    },
+    SshAccess {
+        action: String,
+        data: Value,
+    },
     Advisories {
         remote: bool,
     },
@@ -46,14 +61,23 @@ pub enum Task {
         id: String,
         release: String,
     },
+    DependencyEdit {
+        publish: bool,
+        data: Value,
+    },
     Dependencies {
         id: String,
         release: String,
         links: bool,
     },
+    DependencyUpdate {
+        request: Box<crate::dependency_update::Request>,
+    },
     ApplicationUpdate {
         id: String,
         refresh: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        planned_copy: bool,
     },
     Packages {
         action: String,
@@ -74,6 +98,11 @@ pub enum Task {
     Software,
     Inventory,
     DeploymentIndex,
+    DeployTools {
+        method: crate::deploy::Method,
+        git: bool,
+        ssh: bool,
+    },
     ReadDeployment {
         id: String,
         fingerprint: String,
@@ -220,7 +249,12 @@ impl Client {
             .context("Нет связи с локальным исполнителем Arivo")?;
         let data = serde_json::to_vec(&task)?;
         write_packet(&mut sock, &data).await?;
-        let mut reply = read_reply(&mut sock, Duration::from_secs(900)).await?;
+        let idle = if matches!(task, Task::Migration { .. }) {
+            7500
+        } else {
+            900
+        };
+        let mut reply = read_reply(&mut sock, Duration::from_secs(idle)).await?;
         if let Some(e) = reply["error"].as_str() {
             bail!("{e}")
         }
@@ -230,7 +264,7 @@ impl Client {
         Ok(self.open(task).await?.0)
     }
 }
-async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<Value> {
+pub(crate) async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<Value> {
     loop {
         let packet = tokio::time::timeout(idle, read_packet(sock))
             .await
@@ -241,14 +275,14 @@ async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<Value> {
         }
     }
 }
-async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
+pub(crate) async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
     let size = stream.read_u32().await? as usize;
     ensure!(size <= MAX_PACKET, "Сообщение превышает допустимый размер");
     let mut buffer = vec![0; size];
     stream.read_exact(&mut buffer).await?;
     Ok(buffer)
 }
-async fn write_packet(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
+pub(crate) async fn write_packet(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
     ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
     stream.write_u32(data.len() as u32).await?;
     stream.write_all(data).await?;
@@ -271,6 +305,21 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     );
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
+    if let Task::Migration { operation, data } = task {
+        let result = crate::backups::migration::serve(root, socket, &operation, data).await;
+        return match result {
+            Ok(data) => write_packet(socket, &serde_json::to_vec(&json!({"data":data}))?).await,
+            Err(e) => {
+                write_packet(
+                    socket,
+                    &serde_json::to_vec(
+                        &json!({"error":e.to_string().chars().take(360).collect::<String>()}),
+                    )?,
+                )
+                .await
+            }
+        };
+    }
     if let Task::Logs { target } = task {
         match log_source(&target, None) {
             Ok(mut command) => {
@@ -293,8 +342,10 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
         Task::Deploy {
             accept_progress: true,
             ..
-        } | Task::Backup { .. }
+        } | Task::DependencyEdit { .. }
+            | Task::Backup { .. }
             | Task::RecipeUpdate { .. }
+            | Task::DependencyUpdate { .. }
             | Task::Packages { .. }
     );
     let work = execute(task, root);
@@ -475,23 +526,43 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             settings,
             user_agent,
         } => crate::requests::proxy::handle(root, settings, user_agent).await,
-        Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
+        Task::ApplicationUpdate {
+            id,
+            refresh,
+            planned_copy,
+        } => crate::versions::batch(root, &id, refresh, planned_copy).await,
         Task::Diagnosis { id } => crate::diagnosis::executor(root, &id).await,
         Task::Systemd { action, data } => {
             crate::systemd::executor(Some(root), &action, &data).await
         }
         Task::Disks { action, data } => crate::disks::executor(root, &action, &data).await,
         Task::MonitorSites => crate::observation::sites(root),
+        Task::LinuxAccounts { action, data } => {
+            crate::linux_accounts::executor(root, &action, &data).await
+        }
+        Task::SshAccess { action, data } => crate::ssh_access::executor(root, &action, &data).await,
+        Task::Infrastructure => {
+            crate::topology::executor(root, &inventory(root).await.unwrap_or_default())
+        }
         Task::Advisories { remote } => crate::advisories::host(remote).await,
         Task::PersonalPreview { id, release } => crate::personal::executor(root, &id, &release),
+        Task::DependencyEdit { publish, data } => {
+            crate::dependency_edit::executor(root, publish, data).await
+        }
         Task::Dependencies { id, release, links } => {
             crate::dependencies::executor(root, &id, &release, links).await
         }
         Task::Packages { action, data } => crate::packages::execute(root, &action, &data).await,
         Task::RecipeUpdate { request } => crate::template_update::execute(root, *request).await,
+        Task::DependencyUpdate { request } => {
+            crate::dependency_update::execute(root, *request).await
+        }
         Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
         Task::Software => Ok(json!(crate::software::scan(true).await?)),
         Task::DeploymentIndex => Ok(json!(crate::runtime::deployment_index(root)?)),
+        Task::DeployTools { method, git, ssh } => {
+            crate::deploy_tools::inspect(method, git, ssh).await
+        }
         Task::ReadDeployment { id, fingerprint } => {
             let _guard = crate::runtime::lock_raw(root)?;
             let item = crate::runtime::active(root, &id)?;
@@ -646,11 +717,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             }
             Ok(json!(true))
         }
-        Task::Logs { .. } => unreachable!(),
+        Task::Logs { .. } | Task::Migration { .. } => unreachable!(),
         Task::Security => security().await,
     }
 }
-fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
+pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     let v: Value = serde_json::from_slice(line).ok()?;
     let msg = v["MESSAGE"].as_str()?;
     let result = match kind {

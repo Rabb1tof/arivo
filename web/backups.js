@@ -20,7 +20,9 @@ import {
   bytes,
   facts,
 } from './components.js';
-import { state, call, mutate, go, refresh } from './client.js';
+import { state, call, mutate, go, refresh, signedIn } from './client.js';
+import { review } from './packages.js';
+import { nodeName } from './targets.js';
 
 const label = { local: 'На этом сервере', s3: 'S3', sftp: 'Другой сервер по SFTP' };
 const copyDate = (time) => (time ? stamp(time) : 'Ещё нет');
@@ -41,15 +43,17 @@ function setup(info) {
       'Установите restic на этом сервере',
       html`<div class="col">
         <p>
-          Restic шифрует копии до отправки в хранилище. На Debian или Ubuntu выполните в терминале
-          сервера
+          Restic шифрует копии перед отправкой в хранилище. До установки вы увидите версию,
+          зависимости и сервер. Хранилище можно будет выбрать после проверки.
         </p>
-        <code>sudo apt install restic</code>
-        <p>
-          На других системах установите пакет restic с помощью менеджера пакетов. Arivo ищет его в
-          /usr/bin/restic.
-        </p>
-        <div>${button('backup-rescan', 'Проверить установку', { symbol: 'rotate' })}</div>
+        <div class="actions">
+          ${
+            state.nodes.find((n) => n.id === state.node)?.control === false
+              ? html`<small>Для установки разрешите управление сервером.</small>`
+              : primary('backup-install', 'Установить restic', 'plus')
+          }
+          ${button('backup-rescan', 'Проверить снова', { symbol: 'rotate' })}
+        </div>
       </div>`,
     );
   if (!info.settings)
@@ -196,6 +200,54 @@ export async function backups(signal) {
 on('backup-select-page', (id) => go('backups', id));
 onChange('backup-select', (id) => go('backups', id));
 on('backup-rescan', refresh);
+export function installRestic(node, valid, back) {
+  const server = nodeName(state.nodes.find((n) => n.id === node) || { id: node });
+  return review(
+    'install',
+    { component: 'restic' },
+    {
+      node,
+      valid,
+      back,
+      async apply(operation, payload) {
+        dialog(
+          'Установка restic',
+          html`<div role="status" id="restic-progress">
+            ${server} · Устанавливаем пакет и проверяем версию…
+          </div>`,
+        );
+        const progress = $('#restic-progress');
+        let note;
+        try {
+          const answer = await mutate(operation, payload, node);
+          if (answer.state === 'pending') note = 'Установка ожидает одобрения владельца.';
+          else {
+            const result = await call('backup-status', {}, undefined, node);
+            note = result.installed
+              ? 'restic установлен.'
+              : 'Пакет установлен, но исполнитель не нашёл /usr/bin/restic.';
+          }
+        } catch (e) {
+          note = e.message;
+        }
+        if (!signedIn() || !valid()) return;
+        if (progress.isConnected) back();
+        toast(server + ' · ' + note);
+      },
+    },
+  );
+}
+on('backup-install', (_, b) => {
+  const node = state.node;
+  return installRestic(
+    node,
+    () => b.isConnected && state.node === node,
+    () => {
+      close();
+      refresh();
+    },
+  );
+});
 on('backup-read', async () => {
   await mutate('backup-refresh');
   toast('Список обновлён');

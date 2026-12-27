@@ -110,6 +110,7 @@ export function setSession(data) {
   state.owner = data.owner;
   state.member = data.member || '';
   state.accessVersion = data.access_version || 0;
+  state.serverTools = data.server_tools === true;
   state.access = null;
   rememberNode();
 }
@@ -124,6 +125,7 @@ export function clearSession(notify = true) {
   state.owner = '';
   state.member = '';
   state.accessVersion = 0;
+  state.serverTools = false;
   state.access = null;
   state.nodes = [];
   state.snapshot = null;

@@ -9,12 +9,15 @@ use tokio::{
 };
 
 const TARGET: &str = "99.0.0";
+#[path = "migration.rs"]
+mod migration;
 #[path = "placement.rs"]
 mod placement;
 struct Machine {
     _dir: tempfile::TempDir,
     node: Node,
     upgrades: Arc<AtomicUsize>,
+    migrations: Arc<migration::Counter>,
     socket: tokio::task::JoinHandle<()>,
 }
 impl Drop for Machine {
@@ -34,6 +37,8 @@ impl Machine {
         );
         let upgrades = Arc::new(AtomicUsize::new(0));
         let count = upgrades.clone();
+        let migrations = Arc::new(migration::Counter::default());
+        let transfers = migrations.clone();
         let socket = tokio::spawn(async move {
             let mut last = "idle";
             let mut attempt = None;
@@ -44,6 +49,13 @@ impl Machine {
                 let mut buf = vec![0; len as usize];
                 stream.read_exact(&mut buf).await.unwrap();
                 let call: Task = serde_json::from_slice(&buf).unwrap();
+                if let Task::Migration { operation, data } = call {
+                    let counters = transfers.clone();
+                    tokio::spawn(async move {
+                        let _ = migration::serve(stream, operation, data, counters).await;
+                    });
+                    continue;
+                }
                 if let Task::Logs { target } = &call {
                     assert!(matches!(
                         target.as_str(),
@@ -160,6 +172,7 @@ impl Machine {
             _dir: dir,
             node,
             upgrades,
+            migrations,
             socket,
         })
     }
@@ -330,6 +343,23 @@ async fn expired_invite_is_rejected_before_connection() -> Result<()> {
 }
 #[tokio::test]
 async fn monitoring_and_update_grants_are_separate() {
+    assert!(!Fleet::at_least("0.10.0-rc.1", (0, 11, 0)));
+    assert!(Fleet::at_least("0.11.0-rc.1", (0, 11, 0)));
+    assert!(!Fleet::at_least("0.11.0", (0, 11, 1)));
+    assert!(Fleet::at_least("0.11.1-rc.1", (0, 11, 1)));
+    for data in [
+        json!({"action":"save","verify_account":true}),
+        json!({"action":"save","defer_host":true}),
+        json!({"action":"confirm-host"}),
+        json!({"action":"repositories","private":true}),
+        json!({"action":"repositories","page":2}),
+    ] {
+        assert!(Fleet::needs_git_verification(&data));
+    }
+    assert!(!Fleet::needs_git_verification(&json!({"action":"refs"})));
+    assert!(!Fleet::needs_git_verification(
+        &json!({"action":"save","kind":"registry"})
+    ));
     for version in ["0.9.9", "0.3.3", "unknown"] {
         assert!(!Fleet::supports_storage(version));
     }
@@ -353,6 +383,8 @@ async fn monitoring_and_update_grants_are_separate() {
     }
     for op in [
         "save-rule",
+        "package-requirements",
+        "dependency-plan",
         "deploy",
         "lifecycle",
         "service-config",

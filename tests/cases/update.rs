@@ -436,7 +436,7 @@ async fn prerelease_index_cannot_substitute_a_signed_build_or_url() -> Result<()
             .await
             .is_err()
     );
-    assert!(crate::fleet::Fleet::supports_tracks("0.11.0-rc.1"));
-    assert!(!crate::fleet::Fleet::supports_tracks("0.10.0-rc.1"));
+    assert!(crate::fleet::Fleet::at_least("0.11.0-rc.1", (0, 11, 0)));
+    assert!(!crate::fleet::Fleet::at_least("0.10.0-rc.1", (0, 11, 0)));
     Ok(())
 }

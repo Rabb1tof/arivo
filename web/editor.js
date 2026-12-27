@@ -41,6 +41,7 @@ import {
   syncProfile,
   useProfile,
 } from './code-profiles.js';
+import { checkDraft, verifyDraft } from './deploy-tools.js';
 import { domainEditor, domainValues } from './domain-fields.js';
 import { freshDraft, freshFields, personalEnv, setupPersonal } from './personal.js';
 import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from './catalog.js';
@@ -237,6 +238,7 @@ function sync(f) {
           : 'my-app';
   syncSources(f);
   syncConnections(f);
+  checkDraft(f);
   f.elements.port.closest('label').querySelector('span').textContent =
     method === 'systemd' ? (f.direct ? 'Порт приложения' : 'Локальный порт') : 'Порт контейнера';
   const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
@@ -369,9 +371,12 @@ on('detect', async (_, el) => {
   let r;
   const title = el.innerHTML;
   el.disabled = true;
-  el.textContent = 'Читаем репозиторий…';
+  el.textContent = 'Проверяем компоненты…';
   try {
     const [target] = selected(f);
+    await verifyDraft(f, true);
+    if (!f.isConnected || sourceKey(f) !== at || selected(f)[0] !== target) return;
+    el.textContent = 'Читаем репозиторий…';
     r = await mutate(
       'detect',
       {
@@ -451,7 +456,7 @@ on('bot-delivery', (mode, b) => {
   sync(f);
   f.querySelector('[data-action=bot-delivery][aria-pressed=true]')?.focus();
 });
-on('profile-edit', (_, b) => {
+on('code-profile-edit', (_, b) => {
   const f = b.form;
   setMode(f, 'pro');
   f.elements.start.focus();
@@ -584,6 +589,7 @@ export async function editor(signal) {
         <span class="soft">Источник</span>
         ${sourceSelector(p, edit, fork)}
       </div>
+      <div data-deploy-tools hidden></div>
       <div data-repo class="col">
         ${field('repo', 'Ссылка на репозиторий Git', p.repo, { placeholder: 'https://github.com/team/app.git' })}
         ${linkFields('git')}
@@ -875,6 +881,13 @@ async function preview(f) {
   const config = model(f);
   const payload = payloadFor(f, config);
   const [target] = selected(f);
+  await verifyDraft(f);
+  if (
+    !f.isConnected ||
+    target !== selected(f)[0] ||
+    JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f)))
+  )
+    throw Error('Настройки изменились. Проверьте запуск заново.');
   const result = await mutate('preview', payload, target);
   if (f.recipe && result.hash !== f.recipe.hash)
     throw Error('Шаблон изменился. Откройте каталог заново.');
@@ -1008,6 +1021,11 @@ onForm('deploy', async (data, f) => {
       }
       return;
     }
+    note.textContent = 'Проверяем компоненты выбранных серверов…';
+    await verifyDraft(f);
+    if (!current()) return;
+    if (JSON.stringify(draft) !== JSON.stringify(model(f)))
+      throw Error('Настройки изменились. Проверьте запуск заново.');
     if (draft.method === 'systemd' && !draft.repo && targets.length === 1) {
       note.textContent = 'Проверяем файл на ' + serverTitle(targets[0]) + '…';
       await mutate('preview', payloadFor(f, draft), targets[0]);

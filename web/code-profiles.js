@@ -72,7 +72,7 @@ export function useProfile(f, item, mode) {
       ${bot ? html`<small>Выберите режим, который поддерживает код бота. Токен добавьте в переменные окружения в «Профи».</small>` : ''}
       ${item.id === 'static' ? html`<small>Нужен исполняемый файл Caddy в /usr/local/lib/arivo/. Опубликуем только файлы сайта. Проверьте перечень расширений в команде сборки.</small>` : ''}
       ${mode === 'webhook' && external ? toggle('external_https', 'Мой HTTPS-прокси направит запросы на порт приложения.', false) : ''}
-      <div>${button('profile-edit', 'Команды и переменные')}</div>
+      <div>${button('code-profile-edit', 'Команды и переменные')}</div>
     </div>`,
   );
   for (const b of f.querySelectorAll('[data-action=apply-profile]'))

@@ -267,7 +267,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       .waitFor();
     await assertNoOverflow(page);
     await shot('code-profile-polling-mobile');
-    await act('profile-edit').click();
+    await act('code-profile-edit').click();
     await by('[name=start]').fill('exec python3 bot.py --local');
     await act('editor-mode', 'simple').click();
     await by('#command-hint')
