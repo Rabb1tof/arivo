@@ -146,6 +146,10 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await page.setViewportSize({ width: 320, height: 740 });
     await by('.release-component').filter({ hasText: 'другим тегом' }).scrollIntoViewIfNeeded();
     await assertNoOverflow(page);
+    const narrow = by('.release-component').filter({ hasText: 'собственным источником' });
+    const nameBox = await narrow.locator('.grow').boundingBox();
+    const buildBox = await narrow.locator('code').boundingBox();
+    assert(nameBox.width > 175 && buildBox.y >= nameBox.y + nameBox.height - 1);
     await shot('release-pinned-agents-mobile');
     await page.setViewportSize(wide);
     await select.selectOption('stable');
