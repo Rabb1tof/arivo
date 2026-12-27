@@ -21,6 +21,16 @@ class Transactions(unittest.TestCase):
     def plan(self, *items):
         return packages.details(self.data,list(items),[],set())
 
+    def test_signed_mirror_list_can_have_an_empty_site(self):
+        from types import SimpleNamespace
+        version=SimpleNamespace(uri="mirror+file:/etc/apt/apt-mirrors.txt/pool/universe/t/tree.deb")
+        archive=SimpleNamespace(trusted=True,site="",origin="Ubuntu")
+        self.assertTrue(packages.trusted_origin(archive,version,set()))
+        self.assertFalse(packages.trusted_origin(archive,version,{""}))
+        self.assertFalse(packages.trusted_origin(archive,SimpleNamespace(uri="file:/tmp/local.deb"),set()))
+        archive.trusted=False
+        self.assertFalse(packages.trusted_origin(archive,version,set()))
+
     def test_scoped_installer_and_dependent_upgrade_are_separate(self):
         with self.assertRaises(packages.Refused):
             packages.dispatch(self.data|{"names":["curl --other"]})

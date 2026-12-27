@@ -129,7 +129,20 @@ def unverified_sources():
         for block in (re.split(r"\n\s*\n",src) if file.endswith(".sources") else src.splitlines()):
             if re.search(r"(?i)\b(?:trusted|allow-insecure|allow-weak)\s*[:=]\s*(?:yes|true|1)\b",block):
                 hosts.update(re.findall(r"://([^/: \t\n]+)",block))
+                if "file:" in block:
+                    hosts.add("")
     return hosts
+
+
+def trusted_origin(origin, version, excluded):
+    # APT mirror+file stores the mirror list locally and intentionally has
+    # no fixed site. Its repository still needs signed Release metadata.
+    if not origin.trusted:
+        return False
+    if origin.site:
+        return origin.site.split(":")[0] not in excluded
+    return ("" not in excluded and origin.origin in ("Ubuntu","Debian")
+            and version.uri.startswith("mirror+file:/"))
 
 
 def apt_operation(data):
@@ -156,7 +169,7 @@ def apt_operation(data):
             v=p.candidate or old
             origins=[o for o in v.origins if o.archive != "now"]
             trusted=bool(origins) and v.downloadable and all(
-                o.trusted and o.site and o.site.split(":")[0] not in insecure for o in origins)
+                trusted_origin(o,v,insecure) for o in origins)
             repo=", ".join(sorted(set((o.origin or o.site)+"/"+o.archive for o in origins)))
             security=bool(getattr(v,"is_security_update",False)) or any(
                 "security" in o.archive.lower() or "security" in o.label.lower() for o in origins)

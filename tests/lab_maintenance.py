@@ -17,8 +17,10 @@ def packages(panel):
     assert all(c["name"]=="tree" for c in granted["choices"])
     machine(panel,key,"control/nodes/local/package-install-plan",dict(component="restic"),403)
     machine(panel,key,"control/nodes/local/server-reboot",{},403)
-    choice=next(c for target in ["tree","ncdu","htop","tmux","nano","lsof"] for c in status["choices"]
-                if not c["current"] and c["name"]==target and c["trusted"])
+    choices=[c for target in ["tree","ncdu","htop","tmux","nano","lsof","sqlite3","rsync"]
+             for c in status["choices"] if not c["current"] and c["name"]==target and c["trusted"]]
+    assert choices,[(c["name"],bool(c["current"]),c["trusted"]) for c in status["choices"]]
+    choice=choices[0]
     plan=panel.node("package-install-plan",dict(component=choice["name"]))
     assert plan["changes"] and not plan["blocked"] and not plan["possible_reboot"]
     if choice["name"]=="tree":
