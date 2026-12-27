@@ -28,7 +28,9 @@ jobs:
       RUST_TEST_THREADS: '1'
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    # This job also exercises the changed network templates with real
+    # clients and repeats the installed service suite under LLVM.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -175,7 +177,7 @@ jobs:
     name: Installer, Docker, Compose, systemd and rollback
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
