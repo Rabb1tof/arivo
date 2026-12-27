@@ -30,6 +30,7 @@ import {
 } from './components.js';
 import { state, call, mutate, go, refresh, backgroundRefresh, stream } from './client.js';
 import { eventList } from './audit.js';
+import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
@@ -71,7 +72,9 @@ const rowButton = (svc) =>
     ${badge(svc.kind === 'docker' ? 'layers' : 'terminal', svc.kind === 'docker' ? 'blue' : 'violet')}
     <span class="grow"
       ><b class="break">${svc.name}</b
-      ><small class="trunc">${svc.stack || svc.description || svc.kind}</small></span
+      ><small class="trunc"
+        >${svc.kind === 'systemd' && filter === 'systemd' && svc.autostart ? startup(svc) : svc.stack || svc.description || svc.kind}</small
+      ></span
     >
   </button>`;
 function renderList() {
@@ -79,6 +82,11 @@ function renderList() {
   const selected = active.closest('[data-service]')?.dataset.service;
   const data = inventory.items.filter(
     (s) =>
+      (s.state !== 'not-loaded' ||
+        s.manage ||
+        s.monitor ||
+        filter === 'systemd' ||
+        query.length > 0) &&
       (filter === 'all' ||
         filter === s.kind ||
         (filter === 'selected' && s.monitor) ||
@@ -265,7 +273,8 @@ on('service-menu', async (id, el) => {
     s.name,
     html`<div class="col">
       <div class="spread"><small>${s.kind} · ${s.state}</small>${status(s.running)}</div>
-      ${open} ${button('service-view', 'Метрики', { id, symbol: 'monitor' })}
+      ${open}
+      ${button('service-view', s.kind === 'systemd' && state.accessVersion >= 6 ? 'Состояние, автозапуск и метрики' : 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
       ${state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
       ${button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control })}
@@ -290,7 +299,7 @@ on('service-config', (id) => {
             : html`
                 <div class="row">
                   ${toggle('manage', 'Управлять из Arivo', s.manage, 'manage-service', '', !inventory.control)}
-                  ${help(s.kind === 'docker' ? 'Запуск, остановка, перезапуск и обновление образа. Остальные контейнеры останутся под наблюдением.' : 'Запуск, остановка и перезапуск выбранной службы.', 'Возможности управления')}
+                  ${help(s.kind === 'docker' ? 'Запуск, остановка, перезапуск и обновление образа. Остальные контейнеры останутся под наблюдением.' : 'Запуск, остановка и перезапуск выбранной службы. С версии 0.10 также доступны автозапуск и изменение поддерживаемых лимитов.', 'Возможности управления')}
                 </div>
                 <div id="restart-only" ${s.manage ? 'hidden' : ''}>
                   ${toggle('restart', 'Разрешить только перезапуск', s.restart, '', '', !inventory.control)}
@@ -374,12 +383,14 @@ export async function workload(signal) {
   inventory = await call('services', {}, signal);
   const svc = found(state.id);
   if (!svc) throw Error('Источник больше недоступен');
-  const [points, open] = await Promise.all([
+  const [points, open, unit] = await Promise.all([
     call('history', { series: svc.id, range: state.range }, signal),
     openManaged(svc, signal),
+    inspectUnit(svc, signal),
   ]);
   const isLive = svc.running;
   const view = html`${heading(svc.name, html`<div class="actions">${open}${inventory.control && !isObserver() ? controlButtons(svc) : ''}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}${svc.managed_by ? removeButton(svc.managed_by, { service: true }) : ''}</div>`)}
+    ${unitPanel(svc, unit, inventory.control && !isObserver())}
     <section class="card pad">
       ${heading(series[currentMetric][0], rangePicker())}
       ${segmented(

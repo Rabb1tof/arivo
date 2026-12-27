@@ -24,6 +24,7 @@ import {
   stamp,
 } from './components.js';
 import { state, call, mutate, refresh } from './client.js';
+import { diskPanel } from './disks.js';
 
 const categories = [
   ['Архивы логов', 'events', 'blue'],
@@ -50,9 +51,10 @@ const pad = (x) => String(x).padStart(2, '0');
 let policy, report;
 
 export async function cleanup(signal) {
-  const [info, host] = await Promise.all([
+  const [info, host, disks] = await Promise.all([
     call('cleanup-policy', {}, signal),
     call('overview', {}, signal),
+    diskPanel(signal),
   ]);
   policy = info.policy;
   const p = policy;
@@ -74,6 +76,7 @@ export async function cleanup(signal) {
         ><span id="available-clean"></span>
       </div>
     </section>
+    ${disks}
     <div class="careGrid">
       ${card(
         'Что очищать',
@@ -166,27 +169,39 @@ on('preview-clean', async (_, buttonEl) => {
   const node = state.node;
   const preview = await call('cleanup-preview');
   if (!buttonEl.isConnected || node !== state.node) return;
-  report = { ...preview, node };
+  // A legacy agent may include non-selected categories in its list.
+  // Never offer to delete a different number of objects than shown.
+  const items = preview.items.filter((i) => policy.selected[i.kind]);
+  if (
+    items.length !== preview.count ||
+    items.reduce((sum, row) => sum + row.bytes, 0) !== preview.bytes
+  ) {
+    throw Error('Состав или правила изменились. Обновите страницу и проверьте список ещё раз.');
+  }
+  report = { ...preview, items, node };
   $('#available-clean').textContent = 'Можно освободить до ' + bytes(report.bytes);
-  const items = report.items.filter((i) => policy.selected[i.kind]);
+  const selectItems = report.selectable && policy.mode !== 'report' && items.length > 0;
   dialog(
     'Предпросмотр очистки',
-    html`<div class="col">
-      <div class="spread">
-        <b>${items.length} объектов</b><span>До ${bytes(report.bytes)}</span>
+    html`<div class="col" data-clean-preview>
+      <div class="spread wrap" aria-live="polite">
+        <b id="clean-count">${items.length} объектов</b
+        ><span id="clean-sum">До ${bytes(report.bytes)}</span>
       </div>
       ${report.remaining ? html`<small>Осталось ещё ${report.remaining}. После очистки откройте следующий предпросмотр.</small>` : ''}
+      ${items.length && policy.mode === 'report' ? html`<small>В режиме отчёта удаление отключено.</small>` : ''}
+      ${selectItems ? html`<label class="cleanFile"><input type="checkbox" data-change="clean-all" checked />Выбрать всё</label>` : ''}
       ${
         items.length
-          ? html`<div>
+          ? html`<div class="disk-points">
               ${items.map(
                 (i) =>
-                  html`<div class="cleanFile">
-                    <div class="grow break">
-                      ${i.name}<small>${categories[i.kind][0]} · ${i.age} д.</small>
-                    </div>
-                    <span>${bytes(i.bytes)}</span>
-                  </div>`,
+                  html`<label class="cleanFile">
+                    ${selectItems ? html`<input type="checkbox" data-change="clean-one" value="${i.id}" checked />` : ''}
+                    <span class="grow break"
+                      >${i.name}<small>${categories[i.kind][0]} · ${i.age} д.</small></span
+                    ><span>${bytes(i.bytes)}</span>
+                  </label>`,
               )}
             </div>`
           : empty('В выбранных категориях нет устаревших объектов.')
@@ -197,17 +212,54 @@ on('preview-clean', async (_, buttonEl) => {
     </div>`,
   );
 });
-on('remove-files', () =>
-  confirmAction(
-    'Подтвердите очистку',
-    'Удаление ' + report.count + ' объектов необратимо. Список будет проверен повторно.',
-    'Удалить',
-    async () => {
-      if (state.node !== report.node)
-        throw Error('Сервер изменился. Откройте предпросмотр заново.');
-      const result = await mutate('cleanup-run', { confirmed: report.confirmed }, report.node);
-      toast('Удалено объектов: ' + result.count);
-      refresh();
-    },
-  ),
-);
+const boxes = () => Array.from(document.querySelectorAll('#modal [data-change=clean-one]'));
+function recalculate() {
+  const list = boxes();
+  const checked = list.filter((el) => el.checked);
+  const size = report.items.reduce((sum, row, i) => sum + (list[i]?.checked ? row.bytes : 0), 0);
+  const all = $('#modal [data-change=clean-all]');
+  all.checked = checked.length === list.length;
+  all.indeterminate = checked.length > 0 && !all.checked;
+  $('#clean-count').textContent = 'Выбрано · ' + checked.length + ' из ' + list.length;
+  $('#clean-sum').textContent = 'До ' + bytes(size);
+  $('#modal [data-action=remove-files]').disabled = !checked.length;
+}
+onChange('clean-all', (_, el) => {
+  for (const box of boxes()) box.checked = el.checked;
+  recalculate();
+});
+onChange('clean-one', recalculate);
+on('remove-files', async (_, b) => {
+  const snapshot = report;
+  if (state.node !== snapshot.node) throw Error('Сервер изменился. Откройте предпросмотр заново.');
+  const ids = boxes()
+    .filter((el) => el.checked)
+    .map((el) => el.value);
+  if (snapshot.selectable && !ids.length) throw Error('Выберите хотя бы один объект.');
+  const subset = snapshot.selectable && ids.length !== snapshot.items.length;
+  const pick = subset ? { only: ids } : {};
+  const chosen = subset ? await call('cleanup-preview', pick, undefined, snapshot.node) : snapshot;
+  if (!b.isConnected || state.node !== snapshot.node || snapshot !== report) return;
+  if (
+    subset &&
+    (chosen.snapshot !== snapshot.confirmed ||
+      chosen.count !== ids.length ||
+      chosen.items.some((i, index) => i.id !== ids[index]))
+  ) {
+    throw Error('Состав или правила изменились. Откройте предпросмотр заново.');
+  }
+  const description = html`Будет удалено объектов · ${chosen.count}. Можно освободить до
+  ${bytes(chosen.bytes)}. Перед удалением состав будет проверен ещё раз. Отменить удаление нельзя.
+  ${chosen.items.length <= 6 ? html`<span class="clean-confirm break">${chosen.items.map((i) => i.name).join(' · ')}</span>` : ''}`;
+  confirmAction('Подтвердите очистку', description, 'Удалить', async () => {
+    if (state.node !== snapshot.node)
+      throw Error('Сервер изменился. Откройте предпросмотр заново.');
+    const result = await mutate(
+      'cleanup-run',
+      { confirmed: chosen.confirmed, ...pick },
+      snapshot.node,
+    );
+    toast('Удалено объектов · ' + result.count);
+    refresh();
+  });
+});
