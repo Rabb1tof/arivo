@@ -1,6 +1,6 @@
 //! Evidence only. A missing measurement is never presented as the cause.
 use crate::{
-    broker::{Task, output, program},
+    broker::{Task, program},
     deploy::{Deployment, Method},
     node::Node,
     now, observation, runtime,
@@ -34,54 +34,93 @@ fn dns(domain: &str, records: &[IpAddr], expected: Option<IpAddr>) -> Value {
     }
 }
 
-async fn process(item: &Deployment) -> Result<(bool, u64, bool)> {
-    if item.config.method == Method::Systemd {
-        let unit = item.config.runtime() + ".service";
-        let raw = output(
-            program("/usr/bin/systemctl").args([
-                "show",
-                "--no-pager",
-                "-p",
-                "ActiveState,NRestarts,Result",
-                &unit,
-            ]),
-            10,
-            4096,
-        )
-        .await?;
-        let body = std::str::from_utf8(&raw)?;
-        let get = |key: &str| body.lines().find_map(|s| s.strip_prefix(key)).unwrap_or("");
-        Ok((
-            get("ActiveState=") == "active",
-            get("NRestarts=").parse().unwrap_or_default(),
-            get("Result=") == "oom-kill",
-        ))
-    } else {
-        let mut count = 0_u64;
-        let mut oom = false;
-        let active = crate::containers::running(item).await?;
-        if active {
-            for id in item.runtime.targets.iter().take(16) {
-                let container =
-                    crate::util::ident(id.strip_prefix("docker:").context("Ожидался контейнер")?)?;
-                let row = crate::versions::docker(
-                    &[
-                        "inspect",
-                        "--format",
-                        "{{.RestartCount}} {{.State.OOMKilled}}",
-                        container,
-                    ],
-                    6,
-                )
-                .await?;
-                if let Some((n, flag)) = row.split_once(' ') {
-                    count = count.saturating_add(n.parse().unwrap_or_default());
-                    oom |= flag == "true";
-                }
-            }
+#[derive(Default)]
+struct Processes {
+    expected: usize,
+    inspected: usize,
+    stopped: bool,
+    restarts: u64,
+    oom: bool,
+}
+
+impl Processes {
+    fn running(&self) -> Option<bool> {
+        if self.stopped {
+            Some(false)
+        } else if self.expected > 0 && self.inspected == self.expected {
+            Some(true)
+        } else {
+            None
         }
-        Ok((active, count, oom))
     }
+
+    fn observe(&mut self, active: bool, count: u64, oom: bool) {
+        self.inspected += 1;
+        self.stopped |= !active;
+        self.restarts = self.restarts.saturating_add(count);
+        self.oom |= oom;
+    }
+}
+
+async fn inspect_containers(
+    item: &Deployment,
+    query: impl AsyncFn(&[&str], u64) -> Result<String>,
+) -> Processes {
+    use futures_util::{StreamExt, stream};
+    let mut totals = Processes {
+        expected: item.runtime.targets.len(),
+        ..Default::default()
+    };
+    let owner = item.config.runtime();
+    let release = item.runtime.release.get(..12);
+    let work=stream::iter(item.runtime.targets.iter()).map(|id|{
+        let query=&query;
+        let owner=&owner;
+        async move{
+            let name=crate::util::ident(id.strip_prefix("docker:")?).ok()?;
+            let row=query(&["container","inspect","--format",
+                r#"{{.Name}}|{{index .Config.Labels "io.arivo.instance"}}|{{index .Config.Labels "io.arivo.release"}}|{{.State.Status}}|{{.RestartCount}}|{{.State.OOMKilled}}"#,
+                "--",name],6).await.ok()?;
+            let parts=row.trim().split('|').collect::<Vec<_>>();
+            let [actual,instance,tag,state,count,oom]=parts.as_slice()else{return None};
+            if actual.strip_prefix('/')!=Some(name)||*instance!=owner||
+               (item.config.method==Method::Compose&&Some(*tag)!=release){return None}
+            let active=match *state{
+                "running"=>true,
+                "exited"|"dead"|"paused"|"created"|"restarting"=>false,
+                _=>return None,
+            };
+            Some((active,count.parse::<u64>().ok()?,oom.parse::<bool>().ok()?))
+        }
+    }).buffer_unordered(4);
+    tokio::pin!(work);
+    let until = tokio::time::Instant::now() + Duration::from_secs(12);
+    while let Ok(Some(row)) = tokio::time::timeout_at(until, work.next()).await {
+        if let Some((running, restarts, oom)) = row {
+            totals.observe(running, restarts, oom);
+        }
+    }
+    totals
+}
+
+async fn process(item: &Deployment) -> Processes {
+    if item.config.method != Method::Systemd {
+        return inspect_containers(item, crate::versions::docker).await;
+    }
+    let mut totals = Processes {
+        expected: 1,
+        ..Default::default()
+    };
+    let name = item.config.runtime() + ".service";
+    if let Ok(status) = crate::systemd::show(&name).await
+        && status.get("Id") == Some(&name)
+        && let Some(active) = status.get("ActiveState")
+        && let Some(count) = status.get("NRestarts").and_then(|v| v.parse::<u64>().ok())
+        && let Some(result) = status.get("Result")
+    {
+        totals.observe(active == "active", count, result == "oom-kill");
+    }
+    totals
 }
 async fn endpoint(item: &Deployment) -> Value {
     let addr = item
@@ -245,7 +284,9 @@ async fn web(root: &Path, item: &Deployment, domain: &str) -> Vec<Value> {
     }
     list
 }
-fn process_rows(running: Option<bool>, restarts: u64, oom: bool) -> Vec<Value> {
+fn process_rows(process: &Processes) -> Vec<Value> {
+    let running = process.running();
+    let restarts = process.restarts;
     let mut rows = vec![match running {
         Some(true) => entry("Процесс", "ok", "Приложение запущено", ""),
         Some(false) => entry(
@@ -261,7 +302,7 @@ fn process_rows(running: Option<bool>, restarts: u64, oom: bool) -> Vec<Value> {
             "Проверьте связь с узлом.",
         ),
     }];
-    if running.is_some() {
+    if process.expected > 0 && process.inspected == process.expected {
         rows.push(entry(
             "Перезапуски",
             if restarts > 0 { "warning" } else { "ok" },
@@ -272,8 +313,23 @@ fn process_rows(running: Option<bool>, restarts: u64, oom: bool) -> Vec<Value> {
                 ""
             },
         ));
+    } else {
+        let known = if restarts > 0 {
+            format!(". Подтверждено не менее {restarts}")
+        } else {
+            String::new()
+        };
+        rows.push(entry(
+            "Перезапуски",
+            "unknown",
+            &format!(
+                "Полного счётчика нет. Проверено целей · {} из {}{known}",
+                process.inspected, process.expected
+            ),
+            "Обновите список контейнеров и проверьте доступность исполнителя.",
+        ));
     }
-    if oom {
+    if process.oom {
         rows.push(entry(
             "Память",
             "failed",
@@ -346,11 +402,9 @@ async fn recent_errors(item: &Deployment) -> Result<u32> {
 }
 pub async fn executor(root: &Path, id: &str) -> Result<Value> {
     let mut item = runtime::active(root, id)?;
-    let (active, count, oom) = process(&item)
-        .await
-        .map(|(ok, n, m)| (Some(ok), n, m))
-        .unwrap_or_default();
-    let mut rows = process_rows(active, count, oom);
+    let process = process(&item).await;
+    let active = process.running();
+    let mut rows = process_rows(&process);
     if active.is_some() && !item.runtime.targets.is_empty() {
         rows.push(match timeout(Duration::from_secs(8),recent_errors(&item)).await{
             Ok(Ok(n))=>entry("Журнал за 15 минут",if n>0{"warning"}else{"ok"},&format!("Строк с признаками ошибок · {n}. До 100 последних строк на службу, до шести служб."),if n>0{"Откройте логи и проверьте контекст."}else{""}),
@@ -402,7 +456,7 @@ pub async fn diagnose(node: &Node, data: &Value) -> Result<Value> {
                 .context("Нет результатов диагностики")?,
         )
     } else {
-        process_rows(None, 0, false)
+        process_rows(&Processes::default())
     };
     let snapshot = node.metrics.latest.borrow().clone();
     if snapshot.ts > 0 && now() - snapshot.ts < 90 {
@@ -499,9 +553,60 @@ pub async fn diagnose(node: &Node, data: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stopped_oom_and_missing_containers_do_not_hide_sibling_restarts() -> Result<()> {
+        let mut item: Deployment = serde_json::from_value(
+            json!({"config":{"method":"compose","service":"web","project":"app","instance":"prod","source":"app.yaml"},
+            "runtime":{"release":"a".repeat(32),"running":true,"changed":1,"revision":"","targets":[]}}),
+        )?;
+        item.runtime.targets = (0..18).map(|id| format!("docker:service{id}")).collect();
+        let owner = item.config.runtime();
+        let inspect = async |args: &[&str], _: u64| -> Result<String> {
+            let selected = args.last().context("missing target")?;
+            let release = "a".repeat(12);
+            let metrics = match *selected {
+                "service16" => "exited|0|true",
+                "service17" => "running|3|false",
+                "missing" => anyhow::bail!("removed"),
+                "other" => return Ok(format!("/{selected}|foreign|{release}|running|42|false")),
+                _ => "running|0|false",
+            };
+            Ok(format!("/{selected}|{owner}|{release}|{metrics}"))
+        };
+        let report = inspect_containers(&item, &inspect).await;
+        assert_eq!(report.running(), Some(false));
+        assert_eq!(report.inspected, 18);
+        let rows = process_rows(&report);
+        assert!(
+            rows.iter()
+                .any(|r| r["area"] == "Память" && r["status"] == "failed")
+        );
+        assert_eq!(rows[1]["status"], "warning");
+        assert_eq!(report.restarts, 3);
+        item.runtime
+            .targets
+            .extend(["docker:missing".into(), "docker:other".into()]);
+        let partial = inspect_containers(&item, &inspect).await;
+        assert_eq!(partial.running(), Some(false));
+        assert!(partial.oom);
+        let rows = process_rows(&partial);
+        assert_eq!(rows[1]["status"], "unknown");
+        assert!(field(&rows[1], "detail").contains("18 из 20"));
+        assert!(field(&rows[1], "detail").contains("не менее 3"));
+        item.runtime.targets = vec!["docker:missing".into()];
+        let missing = inspect_containers(&item, &inspect).await;
+        assert!(missing.running().is_none());
+        assert_eq!(process_rows(&missing)[1]["status"], "unknown");
+        Ok(())
+    }
+
     #[test]
     fn dns_and_process_are_independent_and_workers_have_no_http_failure() -> Result<()> {
-        let rows = process_rows(Some(true), 0, false);
+        let rows = process_rows(&Processes {
+            expected: 1,
+            inspected: 1,
+            ..Default::default()
+        });
         assert!(rows.iter().all(|r| r["status"] == "ok"));
         assert!(!rows.iter().any(|r| field(r, "detail").contains("HTTP")));
         let bad = dns(
@@ -511,7 +616,7 @@ mod tests {
         );
         assert_eq!(bad["status"], "warning");
         assert_eq!(rows[0]["status"], "ok");
-        assert_eq!(process_rows(None, 0, false)[0]["status"], "unknown");
+        assert_eq!(process_rows(&Processes::default())[0]["status"], "unknown");
         Ok(())
     }
 }

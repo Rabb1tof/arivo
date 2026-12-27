@@ -253,11 +253,31 @@ async fn every_telegram_command_reads_its_own_source_without_revealing_the_envir
             json!({"project":"api","instance":"prod","method":"systemd","source":"app","env":{"SECRET":"private-fixture"}}),
         )?,
         runtime: crate::deploy::Runtime {
-            running: true,
+            targets: vec!["systemd:api.service".into()],
+            // The cached flag must not override a fresher inventory.
+            running: false,
             ..Default::default()
         },
     };
     db.save("instance:api:prod", &app).await?;
+    node.services.warning.write().await.clear();
+    node.services
+        .all
+        .write()
+        .await
+        .push(crate::services::Service {
+            id: "systemd:api.service".into(),
+            name: "api.service".into(),
+            kind: "systemd".into(),
+            state: "running".into(),
+            running: true,
+            managed_by: Some("api:prod".into()),
+            description: String::new(),
+            autostart: String::new(),
+            stack: String::new(),
+            policy: Default::default(),
+            group: Default::default(),
+        });
     db.audit("deploy", "release-27").await?;
     db.audit("alert", "memory threshold").await?;
     db.audit("security", "owner login").await?;

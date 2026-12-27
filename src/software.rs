@@ -263,6 +263,11 @@ pub struct Component {
     pub link: String,
     pub major: String,
     pub next_tag: String,
+    /// Separate verification time for rows not refreshed by this inventory scan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<i64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub deployment: String,
 }
 impl Component {
     pub fn new(kind: &str, name: &str, version: &str, source: &str) -> Self {
@@ -294,6 +299,7 @@ impl Component {
 pub struct Inventory {
     pub checked: i64,
     pub metadata: i64,
+    pub apps_checked: i64,
     pub manager: String,
     pub node: String,
     pub arch: String,

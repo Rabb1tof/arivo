@@ -50,6 +50,7 @@ fn tree(root: &Path) -> Result<Vec<u8>> {
     Ok(hash.finalize().to_vec())
 }
 
+#[derive(Serialize)]
 struct Created {
     name: String,
     stamp: String,
@@ -150,8 +151,32 @@ pub(super) async fn check(dir: &Path, info: &Source, row: &Snapshot) -> Result<P
     })
 }
 
-// A definite safe failure allows the source to be restarted immediately.
-// Ambiguous state is never represented as a successful rollback.
+// A target process can commit new work before its neighbour is healthy. Mark
+// the boundary on disk before handing control to the runtime, even if the
+// broker or panel exits without returning a result.
+fn begin_launch(root: &Path, info: &Source, release: &str, volumes: &[Created]) -> Result<PathBuf> {
+    let id = &info.request.target;
+    let dir = runtime::state_dir(root, id);
+    let path = dir.join(super::PENDING);
+    ensure!(!path.try_exists()?, "Требуется сверка предыдущего переноса");
+    let row = json!({"id":id,"source":info.request.id,"release":release,"created":now(),"volumes":volumes});
+    write_atomic(&path, serde_json::to_vec(&row)?, 0o600)?;
+    Ok(path)
+}
+
+async fn activation_failure(
+    pending: Option<&Path>,
+    reason: &str,
+    compensate: impl Future<Output = Result<bool>>,
+) -> Result<Value> {
+    if pending.is_some() {
+        return Ok(json!({"committed":false,"requires_review":true}));
+    }
+    let clean = compensate.await?;
+    Ok(json!({"committed":false,"before_start":true,"clean":clean,"reason":reason}))
+}
+
+// Only a definite failure before the launch boundary permits compensation.
 pub(super) async fn activate(
     root: &Path,
     info: &Source,
@@ -161,7 +186,7 @@ pub(super) async fn activate(
     let key = prepared.cfg.runtime();
     let mut created = Vec::new();
     let mut staged = None;
-    let mut launched = false;
+    let mut pending = None;
     let mut failed = "Параметры нового сервера изменились";
     let result: Result<Deployment> = async {
         super::model::ensure_empty(root, info).await?;
@@ -173,40 +198,36 @@ pub(super) async fn activate(
             copy(stage, &key, name, &mut created).await?;
         }
         failed = "Рабочий запуск на новом сервере не прошёл проверку";
-        launched = true;
-        runtime::launch_received(root, item).await
+        let release = item.runtime.release.clone();
+        runtime::launch_received(root, item, || {
+            pending = Some(begin_launch(root, info, &release, &created)?);
+            Ok(())
+        })
+        .await
     }
     .await;
     if let Ok(item) = result {
+        let marker = pending.as_ref().context("Нет подтверждения запуска")?;
+        fs::remove_file(marker)?;
+        fs::File::open(runtime::state_dir(root, &item.config.id()))?.sync_all()?;
         return Ok(
             json!({"committed":true,"id":item.config.id(),"release":item.runtime.release,
             "checks":prepared.checks,"bind":info.local_port}),
         );
     }
-    if launched {
-        let state = runtime::state_dir(root, &info.request.target);
-        let containers = data::docker(&[
-            "ps",
-            "-aq",
-            "--filter",
-            &format!("label=com.docker.compose.project={key}"),
-        ])
-        .await?;
-        ensure!(
-            !state.join("active.json").try_exists()? && containers.is_empty(),
-            "Нельзя подтвердить остановку неудачного запуска. Проверьте новый сервер"
-        );
-    }
-    let mut clean = discard(&key, &created).await.is_ok();
-    if let Some(item) = staged {
-        let tags = crate::containers::release_images(
-            &runtime::control_dir(root, &item),
-            &key,
-            &item.runtime.release,
-        )?;
-        clean &= crate::containers::remove_release_tags(&tags).await.is_ok();
-    }
-    Ok(json!({"committed":false,"clean":clean,"reason":failed}))
+    activation_failure(pending.as_deref(), failed, async {
+        let mut clean = discard(&key, &created).await.is_ok();
+        if let Some(item) = staged {
+            let tags = crate::containers::release_images(
+                &runtime::control_dir(root, &item),
+                &key,
+                &item.runtime.release,
+            )?;
+            clean &= crate::containers::remove_release_tags(&tags).await.is_ok();
+        }
+        Ok(clean)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -248,7 +269,7 @@ mod tests {
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("active.json"), "must stay unchanged")?;
         let mut meta: Source = serde_json::from_value(json!({
-            "request":{"id":id,"target":id,"bind":0,"moving":true},"running":true,"arch":std::env::consts::ARCH,"docker":"27.0.0",
+            "request":{"id":id,"target":id,"bind":0,"moving":true,"protected":true},"running":true,"arch":std::env::consts::ARCH,"docker":"27.0.0",
             "compose":"2.32.0","restic":"0.16.4","version":"1.0","service":"web","template":"",
             "vars":[],"domains":[],"original_ports":[],"publish":0,"port":8080,"local_port":0,"health":"",
             "git":false,"registries":0,"volumes":{"data":1024},"bytes":1024,"free":999999999u64,
@@ -275,6 +296,32 @@ mod tests {
         .await?;
         assert_eq!(result["committed"], false);
         assert_eq!(result["clean"], true);
+        assert_eq!(result["before_start"], true);
+        let release = "a".repeat(32);
+        let volume = root.join("fixture-volume");
+        fs::create_dir(&volume)?;
+        let mounted = Created {
+            name: format!("{}_data", runtime::workload_id(id)),
+            stamp: "b".repeat(64),
+        };
+        let pending = begin_launch(root, &meta, &release, &[mounted])?;
+        // Simulate a queue consumer acknowledging a write just before a
+        // neighbour fails health and the containers disappear.
+        fs::write(volume.join("accepted"), "do-not-discard")?;
+        let failure = activation_failure(Some(&pending), "health", async {
+            fs::remove_dir_all(&volume)?;
+            Ok(true)
+        })
+        .await?;
+        assert!(failure["requires_review"] == true && failure.get("before_start").is_none());
+        assert_eq!(
+            fs::read_to_string(volume.join("accepted"))?,
+            "do-not-discard"
+        );
+        let saved: Value = serde_json::from_slice(&fs::read(pending)?)?;
+        assert_eq!(saved["release"], release);
+        assert_eq!(saved["volumes"][0]["stamp"], "b".repeat(64));
+        assert!(begin_launch(root, &meta, &release, &[]).is_err());
         assert_eq!(
             fs::read_to_string(dir.join("active.json"))?,
             "must stay unchanged"

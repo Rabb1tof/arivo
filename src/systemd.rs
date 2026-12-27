@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, path::Path};
 
 const CLI: &str = "/usr/bin/systemctl";
 type Properties = BTreeMap<String, String>;
-const FIELDS: &str = "Id,Names,LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainCode,ExecMainStatus,NRestarts,StateChangeTimestamp,ExecMainExitTimestamp,ActiveEnterTimestamp,Requires,Wants,After,Before,TriggeredBy,CPUQuotaPerSecUSec,MemoryCurrent,MemoryHigh,MemoryMax,TasksCurrent,TasksMax,NeedDaemonReload,FragmentPath,DropInPaths,CanStart,CanStop";
+const FIELDS: &str = "Id,Names,LoadState,ActiveState,SubState,Type,UnitFileState,Result,ExecMainCode,ExecMainStatus,NRestarts,StateChangeTimestamp,ExecMainExitTimestamp,ActiveEnterTimestamp,Requires,Wants,After,Before,TriggeredBy,CPUQuotaPerSecUSec,MemoryCurrent,MemoryHigh,MemoryMax,TasksCurrent,TasksMax,NeedDaemonReload,FragmentPath,DropInPaths,CanStart,CanStop";
 pub fn protected(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let unit = name.trim_end_matches(".service");
@@ -81,7 +81,7 @@ fn parse(raw: &str) -> Properties {
 fn get<'a>(props: &'a Properties, key: &str) -> &'a str {
     props.get(key).map(String::as_str).unwrap_or_default()
 }
-async fn show(name: &str) -> Result<Properties> {
+pub(crate) async fn show(name: &str) -> Result<Properties> {
     let out = output(
         program(CLI).args(["show", "--no-pager", "--property", FIELDS, "--", name]),
         12,
@@ -117,6 +117,24 @@ pub async fn check_target(name: &str) -> Result<()> {
     );
     Ok(())
 }
+pub(crate) fn stopped(props: &Properties, name: &str) -> bool {
+    if !writable(props, name) || get(props, "CanStart") != "yes" {
+        return false;
+    }
+    let state = (get(props, "ActiveState"), get(props, "SubState"));
+    match get(props, "Type") {
+        // A successful oneshot is expected to exit. Treat only an explicit
+        // failure of that run as a fault, never an inactive/dead snapshot.
+        "oneshot" => {
+            state == ("failed", "failed") && !matches!(get(props, "Result"), "" | "success")
+        }
+        "simple" | "exec" | "forking" | "notify" | "notify-reload" | "dbus" | "idle" => {
+            matches!(state, ("failed", "failed") | ("inactive", "dead"))
+        }
+        _ => false,
+    }
+}
+
 fn numeric(s: &str) -> Option<u64> {
     s.parse().ok().filter(|n| *n != u64::MAX)
 }
@@ -470,6 +488,28 @@ pub fn merge_files(items: &mut Vec<Value>, files: Vec<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_start_requires_a_current_failure_not_a_successful_oneshot() {
+        let name = "work.service";
+        let base = "Id=work.service\nNames=work.service\nLoadState=loaded\nCanStart=yes";
+        for (kind, active, sub, result, expected) in [
+            ("simple", "active", "running", "success", false),
+            ("simple", "activating", "start", "success", false),
+            ("oneshot", "active", "exited", "success", false),
+            ("oneshot", "inactive", "dead", "success", false),
+            ("", "failed", "failed", "exit-code", false),
+            ("simple", "inactive", "dead", "success", true),
+            ("simple", "failed", "failed", "exit-code", true),
+            ("oneshot", "failed", "failed", "exit-code", true),
+        ] {
+            let status = parse(&format!(
+                "{base}\nType={kind}\nActiveState={active}\nSubState={sub}\nResult={result}"
+            ));
+            assert_eq!(stopped(&status, name), expected, "{kind} {active}/{sub}");
+            assert!(!stopped(&status, "alias.service"));
+        }
+    }
     fn unit() -> Properties {
         parse(
             "Id=demo.service\nNames=demo.service\nLoadState=loaded\nActiveState=active\nUnitFileState=disabled\nMemoryHigh=67108864\nTasksCurrent=24\nTasksMax=120\nCPUQuotaPerSecUSec=250ms\nEnvironment=TOKEN=never-return",

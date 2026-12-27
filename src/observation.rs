@@ -77,14 +77,34 @@ pub fn choices(c: &Config, address: Option<IpAddr>) -> Vec<Site> {
     list
 }
 pub fn sites(root: &Path) -> Result<Value> {
-    let list = runtime::deployment_index(root)?;
-    let address = crate::install::local_ip();
+    published(root, crate::install::local_ip())
+}
+
+// active.json is replaced atomically by the executor. Read each published
+// manifest once; walking deployment_index would contend with lengthy
+// backups and would re-read the same private configuration a second time.
+fn published(root: &Path, address: Option<IpAddr>) -> Result<Value> {
+    let base = root.join("instances");
     let mut sites = Vec::new();
-    for (id, entry) in list {
-        if entry.is_some() {
-            let item = runtime::active(root, &id)?;
-            sites.extend(choices(&item.config, address));
+    if !base.try_exists()? {
+        return Ok(json!(sites));
+    }
+    for entry in std::fs::read_dir(base)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
         }
+        let active = entry.path().join("active.json");
+        if !active.try_exists()? {
+            continue;
+        }
+        let item: crate::deploy::Deployment =
+            serde_json::from_slice(&runtime::read_limited(&active, 1024 * 1024)?)?;
+        ensure!(
+            entry.file_name() == runtime::workload_id(&item.config.id()).as_str(),
+            "Неверная запись адресов инстанса"
+        );
+        sites.extend(choices(&item.config, address));
     }
     Ok(json!(sites))
 }
@@ -289,6 +309,25 @@ pub async fn measure(site: &Site) -> Result<Sample> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn published_bindings_are_current_even_while_an_unrelated_job_holds_the_lock() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let _busy = runtime::lock_raw(root)?;
+        let dir = runtime::state_dir(root, "demo:prod");
+        std::fs::create_dir_all(&dir)?;
+        let mut item = json!({"config":{"project":"demo","instance":"prod","method":"docker","source":"app:1","port":8080,"domains":["site.example.org"]},
+            "runtime":{"release":"a".repeat(32),"revision":"","changed":1,"running":true,"targets":["docker:demo"]}});
+        let file = dir.join("active.json");
+        crate::util::write_atomic(&file, serde_json::to_vec(&item)?, 0o600)?;
+        let first: Vec<Site> = serde_json::from_value(published(root, None)?)?;
+        assert!(first.iter().any(|v| v.kind == "https"));
+        item["config"]["domains"] = json!([]);
+        crate::util::write_atomic(&file, serde_json::to_vec(&item)?, 0o600)?;
+        assert_eq!(published(root, None)?, json!([]));
+        Ok(())
+    }
+
     #[test]
     fn only_a_recorded_public_binding_is_a_probe_target() -> Result<()> {
         for host in [

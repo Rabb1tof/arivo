@@ -1,0 +1,1005 @@
+//! Server capabilities are selected by the local administrator only.
+//! The unprivileged panel and the agent can inspect this document, never replace it.
+use crate::{broker::Task, util::write_atomic};
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{BufRead, IsTerminal, Write},
+    os::unix::fs::MetadataExt,
+    path::Path,
+};
+
+const DIR: &str = "/etc/arivo";
+const FILE: &str = "permissions.json";
+
+macro_rules! features {
+    ($($id:ident, $name:literal, $title:literal, $since:expr;)+) => {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize, ValueEnum)]
+        pub(crate) enum Feature {
+            $(#[serde(rename=$name)] #[value(name=$name)] $id,)+
+        }
+        impl Feature {
+            pub fn key(self)-> &'static str { match self { $(Self::$id=>$name,)+ } }
+            fn title(self)-> &'static str { match self { $(Self::$id=>$title,)+ } }
+            fn since(self)-> (u64,u64,u64) { match self { $(Self::$id=>$since,)+ } }
+        }
+    };
+}
+
+features! {
+    Apps, "apps", "Приложения и шаблоны, включая запуск и удаление", (0,1,0);
+    Connections, "connections", "Подключения к Git и реестрам образов", (0,4,0);
+    GitWrite, "git-write", "Запись изменений зависимостей в отдельную ветку Git", (0,11,2);
+    Backups, "backups", "Резервные копии и тестовое восстановление", (0,7,0);
+    Migration, "migration", "Передача приложения и данных между узлами", (0,14,0);
+    Logs, "logs", "Чтение журналов сервера и служб", (0,1,0);
+    Requests, "requests", "Сбор обращений к панели и сайтам", (0,6,0);
+    Packages, "packages", "Установка и обновление системных пакетов", (0,8,0);
+    Services, "services", "Управление службами и внешними контейнерами", (0,1,0);
+    Network, "network", "Сеть, домены, прокси и публикация портов", (0,1,0);
+    Firewall, "firewall", "Изменение правил межсетевого экрана UFW", (0,1,0);
+    Ssh, "ssh", "Временный доступ по SSH", (0,12,0);
+    LinuxUsers, "linux-users", "Управление пользователями и группами Linux", (0,12,1);
+    Clients, "clients", "Доступ клиентов VPN и прокси", (0,17,0);
+    Mount, "mount", "Монтирование подготовленных разделов", (0,10,0);
+    Cleanup, "cleanup", "Удаление выбранных данных при очистке", (0,1,0);
+    Reboot, "reboot", "Перезагрузка сервера", (0,8,0);
+    Updates, "updates", "Установка версий панели и агента", (0,1,0);
+    Rollback, "rollback", "Ручной возврат версии панели и агента", (0,1,0);
+    AutoDeploy, "auto-deploy", "Автодеплой по одобренной конфигурации", (0,1,0);
+    AutoCleanup, "auto-cleanup", "Автоочистка по расписанию", (0,17,0);
+    AutoRestart, "auto-restart", "Автоперезапуск по правилам", (0,17,0);
+    UnlimitedWrites, "unlimited-writes", "Бессрочные ключи API и MCP с правом записи", (0,17,0);
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, Default)]
+pub enum Profile {
+    #[default]
+    Observe,
+    Apps,
+    Manual,
+    All,
+}
+
+#[derive(Args, Default, Clone, Debug)]
+pub struct Choice {
+    /// Permissions: observation, apps, all manual actions or everything (including automation and non-expiring write keys).
+    #[arg(long, value_enum)]
+    profile: Option<Profile>,
+    /// Enable selected features on this server (comma-separated).
+    #[arg(long, value_enum, value_delimiter = ',')]
+    enable: Vec<Feature>,
+    /// Disable selected features on this server (comma-separated).
+    #[arg(long, value_enum, value_delimiter = ',')]
+    disable: Vec<Feature>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Limits {
+    schema: u8,
+    enabled: BTreeSet<Feature>,
+    review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<String>,
+}
+
+impl Feature {
+    fn manual(self) -> bool {
+        !matches!(
+            self,
+            Self::AutoDeploy | Self::AutoCleanup | Self::AutoRestart | Self::UnlimitedWrites
+        )
+    }
+}
+
+impl Profile {
+    fn selected(self) -> BTreeSet<Feature> {
+        use Feature::*;
+        match self {
+            Self::Observe => BTreeSet::new(),
+            Self::Apps => BTreeSet::from([Apps, Connections, Backups, Logs]),
+            Self::All => Feature::value_variants().iter().copied().collect(),
+            Self::Manual => Feature::value_variants()
+                .iter()
+                .copied()
+                .filter(|f| f.manual())
+                .collect(),
+        }
+    }
+}
+
+impl Choice {
+    fn explicit(&self) -> bool {
+        self.profile.is_some() || !self.enable.is_empty() || !self.disable.is_empty()
+    }
+    fn apply(&self, mut limits: Limits) -> Result<Limits> {
+        if let Some(profile) = self.profile {
+            limits.enabled = profile.selected();
+        }
+        for f in &self.enable {
+            ensure!(
+                !self.disable.contains(f),
+                "Разрешение {} одновременно включено и выключено",
+                f.key()
+            );
+            limits.enabled.insert(*f);
+        }
+        for f in &self.disable {
+            limits.enabled.remove(f);
+        }
+        limits.review = false;
+        Ok(limits)
+    }
+}
+
+impl Limits {
+    fn observe() -> Self {
+        Self {
+            schema: 1,
+            enabled: BTreeSet::new(),
+            review: false,
+            previous: None,
+        }
+    }
+
+    fn legacy(version: Option<&str>) -> Self {
+        let mut limits = Self {
+            review: true,
+            ..Self::observe()
+        };
+        if let Some(version) = version
+            && let Ok(v) = semver::Version::parse(version)
+            && (v.major, v.minor, v.patch) < (0, 17, 0)
+        {
+            limits.previous = Some(version.to_owned());
+            limits.enabled.extend(
+                Feature::value_variants()
+                    .iter()
+                    .copied()
+                    .filter(|f| f.since() <= (v.major, v.minor, v.patch)),
+            );
+        }
+        limits
+    }
+
+    pub(crate) fn require(&self, f: Feature) -> Result<()> {
+        ensure!(
+            self.enabled.contains(&f),
+            "На этом сервере отключено «{}». Локальный администратор может разрешить действие командой sudo arivo settings --enable {}",
+            f.title(),
+            f.key()
+        );
+        Ok(())
+    }
+
+    fn gate(&self, task: &Task) -> Result<()> {
+        use Feature::*;
+        match task {
+            Task::Migration { .. } => self.require(Migration),
+            Task::Logs { .. } | Task::ExportLogs { .. } => self.require(Logs),
+            Task::Deploy {
+                config,
+                automatic_from,
+                ..
+            } => {
+                self.require(Apps)?;
+                if automatic_from.is_some() {
+                    self.require(AutoDeploy)?;
+                }
+                if config.publish != 0
+                    || !config.domains.is_empty()
+                    || config.direct_public
+                    || config.dns.is_some()
+                    || config.ports.iter().any(|p| p.public)
+                {
+                    self.require(Network)?;
+                }
+                Ok(())
+            }
+            Task::Bind { .. } => {
+                self.require(Apps)?;
+                self.require(Network)
+            }
+            Task::RemoveInstance { .. }
+            | Task::FinishRemoval { .. }
+            | Task::Lifecycle { .. }
+            | Task::RecipeUpdate { .. }
+            | Task::DependencyUpdate { .. } => self.require(Apps),
+            Task::SourceAccess { action, .. } => match action.as_str() {
+                "expire" | "list" => Ok(()),
+                _ => self.require(Connections),
+            },
+            Task::DependencyEdit { publish: true, .. } => {
+                self.require(Connections)?;
+                self.require(GitWrite)
+            }
+            Task::Backup { action, .. } if action != "backup-status" => self.require(Backups),
+            Task::Packages { action, .. } => match action.as_str() {
+                "server-reboot" => self.require(Reboot),
+                "package-list"
+                | "system-boot"
+                | "package-install-plan"
+                | "package-upgrade-plan" => Ok(()),
+                _ => self.require(Packages),
+            },
+            Task::ServiceControl { operation, .. }
+                if *operation != crate::external::Operation::Check =>
+            {
+                self.require(Services)
+            }
+            Task::Systemd { action, .. } if action != "unit-info" && action != "unit-plan" => {
+                self.require(Services)
+            }
+            Task::AllowRestart { .. } | Task::Restart { .. } => self.require(Services),
+            Task::Network { action, .. } => match action.as_str() {
+                "ports"
+                | "ports-preview"
+                | "proxy"
+                | "proxy-ca"
+                | "proxy-preview"
+                | "route-check"
+                | "ports-cancel"
+                | "proxy-cancel"
+                | "network-rollback-log" => Ok(()),
+                "ports-apply" | "ports-confirm" => self.require(Firewall),
+                _ => self.require(Network),
+            },
+            Task::RouteFirewall {
+                confirmation: Some(_),
+                ..
+            } => self.require(Firewall),
+            Task::PrivateAccess { .. } | Task::PanelDomain { .. } | Task::RetryHttps { .. } => {
+                self.require(Network)
+            }
+            Task::SshAccess { action, .. } if action == "ssh-apply" => self.require(Ssh),
+            Task::LinuxAccounts { action, .. }
+                if action == "linux-account-apply" || action == "linux-account-delete" =>
+            {
+                self.require(LinuxUsers)
+            }
+            Task::ClientAccess { .. } => self.require(Clients),
+            Task::Disks { action, .. } if action == "disk-mount" => self.require(Mount),
+            Task::Cleanup {
+                confirm: Some(_), ..
+            }
+            | Task::SelectedCleanup {
+                confirm: Some(_), ..
+            } => self.require(Cleanup),
+            Task::AutoCleanup { .. } => {
+                self.require(Cleanup)?;
+                self.require(AutoCleanup)
+            }
+            Task::AutoRestart { .. } => {
+                self.require(Services)?;
+                self.require(AutoRestart)
+            }
+            Task::Observe { settings, .. } if *settings != Some(false) => self.require(Requests),
+            Task::Update { action, .. } => match action {
+                crate::update::Op::Status | crate::update::Op::Check => Ok(()),
+                crate::update::Op::Apply => self.require(Updates),
+                crate::update::Op::Rollback => self.require(Rollback),
+            },
+            // Inspection, dry runs, existing route reconciliation and recovery remain available.
+            Task::Permissions
+            | Task::Disks { .. }
+            | Task::SelectedCleanup { .. }
+            | Task::Systemd { .. }
+            | Task::Diagnosis { .. }
+            | Task::DnsOptions { .. }
+            | Task::MonitorSites
+            | Task::Infrastructure
+            | Task::LinuxAccounts { .. }
+            | Task::SshAccess { .. }
+            | Task::Advisories { .. }
+            | Task::PersonalPreview { .. }
+            | Task::DependencyEdit { publish: false, .. }
+            | Task::Dependencies { .. }
+            | Task::ApplicationUpdate { .. }
+            | Task::Backup { .. }
+            | Task::Observe { .. }
+            | Task::Software
+            | Task::Inventory
+            | Task::DeploymentIndex
+            | Task::PendingRemovals
+            | Task::DeployTools { .. }
+            | Task::ReadDeployment { .. }
+            | Task::SystemUnits
+            | Task::Routes
+            | Task::RefreshRoutes
+            | Task::GatewayPeer { .. }
+            | Task::CheckLocalDomain { .. }
+            | Task::HostSpace
+            | Task::Cleanup { .. }
+            | Task::PortStatus { .. }
+            | Task::ProjectVersion { .. }
+            | Task::ServiceControl { .. }
+            | Task::Preview { .. }
+            | Task::CheckInstance { .. }
+            | Task::SourceFiles { .. }
+            | Task::Detect { .. }
+            | Task::Security
+            | Task::RouteFirewall { .. } => Ok(()),
+        }
+    }
+}
+
+pub fn allowed(public: &Value, feature: Feature) -> bool {
+    public["enabled"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|id| id == feature.key()))
+}
+/// Narrow the advertised operations. The broker always checks the live
+/// permissions again, including fields that depend on the precise request.
+pub fn advertised(node: &Value, op: &crate::permission::Op) -> bool {
+    let access = &node["snapshot"]["privileges"];
+    if !access["enabled"].is_array() {
+        return true;
+    }
+    use Feature::*;
+    let permission = match op.name {
+        "client-list" | "client-plan" | "client-issue" | "client-user" | "client-revoke" => Clients,
+        "deploy" | "lifecycle" | "remove-instance" | "template-apply" | "catalog-apply"
+        | "dependency-apply" => Apps,
+        "dependency-branch" => return allowed(access, Connections) && allowed(access, GitWrite),
+        "bind-domains" => return allowed(access, Apps) && allowed(access, Network),
+        "log-export" | "service-log-export" => Logs,
+        "migration-start" => Migration,
+        "backup-create" | "backup-save" | "backup-refresh" | "backup-verify" | "backup-discard" => {
+            Backups
+        }
+        "unit-apply" | "service-restart" | "service-control" => Services,
+        "package-refresh" | "package-install" | "package-upgrade" => Packages,
+        "server-reboot" => Reboot,
+        "ports-apply" | "ports-confirm" | "route-firewall" => Firewall,
+        "proxy-apply" | "proxy-confirm" | "route-save" | "route-delete" | "retry-https"
+        | "access-stage" | "access-lan" | "access-domain" | "access-mode" | "access-ip" => Network,
+        "linux-account-apply" | "linux-account-delete" => LinuxUsers,
+        "ssh-apply" => Ssh,
+        "disk-mount" => Mount,
+        "rollback-panel" => Rollback,
+        "cleanup-run" => Cleanup,
+        "system-update" => return allowed(access, Updates) || allowed(access, Rollback),
+        _ => return true,
+    };
+    allowed(access, permission)
+}
+
+pub fn check(public: &Value, feature: Feature) -> Result<()> {
+    let other = match feature {
+        Feature::AutoDeploy => Some(Feature::Apps),
+        Feature::AutoCleanup => Some(Feature::Cleanup),
+        Feature::AutoRestart => Some(Feature::Services),
+        _ => None,
+    };
+    let missing = std::iter::once(feature)
+        .chain(other)
+        .filter(|f| !allowed(public, *f))
+        .map(Feature::key)
+        .collect::<Vec<_>>();
+    ensure!(
+        missing.is_empty(),
+        "На этом сервере требуется локальное разрешение. Выполните sudo arivo settings --enable {}",
+        missing.join(",")
+    );
+    Ok(())
+}
+
+fn owned(path: &Path, dir: bool) -> Result<fs::Metadata> {
+    let stat = fs::symlink_metadata(path)?;
+    ensure!(
+        stat.uid() == 0
+            && stat.mode() & 0o022 == 0
+            && if dir { stat.is_dir() } else { stat.is_file() },
+        "Проверьте владельца и права доступа к {}",
+        path.display()
+    );
+    Ok(stat)
+}
+fn read(dir: &Path) -> Result<Option<Limits>> {
+    let path = dir.join(FILE);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let metadata = owned(&path, false)?;
+    ensure!(
+        metadata.len() <= 8192 && metadata.mode() & 0o077 == 0,
+        "Файл разрешений должен быть доступен только root"
+    );
+    let policy: Limits =
+        serde_json::from_slice(&fs::read(path)?).context("Проверьте локальный файл разрешений")?;
+    ensure!(
+        policy.schema == 1,
+        "Неподдерживаемый формат локальных разрешений"
+    );
+    Ok(Some(policy))
+}
+
+fn installed_version(bin: &Path) -> Option<String> {
+    // Query only an existing locally installed root-owned binary, never a path
+    // supplied by the panel, a project, or an external update manifest.
+    let parent = bin.parent()?;
+    owned(parent, true).ok()?;
+    let stat = owned(bin, false).ok()?;
+    if stat.mode() & 0o111 == 0 {
+        return None;
+    }
+    let out = std::process::Command::new(bin)
+        .env_clear()
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let version = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .trim()
+        .strip_prefix("arivo ")?;
+    semver::Version::parse(version).ok().map(|v| v.to_string())
+}
+fn persist(dir: &Path, limits: &Limits) -> Result<()> {
+    write_atomic(&dir.join(FILE), serde_json::to_vec_pretty(limits)?, 0o600)
+}
+
+fn maintained(dir: &Path) -> Result<Limits> {
+    if let Some(value) = read(dir)? {
+        return Ok(value);
+    }
+    let root = Path::new(crate::gateway::ROOT);
+    // The pre-0.17 updater publishes its saved binary only after the new
+    // service starts. Never persist an older or unknown version mid-switch.
+    let changing = fs::read(root.join("update-state.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v["state"] == "switching");
+    if changing || !dir.join("role").is_file() {
+        return Ok(Limits::legacy(None));
+    }
+    let old = installed_version(&root.join("previous/arivo"));
+    let limits = Limits::legacy(old.as_deref());
+    if limits.previous.is_some() {
+        persist(dir, &limits)?;
+    }
+    Ok(limits)
+}
+
+fn current() -> Result<Limits> {
+    let dir = Path::new(DIR);
+    owned(dir, true)?;
+    if let Some(limits) = read(dir)? {
+        return Ok(limits);
+    }
+    let lock = fs::File::open(dir)?;
+    lock.lock()?;
+    maintained(dir)
+}
+
+pub(crate) fn public() -> Value {
+    current().map_or_else(
+        |_| json!({"review":true,"error":true,"enabled":[]}),
+        |s| json!(s),
+    )
+}
+
+pub(crate) fn authorize(task: &Task) -> Result<()> {
+    // Invalid settings fail closed for changes. Preserve login, health checks,
+    // passive discovery and local recovery even if the file needs repair.
+    if Limits::observe().gate(task).is_ok() {
+        return Ok(());
+    }
+    current()
+        .context("Не удалось прочитать разрешения сервера. Выполните sudo arivo settings --show")?
+        .gate(task)
+}
+
+fn list(out: &mut impl Write, policy: &Limits) -> Result<()> {
+    writeln!(out, "Разрешения на этом сервере")?;
+    if policy.review {
+        if let Some(version) = &policy.previous {
+            writeln!(
+                out,
+                "Сохранены разрешения версии {version}. Проверьте список и сохраните выбор."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Сверьте разрешения. Исходная версия пока не определена."
+            )?;
+        }
+    }
+    for (i, f) in Feature::value_variants().iter().enumerate() {
+        let mark = if policy.enabled.contains(f) { "x" } else { " " };
+        if *f == Feature::AutoDeploy {
+            writeln!(out, "Автоматизация и бессрочная запись")?;
+        }
+        writeln!(
+            out,
+            "{:>2}. [{mark}] {}  (--enable {})",
+            i + 1,
+            f.title(),
+            f.key()
+        )?;
+    }
+    Ok(())
+}
+
+fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -> Result<Limits> {
+    writeln!(
+        out,
+        "\nВыберите, чем сможет управлять Arivo. Без разрешений доступны вход и наблюдение. Разрешения хранятся на сервере. Изменить их можно через sudo arivo settings."
+    )?;
+    let mut expanded = limits.review || !limits.enabled.is_empty();
+    loop {
+        if expanded {
+            list(out, &limits)?;
+        }
+        writeln!(
+            out,
+            "Разрешено действий · {} из {}",
+            limits.enabled.len(),
+            Feature::value_variants().len()
+        )?;
+        if limits.enabled.contains(&Feature::UnlimitedWrites) {
+            writeln!(
+                out,
+                "Внимание! Владелец сможет выдавать бессрочные ключи с записью. По умолчанию новые ключи действуют 90 дней."
+            )?;
+        }
+        write!(
+            out,
+            "\n  0 — Только наблюдение\n  p — Приложения, подключения, копии и журналы\n  m — Все ручные действия\n  a — Разрешить всё, включая автоматизацию и бессрочную запись по API и MCP\n  c — Настроить по пунктам   q — Отменить\nEnter — сохранить текущий выбор > "
+        )?;
+        out.flush()?;
+        let mut line = String::new();
+        ensure!(
+            reader.read_line(&mut line)? > 0,
+            "Ввод прерван. Изменения не сохранены"
+        );
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" => {
+                limits.review = false;
+                return Ok(limits);
+            }
+            "0" => limits.enabled.clear(),
+            "p" => limits.enabled = Profile::Apps.selected(),
+            "m" => limits.enabled = Profile::Manual.selected(),
+            "a" | "all" => limits.enabled = Profile::All.selected(),
+            "c" => {
+                expanded = true;
+                writeln!(out, "Для переключения введите номера через пробел.")?;
+            }
+            "q" => bail!("Отменено. Изменения не сохранены"),
+            _ if !expanded => writeln!(out, "Выберите 0, p, m, a, c или q.")?,
+            _ => {
+                let requested = line
+                    .trim()
+                    .split([',', ' ', '\t'])
+                    .filter(|s| !s.is_empty())
+                    .map(|n| {
+                        let i = n.parse::<usize>().ok()?.checked_sub(1)?;
+                        Feature::value_variants().get(i).copied()
+                    })
+                    .collect::<Option<BTreeSet<_>>>();
+                if let Some(items) = requested.filter(|s| !s.is_empty()) {
+                    for f in items {
+                        if !limits.enabled.remove(&f) {
+                            limits.enabled.insert(f);
+                        }
+                    }
+                } else {
+                    writeln!(out, "Номер не найден. Проверьте список и повторите выбор.")?
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn installation(args: Choice, existing: bool) -> Result<String> {
+    let dir = Path::new(DIR);
+    if dir.try_exists()? {
+        owned(dir, true)?;
+    }
+    if existing && dir.join("role").is_file() {
+        let prior = read(dir)?;
+        if args.explicit() {
+            eprintln!(
+                "Повторная установка сохраняет разрешения. Для изменения выполните sudo arivo settings."
+            );
+        }
+        if prior.is_some() {
+            return Ok(String::new());
+        }
+        let old = installed_version(Path::new("/usr/local/bin/arivo"));
+        return Ok(serde_json::to_string(&Limits::legacy(old.as_deref()))?);
+    }
+    let initial = Limits::observe();
+    let policy = if !args.explicit() && std::io::stdin().is_terminal() {
+        choose(
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout().lock(),
+            initial,
+        )?
+    } else {
+        args.apply(initial)?
+    };
+    if policy.enabled.is_empty() {
+        eprintln!("Разрешено только наблюдение. Для управления выполните sudo arivo settings.");
+    }
+    if policy.enabled.contains(&Feature::UnlimitedWrites) {
+        eprintln!(
+            "Разрешена выдача бессрочных ключей с записью. Новые ключи по умолчанию действуют 90 дней."
+        );
+    }
+    Ok(serde_json::to_string(&policy)?)
+}
+
+pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
+    ensure!(
+        crate::install::root(),
+        "Запустите sudo arivo settings на нужном сервере"
+    );
+    let dir = Path::new(DIR);
+    owned(dir, true)?;
+    owned(&dir.join("role"), false).context("Arivo ещё не установлен")?;
+    ensure!(
+        !show || !args.explicit(),
+        "Для просмотра используйте --show без параметров изменения"
+    );
+    let lock = fs::File::open(dir)?;
+    lock.lock()?;
+    let saved = maintained(dir)?;
+    let mut out = std::io::stdout().lock();
+    if show || !args.explicit() && !std::io::stdin().is_terminal() {
+        return list(&mut out, &saved);
+    }
+    let interactive = !args.explicit();
+    let next = if interactive {
+        drop(lock);
+        let choice = choose(&mut std::io::stdin().lock(), &mut out, saved.clone())?;
+        let lock = fs::File::open(dir)?;
+        lock.lock()?;
+        ensure!(
+            serde_json::to_vec(&maintained(dir)?)? == serde_json::to_vec(&saved)?,
+            "Разрешения уже изменились. Откройте настройки заново"
+        );
+        persist(dir, &choice)?;
+        choice
+    } else {
+        let choice = args.apply(saved)?;
+        persist(dir, &choice)?;
+        choice
+    };
+    list(&mut out, &next)?;
+    writeln!(
+        out,
+        "Сохранено. Разрешения применяются к следующим действиям. Уже начатые операции продолжаются."
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Feature::*;
+
+    #[test]
+    fn install_choices_offer_all_and_allow_individual_exceptions() -> Result<()> {
+        let baseline = Limits::observe();
+        let mut output = Vec::new();
+        let all = choose(&mut &b"a\n\n"[..], &mut output, baseline.clone())?;
+        let offered = Feature::value_variants()
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(all.enabled, offered);
+        assert!(String::from_utf8(output)?.contains("Разрешить всё"));
+        assert_eq!(Profile::All.selected(), offered);
+        assert!(Profile::Manual.selected().is_disjoint(&BTreeSet::from([
+            UnlimitedWrites,
+            AutoDeploy,
+            AutoRestart,
+            AutoCleanup
+        ])));
+        assert!(Profile::Observe.selected().is_empty());
+        assert_eq!(
+            Profile::Apps.selected(),
+            BTreeSet::from([Apps, Connections, Backups, Logs])
+        );
+        let except = Choice {
+            profile: Some(Profile::All),
+            disable: vec![Reboot, UnlimitedWrites],
+            ..Choice::default()
+        }
+        .apply(baseline.clone())?;
+        assert!(!except.enabled.contains(&Reboot) && !except.enabled.contains(&UnlimitedWrites));
+        assert!(except.enabled.contains(&Clients));
+        let custom = choose(&mut &b"c\n1 2\n2\n\n"[..], &mut vec![], baseline.clone())?;
+        assert_eq!(custom.enabled, BTreeSet::from([Apps]));
+        assert!(choose(&mut &b"q\n"[..], &mut vec![], baseline.clone()).is_err());
+        assert!(choose(&mut &b"a\n"[..], &mut vec![], baseline.clone()).is_err());
+        assert!(
+            Choice {
+                enable: vec![Ssh],
+                disable: vec![Ssh],
+                ..Choice::default()
+            }
+            .apply(baseline)
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_preserve_known_permissions_and_do_not_grant_new_actions() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let fake = scratch.path().join("not-a-trusted-program");
+        fs::write(&fake, "untrusted")?;
+        assert!(installed_version(&fake).is_none());
+        let mut malformed = Limits::observe();
+        malformed.schema = 99;
+        persist(scratch.path(), &malformed)?;
+        assert!(read(scratch.path()).is_err());
+        let old = Limits::legacy(Some("0.3.3"));
+        assert!(old.review && old.enabled.contains(&Apps));
+        assert!(!old.enabled.contains(&Packages) && !old.enabled.contains(&Migration));
+        let rc = Limits::legacy(Some("0.14.0-rc.1"));
+        assert!(rc.review && rc.enabled.contains(&Migration) && rc.enabled.contains(&LinuxUsers));
+        for feature in [Clients, AutoCleanup, AutoRestart, UnlimitedWrites] {
+            assert!(rc.require(feature).is_err());
+        }
+        let configured = Choice {
+            enable: vec![Clients],
+            ..Choice::default()
+        }
+        .apply(rc)?;
+        assert!(configured.enabled.contains(&Clients) && !configured.review);
+        for unknown in [None, Some("unspecified"), Some("0.17.0-rc.1")] {
+            let limited = Limits::legacy(unknown);
+            assert!(limited.review && limited.enabled.is_empty());
+        }
+        assert!(
+            serde_json::from_value::<Limits>(
+                json!({"schema":1,"review":false,"enabled":["made-up"]})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn executor_adds_a_local_limit_even_for_the_owner_and_automation() -> Result<()> {
+        let observe = Limits::observe();
+        let manual = Choice {
+            profile: Some(Profile::Manual),
+            ..Choice::default()
+        }
+        .apply(observe.clone())?;
+        let full = Choice {
+            profile: Some(Profile::All),
+            ..Choice::default()
+        }
+        .apply(observe.clone())?;
+        let passive = [
+            Task::PendingRemovals,
+            Task::HostSpace,
+            Task::Permissions,
+            Task::Inventory,
+            Task::Packages {
+                action: "package-list".into(),
+                data: Value::Null,
+            },
+            Task::Packages {
+                action: "package-upgrade-plan".into(),
+                data: Value::Null,
+            },
+            Task::Backup {
+                action: "backup-status".into(),
+                data: Value::Null,
+            },
+            Task::Network {
+                action: "ports-cancel".into(),
+                data: Value::Null,
+            },
+            Task::Observe {
+                settings: Some(false),
+                user_agent: false,
+            },
+            Task::Update {
+                action: crate::update::Op::Check,
+                track: Default::default(),
+                expected: None,
+                request_id: None,
+            },
+        ];
+        for task in passive {
+            observe.gate(&task)?;
+        }
+        let writes = [
+            (
+                Task::FinishRemoval {
+                    id: "site:prod".into(),
+                    expected: "checked".into(),
+                    delete_data: false,
+                },
+                Apps,
+            ),
+            (
+                Task::Packages {
+                    action: "server-reboot".into(),
+                    data: Value::Null,
+                },
+                Reboot,
+            ),
+            (
+                Task::Packages {
+                    action: "package-upgrade".into(),
+                    data: Value::Null,
+                },
+                Packages,
+            ),
+            (
+                Task::Migration {
+                    operation: "prepare".into(),
+                    data: Value::Null,
+                },
+                Migration,
+            ),
+            (
+                Task::Backup {
+                    action: "backup-save".into(),
+                    data: Value::Null,
+                },
+                Backups,
+            ),
+            (
+                Task::Logs {
+                    target: "server:journal".into(),
+                },
+                Logs,
+            ),
+            (
+                Task::SourceAccess {
+                    action: "save".into(),
+                    data: Value::Null,
+                },
+                Connections,
+            ),
+            (
+                Task::Network {
+                    action: "ports-apply".into(),
+                    data: Value::Null,
+                },
+                Firewall,
+            ),
+            (
+                Task::Network {
+                    action: "route-save".into(),
+                    data: Value::Null,
+                },
+                Network,
+            ),
+            (
+                Task::Update {
+                    action: crate::update::Op::Apply,
+                    track: Default::default(),
+                    expected: None,
+                    request_id: None,
+                },
+                Updates,
+            ),
+            (
+                Task::Update {
+                    action: crate::update::Op::Rollback,
+                    track: Default::default(),
+                    expected: None,
+                    request_id: None,
+                },
+                Rollback,
+            ),
+            (
+                Task::SshAccess {
+                    action: "ssh-apply".into(),
+                    data: Value::Null,
+                },
+                Ssh,
+            ),
+            (
+                Task::LinuxAccounts {
+                    action: "linux-account-delete".into(),
+                    data: Value::Null,
+                },
+                LinuxUsers,
+            ),
+            (
+                Task::Disks {
+                    action: "disk-mount".into(),
+                    data: Value::Null,
+                },
+                Mount,
+            ),
+            (
+                Task::Restart {
+                    target: "test".into(),
+                },
+                Services,
+            ),
+            (
+                Task::DependencyEdit {
+                    publish: true,
+                    data: Value::Null,
+                },
+                GitWrite,
+            ),
+            (
+                Task::ClientAccess {
+                    action: "client-issue".into(),
+                    release: String::new(),
+                    data: Value::Null,
+                },
+                Clients,
+            ),
+            (
+                Task::Observe {
+                    settings: Some(true),
+                    user_agent: true,
+                },
+                Requests,
+            ),
+            (
+                Task::Cleanup {
+                    rules: Default::default(),
+                    confirm: Some("plan".into()),
+                },
+                Cleanup,
+            ),
+        ];
+        for (task, feature) in writes {
+            assert!(observe.gate(&task).is_err());
+            manual.gate(&task)?;
+            let mut denied = full.clone();
+            denied.enabled.remove(&feature);
+            assert!(
+                denied
+                    .gate(&task)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(feature.key())
+            );
+        }
+        let deploy = serde_json::from_value::<Task>(
+            json!({"op":"deploy","config":{"project":"test","instance":"prod","method":"docker","source":"app","domains":["test.example.org"]},"automatic_from":"test:prod"}),
+        )?;
+        for (task, base, exception) in [
+            (
+                Task::AutoRestart {
+                    target: "test".into(),
+                },
+                Services,
+                AutoRestart,
+            ),
+            (
+                Task::AutoCleanup {
+                    rules: Default::default(),
+                    confirm: "plan".into(),
+                },
+                Cleanup,
+                AutoCleanup,
+            ),
+            (deploy, Apps, AutoDeploy),
+        ] {
+            assert!(manual.gate(&task).is_err());
+            full.gate(&task)?;
+            let mut partial = full.clone();
+            partial.enabled.remove(&base);
+            assert!(partial.gate(&task).is_err());
+            assert!(check(&json!(partial), exception).is_err());
+        }
+        Ok(())
+    }
+}

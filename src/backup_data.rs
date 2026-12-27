@@ -233,7 +233,22 @@ pub(super) fn frozen(
     Ok((source, plan, recorded))
 }
 
-pub(super) async fn capture(root: &Path, item: &Deployment, folder: &Path) -> Result<Snapshot> {
+pub(super) fn check_window(deadline: Option<&Value>) -> Result<()> {
+    if let Some(end) = deadline {
+        ensure!(
+            end.as_i64().is_some_and(|at| now() <= at),
+            "Окно запуска копии закончилось"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn capture(
+    root: &Path,
+    item: &Deployment,
+    folder: &Path,
+    deadline: Option<&Value>,
+) -> Result<Snapshot> {
     let cfg = &item.config;
     let frozen = runtime::control_dir(root, item);
     let release = &item.runtime.release;
@@ -270,6 +285,9 @@ pub(super) async fn capture(root: &Path, item: &Deployment, folder: &Path) -> Re
     let running = live(item, &model).await?;
     let engine = |name: &str| database(field(&model["services"][name], "image"));
     let mut exports = Vec::new();
+    // The volume and container inventory can take time. Expiry here must not
+    // trigger even the compensating compose up.
+    check_window(deadline)?;
     let capture: Result<()> = async {
         stop(
             running
@@ -358,6 +376,19 @@ pub(super) async fn capture(root: &Path, item: &Deployment, folder: &Path) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheduled_backup_does_not_start_outside_the_window() -> Result<()> {
+        check_window(None)?;
+        check_window(Some(&json!(now() + 300)))?;
+        for invalid in [json!(now() - 1), json!(null), json!("300")] {
+            assert_eq!(
+                check_window(Some(&invalid)).unwrap_err().to_string(),
+                "Окно запуска копии закончилось"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn read_sqlite_export_and_ignore_unrelated_links() -> Result<()> {
         let root = tempfile::tempdir()?;

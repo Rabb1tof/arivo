@@ -3,28 +3,141 @@
 //! headers, request bodies, build commands or environment variables.
 use super::*;
 use crate::{store, trace::Trace};
+use rusqlite::OptionalExtension;
 use std::time::Duration;
+
+// An SSH clone endpoint can be on a different port or even a different
+// host from the web UI. Only use the pair from an authenticated event.
+// Never infer a private installation's SSH prefix or drop a non-default port.
+fn canonical(repo: &str) -> Result<url::Url> {
+    let expanded;
+    let repo = if let Some(path) = repo.strip_prefix("git@") {
+        let (host, rest) = path.split_once(':').context("Неверная ссылка SSH")?;
+        ensure!(
+            !host.is_empty() && !host.contains(['/', '@']) && !rest.starts_with('/'),
+            "Неверная ссылка SSH"
+        );
+        expanded = format!("ssh://git@{host}/{rest}");
+        &expanded
+    } else {
+        repo
+    };
+    check_repo(repo)?;
+    let mut address = url::Url::parse(repo)?;
+    if address.scheme() == "ssh" && address.port() == Some(22) {
+        address
+            .set_port(None)
+            .map_err(|_| anyhow::anyhow!("Проверьте порт SSH"))?;
+    }
+    let path = address.path().strip_suffix('/').unwrap_or(address.path());
+    let path = path.strip_suffix(".git").unwrap_or(path).to_owned();
+    ensure!(
+        path.len() > 1 && !path.contains("//"),
+        "Проверьте путь проекта Git"
+    );
+    address.set_path(&path);
+    Ok(address)
+}
+
+pub(super) fn fingerprint(repo: &str) -> Result<String> {
+    Ok(digest(canonical(repo)?.as_str()))
+}
+
+pub(super) fn ssh_alias(https: &str, ssh: Option<&str>, namespace: Option<&str>) -> Option<String> {
+    let web = canonical(https).ok()?;
+    if web.scheme() != "https" {
+        return None;
+    }
+    let address = match ssh.filter(|s| !s.is_empty()) {
+        Some(raw) => canonical(raw).ok()?,
+        None if matches!(web.host_str(), Some("github.com" | "gitlab.com"))
+            && web.port().is_none() =>
+        {
+            url::Url::parse(&format!("ssh://git@{}{}", web.host_str()?, web.path())).ok()?
+        }
+        None => return None,
+    };
+    if address.scheme() != "ssh" {
+        return None;
+    }
+    if web.path() != address.path() {
+        let suffix =
+            namespace.filter(|s| s.contains('/') && !s.starts_with('/') && !s.ends_with('/'))?;
+        let suffix = format!("/{suffix}");
+        if !web.path().ends_with(&suffix) || !address.path().ends_with(&suffix) {
+            return None;
+        }
+    }
+    Some(digest(address.as_str()))
+}
 
 #[derive(Serialize, Deserialize)]
 struct Pending {
     id: String,
+    #[serde(default)]
+    receipt: String,
     project: String,
     hook: String,
     rule: String,
     source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_source: Option<String>,
     branch: String,
     revision: String,
     created: i64,
 }
 
 impl Pending {
-    fn new(hook: &Hook, branch: String, repo: &str, revision: String) -> Result<Self> {
+    fn new(
+        hook: &Hook,
+        branch: String,
+        repo: &str,
+        revision: String,
+        ssh_source: Option<String>,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Self> {
+        let source = fingerprint(repo)?;
+        let delivery = if headers.get("x-github-event").is_some_and(|v| v == "push") {
+            [
+                "x-github-delivery",
+                "x-gitea-delivery",
+                "x-forgejo-delivery",
+            ]
+            .into_iter()
+            .find_map(|k| headers.get(k))
+        } else {
+            ["x-gitlab-event-uuid", "x-gitlab-webhook-uuid"]
+                .into_iter()
+                .find_map(|k| headers.get(k))
+        };
+        // A provider delivery is stable across retries, even when the branch
+        // has moved since then. Without that ID remember only the most recent
+        // target of this branch: A→B, B→C and C→B are three distinct events.
+        let receipt = if let Some(value) = delivery {
+            let code = value.to_str()?;
+            ensure!(
+                !code.is_empty()
+                    && code.len() <= 128
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+                "Неверный номер доставки Git"
+            );
+            format!("push-event:{}", digest(format!("{}\n{code}", hook.id)))
+        } else {
+            format!(
+                "push-branch:{}",
+                digest(format!("{}\n{source}\n{branch}", hook.id))
+            )
+        };
         Ok(Self {
-            id: digest(format!("{}\n{repo}\n{branch}\n{revision}", hook.id)),
+            id: digest(format!("{receipt}\n{source}\n{branch}\n{revision}")),
+            receipt,
             project: hook.project.clone(),
             hook: hook.id.clone(),
             rule: digest(serde_json::to_vec(&hook.rule)?),
-            source: digest(repo.trim_end_matches(".git")),
+            source,
+            ssh_source,
             branch,
             revision,
             created: now(),
@@ -81,27 +194,39 @@ impl Node {
             .into_iter()
             .find(|h| h.id == key)
             .context("Неизвестный webhook")?;
-        let (branch, repo, revision) = verify_push(&hook, h, bytes)?;
+        let (branch, repo, revision, ssh_source) = verify_push(&hook, h, bytes)?;
         check_repo(&repo)?;
         // A proposed dependency update must never turn into a deployment,
         // even for another project with an "all branches" webhook.
         if crate::dependency_edit::reserved(&branch) {
             return Ok(json!({"updated":0,"ignored":true}));
         }
-        let job = Pending::new(&hook, branch, &repo, revision)?;
+        let job = Pending::new(&hook, branch, &repo, revision, ssh_source, h)?;
         let key = job.key();
         let duplicate = self
             .db
             .run(move |c| {
                 let tx = c.transaction()?;
-                if tx.execute(
-                    "INSERT OR IGNORE INTO operations(id,ts,fingerprint) VALUES(?,?,?)",
-                    rusqlite::params![format!("push:{}", job.id), job.created, job.id],
-                )? == 0
-                {
-                    let pending = store::get::<Pending>(&tx, &job.key())?.is_some();
+                let previous = tx
+                    .query_row(
+                        "SELECT fingerprint FROM operations WHERE id=?",
+                        [&job.receipt],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                let pending = store::get::<Pending>(&tx, &job.key())?.is_some();
+                if previous.as_ref() == Some(&job.id) || pending {
                     return Ok(Some(json!({"updated":0,"duplicate":true,"queued":pending})));
                 }
+                ensure!(
+                    previous.is_none() || job.receipt.starts_with("push-branch:"),
+                    "Номер доставки уже занят другим событием Git"
+                );
+                tx.execute(
+                    "INSERT INTO operations(id,ts,fingerprint) VALUES(?,?,?)
+                     ON CONFLICT(id) DO UPDATE SET ts=excluded.ts,fingerprint=excluded.fingerprint",
+                    rusqlite::params![job.receipt, job.created, job.id],
+                )?;
                 let count: i64 = tx.query_row(
                     "SELECT count(*) FROM kv WHERE k GLOB 'pending-push:*'",
                     [],
@@ -153,8 +278,14 @@ impl Node {
                 "Правило автодеплоя изменилось"
             );
             ensure!(now() - job.created < 7 * 86400, "Событие Git устарело");
-            self.push_locked(&hook, &job.branch, &job.source, &job.revision)
-                .await
+            self.push_locked(
+                &hook,
+                &job.branch,
+                &job.source,
+                job.ssh_source.as_deref(),
+                &job.revision,
+            )
+            .await
         }
         .await;
         let failed = result.is_err();
@@ -163,9 +294,16 @@ impl Node {
                 let tx = c.transaction()?;
                 tx.execute("DELETE FROM kv WHERE k=?", [job.key()])?;
                 if failed {
+                    let key = if job.receipt.is_empty() {
+                        format!("push:{}", job.id)
+                    } else {
+                        job.receipt
+                    };
+                    // A failed older delivery cannot clear the nonce of a
+                    // newer target already queued for the same branch.
                     tx.execute(
-                        "DELETE FROM operations WHERE id=?",
-                        [format!("push:{}", job.id)],
+                        "DELETE FROM operations WHERE id=? AND fingerprint=?",
+                        rusqlite::params![key, job.id],
                     )?;
                 }
                 tx.commit()?;

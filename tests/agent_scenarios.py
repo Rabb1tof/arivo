@@ -12,6 +12,7 @@ import time
 import unittest
 
 from http_scenarios import BINARY, operation, raw, serve
+from client_scenarios import ServiceClients
 from linux_agent import LinuxFixture
 
 
@@ -33,7 +34,7 @@ def join(home, invitation, *flags, accepted=True):
     assert invitation not in result.stderr + result.stdout
 
 
-class AgentTests(LinuxFixture, unittest.TestCase):
+class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
     def setUp(self):
         fixture = serve()
         self.panel, code, args = fixture.__enter__()
@@ -352,6 +353,7 @@ class AgentTests(LinuxFixture, unittest.TestCase):
                 denial = self.panel.send(prefix + action, operation(id="api:prod", **args), 400)
                 self.assertEqual(denial["error"], "Агент в режиме наблюдения")
             self.panel.send(prefix + "system-update", operation(action="apply"), 400)
+            self.panel.send(prefix + "client-list", {"id": "office:prod"}, 400)
             self.panel.send(prefix + "ssh-users", {}, 400)
             self.panel.send(prefix + "linux-accounts", {}, 400)
             self.panel.send(prefix + "linux-account-plan", {}, 400)
@@ -413,4 +415,5 @@ class AgentTests(LinuxFixture, unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    from http_scenarios import run_scenarios
+    run_scenarios()

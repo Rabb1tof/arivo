@@ -8,6 +8,10 @@ const { startCoverage } = require('./ui_coverage.cjs');
 async function run() {
   const browser = await chromium.launch({ headless: true });
   try {
+    await require('./deployment_review_controls.cjs')(browser);
+    await require('./automation_regression.cjs')(browser);
+    await require('./update_review_controls.cjs')(browser);
+    await require('./backup_placement_controls.cjs')(browser);
     const page = await browser.newPage({ viewport: { width: 1380, height: 910 }, locale: 'ru-RU' });
     const api = await fixture(page);
     const shot = async (label) => {
@@ -367,6 +371,12 @@ async function run() {
     await act('copy-invite').click();
     await by('html[data-copy=ok]').waitFor();
     assert.match(await by('dialog pre').innerText(), /join --control --updates/);
+    assert.match(
+      await by('dialog pre').innerText(),
+      /releases\/download\/v0\.17\.0-rc\.1\/install\.sh/,
+    );
+    assert.doesNotMatch(await by('dialog pre').innerText(), /latest/);
+    assert.match(await by('dialog').innerText(), /Предрелиз/);
     await dismiss();
     await act('revoke', 'watch').click();
     await dismiss();
@@ -883,8 +893,16 @@ async function run() {
     await confirm();
     await by('#view .good').filter({ hasText: 'Готово' }).first().waitFor();
     assert.equal(api.commands('panel/retry-release').length, 1);
+    assert.deepEqual(api.commands('panel/retry-release')[0], {
+      plan_id: 'managed-queue',
+      generation: 3,
+      step: 0,
+      server: 'local',
+      version: '0.2.0',
+      track: 'installed',
+    });
     await act('rollback-panel').click();
-    await by('dialog').filter({ hasText: 'могут быть потеряны' }).waitFor();
+    await by('dialog').filter({ hasText: 'отозванные ключи и расписания сохранятся' }).waitFor();
     await confirm();
     assert.equal(api.commands('panel/rollback-panel').length, 1);
     console.log('ok  browser_contract_rollout_order_observer_exclusion_retry_and_rollback');

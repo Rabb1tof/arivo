@@ -64,7 +64,8 @@ export function migrationForm(context) {
         </div>
         <p>
           Передадим настройки, переменные и именованные тома Docker. Временную копию шифруем. На
-          обоих серверах нужен restic 0.16 или новее.
+          обоих серверах нужны Arivo 0.17 или новее и restic от 0.16. До остановки проверим
+          хранилища всех служб. Для анонимных томов сначала перенесите данные в именованные.
         </p>
         ${destination(context, selected)}
         <div data-restic-check role="status" class="col" hidden></div>
@@ -364,7 +365,7 @@ export function migrationResult(plan) {
   const sent = m.sent || 0,
     total = m.total || 0;
   const source =
-    m.source_running == null
+    m.source_running == null || (!done && m.source_checked !== true)
       ? 'Проверьте состояние'
       : m.source_running
         ? 'Работает'
@@ -418,6 +419,32 @@ export function migrationResult(plan) {
                 ${done || plan.state === 'unknown' ? open(target.node, plan.instance, 'Новый инстанс') : ''}
                 ${open(plan.source, m.source_instance, 'Исходный инстанс')}
               </div>
+              ${
+                plan.state === 'unknown'
+                  ? html`<div class="col" role="note">
+                      <b>Сначала сверьте данные на обоих серверах</b>
+                      <span
+                        >${plan.mode === 'copy' ? 'Проверьте, где работает каждый обработчик.' : 'Оставьте источник остановленным.'}
+                        Проверьте контейнеры, фоновые задачи и последние записи на новом сервере.
+                        Сохраните обе копии перед выбором рабочего экземпляра.</span
+                      >
+                      ${
+                        /^arivo-[0-9a-f]{16}$/.test(m.target_key)
+                          ? html`<small
+                                >Если запуск начался, проверьте на новом сервере квитанцию</small
+                              >
+                              <code class="break"
+                                >/var/lib/arivo-executor/instances/${m.target_key}/migration-pending.json</code
+                              >
+                              <small
+                                >Она блокирует повторную установку. Только после сверки перенесите
+                                квитанцию в защищённый архив за пределами каталога Arivo.</small
+                              >`
+                          : ''
+                      }
+                    </div>`
+                  : ''
+              }
               ${done ? checklist(plan) : ''}`
       }
       ${details(plan)}

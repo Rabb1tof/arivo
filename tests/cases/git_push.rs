@@ -159,6 +159,7 @@ async fn stopped_instances_and_zero_creation_quota_never_dispatch_jobs() -> Resu
             &h,
             "dev",
             &digest(REPO.trim_end_matches(".git")),
+            None,
             &"a".repeat(40)
         )
         .await?["updated"],
@@ -169,6 +170,7 @@ async fn stopped_instances_and_zero_creation_quota_never_dispatch_jobs() -> Resu
             &h,
             "new",
             &digest(REPO.trim_end_matches(".git")),
+            None,
             &"a".repeat(40)
         )
         .await?["updated"],
@@ -179,6 +181,7 @@ async fn stopped_instances_and_zero_creation_quota_never_dispatch_jobs() -> Resu
             &h,
             "dev",
             &digest("https://example.org/other"),
+            None,
             &"a".repeat(40)
         )
         .await
@@ -222,6 +225,7 @@ async fn automation_cannot_replace_a_sibling_from_a_different_source() -> Result
             &h,
             "feature/one",
             &digest(REPO.trim_end_matches(".git")),
+            None,
             &"a".repeat(40),
         )
         .await
@@ -252,5 +256,52 @@ async fn signed_dependency_ref_is_ignored_even_by_all_branches_rule() -> Result<
     assert_eq!(reply, json!({"updated":0,"ignored":true}));
     assert!(node.webhook(&h.id, &HeaderMap::new(), &body).await.is_err());
     assert!(node.db.list::<Value>("pending-push:").await?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn signed_provider_pair_preserves_ssh_port_prefix_and_nested_project() -> Result<()> {
+    let h = hook();
+    let github_body = serde_json::to_vec(&json!({"repository":{
+        "clone_url":"https://code.example.org:8443/git/studio/api.git",
+        "ssh_url":"git@code.example.org:studio/api.git", "full_name":"studio/api"
+    },"ref":"refs/heads/dev","after":"a".repeat(40)}))?;
+    let (_, _, _, alias) = verify_push(&h, &github(&h.key, &github_body), &github_body)?;
+    let f = git_queue::fingerprint;
+    assert_eq!(
+        alias.as_ref(),
+        Some(&f("ssh://git@code.example.org:22/studio/api")?)
+    );
+    for other in [
+        "ssh://git@code.example.org:2200/studio/api",
+        "ssh://git@code.example.org/git/studio/api",
+        "ssh://git@other.example.org/studio/api",
+        "ssh://git@code.example.org/studio/api-fork",
+    ] {
+        assert_ne!(alias.as_ref(), Some(&f(other)?));
+    }
+    assert_eq!(
+        git_queue::ssh_alias("https://github.com/studio/api.git", None, None),
+        Some(f("ssh://git@github.com/studio/api")?)
+    );
+    assert!(git_queue::ssh_alias(REPO, None, None).is_none());
+    assert!(
+        git_queue::ssh_alias(
+            REPO,
+            Some("git@example.org:studio/not-api.git"),
+            Some("studio/api")
+        )
+        .is_none()
+    );
+    assert!(
+        git_queue::ssh_alias(
+            REPO,
+            Some("ssh://git@example.org/studio/api.git?token=hidden"),
+            None
+        )
+        .is_none()
+    );
+    assert!(git_queue::ssh_alias(REPO, Some("https://example.org/studio/api"), None).is_none());
+    assert_ne!(f("https://example.org/studio/api.git.git")?, f(REPO)?);
     Ok(())
 }

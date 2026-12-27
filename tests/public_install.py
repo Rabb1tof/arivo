@@ -131,6 +131,9 @@ def main():
     panel = Panel(url)
     assert panel.send("auth/status")["activation"]
     panel.enroll(code)
+    assert json.loads(root("cat","/etc/arivo/permissions.json"))["enabled"] == []
+    root("arivo","settings","--profile","all")
+    assert "clients" in panel.node("server-permissions")["enabled"]
     signed = json.loads(check_download(channel + "/arivo-catalog.json", os.environ["CATALOG_HASH"]))
     before = panel.node("projects")
     check = panel.node("catalog-check", {"package": signed, "request_id": str(uuid.uuid4())})

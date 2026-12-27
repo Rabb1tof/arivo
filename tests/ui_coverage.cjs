@@ -6,6 +6,10 @@ const path = require('node:path');
 const sources = path.join(__dirname, '..', 'web');
 const controlled = [
   'controls',
+  'deployment-review-controls',
+  'automation-regression',
+  'update-review-controls',
+  'backup-placement-controls',
   'ports',
   'proxy',
   'tooltips',
@@ -16,6 +20,8 @@ const controlled = [
   'proxy-bootstrap',
   'session-controls',
 ];
+const loopback = ['browser', 'installed', 'installed-outline', 'installed-headscale'];
+const local = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '::ffff:127.0.0.1']);
 const modules = fs
   .readdirSync(sources)
   .filter((name) => name.endsWith('.js'))
@@ -32,16 +38,43 @@ function version() {
 async function startCoverage(page, suite) {
   const dir = process.env.ARIVO_UI_COVERAGE;
   if (!dir) return async () => {};
+  const fixture = controlled.includes(suite);
+  if (!fixture && !loopback.includes(suite)) throw Error('Unknown UI coverage suite ' + suite);
+  let phase = fixture ? 'controlled' : 'live';
+  // A local URL alone is insufficient: route.fulfill can replace an API
+  // response without opening a socket. Demote the whole interval if Chromium
+  // cannot confirm a real loopback response, even if a future scenario forgets
+  // to mark a controlled phase. Never persist URLs, bodies or peer addresses.
+  const transports = [];
+  const observe = (response) => {
+    if (phase !== 'live') return;
+    const url = new URL(response.url());
+    if (!url.pathname.startsWith('/api/v1/')) return;
+    transports.push(
+      response.serverAddr().then(
+        (peer) => local.has(url.hostname) && local.has(peer?.ipAddress) && peer.port > 0,
+        () => false,
+      ),
+    );
+  };
+  if (!fixture) page.on('response', observe);
   await page.coverage.startJSCoverage({ resetOnNavigation: false });
   const stats = {};
-  return async (resume = false) => {
-    for (const script of await page.coverage.stopJSCoverage()) {
+  const intervals = { live: 0, controlled: 0, unverified: 0 };
+  return async (resume = false, next = phase) => {
+    if (!['controlled', 'live'].includes(next) || (fixture && next !== 'controlled'))
+      throw Error('Invalid UI coverage phase');
+    const scripts = await page.coverage.stopJSCoverage();
+    const verified = (await Promise.all(transports.splice(0))).every(Boolean);
+    const live = phase === 'live' && verified;
+    intervals[live ? 'live' : phase === 'controlled' ? 'controlled' : 'unverified'] += 1;
+    for (const script of scripts) {
       if (!script.url) continue;
       const location = new URL(script.url);
       const file = location.pathname.slice(1);
-      const app = controlled.includes(suite)
+      const app = fixture
         ? location.origin === 'https://panel.arivo.test'
-        : ['localhost', '127.0.0.1'].includes(location.hostname);
+        : local.has(location.hostname);
       if (!app || !modules.includes(file)) continue;
       const code = source(file);
       if (script.source && code !== script.source.replaceAll('\r\n', '\n'))
@@ -55,36 +88,45 @@ async function startCoverage(page, suite) {
           name: fn.functionName,
           line: code.slice(0, entry.startOffset).split('\n').length,
           hit: false,
+          live: false,
         });
         counter.hit ||= entry.count > 0;
+        counter.live ||= live && entry.count > 0;
       }
     }
     if (resume) {
+      phase = next;
       await page.coverage.startJSCoverage({ resetOnNavigation: false });
       return;
     }
+    if (!fixture) page.off('response', observe);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(
       path.join(dir, suite + '.json'),
-      JSON.stringify({ version: version(), stats }),
+      JSON.stringify({ format: 2, version: version(), stats, intervals }),
     );
   };
 }
 
 function report(dir, liveOnly) {
   const data = {};
-  const suites = liveOnly ? ['browser', 'installed'] : ['browser', 'installed', ...controlled];
+  const suites = [...loopback, ...controlled];
+  const intervals = { live: 0, controlled: 0, unverified: 0 };
   const sourceVersion = version();
   for (const suite of suites) {
     const file = path.join(dir, suite + '.json');
     if (!fs.existsSync(file)) continue;
     const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (snapshot.version !== sourceVersion) throw Error('Stale UI counters for ' + suite);
+    if (snapshot.format !== 2 || snapshot.version !== sourceVersion)
+      throw Error('Stale UI counters for ' + suite);
+    for (const kind of Object.keys(intervals)) intervals[kind] += snapshot.intervals[kind];
     for (const [module, entries] of Object.entries(snapshot.stats)) {
       const row = (data[module] ??= {});
       for (const [key, item] of Object.entries(entries)) {
-        const merged = (row[key] ??= item);
-        merged.hit ||= item.hit;
+        // Both views have the same denominator, including modules or
+        // callbacks discovered only by controlled-response scenarios.
+        const merged = (row[key] ??= { ...item, hit: false });
+        merged.hit ||= liveOnly ? item.live === true : item.hit;
       }
     }
   }
@@ -98,6 +140,16 @@ function report(dir, liveOnly) {
   );
   console.log(
     'V8 entry counters in browser workflows. Includes anonymous callbacks, excludes top-level scripts and Node-only tests.\n',
+  );
+  if (liveOnly && !intervals.live) throw Error('No live UI coverage intervals');
+  console.log(
+    'Both reports count the same V8 entries. Intervals with loopback APIs: ' +
+      intervals.live +
+      ', controlled: ' +
+      intervals.controlled +
+      ', unverified transport: ' +
+      intervals.unverified +
+      '. The live report excludes controlled and unverified intervals. Entry hits do not prove every branch.\n',
   );
   console.log('| Module | Entered | Reported by V8 |');
   console.log('| --- | ---: | ---: |');

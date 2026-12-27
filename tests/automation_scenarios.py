@@ -292,6 +292,8 @@ class FakeExecutor:
         self.restored = False
         self.online = True
         self.restarts = 0
+        self.units = []
+        self.features=["auto-restart","auto-cleanup","services","cleanup"]
         self.failing = False
         self.actions = []
         self.updated = False
@@ -304,6 +306,12 @@ class FakeExecutor:
 
     def response(self, msg):
         op = msg["op"]
+        if op == "permissions":
+            return {"enabled":self.features,"review":False}
+        if op == "system_units":
+            if self.units is None:
+                raise ValueError("fixture refused systemd inventory")
+            return self.units
         if op == "inventory":
             return [dict(name=name,container="a"*64,image="example:local",manage=False,
                          state="running" if up else "exited")
@@ -312,10 +320,12 @@ class FakeExecutor:
             return {}
         if op == "allow_restart":
             return True
-        if op == "restart":
+        if op == "auto_restart":
             self.restarts += 1
             if self.failing:
                 raise ValueError("fixture refused restart")
+            if msg["target"] == "systemd:fixture.service":
+                self.units = [dict(unit="fixture.service",load="loaded",active="active",sub="running")]
             self.online=True
             return True
         if op == "packages":
@@ -458,6 +468,92 @@ class Controlled(PanelCase):
 
     def check_rule(self,r):
         return self.panel("trigger-check",node="local",id=r["id"],generation=r["generation"])
+
+    def test_revoked_rule_is_owner_only_and_cannot_follow_a_reused_node_name(self):
+        def register():
+            node=uuid.uuid4().hex
+            device=dict(id=node,name="Mirror",control=True,updates=False,fingerprint="fixture",created=1)
+            with sqlite3.connect(self.db) as con:
+                con.execute("INSERT INTO kv(k,v) VALUES(?,?)",("device:"+node,json.dumps(device)))
+            return node
+        node=register()
+        spec=dict(name="Original",signal="disk",action="notify",threshold=95,dry_run=True)
+        rule=self.panel("trigger-save",node=node,rule=spec)
+        self.panel("revoke",id=node)
+        replacement=register()
+        self.assertEqual(self.panel("trigger-list",node=replacement)["items"],[])
+        stale=self.panel("trigger-list",node=node)["items"][0]
+        self.assertEqual(stale["former_node"],"Mirror")
+        self.assertTrue(stale["paused"])
+        self.assertGreater(stale["generation"],rule["generation"])
+        _,token=self.issue(["triggers","servers"])
+        self.assertNotIn("detached",self.api(token,"trigger-list",node="local"))
+        self.mcp(token,"trigger-list",False,node=node)
+        request=dict(node=node,id=rule["id"],generation=stale["generation"])
+        self.panel("trigger-pause",400,**request,paused=False)
+        self.panel("trigger-check",400,**request)
+        self.panel("trigger-delete",400,**(request|dict(generation=rule["generation"])),confirm=True)
+        self.panel("trigger-delete",**request,confirm=True)
+        self.assertEqual(self.panel("trigger-list",node="local")["detached"],[])
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM kv WHERE k GLOB 'trigger:*'").fetchone()[0],0)
+        self.assertEqual(self.engine.actions,[])
+
+    def test_explicit_pause_survives_a_stale_edit_and_duplicate_requests(self):
+        spec=dict(title="Nightly",action="backup",instance="shop:prod",targets=["local"],
+                  cron="0 3 * * *",zone="UTC",notify=True,window_minutes=7)
+        saved=self.panel("job-save",job=spec)
+        self.assertEqual(saved["revision"],1)
+        old={"id":saved["id"],"revision":saved["revision"]}
+        self.panel("job-pause",paused=True,**old)
+        self.panel("job-save",400,job=spec|old|dict(title="stale",paused=False))
+        self.panel("job-save",400,job=spec|dict(id=saved["id"],paused=False))
+        self.panel("job-pause",400,paused=False,**old)
+        self.panel("job-run",400,**old)
+        self.panel("job-delete",400,**old)
+        paused=self.panel("jobs")["jobs"][0]
+        self.assertTrue(paused["paused"])
+        current=dict(id=paused["id"],revision=paused["revision"])
+        renamed=self.panel("job-save",job=spec|current|dict(title="New",paused=False))
+        self.assertTrue(renamed["paused"])
+        self.assertEqual(renamed["title"],"New")
+        self.assertEqual(renamed["window_minutes"],7)
+        self.panel("job-save",400,job=spec|current|dict(title="Conflicting edit"))
+        self.panel("job-pause",id=renamed["id"],revision=renamed["revision"],paused=False)
+        active=self.panel("jobs")["jobs"][0]
+        self.assertFalse(active["paused"])
+        self.assertGreater(active["next"][0],time.time())
+        self.assertEqual(active["title"],"New")
+        self.assertEqual(self.engine.actions,[])
+
+    def test_a_disabled_local_policy_blocks_active_restart_but_accepts_reports(self):
+        self.engine.features.remove("auto-restart")
+        rule=dict(name="Disabled",signal="service",service="docker:fixture",action="restart",
+                  delay=0,ask=False,dry_run=False)
+        self.panel("trigger-save",400,rule=rule,node="local",confirm=True)
+        self.panel("trigger-save",rule=rule|dict(dry_run=True),node="local")
+        self.assertEqual(self.engine.restarts,0)
+
+    def test_partial_or_failed_systemd_inventory_never_triggers_a_restart(self):
+        target="systemd:fixture.service"
+        service=dict(unit="fixture.service",load="loaded",active="active",sub="running")
+        self.engine.units=[service]
+        self.owner.node("services",{"refresh":True})
+        self.owner.node("service-config",operation(id=target,restart=True,monitor=True))
+        spec=dict(name="Guard",signal="service",service=target,action="restart",
+                  delay=0,ask=False,dry_run=False)
+        row=self.panel("trigger-save",rule=spec,node="local",confirm=True)
+        for units in [None,None,[],[{}]*2048+[service],[service|dict(sub="exited")]]:
+            self.engine.units=units
+            row=self.check_rule(row)
+            self.assertEqual(self.engine.restarts,0)
+        self.assertEqual(len([v for v in self.panel("inbox")["items"] if
+            v.get("kind")=="alert" and "Guard" in v["title"] and "Нет измерения" in v["title"]]),1)
+        self.engine.units=[service|dict(active="failed",sub="failed")]
+        row=self.check_rule(row)
+        self.assertEqual(row["last"]["status"],"done")
+        self.check_rule(row)
+        self.assertEqual(self.engine.restarts,1)
 
     def test_failed_action_notifies_once_and_latches_until_recovery(self):
         self.engine.failing=True
@@ -763,4 +859,5 @@ class Controlled(PanelCase):
             self.assertEqual(self.engine.actions,["package-upgrade"])
 
 if __name__=="__main__":
-    unittest.main(verbosity=2)
+    from http_scenarios import run_scenarios
+    run_scenarios()

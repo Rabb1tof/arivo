@@ -21,7 +21,7 @@ import {
   toast,
   confirmAction,
 } from './components.js';
-import { state, panel, refresh, go } from './client.js';
+import { state, panel, refresh, go, backgroundRefresh } from './client.js';
 import { nodeName } from './targets.js';
 import { hasWorkflows } from './profiles.js';
 import { rulesView, attachRules } from './triggers.js';
@@ -44,6 +44,7 @@ const results = {
   running: 'Выполняется',
   failed: 'Ошибка',
   unknown: 'Нужно проверить',
+  skipped: 'Пропущено',
 };
 const name = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 function dates(items, zone) {
@@ -58,7 +59,12 @@ function dates(items, zone) {
 }
 const describe = (j) => (j.builtin === 'updates' ? 'Раз в сутки' : j.cron + ' · ' + j.zone);
 const following = (j) => (j.paused ? 'На паузе' : j.next?.length ? dates(j.next, j.zone)[0] : '—');
-const jobState = (j) => (j.running ? 'Выполняется' : results[j.last?.state] || 'Нет запусков');
+const jobState = (j) =>
+  j.running
+    ? j.action === 'backup'
+      ? 'В очереди или выполняется'
+      : 'Выполняется'
+    : results[j.last?.state] || 'Нет запусков';
 let current;
 function lines(list) {
   return html`<div class="component-grid">
@@ -74,7 +80,8 @@ function lines(list) {
             ><b>${j.title}</b><small>${j.targets.map(name).join(', ')}</small></span
           >
           <span>${following(j)}<small>${describe(j)}</small></span>
-          <span class="${j.last?.state === 'failed' ? 'warn' : 'soft'}"
+          <span
+            class="${['failed', 'unknown', 'skipped'].includes(j.last?.state) ? 'warn' : 'soft'}"
             >${j.builtin ? 'Настроено в разделе' : jobState(j)}</span
           >
         </button>`,
@@ -87,7 +94,7 @@ export async function jobs(signal) {
     panel('jobs', {}, signal),
     hasWorkflows() ? panel('trigger-list', { node: state.node }, signal) : null,
   ]);
-  if (!signal.aborted) current = data;
+  if (!signal.aborted) current = { ...data, detached: rules?.detached ?? [] };
   const rows = [...data.jobs, ...data.builtin];
   let tick;
   return {
@@ -109,6 +116,28 @@ export async function jobs(signal) {
         </div>`,
       )}
       ${rules ? rulesView(rules.items) : ''}
+      ${
+        rules?.detached?.length
+          ? card(
+              'Правила отключённых серверов',
+              html`<div class="col" data-detached-rules>
+                <small
+                  >Эти правила остановлены. Подключение одноимённого сервера их не
+                  возобновит.</small
+                >
+                ${rules.detached.map(
+                  (rule) =>
+                    html`<div class="grant-row">
+                      <div class="grow break">
+                        <b>${rule.name} · ${rule.former_node}</b> <small>${rule.description}</small>
+                      </div>
+                      ${button('delete-retired-rule', 'Удалить правило', { id: rule.id, kind: 'danger' })}
+                    </div>`,
+                )}
+              </div>`,
+            )
+          : ''
+      }
       ${card(
         'Последние события',
         data.events.length
@@ -126,19 +155,52 @@ export async function jobs(signal) {
     </div>`,
     mount() {
       if (rules) attachRules(rules.items);
-      if (data.jobs.some((j) => j.running))
-        tick = setTimeout(() => {
-          if (!$('#modal').open) refresh();
-        }, 3500);
+      if (data.jobs.some((j) => j.running)) tick = setTimeout(backgroundRefresh, 3500);
     },
     dispose() {
       clearTimeout(tick);
     },
   };
 }
+on('delete-retired-rule', (id) => {
+  const rule = current.detached.find((row) => row.id === id);
+  if (!rule) throw Error('Список правил изменился. Обновите страницу.');
+  const selected = state.node;
+  confirmAction(
+    'Удалить остановленное правило?',
+    html`${rule.name} · ${rule.former_node}. Правило будет удалено из панели. На сервер ничего не
+    отправится.`,
+    'Удалить',
+    async () => {
+      if (state.node !== selected) throw Error('Сервер изменился. Проверьте список правил заново.');
+      await panel('trigger-delete', {
+        node: rule.node,
+        id: rule.id,
+        generation: rule.generation,
+        confirm: true,
+      });
+      refresh();
+    },
+  );
+});
+let detail;
+function selectedJob(id) {
+  const job = detail?.job;
+  const currentJob = current.jobs.find((j) => j.id === id);
+  if (
+    !job ||
+    job.id !== id ||
+    !currentJob ||
+    currentJob.revision !== job.revision ||
+    detail.node !== state.node
+  )
+    throw Error('Задание или сервер изменились. Откройте актуальные настройки.');
+  return job;
+}
 on('job-detail', (id) => {
   const j = [...current.jobs, ...current.builtin].find((t) => t.id === id);
   if (!j) return;
+  detail = { node: state.node, job: j };
   dialog(
     j.title,
     html`<div class="col">
@@ -156,6 +218,7 @@ on('job-detail', (id) => {
         ...(j.instance
           ? [
               ['Инстанс', j.instance],
+              ['Окно запуска', (j.window_minutes ?? 5) + ' мин после назначенного времени'],
               ['Проверка восстановления', j.verify ? 'Да' : 'Нет'],
             ]
           : []),
@@ -193,30 +256,31 @@ on('job-origin', (id) => {
     );
 });
 on('job-run', async (id) => {
-  await panel('job-run', { id });
+  await panel('job-run', { id, revision: selectedJob(id).revision ?? 0 });
   close();
   toast('Задание запущено');
   refresh();
 });
 on('job-pause', async (id) => {
-  const job = current.jobs.find((j) => j.id === id);
-  await panel('job-pause', { id, paused: !job.paused });
+  const job = selectedJob(id);
+  await panel('job-pause', { id, revision: job.revision ?? 0, paused: !job.paused });
   close();
   refresh();
 });
-on('job-delete', (id) =>
+on('job-delete', (id) => {
+  const job = selectedJob(id);
   confirmAction(
     'Удалить расписание?',
-    html`<p>
-      ${current.jobs.find((j) => j.id === id).title}. Установленные приложения сохранятся.
-    </p>`,
+    html`${job.title}. Установленные приложения сохранятся.`,
     'Удалить',
     async () => {
-      await panel('job-delete', { id });
+      if (selectedJob(id) !== job)
+        throw Error('Задание изменилось. Откройте актуальные настройки.');
+      await panel('job-delete', { id, revision: job.revision ?? 0 });
       refresh();
     },
-  ),
-);
+  );
+});
 
 function expression(f) {
   const el = f.elements;
@@ -283,6 +347,7 @@ function editJob(action, job, instance = job?.instance || '') {
     form(
       'scheduled-job',
       html`
+        ${job?.paused ? html`<small class="warn">Задание останется на паузе. Чтобы запустить его по расписанию, отдельно нажмите «Продолжить» в карточке.</small>` : ''}
         ${hasWorkflows() && !job && !backup ? html`<div class="spread wrap"><b>Запуск по расписанию</b>${button('trigger-new', 'По событию')}</div>` : ''}
         ${select(
           'job_action',
@@ -315,6 +380,12 @@ function editJob(action, job, instance = job?.instance || '') {
                   На время создания копии приложение будет недоступно. Выберите период с небольшой
                   нагрузкой.
                 </p>
+                ${field('window_minutes', 'Окно запуска, мин', job?.window_minutes ?? 5, { type: 'number', min: 1, max: 60, required: true })}
+                <small
+                  >Копии на одном сервере выполняются по очереди. Если от назначенного времени
+                  пройдёт больше указанного срока, задание пропустит этот запуск. Уже начатое
+                  копирование завершится.</small
+                >
                 ${toggle('verify', 'Проверять восстановление после копирования', job?.verify ?? true)}
                 <small
                   >Ошибки копирования приходят в колокольчик и в подключённые каналы для срочных
@@ -381,6 +452,7 @@ function editJob(action, job, instance = job?.instance || '') {
   );
   const f = $('[data-form=scheduled-job]');
   f.originalJob = job;
+  f.originNode = state.node;
   f.oninput = (e) => {
     if (e.target.name === 'job_action' && Object.values(labels).includes(f.elements.title.value))
       f.elements.title.value = labels[e.target.value];
@@ -394,7 +466,10 @@ function editJob(action, job, instance = job?.instance || '') {
   preview(f);
 }
 on('backup-schedule', async (instance, b) => {
+  const selected = state.node;
   const data = await panel('jobs');
+  if (state.node !== selected)
+    throw Error('Сервер изменился. Откройте расписание на нужном сервере.');
   if (!b.isConnected) return;
   const found = data.jobs.find(
     (j) => j.action === 'backup' && j.targets.includes(state.node) && j.instance === instance,
@@ -402,7 +477,10 @@ on('backup-schedule', async (instance, b) => {
   editJob('backup', found, instance);
 });
 on('job-open', async (kind, b) => {
+  const selected = state.node;
   const data = await panel('jobs');
+  if (state.node !== selected)
+    throw Error('Сервер изменился. Откройте расписание на нужном сервере.');
   if (!b.isConnected) return;
   const found =
     state.route === 'jobs'
@@ -411,7 +489,7 @@ on('job-open', async (kind, b) => {
   editJob(kind, found);
 });
 on('job-edit', (id) => {
-  const job = current.jobs.find((j) => j.id === id);
+  const job = selectedJob(id);
   editJob(job.action, job);
 });
 onForm('scheduled-job', async (data, f, id) => {
@@ -419,6 +497,8 @@ onForm('scheduled-job', async (data, f, id) => {
   if (!targets.length) throw Error('Выберите сервер.');
   const action = data.job_action;
   const prior = f.originalJob;
+  if (state.node !== f.originNode)
+    throw Error('Сервер изменился. Проверьте адресатов задания заново.');
   await panel('job-save', {
     job: {
       id,
@@ -428,8 +508,14 @@ onForm('scheduled-job', async (data, f, id) => {
       cron: expression(f),
       zone: data.zone.trim(),
       source: action === 'updates' ? data.source : '',
-      ...(action === 'backup' ? { instance: data.instance, verify: !!data.verify } : {}),
-      paused: prior?.paused || false,
+      ...(action === 'backup'
+        ? {
+            instance: data.instance,
+            verify: !!data.verify,
+            window_minutes: Number(data.window_minutes),
+          }
+        : {}),
+      ...(prior ? { revision: prior.revision ?? 0 } : {}),
       notify: !!data.notify,
     },
   });

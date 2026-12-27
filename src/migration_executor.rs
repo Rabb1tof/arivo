@@ -15,6 +15,7 @@ mod install;
 #[path = "migration_model.rs"]
 mod model;
 pub(crate) use model::{Request, Source, Target, check_target};
+pub(crate) const PENDING: &str = "migration-pending.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +45,7 @@ async fn transmit(
 ) -> Result<bool> {
     let item = runtime::active(root, &info.request.id)?;
     let dir = stage(root)?;
-    let row = data::capture(root, &item, dir.path()).await?;
+    let row = data::capture(root, &item, dir.path(), None).await?;
     info.check_snapshot(dir.path(), &item).await?;
     upload(root, info, stream, armed, dir, row).await
 }
@@ -104,8 +105,9 @@ async fn upload(
                             .await?;
                     }
                 }
-                send(stream, true).await?;
+                // A failed acknowledgement may still have reached the hub.
                 *armed = true;
+                send(stream, true).await?;
             }
             "cancel" => return Ok(false),
             "finish" if *armed => return Ok(true),

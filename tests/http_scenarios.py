@@ -13,7 +13,13 @@ from urllib import error, request
 import uuid
 from http_smoke import Panel, code_for
 
-BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 else 'target/debug/arivo').resolve()
+BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/arivo').resolve()
+
+
+def run_scenarios():
+    # Only the scenario entry point consumes an executable path. The shared
+    # HTTP fixtures are also imported by the installer and upgrade tools.
+    unittest.main(argv=[sys.argv[0], *sys.argv[2:]], verbosity=2)
 
 
 @contextmanager
@@ -607,4 +613,4 @@ class OwnerLifecycle(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    run_scenarios()

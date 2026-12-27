@@ -34,8 +34,13 @@ class Maintenance(unittest.TestCase):
             refusal=self.owner.send("panel/app-update-start",dict(id="new",confirm=True,
                 targets=[dict(node="unreachable",id="shop:test")]),400)
             self.assertIn("текущее обновление",refusal["error"])
-            self.assertEqual(self.panel("app-update-status")["plan"],saved)
-        self.assertEqual(self.panel("app-update-stop",id="existing",confirm=True)["state"],"cancelled")
+            self.assertEqual(self.panel("app-update-status")["plan"],saved | dict(generation=0))
+        stale=dict(id="existing",confirm=True)
+        self.owner.send("panel/app-update-stop",stale,400)
+        self.owner.send("panel/app-update-stop",stale | dict(intent="pause",generation=1),400)
+        self.assertEqual(self.panel("app-update-stop",**stale,intent="pause",generation=0)["state"],"paused")
+        self.assertEqual(self.panel("app-update-status")["plan"]["state"],"paused")
+        self.assertEqual(self.panel("app-update-stop",**stale,intent="cancel",generation=0)["state"],"cancelled")
         response=self.owner.send("panel/app-update-start",dict(id="new",confirm=True,targets=[]),400)
         self.assertNotIn("текущее обновление",response["error"])
 
@@ -160,4 +165,5 @@ class Maintenance(unittest.TestCase):
 
 
 if __name__=="__main__":
-    unittest.main(verbosity=2)
+    from http_scenarios import run_scenarios
+    run_scenarios()

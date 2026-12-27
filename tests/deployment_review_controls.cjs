@@ -1,0 +1,353 @@
+// Isolated UI contract. All requests are intercepted by the panel fixture.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { fixture, origin } = require('./control_fixture.cjs');
+const { startCoverage } = require('./ui_coverage.cjs');
+
+module.exports = async function deploymentReview(browser) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: 'ru-RU' });
+  const api = await fixture(page);
+  const hits = await startCoverage(page, 'deployment-review-controls');
+  const app = (project, template, domains) => ({
+    id: project + ':prod',
+    project,
+    instance: 'prod',
+    template,
+    method: 'compose',
+    version: 'release-a',
+    repo: template ? '' : 'https://code.example.test/team/site.git',
+    branch: 'main',
+    source: 'compose.yaml',
+    service: 'web',
+    directory: '',
+    port: 8080,
+    domains,
+    variables: [],
+    paths: [],
+    runtime: {
+      running: true,
+      targets: ['docker:front'],
+      primary: 'docker:front',
+      endpoint: '127.0.0.1:8080',
+      changed: 100,
+    },
+  });
+  const projects = [
+    app('vault', 'vaultwarden', ['vault.example.test', 'alias.example.test']),
+    app('local', 'adminer', []),
+    app('dns', 'adguard-home', []),
+    app('network', 'headscale', ['vpn.example.test']),
+    app('site', '', ['app.example.test']),
+  ];
+  const by = (s) => page.locator(s);
+  const click = async (name) =>
+    by('[data-action="' + name + '"]')
+      .first()
+      .click();
+  const submit = async () => by('dialog [type=submit]').click();
+  const aliases = (kind) =>
+    by('dialog [name="' + kind + '"] option').evaluateAll((opts) => opts.map((x) => x.value));
+  const saved = () => api.commands('panel/domain-catalog').filter((q) => q.action === 'add');
+  const shot = async (name) => {
+    if (process.env.ARIVO_SCREENSHOTS)
+      await page.screenshot({ path: path.join(process.env.ARIVO_SCREENSHOTS, name + '.png') });
+  };
+  page.setDefaultTimeout(7500);
+  try {
+    await page.route(origin + '/api/v1/nodes/local/projects', (r) => r.fulfill({ json: projects }));
+    await page.route(origin + '/api/v1/nodes/local/project-version', (r) =>
+      r.fulfill({
+        json: {
+          kind: 'settings',
+          available: false,
+          deployment_review: {
+            'Тома · web': 'data:/data → fresh:/data',
+            'Запуск · web': 'npm start → npm run serve',
+          },
+        },
+      }),
+    );
+    await page.goto(origin + '/#settings');
+    await by('[data-form=handoff] [name=code]').fill('transition');
+    await by('[data-form=handoff] [type=submit]').click();
+    await require('./navigate.cjs')(page, 'domains');
+    const headscale = by('[data-host="vpn.example.test"]');
+    await headscale.waitFor();
+    assert.equal(
+      await headscale.locator('[data-action=unlink],[data-action=edit-domain]').count(),
+      0,
+    );
+    assert.ok(await headscale.locator('[data-action=redeploy]').isVisible());
+    await click('add-domains');
+    const available = await aliases('target');
+    assert.ok(available.includes('vault:prod') && available.includes('site:prod'));
+    assert.ok(
+      !available.includes('local:prod') &&
+        !available.includes('dns:prod') &&
+        !available.includes('network:prod'),
+    );
+    await by('dialog [name=names]').fill('later.example.test');
+    await by('dialog [name=target]').selectOption('vault:prod');
+    projects[0].template = 'headscale';
+    await submit();
+    await by('dialog [role=alert]').filter({ hasText: 'изменились' }).waitFor();
+    assert.equal(saved().length, 0);
+    assert.equal(api.commands('bind-domains').length, 0);
+    projects[0].template = 'vaultwarden';
+    await page.keyboard.press('Escape');
+    await click('bind');
+    assert.deepEqual(await aliases('id'), ['vault:prod', 'site:prod']);
+    await by('dialog [name=id]').selectOption('vault:prod');
+    assert.ok(await by('dialog [name=host]').evaluate((el) => el.readOnly));
+    assert.equal(await by('dialog [data-action=primary-name]').count(), 0);
+    await by('dialog [name=alias]').first().fill('new.example.test');
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    assert.deepEqual(api.commands('bind-domains')[0].domains, [
+      'vault.example.test',
+      'new.example.test',
+    ]);
+    console.log(
+      'ok  domains exclude private and single-host apps, guard the catalog before save and allow a valid alias',
+    );
+
+    await page.goto(origin + '/#project/site%3Aprod');
+    await by('[data-action=update-git]').waitFor();
+    for (const action of ['check-project', 'update-git']) {
+      if (action === 'update-git') await page.setViewportSize({ width: 360, height: 800 });
+      await click(action);
+      await by('#version-review').filter({ hasText: 'fresh:/data' }).waitFor();
+      assert.match(await by('#version-review').innerText(), /npm run serve/);
+      assert.equal(await by('#version-review [data-action=apply-version]').count(), 0);
+      assert.equal(api.commands('deploy').length, 0);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await shot('review-settings-' + action);
+      if (action === 'check-project') await page.keyboard.press('Escape');
+    }
+    await click('review-settings');
+    await by('#deploy-form [name=project]').waitFor();
+    assert.equal(await by('#deploy-form [name=project]').inputValue(), 'site');
+    assert.equal(api.commands('deploy').length, 0);
+    api.check();
+    console.log(
+      'ok  both quick update paths show changed commands and volumes before opening the launch editor',
+    );
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const checkedImage = 'a'.repeat(64),
+      checkedBuild = 'b'.repeat(64);
+    let stamp = 'e'.repeat(64);
+    await page.route(origin + '/api/v1/nodes/local/preview', (r) =>
+      r.fulfill({
+        json: {
+          changes: [],
+          service: 'web',
+          services: ['web'],
+          hash: checkedImage,
+          build_review: stamp,
+          revision: 'd'.repeat(40),
+          deployment_review: { 'Сборка · web': 'Dockerfile · RUN npm ci' },
+        },
+      }),
+    );
+    const editor = by('#deploy-form');
+    await editor.locator('[data-action=preview]').click();
+    await by('#map-preview').filter({ hasText: 'RUN npm ci' }).waitFor();
+    assert.equal(await editor.getAttribute('data-build-review'), stamp);
+    await editor.locator('[name=version]').fill('changed-settings');
+    assert.equal(await editor.getAttribute('data-build-review'), null);
+    stamp = checkedBuild;
+    const deployUrl = origin + '/api/v1/nodes/local/deploy';
+    let submitted;
+    await page.route(
+      deployUrl,
+      (r) => {
+        submitted = r.request().postDataJSON();
+        return r.fulfill({
+          json: {
+            id: 'site:prod',
+            version: 'release-b',
+            publish: 0,
+            domains: [],
+            runtime: { running: true },
+          },
+        });
+      },
+      { times: 1 },
+    );
+    await editor.locator('button[type=submit]').click();
+    await editor.locator('button[type=submit]').filter({ hasText: 'Подтвердить запуск' }).waitFor();
+    assert.equal(submitted, undefined);
+    await editor.locator('button[type=submit]').click();
+    await by('[data-action=update-git]').waitFor();
+    assert.equal(submitted.reviewed_builds, checkedBuild);
+    assert.equal(submitted.preview, checkedImage);
+    assert.equal(submitted.reviewed_revision, 'd'.repeat(40));
+    console.log(
+      'ok  a draft change invalidates the build approval and deploy submits only the reviewed inputs',
+    );
+    await require('./navigate.cjs')(page, 'services');
+    const syncUrl = origin + '/api/v1/nodes/local/services';
+    let resume;
+    const delayed = new Promise((resolve) => (resume = resolve));
+    let finished;
+    const done = new Promise((resolve) => (finished = resolve));
+    await page.route(syncUrl, async (route) => {
+      if (!route.request().postDataJSON().refresh) return route.fallback();
+      await delayed;
+      try {
+        await route.fulfill({ json: { version: 99, items: [], warning: '' } });
+      } finally {
+        finished();
+      }
+    });
+    await Promise.all([
+      page.waitForRequest((req) => req.url() === syncUrl && req.postDataJSON().refresh),
+      click('sync-services'),
+    ]);
+    await require('./navigate.cjs')(page, 'projects');
+    await by('[data-action=go][data-id=deploy]').first().click();
+    const draft = by('#deploy-form [name=project]');
+    await draft.fill('release-notes');
+    const original = await draft.elementHandle();
+    resume();
+    await done;
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    assert.ok(await original.evaluate((el) => el.isConnected && el.value === 'release-notes'));
+    assert.equal(api.commands('deploy').length, 0);
+    console.log('ok  a late service refresh cannot replace an unrelated deployment draft');
+
+    for (const dismiss of (await by('#deploy-dock [data-action=dismiss-task]').all()).reverse()) {
+      await dismiss.click();
+    }
+    const ruleUrl = origin + '/api/v1/nodes/local/git-rule';
+    const saveUrl = origin + '/api/v1/nodes/local/save-rule';
+    let hook = 'initial';
+    await page.route(ruleUrl, (r) =>
+      r.fulfill({
+        json: {
+          id: hook,
+          rule: { mode: 'existing', watch: ['prod'], branches: [], max: 0, pattern: '' },
+        },
+      }),
+    );
+    let respond;
+    const waiting = new Promise((resolve) => (respond = resolve));
+    await page.route(
+      saveUrl,
+      async (r) => {
+        assert(r.request().postDataJSON().rotate);
+        const value = await waiting;
+        hook = value.id;
+        return r.fulfill({ json: value });
+      },
+      { times: 1 },
+    );
+    const git = origin + '/#branches/site%3Aprod';
+    await page.goto(git);
+    const form = by('[data-form=rule]');
+    await form.locator('[name=rotate]').check();
+    await Promise.all([page.waitForRequest(saveUrl), form.locator('[type=submit]').click()]);
+    await by('.nodeSelect').selectOption('edge', { force: true });
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await click('account');
+    await by('#modal [data-action=sign-out]').first().waitFor();
+    respond({ id: 'updated-local', secret: 'synthetic-late-credential' });
+    await by('#toast').filter({ hasText: 'Правило Git сохранено' }).waitFor();
+    assert.ok(await by('#modal [data-action=sign-out]').first().isVisible());
+    assert.doesNotMatch(
+      await page.content(),
+      /synthetic-late-credential|hooks\/edge\/updated-local/,
+    );
+    await page.keyboard.press('Escape');
+    await by('.nodeSelect').selectOption('local', { force: true });
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await page.goto(git);
+    await form
+      .locator('[data-rule-result]')
+      .filter({ hasText: 'Выпустить новый секрет' })
+      .waitFor();
+    assert.match(await form.locator('code').innerText(), /hooks\/local\/updated-local/);
+    await page.route(
+      saveUrl,
+      (r) => r.fulfill({ json: { id: 'another-local', secret: 'synthetic-current-credential' } }),
+      { times: 1 },
+    );
+    await form.locator('[name=rotate]').check();
+    await form.locator('[type=submit]').click();
+    await by('dialog .domainExample code').nth(1).waitFor();
+    assert.match(await by('dialog .domainExample').innerText(), /hooks\/local\/another-local/);
+    await page.keyboard.press('Escape');
+    await by('#modal:not([open]):empty').waitFor({ state: 'attached' });
+    assert.doesNotMatch(await page.content(), /synthetic-(late|current)-credential/);
+    assert.match(await form.locator('code').innerText(), /hooks\/local\/another-local/);
+    console.log(
+      'ok  late Git token stays hidden after a server switch and can be reissued on the original node',
+    );
+    api.check();
+    const remaining = [
+      {
+        id: 'batch:prod',
+        stage: 'Ресурсы сервиса',
+        available: true,
+        legacy: false,
+        expected: 'first',
+        delete_data: true,
+      },
+      {
+        id: 'old:test',
+        stage: 'Старая запись',
+        available: false,
+        legacy: true,
+        expected: 'second',
+        delete_data: false,
+      },
+    ];
+    const completion = [];
+    await page.route(origin + '/api/v1/panel/removal-pending', (r) =>
+      r.fulfill({ json: { items: remaining } }),
+    );
+    await page.route(origin + '/api/v1/panel/finish-removal', (r) => {
+      completion.push(r.request().postDataJSON());
+      remaining.shift();
+      return r.fulfill({ json: { ok: true, id: 'batch:prod' } });
+    });
+    await require('./navigate.cjs')(page, 'projects');
+    await by('#pending-removals').filter({ hasText: 'batch:prod' }).waitFor();
+    assert.equal(await by('#pending-removals [data-action=removal-review]').count(), 1);
+    await page.setViewportSize({ width: 360, height: 800 });
+    await click('removal-review');
+    await by('[data-form=finish-removal]').filter({ hasText: 'безвозвратно' }).waitFor();
+    await shot('review-pending-removal');
+    await by('[name=confirmation]').fill('other:prod');
+    await submit();
+    await by('dialog [role=alert]').filter({ hasText: 'точное имя' }).waitFor();
+    assert.equal(completion.length, 0);
+    await by('[name=confirmation]').fill('batch:prod');
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await by('#pending-removals').filter({ hasText: 'batch:prod' }).waitFor({ state: 'detached' });
+    assert.equal(completion.length, 1);
+    const [{ request_id, ...answer }] = completion;
+    assert.ok(request_id);
+    assert.deepEqual(answer, {
+      id: 'batch:prod',
+      confirmation: 'batch:prod',
+      delete_data: true,
+      expected: 'first',
+    });
+    assert.ok(await by('#pending-removals').filter({ hasText: 'old:test' }).isVisible());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    api.check();
+    console.log(
+      'ok  a detached instance requires fresh owner consent and old ambiguous receipts remain listed',
+    );
+    await hits();
+  } finally {
+    await page.close();
+  }
+};

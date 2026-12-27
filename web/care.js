@@ -77,8 +77,8 @@ function planView(p, review = false) {
       ><span>${stamp(p.start)} — ${stamp(p.end)}</span>
     </div>
     <small
-      >Свободное место · минимум ${p.spec.min_free_mib} МиБ. Серверы будут обработаны по
-      порядку.</small
+      >Свободно на корневом разделе сервера (/) · минимум ${p.spec.min_free_mib} МиБ. Серверы будут
+      обработаны по порядку.</small
     >
     ${p.message ? html`<p role="status" class="break ${p.state === 'paused' ? 'warn' : ''}">${p.message}</p>` : ''}
     ${p.blocked.map((s) => html`<p class="warn break" role="alert">${s}</p>`)}
@@ -87,7 +87,7 @@ function planView(p, review = false) {
         html`<section class="workflow-host">
           <h3 class="break">${i + 1}. ${host.name || title(host.node)}</h3>
           <small
-            >Свободно при проверке · ${bytes(host.free)}. Отчёт ·
+            >Свободно на / при проверке · ${bytes(host.free)}. Отчёт ·
             ${host.channels.map((k) => names[k]).join(', ') || 'только в панели'}</small
           >
           ${host.services.length ? html`<small class="break">Проверить после каждого шага · ${host.services.join(', ')}</small>` : ''}
@@ -200,7 +200,7 @@ export async function care(signal) {
       view: card(
         'Готовность к обслуживанию',
         html`<div class="col">
-          <b class="break">${title(current.id)} · свободно ${bytes(options.free)}</b>
+          <b class="break">${title(current.id)} · свободно на / ${bytes(options.free)}</b>
           <span
             >Служб · ${options.services.length} · Инстансов · ${options.instances.length} · Пакетов
             · ${options.packages.length}</span
@@ -311,7 +311,7 @@ function machine(options, i) {
   return html`<section class="workflow-host" data-plan-node="${node}">
     <div class="spread wrap">
       <h3 class="break">${i + 1}. ${title(node)}</h3>
-      <span>Свободно ${bytes(options.free)}</span>
+      <span>Свободно на / ${bytes(options.free)}</span>
     </div>
     ${options.reboot ? html`<small class="gold">Сервер уже ожидает перезагрузки. Её нужно согласовать отдельно.</small>` : ''}
     ${options.warnings.map((x) => html`<small>${x}</small>`)}
@@ -407,7 +407,7 @@ onForm('care-nodes', async (_, f) => {
             каждого сервера.</small
           >
           ${options.map(machine)}
-          ${field('minimum', 'Оставить свободными, МиБ', 512, { type: 'number', required: true, min: 1, max: 1000000000 })}
+          ${field('minimum', 'Оставить свободными на разделе / сервера, МиБ', 512, { type: 'number', required: true, min: 1, max: 1000000000 })}
           <div class="grid2">
             ${field('start', 'Начало по времени браузера', '', { type: 'datetime-local', hint: 'Оставьте пустым для запуска сразу после подтверждения.' })}
             ${select(

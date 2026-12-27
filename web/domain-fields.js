@@ -13,25 +13,37 @@ import { state } from './client.js';
 import { nameLimit, parseNames } from './catalog.js';
 // Both the deploy form and the route dialog keep the first name as the
 // canonical URL. Comma-separated input still works for pasted lists.
-function aliasField(value) {
+function aliasField(value, fixed) {
   return html`<div class="alias-row">
     ${field('alias', 'Дополнительный домен', value, { placeholder: 'www.example.org', maxLength: 253 })}
     <div class="actions">
-      ${button('primary-name', 'Сделать основным', { kind: 'small' })}
+      ${fixed ? '' : button('primary-name', 'Сделать основным', { kind: 'small' })}
       ${iconButton('drop-name', 'Убрать домен', 'close')}
     </div>
   </div>`;
 }
-export function domainEditor(name, names, redirect = false, external = false) {
+export function domainEditor(name, names, redirect = false, external = false, rules = {}) {
+  const fixed = name === 'host' && rules.fixed;
+  const single = !!rules.single;
   const agent = state.nodes.find((n) => n.id === state.node);
   const oldAgent = state.node !== 'local' && /^0\.1\.[0-4](?:$|[-+])/.test(agent?.version);
-  return html`<div class="domain-editor">
+  return html`<div
+    class="domain-editor"
+    data-fixed="${fixed ? 'yes' : ''}"
+    data-single="${single ? 'yes' : ''}"
+  >
     ${field(name, 'Основной домен', names[0] || '', {
       placeholder: name === 'host' ? 'example.org' : 'Без домена',
       required: name === 'host',
+      readonly: fixed,
+      hint: fixed
+        ? 'Основной домен можно изменить в настройках запуска.'
+        : single
+          ? 'Headscale использует один домен HTTPS.'
+          : '',
     })}
-    <div class="alias-fields">${names.slice(1).map(aliasField)}</div>
-    <div class="actions">
+    <div class="alias-fields">${names.slice(1).map((value) => aliasField(value, fixed))}</div>
+    <div class="actions" ${single ? 'hidden' : ''}>
       ${button('add-name', 'Добавить домен', { symbol: 'plus', disabled: names.length >= nameLimit })}
     </div>
     <div class="domain-redirect" ${names.length < 2 ? 'hidden' : ''}>
@@ -62,6 +74,8 @@ export function domainValues(f) {
     if (names.length !== 1) throw Error('Разделяйте домены запятыми или добавьте отдельное поле.');
     return names[0];
   });
+  if (root.dataset.single && domains.length > 1)
+    throw Error('Для Headscale укажите один домен HTTPS.');
   if (new Set(domains).size !== domains.length) throw Error('Один и тот же домен указан дважды.');
   if (domains.length > nameLimit) throw Error('К одному инстансу можно подключить до 128 доменов.');
   if (domains.length && !root.querySelector('input').value.trim())
@@ -73,11 +87,12 @@ export function domainValues(f) {
 }
 function syncNames(root) {
   const inputs = root.querySelectorAll('input[type=text]');
-  const multiple = inputs.length > 1 || namesIn(root).length > 1;
+  const multiple = !root.dataset.single && (inputs.length > 1 || namesIn(root).length > 1);
   root.querySelector('[data-action=add-name]').disabled = inputs.length >= nameLimit;
   root.querySelector('.domain-redirect').hidden = !multiple;
   if (!multiple && root.querySelector('.switch')) root.querySelector('.switch').checked = false;
-  inputs[0].required = inputs[0].name === 'host' || namesIn(root).length > 0;
+  inputs[0].required =
+    !!root.dataset.single || inputs[0].name === 'host' || namesIn(root).length > 0;
 }
 document.addEventListener('input', (e) => {
   const root = e.target.closest('.domain-editor');
@@ -89,7 +104,7 @@ document.addEventListener('input', (e) => {
 });
 function addAlias(root) {
   const row = document.createElement('div');
-  paint(row, aliasField(''));
+  paint(row, aliasField('', !!root.dataset.fixed));
   root.querySelector('.alias-fields').append(row.firstElementChild);
   syncNames(root);
   return root.querySelector('.alias-row:last-child input');
@@ -119,6 +134,7 @@ onChange('use-saved-name', (name, el) => {
   let input = primary;
   if (
     root &&
+    !root.dataset.single &&
     primary.value.trim() &&
     (form.existing || primary.value !== primary.dataset.suggestion)
   ) {

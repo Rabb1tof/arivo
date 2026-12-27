@@ -13,6 +13,13 @@ const TARGET: &str = "99.0.0";
 mod migration;
 #[path = "placement.rs"]
 mod placement;
+#[derive(Default)]
+struct DeploymentGate {
+    armed: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    calls: AtomicUsize,
+}
 struct Machine {
     _dir: tempfile::TempDir,
     node: Node,
@@ -20,6 +27,7 @@ struct Machine {
     status_reads: Arc<AtomicUsize>,
     release_status: Arc<std::sync::Mutex<Value>>,
     migrations: Arc<migration::Counter>,
+    gate: Arc<DeploymentGate>,
     socket: tokio::task::JoinHandle<()>,
 }
 impl Drop for Machine {
@@ -45,6 +53,8 @@ impl Machine {
         let status = release_status.clone();
         let migrations = Arc::new(migration::Counter::default());
         let transfers = migrations.clone();
+        let gate = Arc::new(DeploymentGate::default());
+        let deployment_gate = gate.clone();
         let socket = tokio::spawn(async move {
             let mut last = "idle";
             let mut attempt = None;
@@ -113,6 +123,11 @@ impl Machine {
                         ..
                     } => {
                         assert!(create.is_some());
+                        deployment_gate.calls.fetch_add(1, O::SeqCst);
+                        if deployment_gate.armed.swap(false, O::SeqCst) {
+                            deployment_gate.started.notify_one();
+                            deployment_gate.resume.notified().await;
+                        }
                         if config.method == crate::deploy::Method::Compose {
                             assert_eq!(preview, Some("a".repeat(64)));
                         }
@@ -199,6 +214,7 @@ impl Machine {
             status_reads,
             release_status,
             migrations,
+            gate,
             socket,
         })
     }
@@ -208,6 +224,7 @@ impl Machine {
 }
 struct Agent {
     machine: Machine,
+    config: Arc<AgentConfig>,
     join: tokio::task::JoinHandle<Result<()>>,
     id: String,
 }
@@ -228,7 +245,9 @@ async fn add(f: &Fleet, addr: SocketAddr, name: &str, fail: bool) -> Result<Agen
     let id = config.id.clone();
     let m = Machine::new(fail)?;
     let server = m.node.clone();
-    let join = tokio::spawn(async move { session(&server, &config).await });
+    let config = Arc::new(config);
+    let auth = config.clone();
+    let join = tokio::spawn(async move { session(&server, &auth).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         while f.link(&id).await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -237,6 +256,7 @@ async fn add(f: &Fleet, addr: SocketAddr, name: &str, fail: bool) -> Result<Agen
     .await?;
     Ok(Agent {
         machine: m,
+        config,
         join,
         id,
     })
@@ -322,12 +342,33 @@ async fn agent_failure_pauses_next_and_retry_skips_updated_hub() -> Result<()> {
     assert_eq!(status["plan"]["steps"][1]["state"], "reverted");
     assert_eq!(status["plan"]["steps"][2]["state"], "waiting");
     assert_eq!(c.counts(), [1, 1, 0]);
-    r.call("retry-release", json!({})).await?;
+    let plan = &status["plan"];
+    let retry = json!({"plan_id":plan["id"],"version":plan["version"],"generation":plan["generation"],
+        "track":plan["track"],"step":1,"server":plan["steps"][1]["id"]});
+    for (field, stale) in [
+        ("plan_id", json!(uuid::Uuid::new_v4())),
+        ("server", json!("local")),
+        ("track", json!("stable")),
+        ("step", json!(2)),
+        ("version", json!("0.0.1")),
+        ("generation", json!(19)),
+    ] {
+        let mut bad = retry.clone();
+        bad[field] = stale;
+        assert!(r.call("retry-release", bad).await.is_err());
+        assert_eq!(r.call("release", json!({})).await?["plan"], *plan);
+    }
+    r.call("retry-release", retry.clone()).await?;
     for _ in 0..4 {
         assert!(r.tick().await?)
     }
     assert_eq!(c.counts(), [1, 2, 1]);
-    r.call("retry-release", json!({})).await?;
+    assert!(r.call("retry-release", retry).await.is_err());
+    let next = r.call("release", json!({})).await?;
+    let current = &next["plan"];
+    assert_ne!(plan["generation"], current["generation"]);
+    r.call("retry-release", json!({"plan_id":current["id"],"version":current["version"],
+        "generation":current["generation"],"track":current["track"],"step":2,"server":current["steps"][2]["id"]})).await?;
     for _ in 0..2 {
         assert!(r.tick().await?)
     }
@@ -373,6 +414,8 @@ async fn monitoring_and_update_grants_are_separate() {
     assert!(Fleet::at_least("0.11.0-rc.1", (0, 11, 0)));
     assert!(!Fleet::at_least("0.11.0", (0, 11, 1)));
     assert!(Fleet::at_least("0.11.1-rc.1", (0, 11, 1)));
+    assert!(!Fleet::at_least("0.16.0-rc.1", (0, 17, 0)));
+    assert!(Fleet::at_least("0.17.0-rc.1", (0, 17, 0)));
     for data in [
         json!({"action":"save","verify_account":true}),
         json!({"action":"save","defer_host":true}),
@@ -409,6 +452,8 @@ async fn monitoring_and_update_grants_are_separate() {
     }
     for op in [
         "save-rule",
+        "client-list",
+        "client-issue",
         "package-requirements",
         "dependency-plan",
         "deploy",

@@ -82,6 +82,9 @@ impl Op {
                 | "personal-save"
                 | "personal-delete"
                 | "template-apply"
+                | "client-user"
+                | "client-issue"
+                | "client-revoke"
                 | "dependency-apply"
                 | "backup-save"
                 | "package-refresh"
@@ -121,6 +124,8 @@ impl Op {
                 | "revoke"
                 | "disable-fleet"
                 | "migration-start"
+                | "placement-start"
+                | "bind-domains"
                 | "placement-stop"
                 | "dependency-branch"
         ) || (self.name.starts_with("access") && self.right != "read")
@@ -140,6 +145,11 @@ impl Op {
                     | "dependency-plan"
                     | "dependency-apply"
                     | "template-plan"
+                    | "client-list"
+                    | "client-plan"
+                    | "client-user"
+                    | "client-issue"
+                    | "client-revoke"
                     | "template-apply"
                     | "backup-status"
                     | "backup-create"
@@ -359,6 +369,41 @@ pub static OPS: &[Op] = &[
         "infrastructure",
         "change",
         "Добавить или убрать ручную связь компонентов",
+    ),
+    Op::new(
+        "node",
+        "client-list",
+        "clients",
+        "read",
+        "Клиенты сервиса и приглашения без секретов",
+    ),
+    Op::new(
+        "node",
+        "client-plan",
+        "clients",
+        "read",
+        "Проверить действие с клиентом установленного сервиса",
+    ),
+    Op::new(
+        "node",
+        "client-user",
+        "clients",
+        "change",
+        "Создать пользователя Headscale",
+    ),
+    Op::new(
+        "node",
+        "client-issue",
+        "clients",
+        "change",
+        "Запросить выдачу ключа или приглашения владельцу",
+    ),
+    Op::new(
+        "node",
+        "client-revoke",
+        "clients",
+        "delete",
+        "Отозвать ключ, приглашение или отключить узел",
     ),
     Op::new(
         "node",
@@ -1620,6 +1665,14 @@ impl Policy {
         ensure!(self.rules.len() <= 128, "Слишком много исключений");
         for (i, r) in self.rules.iter().enumerate() {
             ensure!(
+                r.mode != Mode::Ask
+                    || !matches!(
+                        r.operation.as_str(),
+                        "node.client-list" | "node.client-plan"
+                    ),
+                "Для чтения списка и плана клиентов выберите «Разрешить» или «Запретить». Выдачу и отзыв подтверждает владелец"
+            );
+            ensure!(
                 self.operations.contains(&r.operation)
                     && self.targets.iter().any(|t| t.node == r.node),
                 "Правило за пределами выбранного доступа"
@@ -1658,6 +1711,15 @@ impl Policy {
         {
             return Mode::Deny;
         }
+        if op.zone == "clients"
+            && op.right != "read"
+            && !["client-list", "client-plan"].into_iter().all(|name| {
+                lookup("node", name)
+                    .is_some_and(|read| self.mode_for(read, node, resource) == Mode::Allow)
+            })
+        {
+            return Mode::Deny;
+        }
         if matches!(op.name, "linux-account-apply" | "linux-account-delete")
             && !lookup("node", "linux-account-plan")
                 .is_some_and(|read| self.mode_for(read, node, "") == Mode::Allow)
@@ -1680,7 +1742,10 @@ impl Policy {
             } else {
                 self.mode
             });
-        if mode == Mode::Allow && op.needs_human() {
+        if mode == Mode::Ask && matches!(op.name, "client-list" | "client-plan") {
+            // Legacy approval-only reads never conferred direct access.
+            Mode::Deny
+        } else if mode == Mode::Allow && op.needs_human() {
             Mode::Ask
         } else {
             mode
@@ -1760,6 +1825,7 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
     Ok(match op.name {
         "personal-preview" | "personal-save" | "diagnose" => crate::util::text(data, "id")?.into(),
         "timeline" => field(data, "target").into(),
+        "backup-status" => field(data, "id").into(),
         "deploy" if data.get("update_id").is_some() => crate::util::text(data, "update_id")?.into(),
         "deploy" | "preview" => {
             let cfg = &data["config"];
@@ -1773,6 +1839,11 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
         "dependencies"
         | "dependency-attach"
         | "dependency-requests"
+        | "client-list"
+        | "client-plan"
+        | "client-user"
+        | "client-issue"
+        | "client-revoke"
         | "dependency-plan"
         | "dependency-apply"
         | "dependency-branch-plan"
@@ -1795,6 +1866,31 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_read_rules_deny_legacy_ask_and_reject_new_ask() -> Result<()> {
+        let nodes = serde_json::json!([{"id":"local"}]);
+        let mut grant: Policy = serde_json::from_value(serde_json::json!({
+            "targets":[{"node":"local"}],"rights":["read"],"zones":["clients"],"mode":"allow"
+        }))?;
+        grant.prepare(&nodes)?;
+        for name in ["client-list", "client-plan"] {
+            let op = lookup("node", name).unwrap();
+            grant.rules = vec![Rule {
+                node: "local".into(),
+                operation: op.id(),
+                mode: Mode::Ask,
+                ..Default::default()
+            }];
+            assert_eq!(grant.mode_for(op, "local", ""), Mode::Deny);
+            assert!(grant.prepare(&nodes).is_err());
+            for mode in [Mode::Allow, Mode::Deny] {
+                grant.rules[0].mode = mode;
+                grant.prepare(&nodes)?;
+                assert_eq!(grant.mode_for(op, "local", ""), mode);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn registry_is_unique_and_all_operations_opt_in() {
         let mut ids = std::collections::BTreeSet::new();

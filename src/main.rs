@@ -11,6 +11,7 @@ mod catalog;
 mod cert;
 mod chart;
 mod cleanup;
+mod client_access;
 mod code_profiles;
 mod compose;
 mod connections;
@@ -30,6 +31,7 @@ mod install;
 mod keys;
 mod lan;
 mod linux_accounts;
+mod local_policy;
 mod logs;
 mod metrics;
 mod netchange;
@@ -101,6 +103,11 @@ struct Cli {
 enum Command {
     /// Install a verified binary and its systemd units
     Install {
+        #[command(flatten)]
+        permissions: local_policy::Choice,
+        /// Install missing Docker Engine, Compose, Buildx, Git, SSH client, restic and smartmontools.
+        #[arg(long)]
+        with_tools: bool,
         /// HTTP gateway for this server, installed only on demand.
         #[arg(long, value_enum)]
         proxy: Option<gateway::Engine>,
@@ -127,6 +134,14 @@ enum Command {
         #[arg(long, conflicts_with_all=["docker","agent"])]
         native: bool,
     },
+    /// Inspect or change the allowed actions locally as root.
+    Settings {
+        /// Display the current permissions without prompting.
+        #[arg(long)]
+        show: bool,
+        #[command(flatten)]
+        choice: local_policy::Choice,
+    },
     /// Enable private HTTPS for a local panel and show its addresses.
     Lan {
         /// Include this private IPv4 address of a forwarding host in the certificate.
@@ -138,6 +153,19 @@ enum Command {
         /// Only print current addresses and the local certificate fingerprint.
         #[arg(long)]
         status: bool,
+    },
+    /// Inspect interrupted removals on this machine, or finish a reviewed removal.
+    Removals {
+        /// Full instance ID from the local list.
+        #[arg(long, requires = "expected")]
+        finish: Option<String>,
+        /// The exact review ID returned by arivo removals.
+        #[arg(long, requires = "finish")]
+        expected: Option<String>,
+        #[arg(long, requires = "finish", conflicts_with = "delete_data")]
+        keep_data: bool,
+        #[arg(long, requires = "finish")]
+        delete_data: bool,
     },
     /// Remove Arivo and local Arivo deployments. Requires confirmation.
     Uninstall {
@@ -170,7 +198,7 @@ enum Command {
         #[arg(long, hide = true)]
         request_id: Option<uuid::Uuid>,
     },
-    /// Restore the previous binary and its matching state
+    /// Restore a compatible previous binary while keeping current data
     Rollback,
     /// Register the local agent using a one-time invitation on stdin
     Join {
@@ -270,6 +298,35 @@ fn main() -> Result<()> {
 async fn start(args: Cli) -> Result<()> {
     match args.command {
         Command::PasswordWorker => unreachable!(),
+        Command::Settings { choice, show } => local_policy::settings(choice, show)?,
+        Command::Removals {
+            finish,
+            expected,
+            keep_data,
+            delete_data,
+        } => {
+            ensure!(
+                install::root() && args.home == Path::new("/var/lib/arivo"),
+                "Проверка доступна администратору сервера с системной установкой"
+            );
+            let root = Path::new(gateway::ROOT);
+            let result = if let (Some(id), Some(expected)) = (finish, expected) {
+                ensure!(
+                    keep_data != delete_data,
+                    "Подтвердите --keep-data или --delete-data"
+                );
+                local_policy::authorize(&broker::Task::FinishRemoval {
+                    id: id.clone(),
+                    expected: expected.clone(),
+                    delete_data,
+                })?;
+                uninstall::recovery::finish(root, &id, &expected, delete_data).await?
+            } else {
+                local_policy::authorize(&broker::Task::PendingRemovals)?;
+                uninstall::recovery::list(root)?
+            };
+            util::print_line(serde_json::to_string_pretty(&result)?)?;
+        }
         Command::Uninstall {
             keep_apps,
             dry_run,
@@ -317,6 +374,8 @@ async fn start(args: Cli) -> Result<()> {
             sampler.await?;
         }
         Command::Install {
+            permissions,
+            with_tools,
             proxy,
             http_ip,
             port,
@@ -336,6 +395,8 @@ async fn start(args: Cli) -> Result<()> {
                 None
             };
             install::install(install::Options {
+                permissions,
+                with_tools,
                 port,
                 local,
                 public_ip,

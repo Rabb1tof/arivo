@@ -198,14 +198,25 @@ def run():
     print("ok  managed_docker_update_uses_reviewed_tag_and_keeps_rollback")
 
     source = prefix + ".yaml"
-    place(source, json.dumps({"services": {
+    document = {"services": {
         "web": {"image": image, "pull_policy": "never", "stop_grace_period": "1s"}
-    }}))
+    }}
+    place(source, json.dumps(document))
     bundle = mutate(p, "deploy", config=dict(project=project, instance="compose", method="compose",
                                             source=source, service="web"))
     candidate = build(image, "3")
     check = mutate(p, "project-version", id=bundle["id"])
     assert check["available"] and check["items"][0]["latest"] == candidate
+    previous = info(bundle["runtime"]["primary"].split(":", 1)[1])["Id"]
+    drift = {"services": {"web": document["services"]["web"] | {"volumes": ["fresh:/data"]}},
+             "volumes": {"fresh": {}}}
+    place(source, json.dumps(drift))
+    blocked = mutate(p, "project-version", id=bundle["id"])
+    assert blocked["kind"] == "settings" and not blocked["available"] and "check" not in blocked
+    assert "fresh:/data" in json.dumps(blocked["deployment_review"])
+    mutate(p, "deploy", update_id=bundle["id"], check=check["check"], expected=400)
+    assert info(bundle["runtime"]["primary"].split(":", 1)[1])["Id"] == previous
+    place(source, json.dumps(document))
     changed = mutate(p, "deploy", update_id=bundle["id"], check=check["check"])
     assert changed["runtime"]["previous"] == bundle["runtime"]["release"]
     assert info(changed["runtime"]["primary"].split(":", 1)[1])["Image"] == candidate

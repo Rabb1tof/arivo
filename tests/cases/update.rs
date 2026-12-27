@@ -4,6 +4,40 @@ use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
 
 #[test]
+fn rollback_rejects_unproven_versions_and_keeps_current_policies_and_agent() -> Result<()> {
+    use rusqlite::Connection;
+    let old = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    fs::write(old.path().join("arivo"), b"version A")?;
+    fs::write(old.path().join("agent.json"), b"old")?;
+    fs::write(old.path().join("arivo.sqlite"), b"stale snapshot")?;
+    fs::write(live.path().join("agent.json"), b"rotated")?;
+    let dest = live.path().join("arivo");
+    fs::write(&dest, b"version B")?;
+    let db = live.path().join("arivo.sqlite");
+    Connection::open(&db)?.execute_batch("CREATE TABLE state(k TEXT, v TEXT);INSERT INTO state VALUES ('key','revoked'),('group','viewer'),('window','cancelled')")?;
+    assert!(rollback_binary(old.path(), &dest).is_err());
+    assert_eq!(fs::read(&dest)?, b"version B");
+    mark_compatible(old.path())?;
+    rollback_binary(old.path(), &dest)?;
+    assert_eq!(fs::read(&dest)?, b"version A");
+    assert_eq!(fs::read(live.path().join("agent.json"))?, b"rotated");
+    let db = Connection::open(db)?;
+    for (name, expected) in [
+        ("key", "revoked"),
+        ("group", "viewer"),
+        ("window", "cancelled"),
+    ] {
+        let value: String = db.query_row("SELECT v FROM state WHERE k=?", [name], |r| r.get(0))?;
+        assert_eq!(value, expected);
+    }
+    fs::write(old.path().join("arivo"), b"substitution")?;
+    assert!(rollback_binary(old.path(), &dest).is_err());
+    assert_eq!(fs::read(&dest)?, b"version A");
+    Ok(())
+}
+
+#[test]
 fn terminal_status_keeps_the_attempt_and_does_not_hide_the_next_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -87,7 +121,18 @@ async fn emergency_restore_preserves_a_copy_before_stop_and_never_writes_on_time
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let db = root.join("arivo.sqlite");
-    let recovery = root.join("recovery/arivo.sqlite");
+    let recovery = root.join("update-recovery/arivo.sqlite");
+    let backups = root.join("recovery");
+    fs::create_dir_all(backups.join("arivo-check-0123456789abcdef0123456789abcdef"))?;
+    let markers = [
+        "destination.json",
+        "old-snapshots.json",
+        "arivo-check-0123456789abcdef0123456789abcdef/trial.json",
+        "arivo.sqlite",
+    ];
+    for file in markers {
+        fs::write(backups.join(file), file)?;
+    }
     for confirm in [false, true] {
         let mut held = fs::File::create(&db)?;
         held.write_all(b"live")?;
@@ -113,6 +158,9 @@ async fn emergency_restore_preserves_a_copy_before_stop_and_never_writes_on_time
             },
         )
         .await;
+        for file in markers {
+            assert_eq!(fs::read_to_string(backups.join(file))?, file);
+        }
         if confirm {
             result?;
             assert_eq!(fs::read(&db)?, b"before");
@@ -438,5 +486,78 @@ async fn prerelease_index_cannot_substitute_a_signed_build_or_url() -> Result<()
     );
     assert!(crate::fleet::Fleet::at_least("0.11.0-rc.1", (0, 11, 0)));
     assert!(!crate::fleet::Fleet::at_least("0.10.0-rc.1", (0, 11, 0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invite_pins_published_release_for_both_architectures_or_shows_no_installer() {
+    let v = "0.17.0-rc.1";
+    let mut assets = vec![json!({"name":"install.sh","state":"uploaded"})];
+    for arch in ["x86_64", "aarch64"] {
+        for ext in ["json", "sig", "gz"] {
+            assets.push(json!({"name":format!("arivo-linux-{arch}.{ext}"),"state":"uploaded"}));
+        }
+    }
+    let mut release =
+        json!({"tag_name":format!("v{v}"),"draft":false,"prerelease":true,"assets":assets});
+    assert!(published_installer(&release, v));
+    assert!(!published_installer(&release, "0.3.3"));
+    release["draft"] = json!(true);
+    assert!(!published_installer(&release, v));
+    release["draft"] = json!(false);
+    release["assets"][2]["state"] = json!("new");
+    assert!(!published_installer(&release, v));
+    let custom = installer_info(&json!({"configured":true,"official":false})).await;
+    assert_eq!(custom["published"], false);
+    assert_eq!(custom["source"], "custom");
+    assert_eq!(installer_info(&json!({})).await["source"], "unknown");
+}
+
+#[test]
+fn older_binary_cannot_rollback_a_mixed_index_with_adguard_dns() -> Result<()> {
+    use crate::{
+        deploy::{Config, Deployment, Runtime},
+        runtime,
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut config: Config = serde_json::from_value(json!({
+        "method":"compose","service":"app","project":"dns","instance":"prod",
+        "source":"templates/adguard-home/compose.yaml","template":"adguard-home","bind":13000,"port":3000,
+        "dns":{"interface":"wg0","address":"10.70.0.1","clients":["10.70.0.2","192.168.1.0/24"],"confirm":true},
+        "env":{"ADMIN_PASSWORD":"temporary-fixture-password"}
+    }))?;
+    config.validate()?;
+    let yaml = crate::templates::source("adguard-home")?;
+    crate::templates::check_inputs(&config, yaml)?;
+    config.template_hash = digest(yaml);
+    let simple: Config = serde_json::from_value(
+        json!({"project":"ordinary","instance":"prod","source":"app","method":"docker"}),
+    )?;
+    for (i, cfg) in [simple, config].into_iter().enumerate() {
+        let dir = runtime::state_dir(root, &cfg.id());
+        let release = format!("{i:032x}");
+        fs::create_dir_all(dir.join(&release))?;
+        runtime::save(
+            root,
+            &Deployment {
+                config: cfg,
+                runtime: Runtime {
+                    release,
+                    ..Default::default()
+                },
+            },
+        )?;
+    }
+    let previous = root.join("previous");
+    fs::create_dir(&previous)?;
+    fs::write(previous.join("arivo"), b"pre-DNS version")?;
+    let live = root.join("arivo");
+    fs::write(&live, b"current")?;
+    let index = runtime::deployment_index(root)?;
+    assert_eq!(index.len(), 2);
+    assert!(rollback_binary(&previous, &live).is_err());
+    assert_eq!(fs::read(&live)?, b"current");
+    assert_eq!(runtime::deployment_index(root)?, index);
     Ok(())
 }

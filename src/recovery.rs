@@ -5,6 +5,8 @@ use super::*;
 use data::docker;
 use tokio::process::Command;
 
+#[path = "recovery_cleanup.rs"]
+mod cleanup;
 #[path = "recovery_network.rs"]
 mod network;
 
@@ -196,7 +198,8 @@ pub(super) fn quarantine(
     Ok(())
 }
 
-async fn load_volume(dir: &Path, key: &str, name: &str, volumes: &mut Vec<String>) -> Result<()> {
+async fn load_volume(dir: &Path, trial: &mut Trial, work: &Path, name: &str) -> Result<()> {
+    let key = &trial.key;
     ident(name)?;
     let path = dir.join("volumes").join(name);
     ensure!(
@@ -213,15 +216,23 @@ async fn load_volume(dir: &Path, key: &str, name: &str, volumes: &mut Vec<String
         &format!("com.docker.compose.project={key}"),
         "--label",
         &format!("com.docker.compose.volume={name}"),
+        "--label",
+        &format!("io.arivo.trial={}", trial.marker),
         &volume,
     ])
     .await?;
-    let (_, target) = crate::uninstall::volume_stamp(key, &volume).await?;
+    let record = crate::versions::inspect("volume", &volume).await?;
+    let (stamp, target) = crate::uninstall::volume_identity(&record, key, &volume)?;
     ensure!(
-        fs::read_dir(&target)?.next().is_none(),
+        record["Labels"]["io.arivo.trial"] == trial.marker
+            && target.canonicalize()? == target
+            && fs::read_dir(&target)?.next().is_none(),
         "Тестовый том занят"
     );
-    volumes.push(volume);
+    crate::uninstall::check_tree(&target)?;
+    data::assert_stopped(&volume).await?;
+    trial.stamps.insert(volume, stamp);
+    trial.save(work)?;
     output(
         program("/usr/bin/cp")
             .args(["--archive", "--one-file-system", "--"])
@@ -271,17 +282,24 @@ async fn launch(
         !keep || trials(base)?.len() < 5,
         "Сначала удалите один из предыдущих тестовых инстансов"
     );
+    let mut trial = Trial::new(row, &images);
+    let key = trial.key.clone();
+    cleanup::ensure_empty(&key, docker).await?;
     let temp = tempfile::Builder::new()
         .prefix("rehearsal-")
-        .tempdir_in(dir.parent().context("Нет временной папки")?)?;
-    let work = temp.path();
+        .tempdir_in(base)?;
     if let Some(kind) = &special {
-        kind.mounts(work, &mut model)?;
+        kind.mounts(temp.path(), &mut model)?;
     }
-    let key = format!("arivo-check-{}", uuid::Uuid::new_v4().simple());
-    let mut tags = Vec::new();
-    let mut volumes = Vec::new();
-    let mut launched = false;
+    // A crash from here on must leave a durable cleanup handle. Do not rely
+    // on a TempDir destructor for the only copy of the receipt.
+    trial.save(temp.path())?;
+    let path = base.join(&key);
+    ensure!(!path.try_exists()?, "Имя временного проекта уже занято");
+    fs::rename(temp.path(), &path)?;
+    fs::File::open(base)?.sync_all()?;
+    let work = path.as_path();
+    model["networks"]["default"]["labels"] = json!({"io.arivo.trial":trial.marker});
     let main_port = if matches!(special, Some(network::Check::Outline { .. })) {
         9091
     } else {
@@ -289,22 +307,21 @@ async fn launch(
     };
     let result:Result<Value>=async{
         for name in &row.volumes{
-            load_volume(dir,&key,name,&mut volumes).await?;
+            load_volume(dir,&mut trial,work,name).await?;
             model["volumes"][name]=json!({"external":true,"name":format!("{key}_{name}")});
         }
         let mut engines=BTreeMap::new();
         for (index,(name,image)) in images.iter().enumerate(){
             let service=&mut model["services"][name];
             engines.insert(name.clone(),data::database(field(service,"image")));
-            let tag=format!("{key}:service{index}");
-            docker(&["image","tag",image,&tag]).await.context("Не найден закреплённый образ. Сначала верните его на сервер")?;
-            service["image"]=json!(&tag);
-            tags.push(tag);
+            let tag=&trial.tags[index];
+            docker(&["image","tag",image,tag]).await.context("Не найден закреплённый образ. Сначала верните его на сервер")?;
+            service["image"]=json!(tag);
+            service["labels"]=json!({"io.arivo.trial":trial.marker});
         }
         write_atomic(&work.join("compose.json"),serde_json::to_vec(&model)?,0o600)?;
         let env=if special.is_some(){String::new()}else{item.config.env_text()};
         write_atomic(&work.join("env"),env,0o600)?;
-        launched=true;
         output(compose(work,&key).args(["up","--detach","--no-build","--pull","never","--wait","--wait-timeout","120"]),165,256*1024).await.context("Временная копия не прошла проверку запуска Compose")?;
         for (service,db) in &engines{
             let port=if *service==item.config.service{main_port}else{0};
@@ -315,32 +332,15 @@ async fn launch(
             "volumes":row.volumes.len(),"port":main_port,"exports":row.exports.len()}))
     }.await;
     if result.is_ok() && keep {
-        let marker = Trial {
-            key: key.clone(),
-            id: row.id.clone(),
-            created: now(),
-            snapshot: row.snapshot.clone(),
-            volumes: volumes.clone(),
-            tags: tags.clone(),
-        };
-        let persist = (|| -> Result<()> {
-            write_atomic(
-                &work.join("trial.json"),
-                serde_json::to_vec(&marker)?,
-                0o600,
-            )?;
-            fs::rename(work, base.join(&key))?;
-            Ok(())
-        })();
-        if persist.is_ok() {
-            let mut proof = result?;
-            proof["trial"] = marker.public();
-            return Ok(proof);
-        }
-        cleanup(work, &key, launched, &volumes, &tags).await?;
-        persist?;
+        trial.cleanup_pending = false;
+        trial
+            .save(work)
+            .context("Проверьте тестовый инстанс в разделе резервных копий")?;
+        let mut proof = result?;
+        proof["trial"] = trial.public();
+        return Ok(proof);
     }
-    cleanup(work, &key, launched, &volumes, &tags).await?;
+    cleanup::cleanup(work, &mut trial, docker).await.with_context(|| format!("Временный проект {key} требует очистки. Откройте раздел «Резервные копии» и повторите удаление"))?;
     result
 }
 
@@ -352,10 +352,45 @@ struct Trial {
     created: i64,
     volumes: Vec<String>,
     tags: Vec<String>,
+    #[serde(default)]
+    pins: BTreeMap<String, String>,
+    #[serde(default)]
+    stamps: BTreeMap<String, String>,
+    #[serde(default)]
+    marker: String,
+    #[serde(default)]
+    cleanup_pending: bool,
 }
 impl Trial {
+    fn new(row: &Snapshot, images: &BTreeMap<String, String>) -> Self {
+        let key = format!("arivo-check-{}", uuid::Uuid::new_v4().simple());
+        let tags: Vec<_> = (0..images.len())
+            .map(|n| format!("{key}:service{n}"))
+            .collect();
+        Self {
+            volumes: row
+                .volumes
+                .iter()
+                .map(|name| format!("{key}_{name}"))
+                .collect(),
+            pins: tags.iter().cloned().zip(images.values().cloned()).collect(),
+            stamps: BTreeMap::new(),
+            id: row.id.clone(),
+            created: now(),
+            snapshot: row.snapshot.clone(),
+            key,
+            tags,
+            marker: uuid::Uuid::new_v4().simple().to_string(),
+            cleanup_pending: true,
+        }
+    }
+
+    fn save(&self, work: &Path) -> Result<()> {
+        write_atomic(&work.join("trial.json"), serde_json::to_vec(self)?, 0o600)
+    }
+
     fn public(&self) -> Value {
-        json!({"key":self.key,"id":self.id,"snapshot":self.snapshot,"created":self.created})
+        json!({"key":self.key,"id":self.id,"snapshot":self.snapshot,"created":self.created,"cleanup_pending":self.cleanup_pending})
     }
     fn load(base: &Path, key: &str) -> Result<Self> {
         ensure!(
@@ -363,17 +398,32 @@ impl Trial {
                 .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit())),
             "Неизвестный тестовый инстанс"
         );
-        let value: Self = serde_json::from_slice(&regular(&base.join(key), "trial.json", 65536)?)?;
+        let value: Self =
+            serde_json::from_slice(&regular(&base.join(key), "trial.json", 256 * 1024)?)?;
+        valid_id(&value.id)?;
         ensure!(
             value.key == key
-                && value
-                    .volumes
-                    .iter()
-                    .all(|v| v.starts_with(&format!("{key}_")))
+                && valid_hash(&value.snapshot)
+                && value.volumes.iter().all(|v| v
+                    .strip_prefix(&format!("{key}_"))
+                    .is_some_and(|suffix| ident(suffix).is_ok()))
                 && value
                     .tags
                     .iter()
-                    .all(|t| t.starts_with(&format!("{key}:service"))),
+                    .enumerate()
+                    .all(|(i, t)| *t == format!("{key}:service{i}"))
+                && value
+                    .pins
+                    .iter()
+                    .all(|(tag, pin)| value.tags.contains(tag) && crate::versions::image_id(pin))
+                && value
+                    .stamps
+                    .iter()
+                    .all(|(name, stamp)| value.volumes.contains(name) && valid_hash(stamp))
+                && (value.marker.is_empty()
+                    || (value.marker.len() == 32
+                        && value.marker.bytes().all(|b| b.is_ascii_hexdigit())
+                        && value.pins.len() == value.tags.len())),
             "Некорректный тестовый проект"
         );
         Ok(value)
@@ -392,40 +442,9 @@ pub(super) fn trials(base: &Path) -> Result<Vec<Value>> {
     Ok(list)
 }
 pub(super) async fn discard(base: &Path, id: &str, key: &str) -> Result<Value> {
-    let trial = Trial::load(base, key)?;
+    let mut trial = Trial::load(base, key)?;
     ensure!(trial.id == id, "Проверьте выбранный инстанс");
     let work = base.join(key);
-    cleanup(&work, key, true, &trial.volumes, &trial.tags).await?;
-    crate::uninstall::purge_tree(&work)?;
+    cleanup::cleanup(&work, &mut trial, docker).await?;
     Ok(json!({"discarded":true}))
-}
-
-async fn cleanup(
-    work: &Path,
-    key: &str,
-    launched: bool,
-    volumes: &[String],
-    tags: &[String],
-) -> Result<()> {
-    let mut cleaned = true;
-    if launched {
-        cleaned &= output(
-            compose(work, key).args(["down", "--volumes", "--timeout", "15"]),
-            120,
-            256 * 1024,
-        )
-        .await
-        .is_ok();
-    }
-    for volume in volumes {
-        cleaned &= docker(&["volume", "rm", volume]).await.is_ok();
-    }
-    for tag in tags {
-        cleaned &= docker(&["image", "rm", tag]).await.is_ok();
-    }
-    ensure!(
-        cleaned,
-        "Проверьте очистку временного проекта {key}. Рабочий инстанс не менялся"
-    );
-    Ok(())
 }

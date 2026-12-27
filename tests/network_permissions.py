@@ -32,7 +32,8 @@ def check_access(case, agent, join):
             elif op == "preview":
                 cfg = packet["config"]
                 plans.append(cfg)
-                result = {"data":dict(hash="test", service="app", bind=cfg["bind"], changes=[], missing=[])}
+                result = {"data":dict(hash="test", service="app", bind=cfg["bind"], changes=[], missing=[],
+                                      deployment_review={"Сервисы":"app","Адреса":", ".join(cfg["domains"]) or "local"})}
             elif op == "deploy":
                 cfg = packet["config"]
                 result = {"data":dict(config=cfg, runtime=dict(release="a"*32, revision="", targets=[],
@@ -106,8 +107,12 @@ def check_access(case, agent, join):
         assert mcp(both, "preview", dict(config=dns_cfg))["hash"] == "test"
         assert api(vpn, "preview", dict(config=vpn_cfg))["hash"] == "test"
         api(denied, "preview", dict(config=vpn_cfg), 403)
-        answer = mcp(vpn, "deploy", operation(config=vpn_cfg, preview="test"))
-        assert answer["state"] == "done"
+        launch = operation(config=vpn_cfg, preview="test")
+        answer = mcp(vpn, "deploy", launch)
+        assert answer["state"] == "pending" and answer["summary"]["Настройки · Сервисы"]=="app"
+        assert answer["summary"]["Настройки · Адреса"]==vpn_cfg["domains"][0]
+        owner.send("panel/decision", dict(id=answer["operation_id"], approve=True))
+        assert mcp(vpn, "deploy", launch)["state"]=="done"
         check = {"id":"mesh:prod", "release":"a"*32}
         assert mcp(vpn, "verify-instance", check) and api(vpn, "verify-instance", check)
         api(denied, "verify-instance", check, 403)

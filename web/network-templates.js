@@ -1,5 +1,6 @@
 import { html, field, select, toggle, button, on, onChange, paint, facts } from './components.js';
 import { state, mutate } from './client.js';
+import { clientButton } from './client-access.js';
 
 const label = (row) =>
   [row.tcp_busy ? 'TCP' : '', row.udp_busy ? 'UDP' : ''].filter(Boolean).join(' и ');
@@ -146,9 +147,11 @@ export function headscale(p, canEdit) {
     <details>
       <summary>Подключить первое устройство</summary>
       <p>
-        Создайте пользователя и одноразовое приглашение для его устройства. Сохраните ключ на
-        устройстве в файле с доступом только для владельца.
+        Откройте «Клиенты». Создайте пользователя или выберите существующего и нажмите «Выдать
+        приглашение». За 10 минут можно подключить одно устройство. Сохраните ключ на нём в файле с
+        доступом только для владельца.
       </p>
+      ${canEdit && p.runtime.running ? clientButton(p, 'Открыть список клиентов') : ''}
       ${
         canEdit && /^arivo-[0-9a-f]{16}[-_]app[-_]1$/.test(primary)
           ? html`<details>

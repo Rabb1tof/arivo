@@ -32,6 +32,7 @@ import { state, panel, refresh, go } from './client.js';
 
 import { totals, nodeName } from './targets.js';
 import { profiles, hasWorkflows } from './profiles.js';
+import { serverAccess } from './server-access.js';
 
 function infrastructure(list) {
   const t = totals(list);
@@ -68,8 +69,8 @@ function nodeCard(n) {
         <div class="grow">
           <h2 class="break">${nodeName(n)}</h2>
           <small
-            >${n.local ? 'Панель' : n.control ? 'Управление' : 'Только наблюдение'} ·
-            ${n.version || '—'}</small
+            >${n.local ? 'Панель' : n.control && s?.privileges?.enabled?.length !== 0 ? 'Управление' : 'Только наблюдение'}
+            · ${n.version || '—'}</small
           >
         </div>
       </div>
@@ -81,12 +82,13 @@ function nodeCard(n) {
             ${facts([
               ['Процессор', s.cpu == null ? '—' : number(s.cpu) + '% · ' + s.host.cores + ' vCPU'],
               ['ОЗУ', bytes(s.ram) + ' из ' + bytes(s.host.total)],
-              ['Диск', bytes(s.free) + ' свободно'],
+              ['Диск', s.host?.capacity ? bytes(s.free) + ' свободно' : 'Нет данных'],
               ['Обновлено', stamp(s.ts)],
             ])}
           </div>`
         : empty('Нет актуальных данных агента.')
     }
+    ${serverAccess(n)}
     <div class="actions">
       ${button('switch-node', active ? 'Открыть обзор' : 'Выбрать сервер', { id: n.id, symbol: 'overview', kind: active ? 'primary' : '', disabled: !n.online })}
       ${n.control ? button('node-components', 'Компоненты', { id: n.id }) : ''}
@@ -109,7 +111,11 @@ export async function nodes(signal) {
         if (signal.aborted) return;
         state.nodes = next;
         const grid = $('#fleet-content');
-        if (grid && !grid.contains(document.activeElement)) {
+        if (
+          grid &&
+          !grid.contains(document.activeElement) &&
+          !grid.querySelector('.server-rights[open]')
+        ) {
           paint(grid, infrastructure(next));
           $('#fleet-count').textContent =
             'В сети · ' + next.filter((n) => n.online).length + ' из ' + next.length;
@@ -172,16 +178,41 @@ onForm('invite', async (data) => {
   };
   const result = await panel('invite', request);
   const flags = (request.control ? ' --control' : '') + (request.updates ? ' --updates' : '');
+  const info = result.installer || {};
+  const version = info.version || state.nodes.find((n) => n.local)?.version || '';
+  const published =
+    info.published &&
+    info.source === 'official' &&
+    /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version);
+  const install = published
+    ? 'curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v' +
+      version +
+      '/install.sh | sh -s -- agent\n'
+    : '';
   dialog(
     'Одноразовое приглашение',
     html`<div class="col">
       <div class="row">
         <strong>Команды для дополнительного сервера</strong>
-        ${help('Если агент уже установлен, начните со второй команды. Вставьте приглашение по запросу и сверьте отпечаток. При повторном подключении после отзыва добавьте к команде join флаг --replace.', 'Подключение агента')}
+        ${help('Если агент этой версии уже установлен, выполните только команду join. Вставьте приглашение по запросу и сверьте отпечаток. После отзыва для повторного подключения добавьте к команде join флаг --replace.', 'Подключение агента')}
       </div>
-      <pre class="fr-cmd">
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh -s -- agent
-sudo arivo join${flags}</pre>
+      <strong
+        >${info.prerelease || version.includes('-') ? 'Предрелиз' : 'Версия агента'} ·
+        ${version || 'как у панели'}</strong
+      >
+      ${
+        published
+          ? html`<small
+              >Новый сервер · установите агент и выберите разрешения. Затем выполните команду
+              join.</small
+            >`
+          : html`<small class="warn"
+              >${info.source === 'custom' ? 'Панель использует свой источник.' : 'Публикация установщика этой версии не подтверждена.'}
+              Установите агент ${version} из того же проверенного источника, что и панель. Затем
+              выполните команду подключения.</small
+            >`
+      }
+      <pre class="fr-cmd">${install}sudo arivo join${flags}</pre>
       <label class="field"
         >Действует до ${stamp(result.expires)}<textarea
           id="invitation"
@@ -202,13 +233,35 @@ on('copy-invite', async (_, b) => {
   await navigator.clipboard.writeText($('#invitation').value);
   b.textContent = 'Скопировано';
 });
-on('revoke', (id) => {
+on('revoke', async (id, b) => {
+  const selected = state.node;
   const n = state.nodes.find((n) => n.id === id);
+  if (!n || n.local) throw Error('Список серверов изменился. Откройте его заново.');
+  let warning = '';
+  if (hasWorkflows()) {
+    try {
+      const data = await panel('trigger-list', { node: id });
+      if (data.items.length) {
+        warning = html`<span class="clean-confirm break"
+          >Будут остановлены правила · ${data.items.map((r) => r.name).join(' · ')}. Ожидающие
+          запросы утратят силу. Позже удалите эти правила в разделе «Задания».</span
+        >`;
+      }
+    } catch {
+      warning =
+        'Список правил недоступен. После отключения проверьте остановленные правила в разделе «Задания».';
+    }
+  }
+  if (!b.isConnected) return;
+  if (state.node !== selected) throw Error('Сервер изменился. Выберите его заново.');
   confirmAction(
     'Отключить ' + n.name + '?',
-    'Сертификат агента будет отозван. Проекты на сервере останутся доступны. Для повторного подключения нужно новое приглашение.',
+    html`Сертификат агента будет отозван. Проекты на сервере останутся доступны. Для повторного
+    подключения нужно новое приглашение. Старые правила не перенесутся. ${warning}`,
     'Отозвать доступ',
     async () => {
+      if (state.node !== selected || !state.nodes.some((row) => row.id === id && !row.local))
+        throw Error('Сервер изменился. Проверьте подключение заново.');
       await panel('revoke', { id });
       if (state.node === id) state.node = 'local';
       refresh();

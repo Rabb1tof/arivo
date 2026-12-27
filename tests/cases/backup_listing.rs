@@ -1,0 +1,183 @@
+use super::*;
+use crate::permission::{Rule, Target, lookup};
+
+fn snapshot(id: &str, created: i64, checked: i64) -> Snapshot {
+    Snapshot {
+        id: id.into(),
+        release: "a".repeat(32),
+        fingerprint: digest("private"),
+        created,
+        checked,
+        snapshot: digest(format!("{id}-{created}")),
+        ..Default::default()
+    }
+}
+
+fn grant(op: &Op, project: &str, instance: &str) -> Policy {
+    Policy {
+        targets: vec![Target {
+            node: "local".into(),
+            project: project.into(),
+            instance: instance.into(),
+        }],
+        operations: vec![op.id()],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn archived_instance_after_450_newer_copies_is_visible_to_its_reader_and_owner() -> Result<()> {
+    let mut rows: Vec<_> = (0..450)
+        .map(|n| snapshot(&format!("other{}:prod", n / 90), 1000 - n, 0))
+        .collect();
+    let id = "archived:prod";
+    rows.extend([snapshot(id, 3, 0), snapshot(id, 2, 0), snapshot(id, 1, 7)]);
+    let op = lookup("node", "backup-status").unwrap();
+    let policy = grant(op, "archived", "prod");
+    let mut request = json!({"limit":2,"_backup_scope":{"all":true}});
+    let controller = Query::restrict(&mut request, "local", op, [&policy].into_iter())?;
+    let executor = Query::parse(&request)?;
+    let mut reply = json!({"trials":[{"id":"other0:prod"},{"id":id}]});
+    executor.page(&mut reply, &rows, 1)?;
+    controller.check_response(&mut reply, |id| policy.permits("local", id))?;
+    assert_eq!(reply["items"][0]["id"], id);
+    assert_eq!(reply["items"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["total"], 3);
+    assert_eq!(reply["next_offset"], 2);
+    assert_eq!(
+        reply["instances"],
+        json!([{"id":id,"count":3,"latest":3,"checked":7,"protected":true}])
+    );
+    assert_eq!(reply["trials"], json!([{"id":id}]));
+    assert!(!reply.to_string().contains("other"));
+    assert!(!reply.to_string().contains(&digest("private")));
+
+    let mut result = json!({});
+    Query::parse(&json!({"id":id,"limit":2,"offset":2}))?.page(&mut result, &rows, 1)?;
+    assert_eq!(result["instances"].as_array().unwrap().len(), 6);
+    assert_eq!(result["items"][0]["created"], 1);
+    assert_eq!(result["items"][0]["protected"], true);
+    assert_eq!(result["offset"], 2);
+    assert_eq!(result["total"], 3);
+    assert!(result["next_offset"].is_null());
+    let mut denied = json!({"id":"other0:prod"});
+    assert!(!Query::restrict(&mut denied, "local", op, [&policy].into_iter())?.allowed());
+    assert!(Query::parse(&denied)?.page(&mut result, &rows, 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn separate_grants_and_older_agents_never_reveal_hidden_trials_or_totals() -> Result<()> {
+    let op = lookup("node", "backup-status").unwrap();
+    let mut scoped = grant(op, "shop", "");
+    scoped.rules.push(Rule {
+        operation: op.id(),
+        node: "local".into(),
+        resource: "shop:secret".into(),
+        mode: Mode::Deny,
+    });
+    let exact = grant(op, "team", "test");
+    let mut deny_default = grant(op, "", "");
+    deny_default.rules = vec![
+        Rule {
+            operation: op.id(),
+            node: "local".into(),
+            resource: String::new(),
+            mode: Mode::Deny,
+        },
+        Rule {
+            operation: op.id(),
+            node: "local".into(),
+            resource: "demo:one".into(),
+            mode: Mode::Allow,
+        },
+    ];
+    let roles = [&scoped, &exact, &deny_default];
+    let mut data = json!({"id":"shop:prod"});
+    let query = Query::restrict(&mut data, "local", op, roles.into_iter())?;
+    let ids = [
+        "shop:secret",
+        "shop:prod",
+        "team:test",
+        "team:secret",
+        "demo:one",
+        "demo:secret",
+    ];
+    let rows: Vec<_> = ids.iter().map(|id| snapshot(id, 5, 0)).collect();
+    let mut value = json!({"executor":true,"trials":ids.iter().map(|id|json!({"id":id})).collect::<Vec<_>>(),
+        "items":rows.iter().map(Snapshot::public).collect::<Vec<_>>()});
+    query.check_response(&mut value, |id| {
+        roles
+            .iter()
+            .any(|p| p.permits("local", id) && p.mode_for(op, "local", id) == Mode::Allow)
+    })?;
+    assert_eq!(value["incomplete"], true);
+    assert_eq!(value["total"], 1);
+    assert_eq!(value["items"][0]["id"], "shop:prod");
+    assert_eq!(value["instances"].as_array().unwrap().len(), 3);
+    assert_eq!(value["trials"].as_array().unwrap().len(), 3);
+    assert!(!value.to_string().contains("secret"));
+
+    // Even an agent claiming to have applied the scope gets rechecked.
+    let mut bad = json!({"executor":true,"scoped":true,"trials":[{"id":"shop:secret"}],
+        "items":[rows[0].public()],"instances":[{"id":"shop:secret"}],"total":450,"next_offset":20});
+    query.check_response(&mut bad, |_| true)?;
+    assert_eq!(bad["total"], 0);
+    assert!(bad["next_offset"].is_null());
+    assert!(!bad.to_string().contains("secret"));
+
+    let allow_exception = grant(op, "shop", "secret");
+    let mut request = json!({"id":"shop:secret"});
+    assert!(
+        Query::restrict(
+            &mut request,
+            "local",
+            op,
+            [&scoped, &allow_exception].into_iter()
+        )?
+        .allowed()
+    );
+    Ok(())
+}
+
+#[test]
+fn pages_bound_response_size_and_preserve_summary_continuations() -> Result<()> {
+    for invalid in [
+        json!({"limit":0}),
+        json!({"limit":101}),
+        json!({"offset":-1}),
+        json!({"instances_offset":false}),
+        json!({"id":"invalid"}),
+    ] {
+        assert!(Query::parse(&invalid).is_err());
+    }
+    let mut result = json!({});
+    let rows: Vec<_> = (0..=SUMMARY_PAGE)
+        .map(|n| snapshot(&format!("p{n:04}:prod"), 1, 0))
+        .collect();
+    Query::parse(&json!({}))?.page(&mut result, &rows, 1)?;
+    assert_eq!(result["next_instances_offset"], SUMMARY_PAGE);
+    assert_eq!(result["next_offset"], 50);
+    Query::parse(&json!({"instances_offset":SUMMARY_PAGE}))?.page(&mut result, &rows, 1)?;
+    assert_eq!(result["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["instances"][0]["id"],
+        format!("p{SUMMARY_PAGE:04}:prod")
+    );
+    assert!(result["next_instances_offset"].is_null());
+
+    let large: Vec<_> = (1..=90)
+        .rev()
+        .map(|n| Snapshot {
+            exports: vec!["x".repeat(64); 500],
+            ..snapshot("shop:prod", n, 0)
+        })
+        .collect();
+    Query::parse(&json!({"limit":100}))?.page(&mut result, &large, 1)?;
+    let next = result["next_offset"].as_u64().unwrap();
+    assert!(next > 0 && next < 90);
+    assert!(serde_json::to_vec(&result)?.len() < crate::broker::MAX_PACKET);
+    Query::parse(&json!({"limit":100,"offset":next}))?.page(&mut result, &large, 1)?;
+    assert_eq!(result["items"][0]["created"], 90 - next);
+    Ok(())
+}

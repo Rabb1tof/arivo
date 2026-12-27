@@ -153,7 +153,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     if (op === 'placements') {
       if (!data.id) return send(job ? [job] : []);
       polls++;
-      if (polls > 1) {
+      if (polls > 1 && job.state === 'running') {
         job.state = job.targets[0].state = 'done';
         job.targets[0].message = 'Проверено';
         Object.assign(job.migration, {
@@ -273,6 +273,27 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     assert.equal(await act('stop-source').count(), 0);
     await assertNoOverflow(page);
     await shot('migration-checklist-mobile');
+    job.state = job.targets[0].state = 'failed';
+    job.targets[0].message = 'План устарел';
+    job.migration.source_running = false;
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await by('#placement-state').getByText('План устарел').waitFor();
+    assert.match(await by('#placement-state').innerText(), /Проверьте состояние/);
+    assert.doesNotMatch(await by('#placement-state').innerText(), /Остановлен, данные сохранены/);
+    job.state = job.targets[0].state = 'unknown';
+    job.targets[0].message = 'Исход запуска не подтверждён.';
+    job.migration.source_running = null;
+    job.migration.target_key = 'arivo-' + 'a'.repeat(16);
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await by('#placement-state')
+      .getByText(/migration-pending.json/)
+      .waitFor();
+    await by('#placement-state')
+      .getByText(/Сначала сверьте данные/)
+      .waitFor();
+    assert.equal(await act('stop-source').count(), 0);
+    await assertNoOverflow(page);
+    await shot('migration-review-required-mobile');
     await page.setViewportSize(wide);
     await act('migration-instance', 'local').click();
     await act('transfer', id).waitFor();

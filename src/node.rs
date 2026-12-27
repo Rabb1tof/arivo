@@ -44,6 +44,7 @@ pub struct Node {
     exports: Arc<tokio::sync::Mutex<()>>,
     pub metrics: Metrics,
     pub jobs: Arc<Semaphore>,
+    pub(crate) cleanup_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) background_sync: Arc<tokio::sync::Mutex<()>>,
     pub(crate) sync_instances: Arc<std::sync::atomic::AtomicBool>,
     pub checks: Arc<Semaphore>,
@@ -52,9 +53,11 @@ pub struct Node {
 }
 impl Node {
     pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
+        let mut metrics = Metrics::new(db.clone());
+        metrics.executor = crate::broker::Client(broker.clone());
         Self {
             sync_instances: Arc::new(std::sync::atomic::AtomicBool::new(broker.is_some())),
-            metrics: Metrics::new(db.clone()),
+            metrics,
             db,
             home: Arc::new(home),
             broker: crate::broker::Client(broker),
@@ -63,6 +66,7 @@ impl Node {
             operations: Default::default(),
             exports: Default::default(),
             jobs: Arc::new(Semaphore::new(1)),
+            cleanup_gate: Default::default(),
             background_sync: Default::default(),
             checks: Arc::new(Semaphore::new(1)),
             tasks: Default::default(),
@@ -127,10 +131,25 @@ impl Node {
     pub(crate) fn operation_active(&self, id: &str) -> bool {
         self.operations.lock().unwrap().contains_key(id)
     }
+
+    pub(crate) fn operation_hash(action: &str, data: &Value) -> Result<String> {
+        Ok(crate::util::digest(serde_json::to_vec(&(action, data))?))
+    }
+    pub(crate) async fn require_feature(
+        &self,
+        feature: crate::local_policy::Feature,
+    ) -> Result<()> {
+        if self.broker.enabled() {
+            let permissions = self.broker.run(crate::broker::Task::Permissions).await?;
+            crate::local_policy::check(&permissions, feature)?;
+        }
+        Ok(())
+    }
     pub fn read_only(op: &str) -> bool {
         matches!(
             op,
             "overview"
+                | "server-permissions"
                 | "ports"
                 | "dns-options"
                 | "proxy"
@@ -169,6 +188,8 @@ impl Node {
                 | "dependencies"
                 | "dependency-plan"
                 | "advisories"
+                | "client-list"
+                | "client-plan"
                 | "template-plan"
                 | "deployment-tasks"
                 | "git-rule"
@@ -181,6 +202,24 @@ impl Node {
         )
     }
     pub async fn call(&self, action: &str, data: Value) -> Result<Value> {
+        ensure!(
+            !matches!(action, "removal-pending" | "finish-removal"),
+            "Продолжение удаления доступно только локальному владельцу"
+        );
+        if action == "server-permissions" {
+            return self.broker.run(crate::broker::Task::Permissions).await;
+        }
+        use crate::local_policy::Feature;
+        match action {
+            "access-log-save" if data["settings"]["enabled"] == true => {
+                self.require_feature(Feature::Requests).await?
+            }
+            "save-rule" if data["rule"]["mode"] != "off" => {
+                self.require_feature(Feature::AutoDeploy).await?
+            }
+            "catalog-apply" => self.require_feature(Feature::Apps).await?,
+            _ => {}
+        }
         if matches!(
             action,
             "access-log"
@@ -345,11 +384,28 @@ impl Node {
         ensure!(
             matches!(
                 action,
-                "backup-create" | "backup-verify" | "package-upgrade" | "template-apply" | "deploy"
+                "backup-create"
+                    | "backup-verify"
+                    | "package-upgrade"
+                    | "template-apply"
+                    | "deploy"
+                    | "placement-deploy"
             ) && uuid::Uuid::try_parse(&key).is_ok(),
             "Неверный запрос результата обслуживания"
         );
-        let hash = crate::util::digest(serde_json::to_vec(&(action, data))?);
+        // The hub does not keep a copy of the launch configuration. This
+        // internal mTLS request can recover only public confirmation fields
+        // for the original operation and exact deployment fingerprint.
+        let hash = if action == "placement-deploy" {
+            let hash = text(data, "fingerprint")?;
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Неверная квитанция размещения"
+            );
+            hash.to_owned()
+        } else {
+            Self::operation_hash(action, data)?
+        };
         let raw: Option<String> = self
             .db
             .run(move |db| {
@@ -382,6 +438,11 @@ impl Node {
                 "system":{"boot":v["system"]["boot"],"reboot_required":v["system"]["reboot_required"]}})
             }
             "template-apply" => json!({"release":v["release"]}),
+            "placement-deploy" => {
+                ensure!(v["id"] == text(data, "id")?, "Квитанция другого инстанса");
+                let runtime = &v["runtime"];
+                json!({"id":v["id"], "runtime":{"release":runtime["release"], "revision":runtime["revision"], "running":runtime["running"]}})
+            }
             _ => json!({"runtime":{"release":v["runtime"]["release"]}}),
         };
         Ok(json!({"state":"done","result":result}))
@@ -400,7 +461,7 @@ impl Node {
         );
         // Fleet extracts the authenticated trace before calling us. Compare
         // every remaining field, including nested configuration and the action.
-        let hash = crate::util::digest(serde_json::to_vec(&(action, &data))?);
+        let hash = Self::operation_hash(action, &data)?;
         let hash = if background {
             format!("ui:{hash}")
         } else {
@@ -413,6 +474,12 @@ impl Node {
                 ensure!(
                     pending.fingerprint == hash,
                     "Номер операции занят другим запросом"
+                );
+                // The first response can contain a newly issued credential.
+                // A concurrent retry must not subscribe to that private reply.
+                ensure!(
+                    action != "client-issue",
+                    "Выдача уже выполняется. Дождитесь результата и обновите список клиентов"
                 );
                 Some(pending.reply.subscribe())
             } else {
@@ -539,6 +606,9 @@ impl Node {
             (self.dispatch(&action, data).await, false)
         };
         let record = match &result {
+            Ok(_) if action == "client-issue" => {
+                json!({"ok":{"ok":true,"applied":true,"repeat":true}})
+            }
             Ok(v) => json!({"ok":v}),
             Err(e) => {
                 // Deploy and lifecycle errors already have an instance-specific entry.
@@ -559,6 +629,9 @@ impl Node {
                         "package-refresh" => "Обновление списков репозиториев",
                         "package-install" => "Установка компонента",
                         "package-upgrade" => "Обновление системных пакетов",
+                        "client-issue" | "client-user" | "client-revoke" => {
+                            "Управление клиентами сервиса"
+                        }
                         "unit-plan" | "unit-apply" => "Настройки службы systemd",
                         "linux-account-apply" | "linux-account-delete" => {
                             "Пользователи и группы Linux"
@@ -601,6 +674,7 @@ impl Node {
     }
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
         match action {
+            "finish-removal" => crate::uninstall::recovery::owner(self, &data).await,
             "proxy" if !self.broker.enabled() => Ok(
                 json!({"managed":false,"engine":"none","running":false,"routes":[],"sites":[],"conflicts":[]}),
             ),
@@ -794,6 +868,9 @@ impl Node {
             "code-profiles" => Ok(crate::code_profiles::samples()),
             "templates" | "catalog-status" | "catalog-check" | "catalog-apply"
             | "installed-recipe" => crate::recipes::call(self, action, &data).await,
+            "client-list" | "client-plan" | "client-user" | "client-issue" | "client-revoke" => {
+                crate::client_access::call(self, action, data).await
+            }
             "dependency-plan" | "dependency-apply" | "template-plan" | "template-apply"
             | "source-files" | "port-status" | "project-version" | "bind-domains" | "projects"
             | "preview" | "deploy" | "detect" | "lifecycle" | "remove-instance" | "git-rule"

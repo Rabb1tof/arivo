@@ -227,8 +227,15 @@ async fn resolve(
         &current
     };
     ensure!(
-        item.runtime.running && item.config.template != "adminer",
-        "Инстанс остановлен или доступен только локально"
+        item.runtime.running && !item.runtime.publication_pending,
+        "Инстанс остановлен или публикация не подтверждена"
+    );
+    ensure!(
+        !matches!(
+            item.config.template.as_str(),
+            "adminer" | "adguard-home" | "headscale"
+        ),
+        "Шаблон не поддерживает дополнительные маршруты"
     );
     if let Some(target) = item.runtime.tcp_targets.get(&port) {
         let endpoint = routes::upstream(target)?;
@@ -603,6 +610,15 @@ mod tests {
                 .is_err()
         );
         it.runtime.running = true;
+        for template in ["adminer", "adguard-home", "headscale"] {
+            it.config.template = template.into();
+            assert!(
+                resolve(dir.path(), "app:prod", 80, Some(&it))
+                    .await
+                    .is_err()
+            );
+        }
+        it.config.template.clear();
         it.runtime
             .tcp_targets
             .insert(9443, "172.19.0.3:9443".into());

@@ -37,7 +37,7 @@ const route = (c) => name(c.observer) + ' → ' + name(c.node);
 const url = (s) => s.kind.toUpperCase() + ' · ' + s.host + ':' + s.port;
 const status = (c) =>
   html`<span
-    class="${c.state === 'down' ? 'bad' : c.state === 'warning' ? 'warn' : c.state === 'up' ? 'good' : 'muted'}"
+    class="${c.state === 'down' ? 'bad' : ['warning', 'unknown'].includes(c.state) ? 'warn' : c.state === 'up' ? 'good' : 'muted'}"
     >${labels[c.state]}</span
   >`;
 const views = new WeakMap();

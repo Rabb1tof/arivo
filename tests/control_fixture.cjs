@@ -295,6 +295,7 @@ async function fixture(page) {
       assert.equal(config.source, 'weather:one');
       return { id: config.project + ':' + config.instance, version: '1.0' };
     },
+    'panel/removal-pending': () => ({ items: [] }),
     'panel/domain-catalog': ({ action, names = [], zones }) => {
       if (action === 'add') {
         catalog.names = [...new Set([...catalog.names, ...names])];
@@ -377,7 +378,12 @@ async function fixture(page) {
       pending = '';
       return {};
     },
-    'panel/invite': () => ({ code: 'test-invitation', expires: ts + 600, fingerprint: 'fixture' }),
+    'panel/invite': () => ({
+      code: 'test-invitation',
+      expires: ts + 600,
+      fingerprint: 'fixture',
+      installer: { version: '0.17.0-rc.1', source: 'official', published: true, prerelease: true },
+    }),
     'panel/revoke': () => true,
     'panel/channel-set': ({ channel, config }) => {
       if (channel === 'discord')
@@ -424,6 +430,9 @@ async function fixture(page) {
         };
       const plan = rollout
         ? {
+            id: 'managed-queue',
+            generation: 3,
+            track: 'installed',
             version: '0.2.0',
             steps: [
               { name: 'Arivo', state: rollout, id: 'local' },

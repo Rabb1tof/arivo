@@ -18,6 +18,8 @@ use std::{
 
 #[path = "backup_data.rs"]
 mod data;
+#[path = "backup_listing.rs"]
+pub(crate) mod listing;
 #[path = "migration_executor.rs"]
 pub(crate) mod migration;
 #[path = "recovery.rs"]
@@ -41,6 +43,10 @@ struct Snapshot {
     checked: i64,
 }
 impl Snapshot {
+    fn verified(&self) -> bool {
+        self.created > 0 && self.checked >= self.created
+    }
+
     fn validate(&self) -> Result<()> {
         valid_id(&self.id)?;
         ensure!(
@@ -91,6 +97,19 @@ fn stage(root: &Path) -> Result<tempfile::TempDir> {
         .tempdir_in(store::work(root)?)?)
 }
 
+// Unlike normal status, an uninstall preview must not create recovery/.
+pub(crate) fn trials_on_disk(root: &Path) -> Result<Vec<Value>> {
+    let path = root.join("recovery");
+    if !path.is_symlink() && !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_dir(),
+        "Проверьте папку тестового восстановления"
+    );
+    recovery::trials(&path)
+}
+
 pub(crate) async fn require_verified(
     root: &Path,
     item: &Deployment,
@@ -107,7 +126,7 @@ pub(crate) async fn require_verified(
 
 pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Value> {
     if op == "backup-status" {
-        return store::status(root);
+        return store::status(root, input);
     }
     let _lock = runtime::lock(root)?;
     if op == "backup-save" {
@@ -124,7 +143,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     let repo = store::Repository::open(root)?;
     if op == "backup-refresh" {
         repo.sync().await?;
-        return store::status(root);
+        return store::status(root, &json!({}));
     }
     let id = text(input, "id")?;
     valid_id(id)?;
@@ -137,7 +156,9 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                 "Инстанс изменился. Откройте его заново"
             );
             let stage = stage(root)?;
-            let info = data::capture(root, &item, stage.path()).await?;
+            let deadline = input.get("start_before");
+            data::check_window(deadline)?;
+            let info = data::capture(root, &item, stage.path(), deadline).await?;
             let saved = repo.archive(stage.path(), info).await?;
             Ok(saved.public())
         }
@@ -155,7 +176,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             repo.unpack(&row, stage.path()).await?;
             let result =
                 recovery::verify_saved(root, stage.path(), &row, input["keep"] == true).await?;
-            repo.verified(&mut row)?;
+            repo.verified(&mut row).await?;
             Ok(json!({"item":row.public(),"result":result}))
         }
         _ => bail!("Неизвестная операция резервного копирования"),
@@ -164,7 +185,9 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
 
 pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) -> Result<Value> {
     if action == "backup-status" && !node.broker.enabled() {
-        return Ok(json!({"executor":false,"installed":false,"items":[]}));
+        let mut status = json!({"executor":false,"installed":false,"items":[],"trials":[]});
+        listing::Query::parse(&data)?.page(&mut status, &[], 0)?;
+        return Ok(status);
     }
     let id = field(&data, "id");
     let id = if valid_id(id).is_ok() {

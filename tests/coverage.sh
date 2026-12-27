@@ -96,6 +96,7 @@ if [[ -n "${ARIVO_UI_COVERAGE:-}" ]]; then
     node tests/ui_coverage.cjs "$ARIVO_UI_COVERAGE" --live-only > "$out/browser-live.md"
     node tests/ui_coverage.cjs "$ARIVO_UI_COVERAGE" | tee "$out/browser.md"
 fi
+python3 tests/test_coverage_summary.py
 merge_profiles "$work"
 flags=("$tests" -object "$app" -instr-profile="$work/coverage.profdata" --ignore-filename-regex='(/rustc/|/registry/|/target/|build.rs|tests/cases/)')
 "$llvm/llvm-cov" report "${flags[@]}" | tee "$out/summary.txt"

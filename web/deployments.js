@@ -82,7 +82,7 @@ function draw() {
         ? taskLabel(t)
         : t.waiting
           ? 'Ожидает подтверждения'
-          : t.cleanup_pending
+          : t.cleanup_pending || t.state === 'unknown'
             ? 'Требует проверки'
             : t.state === 'done'
               ? 'Готово'
@@ -109,7 +109,18 @@ function draw() {
 
 function accept(node, task, notify = true) {
   const before = tasks.get(task.id);
-  if (before && (before.state === task.state || !isActive(before))) return false;
+  if (
+    before &&
+    (before.state === task.state ||
+      (!isActive(before) &&
+        !(
+          before.state === 'unknown' &&
+          before.node === node &&
+          before.target === task.target &&
+          ['done', 'failed'].includes(task.state)
+        )))
+  )
+    return false;
   if (!before && !isActive(task) && restoring.get(task.id) !== node) return false;
   const review = before?.review || task.review || restoring.get(task.id) === node;
   restoring.delete(task.id);

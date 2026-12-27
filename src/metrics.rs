@@ -39,6 +39,8 @@ pub struct Usage {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileges: Option<serde_json::Value>,
     pub ts: i64,
     pub uptime: u64,
     pub host: Host,
@@ -52,6 +54,8 @@ pub struct Snapshot {
     pub psi: Option<f64>,
     pub free: u64,
     pub inodes_free: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystems: Option<HostSpace>,
     pub rss: u64,
     pub peak: u64,
     pub overhead: Option<f64>,
@@ -275,6 +279,72 @@ pub fn space(path: &Path) -> Result<(u64, u64, u64, u64)> {
         st.f_favail,
     ))
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Partition {
+    path: PathBuf,
+    capacity: u64,
+    used: u64,
+    free: u64,
+    inodes_free: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HostSpace {
+    ts: i64,
+    root: Partition,
+    data: Option<Partition>,
+    docker: Option<Partition>,
+}
+
+pub(crate) fn host_space(docker: Option<&str>) -> Result<Value> {
+    let read = |path: &Path| -> Result<Partition> {
+        let (capacity, used, free, inodes_free) = space(path)?;
+        Ok(Partition {
+            path: path.to_owned(),
+            capacity,
+            used,
+            free,
+            inodes_free,
+        })
+    };
+    let docker = docker
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .and_then(|path| read(path).ok());
+    Ok(json!(HostSpace {
+        ts: now(),
+        root: read(Path::new("/"))?,
+        data: read(Path::new("/var/lib/arivo")).ok(),
+        docker
+    }))
+}
+
+impl Snapshot {
+    fn host_storage(&mut self, report: Option<HostSpace>, isolated: bool) {
+        if let Some(report) = report.filter(|s| {
+            s.root.path == Path::new("/")
+                && s.root.capacity > 0
+                && s.root.used <= s.root.capacity
+                && s.root.free <= s.root.capacity
+                && (self.ts - 90..=self.ts + 10).contains(&s.ts)
+        }) {
+            self.host.capacity = report.root.capacity;
+            self.usage.disk = Some(report.root.used);
+            self.free = report.root.free;
+            self.inodes_free = report.root.inodes_free;
+            self.filesystems = Some(report);
+        } else if isolated {
+            // The container's writable layer is not the host root. A missing
+            // measurement must not satisfy a threshold or look like a full disk.
+            self.host.capacity = 0;
+            self.usage.disk = None;
+            self.free = 0;
+            self.inodes_free = 0;
+            self.filesystems = None;
+        }
+    }
+}
+
 fn info() -> Host {
     let name = read("/proc/sys/kernel/hostname").trim().to_owned();
     let os = read("/etc/os-release")
@@ -293,7 +363,7 @@ fn info() -> Host {
         ..Default::default()
     }
 }
-fn collect(mut host: Host, devices: &[String], targets: &[Target]) -> Result<Raw> {
+fn collect(mut host: Host, devices: &[String], targets: &[Target], isolated: bool) -> Result<Raw> {
     let sys = cpu(&fs::read_to_string("/proc/stat")?)?;
     let mem = fs::read_to_string("/proc/meminfo")?;
     host.total = kb(&mem, "MemTotal:");
@@ -309,7 +379,11 @@ fn collect(mut host: Host, devices: &[String], targets: &[Target]) -> Result<Raw
         .map(|&(r, t)| (Some(r), Some(t)))
         .unwrap_or_default();
     let (rd, wr) = disks(&read("/proc/diskstats"), devices);
-    let (total, used, free, inodes_free) = space(Path::new("/"))?;
+    let (total, used, free, inodes_free) = if isolated {
+        (0, 0, 0, 0)
+    } else {
+        space(Path::new("/"))?
+    };
     host.capacity = total;
     let mut load = [0.; 3];
     for (val, s) in load
@@ -610,8 +684,13 @@ pub struct Point {
 
 pub type Feed = (watch::Receiver<Arc<Snapshot>>, Option<watch::Receiver<()>>);
 
+#[path = "history_cache.rs"]
+mod history_cache;
+
 #[derive(Clone)]
 pub struct Metrics {
+    cache: history_cache::Cache,
+    pub(crate) executor: crate::broker::Client,
     pub latest: watch::Sender<Arc<Snapshot>>,
     pub wake: Arc<Notify>,
     pub targets: Arc<RwLock<Vec<Target>>>,
@@ -624,6 +703,8 @@ pub struct Metrics {
 impl Metrics {
     pub fn new(db: Store) -> Self {
         Self {
+            cache: Default::default(),
+            executor: Default::default(),
             latest: watch::channel(Arc::new(Snapshot::default())).0,
             wake: Default::default(),
             targets: Default::default(),
@@ -651,6 +732,35 @@ impl Metrics {
         Ok(())
     }
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
+        let isolated = Path::new("/.dockerenv").is_file()
+            || std::env::current_exe().is_ok_and(|p| p == Path::new("/arivo"));
+        let (tx, space_rx) = watch::channel((None, None));
+        if self.executor.enabled() {
+            let executor = self.executor.clone();
+            let wake = self.wake.clone();
+            let mut shutdown = stop.clone();
+            tokio::spawn(async move {
+                loop {
+                    let report = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        executor.run(crate::broker::Task::HostSpace),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    let privileges = report.as_ref().and_then(|v| v.get("privileges")).cloned();
+                    let space = report.and_then(|v| serde_json::from_value::<HostSpace>(v).ok());
+                    if tx.send((space, privileges)).is_err() {
+                        break;
+                    }
+                    wake.notify_one();
+                    tokio::select! {
+                        _=shutdown.changed()=>break,
+                        _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{}
+                    }
+                }
+            });
+        }
         let mut host = info();
         let mut devices = system_disks();
         let mut batch = Batch {
@@ -673,9 +783,12 @@ impl Metrics {
                 .collect::<Vec<_>>();
             let h = host.clone();
             let d = devices.clone();
-            match tokio::task::spawn_blocking(move || collect(h, &d, &targets)).await {
+            match tokio::task::spawn_blocking(move || collect(h, &d, &targets, isolated)).await {
                 Ok(Ok(raw)) => {
                     let mut s = raw.compare(previous.as_ref());
+                    let (storage, privileges) = space_rx.borrow().clone();
+                    s.host_storage(storage, isolated);
+                    s.privileges = privileges;
                     s.inventory_version = self.inventory_version.load(Ordering::Acquire);
                     host = raw.host.clone();
                     let minute = s.ts / 60 * 60;
@@ -762,11 +875,14 @@ impl Metrics {
         }
     }
     pub async fn history(&self, id: &str, range: i64) -> Result<Vec<Point>> {
+        self.history_at(id, range, now()).await
+    }
+    async fn history_at(&self, id: &str, range: i64, at: i64) -> Result<Vec<Point>> {
         ensure!(
             (60..=90 * 86400).contains(&range) && !id.is_empty() && id.len() <= 150,
             "Некорректный диапазон"
         );
-        let start = now() - range;
+        let start = at - range;
         let live = if id == "host" && range <= 3600 {
             self.recent
                 .read()
@@ -778,7 +894,7 @@ impl Metrics {
         } else {
             vec![]
         };
-        let end = live.first().map_or_else(|| now() + 1, |p| p.ts / 60 * 60);
+        let end = live.first().map_or(at + 1, |p| p.ts / 60 * 60);
         let id = id.to_string();
         let (step, bucket) = if range > 604800 {
             (3600, 3600)
@@ -967,6 +1083,55 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_root_is_the_same_in_native_and_container_samples_and_stale_storage_is_unknown()
+    -> Result<()> {
+        let at = now();
+        let mut report: HostSpace = serde_json::from_value(host_space(None)?)?;
+        report.ts = at;
+        report.root = Partition {
+            path: "/".into(),
+            capacity: 1_000_000_000,
+            used: 930_000_000,
+            free: 60_000_000,
+            inodes_free: 120,
+        };
+        report.docker = Some(Partition {
+            path: "/docker".into(),
+            capacity: 1_000_000_000,
+            used: 80_000_000,
+            free: 900_000_000,
+            inodes_free: 300,
+        });
+        for isolated in [false, true] {
+            let mut snapshot = Snapshot {
+                ts: at,
+                free: 900_000_000,
+                usage: Usage {
+                    disk: Some(80_000_000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            snapshot.host_storage(Some(report.clone()), isolated);
+            assert!(snapshot.free < 100 * 1024 * 1024);
+            assert_eq!(snapshot.free, 60_000_000);
+            assert_eq!(snapshot.usage.disk, Some(930_000_000));
+            assert_eq!(snapshot.inodes_free, 120);
+            assert_eq!(
+                json!(snapshot)["filesystems"]["docker"]["free"],
+                900_000_000
+            );
+            snapshot.ts += 100;
+            snapshot.host_storage(Some(report.clone()), isolated);
+            if isolated {
+                assert!(snapshot.filesystems.is_none() && snapshot.usage.disk.is_none());
+                assert_eq!(snapshot.host.capacity, 0);
+            }
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn pending_minutes_are_visible_before_flush_and_not_duplicated_afterwards() -> Result<()>
     {

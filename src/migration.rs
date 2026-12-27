@@ -194,8 +194,8 @@ impl Placements {
             let version = field(server, "version");
             ensure!(
                 version == env!("CARGO_PKG_VERSION")
-                    || semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 14)),
-                "Обновите оба агента Arivo до 0.14.0 или новее"
+                    || semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 17)),
+                "Для переноса с проверкой томов обновите оба агента Arivo до 0.17 или новее"
             );
         }
         let link = Tunnel::default();
@@ -205,6 +205,7 @@ impl Placements {
             target: destination,
             bind: q.bind,
             moving: q.mode == Mode::Move,
+            protected: true,
         };
         let source: Source = serde_json::from_value(
             link.request(node, fleet, &q.source, &id, "source", json!(request))
@@ -224,6 +225,10 @@ impl Placements {
                 .await?,
         )
         .context("Обновите Arivo и restic на новом сервере")?;
+        ensure!(
+            target.protected,
+            "Для безопасного запуска обновите Arivo на новом сервере"
+        );
         ensure!(
             source.arch == target.arch,
             "Нужна одинаковая архитектура на обоих серверах"
@@ -245,7 +250,7 @@ impl Placements {
             "variables":source.vars,"git":source.git,"registries":source.registries,
             "version":source.version,"template":source.template,
             "source_free":source.free,"source_profile":{"arch":source.arch,"docker":source.docker,"compose":source.compose,"restic":source.restic},
-            "target_profile":target,"sample_speed":speed,"phase":"review","sent":0,"total":0});
+            "target_profile":target,"target_key":crate::runtime::workload_id(&source.request.target),"sample_speed":speed,"phase":"review","sent":0,"total":0});
         let plan = Plan {
             id,
             instance: source.request.target.clone(),
@@ -260,7 +265,10 @@ impl Placements {
                 state: "ready",
                 message: String::new(),
                 changes: 0,
+                review: Value::Null,
+                builds: None,
                 preview: None,
+                receipt: None,
                 release: String::new(),
             }],
             state: "review",
@@ -348,6 +356,9 @@ impl Placements {
                 "План устарел. Повторите проверку"
             );
             saved.state = "running";
+            if let Some(details) = saved.migration.as_mut() {
+                details.public["source_running"] = Value::Null;
+            }
             saved.targets[0].state = "running";
             saved.targets[0].message = "Повторно проверяем оба сервера".into();
             serde_json::to_value(&*saved)?
@@ -495,6 +506,10 @@ impl Job {
         self.uncertain = true;
         let mut result = self.receiving("commit", Value::Null).await?;
         if result["committed"] == false {
+            ensure!(
+                result["before_start"] == true && result["requires_review"] != true,
+                "Потребуется сверка целевых томов"
+            );
             self.uncertain = false;
             if result["clean"] != true {
                 bail!("Рабочий запуск не удался. Проверьте оставшиеся тома на новом сервере")
@@ -536,25 +551,23 @@ impl Job {
             ),
             Err(_) if self.uncertain => (
                 "unknown",
-                "Потеряно подтверждение запуска. Сначала проверьте оба сервера. Не запускайте второй экземпляр до сверки.".to_owned(),
+                "Исход запуска не подтверждён. Сверьте оба сервера и данные в новых томах. Не включайте второй экземпляр до сверки.".to_owned(),
                 Value::Null,
             ),
             Err(_) => {
                 let _ = self.send(&self.destination,"cancel",Value::Null).await;
                 let resumed = self.send(&self.source,"cancel",Value::Null).await;
-                let running = src.running && (
-                    resumed.is_ok_and(|v|v["source_running"]==true)
-                    || command(
-                        &self.node,&self.fleet,&self.source,"verify-instance",
-                        json!({"id":src.request.id,"release":src.release}),
-                    ).await.is_ok_and(|v|v==true)
-                );
-                let status=if running{
-                    "Исходный инстанс работает."
-                }else if src.running{
-                    "Проверьте исходный инстанс. Нет подтверждения запуска."
-                }else{
-                    "Исходник был остановлен."
+                // The review may be stale. An earlier "stopped" snapshot cannot
+                // prove the source is still stopped after a rejected plan.
+                let mut confirmed=resumed.ok().and_then(|v|v["source_running"].as_bool());
+                if confirmed.is_none() && command(&self.node,&self.fleet,&self.source,"verify-instance",
+                    json!({"id":src.request.id,"release":src.release})).await.is_ok_and(|v|v==true){
+                    confirmed=Some(true)
+                }
+                let status=match confirmed{
+                    Some(true)=>"Исходный инстанс работает.",
+                    Some(false)=>"Источник подтверждает остановку.",
+                    None=>"Проверьте состояние исходного инстанса.",
                 };
                 // A remote interpreter can include private details in its
                 // errors. Keep only the local stage and recovery result.
@@ -567,8 +580,7 @@ impl Job {
                     Some("start")=>"Ошибка запуска после восстановления. Проверьте состояние служб и оставшиеся тома на новом сервере.",
                     _=>"Настройки, состояние или доступ изменились. Повторите проверку.",
                 };
-                let confirmed=if src.running&&!running{Value::Null}else{json!(running)};
-                ("failed",format!("{reason} {status}"),confirmed)
+                ("failed",format!("{reason} {status}"),json!(confirmed))
             }
         };
         let final_plan = {
@@ -583,6 +595,7 @@ impl Job {
             plan.targets[0].message = message.clone();
             if let Some(detail) = &mut plan.migration {
                 detail.public["phase"] = json!(state);
+                detail.public["source_checked"] = json!(src_running.is_boolean());
                 detail.public["source_running"] = src_running;
                 if let Ok(result) = outcome {
                     detail.public["checks"] = result["checks"].clone();

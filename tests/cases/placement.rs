@@ -413,3 +413,148 @@ async fn configuration_only_background_copy_requires_explicit_parallel_consent()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn lost_deploy_ack_requires_both_receipt_and_live_release_before_stopping_source()
+-> Result<()> {
+    let mut c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let source = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({
+            "mode":"deploy","targets":["local"],"config":draft()
+        }),
+    )
+    .await?;
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":source["id"],"config":draft()}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &source["id"]).await?["state"], "done");
+    let review = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({
+            "mode":"move","source":"local","instance":"site:prod",
+            "targets":[c.first.id],"data_ready":true
+        }),
+    )
+    .await?;
+    let id = &review["id"];
+    let key = review["targets"][0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gate = c.first.machine.gate.clone();
+    gate.armed.store(true, O::SeqCst);
+    let start = json!({"id":id});
+    let stop = json!({"id":id,"confirm_stop":true});
+    invoke(&c, &store, "placement-start", start.clone()).await?;
+    tokio::time::timeout(Duration::from_secs(8), gate.started.notified()).await?;
+    c.fleet.link(&c.first.id).await?.stop.send_replace(true);
+    let lost = done(&c, &store, id).await?;
+    assert_eq!(lost["state"], "unknown");
+    assert_eq!(lost["targets"][0]["state"], "unknown");
+    assert!(lost["targets"][0].get("receipt").is_none());
+    assert_eq!(
+        invoke(&c, &store, "placement-start", start.clone()).await?,
+        lost
+    );
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    gate.resume.notify_one();
+    let node = c.first.machine.node.clone();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while node.operation_active(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let item = node.deployment("site:prod").await?;
+    assert!(item.runtime.running);
+    let request = key.clone();
+    let (hash, record): (String, String) = node
+        .db
+        .run(move |conn| {
+            Ok(conn.query_row(
+                "SELECT fingerprint,result FROM operations WHERE id=?",
+                [request],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await?;
+    // The presence of a running instance alone cannot acknowledge the request.
+    let mut wrong: Value = serde_json::from_str(&record)?;
+    wrong["ok"]["runtime"]["release"] = json!("0".repeat(32));
+    let replace = |value: String| {
+        let key = key.clone();
+        node.db.run(move |conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE operations SET result=? WHERE id=?",
+                    rusqlite::params![value, key]
+                )?,
+                1
+            );
+            Ok(())
+        })
+    };
+    replace(wrong.to_string()).await?;
+    c.first.join.abort();
+    let auth = c.first.config.clone();
+    let agent = node.clone();
+    c.first.join = tokio::spawn(async move { session(&agent, &auth).await });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while c.fleet.link(&c.first.id).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let query = json!({"action":"placement-deploy","payload":{"request_id":key,"id":"site:prod","fingerprint":hash}});
+    let mut other = query.clone();
+    other["payload"]["fingerprint"] = json!("0".repeat(64));
+    assert_eq!(
+        c.fleet.care_receipt(&c.first.id, &other).await?["state"],
+        "unknown"
+    );
+    other["payload"]["fingerprint"] = json!("invalid");
+    assert!(c.fleet.care_receipt(&c.first.id, &other).await.is_err());
+    assert_eq!(
+        invoke(&c, &store, "placements", start.clone()).await?["state"],
+        "unknown"
+    );
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    assert!(c.hub.node.deployment("site:prod").await?.runtime.running);
+    replace(record).await?;
+    let confirmed = c.fleet.care_receipt(&c.first.id, &query).await?;
+    assert_eq!(
+        confirmed["result"]["runtime"]["release"],
+        item.runtime.release
+    );
+    assert!(!confirmed.to_string().contains("fixture-private-value"));
+    assert!(confirmed["result"].get("config").is_none());
+    let recovered = invoke(&c, &store, "placement-start", start.clone()).await?;
+    assert_eq!(recovered["state"], "done");
+    assert_eq!(recovered["targets"][0]["request_id"], key);
+    assert_eq!(invoke(&c, &store, "placements", start).await?, recovered);
+    assert_eq!(gate.calls.load(O::SeqCst), 1);
+    assert_eq!(
+        invoke(&c, &store, "placement-stop", stop).await?["state"],
+        "stopped"
+    );
+    assert!(!c.hub.node.deployment("site:prod").await?.runtime.running);
+    Ok(())
+}

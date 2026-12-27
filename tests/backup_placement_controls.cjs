@@ -1,0 +1,157 @@
+// Delayed backup reads and placement acknowledgements never authorize a new write.
+const assert = require('node:assert/strict');
+const { fixture, origin } = require('./control_fixture.cjs');
+
+module.exports = async function backupAndPlacement(browser) {
+  const page = await browser.newPage({ viewport: { width: 1380, height: 910 }, locale: 'ru-RU' });
+  const api = await fixture(page);
+  const hits = await require('./ui_coverage.cjs').startCoverage(page, 'backup-placement-controls');
+  page.setDefaultTimeout(9000);
+  const by = (s) => page.locator(s);
+  const act = (name) => by('[data-action="' + name + '"]:visible').first();
+  const go = (route) => page.goto(origin + '/#' + route);
+  const writes = [];
+  const id = 'site:prod';
+  let hold;
+  const snapshot = {
+    id,
+    created: 1770000000,
+    checked: 1770000030,
+    volumes: ['app'],
+    exports: [],
+    bytes: 1024,
+    snapshot: 'b'.repeat(64),
+  };
+  const plan = {
+    id: 'lost-launch',
+    instance: id,
+    mode: 'move',
+    method: 'compose',
+    source: 'local',
+    domains: [],
+    publish: 0,
+    created: Math.floor(Date.now() / 1000),
+    state: 'running',
+    targets: [
+      {
+        node: 'edge',
+        name: 'Edge',
+        request_id: '91c9612d-a39a-4747-97a3-4baac271d679',
+        state: 'running',
+      },
+    ],
+  };
+  await page.route(/\/nodes\/(local|edge)\/backup-[a-z]+$/, async (route) => {
+    const [node, op] = route.request().url().split('/').slice(-2);
+    if (op === 'backup-status') {
+      if (hold) await hold;
+      return route.fulfill({
+        json: {
+          installed: true,
+          executor: true,
+          local: '/fixture/' + node,
+          settings: { kind: 'local', keep: 3, location: '/fixture/' + node, namespace: 'ci' },
+          trials: [
+            {
+              id,
+              key: 'arivo-check-' + 'a'.repeat(32),
+              created: 1770000000,
+              cleanup_pending: true,
+            },
+          ],
+          items: [snapshot],
+          instances: [{ id, count: 1, latest: snapshot.created, checked: snapshot.checked }],
+          total: 1,
+          offset: 0,
+          next_offset: null,
+          next_instances_offset: null,
+        },
+      });
+    }
+    writes.push({ node, op });
+    return route.fulfill({ json: {} });
+  });
+  await page.route(origin + '/api/v1/panel/placements', (route) => route.fulfill({ json: plan }));
+  const fields = async () => {
+    for (const key of ['password', 'repeat'])
+      await by('dialog [name=' + key + ']').fill('temporary-fixture-password');
+    await by('dialog [name=stored]').check();
+  };
+  try {
+    await go('overview');
+    await by('[data-form=handoff] [name=code]').fill('transition');
+    await by('[data-form=handoff] [type=submit]').click();
+    await by('.hero').waitFor();
+    for (const action of ['backup-setup', 'backup-start', 'backup-restore', 'backup-discard']) {
+      await go('backups');
+      const opened = await act(action).elementHandle();
+      let release;
+      hold = new Promise((resolve) => {
+        release = resolve;
+      });
+      const sent = page.waitForRequest(origin + '/api/v1/nodes/local/backup-status');
+      await opened.click();
+      await sent;
+      // Use the ordinary server picker while the old read is outstanding.
+      await by('.nodeSelect').selectOption('edge', { force: true });
+      await by('.hero h2').filter({ hasText: 'edge-fixture' }).waitFor();
+      release();
+      hold = null;
+      await page.waitForFunction((button) => !button.dataset.pending, opened);
+      assert.equal(await by('dialog[open]').count(), 0, action);
+      assert.deepEqual(writes, []);
+      await by('.nodeSelect').selectOption('local', { force: true });
+      await by('.hero h2').filter({ hasText: 'panel-fixture' }).waitFor();
+    }
+
+    // Navigation has changed the URL but the old dialog has not closed yet.
+    await go('backups');
+    await act('backup-setup').click();
+    await fields();
+    await by('[data-form=backup-storage]').evaluate((form) => {
+      location.hash = '#overview';
+      form.requestSubmit();
+    });
+    await by('.hero').waitFor();
+    assert.deepEqual(writes, []);
+    await go('backups');
+    await act('backup-discard').click();
+    await act('confirm').evaluate((button) => {
+      location.hash = '#overview';
+      button.click();
+    });
+    await by('.hero').waitFor();
+    assert.deepEqual(writes, []);
+
+    await go('backups');
+    await act('backup-setup').click();
+    await fields();
+    assert.match(await by('#modal-title').innerText(), /panel-fixture.*local/);
+    await by('dialog [type=submit]').click();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    assert.deepEqual(writes, [{ node: 'local', op: 'backup-save' }]);
+
+    await page.setViewportSize({ width: 320, height: 740 });
+    await go('placement/lost-launch');
+    await by('#placement-state [data-state=running]').waitFor();
+    plan.state = plan.targets[0].state = 'unknown';
+    await by('#placement-state [data-state=unknown]').waitFor();
+    assert.equal(await act('stop-source').count(), 0);
+    assert.match(await by('#placement-state').innerText(), /Повторного запуска не будет/);
+    assert.match(await by('#deploy-dock [data-state=unknown]').innerText(), /Требует проверки/);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    plan.state = plan.targets[0].state = 'done';
+    await act('placement-detail').click();
+    await act('stop-source').waitFor();
+    await by('#deploy-dock [data-state=done]').waitFor();
+    assert.equal(api.commands('panel/placement-start').length, 0);
+    assert.equal(api.commands('panel/placement-stop').length, 0);
+    api.check();
+    await hits();
+    console.log(
+      'ok  backup forms stay with the reviewed server and placement reconciliation does not redeploy',
+    );
+  } finally {
+    await page.close();
+  }
+};

@@ -34,6 +34,7 @@ import {
   rememberProxyTransition,
 } from './client.js';
 import { nodeName } from './targets.js';
+import { domainPolicy } from './domain-policy.js';
 import { confirmDetach, parseNames } from './catalog.js';
 import { reviewPorts } from './firewall.js';
 
@@ -208,7 +209,10 @@ function dashboard(ctx) {
           <span class="gateway-symbol">${icon(engine[2], 24)}</span>
           <div class="col tight">
             <small class="break">${ctx.title}</small>
-            <h2>${engine[0]} ${info.version ? html`<small>v${info.version}</small>` : ''}</h2>
+            <h2>
+              ${engine[0]}
+              ${mode !== 'none' && info.version ? html`<small>на сервере · v${info.version}</small>` : ''}
+            </h2>
           </div>
         </div>
         <div class="row">
@@ -218,10 +222,13 @@ function dashboard(ctx) {
       </div>
       ${info.warning ? html`<div class="error">${info.warning}</div>` : ''}
       ${
-        info.pinned_version && info.version && info.pinned_version !== info.version
+        mode !== 'none' && info.pinned_version && info.pinned_version !== info.version
           ? html`<div class="proxy-callout">
-              <span>Для новых установок · ${engine[0]} v${info.pinned_version}</span>
-              ${help('На сервере установлена другая версия. Обновление панели не заменяет действующий прокси.', 'Версия прокси')}
+              <span
+                >${info.version ? '' : 'Версия на сервере не определена. '}Версия для установки
+                через Arivo · ${engine[0]} v${info.pinned_version}</span
+              >
+              ${help('Arivo сверяет архив этой версии с контрольной суммой. После обновления панели действующий прокси сохраняется. Перед заменой проверьте маршруты и сертификаты.', 'Версия прокси')}
             </div>`
           : ''
       }
@@ -829,7 +836,9 @@ async function editor(host, kind) {
 }
 on('new-route', (kind) => editor('', kind));
 function routePorts(p) {
-  if (!p || p.template === 'adminer') return [];
+  if (!p || p.runtime.publication_pending) return [];
+  const rules = domainPolicy(p);
+  if (rules.local || rules.single) return [];
   return [
     ...(p.template !== '3x-ui' && p.port ? [p.port] : []),
     ...Object.keys(p.runtime.tcp_targets || {}),

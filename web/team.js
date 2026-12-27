@@ -23,6 +23,7 @@ export const roles = {
   owner: 'Владелец',
 };
 export const zones = {
+  clients: 'Клиенты VPN и прокси',
   requests: 'Входящие обращения',
   dependencies: 'Зависимости приложений',
   'git-write': 'Запись обновлений в новую ветку Git',

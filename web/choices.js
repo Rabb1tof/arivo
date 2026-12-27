@@ -25,16 +25,20 @@ function focusOption(index, scroll = true) {
 }
 function choose(index) {
   const { select, options } = active;
-  if (!options[index] || options[index].disabled) return;
+  const option = options[index];
+  if (!option || option.disabled || option.hidden || select.options[option.index] !== option)
+    return;
   dismiss();
-  if (select.selectedIndex === index || !select.isConnected) return;
-  select.selectedIndex = index;
+  // Hidden native options have no row in this list. Use the actual DOM
+  // index for the submitted value, including after reopening the menu.
+  if (select.selectedIndex === option.index || !select.isConnected) return;
+  select.selectedIndex = option.index;
   select.dispatchEvent(new Event('input', { bubbles: true }));
   select.dispatchEvent(new Event('change', { bubbles: true }));
 }
 function open(select) {
   dismiss(false);
-  const options = Array.from(select.options);
+  const options = Array.from(select.options).filter((o) => !o.hidden);
   const enabled = options.map((o, i) => (o.disabled ? -1 : i)).filter((i) => i >= 0);
   if (!enabled.length) return;
   const list = document.createElement('div');
@@ -78,7 +82,8 @@ function open(select) {
   const abort = new AbortController();
   active = { select, list, options, enabled, abort, prefix: '', typed: 0 };
   list.focus({ preventScroll: true });
-  focusOption(enabled.includes(select.selectedIndex) ? select.selectedIndex : enabled[0]);
+  const selected = options.findIndex((o) => o.selected);
+  focusOption(enabled.includes(selected) ? selected : enabled[0]);
   list.onpointermove = (e) => {
     const row = e.target.closest('[role=option]');
     if (row && e.pointerType !== 'touch') focusOption(Number(row.dataset.index), false);

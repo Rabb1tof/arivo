@@ -111,20 +111,39 @@ def registry_update(panel, item, server, versions, tag, digest):
     assert not panel.node("dependency-plan", dict(source,release=report["release"]))["changed"]
     assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == original_tag
     assert not mutate(panel, "project-version", id=item["id"])["available"]
-    print("ok  private registry digest check with no layer reads, stale tag refusal, pinned image and fresh report")
-    return new
+    assert original_tag != actual
+    config = dict(project=new["project"], instance=new["instance"], method="docker", source=tag,
+                  connections=new["connections"], env={"ARIVO_PIN_TEST": "changed"})
+    edited = mutate(panel, "deploy", config=config, edit=True, merge_env=True)
+    assert edited["runtime"]["previous"] == new["runtime"]["release"]
+    assert edited["runtime"]["registry_manifests"] == new["runtime"]["registry_manifests"]
+    assert "ARIVO_PIN_TEST" in edited["variables"]
+    assert root("docker", "inspect", "-f", "{{.Image}}", key(edited)) == actual
+    assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == original_tag
+    assert not mutate(panel, "project-version", id=item["id"])["available"]
+    restored = mutate(panel, "lifecycle", id=item["id"], action="rollback")
+    assert restored["runtime"]["release"] == new["runtime"]["release"]
+    assert "ARIVO_PIN_TEST" not in restored["variables"]
+    assert root("docker", "inspect", "-f", "{{.Image}}", key(restored)) == actual
+    assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == original_tag
+    print("ok  private registry checked digest survives an env-only edit and rollback without retagging")
+    return restored
 
 
 def local_compose_update(panel, item, image, build, info):
     require_guest()
     source = dict(id=item["id"], release=item["runtime"]["release"], reference="")
+    original_image = info(item["runtime"]["primary"].split(":", 1)[1])["Image"]
     build(image, "4", broken=True)
     broken = panel.node("dependency-plan", source)
     assert broken["changed"]
     failure = mutate(panel, "dependency-apply", expected=400, **confirm(broken))
     assert "восстановлен" in failure["error"], failure
     active = projects(panel)[item["id"]]
+    restored = info(active["runtime"]["primary"].split(":", 1)[1])
+    assert restored["State"]["Running"] and restored["Image"] == original_image
     assert active["runtime"]["running"] and active["runtime"]["release"] == source["release"]
+    print("ok  first project read after failed Compose update matches the restored container")
     target = build(image, "5")
     plan = panel.node("dependency-plan", source)
     assert plan["artifacts"][0]["target"] == target

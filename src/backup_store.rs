@@ -163,6 +163,17 @@ pub(super) struct Repository {
     location: String,
     pass: tempfile::NamedTempFile,
 }
+// The index is newest first. Protect the newest restorable snapshot even
+// when it falls outside the configured limit. Never prune by tag alone.
+fn expired<'a>(rows: &'a [Snapshot], id: &str, keep: usize) -> BTreeSet<&'a str> {
+    let own = rows.iter().filter(|r| r.id == id);
+    let protected = own.clone().find(|r| r.verified()).map(|r| &r.snapshot);
+    own.skip(keep)
+        .filter(|r| Some(&r.snapshot) != protected)
+        .map(|r| r.snapshot.as_str())
+        .collect()
+}
+
 impl Repository {
     /// A single-use repository for a placement. Never use the node's configured
     /// bucket, password, retention policy or snapshot index for this operation.
@@ -289,14 +300,15 @@ impl Repository {
         let mut current = self
             .entries()?
             .into_iter()
-            .map(|r| (r.snapshot.clone(), r))
+            .enumerate()
+            .map(|(index, r)| (r.snapshot.clone(), (index, r)))
             .collect::<BTreeMap<_, _>>();
         let mut rows = Vec::new();
         for entry in serde_json::from_slice::<Vec<Value>>(&raw)? {
             let hash = text(&entry, "id")?;
             ensure!(valid_hash(hash), "Некорректный номер копии");
-            if let Some(row) = current.remove(hash) {
-                rows.push(row);
+            let (order, row) = if let Some(known) = current.remove(hash) {
+                known
             } else {
                 let raw = output(
                     self.command().args(["dump", hash, "/arivo-info.json"]),
@@ -307,18 +319,24 @@ impl Repository {
                 .context("Не удалось прочитать состав копии")?;
                 let mut row: Snapshot = serde_json::from_slice(&raw)?;
                 row.validate()?;
-                ensure!(
-                    entry["tags"].as_array().is_some_and(
-                        |tags| tags.contains(&json!(crate::runtime::workload_id(&row.id)))
-                    ),
-                    "Копия другого инстанса"
-                );
                 row.snapshot = hash.to_owned();
                 row.checked = 0;
-                rows.push(row);
-            }
+                (usize::MAX, row)
+            };
+            ensure!(
+                entry["hostname"] == self.settings.namespace
+                    && entry["tags"]
+                        .as_array()
+                        .is_some_and(|tags| tags.contains(&json!(TAG))
+                            && tags.contains(&json!(crate::runtime::workload_id(&row.id)))),
+                "Копия другого инстанса"
+            );
+            rows.push((order, row));
         }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.created));
+        // Snapshot timestamps have only second precision. Retain the local
+        // order for ties instead of relying on the provider's listing order.
+        rows.sort_by_key(|(index, r)| (std::cmp::Reverse(r.created), *index));
+        let rows: Vec<_> = rows.into_iter().map(|(_, r)| r).collect();
         self.save(&rows)?;
         Ok(rows)
     }
@@ -357,29 +375,44 @@ impl Repository {
         let mut entries = self.entries()?;
         entries.insert(0, row.clone());
         self.save(&entries)?;
-        if entries.iter().filter(|v| v.id == row.id).count() > self.settings.keep as usize {
+        self.trim(&entries, &row).await?;
+        Ok(row)
+    }
+
+    async fn trim(&self, entries: &[Snapshot], saved: &Snapshot) -> Result<()> {
+        let keep = self.settings.keep as usize;
+        let old = expired(entries, &saved.id, keep);
+        if old.is_empty() {
+            return Ok(());
+        }
+        let current = self.sync().await?;
+        ensure!(
+            current
+                .iter()
+                .any(|r| r.id == saved.id && r.snapshot == saved.snapshot),
+            "Новая копия недоступна, очистка отменена"
+        );
+        let eligible = expired(&current, &saved.id, keep);
+        let ids: Vec<_> = eligible
+            .intersection(&old)
+            .copied()
+            .filter(|hash| *hash != saved.snapshot)
+            .collect();
+        for batch in ids.chunks(128) {
             output(
-                self.command().args([
-                    "forget",
-                    "--host",
-                    &self.settings.namespace,
-                    "--tag",
-                    &format!("{TAG},{tag}"),
-                    "--group-by",
-                    "host,tags",
-                    "--keep-last",
-                    &self.settings.keep.to_string(),
-                    "--prune",
-                    "--quiet",
-                ]),
+                self.command()
+                    .args(["forget", "--prune", "--quiet"])
+                    .args(batch),
                 7200,
                 2 * 1024 * 1024,
             )
             .await
-            .context("Копия записана. Ошибка очистки старых копий, проверьте хранилище")?;
+            .context("Копия сохранена. Ошибка очистки старых копий, проверьте хранилище")?;
+        }
+        if !ids.is_empty() {
             self.sync().await?;
         }
-        Ok(row)
+        Ok(())
     }
     // Do not trust the encrypted size or the remote estimate. Ask restic
     // about the actual snapshot before creating any restored files.
@@ -432,33 +465,32 @@ impl Repository {
         );
         Ok(())
     }
-    pub fn verified(&self, row: &mut Snapshot) -> Result<()> {
+    pub async fn verified(&self, row: &mut Snapshot) -> Result<()> {
         let mut all = self.entries()?;
         row.checked = now();
         *all.iter_mut()
             .find(|i| i.snapshot == row.snapshot)
             .context("Копия больше недоступна")? = row.clone();
-        self.save(&all)
+        self.save(&all)?;
+        self.trim(&all, row).await
     }
 }
-pub(super) fn status(root: &Path) -> Result<Value> {
+pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
+    let query = listing::Query::parse(data)?;
+    let mut rows = Vec::new();
+    let mut keep = 0;
     let s = work(root)?.join(SETTINGS);
-    let mut result = json!({"executor":true,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
+    let mut result = json!({"executor":true,"backup_window":true,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
     result["trials"] = json!(recovery::trials(&work(root)?)?);
     if s.try_exists()? {
         let settings = Settings::load(root)?;
         result["settings"] = settings.public(root);
+        keep = settings.keep as usize;
         if restic().is_file() {
-            let repo = Repository::new(root, settings)?;
-            result["items"] = json!(
-                repo.entries()?
-                    .into_iter()
-                    .take(400)
-                    .map(|r| r.public())
-                    .collect::<Vec<_>>()
-            );
+            rows = Repository::new(root, settings)?.entries()?;
         }
     }
+    query.page(&mut result, &rows, keep)?;
     Ok(result)
 }
 pub(super) async fn configure(root: &Path, data: &Value) -> Result<Value> {
@@ -478,7 +510,7 @@ pub(super) async fn configure(root: &Path, data: &Value) -> Result<Value> {
         serde_json::to_vec(&repo.settings)?,
         0o600,
     )?;
-    status(root)
+    status(root, &json!({}))
 }
 
 #[cfg(test)]
@@ -489,9 +521,38 @@ mod tests {
     fn local_settings() -> Value {
         json!({"settings":{"kind":"local","password":"testing-secret-never-print","namespace":"sandbox","keep":1},"stored":true,"initialize":true})
     }
+
+    #[test]
+    fn keep_one_retains_the_last_verified_copy_until_a_new_check_succeeds() {
+        let mut rows: Vec<_> = (1..=4)
+            .rev()
+            .map(|n| Snapshot {
+                id: "one:dev".into(),
+                snapshot: digest(format!("row-{n}")),
+                created: n,
+                checked: if n == 1 { 2 } else { 0 },
+                ..Default::default()
+            })
+            .collect();
+        rows[1].id = "two:prod".into();
+        let old = rows[3].snapshot.clone();
+        let failed = rows[2].snapshot.clone();
+        assert!(expired(&rows[2..], "one:dev", 1).is_empty());
+        assert_eq!(
+            expired(&rows, "one:dev", 1),
+            BTreeSet::from([failed.as_str()])
+        );
+        assert!(expired(&rows, "one:dev", 2).is_empty());
+        rows[0].checked = 5;
+        assert_eq!(
+            expired(&rows, "one:dev", 1),
+            BTreeSet::from([old.as_str(), failed.as_str()])
+        );
+    }
     #[test]
     fn destinations_and_secret_boundaries() -> Result<()> {
         let d = tempfile::tempdir()?;
+        assert_eq!(status(d.path(), &json!({}))?["backup_window"], true);
         for (kind, options) in [
             (
                 "s3",
@@ -629,8 +690,37 @@ mod tests {
         repo.unpack(&restored, dest.path()).await?;
         assert_eq!(regular(dest.path(), "proof", 256)?, b"data-2");
         assert_eq!(restored.checked, 0);
-        repo.verified(&mut restored)?;
+        repo.verified(&mut restored).await?;
         assert!(repo.select("one:dev", &latest.snapshot)?.checked > 0);
+        // A failed check never enters verified(). Both the failed snapshot
+        // and a later replacement must leave the known-good copy available.
+        for n in 3..=4 {
+            let stage = stage(root)?;
+            write_atomic(&stage.path().join("proof"), format!("data-{n}"), 0o600)?;
+            let mut next = repo
+                .archive(
+                    stage.path(),
+                    Snapshot {
+                        id: "one:dev".into(),
+                        fingerprint: digest(format!("release-{n}")),
+                        release: "b".repeat(32),
+                        created: now(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            assert_eq!(repo.sync().await?.len(), 3);
+            assert!(repo.select("one:dev", &latest.snapshot)?.verified());
+            if n == 4 {
+                let check = super::super::stage(root)?;
+                repo.unpack(&next, check.path()).await?;
+                assert_eq!(regular(check.path(), "proof", 256)?, b"data-4");
+                repo.verified(&mut next).await?;
+                assert!(repo.select("one:dev", &next.snapshot)?.verified());
+                assert!(repo.select("one:dev", &latest.snapshot).is_err());
+                assert_eq!(repo.sync().await?.len(), 2);
+            }
+        }
         assert!(repo.select("two:prod", &saved[1].snapshot).is_ok());
         Ok(())
     }

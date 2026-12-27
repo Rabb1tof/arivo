@@ -3,7 +3,6 @@
 //! Local names share a trust anchor across switches; the issuer key never
 //! leaves root's state directory or Caddy's original protected PKI.
 use crate::{
-    broker::{output, program},
     gateway::Engine,
     routes::{self, Route},
     traefik::Certificates,
@@ -661,28 +660,37 @@ pub async fn schedule(keep: bool) -> Result<()> {
     } else {
         RENEW_UNIT.to_string()
     };
+    ensure_schedule(Path::new(SERVICE), Path::new(TIMER), &service).await
+}
+
+async fn ensure_schedule(unit: &Path, timer: &Path, service: &str) -> Result<()> {
+    use crate::gateway::units;
     let mut changed = false;
-    for (name, expected) in [(SERVICE, service.as_str()), (TIMER, RENEW_TIMER)] {
-        if let Ok(old) = fs::read_to_string(name) {
+    for (name, expected) in [(unit, service), (timer, RENEW_TIMER)] {
+        if routes::trusted_file(name)? {
+            let old = fs::read_to_string(name)?;
             if old == expected {
                 continue;
             }
             ensure!(
-                old == RENEW_UNIT || old == RENEW_UNIT.replace("/usr/local/bin/arivo", RENEW_BIN),
+                name == unit
+                    && (old == RENEW_UNIT
+                        || old == RENEW_UNIT.replace("/usr/local/bin/arivo", RENEW_BIN)),
                 "Чужая служба продления сертификатов"
             );
         }
-        write_atomic(Path::new(name), expected, 0o644)?;
+        write_atomic(name, expected, 0o644)?;
         changed = true;
     }
-    if changed {
-        output(program("/usr/bin/systemctl").arg("daemon-reload"), 25, 8192).await?;
-        output(
-            program("/usr/bin/systemctl").args(["enable", "--now", "arivo-gateway-renew.timer"]),
-            25,
-            8192,
-        )
-        .await?;
+    // A previous invocation may have written the files but failed either
+    // activation step. Identical bytes are not evidence of a working timer.
+    if changed || !units::renewal_ready().await.unwrap_or(false) {
+        units::control(&["daemon-reload"]).await?;
+        units::control(&["enable", "--now", units::TIMER]).await?;
+        ensure!(
+            units::renewal_ready().await?,
+            "Не подтверждён запуск таймера продления сертификатов"
+        );
     }
     Ok(())
 }
@@ -715,6 +723,53 @@ pub async fn renew(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn renewal_retains_retry_after_partial_unit_install_and_checks_both_states() -> Result<()>
+    {
+        use crate::gateway::units;
+        for failure in ["fail-reload", "fail-enable", "skip-enable"] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let service = root.join("arivo-gateway-renew.service");
+            let timer = root.join(units::TIMER);
+            fs::write(root.join("systemctl.sh"), units::SCRIPT)?;
+            fs::write(root.join(failure), "")?;
+            units::FIXTURE
+                .scope(root.into(), async {
+                    assert!(ensure_schedule(&service, &timer, RENEW_UNIT).await.is_err());
+                    assert_eq!(fs::read_to_string(&service)?, RENEW_UNIT);
+                    assert_eq!(fs::read_to_string(&timer)?, RENEW_TIMER);
+                    ensure_schedule(&service, &timer, RENEW_UNIT).await?;
+                    assert!(units::renewal_ready().await?);
+                    for marker in [
+                        "arivo-gateway-renew.timer.enabled",
+                        "arivo-gateway-renew.timer.active",
+                    ] {
+                        fs::remove_file(root.join(marker))?;
+                        ensure_schedule(&service, &timer, RENEW_UNIT).await?;
+                        assert!(units::renewal_ready().await?);
+                    }
+                    fs::write(root.join("arivo-gateway-renew.service.stale"), "")?;
+                    ensure_schedule(&service, &timer, RENEW_UNIT).await?;
+                    assert!(units::renewal_ready().await?);
+                    let before = fs::read_to_string(root.join("calls"))?
+                        .matches("daemon-reload")
+                        .count();
+                    assert_eq!(before, 5);
+                    ensure_schedule(&service, &timer, RENEW_UNIT).await?;
+                    assert_eq!(
+                        before,
+                        fs::read_to_string(root.join("calls"))?
+                            .matches("daemon-reload")
+                            .count()
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn returning_to_traefik_archives_only_the_older_single_name_and_preserves_the_account()
     -> Result<()> {

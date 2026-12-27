@@ -419,6 +419,7 @@ async function render() {
       'infrastructure',
       'ssh-users',
       'workflows',
+      'backups',
     ].includes(state.route)
   )
     state.route = 'overview';
@@ -431,7 +432,9 @@ async function render() {
   try {
     const result = await (
       isRestricted() &&
-        !['settings', 'requests', 'infrastructure', 'ssh-users', 'workflows'].includes(state.route)
+        !['settings', 'requests', 'infrastructure', 'ssh-users', 'workflows', 'backups'].includes(
+          state.route,
+        )
         ? memberPage
         : routes[state.route][1]
     )(signal);

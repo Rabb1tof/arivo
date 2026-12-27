@@ -24,7 +24,7 @@ sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channe
   sha256sum -c SHA256SUMS
   cp arivo-linux-x86_64.gz saved
   printf broken > arivo-linux-x86_64.gz
-  if sudo sh install.sh panel --local > "$scratch/invalid" 2>&1; then
+  if sudo sh install.sh panel --local --profile all > "$scratch/invalid" 2>&1; then
     echo 'Corrupted download accepted'
     exit 1
   fi
@@ -33,7 +33,7 @@ sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channe
 )
 python3 -u tests/lab_bootstrap.py "$binary" "$scratch/test.pem"
 python3 -u tests/lab_lan.py
-"${installer[@]}" sh "$channel/install.sh" panel --local > "$scratch/setup"
+"${installer[@]}" sh "$channel/install.sh" panel --local --profile all > "$scratch/setup"
 cmp "$binary" /usr/local/bin/arivo
 test "$(systemctl show arivo -p User --value)" = arivo
 curl -fsS http://127.0.0.1:8731/healthz
@@ -75,6 +75,7 @@ python3 -u tests/lab_stream.py
 python3 -u tests/lab_deploy.py
 if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     python3 -u tests/lab_catalog.py
+    python3 -u tests/lab_clients.py
     python3 -u tests/lab_maintenance.py
     python3 -u tests/lab_systemd.py
     python3 -u tests/lab_os_access.py
@@ -99,8 +100,27 @@ python3 -u tests/lab_cleanup.py
 python3 -u tests/lab_examples.py
 python3 -u tests/lab_external.py
 python3 -u tests/lab_registry.py
-"${installer[@]}" sh "$channel/install.sh" panel --local > "$scratch/reinstall"
+"${installer[@]}" sh "$channel/install.sh" panel --local --profile all > "$scratch/reinstall"
 grep -q 'Настройки владельца сохранены' "$scratch/reinstall"
+if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    before_policy=$(sudo sha256sum /etc/arivo/permissions.json)
+    "${installer[@]}" sh "$channel/install.sh" panel --local --with-tools > "$scratch/with-tools"
+    grep -q 'Основные инструменты' "$scratch/with-tools"
+    for binary_tool in /usr/bin/git /usr/bin/ssh /usr/bin/ssh-keygen /usr/bin/ssh-keyscan /usr/bin/restic /usr/sbin/smartctl; do
+        test -x "$binary_tool"
+    done
+    sudo docker compose version
+    sudo docker buildx version
+    "${installer[@]}" sh "$channel/install.sh" panel --local --with-tools > "$scratch/repeat-tools"
+    if grep -q 'Установить или запустить' "$scratch/repeat-tools"; then
+        echo 'A second installation still requests installed tools' >&2
+        exit 1
+    fi
+    [[ "$before_policy" == "$(sudo sha256sum /etc/arivo/permissions.json)" ]]
+    echo 'ok  installer_tools_preflight_skips_installed_packages_preserves_permissions'
+fi
+# Restic configuration and the index live outside the update snapshots.
+sudo find /var/lib/arivo-executor/recovery -maxdepth 1 -type f -name '*.json' -exec sha256sum {} + > "$scratch/backup-metadata" 2>/dev/null || sudo test ! -d /var/lib/arivo-executor/recovery
 # Sign a test executable that fails its service health check.
 cat > "$scratch/bad" <<'STUB'
 #!/bin/sh
@@ -115,15 +135,23 @@ python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["last"]["state"
 cmp "$binary" /usr/local/bin/arivo
 curl -fsS http://127.0.0.1:8731/healthz
 echo "ok  signed_installer_and_automatic_rollback"
+sudo test -s /var/lib/arivo-executor/update-recovery/arivo.sqlite
+if [[ -s "$scratch/backup-metadata" ]]; then
+    sudo sha256sum --status -c "$scratch/backup-metadata"
+    echo "ok  failed_start_keeps_backup_repository_configuration"
+fi
 # Restore the functional test channel before exercising the standalone uninstaller.
 sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channel"
 python3 -u tests/lab_uninstall.py "$channel/uninstall.sh"
 
 # Both installer choices must work through a real terminal despite the curl pipe.
 for choice in 2 1; do
-    printf 'invalid\n1\ninvalid\n1\ninvalid\n%s\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh" /dev/null > "$scratch/tty"
+    printf 'invalid\n1\ninvalid\n1\ninvalid\n%s\na\n\n\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh" /dev/null > "$scratch/tty"
+    grep -q 'Основные инструменты' "$scratch/tty"
     grep -q 'Прокси сайтов · Caddy' "$scratch/tty"
     grep -q 'Способ установки' "$scratch/tty"
+    grep -q 'Разрешить всё' "$scratch/tty"
+    sudo grep -q '"unlimited-writes"' /etc/arivo/permissions.json
     grep -q 'Ваш выбор' "$scratch/tty"
     test "$(sudo cat /etc/arivo/panel-mode)" = native
     grep -q 'http://localhost:8731' "$scratch/tty"

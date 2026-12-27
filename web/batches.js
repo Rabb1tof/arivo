@@ -62,7 +62,7 @@ function result(plan) {
   const active = ['waiting', 'running'].includes(plan.state);
   return card(
     'Очередь · ' + labels[plan.state],
-    html`<div class="col">
+    html`<div class="col" data-generation="${plan.generation}">
       <small>Окно запуска · ${stamp(plan.start)} — ${stamp(plan.end)}</small>
       ${lines(plan)}
       ${active ? html`<div>${button('wave-stop', 'Приостановить', { id: plan.id })}</div>` : ''}
@@ -263,21 +263,27 @@ for (const [action, title, copy] of [
     'Откроется новое окно на один час. Успешные шаги пропускаются. Сначала повторим проверку версии и копии.',
   ],
 ]) {
-  on(action, (id) =>
-    confirmAction(
+  on(action, (id, b) => {
+    const generation = Number(b.closest('[data-generation]')?.dataset.generation);
+    if (!Number.isSafeInteger(generation)) throw Error('Обновите страницу для проверки очереди.');
+    return confirmAction(
       title + '?',
       copy,
       title,
       async () => {
         await panel(action === 'wave-resume' ? 'app-update-resume' : 'app-update-stop', {
           id,
+          generation,
+          ...(action === 'wave-resume'
+            ? {}
+            : { intent: action === 'wave-stop' ? 'pause' : 'cancel' }),
           confirm: true,
         });
         refresh();
       },
       action === 'wave-cancel' ? 'danger' : 'primary',
-    ),
-  );
+    );
+  });
 }
 on('wave-open', () => go('updates', 'apps'));
 export async function batches(signal) {

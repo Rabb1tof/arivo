@@ -1,5 +1,6 @@
 """Install the exact generated curl command from a private loopback HTTPS mirror."""
 import functools
+import json
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -53,9 +54,21 @@ def check_command(www, temp, channel):
             target.write_bytes(original)
     print("ok  one_liner_refuses_changed_loader_manifest_signature_or_binary")
     invoke(True, short=True)
+    policy="/etc/arivo/permissions.json"
+    assert root("stat","-c","%u:%a",policy)=="0:600"
+    assert json.loads(root("cat",policy))["enabled"]==[]
+    assert "sudo arivo" not in root("arivo","settings","--show")
+    root("arivo","settings","--profile","manual")
+    assert "unlimited-writes" not in json.loads(root("cat",policy))["enabled"]
+    root("arivo","settings","--profile","all")
+    current=json.loads(root("cat",policy))
+    assert {"updates","network","apps","clients","auto-deploy"}.issubset(current["enabled"])
+    assert "unlimited-writes" in current["enabled"]
     print("ok  readme_curl_pipe_installs_without_root_shell_or_interactive_stdin")
     pid = root("systemctl", "show", "arivo", "-p", "MainPID", "--value")
     invoke(True)
+    assert json.loads(root("cat",policy))==current
+    print("ok  local_permissions_require_opt_in_and_survive_reinstall")
     assert int(pid) > 0 and pid == root("systemctl", "show", "arivo", "-p", "MainPID", "--value")
     print("ok  one_liner_downloads_and_installs_over_verified_https")
     print("ok  same_binary_reinstall_does_not_restart_the_panel")

@@ -44,6 +44,7 @@ import {
 } from './code-profiles.js';
 import { checkDraft, verifyDraft } from './deploy-tools.js';
 import { domainEditor, domainValues } from './domain-fields.js';
+import { domainPolicy, checkDomains } from './domain-policy.js';
 import { freshDraft, freshFields, personalEnv, setupPersonal } from './personal.js';
 import { readCatalog, chooseName, chooseZone, inventory, changeCatalog } from './catalog.js';
 import { methods, header } from './projects.js';
@@ -518,6 +519,8 @@ function invalidatePreview(f) {
   $('#map-preview').replaceChildren();
   delete f.dataset.preview;
   delete f.dataset.hash;
+  delete f.dataset.revision;
+  delete f.dataset.buildReview;
   $('#route-summary').hidden = !f.elements.paths.value.trim();
   const submit = f.querySelector('button[type=submit]');
   if (submit.textContent === 'Подтвердить запуск')
@@ -646,7 +649,7 @@ export async function editor(signal) {
             >${help(directHint + ' Укажите внутренний порт для приложения. Бот может работать без порта. Порты контейнера ниже 1024 получают на сервере номер 18000 плюс номер порта.', 'Порты без прокси')}
           </div>
           <div class="target-names" id="target-names">${chooseName(free)}</div>
-          ${domainEditor('domains', fork ? [] : p.domains, !fork && p.redirect_aliases)}
+          ${domainEditor('domains', fork ? [] : p.domains, !fork && p.redirect_aliases, false, domainPolicy({ template: recipe?.id }))}
           <div class="target-zones" id="target-zones">${chooseZone(book.zones)}</div>
           <div id="domain-hint"></div>
           <div id="launch-port">
@@ -946,6 +949,7 @@ async function preview(f) {
     html`<div class="domainExample">
       <b>${f.recipe ? f.recipe.name + ' · ' + f.recipe.version : 'Изменения при деплое'}</b>
       ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
+      ${(f.existing || result.build_review) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
       ${telegram}
       ${usesYaml(f) ? html`<small>${serverTitle(target)} · После запуска проверенный файл Compose сохранится для обновлений.</small>` : ''}
       ${connectionPreview(resolved)} ${dnsReview(resolved.dns)}
@@ -971,8 +975,13 @@ async function preview(f) {
   $('#route-summary').hidden = true;
   f.dataset.preview = 'confirmed';
   if (result.hash) f.dataset.hash = result.hash;
+  if (result.build_review) f.dataset.buildReview = result.build_review;
+  else delete f.dataset.buildReview;
+  if (result.revision && f.existing && config.repo) f.dataset.revision = result.revision;
   return (
     !!f.personal ||
+    !!result.build_review ||
+    (f.existing && !!result.deployment_review) ||
     usesYaml(f) ||
     !!f.recipe ||
     result.changes.length > 0 ||
@@ -995,6 +1004,7 @@ onForm('deploy', async (data, f) => {
   try {
     checkDelivery(f);
     const draft = model(f);
+    checkDomains(draft, draft.domains, true);
     checkDns(f, draft);
     const targets = selected(f);
     const current = () =>
@@ -1006,6 +1016,7 @@ onForm('deploy', async (data, f) => {
     if (JSON.stringify(draft) !== JSON.stringify(model(f)))
       throw Error('Настройки изменились. Проверьте запуск заново.');
     if (addressesOnly(f, draft)) {
+      checkDomains(f.initial, draft.domains);
       note.textContent = 'Сохраняем адреса без пересборки приложения…';
       submit.textContent = 'Сохраняем…';
       const changes = { id: f.projectId };
@@ -1048,7 +1059,12 @@ onForm('deploy', async (data, f) => {
       if (!current() || JSON.stringify(draft) !== JSON.stringify(model(f)))
         throw Error('Настройки изменились. Проверьте путь ещё раз.');
     }
-    if ((draft.method === 'compose' || draft.ports?.length) && f.dataset.preview !== 'confirmed') {
+    if (
+      (draft.method === 'compose' ||
+        draft.ports?.length ||
+        ((f.existing || draft.method === 'docker') && draft.repo)) &&
+      f.dataset.preview !== 'confirmed'
+    ) {
       note.textContent = 'Проверяем настройки. Запуск ещё не начался.';
       submit.textContent = 'Проверяем…';
       if ((await preview(f)) && targets.length === 1) {
@@ -1076,7 +1092,12 @@ onForm('deploy', async (data, f) => {
     const config = model(f);
     f.submittedAccess = true;
     const r = await submitDeployment(
-      { ...payloadFor(f, config), preview: f.dataset.hash },
+      {
+        ...payloadFor(f, config),
+        preview: f.dataset.hash,
+        ...(f.dataset.buildReview ? { reviewed_builds: f.dataset.buildReview } : {}),
+        ...(f.dataset.revision ? { reviewed_revision: f.dataset.revision } : {}),
+      },
       config,
       targets[0],
     );

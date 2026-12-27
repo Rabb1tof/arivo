@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Policy {
     mode: String,
@@ -40,6 +40,9 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    pub(crate) fn automatic(&self) -> bool {
+        self.mode == "auto"
+    }
     fn validate(&self) -> Result<()> {
         ensure!(
             matches!(self.mode.as_str(), "off" | "report" | "auto")
@@ -230,11 +233,23 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
         let active = dir.join("active.json");
         let mut protected = BTreeSet::new();
         let activated = active.try_exists()?;
-        let owner = if activated {
+        // A native cutover or interrupted instance removal needs a fresh
+        // ownership check. No part of it belongs in routine retention.
+        if dir
+            .join(crate::runtime::native_activation::PENDING)
+            .try_exists()?
+            || dir.join("retained.json").try_exists()? && !activated
+        {
+            continue;
+        }
+        let (owner, native) = if activated {
             let current: Deployment = serde_json::from_slice(&read_limited(&active, 1024 * 1024)?)?;
             protected.insert(current.runtime.release);
             protected.extend(current.runtime.previous);
-            current.config.id()
+            (
+                current.config.id(),
+                current.config.method == crate::deploy::Method::Systemd,
+            )
         } else {
             // Staging records ownership before the first clone/build. Without an
             // active release only unfinished, expired work can be proposed.
@@ -243,7 +258,8 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
                 continue;
             }
             let text = String::from_utf8(read_limited(&receipt, 256)?)?;
-            let Some((id, "systemd" | "docker" | "compose")) = text.split_once('\n') else {
+            let Some((id, kind @ ("systemd" | "docker" | "compose"))) = text.split_once('\n')
+            else {
                 continue;
             };
             if !id.split_once(':').is_some_and(|(project, instance)| {
@@ -251,11 +267,34 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
             }) {
                 continue;
             }
-            id.to_owned()
+            (id.to_owned(), kind == "systemd")
         };
         let instance = crate::runtime::workload_id(&owner);
         if dir.file_name().and_then(|v| v.to_str()) != Some(instance.as_str()) {
             continue;
+        }
+        if native {
+            // Older versions could replace the unit before writing any
+            // activation receipt. Keep its script even while disabled.
+            #[cfg(test)]
+            let units = root.join("system");
+            #[cfg(not(test))]
+            let units = Path::new("/etc/systemd/system");
+            let path = units.join(format!("{instance}.service"));
+            if path.is_symlink() || (activated && !path.try_exists()?) {
+                continue;
+            }
+            if path.try_exists()? {
+                let Ok(release) = read_limited(&path, 128 * 1024).and_then(|bytes| {
+                    crate::runtime::native_activation::selected(
+                        std::str::from_utf8(&bytes)?,
+                        &instance,
+                    )
+                }) else {
+                    continue;
+                };
+                protected.insert(release);
+            }
         }
         let mut versions = vec![];
         for rel in directories(&dir)? {
@@ -479,7 +518,24 @@ pub(crate) async fn selected(
     )
 }
 impl Node {
+    async fn cleanup_settings(&self) -> Result<(Policy, Option<uuid::Uuid>)> {
+        self.db
+            .run(|db| {
+                Ok((
+                    crate::store::get(db, "cleanup")?.unwrap_or_default(),
+                    crate::store::get(db, "cleanup-revision")?,
+                ))
+            })
+            .await
+    }
     pub async fn maintenance(&self, op: &str, data: Value) -> Result<Value> {
+        // Keep the preview cancellable. Only the final decision and a
+        // settings commit exclude each other, including manual removals.
+        let _admission = if matches!(op, "save-cleanup" | "cleanup-run") {
+            Some(self.cleanup_gate.try_lock().context("Удаление уже начато или настройки меняются. Новые правила ещё не сохранены. Повторите после завершения.")?)
+        } else {
+            None
+        };
         let policy: Policy = self.db.load("cleanup").await?.unwrap_or_default();
         match op {
             "cleanup-policy" => Ok(
@@ -488,7 +544,25 @@ impl Node {
             "save-cleanup" => {
                 let policy: Policy = serde_json::from_value(data["policy"].clone())?;
                 policy.validate()?;
-                self.db.save("cleanup", &policy).await?;
+                if policy.automatic() {
+                    ensure!(
+                        self.broker.enabled(),
+                        "Для автоматического удаления сначала подключите исполнитель сервера"
+                    );
+                    self.require_feature(crate::local_policy::Feature::AutoCleanup)
+                        .await?;
+                }
+                let revision = uuid::Uuid::new_v4();
+                let next = policy.clone();
+                self.db
+                    .run(move |db| {
+                        let tx = db.transaction()?;
+                        crate::store::put(&tx, "cleanup", &next)?;
+                        crate::store::put(&tx, "cleanup-revision", &revision)?;
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await?;
                 self.db
                     .audit(
                         "cleanup",
@@ -544,9 +618,7 @@ impl Node {
         self.cleanup_at(now()).await
     }
     async fn cleanup_at(&self, ts: i64) -> Result<()> {
-        let Some(rules) = self.db.load::<Policy>("cleanup").await? else {
-            return Ok(());
-        };
+        let (rules, revision) = self.cleanup_settings().await?;
         if !rules.due(ts) || self.db.load::<i64>("last_cleanup").await? == Some(ts / 60) {
             return Ok(());
         }
@@ -559,14 +631,26 @@ impl Node {
                 confirm: None,
             })
             .await?;
-        if rules.mode == "auto" {
+        if rules.automatic() {
+            let _admission = self.cleanup_gate.lock().await;
+            let (current, current_revision) = self.cleanup_settings().await?;
+            if !current.automatic() || current != rules || current_revision != revision {
+                self.db
+                    .audit(
+                        "cleanup",
+                        "Автоочистка отменена. Во время проверки изменились правила.",
+                    )
+                    .await?;
+                return Ok(());
+            }
             let result = self
                 .broker
-                .run(Task::Cleanup {
-                    rules,
-                    confirm: Some(field(&r, "confirmed").into()),
+                .run(Task::AutoCleanup {
+                    rules: current,
+                    confirm: crate::util::text(&r, "confirmed")?.into(),
                 })
                 .await?;
+            drop(_admission);
             self.db
                 .audit(
                     "cleanup",

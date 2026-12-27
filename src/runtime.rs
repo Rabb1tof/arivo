@@ -15,6 +15,11 @@ use std::{
     time::Duration,
 };
 
+#[path = "deploy_review.rs"]
+pub(crate) mod deploy_review;
+#[path = "native_activation.rs"]
+pub(crate) mod native_activation;
+
 pub const SOURCES: &str = "/srv/arivo/sources";
 pub const APPS: &str = "/var/lib/arivo-apps";
 pub fn workload_id(id: &str) -> String {
@@ -504,6 +509,30 @@ pub async fn refs(root: &Path, data: &Value) -> Result<Value> {
     Ok(json!({"items":items}))
 }
 
+fn check_push_head(
+    rows: &[(String, String)],
+    cfg: &Config,
+    old: &Deployment,
+    checked: Option<&str>,
+    create: Option<&str>,
+) -> Result<()> {
+    let head = format!("refs/heads/{}", cfg.branch);
+    let revision = &rows
+        .iter()
+        .find(|(name, _)| name == &head)
+        .context("Ветка Git удалена или недоступна. Автодеплой отменён")?
+        .1;
+    ensure!(
+        if let Some(expected) = create {
+            expected == revision
+        } else {
+            checked == Some(crate::versions::git_check(old, revision).as_str())
+        },
+        "Ветка Git уже изменилась. Устаревший push пропущен"
+    );
+    Ok(())
+}
+
 pub async fn git_head(
     repo: &str,
     git_branch: &str,
@@ -678,6 +707,18 @@ pub fn compose_source(item: &Deployment) -> Result<Vec<u8>> {
         Ok(crate::recipes::bytes(&item.config)?.into_owned())
     }
 }
+/// The release's private snapshot, never a fallback to a mutable workspace.
+pub(crate) fn frozen_compose(root: &Path, item: &Deployment) -> Result<Vec<u8>> {
+    if !item.config.template.is_empty() || !item.config.compose_yaml.is_empty() {
+        return compose_source(item);
+    }
+    read_limited(
+        &control_dir(root, item).join("compose-source.yaml"),
+        256 * 1024,
+    )
+    .context("Нет проверенной копии Compose. Сначала сверьте настройки запуска")
+}
+
 pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Value> {
     cfg.validate()?;
     let access = if cfg.repo.is_empty() {
@@ -695,6 +736,13 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
             // This recipe uses a pinned tag, not a branch. Stage verifies its checkout.
             result["revision"] = json!(crate::templates::PLAINSTATS_COMMIT);
         }
+        deploy_review::attach(
+            &mut result,
+            root,
+            cfg,
+            Some(&crate::recipes::bytes(cfg)?),
+            None,
+        )?;
         return Ok(result);
     }
     if cfg.method != Method::Compose {
@@ -710,13 +758,27 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
                 .await.context("Нет доступа к программе. Проверьте чтение файла и доступ к папкам для пользователя службы")?;
         }
         let mut result = json!({"changes":[], "bind":cfg.host_port(), "service":cfg.source});
-        if placement && !cfg.repo.is_empty() {
-            result["revision"] = json!(git_head(&cfg.repo, &cfg.branch, access.as_ref()).await?);
+        if !cfg.repo.is_empty() && cfg.method == Method::Docker {
+            let (checkout, revision) = review_checkout(root, cfg).await?;
+            let base = inside(&checkout.path().join("repo"), &cfg.directory)?;
+            result["revision"] = json!(revision);
+            deploy_review::attach(&mut result, root, cfg, None, Some(&base))?;
+        } else {
+            if !cfg.repo.is_empty() {
+                result["revision"] =
+                    json!(git_head(&cfg.repo, &cfg.branch, access.as_ref()).await?);
+            }
+            deploy_review::attach(&mut result, root, cfg, None, None)?;
         }
         return Ok(result);
     }
     if !cfg.compose_yaml.is_empty() {
-        return crate::compose::preview(cfg.compose_yaml.as_bytes(), cfg);
+        let bytes = cfg.compose_yaml.as_bytes();
+        let mut result = crate::compose::preview(bytes, cfg)?;
+        if result["choose_service"] != true {
+            deploy_review::attach(&mut result, root, cfg, Some(bytes), None)?;
+        }
+        return Ok(result);
     }
     let d;
     let mut revision = None;
@@ -766,20 +828,29 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
             }
         }
         result["base_images"] = json!(bases);
+        deploy_review::attach(&mut result, root, cfg, Some(&bytes), Some(&base))?;
     }
-    if placement && let Some(commit) = revision {
+    if let Some(commit) = revision {
         result["revision"] = json!(commit);
     }
     Ok(result)
 }
+#[derive(Default)]
+struct GitReview<'a> {
+    checked: Option<(&'a Deployment, &'a str)>,
+    expected_revision: Option<&'a str>,
+    baseline: Option<&'a Deployment>,
+    reviewed_builds: Option<&'a str>,
+    local: Option<deploy_review::Files>,
+}
+
 async fn stage(
     root: &Path,
     cfg: Config,
     previous: Option<String>,
     preview: Option<&str>,
-    reviewed: Option<(&Deployment, &str)>,
     images: Option<&crate::versions::Reviewed>,
-    expected_revision: Option<&str>,
+    git: GitReview<'_>,
 ) -> Result<Deployment> {
     let id = cfg.runtime();
     let dir = state_dir(root, &cfg.id());
@@ -813,6 +884,7 @@ async fn stage(
     fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
     std::os::unix::fs::chown(&work, Some(uid), None)?;
     let c = &item.config;
+    let mut confirmed = None;
     if !c.repo.is_empty() {
         let access = crate::connections::git_for(root, &c.connections.git, &c.project, &c.repo)?;
         item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id, access.as_ref()).await?;
@@ -824,18 +896,31 @@ async fn stage(
                 "Тег Plainstats больше не указывает на проверенный коммит"
             );
         }
-        if let Some(revision) = expected_revision.filter(|s| !s.is_empty()) {
+        if let Some(revision) = git.expected_revision.filter(|s| !s.is_empty()) {
             ensure!(
                 item.runtime.revision == revision,
                 "Ветка Git изменилась. Сначала обновите исходный инстанс или верните нужную ревизию"
             );
         }
-        if let Some((old, check)) = reviewed {
+        if let Some((old, check)) = git.checked {
             ensure!(
                 crate::versions::git_check(old, &item.runtime.revision) == check,
                 "Ветка изменилась после проверки. Проверьте обновления заново"
             );
         }
+        if c.template.is_empty() {
+            let files = deploy_review::git_files(c, &working_dir(&item)?)?;
+            deploy_review::verify_builds(&files, preview, git.reviewed_builds, false)?;
+            confirmed = deploy_review::verify_files(root, git.baseline, &files)?;
+            ensure!(
+                preview.is_none() || confirmed.is_none() || preview == confirmed.as_deref(),
+                "Файл Compose изменился. Откройте предпросмотр заново"
+            );
+            item.runtime.build_inputs = files.builds;
+        }
+    } else if let Some(files) = git.local {
+        confirmed = files.compose;
+        item.runtime.build_inputs = files.builds;
     }
     if c.method == Method::Systemd {
         if crate::code_profiles::needs_file_server(c) {
@@ -884,7 +969,8 @@ async fn stage(
         };
         write_atomic(&meta.join("command"), start, 0o600)?;
     } else {
-        crate::containers::prepare(root, &mut item, preview, images).await?;
+        crate::containers::prepare(root, &mut item, preview.or(confirmed.as_deref()), images)
+            .await?;
     }
     item.config.connections.forget_once();
     if item.config.version.is_empty() {
@@ -965,7 +1051,7 @@ async fn native_start(root: &Path, item: &mut Deployment) -> Result<()> {
     let commands = Path::new(APPS)
         .join(&account)
         .join(format!("{}.sh", item.runtime.release));
-    write_atomic(&commands, script, 0o644)?;
+    write_atomic(&commands, &script, 0o644)?;
     let restart = match c.restart.as_str() {
         "no" => "no",
         "always" => "always",
@@ -1013,6 +1099,10 @@ UMask=0077
         contents.push_str(&format!("CPUQuota={:.0}%\n", c.cpu * 100.))
     }
     contents.push_str("[Install]\nWantedBy=multi-user.target\n");
+    item.runtime.targets = vec![format!("systemd:{unit}")];
+    item.runtime.primary = item.runtime.targets.first().cloned();
+    item.runtime.endpoint = (c.port != 0).then(|| format!("127.0.0.1:{}", c.port));
+    native_activation::begin(root, item, &path, &contents, &script)?;
     write_atomic(&path, contents, 0o644)?;
     for args in [
         vec!["daemon-reload"],
@@ -1021,9 +1111,6 @@ UMask=0077
     ] {
         output(program("/usr/bin/systemctl").args(args), 60, 8192).await?;
     }
-    item.runtime.targets = vec![format!("systemd:{unit}")];
-    item.runtime.primary = item.runtime.targets.first().cloned();
-    item.runtime.endpoint = (c.port != 0).then(|| format!("127.0.0.1:{}", c.port));
     Ok(())
 }
 
@@ -1157,35 +1244,148 @@ pub async fn verify_running(item: &Deployment) -> Result<()> {
     }
     Ok(())
 }
-async fn switch(
+fn check_launch(root: &Path, item: &Deployment) -> Result<()> {
+    ensure!(
+        !state_dir(root, &item.config.id())
+            .join(native_activation::PENDING)
+            .try_exists()?,
+        "Сначала проверьте состояние службы после прерванного запуска"
+    );
+    if item.config.method == Method::Compose {
+        // Old releases may predate the one-shot service check. Do not stop a
+        // working release before validating the model chosen for rollback.
+        let file = control_dir(root, item).join("compose.json");
+        let model: Value = serde_json::from_slice(&read_limited(&file, 1024 * 1024)?)?;
+        crate::compose::check_dependencies(
+            model["services"]
+                .as_object()
+                .context("Нет сервисов Compose")?,
+        )?;
+    }
+    crate::routes::check_addresses(root, &item.config)
+}
+
+async fn process_running(item: &Deployment) -> Result<bool> {
+    if item.config.method == Method::Systemd {
+        let path = unit_file(item);
+        check_unit(&path)?;
+        if path.try_exists()? {
+            let unit = String::from_utf8(read_limited(&path, 128 * 1024)?)?;
+            ensure!(
+                native_activation::selected(&unit, &item.config.runtime())? == item.runtime.release,
+                "Служба указывает на другой релиз. Проверьте конфигурацию systemd и сначала остановите инстанс"
+            );
+        }
+        let state = output(
+            program("/usr/bin/systemctl").args([
+                "show",
+                "--property=ActiveState",
+                "--value",
+                &native_unit(item),
+            ]),
+            6,
+            128,
+        )
+        .await?;
+        return Ok(String::from_utf8(state)?.trim() == "active");
+    }
+    crate::containers::running(item).await
+}
+
+async fn quiesce(root: &Path, item: &mut Deployment, disable: bool) -> Result<()> {
+    // Withdraw the address while it still belongs to this process. A failed
+    // restart must never route to the next tenant of a recycled container IP.
+    crate::routes::suspend_for_removal(root, &item.config.id(), crate::routes::apply).await?;
+    stop(root, item, disable).await?;
+    item.runtime.running = false;
+    item.runtime.publication_pending = false;
+    item.runtime.changed = now();
+    save(root, item)
+}
+
+async fn activate(root: &Path, item: &mut Deployment) -> Result<()> {
+    item.runtime.running = false;
+    item.runtime.publication_pending = false;
+    start(root, item).await?;
+    crate::routes::update(root, item, || save(root, item)).await?;
+    if let Err(error) = native_activation::committed(root, item) {
+        // The live release and its routes are committed. A stale receipt
+        // is reconciled from active.json, never by starting a second copy.
+        eprintln!("Arivo: не удалось снять отметку запуска службы: {error}");
+    }
+    Ok(())
+}
+
+async fn compensate(
+    root: &Path,
+    item: &mut Deployment,
+    stopped: Option<&Deployment>,
+) -> Result<()> {
+    if let Err(failure) = stop(root, item, true).await {
+        // Never start a second release if the first might still be running.
+        // Leave an independently verified process addressable by Stop, while
+        // keeping its routes offline until an explicit, successful activation.
+        if process_running(item).await.unwrap_or(false) {
+            item.runtime.running = true;
+            item.runtime.publication_pending = true;
+            item.runtime.changed = now();
+            save(root, item).context("Процесс работает. Запись состояния не удалась, проверьте инстанс и выполните «Остановить»")?;
+            bail!(
+                "Запуск не завершён, процесс продолжает работать. Выполните «Остановить» и проверьте журнал"
+            );
+        }
+        return Err(failure.context("Запуск не завершён. Остановка процесса не подтверждена, проверьте инстанс и выполните «Остановить»"));
+    }
+    native_activation::cancel(root, item).await?;
+    // A final directory sync may fail after active.json was renamed.
+    if let Some(old) = stopped {
+        save(root, old)?;
+    } else if state_dir(root, &item.config.id())
+        .join("active.json")
+        .try_exists()?
+    {
+        item.runtime.running = false;
+        save(root, item)?;
+    }
+    Ok(())
+}
+
+async fn switch(root: &Path, item: Deployment, previous: Option<Deployment>) -> Result<Deployment> {
+    transition(root, item, previous, true).await
+}
+
+async fn transition(
     root: &Path,
     mut item: Deployment,
-    previous: Option<Deployment>,
+    mut previous: Option<Deployment>,
+    restore_previous: bool,
 ) -> Result<Deployment> {
-    crate::routes::check_addresses(root, &item.config)?;
-    if let Some(old) = previous.as_ref().filter(|o| o.runtime.running) {
-        stop(root, old, false)
+    check_launch(root, &item)?;
+    let restore = restore_previous
+        && previous
+            .as_ref()
+            .is_some_and(|p| p.runtime.running && !p.runtime.publication_pending);
+    if let Some(old) = &mut previous {
+        quiesce(root, old, false)
             .await
             .context("Не удалось остановить старую версию")?;
     }
-    let apply = async {
-        start(root, &mut item).await?;
-        crate::routes::update(root, &item, || save(root, &item)).await
-    }
-    .await;
-    if let Err(e) = apply {
-        let _ = stop(root, &item, true).await;
-        if let Some(mut old) = previous {
-            if old.runtime.running {
-                start(root, &mut old).await.context(
+    if let Err(error) = activate(root, &mut item).await {
+        compensate(root, &mut item, previous.as_ref()).await?;
+        if restore && let Some(old) = previous {
+            check_launch(root, &old).context(
+                "Сбой нового релиза. Проверьте прежнюю конфигурацию перед восстановлением",
+            )?;
+            let mut recovery = old.clone();
+            if let Err(retry) = activate(root, &mut recovery).await {
+                compensate(root, &mut recovery, Some(&old)).await?;
+                return Err(retry.context(
                     "Сбой нового релиза и восстановления прежней версии. Проверьте журнал",
-                )?;
-                crate::routes::update(root, &old, || save(root, &old)).await?;
-                bail!("{e}. Предыдущий релиз восстановлен")
+                ));
             }
-            save(root, &old)?;
+            bail!("{error}. Предыдущий релиз восстановлен")
         }
-        return Err(e);
+        return Err(error);
     }
     if previous
         .as_ref()
@@ -1209,15 +1409,38 @@ pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
     crate::routes::check_addresses(root, cfg)
 }
 
+pub(crate) struct Launch<'a> {
+    pub automatic_from: Option<&'a str>,
+    pub guard_launch: bool,
+    pub reviewed_builds: Option<&'a str>,
+}
+
 pub async fn deploy(
     root: &Path,
     mut cfg: Config,
     preview: Option<&str>,
     check: Option<&str>,
     create: Option<&str>,
+    launch: Launch<'_>,
 ) -> Result<Value> {
     let _lock = lock(root)?;
     configure_access(root, &mut cfg)?;
+    let Launch {
+        automatic_from,
+        guard_launch,
+        reviewed_builds,
+    } = launch;
+    let local = if cfg.method == Method::Compose
+        && cfg.template.is_empty()
+        && cfg.repo.is_empty()
+        && cfg.compose_yaml.is_empty()
+    {
+        let files = deploy_review::git_files(&cfg, Path::new(SOURCES))?;
+        deploy_review::verify_builds(&files, preview, reviewed_builds, true)?;
+        Some(files)
+    } else {
+        None
+    };
     let _one_time = crate::connections::Once::take(root, &cfg)?;
     if !cfg.compose_yaml.is_empty() {
         ensure!(
@@ -1271,23 +1494,59 @@ pub async fn deploy(
     } else {
         None
     };
+    let automatic = automatic_from.map(|id| active(root, id)).transpose()?;
+    if let Some(prior) = &automatic {
+        // The checkout below rechecks this same revision after cloning.
+        // Never accept a tag that happens to match a deleted branch's name.
+        let auth =
+            crate::connections::git_for(root, &cfg.connections.git, &cfg.project, &cfg.repo)?;
+        let head = format!("refs/heads/{}", cfg.branch);
+        let rows = references(&cfg.repo, auth.as_ref(), &[&head]).await?;
+        check_push_head(&rows, &cfg, prior, check, create)?;
+    }
+    let baseline = if guard_launch || automatic.is_some() {
+        let prior = automatic
+            .as_ref()
+            .or(old.as_ref())
+            .context("Нет согласованной конфигурации")?;
+        let child = automatic.is_some() && create.is_some() && old.is_none();
+        deploy_review::require_unchanged(prior, &cfg, child)?;
+        Some(prior)
+    } else {
+        None
+    };
     let images = if let Some((existing, token)) = reviewed
         && cfg.repo.is_empty()
     {
         Some(crate::versions::prepare_project(root, existing, token).await?)
+    } else if let Some(existing) = &old {
+        crate::versions::preserve_images(root, existing, &cfg)?
     } else {
         None
     };
-    let item = stage(
+    let mut item = stage(
         root,
         cfg,
         old.as_ref().map(|p| p.runtime.release.clone()),
-        images.as_ref().map(|r| r.hash.as_str()).or(preview),
-        reviewed,
+        preview.or_else(|| images.as_ref().map(|r| r.hash.as_str())),
         images.as_ref(),
-        create,
+        GitReview {
+            checked: reviewed,
+            expected_revision: create,
+            baseline,
+            reviewed_builds,
+            local,
+        },
     )
     .await?;
+    if check.is_none()
+        && images.is_some()
+        && let Some(previous) = &old
+    {
+        item.runtime
+            .registry_manifests
+            .clone_from(&previous.runtime.registry_manifests);
+    }
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
 /// Checks shared by preflight and activation. A catalog database uses a
@@ -1334,11 +1593,27 @@ pub(crate) async fn stage_received(
             "Редакция шаблона изменилась"
         );
     }
-    stage(root, cfg, None, Some(&pins.hash), None, Some(pins), None).await
+    stage(
+        root,
+        cfg,
+        None,
+        Some(&pins.hash),
+        Some(pins),
+        GitReview::default(),
+    )
+    .await
 }
 
-pub(crate) async fn launch_received(root: &Path, item: Deployment) -> Result<Deployment> {
+pub(crate) async fn launch_received(
+    root: &Path,
+    item: Deployment,
+    before_start: impl FnOnce() -> Result<()>,
+) -> Result<Deployment> {
     check_destination(root, &item.config)?;
+    // Deterministic preflight failures can still safely resume the source.
+    // switch repeats this read immediately before invoking the runtime.
+    check_launch(root, &item)?;
+    before_start()?;
     switch(root, item, None).await
 }
 
@@ -1369,9 +1644,11 @@ pub(crate) async fn apply_dependency_update(
         cfg,
         Some(old.runtime.release.clone()),
         images.map(|review| review.hash.as_str()),
-        None,
         images,
-        revision,
+        GitReview {
+            expected_revision: revision,
+            ..Default::default()
+        },
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}. Запуск текущей версии не прерывался"))?;
@@ -1403,9 +1680,8 @@ pub(crate) async fn apply_template(
         cfg,
         Some(old.runtime.release.clone()),
         Some(&review.hash),
-        None,
         Some(review),
-        None,
+        GitReview::default(),
     )
     .await?;
     switch(root, next, Some(old)).await
@@ -1436,6 +1712,7 @@ fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()
             | "3x-ui"
             | "adguard-home"
             | "headscale"
+            | "vaultwarden"
     ) {
         old.env.clone_from(&current.env);
         old.bind = current.bind;
@@ -1473,13 +1750,12 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
 
 /// The caller already owns deployment.lock for the full source pause.
 pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> Result<Value> {
+    native_activation::reconcile_one(root, &state_dir(root, id)).await?;
     let mut item = active(root, id)?;
     match action {
         Change::Stop => {
-            if item.runtime.running {
-                stop(root, &item, true).await?;
-            }
-            item.runtime.running = false;
+            quiesce(root, &mut item, true).await?;
+            Ok(json!(item))
         }
         Change::Remove => {
             ensure!(
@@ -1493,41 +1769,22 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
                         .is_some_and(|(project, _)| project == item.config.project)),
                 "Нельзя удалить единственный инстанс"
             );
-            return crate::uninstall::remove_instance(root, &item, None).await;
+            crate::uninstall::remove_instance(root, &item, None).await
         }
         Change::Start | Change::Restart => {
-            crate::routes::check_addresses(root, &item.config)?;
-            if item.runtime.running {
-                // The manifest describes the last requested state. A service may
-                // have exited, or the owner may have stopped it outside Arivo.
-                if action == Change::Start {
-                    let running = if item.config.method == Method::Systemd {
-                        output(
-                            program("/usr/bin/systemctl").args([
-                                "is-active",
-                                "--quiet",
-                                &native_unit(&item),
-                            ]),
-                            6,
-                            128,
-                        )
-                        .await
-                        .is_ok()
-                    } else {
-                        crate::containers::running(&item).await?
-                    };
-                    if running {
-                        return Ok(json!(item));
-                    }
+            if action == Change::Start && item.runtime.running && process_running(&item).await? {
+                check_launch(root, &item)?;
+                if item.config.method != Method::Systemd {
+                    crate::containers::resolve_endpoints(&mut item).await?;
                 }
-                stop(root, &item, false).await?;
+                verify_running(&item).await?;
+                item.runtime.publication_pending = false;
+                crate::routes::update(root, &item, || save(root, &item)).await?;
+                return Ok(json!(item));
             }
-            if let Err(e) = start(root, &mut item).await {
-                let _ = stop(root, &item, true).await;
-                item.runtime.running = false;
-                save(root, &item)?;
-                return Err(e);
-            }
+            Ok(json!(
+                transition(root, item.clone(), Some(item), false).await?
+            ))
         }
         Change::Rollback => {
             let previous = item
@@ -1548,12 +1805,9 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
             );
             rollback_access(root, &mut rollback.config, &item.config)?;
             rollback.runtime.previous = Some(item.runtime.release.clone());
-            return Ok(json!(switch(root, rollback, Some(item)).await?));
+            Ok(json!(switch(root, rollback, Some(item)).await?))
         }
     }
-    item.runtime.changed = now();
-    crate::routes::update(root, &item, || save(root, &item)).await?;
-    Ok(json!(item))
 }
 pub async fn bind_addresses(
     root: &Path,
@@ -1565,15 +1819,12 @@ pub async fn bind_addresses(
 ) -> Result<Value> {
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
+    ensure!(
+        !item.runtime.publication_pending,
+        "Сначала повторите запуск или остановите инстанс после ошибки публикации"
+    );
     let previous = item.clone();
-    if !item.config.template.is_empty()
-        && (crate::recipes::meta(&item.config)?.domain || item.config.template == "wg-easy")
-    {
-        ensure!(
-            domains.first() == item.config.domains.first(),
-            "Для смены основного домена обновите инстанс через настройки запуска"
-        );
-    }
+    item.config.check_domain_change(&domains)?;
     item.config.domains = domains;
     item.config.redirect_aliases = redirect_aliases;
     item.config.publish = publish;
@@ -1619,8 +1870,13 @@ pub async fn bind_addresses(
 
 #[cfg(test)]
 pub async fn preview(cfg: &Config, placement: bool) -> Result<Value> {
-    preview_on(Path::new("/var/lib/arivo-executor"), cfg, placement).await
+    let fixture = tempfile::tempdir()?;
+    preview_on(fixture.path(), cfg, placement).await
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/lifecycle.rs"]
+pub(crate) mod lifecycle_tests;
 
 #[cfg(test)]
 #[path = "../tests/cases/direct.rs"]

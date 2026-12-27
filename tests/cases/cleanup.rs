@@ -41,6 +41,15 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
     current.runtime.previous = Some(releases[1].runtime.release.clone());
     let store = root.join("instances").join(current.config.runtime());
     fs::write(store.join("active.json"), serde_json::to_vec(&current)?)?;
+    fs::create_dir(root.join("system"))?;
+    let key = current.config.runtime();
+    fs::write(
+        root.join("system").join(format!("{key}.service")),
+        format!(
+            "# Managed by Arivo\nExecStart=/bin/sh {APPS}/{key}/{}.sh\n",
+            current.runtime.release
+        ),
+    )?;
     let abandoned = store.join(uuid::Uuid::new_v4().simple().to_string());
     fs::create_dir(&abandoned)?;
     fs::File::open(&abandoned)?
@@ -84,13 +93,26 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
     let broker_root = root.to_path_buf();
     let worker = tokio::spawn(async move {
         let mut actions = vec![];
-        for _ in 0..3 {
+        for _ in 0..4 {
             let (mut client, _) = server.accept().await?;
             let n = client.read_u32().await?;
             let mut input = vec![0; n as usize];
             client.read_exact(&mut input).await?;
-            let Task::Cleanup { rules, confirm } = serde_json::from_slice(&input)? else {
-                bail!("unexpected operation")
+            let (rules, confirm) = match serde_json::from_slice(&input)? {
+                Task::Permissions => {
+                    let response = serde_json::to_vec(
+                        &json!({"data":{"enabled":["cleanup","auto-cleanup"]}}),
+                    )?;
+                    client.write_u32(response.len() as u32).await?;
+                    client.write_all(&response).await?;
+                    continue;
+                }
+                Task::Cleanup {
+                    rules,
+                    confirm: None,
+                } => (rules, None),
+                Task::AutoCleanup { rules, confirm } if rules.automatic() => (rules, Some(confirm)),
+                _ => bail!("unexpected operation"),
             };
             actions.push((rules.mode.clone(), confirm.is_some()));
             let output = execute(&broker_root, rules, confirm).await?;
@@ -223,5 +245,150 @@ async fn selected_preview_binds_all_candidates_policy_and_exact_subset() -> Resu
     assert_eq!(done["count"], 1);
     assert!(!cache.join("one.tmp").exists());
     assert_eq!(fs::read(cache.join("keep.tmp"))?, b"abcd5");
+    Ok(())
+}
+
+async fn save_during_preview(
+    node: &Node,
+    listener: &UnixListener,
+    policy: &Policy,
+    enabled: bool,
+) -> Result<Value> {
+    let save = node.maintenance("save-cleanup", json!({"policy":policy}));
+    if !policy.automatic() {
+        return save.await;
+    }
+    let permission = async {
+        let (mut client, _) = listener.accept().await?;
+        let n = client.read_u32().await?;
+        let mut bytes = vec![0; n as usize];
+        client.read_exact(&mut bytes).await?;
+        assert!(matches!(
+            serde_json::from_slice::<Task>(&bytes)?,
+            Task::Permissions
+        ));
+        let grants = if enabled {
+            vec!["cleanup", "auto-cleanup"]
+        } else {
+            vec!["cleanup"]
+        };
+        let reply = serde_json::to_vec(&json!({"data":{"enabled":grants}}))?;
+        client.write_u32(reply.len() as u32).await?;
+        client.write_all(&reply).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    Ok(tokio::try_join!(save, permission)?.0)
+}
+
+#[tokio::test]
+async fn saving_report_off_or_the_same_settings_retires_an_inflight_preview() -> Result<()> {
+    for mode in ["report", "off", "auto"] {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("preview.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let db = Store::open(&dir.path().join("db"))?;
+        let node = Node::new(db.clone(), dir.path().into(), Some(socket));
+        let policy = Policy {
+            mode: "auto".into(),
+            weekday: 0,
+            ..Policy::default()
+        };
+        assert!(
+            save_during_preview(&node, &listener, &policy, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            node.maintenance("cleanup-policy", json!({})).await?["policy"]["mode"],
+            "off"
+        );
+        save_during_preview(&node, &listener, &policy, true).await?;
+        let worker = node.clone();
+        let task = tokio::spawn(async move { worker.cleanup_at(90000).await });
+        let (mut preview, _) = listener.accept().await?;
+        let len = preview.read_u32().await?;
+        let mut bytes = vec![0; len as usize];
+        preview.read_exact(&mut bytes).await?;
+        assert!(matches!(
+            serde_json::from_slice::<Task>(&bytes)?,
+            Task::Cleanup { confirm: None, .. }
+        ));
+        let next = Policy {
+            mode: mode.into(),
+            ..policy
+        };
+        save_during_preview(&node, &listener, &next, true).await?;
+        assert_eq!(
+            node.maintenance("cleanup-policy", json!({})).await?["policy"]["mode"],
+            mode
+        );
+        let reply = serde_json::to_vec(&json!({"data":{"confirmed":"stale","count":1}}))?;
+        preview.write_u32(reply.len() as u32).await?;
+        preview.write_all(&reply).await?;
+        tokio::select! {
+            result=task=>result??,
+            _=listener.accept()=>panic!("old approval survived a policy change"),
+        }
+        let guard = node.cleanup_gate.lock().await;
+        assert!(
+            node.maintenance("save-cleanup", json!({"policy":next}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("уже начато")
+        );
+        drop(guard);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_native_activation_protects_the_old_and_selected_service_scripts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let apps = root.join("apps");
+    let old = Deployment {
+        config: serde_json::from_value(
+            json!({"project":"svc","instance":"prod","method":"systemd","source":"app"}),
+        )?,
+        runtime: Runtime {
+            release: "a".repeat(32),
+            ..Default::default()
+        },
+    };
+    let key = old.config.runtime();
+    let control = root.join("instances").join(&key);
+    let next = "b".repeat(32);
+    let release = control.join(&next);
+    let unit = root.join("system").join(format!("{key}.service"));
+    fs::create_dir_all(unit.parent().unwrap())?;
+    fs::create_dir_all(&release)?;
+    fs::create_dir_all(apps.join(&key).join(&next))?;
+    fs::write(apps.join(&key).join(format!("{next}.sh")), "exec ./app")?;
+    fs::write(control.join("active.json"), serde_json::to_vec(&old)?)?;
+    fs::File::open(&release)?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400))?;
+    let sweep = || file_candidates(root, &apps, &Policy::default());
+    assert!(sweep()?.is_empty());
+    fs::write(
+        &unit,
+        format!(
+            "# Managed by Arivo\nExecStart=/bin/sh {APPS}/{key}/{}.sh\n",
+            old.runtime.release
+        ),
+    )?;
+    assert_eq!(sweep()?.len(), 1);
+    let pending = control.join(crate::runtime::native_activation::PENDING);
+    fs::write(&pending, "interrupted")?;
+    assert!(sweep()?.is_empty());
+    fs::write(
+        &unit,
+        format!("# Managed by Arivo\nExecStart=/bin/sh {APPS}/{key}/{next}.sh\n"),
+    )?;
+    fs::remove_file(pending)?;
+    assert!(sweep()?.is_empty());
+    fs::write(&unit, "[Service]\nExecStart=/usr/bin/unknown\n")?;
+    assert!(sweep()?.is_empty());
+    assert!(release.exists());
     Ok(())
 }

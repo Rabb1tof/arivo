@@ -800,3 +800,37 @@ impl Notifications {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn local_projects_reflect_live_failure_and_missing_inventory() -> Result<()> {
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    let node = Node::new(db.clone(), std::path::PathBuf::new(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    db.save("instance:shop:prod",&json!({"config":{"project":"shop","instance":"prod","method":"systemd","repo":"https://example.test/shop","start":"exec app"},
+        "runtime":{"targets":["systemd:shop.service"],"release":"a".repeat(32),"running":true,"changed":1,"revision":""}})).await?;
+    let missing = telegram_answer(&node, &fleet, "/projects").await?;
+    assert!(missing.contains("Нет свежих данных") && !missing.contains("🟢"));
+    node.services.warning.write().await.clear();
+    node.services
+        .all
+        .write()
+        .await
+        .push(crate::services::Service {
+            id: "systemd:shop.service".into(),
+            kind: "systemd".into(),
+            name: "shop.service".into(),
+            description: String::new(),
+            state: "failed".into(),
+            autostart: String::new(),
+            stack: String::new(),
+            running: false,
+            managed_by: Some("shop:prod".into()),
+            policy: Default::default(),
+            group: Default::default(),
+        });
+    let screen = node.call("projects", json!({})).await?;
+    let failed = telegram_answer(&node, &fleet, "/projects").await?;
+    assert_eq!(screen[0]["runtime"]["running"], false);
+    assert!(failed.contains("Остановлен") && !failed.contains("🟢"));
+    Ok(())
+}

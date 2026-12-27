@@ -16,10 +16,16 @@ pub(crate) struct Request {
     pub target: String,
     pub bind: u16,
     pub moving: bool,
+    #[serde(default)]
+    pub protected: bool,
 }
 
 impl Request {
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.protected,
+            "Для переноса с проверкой томов обновите панель и оба агента Arivo"
+        );
         valid_id(&self.id)?;
         valid_id(&self.target)?;
         ensure!(
@@ -272,11 +278,15 @@ pub(crate) struct Target {
     pub required: u64,
     pub bind: u16,
     pub proxy: String,
+    #[serde(default)]
+    pub protected: bool,
 }
 
 pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
     ensure!(
-        a.arch == b.arch
+        a.protected
+            && b.protected
+            && a.arch == b.arch
             && a.docker == b.docker
             && a.compose == b.compose
             && a.restic == b.restic
@@ -355,6 +365,83 @@ fn platform(v: &Value, id: &str) -> Result<()> {
     Ok(())
 }
 
+// An image VOLUME is mounted by Docker even if Compose does not list it.
+// A different parent mount is insufficient: a nested anonymous volume wins.
+fn uncovered(
+    key: &str,
+    service: &Value,
+    image: &Value,
+    live: Option<&Value>,
+) -> Result<BTreeSet<String>> {
+    let mut planned = BTreeMap::new();
+    for spec in service["volumes"].as_array().into_iter().flatten() {
+        let (name, rest) = spec
+            .as_str()
+            .and_then(|v| v.split_once(':'))
+            .context("Проверьте именованные тома Compose")?;
+        let path = rest.split(':').next().unwrap_or("").trim_end_matches('/');
+        ensure!(
+            path.starts_with('/')
+                && !path.contains("//")
+                && !path.split('/').any(|p| matches!(p, "." | ".."))
+                && planned
+                    .insert(path, format!("{key}_{}", ident(name)?))
+                    .is_none(),
+            "Для каждой точки данных нужен отдельный именованный том"
+        );
+    }
+    let mut missing = BTreeSet::new();
+    let mut note = |path: &str| {
+        let label = if path.starts_with('/')
+            && path.len() <= 96
+            && path
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+        {
+            path
+        } else {
+            "неподтверждённая точка хранения"
+        };
+        missing.insert(label.to_owned());
+    };
+    let declared = &image["Config"]["Volumes"];
+    ensure!(
+        image["Config"].is_object() && (declared.is_null() || declared.is_object()),
+        "Не удалось подтвердить тома образа"
+    );
+    for path in declared.as_object().into_iter().flat_map(|m| m.keys()) {
+        if !planned.contains_key(path.trim_end_matches('/')) {
+            note(path)
+        }
+    }
+    if data::database(field(service, "image")).is_some() && planned.is_empty() {
+        note("");
+    }
+    if let Some(actual) = live {
+        let mut mounted = BTreeSet::new();
+        ensure!(
+            actual.is_array() || actual.is_null(),
+            "Не удалось подтвердить точки подключения работающего сервиса"
+        );
+        for row in actual.as_array().into_iter().flatten() {
+            let path = field(row, "Destination").trim_end_matches('/');
+            if row["Type"] != "volume"
+                || row["Driver"] != "local"
+                || !planned.get(path).is_some_and(|name| row["Name"] == *name)
+                || !mounted.insert(path)
+            {
+                note(path);
+            }
+        }
+        for path in planned.keys() {
+            if !mounted.contains(path) {
+                note(path)
+            }
+        }
+    }
+    Ok(missing)
+}
+
 pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
     request.validate()?;
     let app = runtime::active(root, &request.id)?;
@@ -376,27 +463,45 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
     );
     let mut pins = BTreeMap::new();
     let mut databases = 0;
+    let mut excluded = Vec::new();
     for (name, id) in &images {
         ensure!(versions::image_id(id), "Сохранённый образ не найден");
-        if let Some(container) = living.get(name) {
+        let mounts = if let Some(container) = living.get(name) {
+            let view = data::docker(&[
+                "container",
+                "inspect",
+                "--format",
+                r#"{{.Image}}|{{json .Mounts}}"#,
+                "--",
+                container,
+            ])
+            .await?;
+            let (current, mounts) = view
+                .split_once('|')
+                .context("Не удалось сверить тома контейнера")?;
             ensure!(
-                data::docker(&[
-                    "container",
-                    "inspect",
-                    "--format",
-                    "{{.Image}}",
-                    "--",
-                    container
-                ])
-                .await?
-                    == *id,
+                current == id,
                 "Запущенный образ не совпадает с закреплённой версией службы"
             );
-        }
+            Some(
+                serde_json::from_str::<Value>(mounts)
+                    .context("Не удалось прочитать список томов контейнера")?,
+            )
+        } else {
+            None
+        };
         let image = versions::inspect("image", id)
             .await
             .context("Не найден исходный образ Docker")?;
         platform(&image, id)?;
+        for path in uncovered(
+            &cfg.runtime(),
+            &model["services"][name],
+            &image,
+            mounts.as_ref(),
+        )? {
+            excluded.push(format!("{name} · {path}"));
+        }
         let raw = field(&model["services"][name], "image");
         if data::database(raw).is_some() {
             databases += 1;
@@ -423,6 +528,16 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
             },
         );
     }
+    ensure!(
+        excluded.is_empty(),
+        "Не все данные попадут в копию. Подключите именованные тома и повторите проверку. {}",
+        excluded
+            .iter()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     recovery::quarantine(&mut model, &volume_names, &images)?;
     let (docker, compose, restic) = tools().await?;
     let mut volumes = BTreeMap::new();
@@ -502,7 +617,9 @@ pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
     let key = runtime::workload_id(id);
     let dir = runtime::state_dir(root, id);
     ensure!(
-        !dir.join("active.json").try_exists()? && !dir.join("retained.json").try_exists()?,
+        !dir.join("active.json").try_exists()?
+            && !dir.join("retained.json").try_exists()?
+            && !dir.join(super::PENDING).try_exists()?,
         "На новом сервере уже есть инстанс или сохранённые данные с таким именем. Укажите другое имя"
     );
     let names = data::docker(&[
@@ -610,12 +727,47 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
         required,
         bind,
         proxy: crate::gateway::engine(root)?.as_str().into(),
+        protected: true,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_service_must_cover_both_live_mounts_and_dockerfile_volumes() -> Result<()> {
+        let pg = json!({"Config":{"Volumes":{"/var/lib/postgresql/data":{}}}});
+        let anonymous = json!({"Type":"volume","Name":"unattached","Driver":"local","Destination":"/var/lib/postgresql/data"});
+        let db = json!({"image":"postgres:17"});
+        let auth = json!({"image":"demo","volumes":["uploads:/files"]});
+        let existing = json!([{"Type":"volume","Driver":"local","Name":"project_uploads","Destination":"/files"}]);
+        assert!(uncovered("project", &auth, &json!({"Config":{}}), Some(&existing))?.is_empty());
+        for actual in [Some(json!([anonymous])), None] {
+            let missing = uncovered("project", &db, &pg, actual.as_ref())?;
+            assert!(missing.contains("/var/lib/postgresql/data"));
+            let parent = json!({"image":"postgres:17","volumes":["data:/var/lib/postgresql"]});
+            assert!(!uncovered("project", &parent, &pg, actual.as_ref())?.is_empty());
+        }
+        let pinned = json!({"image":"postgres:17","volumes":["data:/var/lib/postgresql/data:rw"]});
+        let mut mounted = json!([anonymous]);
+        assert!(!uncovered("project", &pinned, &pg, Some(&mounted))?.is_empty());
+        mounted[0]["Name"] = json!("project_data");
+        assert!(uncovered("project", &pinned, &pg, Some(&mounted))?.is_empty());
+        assert!(uncovered("project", &pinned, &pg, None)?.is_empty());
+        mounted[0]["Type"] = json!("bind");
+        assert!(!uncovered("project", &pinned, &pg, Some(&mounted))?.is_empty());
+        let stateless = json!({"image":"demo"});
+        assert!(
+            uncovered(
+                "project",
+                &stateless,
+                &json!({"Config":{}}),
+                Some(&Value::Null)
+            )?
+            .is_empty()
+        );
+        Ok(())
+    }
     #[test]
     fn migrate_one_frozen_compose_without_reusing_publications_or_host_grants() -> Result<()> {
         let cfg: Config = serde_json::from_value(json!({
@@ -630,7 +782,11 @@ mod tests {
             target: "store:copy".into(),
             bind: 12444,
             moving: false,
+            protected: true,
         };
+        req.protected = false;
+        assert!(req.validate().is_err());
+        req.protected = true;
         let candidate = req.private_config(&cfg, source)?;
         assert_eq!(candidate.id(), "store:copy");
         assert_eq!(candidate.compose_yaml.as_bytes(), source);
@@ -682,6 +838,7 @@ mod tests {
             target: "store:shadow".into(),
             bind: 25432,
             moving: true,
+            protected: true,
         };
         let mut candidate = req.private_config(&cfg, raw)?;
         assert_eq!(candidate.mappings(), ["127.0.0.1:25432:5432/tcp"]);

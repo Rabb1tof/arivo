@@ -212,8 +212,21 @@ fn normalize_host(req: &mut Request) -> Option<String> {
     req.headers_mut().insert(header::HOST, name.parse().ok()?);
     Some(name)
 }
+fn collect_access(s: &Web) -> bool {
+    s.node.requests.panel()
+        && (!s.node.broker.enabled()
+            || s.node
+                .metrics
+                .latest
+                .borrow()
+                .privileges
+                .as_ref()
+                .is_some_and(|p| {
+                    crate::local_policy::allowed(p, crate::local_policy::Feature::Requests)
+                }))
+}
 async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
-    if !s.node.requests.panel() || req.uri().path().contains("/access-log") {
+    if !collect_access(&s) || req.uri().path().contains("/access-log") {
         return secure_inner(s, req, next).await;
     }
     let address = req
@@ -299,7 +312,7 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let audit_ip = if (api || s.node.requests.panel())
+    let audit_ip = if (api || collect_access(&s))
         && let Some(connection) = connection
         && let Some(port) = s.access.local_port
         && s.access.panel_domain(&host)
@@ -733,6 +746,23 @@ async fn call(
         )
             .into_response();
     }
+    if node == "local" && action == "history" && g.member.is_none() {
+        let history = s
+            .node
+            .metrics
+            .encoded(
+                data["series"].as_str().unwrap_or("host"),
+                data["range"].as_i64().unwrap_or(3600),
+            )
+            .await;
+        if *g.revoked.borrow() || g.expires <= crate::now() {
+            return unauthorized();
+        }
+        return match history {
+            Ok(encoded) => history_response(&h, encoded.tag, encoded.body),
+            Err(error) => json_result(Err(error)),
+        };
+    }
     let response = if node != "local" {
         s.fleet.call(&node, &action, &data).await
     } else if action == "project-result" {
@@ -758,24 +788,30 @@ async fn call(
     } else {
         s.node.call(&action, data).await
     };
+    if action == "client-issue" && (*g.revoked.borrow() || g.expires <= crate::now()) {
+        return unauthorized();
+    }
     if action == "history"
         && let Ok(v) = &response
     {
         let encoded = serde_json::to_vec(v).unwrap_or_default();
         let etag = format!("\"{}\"", digest(&encoded));
-        if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(&etag) {
-            return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
-        }
-        return (
-            [
-                (header::ETAG, etag),
-                (header::CONTENT_TYPE, "application/json".to_owned()),
-            ],
-            encoded,
-        )
-            .into_response();
+        return history_response(&h, etag, encoded.into());
     }
     json_result(response)
+}
+fn history_response(h: &HeaderMap, etag: String, encoded: axum::body::Bytes) -> Response {
+    if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(&etag) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+    }
+    (
+        [
+            (header::ETAG, etag),
+            (header::CONTENT_TYPE, "application/json".to_owned()),
+        ],
+        encoded,
+    )
+        .into_response()
 }
 async fn panel(
     State(s): State<Web>,
@@ -799,6 +835,22 @@ async fn panel(
         if member.role != "owner" {
             return control::member_call(&s, member, "panel", "local", &action, data).await;
         }
+    }
+    // Detached instances stay local. These owner-only operations are never
+    // advertised through delegated roles, API keys, MCP or fleet requests.
+    if action == "removal-pending" {
+        if !s.node.broker.enabled() {
+            return json_result(Ok(json!({"items":[]})));
+        }
+        return json_result(
+            s.node
+                .broker
+                .run(crate::broker::Task::PendingRemovals)
+                .await,
+        );
+    }
+    if action == "finish-removal" {
+        return json_result(s.node.write_operation("finish-removal", data, false).await);
     }
     if maintenance::automation::handles(&action) {
         return json_result(maintenance::automation::owner(&s, &g, &action, data).await);
@@ -898,7 +950,13 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
             Ok(data)
         }
         "nodes" => s.fleet.nodes(&s.node).await,
-        "invite" | "revoke" | "disable-fleet" => s.fleet.manage(action, data).await,
+        "invite" => {
+            let mut result = s.fleet.manage(action, data).await?;
+            let status = s.rollout.status().await.unwrap_or_default();
+            result["installer"] = crate::update::installer_info(&status).await;
+            Ok(result)
+        }
+        "revoke" | "disable-fleet" => s.fleet.manage(action, data).await,
         _ => anyhow::bail!("Неизвестный раздел"),
     }
 }

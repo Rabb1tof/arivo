@@ -134,7 +134,9 @@ async fn capabilities(State(s): State<Web>, h: HeaderMap) -> Response {
     json_result(available(&s, &actor).await)
 }
 async fn available(s: &Web, a: &Actor) -> Result<Value> {
-    let nodes = a.policy.visible(&s.fleet.nodes(&s.node).await?);
+    // Iterate only the actor's explicit targets, but keep the private
+    // capability snapshot even when the actor cannot read host metrics.
+    let nodes = s.fleet.nodes(&s.node).await?;
     let mut list = vec![];
     for t in &a.policy.targets {
         let resource = if t.instance.is_empty() {
@@ -153,10 +155,18 @@ async fn available(s: &Web, a: &Actor) -> Result<Value> {
                     return None;
                 }
                 let mode = a.policy.mode_for(op, &t.node, &resource);
-                if mode == Mode::Deny || !agent_allows(node, op) {
+                if mode == Mode::Deny
+                    || !agent_allows(node, op)
+                    || !crate::local_policy::advertised(node, op)
+                {
                     return None;
                 }
-                Some(json!({"operation":op.id(),"mode":mode}))
+                let mut value = json!({"operation":op.id(),"mode":mode});
+                if op.name == "deploy" {
+                    value["config_mode"] = json!("ask");
+                    value["requires_checked_update"] = json!(true);
+                }
+                Some(value)
             })
             .collect::<Vec<_>>();
         list.push(
@@ -269,6 +279,10 @@ async fn node_call(s: &Web, node: &str, op: &str, mut data: Value) -> Result<Val
 fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
+    }
+    if op.name == "deploy" || op.zone == "clients" {
+        return server["control"] == true
+            && crate::fleet::Fleet::at_least(field(server, "version"), (0, 17, 0));
     }
     if op.name.starts_with("package-")
         || op.name.starts_with("ssh-")
@@ -465,6 +479,21 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                 .await?
                 .unwrap_or_default()
         };
+        if !id.is_empty() {
+            let revision = if op.name == "job-save" {
+                data["job"].get("revision")
+            } else {
+                data.get("revision")
+            };
+            ensure!(
+                !saved.is_null()
+                    && (revision.is_none() && op.name != "job-save"
+                        || revision.is_some_and(
+                            |v| v.as_u64() == Some(saved["revision"].as_u64().unwrap_or(0))
+                        )),
+                "Задание изменилось. Откройте актуальные настройки"
+            );
+        }
         let mut need_approval = false;
         for job in [&saved, &data["job"]] {
             if job["action"] == "disks" {
@@ -499,7 +528,14 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     }
     if matches!(
         op.name,
-        "installed-recipe" | "template-plan" | "template-apply"
+        "installed-recipe"
+            | "template-plan"
+            | "template-apply"
+            | "client-list"
+            | "client-plan"
+            | "client-user"
+            | "client-issue"
+            | "client-revoke"
     ) && !p.templates.is_empty()
     {
         let apps = node_call(s, node, "projects", json!({})).await?;
@@ -630,6 +666,21 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Только выбранные шаблоны"
         );
     }
+    if op.name == "deploy" {
+        ensure!(
+            data["config"].is_object() != data.get("update_id").is_some(),
+            "Укажите настройки или проверенный инстанс"
+        );
+        if data.get("update_id").is_some() {
+            ensure!(
+                !text(data, "check")?.is_empty(),
+                "Сначала проверьте версии проекта"
+            );
+        } else {
+            // A direct grant covers an update with an unchanged launch plan only.
+            return Ok(Mode::Ask);
+        }
+    }
     Ok(mode)
 }
 
@@ -743,11 +794,26 @@ async fn execute(
     extra: &[&Policy],
 ) -> Result<Value> {
     let p = &a.policy;
+    if op.name == "client-issue" {
+        ensure!(human.is_some(), Denied);
+    }
     let readers = || std::iter::once(p).chain(extra.iter().copied());
     if op.name == "nodes" {
         return Ok(Member::visible(&s.fleet.nodes(&s.node).await?, readers()));
     }
     let mut data = data;
+    if op.name == "deploy" {
+        data["delegated"] = json!(true);
+        data["guard_launch"] = json!(data.get("update_id").is_some());
+        ensure!(data["guard_launch"] == true || human.is_some(), Denied);
+    }
+    let backup_query = if op.name == "backup-status" {
+        let query = crate::backups::listing::Query::restrict(&mut data, node, op, readers())?;
+        ensure!(query.allowed(), Denied);
+        Some(query)
+    } else {
+        None
+    };
     if op.name == "access-log" && !readers().any(|grant| grant.permits(node, "")) {
         data["allowed_targets"] = json!(
             readers()
@@ -849,16 +915,12 @@ async fn execute(
             }
         }
         "backup-status" => {
-            for key in ["items", "trials"] {
-                if let Some(items) = value[key].as_array_mut() {
-                    items.retain(|row| {
-                        readers().any(|p| {
-                            p.permits(node, field(row, "id"))
-                                && p.mode_for(op, node, field(row, "id")) == Mode::Allow
-                        })
-                    });
-                }
-            }
+            backup_query
+                .ok_or(Denied)?
+                .check_response(&mut value, |id| {
+                    readers()
+                        .any(|p| p.permits(node, id) && p.mode_for(op, node, id) == Mode::Allow)
+                })?;
             let save = permission::lookup("node", "backup-save").context("Хранилище недоступно")?;
             if !readers().any(|p| p.permits(node, "") && p.mode_for(save, node, "") != Mode::Deny) {
                 value["configured"] = json!(value["settings"].is_object());
@@ -1044,10 +1106,37 @@ pub(super) async fn manage(s: &Web, g: &Grant, action: &str, data: Value) -> Res
         match action {
             "team" if field(&data,"action")=="check" => check_member(s,&data,&nodes).await,
             "team" => queue::team(s, g, data, nodes).await,
-            "api-keys" if primary => crate::keys::manage(&s.node.db, &data, &nodes).await,
+            "api-keys" if primary => crate::keys::manage(&s.node, &data, &nodes).await,
             _ => bail!(Denied),
         }
     }
     .await;
     respond(result)
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+    #[test]
+    fn delegated_client_and_launch_capabilities_follow_agent_version_and_local_limits() {
+        let list = permission::lookup("node", "client-list").unwrap();
+        let launch = permission::lookup("node", "deploy").unwrap();
+        for (version, available) in [
+            ("", false),
+            ("unknown", false),
+            ("0.3.3", false),
+            ("0.16.0-rc.1", false),
+            ("0.17.0-rc.1", true),
+            ("0.17.0", true),
+        ] {
+            let node = json!({"local":false,"control":true,"version":version,"snapshot":{"privileges":{"enabled":["apps"]}}});
+            assert_eq!(agent_allows(&node, list), available);
+            assert_eq!(agent_allows(&node, launch), available);
+            assert!(!crate::local_policy::advertised(&node, list));
+            assert!(crate::local_policy::advertised(&node, launch));
+        }
+        let read_only = json!({"control":false,"version":"0.17.0"});
+        assert!(!agent_allows(&read_only, list));
+        assert!(!agent_allows(&read_only, launch));
+    }
 }

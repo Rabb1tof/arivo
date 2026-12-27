@@ -53,6 +53,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     trials: [],
   };
   const catalog = { active: { label: 'Встроенный' }, checked: 1770000000 };
+  const archived = 'retired:prod';
+  let older = [];
+  const pages = [];
   let approved = false;
   await page.route(match, (route) => {
     const op = route.request().url().split('/').pop();
@@ -67,7 +70,41 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       });
     }
     if (op === 'catalog-status') return send(catalog);
-    if (op === 'backup-status') return send(status);
+    if (op === 'backup-status') {
+      if (!older.length) return send(status);
+      pages.push(body);
+      const start = body.offset || 0;
+      const list = body.id === archived ? older : status.items;
+      const items = list.slice(start, start + body.limit);
+      return send({
+        ...status,
+        items,
+        total: list.length,
+        offset: start,
+        next_offset: start + items.length < list.length ? start + items.length : null,
+        instances:
+          body.instances_offset === 1
+            ? [
+                {
+                  id: archived,
+                  count: 7,
+                  latest: older[0].created,
+                  checked: older[6].checked,
+                  protected: true,
+                },
+              ]
+            : [
+                {
+                  id,
+                  count: 1,
+                  latest: status.items[0].created,
+                  checked: status.items[0].checked,
+                  protected: false,
+                },
+              ],
+        next_instances_offset: body.instances_offset === 1 ? null : 1,
+      });
+    }
     if (op === 'template-plan')
       return send({
         id,
@@ -146,6 +183,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       status.items[0].checked = 1770000040;
       return send({ result: { services: 3, volumes: 1, databases: 1, port: 5678 } });
     }
+    if (op === 'backup-discard') {
+      assert.equal(body.id, archived);
+      assert.equal(body.key, status.trials[0].key);
+      assert(body.confirm);
+      status.trials = [];
+      return send({ discarded: true });
+    }
     if (op === 'template-apply') {
       assert.equal(body.approval.plan, 'fresh');
       assert.equal(body.approval.major, true);
@@ -187,6 +231,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await submit();
     await act('backup-restore').waitFor();
     assert(status.items[0].checked);
+    await by('#view')
+      .getByText(/Старая версия может показывать неполный список/)
+      .waitFor();
     await page.setViewportSize({ width: 375, height: 812 });
     await assertNoOverflow(page);
     await shot('backups-mobile');
@@ -208,6 +255,50 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     assert.equal(await field('job_action').inputValue(), 'backup');
     assert.equal(await field('verify').isChecked(), true);
     await page.keyboard.press('Escape');
+    status.settings.keep = 6;
+    older = Array.from({ length: 7 }, (_, i) => ({
+      ...status.items[0],
+      id: archived,
+      snapshot: String(i + 1).repeat(64),
+      created: 1760000000 - i * 3600,
+      checked: i === 6 ? 1760000100 : 0,
+      protected: i === 6,
+    }));
+    status.trials = [
+      {
+        key: 'arivo-check-' + 'c'.repeat(32),
+        created: 1760000100,
+        id: archived,
+        cleanup_pending: true,
+      },
+    ];
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await act('backup-discard').waitFor();
+    assert.match(await act('backup-discard').innerText(), /Повторить очистку/);
+    await act('backup-discard').click();
+    await act('confirm').click();
+    await act('backup-discard').waitFor({ state: 'hidden' });
+    await by('[data-change=backup-select]').selectOption(archived);
+    await by('#view').getByText('Копии 1–6 из 7').waitFor();
+    assert.equal(await act('backup-start').count(), 0);
+    await by('#view')
+      .getByText(/занимает дополнительное место/)
+      .waitFor();
+    await act('backup-page', '6').click();
+    await by('#view').getByText('Копия 7 из 7').waitFor();
+    assert.equal(await by('#backup-page').evaluate((el) => document.activeElement === el), true);
+    await by('#view')
+      .getByText(/Сохранена сверх лимита/)
+      .waitFor();
+    await assertNoOverflow(page);
+    await shot('backup-archived-mobile');
+    await act('backup-restore', older[6].snapshot).click();
+    await by('dialog').getByText('retired / prod').waitFor();
+    assert.deepEqual(pages.at(-1), { id: archived, offset: 6, limit: 6 });
+    await page.keyboard.press('Escape');
+    await act('backup-page', '0').click();
+    await by('#view').getByText('Копии 1–6 из 7').waitFor();
+    assert(pages.some((q) => q.instances_offset === 1));
     await page.setViewportSize(view);
     await nav('projects');
     await act('project', id).click();

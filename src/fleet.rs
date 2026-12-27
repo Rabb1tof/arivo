@@ -134,6 +134,18 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
+/// The request was accepted by the transport, but no authoritative agent
+/// outcome arrived. A reply containing an explicit error remains an error.
+#[derive(Debug)]
+pub(crate) struct MissingDeployReply;
+
+impl std::fmt::Display for MissingDeployReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ответ о запуске потерян. Сверьте инстанс после подключения агента")
+    }
+}
+impl std::error::Error for MissingDeployReply {}
+
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
     id: AtomicU64,
@@ -196,12 +208,21 @@ impl Link {
             }
         };
         self.replies.lock().await.remove(&id);
-        response
-            .context("Нет ответа агента. Перед повтором проверьте состояние")?
-            .context("Связь с агентом потеряна")?;
+        let received = response
+            .context("Нет ответа агента. Перед повтором проверьте состояние")
+            .and_then(|result| result.context("Связь с агентом потеряна"));
+        if op == "deploy" {
+            received.context(MissingDeployReply)?;
+        } else {
+            received?;
+        }
         let frame = rx.borrow();
         if frame.kind == "error" {
             bail!("{}", String::from_utf8_lossy(&frame.payload))
+        }
+        if op == "deploy" {
+            ensure!(frame.kind == "result", MissingDeployReply);
+            return serde_json::from_slice(&frame.payload).context(MissingDeployReply);
         }
         Ok(serde_json::from_slice(&frame.payload)?)
     }
@@ -347,6 +368,18 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if op == "deploy" && (data["guard_launch"] == true || data["delegated"] == true) {
+            ensure!(
+                Self::at_least(&link.version, (0, 17, 0)),
+                "Обновите агент до 0.17.0 для проверки настроек запуска"
+            );
+        }
+        if op.starts_with("client-") {
+            ensure!(
+                Self::at_least(&link.version, (0, 17, 0)),
+                "Обновите агент до 0.17.0 для управления клиентами VPN и прокси"
+            );
+        }
         if op == "dns-options"
             || (matches!(op, "preview" | "deploy")
                 && (data["config"].get("dns").is_some()
@@ -528,6 +561,7 @@ impl Fleet {
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
         if op.starts_with("package-")
+            || op.starts_with("client-")
             || op.starts_with("ssh-")
             || op.starts_with("linux-account")
             || matches!(op, "dependency-plan" | "personal-preview")
@@ -600,6 +634,31 @@ impl Fleet {
         }
         Ok(Value::Array(list))
     }
+    // Retire the rule and any outstanding approval in the same commit
+    // as the certificate. No operation already in flight is replayed.
+    pub(crate) fn deactivate_rules(
+        db: &rusqlite::Connection,
+        node: &str,
+        name: &str,
+    ) -> Result<usize> {
+        let count = db.execute(
+            "UPDATE kv SET v=json_set(v,
+            '$.paused',json('true'),'$.since',NULL,'$.pending',NULL,
+            '$.generation',COALESCE(json_extract(v,'$.generation'),0)+1,
+            '$.former_node',?2,'$.reason','Доступ сервера отозван. Правило остановлено.')
+            WHERE k GLOB 'trigger:*' AND json_valid(v) AND json_extract(v,'$.node')=?1
+              AND COALESCE(json_extract(v,'$.former_node'),'')=''",
+            rusqlite::params![node, name],
+        )?;
+        db.execute(
+            "UPDATE kv SET v=json_set(v,'$.state','expired')
+            WHERE k GLOB 'receipt:*' AND json_extract(v,'$.state')='pending'
+              AND json_extract(v,'$.kind')='trigger' AND json_extract(v,'$.node')=?1",
+            [node],
+        )?;
+        Ok(count)
+    }
+
     pub async fn manage(&self, op: &str, data: Value) -> Result<Value> {
         match op {
             "invite" => {
@@ -655,12 +714,32 @@ impl Fleet {
             "revoke" => {
                 let _guard = self.admission.lock().await;
                 let id = text(&data, "id")?;
-                self.device(id).await?;
-                self.db.delete(&format!("device:{id}")).await?;
+                let device = self.device(id).await?;
+                let count = self
+                    .db
+                    .run(move |db| {
+                        let tx = db.transaction()?;
+                        ensure!(
+                            tx.execute(
+                                "DELETE FROM kv WHERE k=?1",
+                                [format!("device:{}", device.id)]
+                            )? == 1,
+                            "Доступ агента уже отозван"
+                        );
+                        let count = Self::deactivate_rules(&tx, &device.id, &device.name)?;
+                        tx.commit()?;
+                        Ok(count)
+                    })
+                    .await?;
                 if let Some(l) = self.links.write().await.remove(id) {
                     l.stop.send_replace(true);
                 }
-                self.db.audit("agent", "Доступ агента отозван").await?;
+                self.db
+                    .audit(
+                        "agent",
+                        format!("Доступ агента отозван · остановлено правил {count}"),
+                    )
+                    .await?;
                 Ok(json!(true))
             }
             "disable-fleet" => {
@@ -1034,6 +1113,9 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     let mut tasks = ReaderTasks(HashMap::new());
     let readers = &mut tasks.0;
     let permits = Arc::new(tokio::sync::Semaphore::new(8));
+    // Keep service measurements out of the write/backup admission pool.
+    // The hub schedules at most four concurrent samples per observer.
+    let probe_readers = Arc::new(tokio::sync::Semaphore::new(6));
     let _ = node
         .db
         .audit("agent", "Установлено соединение с панелью")
@@ -1091,7 +1173,8 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                 if !Fleet::allowed(&f.kind,cfg.control,cfg.updates){
                     tx.send(Frame{id,kind:"error".into(),payload:"Управление запрещено".as_bytes().to_vec(),..Default::default()}).await?;continue
                 }
-                let Ok(permit)=permits.clone().try_acquire_owned()else{
+                let pool=if matches!(f.kind.as_str(),"monitor-sites"|"monitor-observe"){&probe_readers}else{&permits};
+                let Ok(permit)=pool.clone().try_acquire_owned()else{
                     tx.send(Frame{id,kind:"error".into(),payload:"Узел занят".as_bytes().to_vec(),..Default::default()}).await?;continue
                 };
                 let node=node.clone();let tx=tx.clone();let tunnel=tunnel.clone();

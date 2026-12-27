@@ -472,6 +472,8 @@ async function run() {
     await by('.gateway-main').waitFor();
     assert.match(await by('.gateway-main h2').innerText(), /2\.11\.8/);
     assert.match(await by('.gateway-main').innerText(), /2\.11\.9/);
+    assert.match(await by('.gateway-main').innerText(), /на сервере · v2\.11\.8/);
+    assert.match(await by('.gateway-main').innerText(), /установки через Arivo · Caddy v2\.11\.9/);
     await act('reload-proxy').click();
     await by('.engine-option[aria-pressed=true][data-id=caddy]').waitFor();
     await snap('proxy');

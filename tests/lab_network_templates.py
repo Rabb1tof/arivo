@@ -96,7 +96,8 @@ def check_headscale(panel):
             registered(docker, app["runtime"]["primary"].split(":", 1)[1], member)
             verified_snapshot(panel, app)
             registered(docker, projects(panel)[target]["runtime"]["primary"].split(":", 1)[1], member)
-            # Client management checks can operate on qa / arivo-device here.
+            import lab_clients
+            lab_clients.check_headscale(panel, app)
             print("ok  Headscale HTTPS and actual node retained through restart and deployment")
     finally:
         remove(panel, projects(panel)[target], True)

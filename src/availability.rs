@@ -10,7 +10,12 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -154,26 +159,50 @@ async fn options(s: &Web, node: &str) -> Result<Vec<Site>> {
         .context("Не удалось получить адреса. Проверьте версию и разрешение управления узлом")?;
     Ok(serde_json::from_value(values)?)
 }
-async fn collect(s: &Web, check: &mut Check) -> Result<Sample> {
-    let watcher = target(s, &check.observer).await?;
+// A snapshot is shared within one scheduling pass. A delayed wave after
+// slow measurements must re-confirm the routes before contacting an observer.
+type Sites = Arc<Mutex<Option<(tokio::time::Instant, Result<Vec<Site>, String>)>>>;
+
+async fn listed(s: &Web, node: &str, cache: &Sites, check: &mut Check) -> Result<()> {
+    let mut snapshot = cache.lock().await;
+    if snapshot
+        .as_ref()
+        .is_none_or(|(ts, _)| ts.elapsed() >= Duration::from_secs(5))
+    {
+        let rows = options(s, node).await.map_err(|e| e.to_string());
+        *snapshot = Some((tokio::time::Instant::now(), rows));
+    }
+    check.last_verified = 0;
+    let (_, items) = snapshot.as_ref().context("Адреса пока не подтверждены")?;
+    let items = items.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(
+        check.site.matches(items),
+        "Адрес больше не принадлежит инстансу. Создайте проверку заново"
+    );
+    check.last_verified = now();
+    Ok(())
+}
+
+async fn collect(s: &Web, check: &mut Check, sites: &Sites) -> Result<Sample> {
+    // Invalidate a revoked address even while the observer is offline.
+    // Preserve the last confirmation only for an explicitly offline owner.
+    let verified = std::mem::take(&mut check.last_verified);
     let owner = target(s, &check.node).await?;
     ensure!(owner["control"] == true, "У цели отключено управление");
+    if owner["online"] == true {
+        listed(s, owner["id"].as_str().context("Нет узла")?, sites, check).await?;
+    } else {
+        ensure!(
+            verified > 0 && (0..7 * 86400).contains(&now().saturating_sub(verified)),
+            "Адрес давно не подтверждён целевым сервером"
+        );
+        check.last_verified = verified;
+    }
+    let watcher = target(s, &check.observer).await?;
     ensure!(
         watcher["online"] == true && watcher["control"] == true,
         "Наблюдатель недоступен. Измерения нет"
     );
-    if owner["online"] == true {
-        ensure!(
-            check.site.matches(&options(s, &check.node).await?),
-            "Адрес больше не принадлежит инстансу. Создайте проверку заново"
-        );
-        check.last_verified = now();
-    } else {
-        ensure!(
-            now() - check.last_verified < 7 * 86400,
-            "Адрес давно не подтверждён целевым сервером"
-        );
-    }
     let value = command(
         s,
         &check.observer,
@@ -187,13 +216,30 @@ async fn collect(s: &Web, check: &mut Check) -> Result<Sample> {
     point.at = now();
     Ok(point)
 }
-async fn run(s: &Web, id: Uuid, manual: bool) -> Result<Value> {
+async fn observer_slot(s: &Web, observer: &str) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    let pool = {
+        let mut pools = s.maintenance.probes.lock().await;
+        pools.retain(|_, p| Arc::strong_count(p) > 1);
+        pools
+            .entry(observer.into())
+            .or_insert_with(|| Arc::new(Semaphore::new(4)))
+            .clone()
+    };
+    Ok(
+        tokio::time::timeout(Duration::from_secs(60), pool.acquire_owned())
+            .await
+            .context("Наблюдатель перегружен. Измерение пропущено")??,
+    )
+}
+async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> Result<Value> {
+    let slot = observer_slot(s, observer).await;
     let key = format!("availability:{id}");
     let db = &s.node.db;
     let token = Uuid::new_v4();
     let mut check = {
         let _hold = s.maintenance.schedule.lock().await;
         let mut c = db.load::<Check>(&key).await?.context("Нет проверки")?;
+        ensure!(c.observer == observer, "Наблюдатель изменился");
         if !manual && (c.paused || c.next > now()) {
             return Ok(c.public(false));
         }
@@ -208,9 +254,11 @@ async fn run(s: &Web, id: Uuid, manual: bool) -> Result<Value> {
         db.save(&key, &c).await?;
         c
     };
-    let point = collect(s, &mut check)
-        .await
-        .unwrap_or_else(|e| Sample::unknown(&e.to_string()));
+    let point = match slot {
+        Ok(_permit) => collect(s, &mut check, &sites).await,
+        Err(e) => Err(e),
+    }
+    .unwrap_or_else(|e| Sample::unknown(&e.to_string()));
     let transition = check.observe(point.clone());
     check.worker = None;
     {
@@ -221,9 +269,8 @@ async fn run(s: &Web, id: Uuid, manual: bool) -> Result<Value> {
             "Состояние проверки изменилось"
         );
         check.paused = current.paused;
-        db.save(&key, &check).await?;
+        notify(db, &s.notify, &check, &point, transition).await?;
     }
-    notify(db, &s.notify, &check, &point, transition).await?;
     Ok(check.public(true))
 }
 
@@ -247,6 +294,16 @@ async fn notify(
             check.observer,
             check.node
         );
+        channels
+            .incident(
+                db,
+                &check.node,
+                &format!("probe-{id}"),
+                state == "down",
+                message.clone(),
+                Some((check.key(), serde_json::to_value(check)?)),
+            )
+            .await?;
         db.record(
             "alert",
             Some((
@@ -257,16 +314,16 @@ async fn notify(
             message.clone(),
         )
         .await?;
-        channels
-            .scheduled(
-                db,
-                &check.node,
-                "urgent",
-                format!("availability-notified:{id}"),
-                json!([point.at, state]),
-                message,
+    } else {
+        db.save(&check.key(), check).await?;
+        if point.ok.is_none() && check.history.get(1).is_none_or(|v| v.ok.is_some()) {
+            db.record(
+                "schedule",
+                Some((&check.node, "observer", "unknown")),
+                format!("Пропуск измерения · {} · {}", check.label(), point.detail),
             )
             .await?;
+        }
     }
     Ok(())
 }
@@ -277,14 +334,16 @@ pub(super) async fn schedules(s: &Web) -> Result<Vec<Value>> {
         "builtin":"availability","paused":c.paused,"next":[c.next],"cron":format!("Раз в {} мин",c.interval),"zone":"UTC"})).collect())
 }
 pub(super) async fn kick(s: &Web) -> Result<()> {
+    let mut snapshots = BTreeMap::<String, Sites>::new();
     for c in s.node.db.list::<Check>("availability:").await? {
         if !c.paused
             && c.next <= now()
             && (c.worker.is_none() || c.boot != s.maintenance.boot || now() - c.last_run > 120)
         {
             let state = s.clone();
+            let sites = snapshots.entry(c.node).or_default().clone();
             tokio::spawn(async move {
-                let _ = run(&state, c.id, false).await;
+                let _ = run(&state, c.id, false, &c.observer, sites).await;
             });
         }
     }
@@ -357,7 +416,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     match action {
         "probe-run" => {
             drop(guard);
-            run(s, id, true).await
+            run(s, id, true, &existing.observer, Sites::default()).await
         }
         "probe-pause" => {
             existing.paused = data["paused"]
@@ -381,6 +440,57 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn observers_share_live_publications_and_nine_checks_wait_for_a_slot() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, s, listener) = super::super::jobs::guards::fixture().await?;
+        let site = config()["site"].clone();
+        let server = tokio::spawn(async move {
+            for sites in [json!([site]), json!([])] {
+                let (mut client, _) =
+                    tokio::time::timeout(Duration::from_secs(8), listener.accept()).await??;
+                let len = client.read_u32().await?;
+                let mut packet = vec![0; len as usize];
+                client.read_exact(&mut packet).await?;
+                let request: Value = serde_json::from_slice(&packet)?;
+                assert_eq!(request["op"], "monitor_sites");
+                let response = serde_json::to_vec(&json!({"data":sites}))?;
+                client.write_u32(response.len() as u32).await?;
+                client.write_all(&response).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let shared = Sites::default();
+        let results = futures_util::future::join_all((0..9).map(|_| async {
+            let _slot = observer_slot(&s, "observer").await?;
+            let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(concurrent, Ordering::SeqCst);
+            let mut probe = Check::new(&config(), s.maintenance.boot)?;
+            listed(&s, "local", &shared, &mut probe).await?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok::<_, anyhow::Error>(probe)
+        }))
+        .await;
+        let mut probes = results.into_iter().collect::<Result<Vec<_>>>()?;
+        assert_eq!(probes.len(), 9);
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        let probe = &mut probes[0];
+        assert!(probe.last_verified > 0);
+        probe.node = "local".into();
+        let revoked = collect(&s, probe, &Sites::default())
+            .await
+            .err()
+            .context("отправлен запрос на отозванный адрес")?;
+        assert!(revoked.to_string().contains("Адрес больше не принадлежит"));
+        assert_eq!(probe.last_verified, 0);
+        server.await??;
+        Ok(())
+    }
+
     fn config() -> Value {
         json!({"node":"app","observer":"observer","interval":5,"threshold":2,"site":{"host":"app.example.org","instance":"demo:prod","kind":"https","port":443,"code":200,"expected":null}})
     }

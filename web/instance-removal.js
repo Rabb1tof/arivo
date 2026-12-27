@@ -7,11 +7,13 @@ import {
   dialog,
   close,
   facts,
+  field,
+  toast,
   on,
   onChange,
   onForm,
 } from './components.js';
-import { call, panel, state, signedIn } from './client.js';
+import { call, panel, state, signedIn, refresh, requestId } from './client.js';
 import { nodeName, unavailable } from './targets.js';
 import { deploying, submitTask } from './deployments.js';
 import { changeCatalog } from './catalog.js';
@@ -248,4 +250,138 @@ onForm('remove-instance', async ({ delete_data: choice }, f, id) => {
     p,
     node,
   );
+});
+
+// Deliberately separate from active applications. No remote or delegated
+// request can resume a local cleanup, including through the normal delete UI.
+export async function pendingRemovals(signal) {
+  if (state.node !== 'local' || (state.member && state.access?.role !== 'owner')) return '';
+  let items;
+  try {
+    ({ items } = await panel('removal-pending', {}, signal));
+  } catch (error) {
+    if (signal.aborted) return '';
+    return html`<small class="gold"
+      >Не удалось проверить незавершённые удаления. ${error.message}</small
+    >`;
+  }
+  if (!items.length) return '';
+  const enabled = server()?.snapshot?.privileges?.enabled;
+  const allowed = !Array.isArray(enabled) || enabled.includes('apps');
+  return html`<section class="card pad col" id="pending-removals">
+    <h3>Незавершённые удаления</h3>
+    <small
+      >Эти инстансы уже отключены. Остатки хранятся до вашего решения. Имя можно использовать после
+      завершения очистки.</small
+    >
+    ${!allowed ? html`<small>Администратор сервера может разрешить управление приложениями через <code>sudo arivo settings --enable apps</code>.</small>` : ''}
+    ${items.map(
+      (item) =>
+        html`<article class="spread wrap">
+          <div class="grow">
+            <b class="break">${item.id}</b>
+            <small
+              >${item.stage} ·
+              ${item.delete_data ? 'Ранее выбрано удаление данных' : 'Сохранить оставшиеся данные'}</small
+            >
+          </div>
+          ${item.available ? button('removal-review', 'Проверить остатки', { id: item.id, disabled: !allowed }) : html`<small>Старая запись не позволяет подтвердить владельца. Проверьте остатки на сервере.</small>`}
+        </article>`,
+    )}
+  </section>`;
+}
+
+const recoveryForms = new WeakMap();
+on('removal-review', async (id, source) => {
+  const hash = location.hash;
+  const current = () =>
+    signedIn() &&
+    state.node === 'local' &&
+    hash === location.hash &&
+    source.isConnected &&
+    !$('#modal').open;
+  if (!current()) return;
+  const response = await panel('removal-pending');
+  if (!current()) return;
+  const item = response.items.find((row) => row.id === id);
+  if (!item?.available || !item.expected)
+    throw Error('Список изменился. Обновите страницу проектов.');
+  dialog(
+    'Завершить удаление?',
+    html`<form class="col" data-form="finish-removal">
+      ${facts([
+        ['Сервер', nodeName(server())],
+        ['Инстанс', id],
+        ['Этап', item.stage],
+      ])}
+      <p>
+        ${
+          item.delete_data
+            ? 'Ранее выбрано удаление данных. Оставшиеся файлы и тома будут удалены безвозвратно.'
+            : 'Постоянные данные сохранятся. Arivo удалит служебные файлы и освободит имя инстанса.'
+        }
+      </p>
+      <small
+        >${item.legacy ? 'Это старая запись. Разрешено только сохранение оставшихся данных. ' : ''}Часть
+        объектов могла быть удалена ранее. Если владелец изменился, очистка остановится.</small
+      >
+      ${field('confirmation', 'Для подтверждения введите ' + id, '', { required: true, autocomplete: 'off' })}
+      <div role="alert" class="error"></div>
+      <div class="actions end">
+        ${button('close', 'Отмена')}
+        <button type="submit" class="btn danger">
+          ${item.delete_data ? 'Завершить и удалить данные' : 'Завершить и сохранить данные'}
+        </button>
+      </div>
+    </form>`,
+  );
+  recoveryForms.set($('#modal [data-form=finish-removal]'), {
+    item,
+    hash,
+    request_id: requestId(),
+  });
+});
+onForm('finish-removal', async ({ confirmation }, form) => {
+  const context = recoveryForms.get(form);
+  if (!context) return;
+  const { item, hash, request_id } = context;
+  const current = () =>
+    signedIn() &&
+    state.node === 'local' &&
+    hash === location.hash &&
+    form.isConnected &&
+    $('#modal').open;
+  if (!current()) return;
+  if (confirmation !== item.id) throw Error('Введите точное имя инстанса.');
+  const submit = form.querySelector('button[type=submit]');
+  submit.disabled = true;
+  submit.textContent = 'Проверяем ресурсы…';
+  try {
+    const result = await panel('finish-removal', {
+      id: item.id,
+      confirmation,
+      delete_data: item.delete_data,
+      expected: item.expected,
+      request_id,
+    });
+    if (result?.ok !== true || result.id !== item.id)
+      throw Error('Сервер не подтвердил завершение.');
+    if (!current()) return;
+    close();
+    toast('Удаление завершено · ' + item.id);
+    refresh();
+  } catch (error) {
+    if (!current()) return;
+    recoveryForms.delete(form);
+    dialog(
+      'Проверьте остатки заново',
+      html`<div class="col">
+        <p role="alert">
+          ${error.apiError ? error.message : 'Ответ не получен. Очистка могла завершиться.'}
+        </p>
+        <small>Проверьте список перед повторным решением.</small>
+        ${button('go', 'Обновить список', { id: 'projects' })}
+      </div>`,
+    );
+  }
 });

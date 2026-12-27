@@ -244,6 +244,10 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
         }
         Method::Compose => {
             let bytes = runtime::compose_source(item)?;
+            ensure!(
+                runtime::frozen_compose(root, item)? == bytes,
+                "Файл Compose менялся. Сравните конфигурацию в настройках запуска"
+            );
             hash = digest(&bytes);
             let plan = crate::compose::plan(&bytes, cfg, "preview")?;
             ensure!(
@@ -299,10 +303,35 @@ pub async fn project(root: &Path, id: &str) -> Result<Value> {
             let auth = crate::connections::git_for(root, &c.connections.git, &c.project, &c.repo)?;
             runtime::git_head(&c.repo, &c.branch, auth.as_ref()).await?
         };
+        if latest != item.runtime.revision && c.method != Method::Systemd && c.template.is_empty() {
+            let (checkout, revision) = runtime::review_checkout(root, c).await?;
+            ensure!(revision == latest, "Ветка изменилась во время проверки");
+            let base = runtime::inside(&checkout.path().join("repo"), &c.directory)?;
+            let bytes = (c.method == Method::Compose)
+                .then(|| runtime::read_limited(&runtime::inside(&base, &c.source)?, 256 * 1024))
+                .transpose()?;
+            if let Some(mut blocked) = runtime::deploy_review::changed_settings(
+                root,
+                &item,
+                bytes.as_deref(),
+                Some(&base),
+            )? {
+                blocked["latest"] = json!(latest);
+                return Ok(blocked);
+            }
+        }
         return Ok(
             json!({"kind":"git","branch":c.branch,"current":item.runtime.revision,
             "latest":latest,"available":latest!=item.runtime.revision,"check":git_check(&item,&latest)}),
         );
+    }
+    if c.method == Method::Compose && c.template.is_empty() {
+        let bytes = runtime::compose_source(&item)?;
+        if let Some(blocked) =
+            runtime::deploy_review::changed_settings(root, &item, Some(&bytes), None)?
+        {
+            return Ok(blocked);
+        }
     }
     let (items, hash) = project_images(root, &item).await?;
     Ok(summary(&items, &format!("{}:{hash}", item.runtime.release)))
@@ -311,6 +340,73 @@ pub struct Reviewed {
     pub hash: String,
     pub images: std::collections::BTreeMap<String, String>,
 }
+// Parameter edits keep the release's immutable image IDs. A checked update
+// may have downloaded B by digest while the mutable tag still points to A.
+pub(crate) fn preserve_images(
+    root: &Path,
+    old: &Deployment,
+    cfg: &crate::deploy::Config,
+) -> Result<Option<Reviewed>> {
+    if !old.config.repo.is_empty()
+        || !cfg.repo.is_empty()
+        || cfg.source != old.config.source
+        || cfg.template != old.config.template
+        || cfg.method != old.config.method
+    {
+        return Ok(None);
+    }
+    let dir = runtime::control_dir(root, old);
+    let mut images = std::collections::BTreeMap::new();
+    let mut hash = String::new();
+    match cfg.method {
+        Method::Systemd => return Ok(None),
+        Method::Docker => {
+            let id = String::from_utf8(runtime::read_limited(&dir.join("image"), 128)?)?;
+            images.insert(cfg.instance.clone(), id.trim().to_owned());
+        }
+        Method::Compose => {
+            if cfg.compose_yaml != old.config.compose_yaml {
+                return Ok(None);
+            }
+            let bytes = runtime::compose_source(old)?;
+            if old.runtime.registry_manifests.is_empty()
+                && !dir.join("compose-images.json").try_exists()?
+            {
+                return Ok(None);
+            }
+            if runtime::frozen_compose(root, old)? != bytes {
+                return Ok(None);
+            }
+            let before = crate::compose::plan(&bytes, &old.config, "compare")?;
+            let after = crate::compose::plan(&bytes, cfg, "compare")?;
+            let services = after.model["services"]
+                .as_object()
+                .context("Нет сервисов Compose")?;
+            if !after.builds.is_empty()
+                || services.iter().any(|(name, service)| {
+                    before.model["services"][name]["image"] != service["image"]
+                })
+            {
+                return Ok(None);
+            }
+            hash = digest(&bytes);
+            images = serde_json::from_slice(&runtime::read_limited(
+                &dir.join("compose-images.json"),
+                16 * 1024,
+            )?)?;
+            ensure!(
+                images.keys().eq(services.keys()),
+                "Проверьте сохранённые образы Compose"
+            );
+        }
+    }
+    ensure!(
+        images.values().all(|id| image_id(id)),
+        "Не удалось подтвердить образы текущей версии"
+    );
+    Ok(Some(Reviewed { hash, images }))
+}
+
 pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Result<Reviewed> {
     let (items, hash) = project_images(root, item).await?;
     let review = summary(&items, &format!("{}:{hash}", item.runtime.release));
@@ -346,6 +442,10 @@ pub(crate) async fn batch(
         "Проверьте тип и состояние инстанса"
     );
     let status = project(root, id).await?;
+    ensure!(
+        status["kind"] != "settings",
+        "Изменились настройки запуска. Проверьте проект отдельно"
+    );
     let changed = status["available"] == true;
     let mut backup = String::new();
     if c.method == Method::Compose {
@@ -354,12 +454,7 @@ pub(crate) async fn batch(
             &dir.join("compose.json"),
             1024 * 1024,
         )?)?;
-        let source = dir.join("compose-source.yaml");
-        let previous = if source.try_exists()? {
-            runtime::read_limited(&source, 512 * 1024)?
-        } else {
-            runtime::compose_source(&item)?
-        };
+        let previous = runtime::frozen_compose(root, &item)?;
         ensure!(
             digest(&previous) == digest(runtime::compose_source(&item)?),
             "Файл Compose менялся. Проверьте проект отдельно"

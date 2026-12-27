@@ -16,6 +16,7 @@ pub(super) struct Counter {
     pub committed: AtomicUsize,
     pub resumed: AtomicUsize,
     pub changed: AtomicBool,
+    pub accepted: AtomicUsize,
 }
 
 fn shop(instance: &str) -> Result<crate::deploy::Deployment> {
@@ -44,9 +45,11 @@ pub(super) async fn serve(
     }
     match op.as_str(){
         "source"=>{
-            let active=if c.changed.load(O::SeqCst){"f"}else{"e"};
+            let changed=c.changed.load(O::SeqCst);
+            let active=if changed{"f"}else{"e"};
+            let running=data["target"]!="shop:stopped" || changed;
             answer(&mut sock,json!({
-                "request":data,"running":true,"arch":std::env::consts::ARCH,"docker":"27.0.0","compose":"2.30.0","restic":"0.16.4",
+                "request":data,"running":running,"arch":std::env::consts::ARCH,"docker":"27.0.0","compose":"2.30.0","restic":"0.16.4",
                 "version":"1.0","service":"web","template":"","vars":["API_KEY"],"domains":["hidden.test"],
                 "original_ports":[],"publish":10080,"port":8080,"local_port":0,"health":"/ready",
                 "git":true,"registries":1,"volumes":{"data":2097152},"bytes":2097152,"free":999999999u64,
@@ -56,7 +59,7 @@ pub(super) async fn serve(
         }
         "destination"|"warm"=>answer(&mut sock,json!({"arch":std::env::consts::ARCH,"docker":"27.0.0",
             "compose":"2.30.0","restic":"0.16.4","free":9876543210u64,"required":333333333,"bind":10081,
-            "proxy":"none","missing":0})).await,
+            "proxy":"none","missing":0,"protected":true})).await,
         "export"=>{
             c.started.fetch_add(1,O::SeqCst);
             answer(&mut sock,json!({"total":4,"password":"do-not-persist-transfer-key"})).await?;
@@ -101,8 +104,15 @@ pub(super) async fn serve(
                     "commit"=>{
                         c.committed.fetch_add(1,O::SeqCst);
                         if id.ends_with(":lost"){return Ok(())}
+                        if id.ends_with(":written"){
+                            c.accepted.fetch_add(1,O::SeqCst);
+                            return answer(&mut sock,json!({"committed":false,"requires_review":true})).await
+                        }
+                        if id.ends_with(":legacy"){
+                            return answer(&mut sock,json!({"committed":false,"clean":true})).await
+                        }
                         if id=="shop:new"{ *c.deployment.lock().unwrap()=Some(shop("new")?); }
-                        return answer(&mut sock,json!({"committed":!id.ends_with(":bad"),"clean":true,
+                        return answer(&mut sock,json!({"committed":!id.ends_with(":bad"),"clean":true,"before_start":id.ends_with(":bad"),
                             "release":"b".repeat(32),"id":id,"checks":{"isolated":true,"databases":1}})).await
                     }
                     "cancel"=>return answer(&mut sock,json!(true)).await,
@@ -277,6 +287,8 @@ async fn restore_source_on_failure_but_never_retry_an_ambiguous_activation() -> 
         ("bad", "failed", 1),
         ("corrupt", "failed", 2),
         ("copy", "done", 2),
+        ("written", "unknown", 2),
+        ("legacy", "unknown", 2),
         ("stale", "failed", 2),
         ("lost", "unknown", 2),
     ] {
@@ -301,14 +313,15 @@ async fn restore_source_on_failure_but_never_retry_an_ambiguous_activation() -> 
         if instance == "copy" || instance == "bad" || instance == "corrupt" {
             assert_eq!(status["migration"]["source_running"], true)
         }
-        if instance == "lost" {
+        if matches!(instance, "lost" | "written" | "legacy") {
             assert!(status["migration"]["source_running"].is_null())
         }
         assert_eq!(c.hub.migrations.resumed.load(O::SeqCst), resumes);
         assert_eq!(invoke(&c, &store, "migration-start", start).await?, status);
     }
-    assert_eq!(c.hub.migrations.started.load(O::SeqCst), 4);
-    assert_eq!(c.second.machine.migrations.committed.load(O::SeqCst), 3);
+    assert_eq!(c.hub.migrations.started.load(O::SeqCst), 6);
+    assert_eq!(c.second.machine.migrations.committed.load(O::SeqCst), 5);
+    assert_eq!(c.second.machine.migrations.accepted.load(O::SeqCst), 1);
     Ok(())
 }
 
@@ -336,5 +349,35 @@ async fn real_encrypted_snapshot_crosses_two_mtls_agents_and_opens_sqlite_over_h
     assert_eq!(result["migration"]["sent"], result["migration"]["total"]);
     assert_eq!(result["migration"]["checks"]["databases"], 1);
     assert_eq!(result["migration"]["source_running"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_stopped_source_is_rechecked_and_unknown_is_not_reported_as_stopped() -> Result<()> {
+    for live in [false, true] {
+        let c = Cluster::new(false, false).await?;
+        let store = Placements::default();
+        let review=invoke(&c,&store,"migration-review",json!({
+            "source":"local","node":c.first.id,"instance":"shop:prod","as_instance":"stopped","mode":"move"
+        })).await?;
+        assert_eq!(review["migration"]["source_running"], false);
+        if live {
+            *c.hub.migrations.deployment.lock().unwrap() = Some(shop("prod")?);
+            c.hub.node.sync_instances.store(true, O::Release);
+            assert!(c.hub.node.deployment("shop:prod").await?.runtime.running);
+        }
+        c.hub.migrations.changed.store(true, O::SeqCst);
+        let req = json!({"source":"local","node":c.first.id,"id":review["id"],"confirm_data":true});
+        let initial = invoke(&c, &store, "migration-start", req.clone()).await?;
+        assert!(initial["migration"]["source_running"].is_null());
+        let reply = wait(&c, &store, req).await?;
+        assert_eq!(reply["state"], "failed");
+        assert_eq!(
+            reply["migration"]["source_running"],
+            if live { json!(true) } else { Value::Null }
+        );
+        assert_eq!(c.hub.migrations.started.load(O::SeqCst), 0);
+        assert_eq!(c.first.machine.migrations.committed.load(O::SeqCst), 0);
+    }
     Ok(())
 }

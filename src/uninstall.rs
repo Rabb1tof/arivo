@@ -17,6 +17,8 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+#[path = "removal_recovery.rs"]
+pub(crate) mod recovery;
 const ROOT: &str = "/var/lib/arivo-executor";
 const CONFIG: &str = "/etc/arivo";
 const HOME: &str = "/var/lib/arivo";
@@ -79,6 +81,8 @@ struct Retained {
     work: BTreeSet<String>,
     volumes: BTreeMap<String, String>,
     pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removal: Option<recovery::Receipt>,
 }
 
 impl Retained {
@@ -119,6 +123,12 @@ impl Retained {
 
 pub(crate) fn check_reuse(root: &Path, cfg: &Config, automatic: bool) -> Result<()> {
     let dir = crate::runtime::state_dir(root, &cfg.id());
+    require_reconciled(&dir)?;
+    ensure!(
+        !dir.join(crate::runtime::native_activation::PENDING)
+            .try_exists()?,
+        "Сначала проверьте прерванный запуск службы"
+    );
     if dir.join("active.json").try_exists()? {
         return Ok(());
     }
@@ -1206,6 +1216,7 @@ impl Removal {
             work,
             volumes: objects.volume_stamps.clone(),
             pending: true,
+            removal: None,
         };
         let mut plan = Self {
             app: apps.remove(&key).unwrap(),
@@ -1222,6 +1233,15 @@ impl Removal {
             &native_path(&plan.key),
         )?;
         check_foreign_mounts(&mut plan.objects, &protected, purge).await?;
+        plan.retained.removal = Some(recovery::Receipt::capture(
+            &plan,
+            item,
+            plan.recovery_files(root)?,
+        ));
+        ensure!(
+            serde_json::to_vec(&plan.retained)?.len() <= 1024 * 1024,
+            "Слишком много объектов для безопасного продолжения удаления"
+        );
         Ok(plan)
     }
 
@@ -1369,11 +1389,12 @@ impl Removal {
         if work.try_exists()? {
             root_directory(&work)?;
         }
-        self.cleanup_files(root, &work, &native_path(key)).await
+        let native = native_path(key);
+        self.checkpoint(recovery::Phase::Files, false)?;
+        self.cleanup_files(root, &work, &native).await
     }
 
     async fn cleanup_files(&mut self, root: &Path, work: &Path, native: &Path) -> Result<()> {
-        let key = &self.key;
         let uid = self.retained.uid;
         let mut has_data = false;
         if work.try_exists()? {
@@ -1417,12 +1438,17 @@ impl Removal {
                 has_data = true;
             }
         }
+        self.checkpoint(recovery::Phase::Metadata, has_data)?;
+        self.finish_files(root, has_data).await
+    }
+
+    async fn finish_files(&mut self, root: &Path, has_data: bool) -> Result<()> {
+        let key = &self.key;
         if !has_data {
-            if let Some(expected) = self.app.created_uid {
-                ensure!(
-                    account(key, "/nonexistent")? == Some(expected),
-                    "Изменился системный пользователь"
-                );
+            if let Some(expected) = self.app.created_uid
+                && let Some(uid) = account(key, "/nonexistent")?
+            {
+                ensure!(uid == expected, "Изменился системный пользователь");
                 remove_user(key, "/nonexistent").await?;
             }
             remove_file(&self.dir.join("account.uid"))?;
@@ -1439,6 +1465,7 @@ impl Removal {
         }
         if has_data || !self.retained.volumes.is_empty() {
             self.retained.pending = false;
+            self.retained.removal = None;
             write_atomic(
                 &self.dir.join("retained.json"),
                 serde_json::to_vec(&self.retained)?,
@@ -1459,6 +1486,7 @@ pub(crate) async fn remove_instance(
     item: &Deployment,
     delete_data: Option<bool>,
 ) -> Result<Value> {
+    require_reconciled(&crate::runtime::state_dir(root, &item.config.id()))?;
     let mut plan = Removal::prepare(root, item, delete_data.unwrap_or(false)).await?;
     if delete_data.is_none() {
         ensure!(
@@ -1498,7 +1526,7 @@ pub(crate) async fn remove_instance(
 fn cleanup_result(key: &str, result: Result<()>) -> Value {
     if let Err(error) = result {
         eprintln!("Arivo: удаление {key} · {error}");
-        return serde_json::json!({"ok":true,"cleanup_pending":true,"warning":"Инстанс удалён, но часть ресурсов осталась на сервере. Проверьте журнал исполнителя перед повторной установкой."});
+        return serde_json::json!({"ok":true,"cleanup_pending":true,"warning":"Инстанс удалён, но часть ресурсов осталась на сервере. Проверьте незавершённое удаление в разделе «Проекты» или выполните sudo arivo removals на агенте."});
     }
     serde_json::json!({"ok":true})
 }
@@ -1682,6 +1710,56 @@ async fn panel_container(action: &str) -> Result<()> {
     Ok(())
 }
 
+fn require_reconciled(dir: &Path) -> Result<()> {
+    let path = dir.join(crate::backups::migration::PENDING);
+    ensure!(
+        !regular(&path)?,
+        "Сначала сверьте перенос и данные целевых томов. Квитанция {}",
+        path.display()
+    );
+    Ok(())
+}
+
+// Both uninstall modes would remove the only receipt of a trial project.
+// While a receipt is outstanding even --keep-apps must leave the panel intact.
+fn unresolved_data(root: &Path, dry_run: bool) -> Result<bool> {
+    let trials = crate::backups::trials_on_disk(root)?;
+    let mut blocked = !trials.is_empty();
+    for trial in trials {
+        print_line(format!(
+            "Тестовый инстанс {} · {}. Удалите его в разделе «Резервные копии».",
+            crate::util::text(&trial, "id")?,
+            crate::util::text(&trial, "key")?
+        ))?;
+    }
+    let instances = root.join("instances");
+    if instances.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(&instances)?.is_dir(),
+            "Проверьте папку инстансов"
+        );
+        for item in fs::read_dir(instances)? {
+            let item = item?;
+            if item.file_type()?.is_dir() && generated_name(&item.file_name().to_string_lossy()) {
+                let path = item.path().join(crate::backups::migration::PENDING);
+                if regular(&path)? {
+                    print_line(format!(
+                        "Сверьте данные переноса. Квитанция {}",
+                        path.display()
+                    ))?;
+                    blocked = true;
+                }
+            }
+        }
+    }
+    if blocked {
+        let message = "Удаление панели заблокировано, в том числе с --keep-apps. После сверки повторите --dry-run.";
+        ensure!(dry_run, "{message}");
+        print_line(message)?;
+    }
+    Ok(blocked)
+}
+
 pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     ensure!(crate::install::root(), "Для удаления нужен sudo");
     let root = Path::new(ROOT);
@@ -1739,6 +1817,9 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         None
     };
     crate::netchange::guard(root)?;
+    if unresolved_data(root, dry_run)? {
+        return Ok(());
+    }
     let apps = inventory(&root.join("instances"), None)?;
     let panel_rules = installed
         && (regular(&config.join("ufw-https"))?
@@ -1914,6 +1995,37 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn both_removal_modes_require_trial_cleanup_and_migration_review() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        assert!(!unresolved_data(root, true)?);
+        assert!(!root.join("recovery").exists());
+        let key = format!("arivo-check-{}", "a".repeat(32));
+        let work = root.join("recovery").join(&key);
+        fs::create_dir_all(&work)?;
+        let trial = json!({"key":key,"id":"shop:prod","snapshot":"c".repeat(64),"created":1,
+            "tags":[format!("{key}:service0")],"volumes":[format!("{key}_data")]});
+        write_atomic(&work.join("trial.json"), serde_json::to_vec(&trial)?, 0o600)?;
+        let foreign = root.join("unrelated");
+        fs::write(&foreign, "leave alone")?;
+        assert!(unresolved_data(root, true)?);
+        assert!(unresolved_data(root, false).is_err());
+        assert!(work.join("trial.json").is_file());
+        assert_eq!(fs::read_to_string(&foreign)?, "leave alone");
+        fs::remove_dir_all(&work)?;
+        let dir = crate::runtime::state_dir(root, "shop:prod");
+        fs::create_dir_all(&dir)?;
+        let pending = dir.join(crate::backups::migration::PENDING);
+        fs::write(&pending, "receipt")?;
+        assert!(require_reconciled(&dir).is_err());
+        assert!(unresolved_data(root, true)?);
+        assert!(unresolved_data(root, false).is_err());
+        fs::rename(&pending, root.join("reviewed"))?;
+        assert!(!unresolved_data(root, false)?);
+        require_reconciled(&dir)
+    }
 
     #[test]
     fn only_manifest_derived_names_and_private_tags_are_owned() -> Result<()> {

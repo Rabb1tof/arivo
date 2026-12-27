@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -37,13 +37,47 @@ pub struct Service {
     #[serde(skip)]
     pub group: PathBuf,
 }
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Inventory {
     pub all: Arc<RwLock<Vec<Service>>>,
+    invalidated: Arc<AtomicU64>,
     pub refreshed: Arc<Notify>,
     pub lock: Arc<Mutex<()>>,
     pub warning: Arc<RwLock<String>>,
 }
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            all: Default::default(),
+            invalidated: Default::default(),
+            refreshed: Default::default(),
+            lock: Default::default(),
+            warning: Arc::new(RwLock::new("Нет данных Docker и systemd".into())),
+        }
+    }
+}
+
+impl Inventory {
+    pub(crate) fn invalidate(&self) {
+        self.invalidated.fetch_add(1, Ordering::AcqRel);
+        self.refreshed.notify_one();
+    }
+    pub(crate) fn needs_refresh(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire) != 0
+    }
+}
+
+pub(crate) fn unknown(target: &str, observed: Option<&Service>, warning: &str) -> bool {
+    if let Some(unit) = observed {
+        return matches!(unit.state.as_str(), "unknown" | "not-loaded" | "");
+    }
+    warning.contains(if target.starts_with("docker:") {
+        "Docker"
+    } else {
+        "systemd"
+    })
+}
+
 pub(crate) async fn host_units() -> Result<Value> {
     let mut cmd = broker::program("/usr/bin/systemctl");
     cmd.args([
@@ -70,17 +104,83 @@ pub(crate) async fn host_units() -> Result<Value> {
         && let Ok(files) = serde_json::from_slice::<Vec<Value>>(&files)
     {
         crate::systemd::merge_files(&mut rows, files);
+        // After disable --now systemd can unload the unit immediately. Its
+        // file records autostart, not whether the application is running.
+        // Ask for all such managed units at once and retain unknown on error.
+        let names = unloaded_apps(&rows);
+        if !names.is_empty()
+            && let Ok(bytes) = broker::output(
+                broker::program("/usr/bin/systemctl")
+                    .args([
+                        "show",
+                        "--no-pager",
+                        "--property=Id,LoadState,ActiveState,SubState",
+                        "--",
+                    ])
+                    .args(names),
+                8,
+                512 * 1024,
+            )
+            .await
+            && let Ok(report) = std::str::from_utf8(&bytes)
+        {
+            confirm_units(&mut rows, report);
+        }
     }
     Ok(Value::Array(rows))
 }
 
-async fn system_units(client: &broker::Client) -> Result<Vec<Service>> {
-    let source = if client.enabled() && !std::path::Path::new("/usr/bin/systemctl").is_file() {
+fn unloaded_apps(rows: &[Value]) -> Vec<&str> {
+    rows.iter()
+        .take(2048)
+        .filter(|r| r["sub"] == "not-loaded")
+        .filter_map(|row| {
+            let name = row["unit"].as_str()?;
+            let id = name.strip_prefix("arivo-")?.strip_suffix(".service")?;
+            (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(name)
+        })
+        .collect()
+}
+
+fn confirm_units(rows: &mut [Value], report: &str) {
+    let mut confirmed = BTreeMap::new();
+    for block in report.split("\n\n") {
+        let properties = block
+            .lines()
+            .filter_map(|s| s.split_once('='))
+            .collect::<BTreeMap<_, _>>();
+        let value = |key| properties.get(key).copied().unwrap_or_default();
+        let active = value("ActiveState");
+        let sub = value("SubState");
+        if value("LoadState") == "loaded"
+            && matches!(
+                (active, sub),
+                ("inactive", "dead") | ("failed", "failed") | ("active", "running" | "exited")
+            )
+        {
+            confirmed.insert(value("Id"), (active, sub));
+        }
+    }
+    for row in rows.iter_mut().filter(|r| r["sub"] == "not-loaded") {
+        if let Some((active, sub)) = row["unit"].as_str().and_then(|id| confirmed.get(id)) {
+            row["active"] = json!(active);
+            row["sub"] = json!(sub);
+        }
+    }
+}
+
+async fn system_units(client: &broker::Client) -> Result<(Vec<Service>, bool)> {
+    let source = if client.enabled() {
         client.run(Task::SystemUnits).await?
     } else {
         host_units().await?
     };
     let units: Vec<Value> = serde_json::from_value(source)?;
+    Ok(unit_rows(units))
+}
+
+fn unit_rows(units: Vec<Value>) -> (Vec<Service>, bool) {
+    let truncated = units.len() > 2048;
     let mut list = vec![];
     for unit in units.into_iter().take(2048) {
         let Some(name) = unit["unit"].as_str() else {
@@ -108,25 +208,82 @@ async fn system_units(client: &broker::Client) -> Result<Vec<Service>> {
             kind: "systemd".into(),
             name: name.into(),
             description: description.into(),
-            state: unit["sub"].as_str().unwrap_or(state).into(),
+            state: if state == "unknown" {
+                "unknown"
+            } else {
+                unit["sub"].as_str().unwrap_or(state)
+            }
+            .into(),
             autostart: unit["autostart"].as_str().unwrap_or_default().into(),
             stack: String::new(),
-            running: state == "active" && unit["sub"] != "exited",
+            running: state == "active",
             managed_by: None,
             policy: Policy::default(),
             group,
         });
     }
-    Ok(list)
+    (list, truncated)
+}
+
+/// Do not turn a late observation into an unconditional restart. A start
+/// on an already recovered daemon is harmless, while restart interrupts it.
+pub(crate) async fn automatic_restart(root: &std::path::Path, target: &str) -> Result<Value> {
+    let (kind, id) = broker::restart_target(target)?;
+    let _hold = crate::runtime::lock(root)?;
+    let legacy = std::fs::read_to_string(root.join("grants").join(crate::util::digest(target)))
+        .is_ok_and(|v| v == target);
+    if kind == "systemd" {
+        ensure!(
+            legacy || crate::external::granted(root, target, target),
+            "Нет разрешения на перезапуск этой службы"
+        );
+        let properties = crate::systemd::show(id).await?;
+        ensure!(
+            crate::systemd::stopped(&properties, id),
+            "Автозапуск отменён. systemd не подтвердил остановку службы"
+        );
+        broker::output(
+            broker::program("/usr/bin/systemctl").args(["start", "--", id]),
+            90,
+            4096,
+        )
+        .await?;
+    } else {
+        let container = crate::external::find(id).await?;
+        let identity = text(&container, "Id")?;
+        ensure!(
+            legacy || crate::external::granted(root, target, identity),
+            "Нет разрешения на перезапуск этого контейнера"
+        );
+        ensure!(
+            container["State"]["Status"] == "exited"
+                && container["State"]["Running"] == false
+                && container["HostConfig"]["AutoRemove"] == false,
+            "Docker не подтвердил безопасный запуск остановленного контейнера"
+        );
+        broker::output(
+            broker::program("/usr/bin/docker").args(["start", identity]),
+            90,
+            4096,
+        )
+        .await?;
+    }
+    Ok(json!({"ok":true}))
 }
 
 impl Node {
     pub async fn refresh_services(&self) -> Result<()> {
         let _lock = self.services.lock.lock().await;
+        let revision = self.services.invalidated.load(Ordering::Acquire);
         let mut warning = vec![];
         let mut grants = std::collections::BTreeSet::new();
         let mut units = match system_units(&self.broker).await {
-            Ok(items) => items,
+            Ok((items, truncated)) => {
+                if truncated {
+                    warning.push("Список systemd неполный");
+                }
+                items
+            }
             Err(_) => {
                 warning.push("Нет данных systemd");
                 vec![]
@@ -167,10 +324,10 @@ impl Node {
         }
         let policies: BTreeMap<String, Policy> =
             self.db.load("monitored").await?.unwrap_or_default();
-        // Inactive systemd units can be unloaded. Keep an explicitly granted
-        // service addressable so its owner can start it again.
+        // Preserve the address for manual recovery. A missing unit is not
+        // evidence of an outage, even after a second incomplete inventory.
         for (target, policy) in &policies {
-            if policy.manage
+            if (policy.manage || policy.restart || policy.monitor)
                 && let Some(name) = target.strip_prefix("systemd:")
                 && !units.iter().any(|s| &s.id == target)
                 && broker::restart_target(target).is_ok()
@@ -180,7 +337,7 @@ impl Node {
                     kind: "systemd".into(),
                     name: name.into(),
                     description: String::new(),
-                    state: "inactive".into(),
+                    state: "unknown".into(),
                     autostart: String::new(),
                     stack: String::new(),
                     running: false,
@@ -241,10 +398,12 @@ impl Node {
         {
             let by_id = current
                 .iter()
+                .filter(|s| !unknown(&s.id, Some(s), ""))
                 .map(|s| (s.id.as_str(), s.running))
                 .collect::<BTreeMap<_, _>>();
             for unit in units.iter().filter(|s| s.policy.monitor) {
-                if let Some(previous) = by_id.get(unit.id.as_str())
+                if !unknown(&unit.id, Some(unit), "")
+                    && let Some(previous) = by_id.get(unit.id.as_str())
                     && *previous != unit.running
                 {
                     observed.push((unit.id.clone(), *previous, unit.running));
@@ -260,6 +419,16 @@ impl Node {
         }
         drop(previous_warning);
         drop(current);
+        // A sample started before an interrupted switch can still contain
+        // the transient state of a stopped release. Keep a newer mark intact.
+        if revision != 0 {
+            let _ = self.services.invalidated.compare_exchange(
+                revision,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         for (id, old, new) in observed.into_iter().take(24) {
             let _ = self
                 .db
@@ -282,9 +451,11 @@ impl Node {
             .await?
             .into_iter()
             .filter(|d| {
-                d.runtime.running
-                    && d.config.method != crate::deploy::Method::Systemd
-                    && (d.config.publish > 0 || !d.config.domains.is_empty())
+                (!d.runtime.running
+                    || d.runtime.publication_pending
+                    || d.config.method != crate::deploy::Method::Systemd)
+                    && ((!d.config.direct_public && d.config.publish > 0)
+                        || !d.config.domains.is_empty())
             })
             .collect();
         if deployments.is_empty()
@@ -387,7 +558,7 @@ impl Node {
     }
     pub async fn service_call(&self, action: &str, data: Value) -> Result<Value> {
         if action == "services" {
-            if data["refresh"] == true {
+            if data["refresh"] == true || self.services.needs_refresh() {
                 self.refresh_services().await?
             }
             let list = self.services.all.read().await;
@@ -400,7 +571,7 @@ impl Node {
                 );
             }
             return Ok(
-                json!({"items":rows,"warning":warning,"control":self.broker.enabled(),"version":version}),
+                json!({"items":rows,"warning":warning,"control":self.broker.enabled(),"version":version,"guarded_restart":true}),
             );
         }
         let id = text(&data, "id")?.to_owned();
@@ -409,6 +580,31 @@ impl Node {
             service.managed_by.is_none(),
             "Управляйте службой на странице инстанса"
         );
+        if action == "service-restart" && data["automatic"] == true {
+            let _slot = self.write_slot().await?;
+            ensure!(
+                (service.policy.manage || service.policy.restart)
+                    && !service.running
+                    && matches!(
+                        service.state.as_str(),
+                        "dead" | "failed" | "inactive" | "exited" | "stopped"
+                    ),
+                "Отмена автоматического действия. Проверьте разрешение и состояние службы"
+            );
+            let result = self
+                .broker
+                .run(Task::AutoRestart { target: id.clone() })
+                .await?;
+            self.refresh_services().await?;
+            self.db
+                .record(
+                    "service",
+                    Some((&id, "scheduler", "done")),
+                    format!("Запуск по правилу · {id}"),
+                )
+                .await?;
+            return Ok(result);
+        }
         if action == "service-control" || (action == "service-restart" && service.policy.manage) {
             use crate::external::Operation;
             ensure!(
@@ -577,5 +773,59 @@ impl Node {
         }
         items.sort_by_key(|r| std::cmp::Reverse(r["ts"].as_i64().unwrap_or_default()));
         Ok(json!({"sources":available,"items":items}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unloaded_app_requires_live_confirmation_before_offering_start() {
+        let name = format!("{}.service", crate::runtime::workload_id("ui:nightly"));
+        let target = format!("systemd:{name}");
+        let mut rows = vec![];
+        crate::systemd::merge_files(
+            &mut rows,
+            vec![
+                json!({"unit_file":name,"state":"disabled"}),
+                json!({"unit_file":"other.service","state":"disabled"}),
+            ],
+        );
+        assert_eq!(unloaded_apps(&rows), vec![name.as_str()]);
+        let observed = |rows: Vec<Value>| {
+            let (all, _) = unit_rows(rows);
+            let unit = all.iter().find(|r| r.id == target).unwrap();
+            (unknown(&target, Some(unit), ""), unit.running)
+        };
+        assert_eq!(observed(rows.clone()), (true, false));
+        for (load, active, sub, expected) in [
+            ("loaded", "inactive", "dead", (false, false)),
+            ("loaded", "active", "running", (false, true)),
+            ("not-found", "inactive", "dead", (true, false)),
+            ("loaded", "activating", "start", (true, false)),
+        ] {
+            let mut sample = rows.clone();
+            confirm_units(
+                &mut sample,
+                &format!(
+                    "Id=other.service\nLoadState=loaded\nActiveState=active\nSubState=running\n\nId={name}\nLoadState={load}\nActiveState={active}\nSubState={sub}\n"
+                ),
+            );
+            assert_eq!(observed(sample), expected);
+        }
+        confirm_units(
+            &mut rows,
+            "Id=unrelated.service\nActiveState=inactive\nSubState=dead\n",
+        );
+        assert_eq!(observed(rows), (true, false));
+    }
+    #[tokio::test]
+    async fn automatic_start_declines_an_unapproved_service_before_any_system_call() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let error = automatic_restart(root.path(), "systemd:fixture.service")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Нет разрешения"));
+        Ok(())
     }
 }

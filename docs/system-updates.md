@@ -75,4 +75,8 @@
 | `servers` и `reboot` | `node.system-boot` возвращает `boot` и `hostname`. Для `node.server-reboot` нужны `boot`, введённое имя в `confirmation` и явное подтверждение |
 | `app-updates` | `panel.app-update-options`, `panel.app-update-plan`, `panel.app-update-start`, `panel.app-update-status`, `panel.app-update-stop`, `panel.app-update-resume` |
 
+Перед остановкой перечитайте `plan` из `app-update-status`. Передайте `id`, `generation`, `confirm: true` и отдельное намерение `intent: "pause"` либо `intent: "cancel"`. Устаревший запрос паузы не завершит очередь. Возобновление также требует актуального поколения.
+
+В центре обновлений время проверки приложения хранится отдельно от даты системных пакетов. Проверка только пакетов не продлевает срок доверия к прежним предложениям для приложений. У образа есть независимые настройки уведомлений для изменения текущего тега, нового совместимого тега и основной версии. В `version-reminder` укажите `node`, `key`, `version`, `offer` (`direct`, `tag` или `major`) и действие `day`, `skip` или `resume`.
+
 Окно задаётся в секундах Unix. Для применения передайте `confirm`, а если план требует, также `impact` или `reviewed`. Для группы используйте упорядоченный массив `targets` из пар `node` и `id`. Верните из предварительного плана поля `id`, `created`, `start`, `end` и те же цели. У изменений через ключ обязателен уникальный `request_id`. См. [подключение и согласование](automation.md).
