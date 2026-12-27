@@ -195,6 +195,44 @@ class Workflow(PanelCase):
         self.assertTrue(stopped["paused"])
         self.assertEqual(stopped["last"]["status"],"revoked")
 
+    def test_member_workflow_isolation_and_effective_assignment(self):
+        from http_smoke import Panel
+        import secrets
+        grant=policy(zones=["triggers","servers","profiles","maintenance"],
+                     rights=["read","change","delete"],mode="allow")
+        group=self.panel("team",action="group-create",name="On call",role="operator",policy=grant)["group"]
+        def guest(name):
+            person=Panel(self.owner.base)
+            code=self.panel("team",action="invite",name=name,role="groups",groups=[group["id"]])["code"]
+            person.token=person.send("auth/join",dict(name=name,code=code,password=secrets.token_urlsafe(20)))["token"]
+            return person
+        first,second=guest("first"),guest("second")
+        self.assertEqual(first.send("panel/my-access")["workflows"],[dict(source=group["id"],all=True)])
+        node=dict(node="local")
+        common=self.panel("profile-save",settings=dict(name="Shared",minutes=5))
+        created=first.send("panel/profile-save",operation(settings=dict(name="Personal",minutes=1)))["result"]
+        self.assertEqual(len(first.send("panel/profile-list")["profiles"]),2)
+        self.assertEqual(second.send("panel/profile-list")["profiles"],[common])
+        second.send("panel/profile-review",dict(id=created["id"],**node),403)
+        second.send("panel/profile-delete",operation(id=created["id"],revision=created["revision"],confirm=True),403)
+        spec=dict(name="Only first",signal="disk",action="notify",threshold=95,delay=5,cooldown=60,dry_run=True)
+        proposal=first.send("panel/trigger-save",operation(**node,rule=spec),202)
+        self.panel("decision",id=proposal["operation_id"],approve=True)
+        row=first.send("panel/trigger-list",node)["items"][0]
+        self.assertEqual(second.send("panel/trigger-list",node)["items"],[])
+        second.send("panel/trigger-pause",operation(**node,id=row["id"],generation=row["generation"],paused=True),403)
+        preview=first.send("panel/care-plan",dict(servers=[node],min_free_mib=1,start=int(time.time())+600))
+        request=operation(**preview["spec"],id=preview["id"],confirm=True)
+        receipt=first.send("panel/care-start",request,202)
+        self.assertEqual(first.send("panel/care-start",request,202)["operation_id"],receipt["operation_id"])
+        self.panel("decision",id=receipt["operation_id"],approve=True)
+        plan=first.send("panel/care-status")["plan"]
+        self.assertEqual(plan["author"],"first")
+        self.assertEqual(second.send("panel/care-status"),{"plan":None,"busy":True})
+        second.send("panel/care-stop",operation(id=plan["id"],cycle=plan["cycle"],confirm=True),403)
+        self.assertNotIn("Only first",json.dumps(second.send("panel/inbox")))
+        self.assertEqual(self.panel("care-status")["plan"]["id"],plan["id"])
+
     def test_plan_is_read_only_until_confirmed_and_time_slot_can_be_cancelled(self):
         source=dict(servers=[dict(node="local")],min_free_mib=1)
         self.assertIsNone(self.panel("care-status")["plan"])
@@ -229,6 +267,23 @@ class Workflow(PanelCase):
         self.panel("care-stop",id=deferred["id"],cycle=2,confirm=True)
         self.panel("care-stop",id=deferred["id"],cycle=3,confirm=True)
         self.assertEqual(self.panel("care-status")["plan"]["state"],"cancelled")
+
+    def test_interrupted_plan_has_a_new_cycle_before_any_stop(self):
+        plan=self.panel("care-plan",servers=[dict(node="local")],min_free_mib=1,start=int(time.time())+600)
+        self.panel("care-start",id=plan["id"],confirm=True,**plan["spec"])
+        # A previous panel process stopped before recording the step's result.
+        with sqlite3.connect(self.db) as con:
+            row=json.loads(con.execute("SELECT v FROM kv WHERE k='care-plan'").fetchone()[0])
+            row.update(state="running",boot=str(uuid.uuid4()))
+            con.execute("UPDATE kv SET v=? WHERE k='care-plan'",(json.dumps(row),))
+        self.panel("care-stop",400,id=row["id"],cycle=row["cycle"],confirm=True)
+        recovered=self.panel("care-status")["plan"]
+        self.assertEqual(recovered["state"],"paused")
+        self.assertGreater(recovered["cycle"],row["cycle"])
+        self.assertEqual(self.panel("care-status")["plan"]["cycle"],recovered["cycle"])
+        cancelled=self.panel("care-stop",id=row["id"],cycle=recovered["cycle"],confirm=True)
+        self.assertEqual(cancelled["state"],"cancelled")
+
 
 class FakeExecutor:
     """Only deterministic inventory and receipts. No Docker or system calls."""
@@ -348,6 +403,19 @@ class Controlled(PanelCase):
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+
+    def test_workflow_options_and_nested_actions_exclude_explicitly_hidden_instances(self):
+        zones=["profiles","maintenance","servers","applications","backups","automation","app-updates"]
+        _,token=self.issue(zones,["read","change","install"],rules=[
+            dict(operation="node.projects",node="local",resource="shop:prod",mode="deny")])
+        profile=self.panel("profile-save",settings=dict(name="Hidden",backup=dict(cron="0 8 * * 2",zone="UTC",verify=True)))
+        self.assertEqual(self.api(token,"care-options",node="local")["instances"],[])
+        data=dict(id=profile["id"],node="local")
+        self.assertEqual(self.api(token,"profile-review",**data)["instances"],[])
+        self.api(token,"profile-review",403,**data,instance="shop:prod")
+        for key in ["apps","backups"]:
+            self.mcp(token,"care-plan",False,servers=[{"node":"local",key:["shop:prod"]}],min_free_mib=1)
+        self.assertEqual(self.engine.actions,[])
 
     def test_profile_only_applies_approved_components_and_target_backup(self):
         profile=self.panel("profile-save",settings=dict(name="Prepare",packages=["tree"],
@@ -491,6 +559,174 @@ class Controlled(PanelCase):
         self.assertEqual(self.engine.actions,["backup-create","backup-verify","package-upgrade","deploy","check_instance"])
         self.assertTrue(all(i["state"]=="done" for i in done["steps"]))
         self.assertNotIn("not-in-reports",json.dumps(done))
+
+    def test_occupied_write_slot_allows_fresh_attempt_only_after_explicit_resume(self):
+        # Hold a different local write after the last package preflight. The
+        # operation must fail before contacting the installer, not because of
+        # any particular error message returned by the fake installer.
+        from concurrent.futures import ThreadPoolExecutor
+        server=dict(node="local",packages=["tree:amd64"])
+        checking,proceed,occupied,release=(threading.Event() for _ in range(4))
+        respond=self.engine.response
+        sent=[]
+        def delayed(msg):
+            action=msg.get("action")
+            if action=="package-refresh":
+                occupied.set()
+                if not release.wait(25):
+                    raise ValueError("fixture refresh timeout")
+                return dict(refreshed=int(time.time()))
+            if action=="package-upgrade-plan" and not checking.is_set():
+                with sqlite3.connect(self.db) as con:
+                    active=con.execute("SELECT v FROM kv WHERE k='care-plan'").fetchone()
+                if active and json.loads(active[0])["state"]=="running":
+                    checking.set()
+                    if not proceed.wait(25):
+                        raise ValueError("fixture plan timeout")
+            if action=="package-upgrade":
+                sent.append(msg["data"]["request_id"])
+            return respond(msg)
+        self.engine.response=delayed
+        draft=self.panel("care-plan",servers=[server],min_free_mib=1)
+        self.panel("care-start",id=draft["id"],confirm=True,impact=True,**draft["spec"])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                self.assertTrue(checking.wait(20))
+                held=pool.submit(self.owner.node,"package-refresh",operation())
+                self.assertTrue(occupied.wait(15))
+                proceed.set()
+                paused=self.wait_plan("paused")
+                self.assertEqual(paused["steps"][1]["recovery"],"not_started")
+                self.assertEqual(self.engine.actions,[])
+                with sqlite3.connect(self.db) as con:
+                    rejected=[key for key,body in con.execute("SELECT id,result FROM operations WHERE result IS NOT NULL")
+                              if json.loads(body).get("before_send")]
+                self.assertEqual(len(rejected),1)
+            finally:
+                proceed.set()
+                release.set()
+            held.result(timeout=15)
+        self.panel("care-resume",id=draft["id"],cycle=paused["cycle"],confirm=True,impact=True)
+        self.wait_plan("done")
+        self.assertEqual(self.engine.actions,["package-upgrade"])
+        self.assertNotEqual(sent[0],rejected[0])
+
+    def test_unknown_broker_outcome_never_reissues_a_write(self):
+        server=dict(node="local",packages=["tree:amd64"])
+        respond=self.engine.response
+        attempted=[]
+        def uncertain(msg):
+            if msg.get("action")=="package-upgrade":
+                attempted.append(msg["data"]["request_id"])
+                raise ValueError("Команда не начиналась")
+            return respond(msg)
+        self.engine.response=uncertain
+        draft=self.panel("care-plan",servers=[server],min_free_mib=1)
+        self.panel("care-start",id=draft["id"],confirm=True,impact=True,**draft["spec"])
+        paused=self.wait_plan("paused")
+        self.assertEqual(paused["steps"][1]["recovery"],"unknown")
+        self.assertEqual(len(attempted),1)
+        # Even if the node no longer has the record, a resume may only query
+        # the previous request, not send it again with either UUID.
+        with sqlite3.connect(self.db) as con:
+            con.execute("DELETE FROM operations WHERE id=?",(attempted[0],))
+        self.panel("care-resume",id=draft["id"],cycle=paused["cycle"],confirm=True,impact=True)
+        again=self.wait_plan("paused")
+        self.assertEqual(again["steps"][1]["recovery"],"unknown")
+        with sqlite3.connect(self.db) as con:
+            stored=json.loads(con.execute("SELECT v FROM kv WHERE k='care-plan'").fetchone()[0])
+        self.assertEqual(stored["steps"][1]["dispatch"][1]["request_id"],attempted[0])
+        self.assertEqual(len(attempted),1)
+
+    def test_lost_agent_acknowledgement_is_recovered_by_receipt_only(self):
+        import socket
+        from agent_scenarios import agent, join
+        remote,sock=self.executor("receipt.sock")
+        with socket.socket() as available:
+            available.bind(("127.0.0.1",0))
+            address=f"127.0.0.1:{available.getsockname()[1]}"
+        invite=self.panel("invite",name="receipt",address=address,local=True,control=True,updates=False)
+        join(self.home,invite["code"],"--control")
+        with agent(self.home,"--broker",sock):
+            for _ in range(150):
+                peer=next((v for v in self.panel("nodes") if v["id"]!="local" and v["online"] and v["snapshot"]["ts"]),None)
+                if peer:
+                    break
+                time.sleep(.1)
+            self.assertTrue(peer)
+            server=dict(node=peer["id"],services=["docker:fixture"],packages=["tree:amd64"])
+            draft=self.panel("care-plan",servers=[server],min_free_mib=1)
+            snapshots=[]
+            respond=remote.response
+            def capture(msg):
+                if msg.get("action")=="package-upgrade":
+                    with sqlite3.connect(self.db) as con:
+                        running=json.loads(con.execute("SELECT v FROM kv WHERE k='care-plan'").fetchone()[0])
+                    snapshots.append(running["steps"][1]["dispatch"])
+                return respond(msg)
+            remote.response=capture
+            remote.stop_after_upgrade=True
+            self.panel("care-start",id=draft["id"],confirm=True,impact=True,**draft["spec"])
+            paused=self.wait_plan("paused")
+            self.assertEqual(paused["steps"][1]["recovery"],"applied")
+            self.assertEqual(len(snapshots),1)
+            self.owner.send('nodes/'+peer['id']+'/care-receipt',dict(action=snapshots[0][0],payload=snapshots[0][1]),400)
+            remote.online=True
+            # Roll only the hub checkpoint back to immediately before the
+            # agent reply. The actual signed-in agent still holds its receipt.
+            for matching in [False,True]:
+                op,payload=snapshots[0]
+                if not matching:
+                    payload=payload|dict(transaction="mismatched")
+                with sqlite3.connect(self.db) as con:
+                    saved=json.loads(con.execute("SELECT v FROM kv WHERE k='care-plan'").fetchone()[0])
+                    saved["steps"][1].update(receipt=None,dispatch=[op,payload])
+                    con.execute("UPDATE kv SET v=? WHERE k='care-plan'",(json.dumps(saved),))
+                self.panel("care-resume",id=draft["id"],cycle=paused["cycle"],confirm=True,impact=True)
+                paused=self.wait_plan("done" if matching else "paused")
+                if not matching:
+                    self.assertEqual(paused["steps"][1]["recovery"],"unknown")
+                self.assertEqual(remote.actions,["package-upgrade"])
+            self.assertTrue(paused["steps"][1]["applied"])
+            self.assertEqual(len(snapshots),1)
+
+    def test_stale_pause_confirmation_never_cancels_after_failed_postcheck(self):
+        server=dict(node="local",services=["docker:fixture"],packages=["tree:amd64"])
+        _,token=self.issue(["maintenance","servers","services","components","os-updates"],["read","change"])
+        plan=self.api(token,"care-plan",servers=[server],min_free_mib=1)
+        self.assertFalse(plan["blocked"])
+        entered,release=threading.Event(),threading.Event()
+        respond=self.engine.response
+        def delayed(msg):
+            if msg.get("op")=="packages" and msg.get("action")=="package-upgrade":
+                entered.set()
+                if not release.wait(25):
+                    raise ValueError("fixture timed out")
+            return respond(msg)
+        self.engine.response=delayed
+        self.engine.stop_after_upgrade=True
+        try:
+            start=self.api(token,"care-start",202,**operation(**plan["spec"],id=plan["id"],confirm=True,impact=True))
+            self.panel("decision",id=start["operation_id"],approve=True)
+            self.assertTrue(entered.wait(15))
+            running=self.panel("care-status")["plan"]
+            self.assertEqual(running["state"],"running")
+            pause=dict(id=running["id"],cycle=running["cycle"],confirm=True)
+            pending=self.api(token,"care-stop",202,**operation(**pause))
+            self.assertEqual(pending["summary"]["Действие"],"Приостановить обслуживание")
+        finally:
+            release.set()
+        paused=self.wait_plan("paused")
+        self.assertTrue(paused["steps"][1]["applied"])
+        self.panel("care-stop",400,**pause)
+        self.api(token,"care-stop",400,**operation(**pause))
+        self.panel("decision",400,id=pending["operation_id"],approve=True)
+        self.assertGreater(paused["cycle"],running["cycle"])
+        self.assertEqual(self.panel("care-status")["plan"]["state"],"paused")
+        self.engine.online=True
+        self.panel("care-resume",id=plan["id"],cycle=paused["cycle"],confirm=True,impact=True)
+        self.wait_plan("done")
+        self.assertEqual(self.engine.actions,["package-upgrade"])
 
     def test_first_host_postcheck_pauses_before_second_and_resume_never_reapplies(self):
         import socket

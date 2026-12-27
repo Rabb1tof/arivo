@@ -66,11 +66,13 @@ import { traffic } from './traffic.js';
 import { updates } from './updates.js';
 import { software } from './software.js';
 import { jobs } from './jobs.js';
+import { memberWorkflows } from './member-workflows.js';
 import { backups } from './backups.js';
 import { requests } from './requests.js';
 const routes = {
   components: ['Компоненты', software],
   jobs: ['Задания', jobs],
+  workflows: ['Автоматизация', memberWorkflows],
   backups: ['Резервные копии', backups],
   requests: ['Обращения', requests],
   updates: ['Обновления', updates],
@@ -120,6 +122,7 @@ const groups = [
 const parents = {
   components: 'services',
   jobs: 'cleanup',
+  workflows: 'overview',
   backups: 'cleanup',
   requests: 'events',
   nodes: 'overview',
@@ -299,7 +302,8 @@ function navigation() {
   const title =
     current === 'settings'
       ? 'Настройки'
-      : current === 'overview' && !['ssh-users', 'infrastructure'].includes(state.route)
+      : current === 'overview' &&
+          !['ssh-users', 'infrastructure', 'workflows'].includes(state.route)
         ? 'Обзор'
         : routes[state.route][0];
   const host =
@@ -414,6 +418,7 @@ async function render() {
       'requests',
       'infrastructure',
       'ssh-users',
+      'workflows',
     ].includes(state.route)
   )
     state.route = 'overview';
@@ -426,7 +431,7 @@ async function render() {
   try {
     const result = await (
       isRestricted() &&
-        !['settings', 'requests', 'infrastructure', 'ssh-users'].includes(state.route)
+        !['settings', 'requests', 'infrastructure', 'ssh-users', 'workflows'].includes(state.route)
         ? memberPage
         : routes[state.route][1]
     )(signal);

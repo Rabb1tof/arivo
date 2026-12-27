@@ -1,5 +1,61 @@
 use super::*;
+use rustls::server::ResolvesServerCert;
 use std::os::unix::fs::PermissionsExt;
+
+// Pebble may accept a previous authorization, avoiding a live ALPN exchange.
+// Always feed real rustls ClientHellos to the same certificate selector.
+#[tokio::test]
+async fn challenge_certificate_is_only_served_for_exclusive_acme_alpn() -> Result<()> {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let server = axum_server::tls_rustls::RustlsConfig::from_pem(
+        cert.cert.pem().into_bytes(),
+        cert.signing_key.serialize_pem().into_bytes(),
+    )
+    .await?
+    .get_inner();
+    let provider = server.crypto_provider();
+    let der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let key = provider.key_provider.load_private_key(der.into())?;
+    let pair = Arc::new(rustls::sign::CertifiedKey::new(
+        vec![cert.cert.der().clone()],
+        key,
+    ));
+    let resolver = ChallengeCert(pair.clone());
+    for (protocols, expected) in [
+        (vec![], false),
+        (vec!["http/1.1"], false),
+        (vec!["acme-tls/1", "h2"], false),
+        (vec!["h2", "acme-tls/1"], false),
+        (vec!["acme-tls/1"], true),
+    ] {
+        let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        config.alpn_protocols = protocols
+            .iter()
+            .map(|name| name.as_bytes().to_vec())
+            .collect();
+        let mut client = rustls::ClientConnection::new(Arc::new(config), "localhost".try_into()?)?;
+        let mut wire = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut wire)?;
+        }
+        let mut server = rustls::server::Acceptor::default();
+        server.read_tls(&mut wire.as_slice())?;
+        let received = server
+            .accept()
+            .map_err(|(err, _)| err)?
+            .context("Missing ClientHello")?;
+        let selected = resolver.resolve(received.client_hello());
+        assert_eq!(
+            selected.as_ref().is_some_and(|p| Arc::ptr_eq(p, &pair)),
+            expected,
+            "{protocols:?}"
+        );
+    }
+    Ok(())
+}
 
 fn local(ca: &Path) -> Authority<'_> {
     Authority {

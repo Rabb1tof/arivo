@@ -105,6 +105,14 @@ fn check(
     );
     Ok(mode)
 }
+// The normal project list applies resource-specific rules after loading
+// inventory. Internal commands bypass that view, so enforce them here too.
+fn project_visible(policy: &Policy, node: &str, id: &str) -> bool {
+    policy.permits(node, id)
+        && permission::lookup("node", "projects")
+            .is_some_and(|op| policy.mode_for(op, node, id) == Mode::Allow)
+}
+
 fn host_name(host: &Value) -> String {
     [
         field(host, "name"),
@@ -171,15 +179,16 @@ pub(in crate::api) async fn owner(
 pub(in crate::api) async fn authorize(
     s: &Web,
     p: &Policy,
+    origin: &Origin,
     action: &str,
     data: &Value,
 ) -> Result<()> {
     if action.starts_with("profile-") {
-        profiles::authorize(s, p, action, data).await
+        profiles::authorize(s, p, origin, action, data).await
     } else if action.starts_with("trigger-") {
-        triggers::authorize(s, p, action, data).await
+        triggers::authorize(s, p, origin, action, data).await
     } else {
-        care::authorize(s, p, action, data).await
+        care::authorize(s, p, origin, action, data).await
     }
 }
 pub(in crate::api) async fn decision(
@@ -238,6 +247,49 @@ mod tests {
         store::Store,
     };
     use tokio::time::{Duration, sleep};
+
+    #[tokio::test]
+    async fn private_receipts_match_the_whole_command_and_redact_result_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(&dir.path().join("receipts.sqlite"))?;
+        let node = Node::new(db.clone(), dir.path().to_owned(), None);
+        assert!(permission::lookup("node", "care-receipt").is_none());
+        for (action, expected) in [
+            ("deploy", json!({"runtime":{"release":"next"}})),
+            ("template-apply", json!({"release":"next"})),
+            (
+                "backup-create",
+                json!({"id":"shop:prod","release":"next","snapshot":"fresh"}),
+            ),
+            (
+                "backup-verify",
+                json!({"item":{"id":"shop:prod","snapshot":"fresh"}}),
+            ),
+        ] {
+            let key = Uuid::new_v4().to_string();
+            let payload = json!({"request_id":key,"id":"shop:prod"});
+            let hash = digest(serde_json::to_vec(&(action, &payload))?);
+            let record = json!({"ok":{"id":"shop:prod","release":"next","snapshot":"fresh",
+                "env":{"PASSWORD":"never-return"},"runtime":{"release":"next","private":"never-return"},
+                "item":{"id":"shop:prod","snapshot":"fresh","password":"never-return"}}});
+            db.run(move |c| {
+                c.execute(
+                    "INSERT INTO operations(id,ts,fingerprint,result) VALUES(?,?,?,?)",
+                    rusqlite::params![key, now(), hash, record.to_string()],
+                )?;
+                Ok(())
+            })
+            .await?;
+            let mut query = json!({"action":action,"payload":payload});
+            let receipt = node.care_receipt(&query).await?;
+            assert_eq!(receipt, json!({"state":"done","result":expected}));
+            query["payload"]["id"] = json!("other:prod");
+            assert_eq!(node.care_receipt(&query).await?, json!({"state":"unknown"}));
+            query["action"] = json!("settings");
+            assert!(node.care_receipt(&query).await.is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn scheduler_evaluates_fresh_disk_and_update_signals_without_any_installer() -> Result<()>
