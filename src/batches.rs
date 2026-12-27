@@ -1,0 +1,568 @@
+//! One reviewed queue on the hub. Each next server is reached only after
+//! the previous version has been applied AND independently verified.
+use super::{Web, command, target};
+use crate::{
+    now,
+    util::{digest, field, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+const KEY: &str = "application-wave";
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+struct Destination {
+    node: String,
+    id: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Step {
+    target: Destination,
+    server: String,
+    from: String,
+    to: String,
+    release: String,
+    template: bool,
+    basis: String,
+    backup: String,
+    warning: String,
+    state: String,
+    after: String,
+    message: String,
+    at: i64,
+}
+impl Step {
+    fn approved(&self, review: &Value) -> Result<()> {
+        ensure!(
+            review["release"] == self.release && review["basis"] == self.basis,
+            "Инстанс, проверенная копия или доступная версия изменились. Подготовьте новый план."
+        );
+        Ok(())
+    }
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Plan {
+    id: String,
+    created: i64,
+    start: i64,
+    end: i64,
+    state: String,
+    steps: Vec<Step>,
+    boot: Uuid,
+}
+impl Plan {
+    fn next(&self) -> Option<usize> {
+        self.steps
+            .iter()
+            .position(|s| s.state != "done" && s.state != "unchanged")
+    }
+    fn pending(&self) -> bool {
+        matches!(self.state.as_str(), "waiting" | "running" | "stopping")
+    }
+    fn reserve(&mut self, boot: Uuid, at: i64) -> Option<usize> {
+        if self.state == "running" || self.state == "stopping" {
+            if self.boot != boot {
+                if let Some(i) = self.next() {
+                    self.steps[i].state = "unknown".into();
+                    self.steps[i].message="Панель перезапустилась во время операции. Проверьте релиз перед продолжением.".into();
+                }
+                self.state = "paused".into();
+                self.boot = boot;
+            }
+            return None;
+        }
+        if self.state != "waiting" || at < self.start {
+            return None;
+        }
+        let Some(i) = self.next() else {
+            self.state = "done".into();
+            return None;
+        };
+        let step = &mut self.steps[i];
+        if at >= self.end {
+            step.state = "failed".into();
+            step.message = "Окно обслуживания закончилось. Продолжите в новом окне.".into();
+            self.state = "paused".into();
+            return None;
+        }
+        step.state = if step.after.is_empty() {
+            "applying"
+        } else {
+            "verifying"
+        }
+        .into();
+        step.at = at;
+        step.message.clear();
+        self.state = "running".into();
+        self.boot = boot;
+        Some(i)
+    }
+    fn finish(&mut self, i: usize, result: Result<()>) {
+        let step = &mut self.steps[i];
+        step.at = now();
+        match result {
+            Ok(()) => {
+                step.state = "done".into();
+                step.message = "Релиз установлен, запуск проверен".into();
+                self.state = if self.next().is_none() {
+                    "done"
+                } else if self.state == "stopping" {
+                    "paused"
+                } else {
+                    "waiting"
+                }
+                .into();
+            }
+            Err(e) => {
+                step.state = "failed".into();
+                step.message = e.to_string().chars().take(360).collect();
+                self.state = "paused".into();
+            }
+        }
+    }
+    fn resume(&mut self, start: i64, end: i64) -> Result<()> {
+        ensure!(self.state == "paused", "Задание не приостановлено");
+        let i = self.next().context("Все шаги завершены")?;
+        self.steps[i].state = "waiting".into();
+        self.start = start;
+        self.end = end;
+        self.state = "waiting".into();
+        Ok(())
+    }
+}
+fn window(data: &Value, at: i64) -> Result<(i64, i64)> {
+    let start = data["start"].as_i64().unwrap_or(at);
+    let end = data["end"].as_i64().unwrap_or(start.saturating_add(3600));
+    ensure!(
+        start >= at - 900
+            && start <= at + 7 * 86400
+            && end > at
+            && end > start
+            && end - start <= 14400,
+        "Выберите окно до четырёх часов в ближайшие семь дней"
+    );
+    Ok((start, end))
+}
+
+async fn inspect(s: &Web, t: &Destination, template: bool, apply: bool) -> Result<Value> {
+    let id = json!({"id":t.id});
+    if template {
+        let p = command(s, &t.node, "template-plan", id).await?;
+        ensure!(
+            p["major"] != true && p["legacy"] != true,
+            "Основную версию и старую установку нужно согласовать отдельно в карточке"
+        );
+        if let Some(message) = p["blocked"]
+            .as_array()
+            .and_then(|v| v.first())
+            .and_then(Value::as_str)
+        {
+            bail!("{}", message);
+        }
+        ensure!(
+            p["added"].as_array().is_some_and(Vec::is_empty)
+                && p["generated"].as_array().is_some_and(Vec::is_empty)
+                && p["volumes_before"] == p["volumes_after"],
+            "Для изменения параметров и схемы данных обновите приложение отдельно"
+        );
+        ensure!(
+            p["services"]
+                .as_array()
+                .is_some_and(|services| services.iter().all(|row| !matches!(
+                    field(row, "change"),
+                    "source" | "removed" | "added"
+                ) && row["was"] == row["needs"])),
+            "Состав служб или права изменились. Сначала обновите один инстанс вручную."
+        );
+        return Ok(p);
+    }
+    command(
+        s,
+        &t.node,
+        "app-update-check",
+        json!({"id":t.id,"refresh":apply}),
+    )
+    .await
+}
+
+async fn options(s: &Web) -> Result<Value> {
+    let servers = s.fleet.nodes(&s.node).await?;
+    let mut list = Vec::new();
+    for host in servers.as_array().context("Нет серверов")? {
+        let node = text(host, "id")?;
+        let mut info = json!({"node":node,"name":field(host,"name"),"items":[]});
+        if host["online"] != true || host["control"] != true {
+            info["error"] = json!(if host["online"] != true {
+                "Сервер не в сети"
+            } else {
+                "Только наблюдение"
+            });
+        } else {
+            match command(s,node,"projects",json!({})).await{
+                Ok(apps)=>info["items"]=json!(apps.as_array().context("Нет списка приложений")?.iter()
+                    .filter(|app|app["runtime"]["running"]==true&&app["template"]!="plainstats"&&
+                        (app["method"]!="systemd"||!field(app,"repo").is_empty()))
+                    .map(|r|json!({"id":r["id"],"version":r["version"],"method":r["method"],"template":r["template"]})).collect::<Vec<_>>()),
+                Err(_)=>info["error"]=json!("Не удалось получить инстансы"),
+            }
+        }
+        list.push(info);
+    }
+    Ok(json!({"servers":list}))
+}
+
+fn selection(data: &Value) -> Result<Vec<Destination>> {
+    let targets: Vec<Destination> =
+        serde_json::from_value(data["targets"].clone()).context("Выберите инстансы по порядку")?;
+    ensure!(
+        (1..=16).contains(&targets.len())
+            && targets.iter().collect::<BTreeSet<_>>().len() == targets.len(),
+        "Выберите до 16 разных инстансов в порядке обновления"
+    );
+    for dest in &targets {
+        ensure!(
+            dest.id
+                .split_once(':')
+                .is_some_and(|(p, i)| crate::deploy::slug(p) && crate::deploy::slug(i)),
+            "Укажите проект и инстанс"
+        );
+    }
+    Ok(targets)
+}
+
+async fn review(s: &Web, data: &Value) -> Result<Plan> {
+    let at = now();
+    let (start, end) = window(data, at)?;
+    let created = data["created"].as_i64().unwrap_or(at);
+    ensure!(
+        (at - 900..=at).contains(&created),
+        "План устарел. Повторите проверку."
+    );
+    let mut steps = Vec::new();
+    for t in selection(data)? {
+        let host = target(s, &t.node).await?;
+        ensure!(
+            host["online"] == true && host["control"] == true,
+            "{} · нет доступа к серверу",
+            t.id
+        );
+        let apps = command(s, &t.node, "projects", json!({})).await?;
+        let app = apps
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == t.id))
+            .context("Инстанс больше не существует")?;
+        ensure!(
+            app["runtime"]["running"] == true,
+            "{} · сначала запустите инстанс",
+            t.id
+        );
+        let template = !field(app, "template").is_empty();
+        let reply = inspect(s, &t, template, false)
+            .await
+            .map_err(|e| anyhow::anyhow!("{} · {} · {e}", field(&host, "name"), t.id))?;
+        let release = text(&app["runtime"], "release")?;
+        ensure!(
+            reply["release"] == release,
+            "Изменился активный релиз. Повторите проверку"
+        );
+        let changed = reply["changed"] == true;
+        steps.push(Step {
+            target: t,
+            server: field(&host, "name").to_owned(),
+            from: field(&reply, "current").into(),
+            to: field(&reply, "next").into(),
+            release: release.to_owned(),
+            template,
+            basis: text(&reply, "basis")?.to_owned(),
+            backup: field(&reply, "backup").into(),
+            warning: field(&reply, "warning").into(),
+            state: if changed { "waiting" } else { "unchanged" }.into(),
+            after: String::new(),
+            message: String::new(),
+            at: 0,
+        });
+    }
+    let id = digest(serde_json::to_vec(&(created, start, end, &steps))?);
+    Ok(Plan {
+        id,
+        created,
+        start,
+        end,
+        state: "waiting".into(),
+        steps,
+        boot: s.maintenance.boot,
+    })
+}
+
+async fn checkpoint(s: &Web, id: &str, index: usize, release: &str) -> Result<()> {
+    let _hold = s.maintenance.waves.lock().await;
+    let mut latest = s
+        .node
+        .db
+        .load::<Plan>(KEY)
+        .await?
+        .context("Нет текущего плана")?;
+    ensure!(
+        latest.id == id && latest.next() == Some(index),
+        "Очередь уже изменилась"
+    );
+    latest.steps[index].after = release.to_owned();
+    latest.steps[index].state = "verifying".into();
+    s.node.db.save(KEY, &latest).await
+}
+
+async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
+    let work = &plan.steps[index];
+    let t = &work.target;
+    let node = target(s, &t.node).await?;
+    ensure!(
+        node["online"] == true && node["control"] == true,
+        "Нет связи с сервером или разрешения на управление"
+    );
+    let mut release = work.after.clone();
+    if release.is_empty() {
+        let review = inspect(s, t, work.template, true).await?;
+        work.approved(&review)?;
+        ensure!(now() < plan.end, "Время начала следующего шага истекло");
+        let applied = if work.template {
+            command(s,&t.node,"template-apply",json!({"id":t.id,"approval":{"plan":review["plan"],"expires":review["expires"],"confirm":true}})).await?
+        } else {
+            command(
+                s,
+                &t.node,
+                "deploy",
+                json!({"update_id":t.id,"check":review["check"]}),
+            )
+            .await?
+        };
+        release = if work.template {
+            text(&applied, "release")?
+        } else {
+            text(&applied["runtime"], "release")?
+        }
+        .to_owned();
+        ensure!(release != work.release, "Не подтверждён новый релиз");
+        checkpoint(s, &plan.id, index, &release).await?;
+    }
+    command(
+        s,
+        &t.node,
+        "verify-instance",
+        json!({"id":t.id,"release":release}),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn advance(s: &Web) -> Result<bool> {
+    let db = &s.node.db;
+    let (plan, index) = {
+        let _hold = s.maintenance.waves.lock().await;
+        let Some(mut plan) = db.load::<Plan>(KEY).await? else {
+            return Ok(false);
+        };
+        let before = plan.state.clone();
+        let claimed = plan.reserve(s.maintenance.boot, now());
+        if claimed.is_some() || before != plan.state {
+            db.save(KEY, &plan).await?;
+        }
+        let Some(index) = claimed else {
+            return Ok(false);
+        };
+        (plan, index)
+    };
+    let result = step(s, &plan, index).await;
+    let _hold = s.maintenance.waves.lock().await;
+    let mut latest = db.load::<Plan>(KEY).await?.context("Нет задания")?;
+    ensure!(latest.id == plan.id, "План изменился");
+    latest.finish(index, result);
+    db.save(KEY, &latest).await?;
+    let item = &latest.steps[index];
+    db.record(
+        "update",
+        Some((
+            &item.target.node,
+            "batch",
+            if item.state == "done" {
+                "done"
+            } else {
+                "failed"
+            },
+        )),
+        format!("{} · {} · {}", item.server, item.target.id, item.message),
+    )
+    .await?;
+    Ok(latest.state == "waiting")
+}
+
+pub(super) fn kick(s: &Web) {
+    let state = s.clone();
+    tokio::spawn(crate::trace::Trace::current().scope(async move {
+        loop {
+            match advance(&state).await {
+                Ok(true) => continue,
+                Ok(false) => return,
+                Err(e) => {
+                    let _ = state
+                        .node
+                        .db
+                        .audit("error", format!("Обновление группы · {e}"))
+                        .await;
+                    return;
+                }
+            }
+        }
+    }));
+}
+pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
+    let db = &s.node.db;
+    if action == "app-update-options" {
+        return options(s).await;
+    }
+    if action == "app-update-status" {
+        return Ok(json!({"plan":db.load::<Plan>(KEY).await?}));
+    }
+    if action == "app-update-plan" {
+        return Ok(json!(review(s, data).await?));
+    }
+    ensure!(
+        data["confirm"] == true,
+        "Подтвердите обновление или остановку группы"
+    );
+    let id = text(data, "id")?;
+    let prepared = if action == "app-update-start" {
+        let plan = review(s, data).await?;
+        ensure!(
+            plan.id == id,
+            "Доступные версии, резервные копии или порядок изменились. Повторите проверку."
+        );
+        ensure!(
+            plan.next().is_some(),
+            "Обновлений для выбранных инстансов нет"
+        );
+        ensure!(
+            plan.steps.iter().all(|v| v.warning.is_empty()) || data["reviewed"] == true,
+            "Проверьте изменения кода и совместимость данных"
+        );
+        Some(plan)
+    } else {
+        None
+    };
+    let _hold = s.maintenance.waves.lock().await;
+    let current = db.load::<Plan>(KEY).await?;
+    let plan = if let Some(new) = prepared {
+        ensure!(
+            !current
+                .as_ref()
+                .is_some_and(|p| p.pending() || p.state == "paused"),
+            "Сначала завершите или отмените текущее обновление"
+        );
+        new
+    } else {
+        let mut current = current
+            .filter(|p| p.id == id)
+            .context("План больше не действует")?;
+        match action {
+            "app-update-stop" => {
+                current.state = match current.state.as_str() {
+                    "running" => "stopping",
+                    "waiting" => "paused",
+                    "paused" => "cancelled",
+                    _ => bail!("Эта очередь уже завершена или останавливается"),
+                }
+                .into();
+            }
+            "app-update-resume" => {
+                let (start, end) = window(data, now())?;
+                current.resume(start, end)?;
+            }
+            _ => bail!("Неизвестная операция группы"),
+        }
+        current
+    };
+    db.save(KEY, &plan).await?;
+    if plan.state == "waiting" {
+        kick(s);
+    }
+    Ok(json!(plan))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn queue() -> Plan {
+        Plan {
+            id: "test".into(),
+            created: 1000,
+            start: 1200,
+            end: 1600,
+            state: "waiting".into(),
+            boot: Uuid::new_v4(),
+            steps: (1..=3)
+                .map(|n| Step {
+                    target: Destination {
+                        node: format!("host{n}"),
+                        id: "app:prod".into(),
+                    },
+                    server: String::new(),
+                    from: "1".into(),
+                    to: "2".into(),
+                    release: "r1".into(),
+                    template: false,
+                    basis: "token".into(),
+                    backup: String::new(),
+                    warning: String::new(),
+                    state: "waiting".into(),
+                    after: String::new(),
+                    message: String::new(),
+                    at: 0,
+                })
+                .collect(),
+        }
+    }
+    #[test]
+    fn failure_on_two_never_starts_three_and_retry_keeps_first() {
+        let mut q = queue();
+        let b = q.boot;
+        assert_eq!(q.reserve(b, 1100), None);
+        assert_eq!(q.reserve(b, 1200), Some(0));
+        assert_eq!(q.reserve(b, 1200), None);
+        q.finish(0, Ok(()));
+        assert_eq!(q.reserve(b, 1201), Some(1));
+        q.steps[1].after = "accepted".into();
+        q.finish(1, Err(anyhow::anyhow!("health failed")));
+        assert_eq!(q.reserve(b, 1202), None);
+        assert_eq!(q.steps[2].at, 0);
+        let mut restored: Plan = serde_json::from_value(json!(q)).unwrap();
+        restored.resume(1202, 1700).unwrap();
+        assert_eq!(restored.reserve(b, 1203), Some(1));
+        assert_eq!(restored.steps[1].state, "verifying");
+        assert_eq!(restored.steps[0].state, "done");
+        restored.finish(1, Ok(()));
+        assert_eq!(restored.reserve(b, 1204), Some(2));
+        restored.finish(2, Ok(()));
+        assert_eq!(restored.state, "done");
+    }
+    #[test]
+    fn stale_boot_expired_period_duplicate_or_changed_target_stop_the_queue() {
+        let mut q = queue();
+        let b = q.boot;
+        assert_eq!(q.reserve(b, 1300), Some(0));
+        assert_eq!(q.reserve(Uuid::new_v4(), 1301), None);
+        assert_eq!(q.state, "paused");
+        q.resume(1301, 1304).unwrap();
+        assert_eq!(q.reserve(b, 1304), None);
+        assert_eq!(q.state, "paused");
+        assert!(
+            q.steps[0]
+                .approved(&json!({"basis":"token","release":"changed"}))
+                .is_err()
+        );
+        let target = json!({"id":"app:prod","node":"local"});
+        assert!(selection(&json!({"targets":[target,target]})).is_err());
+        assert!(window(&json!({"start":i64::MAX}), 100).is_err());
+    }
+}

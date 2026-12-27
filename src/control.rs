@@ -145,7 +145,7 @@ async fn available(s: &Web, a: &Actor) -> Result<Value> {
         );
     }
     Ok(
-        json!({"version":env!("CARGO_PKG_VERSION"),"targets":list,"full_spec":a.policy.full_spec,"rules":a.policy.rules,"templates":a.policy.templates}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"targets":list,"full_spec":a.policy.full_spec,"rules":a.policy.rules,"templates":a.policy.templates,"packages":a.policy.packages}),
     )
 }
 
@@ -246,6 +246,9 @@ async fn node_call(s: &Web, node: &str, op: &str, mut data: Value) -> Result<Val
 fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
+    }
+    if op.name.starts_with("package-") {
+        return server["control"] == true;
     }
     if op.name == "system-update" {
         return server["control"] == true && server["updates"] == true;
@@ -404,6 +407,12 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Только выбранные шаблоны"
         );
     }
+    if op.name.starts_with("app-update-") {
+        ensure!(
+            p.templates.is_empty(),
+            "Групповое обновление требует доступа к приложениям без ограничения по шаблону"
+        );
+    }
     if op.name == "access-log-full" {
         ensure!(
             p.operations.iter().any(|id| id == "node.access-log"),
@@ -480,6 +489,11 @@ async fn execute(
         panel_call(s, human, op.name, data).await?
     };
     match op.name {
+        "package-list" => {
+            if let Some(list) = value["choices"].as_array_mut() {
+                list.retain(|pck| p.packages.iter().any(|id| pck["name"] == *id));
+            }
+        }
         "backup-status" => {
             for key in ["items", "trials"] {
                 if let Some(items) = value[key].as_array_mut() {
@@ -580,7 +594,7 @@ pub(super) async fn manage(s: &Web, g: &Grant, action: &str, data: Value) -> Res
         }
         ensure!(owner, Denied);
         if action == "operations" {
-            return Ok(json!({"operations":OPS,"version":env!("CARGO_PKG_VERSION")}));
+            return Ok(json!({"operations":OPS,"version":env!("CARGO_PKG_VERSION"),"components":crate::packages::COMPONENTS}));
         }
         let _admin = s.control.administration.lock().await;
         let nodes = s.fleet.nodes(&s.node).await?;

@@ -542,6 +542,8 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         .map(|a| a.expires)
         .unwrap_or_else(|| crate::now() + 900);
     changes.report["plan"] = json!(stamp(&item, &req, &pins, &backup, expires)?);
+    changes.report["basis"] = json!(stamp(&item, &req, &pins, &backup, 0)?);
+    changes.report["release"] = json!(item.runtime.release);
     changes.report["expires"] = json!(expires);
     let Some(approval) = req.approval else {
         return Ok(changes.report);

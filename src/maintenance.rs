@@ -17,6 +17,8 @@ use std::{
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
+#[path = "batches.rs"]
+mod batches;
 #[path = "jobs.rs"]
 mod jobs;
 
@@ -24,6 +26,7 @@ mod jobs;
 pub(super) struct Maintenance {
     boot: Uuid,
     schedule: Arc<Mutex<()>>,
+    waves: Arc<Mutex<()>>,
     scans: Arc<Mutex<BTreeMap<String, Arc<Semaphore>>>>,
 }
 impl Default for Maintenance {
@@ -31,6 +34,7 @@ impl Default for Maintenance {
         Self {
             boot: Uuid::new_v4(),
             schedule: Default::default(),
+            waves: Default::default(),
             scans: Default::default(),
         }
     }
@@ -587,6 +591,9 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
 }
 
 pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
+    if action.starts_with("app-update-") {
+        return batches::call(s, action, &data).await;
+    }
     if action == "jobs" || action.starts_with("job-") {
         return jobs::manage(s, action, data).await;
     }
@@ -714,6 +721,7 @@ pub(super) async fn run(s: Web) {
     // before contacting an executor. Due schedules catch up in the first tick.
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
+        batches::kick(&s);
         let slot = now() / 60;
         if let Err(e) = jobs::tick(&s, slot).await {
             eprintln!("Arivo: расписание · {e}");

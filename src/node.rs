@@ -97,6 +97,12 @@ impl Node {
                     })
                     .await;
             }
+            if let Err(e) = crate::packages::tick(&self).await {
+                let _ = self
+                    .db
+                    .audit("error", format!("Обслуживание пакетов · {e}"))
+                    .await;
+            }
             if let Err(e) = self.cleanup_tick().await {
                 let _ = self.db.audit("error", format!("Обслуживание · {e}")).await;
             }
@@ -138,6 +144,10 @@ impl Node {
                 | "templates"
                 | "catalog-status"
                 | "backup-status"
+                | "system-boot"
+                | "package-list"
+                | "package-install-plan"
+                | "package-upgrade-plan"
                 | "installed-recipe"
                 | "template-plan"
                 | "deployment-tasks"
@@ -164,6 +174,19 @@ impl Node {
             return self
                 .requests
                 .call(&self.db, &self.broker, action, data)
+                .await;
+        }
+        if action == "app-update-check" {
+            let _slot = self
+                .checks
+                .try_acquire()
+                .context("Идёт проверка приложений")?;
+            return self
+                .broker
+                .run(crate::broker::Task::ApplicationUpdate {
+                    id: text(&data, "id")?.into(),
+                    refresh: data["refresh"] == true,
+                })
                 .await;
         }
         if action == "software-snapshot" {
@@ -598,6 +621,15 @@ impl Node {
                     .run(crate::broker::Task::CheckInstance { id, release })
                     .await
             }
+            "package-list"
+            | "package-install-plan"
+            | "package-upgrade-plan"
+            | "package-refresh"
+            | "package-install"
+            | "package-upgrade"
+            | "package-cancel"
+            | "system-boot"
+            | "server-reboot" => crate::packages::call(self, action, data).await,
             "backup-status" | "backup-save" | "backup-refresh" | "backup-create"
             | "backup-verify" | "backup-discard" => crate::backups::call(self, action, data).await,
             "templates" | "catalog-status" | "catalog-check" | "catalog-apply"

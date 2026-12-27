@@ -22,6 +22,14 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
+    ApplicationUpdate {
+        id: String,
+        refresh: bool,
+    },
+    Packages {
+        action: String,
+        data: Value,
+    },
     RecipeUpdate {
         request: Box<crate::template_update::Request>,
     },
@@ -254,6 +262,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             ..
         } | Task::Backup { .. }
             | Task::RecipeUpdate { .. }
+            | Task::Packages { .. }
     );
     let work = execute(task, root);
     tokio::pin!(work);
@@ -442,6 +451,8 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
         Task::Observe { settings } => crate::requests::proxy::handle(root, settings).await,
+        Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
+        Task::Packages { action, data } => crate::packages::execute(root, &action, &data).await,
         Task::RecipeUpdate { request } => crate::template_update::execute(root, *request).await,
         Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
         Task::Software => Ok(json!(crate::software::scan(true).await?)),
