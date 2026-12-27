@@ -327,6 +327,12 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if op.starts_with("linux-account") {
+            ensure!(
+                Self::at_least(&link.version, (0, 12, 1)),
+                "Обновите агент до 0.12.1 для управления пользователями и группами Linux"
+            );
+        }
         if op.starts_with("ssh-") || op == "monitor-infrastructure" {
             ensure!(
                 Self::at_least(&link.version, (0, 12, 0)),
@@ -466,7 +472,11 @@ impl Fleet {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
-        if op.starts_with("package-") || op.starts_with("ssh-") || op == "dependency-plan" {
+        if op.starts_with("package-")
+            || op.starts_with("ssh-")
+            || op.starts_with("linux-account")
+            || op == "dependency-plan"
+        {
             return control;
         }
         if op == "system-update" {

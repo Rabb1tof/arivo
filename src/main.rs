@@ -28,6 +28,7 @@ mod gateway_tls;
 mod install;
 mod keys;
 mod lan;
+mod linux_accounts;
 mod logs;
 mod metrics;
 mod netchange;

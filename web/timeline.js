@@ -128,6 +128,7 @@ export async function timeline(signal) {
                     ['project', 'Инстанс'],
                     ['service', 'Служба'],
                     ['ssh-access', 'Временный доступ SSH'],
+                    ['linux-accounts', 'Пользователи и группы Linux'],
                     ['infrastructure', 'Карта инфраструктуры'],
                     ['observation', 'Обнаруженное изменение'],
                     ['domain', 'Адреса'],

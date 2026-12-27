@@ -584,17 +584,20 @@ select.nodeSelect {
   white-space: normal;
 }
 #ssh-access .list-row small,
-#ssh-directory .list-row small {
+#ssh-directory .list-row small,
+#linux-directory .list-row small {
   display: block;
   margin-block-start: 5px;
 }
 #ssh-access .list-row .grow,
-#ssh-directory .list-row .grow {
+#ssh-directory .list-row .grow,
+#linux-directory .list-row .grow {
   min-width: 0;
 }
 @media (max-width: 600px) {
   #ssh-access .list-row,
-  #ssh-directory .list-row {
+  #ssh-directory .list-row,
+  #linux-directory .list-row {
     flex-wrap: wrap;
   }
   #ssh-access .list-row .break {
@@ -602,6 +605,17 @@ select.nodeSelect {
   }
 }
 
+.ssh-how [data-ssh-source] {
+  display: block;
+  margin-block: 8px;
+}
+#linux-directory .seg {
+  justify-self: start;
+  flex-wrap: wrap;
+}
+#linux-directory details summary {
+  padding-block: 8px;
+}
 .map-route summary {
   padding-block: 8px;
   font-size: 0.94rem;

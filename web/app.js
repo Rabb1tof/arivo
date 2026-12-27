@@ -522,6 +522,17 @@ async function start() {
       // A stale task link must never open the same project on another server.
       history.replaceState(null, '', '#overview');
       active = nodes.find((n) => n.local) || nodes[0];
+      if (!active && isRestricted()) {
+        $('#view').removeAttribute('aria-busy');
+        paint(
+          '#view',
+          empty(
+            'Нет доступных серверов. Попросите владельца назначить права лично или через группу.',
+            button('sign-out', 'Выйти'),
+          ),
+        );
+        return;
+      }
       if (!active) throw Error('Сервер недоступен');
     }
     state.node = active.id;
