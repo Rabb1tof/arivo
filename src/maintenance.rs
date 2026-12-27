@@ -17,6 +17,8 @@ use std::{
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
+#[path = "automation.rs"]
+pub(super) mod automation;
 #[path = "availability.rs"]
 mod availability;
 #[path = "batches.rs"]
@@ -29,6 +31,9 @@ pub(super) struct Maintenance {
     boot: Uuid,
     schedule: Arc<Mutex<()>>,
     waves: Arc<Mutex<()>>,
+    profiles: Arc<Mutex<()>>,
+    triggers: Arc<Mutex<()>>,
+    care: Arc<Mutex<()>>,
     scans: Arc<Mutex<BTreeMap<String, Arc<Semaphore>>>>,
 }
 impl Default for Maintenance {
@@ -37,6 +42,9 @@ impl Default for Maintenance {
             boot: Uuid::new_v4(),
             schedule: Default::default(),
             waves: Default::default(),
+            profiles: Default::default(),
+            triggers: Default::default(),
+            care: Default::default(),
             scans: Default::default(),
         }
     }

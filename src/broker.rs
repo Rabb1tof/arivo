@@ -50,6 +50,8 @@ pub enum Task {
     ApplicationUpdate {
         id: String,
         refresh: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        planned_copy: bool,
     },
     Packages {
         action: String,
@@ -464,7 +466,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
         Task::Observe { settings } => crate::requests::proxy::handle(root, settings).await,
-        Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
+        Task::ApplicationUpdate {
+            id,
+            refresh,
+            planned_copy,
+        } => crate::versions::batch(root, &id, refresh, planned_copy).await,
         Task::Diagnosis { id } => crate::diagnosis::executor(root, &id).await,
         Task::Systemd { action, data } => {
             crate::systemd::executor(Some(root), &action, &data).await

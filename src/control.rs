@@ -1,5 +1,6 @@
 //! All delegated calls use the same registry, grants and node dispatch as the
 //! UI. A key is never converted into an installation owner's browser session.
+use super::maintenance::automation;
 use super::{
     Grant, HeaderMap, IntoResponse, Json, NodeOperation, Operation, OperationInput, Path, Response,
     Router, State, StatusCode, Web, error, get, json_result, panel_call, post, unauthorized,
@@ -22,6 +23,7 @@ use uuid::Uuid;
 mod protocol;
 #[path = "control_queue.rs"]
 mod queue;
+pub(super) use queue::{ask_rule, cancel_trigger};
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
@@ -82,6 +84,10 @@ impl Actor {
         Some(key.into())
     }
     async fn refresh(&self, s: &Web) -> Result<Self> {
+        if self.kind == "trigger" {
+            automation::check_proposal(s, self.id, self.generation).await?;
+            return Ok(self.clone());
+        }
         let current: Self = if self.kind == "key" {
             Key::active(&s.node.db, self.id).await?.into()
         } else {
@@ -338,6 +344,9 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нужен доступ ко всем серверам"
         );
     }
+    if op.scope == "panel" && automation::handles(op.name) {
+        automation::authorize(s, p, op.name, data).await?;
+    }
     if matches!(op.name, "history" | "log-export" | "service-log-export") {
         let target = field(
             data,
@@ -522,6 +531,15 @@ async fn execute(
                 .filter(|t| t.node == node)
                 .collect::<Vec<_>>()
         );
+    }
+    if op.scope == "panel" && automation::handles(op.name) {
+        return automation::call(
+            s,
+            automation::Origin::delegated(a.id, a.generation, a.kind == "key", a.name.clone()),
+            op.name,
+            data,
+        )
+        .await;
     }
     let mut value = if op.scope == "node" {
         node_call(s, node, op.name, data).await?

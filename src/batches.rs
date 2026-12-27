@@ -150,10 +150,17 @@ fn window(data: &Value, at: i64) -> Result<(i64, i64)> {
     Ok((start, end))
 }
 
-async fn inspect(s: &Web, t: &Destination, template: bool, apply: bool) -> Result<Value> {
-    let id = json!({"id":t.id});
+pub(super) async fn inspect(
+    s: &Web,
+    node: &str,
+    instance: &str,
+    template: bool,
+    apply: bool,
+    planned_copy: bool,
+) -> Result<Value> {
+    let id = json!({"id":instance});
     if template {
-        let p = command(s, &t.node, "template-plan", id).await?;
+        let p = command(s, node, "template-plan", id).await?;
         ensure!(
             p["major"] != true && p["legacy"] != true,
             "Основную версию и старую установку нужно согласовать отдельно в карточке"
@@ -162,6 +169,7 @@ async fn inspect(s: &Web, t: &Destination, template: bool, apply: bool) -> Resul
             .as_array()
             .and_then(|v| v.first())
             .and_then(Value::as_str)
+            && (apply || !planned_copy || p["backup_only_block"] != true)
         {
             bail!("{}", message);
         }
@@ -184,9 +192,9 @@ async fn inspect(s: &Web, t: &Destination, template: bool, apply: bool) -> Resul
     }
     command(
         s,
-        &t.node,
+        node,
         "app-update-check",
-        json!({"id":t.id,"refresh":apply}),
+        json!({"id":instance,"refresh":apply,"planned_copy":planned_copy&&!apply}),
     )
     .await
 }
@@ -263,7 +271,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
             t.id
         );
         let template = !field(app, "template").is_empty();
-        let reply = inspect(s, &t, template, false)
+        let reply = inspect(s, &t.node, &t.id, template, false, false)
             .await
             .map_err(|e| anyhow::anyhow!("{} · {} · {e}", field(&host, "name"), t.id))?;
         let release = text(&app["runtime"], "release")?;
@@ -327,7 +335,7 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
     );
     let mut release = work.after.clone();
     if release.is_empty() {
-        let review = inspect(s, t, work.template, true).await?;
+        let review = inspect(s, &t.node, &t.id, work.template, true, false).await?;
         work.approved(&review)?;
         ensure!(now() < plan.end, "Время начала следующего шага истекло");
         let applied = if work.template {

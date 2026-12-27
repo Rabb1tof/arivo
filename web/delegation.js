@@ -55,6 +55,9 @@ const zones = {
   integrations: 'Интеграции',
   backup: 'Резервные копии',
   automation: 'Задания',
+  profiles: 'Профили подготовки серверов',
+  triggers: 'Правила по событиям',
+  maintenance: 'Планы обслуживания',
   backups: 'Резервные копии',
   'backup-storage': 'Хранилище копий',
 };
@@ -839,6 +842,12 @@ on('review-op', (id) => {
   );
 });
 function impact(row) {
+  if (row.operation === 'panel.care-start' || row.operation === 'panel.care-resume')
+    return 'Подтверждается только показанный порядок работ. При сбое план остановится. Перезагрузка требует отдельного решения.';
+  if (row.operation === 'panel.profile-apply')
+    return 'Будут применены только выбранные настройки на этом сервере. Сетевой и SSH-доступ изменяются отдельно.';
+  if (row.operation === 'panel.trigger-save')
+    return 'Правило проверяется раз в минуту. Его права зависят от доступа автора и разрешений на сервере.';
   if (row.operation === 'node.cleanup-run')
     return 'Удаление необратимо. Изменение состава или правил отменит этот план.';
   if (row.operation === 'node.disk-mount')

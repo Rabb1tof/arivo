@@ -447,7 +447,7 @@ impl Fleet {
     }
     pub async fn nodes(&self, node: &Node) -> Result<Value> {
         let mut list = vec![
-            json!({"id":"local","local":true,"online":true,"control":true,"updates":true,
+            json!({"id":"local","local":true,"online":true,"control":true,"updates":true,"workflows":true,
             "version":env!("CARGO_PKG_VERSION"),"snapshot":node.metrics.latest.borrow().as_ref()}),
         ];
         let devices = self.db.list::<Device>("device:").await?;

@@ -309,7 +309,12 @@ pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Res
 
 /// Group deployments only use a normal single-instance version check. They
 /// cannot supply new Compose, Docker arguments, credentials, or port mappings.
-pub(crate) async fn batch(root: &Path, id: &str, refresh: bool) -> Result<Value> {
+pub(crate) async fn batch(
+    root: &Path,
+    id: &str,
+    refresh: bool,
+    planned_copy: bool,
+) -> Result<Value> {
     let item = runtime::active(root, id)?;
     let c = &item.config;
     ensure!(
@@ -347,7 +352,11 @@ pub(crate) async fn batch(root: &Path, id: &str, refresh: bool) -> Result<Value>
                 .as_object()
                 .is_some_and(|v| !v.is_empty())
         {
-            backup = crate::backups::require_verified(root, &item, refresh).await?;
+            // A maintenance draft may place verification in an earlier step.
+            // Every real update must re-check the verified snapshot at dispatch.
+            if refresh || !planned_copy {
+                backup = crate::backups::require_verified(root, &item, refresh).await?;
+            }
         }
     }
     let warning = if !c.repo.is_empty() && changed {
@@ -386,13 +395,17 @@ pub(crate) async fn batch(root: &Path, id: &str, refresh: bool) -> Result<Value>
         }
         list.join(", ")
     };
+    let care_basis = digest(serde_json::to_vec(&(
+        item.fingerprint()?,
+        &status["check"],
+    ))?);
     let basis = digest(serde_json::to_vec(&(
         item.fingerprint()?,
         &status["check"],
         &backup,
     ))?);
     Ok(
-        json!({"release":item.runtime.release,"check":status["check"],"basis":basis,"current":c.version,"next":label,"changed":changed,"backup":backup,"warning":warning}),
+        json!({"release":item.runtime.release,"check":status["check"],"basis":basis,"care_basis":care_basis,"current":c.version,"next":label,"changed":changed,"backup":backup,"warning":warning}),
     )
 }
 

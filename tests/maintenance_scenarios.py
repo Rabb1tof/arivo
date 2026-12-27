@@ -8,6 +8,7 @@ import uuid
 
 from control_scenarios import machine, policy
 from http_scenarios import serve, raw, operation
+from automation_scenarios import Controlled, Workflow
 
 
 class Maintenance(unittest.TestCase):

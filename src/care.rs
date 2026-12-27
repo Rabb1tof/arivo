@@ -1,0 +1,1162 @@
+//! A single ordered maintenance window. Preview only reads live state.
+//! Persist the exact request before a side effect and its receipt before the
+//! post-check. A retry never invents a fresh ID for an ambiguous write.
+use super::super::batches;
+use super::*;
+use crate::notify::Notifications;
+
+const SLOT: &str = "care-plan";
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+struct Server {
+    node: String,
+    services: Vec<String>,
+    backups: Vec<String>,
+    packages: Vec<String>,
+    apps: Vec<String>,
+    channels: Vec<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Request {
+    servers: Vec<Server>,
+    min_free_mib: u64,
+    created: i64,
+    start: i64,
+    end: i64,
+}
+impl Request {
+    fn parse(data: &Value) -> Result<Self> {
+        let at = now();
+        let servers: Vec<Server> = serde_json::from_value(data["servers"].clone())
+            .context("Выберите серверы и действия")?;
+        let ordered = servers.iter().map(|n| &n.node).collect::<Vec<_>>();
+        ensure!(
+            !ordered.is_empty() && unique(&ordered, 8),
+            "Выберите от одного до восьми разных серверов"
+        );
+        for server in &servers {
+            crate::util::ident(&server.node)?;
+            ensure!(
+                unique(&server.services, 32)
+                    && unique(&server.packages, 128)
+                    && unique(&server.apps, 12)
+                    && unique(&server.backups, 12)
+                    && unique(&server.channels, 4),
+                "Слишком много объектов или есть повторы"
+            );
+            for svc in &server.services {
+                crate::broker::unit(svc)?;
+            }
+            ensure!(
+                server
+                    .apps
+                    .iter()
+                    .chain(&server.backups)
+                    .all(|id| instance(id)),
+                "Неверное имя инстанса"
+            );
+            ensure!(
+                server.channels.iter().all(|dest| matches!(
+                    dest.as_str(),
+                    "telegram" | "discord" | "mail" | "webhook"
+                )),
+                "Выберите канал в настройках сводок"
+            );
+            ensure!(
+                server.packages.iter().all(|pkg| pkg.len() <= 187
+                    && pkg.contains(':')
+                    && pkg
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._+-~:".contains(&c))),
+                "Выберите системные пакеты вместе с архитектурой"
+            );
+        }
+        let created = data["created"].as_i64().unwrap_or(at);
+        let start = data["start"].as_i64().unwrap_or(created);
+        let end = data["end"]
+            .as_i64()
+            .unwrap_or_else(|| start.saturating_add(7200));
+        ensure!(
+            (at - 900..=at).contains(&created),
+            "Предпросмотр устарел. Повторите проверку"
+        );
+        ensure!(
+            start >= at - 900
+                && start <= at + 7 * 86400
+                && end > at
+                && end > start
+                && end - start <= 4 * 3600,
+            "Укажите окно до четырёх часов на ближайшие семь дней"
+        );
+        let min_free_mib = data["min_free_mib"].as_u64().unwrap_or(512);
+        ensure!(
+            (1..=1_000_000_000).contains(&min_free_mib),
+            "Укажите резерв свободного места в МиБ"
+        );
+        Ok(Self {
+            servers,
+            min_free_mib,
+            created,
+            start,
+            end,
+        })
+    }
+    fn rights(&self, policy: &Policy, write: bool) -> Result<()> {
+        for host in &self.servers {
+            let require = |scope, name, v: &Value| check(Some(policy), scope, name, &host.node, v);
+            let empty = &json!({});
+            require("node", "overview", empty)?;
+            if !host.services.is_empty() {
+                require("node", "services", empty)?;
+            }
+            if !host.channels.is_empty() {
+                require("panel", "channels", empty)?;
+            }
+            if !host.packages.is_empty() {
+                require("node", "package-list", empty)?;
+                require("node", "system-boot", empty)?;
+                require("node", "package-upgrade-plan", empty)?;
+                if write {
+                    require("node", "package-upgrade", empty)?;
+                }
+            }
+            if !host.backups.is_empty() || !host.apps.is_empty() {
+                require("node", "projects", empty)?;
+            }
+            if !host.backups.is_empty() {
+                require("node", "backup-status", empty)?;
+            }
+            for app in &host.backups {
+                let target = &json!({"id":app});
+                if write {
+                    require("node", "backup-create", target)?;
+                    require("node", "backup-verify", target)?;
+                }
+            }
+            if !host.apps.is_empty() {
+                ensure!(
+                    policy.templates.is_empty(),
+                    "Групповое обновление требует доступа к приложениям без ограничения по шаблону"
+                );
+                require("panel", "app-update-plan", empty)?;
+                if write {
+                    require("panel", "app-update-start", empty)?;
+                }
+                for app in &host.apps {
+                    require("node", "verify-instance", &json!({"id":app}))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Outcome {
+    reference: String,
+    reboot: bool,
+    message: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Step {
+    index: usize,
+    kind: String,
+    object: String,
+    label: String,
+    warning: String,
+    planned: Value,
+    proof: String,
+    state: String,
+    at: i64,
+    message: String,
+    // These arguments are generated by the hub, never taken from the UI.
+    // They contain only fixed identifiers, version pins and confirmations.
+    dispatch: Option<(String, Value)>,
+    receipt: Option<Outcome>,
+}
+impl Step {
+    fn new(index: usize, kind: &str, object: &str, label: &str) -> Self {
+        Self {
+            index,
+            kind: kind.into(),
+            object: object.into(),
+            label: label.into(),
+            warning: String::new(),
+            planned: Value::Null,
+            proof: String::new(),
+            state: "waiting".into(),
+            at: 0,
+            message: String::new(),
+            dispatch: None,
+            receipt: None,
+        }
+    }
+    fn public(&self) -> Value {
+        json!({"index":self.index,"kind":self.kind,"object":self.object,"label":self.label,"impact":self.warning,
+            "planned":self.planned,"state":self.state,"at":self.at,"message":self.message,
+            "reboot":self.receipt.as_ref().is_some_and(|v|v.reboot),"applied":self.receipt.is_some()})
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Machine {
+    name: String,
+    free: Option<u64>,
+    routes: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Plan {
+    id: String,
+    spec: Request,
+    title: Vec<Machine>,
+    steps: Vec<Step>,
+    state: String,
+    boot: Uuid,
+    source: Origin,
+    cycle: u32,
+    message: String,
+    blocked: Vec<String>,
+}
+impl Plan {
+    fn next(&self) -> Option<usize> {
+        self.steps.iter().position(|row| row.state != "done")
+    }
+    fn busy(&self) -> bool {
+        !matches!(self.state.as_str(), "done" | "cancelled")
+    }
+    fn risk(&self) -> bool {
+        self.steps.iter().any(|r| !r.warning.is_empty())
+    }
+    fn public(&self) -> Value {
+        let nodes = self
+            .spec
+            .servers
+            .iter()
+            .zip(&self.title)
+            .map(|(target, node)| {
+                json!({
+                    "node":target.node,"name":node.name,"free":node.free,
+                    "services":target.services,"channels":target.channels
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"id":self.id,"spec":self.spec,"author":self.source.name,"servers":nodes,"state":self.state,
+            "created":self.spec.created,"start":self.spec.start,"end":self.spec.end,"message":self.message,"risk":self.risk(),
+            "steps":self.steps.iter().map(Step::public).collect::<Vec<_>>(),"blocked":self.blocked,"next":self.next(),"cycle":self.cycle})
+    }
+    fn interrupted(&mut self, boot: Uuid) -> bool {
+        if matches!(self.state.as_str(), "running" | "stopping") && self.boot != boot {
+            self.state = "paused".into();
+            self.message="Панель перезапустилась во время операции. Проверьте журнал и состояние перед продолжением.".into();
+            if let Some(i) = self.next() {
+                self.steps[i].state = "failed".into();
+                self.steps[i].message.clone_from(&self.message);
+            }
+            return true;
+        }
+        false
+    }
+    async fn recheck(&self, s: &Web) -> Result<()> {
+        if let Some(p) = self.source.policy(s).await? {
+            check(Some(&p), "panel", "care-start", "local", &json!({}))?;
+            self.spec.rights(&p, true)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn authorize(s: &Web, p: &Policy, action: &str, data: &Value) -> Result<()> {
+    match action {
+        "care-options" => {
+            check(Some(p), "node", "overview", text(data, "node")?, &json!({}))?;
+        }
+        "care-plan" | "care-start" => Request::parse(data)?.rights(p, action == "care-start")?,
+        "care-status" | "care-resume" | "care-stop" => {
+            if let Some(previous) = s.node.db.load::<Plan>(SLOT).await? {
+                previous.spec.rights(p, action != "care-status")?;
+            }
+        }
+        _ => bail!("Недоступная операция"),
+    }
+    Ok(())
+}
+
+pub(super) async fn describe(
+    s: &Web,
+    action: &str,
+    data: &Value,
+    details: &mut Value,
+) -> Result<()> {
+    let plan = if action == "care-start" {
+        let prepared = review(
+            s,
+            Origin {
+                member: None,
+                generation: 0,
+                key: false,
+                owner: true,
+                name: String::new(),
+            },
+            data,
+        )
+        .await?;
+        validate(&prepared, data)?;
+        Some(prepared)
+    } else if matches!(action, "care-stop" | "care-resume") {
+        s.node.db.load::<Plan>(SLOT).await?
+    } else {
+        None
+    };
+    if let Some(p) = plan {
+        details["Начало окна"] = json!(p.spec.start);
+        details["Конец окна"] = json!(p.spec.end);
+        details["Свободное место, МиБ"] = json!(p.spec.min_free_mib);
+        details["Этапы"] = json!(
+            p.steps
+                .iter()
+                .filter(|r| r.state != "done")
+                .map(|r| format!(
+                    "{} · {}{}",
+                    p.title[r.index].name,
+                    r.label,
+                    if r.warning.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", r.warning)
+                    }
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        details["Получатели"] = json!(
+            p.spec
+                .servers
+                .iter()
+                .filter(|srv| !srv.channels.is_empty())
+                .map(|srv| format!("{} · {}", srv.node, srv.channels.join(", ")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+    Ok(())
+}
+
+async fn free(s: &Web, node: &str) -> Result<u64> {
+    let info = command(s, node, "overview", json!({})).await?;
+    ensure!(
+        info["host"]["capacity"].as_u64().is_some_and(|n| n > 0)
+            && info["ts"]
+                .as_i64()
+                .is_some_and(|t| (now() - 180..=now() + 180).contains(&t)),
+        "Нет свежего замера места на диске"
+    );
+    info["free"].as_u64().context("Свободное место неизвестно")
+}
+
+async fn options(s: &Web, source: &Origin, node: &str) -> Result<Value> {
+    let p = source.policy(s).await?;
+    let read = |scope, name| check(p.as_ref(), scope, name, node, &json!({})).is_ok();
+    let host = target(s, node).await?;
+    ensure!(
+        host["control"] == true && host["online"] == true,
+        "Для обслуживания нужен подключённый управляемый сервер"
+    );
+    let mut warnings = Vec::new();
+    let mut services = Vec::new();
+    if read("node", "services") {
+        if let Ok(v) = command(s, node, "services", json!({})).await {
+            services = v["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["running"] == true && r["managed_by"].is_null())
+                .map(|r| json!({"id":r["id"],"monitor":r["monitor"]}))
+                .collect();
+        } else {
+            warnings.push("Список служб недоступен");
+        }
+    }
+    let mut instances = Vec::new();
+    if read("node", "projects") {
+        if let Ok(apps) = command(s, node, "projects", json!({})).await {
+            instances=apps.as_array().into_iter().flatten().map(|app|json!({"id":app["id"],"backup":app["method"]=="compose",
+                "update":app["runtime"]["running"]==true&&app["template"]!="plainstats"&&(app["method"]!="systemd"||!field(app,"repo").is_empty())})).collect();
+        } else {
+            warnings.push("Список приложений недоступен");
+        }
+    }
+    let mut packages = Vec::new();
+    let mut reboot = false;
+    if read("node", "package-list") {
+        if let Ok(v) = command(s, node, "package-list", json!({})).await
+            && v["available"] == true
+            && v["pending"].is_null()
+        {
+            packages=v["updates"].as_array().into_iter().flatten().filter(|p|p["trusted"]==true&&p["held"]!=true)
+                .map(|p|json!({"id":p["id"],"current":p["current"],"version":p["version"],"security":p["security"]})).collect();
+            reboot = v["system"]["reboot_required"] == true;
+        } else {
+            warnings.push("Обновления ОС недоступны или уже запланированы");
+        }
+    }
+    let channels = if read("panel", "channels") {
+        Notifications::care_routes(&s.node.db, node, &[]).await?.0
+    } else {
+        Vec::new()
+    };
+    Ok(
+        json!({"node":node,"free":free(s,node).await?,"services":services,"instances":instances,"packages":packages,"reboot":reboot,"channels":channels,"warnings":warnings}),
+    )
+}
+
+fn app<'a>(list: &'a Value, id: &str) -> Result<&'a Value> {
+    list.as_array()
+        .and_then(|v| v.iter().find(|r| r["id"] == id))
+        .context("Инстанс не найден")
+}
+
+async fn status_services(s: &Web, host: &Server) -> Result<()> {
+    if host.services.is_empty() {
+        return Ok(());
+    }
+    let list = command(s, &host.node, "services", json!({"refresh":true})).await?;
+    for id in &host.services {
+        ensure!(
+            list["items"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|r| r["id"] == *id && r["running"] == true)),
+            "Служба {id} не работает или недоступна"
+        )
+    }
+    Ok(())
+}
+async fn package_plan(s: &Web, server: &Server, request: &Request) -> Result<Value> {
+    let reply = command(
+        s,
+        &server.node,
+        "package-upgrade-plan",
+        json!({
+        "start":request.start,"end":request.end,"packages":server.packages}),
+    )
+    .await?;
+    ensure!(
+        reply["blocked"].as_array().is_some_and(|v| v.is_empty()),
+        "Обновление ОС заблокировано. Проверьте план системных пакетов отдельно"
+    );
+    ensure!(
+        reply["changes"].as_array().is_some_and(|v| !v.is_empty()),
+        "Нет изменений для выбранных пакетов. Сформируйте план заново"
+    );
+    Ok(reply)
+}
+
+async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -> Result<Machine> {
+    let host = &spec.servers[index];
+    let node = &host.node;
+    let status = target(s, node).await?;
+    ensure!(
+        status["online"] == true && status["control"] == true,
+        "Нет связи или права управления"
+    );
+    let (_, routes) = Notifications::care_routes(&s.node.db, node, &host.channels).await?;
+    let available = free(s, node).await?;
+    ensure!(
+        available >= spec.min_free_mib * 1024 * 1024,
+        "Недостаточно места на диске для заданного резерва"
+    );
+    status_services(s, host).await?;
+    steps.push(Step::new(
+        index,
+        "check",
+        "",
+        "Проверить место, связь и службы",
+    ));
+    let projects = if host.backups.is_empty() && host.apps.is_empty() {
+        Value::Null
+    } else {
+        command(s, node, "projects", json!({})).await?
+    };
+    if !host.backups.is_empty() {
+        let storage = command(s, node, "backup-status", json!({})).await?;
+        ensure!(
+            storage["installed"] == true && storage["settings"].is_object(),
+            "Сначала подключите хранилище резервных копий"
+        );
+        for id in &host.backups {
+            let selected = app(&projects, id)?;
+            ensure!(
+                selected["method"] == "compose",
+                "Для копии нужен инстанс Compose"
+            );
+            let mut save = Step::new(index, "backup", id, &format!("Создать копию · {id}"));
+            save.proof = text(&selected["runtime"], "release")?.into();
+            save.warning =
+                "Пауза на время копирования данных. Длительность зависит от объёма.".into();
+            steps.push(save);
+            steps.push(Step::new(
+                index,
+                "verify",
+                id,
+                &format!("Проверить восстановление · {id}"),
+            ));
+        }
+    }
+    if !host.packages.is_empty() {
+        let status = command(s, node, "package-list", json!({})).await?;
+        ensure!(
+            status["available"] == true && status["pending"].is_null(),
+            "Пакетный менеджер недоступен или занято окно обновлений"
+        );
+        let changes = package_plan(s, host, spec).await?;
+        let mut step = Step::new(
+            index,
+            "packages",
+            "",
+            &format!("Обновить пакеты ОС · {}", host.packages.len()),
+        );
+        let reboot =
+            changes["possible_reboot"] == true || changes["system"]["reboot_required"] == true;
+        step.warning = if reboot {
+            "Возможна перезагрузка сервера. Выполняется отдельно."
+        } else {
+            "Возможен перезапуск отдельных служб."
+        }
+        .into();
+        step.proof = text(&changes, "plan")?.into();
+        let packages=changes["changes"].as_array().into_iter().flatten()
+            .map(|v|json!({"id":v["id"],"current":v["current"],"version":v["version"],"dependency":v["dependency"]})).collect::<Vec<_>>();
+        step.planned = json!({"packages":packages,"reboot":reboot,"services":changes["services"],"download":changes["download"],"space":changes["space"]});
+        steps.push(step);
+    }
+    for id in &host.apps {
+        let selected = app(&projects, id)?;
+        ensure!(
+            selected["runtime"]["running"] == true,
+            "{id} · запустите приложение перед проверкой"
+        );
+        let template = !field(selected, "template").is_empty();
+        let copy = host.backups.contains(id);
+        let proposal = batches::inspect(s, node, id, template, false, copy).await?;
+        let mut step = Step::new(index, "app", id, &format!("Проверить приложение · {id}"));
+        let changed = proposal["changed"] == true;
+        if changed {
+            step.label = format!("Обновить приложение · {id}");
+            step.warning = "Краткая остановка. Проверьте совместимость данных и версий.".into();
+        }
+        step.proof = text(&proposal, if copy { "care_basis" } else { "basis" })
+            .context("Для совместного плана копий и обновлений нужен агент 0.13.0")?
+            .into();
+        step.planned = json!({"release":proposal["release"],"from":proposal["current"],"to":proposal["next"],"template":template,"update":changed,"copy":copy});
+        steps.push(step);
+    }
+    Ok(Machine {
+        name: host_name(&status),
+        free: Some(available),
+        routes,
+    })
+}
+
+async fn review(s: &Web, source: Origin, data: &Value) -> Result<Plan> {
+    let spec = Request::parse(data)?;
+    let mut steps = Vec::new();
+    let mut title = Vec::new();
+    let mut blocked = Vec::new();
+    for index in 0..spec.servers.len() {
+        match inspect(s, &spec, index, &mut steps).await {
+            Ok(host) => title.push(host),
+            Err(e) => {
+                let node = &spec.servers[index].node;
+                blocked.push(format!("{node} · {}", short(&e)));
+                title.push(Machine {
+                    name: node.clone(),
+                    free: None,
+                    routes: String::new(),
+                });
+                break;
+            }
+        }
+    }
+    let id = digest(serde_json::to_vec(&(
+        env!("CARGO_PKG_VERSION"),
+        &spec,
+        &steps,
+        &blocked,
+        title
+            .iter()
+            .map(|r| (&r.name, &r.routes))
+            .collect::<Vec<_>>(),
+    ))?);
+    Ok(Plan {
+        id,
+        spec,
+        title,
+        steps,
+        boot: s.maintenance.boot,
+        source,
+        cycle: 0,
+        state: "draft".into(),
+        message: String::new(),
+        blocked,
+    })
+}
+
+fn validate(plan: &Plan, data: &Value) -> Result<()> {
+    ensure!(plan.blocked.is_empty(), "Сначала устраните замечания плана");
+    ensure!(
+        data["id"] == plan.id,
+        "Состав операций или состояние изменились. Подготовьте новый план"
+    );
+    ensure!(
+        data["confirm"] == true && (!plan.risk() || data["impact"] == true),
+        "Подтвердите план и возможное влияние на работу приложений"
+    );
+    Ok(())
+}
+async fn guard(s: &Web, plan: &Plan, index: usize) -> Result<()> {
+    let host = &plan.spec.servers[index];
+    let status = target(s, &host.node).await?;
+    ensure!(
+        status["online"] == true && status["control"] == true,
+        "Потеряно соединение или право управления сервером"
+    );
+    let (_, hash) = Notifications::care_routes(&s.node.db, &host.node, &host.channels).await?;
+    ensure!(
+        hash == plan.title[index].routes,
+        "Изменились получатели отчёта. Подготовьте новый план"
+    );
+    ensure!(
+        free(s, &host.node).await? >= plan.spec.min_free_mib * 1024 * 1024,
+        "Осталось меньше места, чем требуется по плану"
+    );
+    status_services(s, host).await
+}
+
+async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> {
+    let host = &plan.spec.servers[step.index];
+    let id = &step.object;
+    let (operation, mut data) = match step.kind.as_str() {
+        "backup" => (
+            "backup-create",
+            json!({"id":id,"release":step.proof,"confirm":true}),
+        ),
+        "verify" => {
+            let receipt = plan
+                .steps
+                .iter()
+                .find(|r| {
+                    r.kind == "backup"
+                        && r.index == step.index
+                        && r.object == *id
+                        && r.state == "done"
+                })
+                .and_then(|r| r.receipt.as_ref())
+                .context("Создание копии не подтверждено")?;
+            (
+                "backup-verify",
+                json!({"id":id,"snapshot":receipt.reference,"confirm":true,"keep":false}),
+            )
+        }
+        "packages" => {
+            let reviewed = package_plan(s, host, &plan.spec).await?;
+            // A skewed agent clock must not convert an immediate step into
+            // another scheduled job that runs after this plan has paused.
+            ensure!(
+                reviewed["system"]["checked"]
+                    .as_i64()
+                    .is_some_and(|t| (plan.spec.start..plan.spec.end).contains(&t)),
+                "Время сервера вне согласованного окна. Проверьте синхронизацию часов"
+            );
+            ensure!(
+                reviewed["plan"] == step.proof,
+                "Набор пакетов изменился. Подготовьте новый план"
+            );
+            (
+                "package-upgrade",
+                json!({"packages":host.packages,"plan":step.proof,"transaction":reviewed["transaction"],
+                "start":plan.spec.start,"end":plan.spec.end,"impact":true,"confirm":true,"immediate_only":true}),
+            )
+        }
+        "app" => {
+            let template = step.planned["template"] == true;
+            let with_copy = step.planned["copy"] == true;
+            let proposal = batches::inspect(s, &host.node, id, template, true, with_copy).await?;
+            let proof = if with_copy { "care_basis" } else { "basis" };
+            ensure!(
+                proposal[proof] == step.proof
+                    && proposal["changed"] == true
+                    && proposal["release"] == step.planned["release"],
+                "Версия, источник или параметры изменились. Подготовьте новый план"
+            );
+            if with_copy {
+                let saved = plan
+                    .steps
+                    .iter()
+                    .find(|r| {
+                        r.kind == "verify"
+                            && r.index == step.index
+                            && r.object == *id
+                            && r.state == "done"
+                    })
+                    .and_then(|r| r.receipt.as_ref())
+                    .context("Копия не проверена")?;
+                ensure!(
+                    field(&proposal, "backup").is_empty() || proposal["backup"] == saved.reference,
+                    "Изменилась проверенная копия инстанса"
+                );
+            }
+            if template {
+                (
+                    "template-apply",
+                    json!({"id":id,"approval":{"plan":proposal["plan"],"expires":proposal["expires"],"confirm":true}}),
+                )
+            } else {
+                (
+                    "deploy",
+                    json!({"update_id":id,"check":text(&proposal,"check")?}),
+                )
+            }
+        }
+        _ => bail!("Неизвестный шаг"),
+    };
+    data["request_id"] = json!(Uuid::new_v4());
+    Ok((operation.into(), data))
+}
+
+async fn apply(s: &Web, host: &Server, step: &Step) -> Result<Outcome> {
+    let (action, payload) = step
+        .dispatch
+        .as_ref()
+        .context("Нет подготовленного действия")?;
+    let actual = if host.node == "local" {
+        s.node.call(action, payload.clone()).await?
+    } else {
+        s.fleet.call(&host.node, action, payload).await?
+    };
+    let mut reboot = false;
+    let (reference, message) = match action.as_str() {
+        "backup-create" => {
+            ensure!(
+                actual["id"] == step.object && actual["release"] == step.proof,
+                "Получена копия другого инстанса"
+            );
+            (text(&actual, "snapshot")?, "Копия создана")
+        }
+        "backup-verify" => {
+            ensure!(
+                actual["item"]["snapshot"] == payload["snapshot"]
+                    && actual["item"]["id"] == step.object,
+                "Не подтверждена проверка нужной копии"
+            );
+            (
+                text(payload, "snapshot")?,
+                "Проверено тестовое восстановление",
+            )
+        }
+        "package-upgrade" => {
+            ensure!(
+                actual["scheduled"] != true
+                    && (actual["applied"] == true || actual["unchanged"] == true),
+                "Не подтверждено применение пакетов в текущем окне"
+            );
+            reboot = actual["system"]["reboot_required"] == true;
+            (
+                field(&actual["system"], "boot"),
+                "Пакеты установлены и проверены",
+            )
+        }
+        "template-apply" | "deploy" => {
+            let release = if action == "template-apply" {
+                text(&actual, "release")?
+            } else {
+                text(&actual["runtime"], "release")?
+            };
+            ensure!(
+                step.planned["release"] != release,
+                "Не подтверждён новый релиз приложения"
+            );
+            (release, "Новый релиз проверен")
+        }
+        _ => bail!("Неизвестное действие"),
+    };
+    Ok(Outcome {
+        reference: reference.into(),
+        message: message.into(),
+        reboot,
+    })
+}
+
+async fn current(s: &Web) -> Result<Plan> {
+    s.node
+        .db
+        .load::<Plan>(SLOT)
+        .await?
+        .context("Нет плана обслуживания")
+}
+
+async fn checkpoint(s: &Web, plan: &Plan, index: usize, step: &Step, dispatch: bool) -> Result<()> {
+    let _hold = s.maintenance.care.lock().await;
+    let mut live = current(s).await?;
+    ensure!(
+        live.id == plan.id && live.next() == Some(index) && live.cycle == plan.cycle,
+        "Ход работ изменился"
+    );
+    ensure!(
+        !dispatch || (live.state == "running" && now() < plan.spec.end),
+        "Остановлено до отправки команды"
+    );
+    live.steps[index] = step.clone();
+    s.node.db.save(SLOT, &live).await
+}
+
+async fn run_step(s: &Web, plan: &Plan, index: usize) -> Result<String> {
+    let mut step = plan.steps[index].clone();
+    let host = &plan.spec.servers[step.index];
+    plan.recheck(s).await?;
+    guard(s, plan, step.index).await?;
+    let unchanged = step.kind == "app" && step.planned["update"] != true;
+    if step.kind == "check" {
+        return Ok("Связь, свободное место и выбранные службы проверены".into());
+    }
+    if step.receipt.is_none() && !unchanged {
+        if step.dispatch.is_none() {
+            step.dispatch = Some(data_for(s, plan, &step).await?);
+        }
+        plan.recheck(s).await?;
+        checkpoint(s, plan, index, &step, true).await?;
+        let result = apply(s, host, &step).await?;
+        step.dispatch = None;
+        step.receipt = Some(result);
+        checkpoint(s, plan, index, &step, false).await?;
+    }
+    guard(s, plan, step.index).await?;
+    if step.kind == "app" {
+        let release = if let Some(done) = &step.receipt {
+            &done.reference
+        } else {
+            text(&step.planned, "release")?
+        };
+        command(
+            s,
+            &host.node,
+            "verify-instance",
+            json!({"id":step.object,"release":release}),
+        )
+        .await?;
+    }
+    if let Some(done) = step.receipt {
+        if done.reboot {
+            let boot = command(s, &host.node, "system-boot", json!({})).await?;
+            ensure!(
+                !done.reference.is_empty()
+                    && text(&boot, "boot")? != done.reference
+                    && boot["reboot_required"] == false,
+                "Пакеты применены. Подтвердите перезагрузку отдельно в системных пакетах и продолжите после возвращения сервера"
+            );
+        }
+        Ok(done.message)
+    } else {
+        Ok("Приложение уже актуально и работает".into())
+    }
+}
+
+async fn notify(s: &Web, plan: &Plan) -> Result<()> {
+    let status = match plan.state.as_str() {
+        "done" => "завершено",
+        "cancelled" => "отменено",
+        _ => "приостановлено",
+    };
+    let done = plan.steps.iter().filter(|r| r.state == "done").count();
+    let summary = format!(
+        "Обслуживание {status} · проверено этапов {done} из {} · {}",
+        plan.steps.len(),
+        plan.message
+    );
+    let period = json!([plan.id, plan.cycle, plan.state]);
+    s.node
+        .db
+        .record(
+            "schedule",
+            Some((
+                "local",
+                "scheduler",
+                if plan.state == "done" {
+                    "done"
+                } else {
+                    "failed"
+                },
+            )),
+            &summary,
+        )
+        .await?;
+    for (i, srv) in plan.spec.servers.iter().enumerate() {
+        if srv.channels.is_empty() {
+            continue;
+        }
+        let stages = plan
+            .steps
+            .iter()
+            .filter(|r| r.index == i)
+            .collect::<Vec<_>>();
+        let count = stages.iter().filter(|r| r.state == "done").count();
+        // Route each host's result only to that host's confirmed recipients.
+        let mut lines = vec![format!(
+            "{} · обслуживание {status} · проверено этапов {count} из {}",
+            plan.title[i].name,
+            stages.len()
+        )];
+        if let Some(failed) = stages.iter().find(|r| r.state == "failed") {
+            lines.push(format!("Остановка · {} · {}", failed.label, failed.message));
+        }
+        for step in stages.iter().filter(|r| r.state == "done") {
+            lines.push(format!("✓ {} · {}", step.label, step.message));
+        }
+        if count == 0 && !stages.iter().any(|r| r.state == "failed") {
+            lines.push("Команды ещё не запускались".into());
+        }
+        let message = lines.join("\n");
+        if let Err(e) = s
+            .notify
+            .care_report(
+                &s.node.db,
+                &srv.node,
+                &srv.channels,
+                &plan.title[i].routes,
+                period.clone(),
+                message,
+            )
+            .await
+        {
+            s.node
+                .db
+                .audit(
+                    "alert",
+                    format!("Отчёт по {} · {}", plan.title[i].name, short(&e)),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn advance(s: &Web) -> Result<bool> {
+    let db = &s.node.db;
+    let (plan, index) = {
+        let _hold = s.maintenance.care.lock().await;
+        let Some(mut live) = db.load::<Plan>(SLOT).await? else {
+            return Ok(false);
+        };
+        if live.interrupted(s.maintenance.boot) {
+            db.save(SLOT, &live).await?;
+            drop(_hold);
+            notify(s, &live).await?;
+            return Ok(false);
+        }
+        if live.state != "waiting" || live.spec.start > now() {
+            return Ok(false);
+        }
+        let index = live.next().context("Нет следующего этапа")?;
+        if live.spec.end <= now() {
+            live.state = "paused".into();
+            live.message = "Окно обслуживания закрыто. Подготовьте новый план.".into();
+            db.save(SLOT, &live).await?;
+            drop(_hold);
+            notify(s, &live).await?;
+            return Ok(false);
+        }
+        live.state = "running".into();
+        live.boot = s.maintenance.boot;
+        live.steps[index].state = "running".into();
+        live.steps[index].at = now();
+        db.save(SLOT, &live).await?;
+        (live, index)
+    };
+    let result = run_step(s, &plan, index).await;
+    let _hold = s.maintenance.care.lock().await;
+    let mut latest = current(s).await?;
+    ensure!(
+        latest.id == plan.id && latest.next() == Some(index) && latest.cycle == plan.cycle,
+        "Нет текущего этапа"
+    );
+    let success = result.is_ok();
+    let details = result.unwrap_or_else(|e| short(&e));
+    let step = &mut latest.steps[index];
+    step.at = now();
+    step.state = if success { "done" } else { "failed" }.into();
+    step.message = details.clone();
+    let host = &latest.spec.servers[step.index];
+    latest.message = format!(
+        "{} · {} · {details}",
+        latest.title[step.index].name, step.label
+    );
+    latest.state = if !success {
+        "paused"
+    } else if latest.next().is_none() {
+        "done"
+    } else if latest.state == "stopping" {
+        "paused"
+    } else {
+        "waiting"
+    }
+    .into();
+    db.save(SLOT, &latest).await?;
+    drop(_hold);
+    db.record(
+        "schedule",
+        Some((
+            &host.node,
+            "scheduler",
+            if success { "done" } else { "failed" },
+        )),
+        &latest.message,
+    )
+    .await?;
+    if latest.state != "waiting" {
+        notify(s, &latest).await?;
+    }
+    Ok(latest.state == "waiting")
+}
+
+pub(super) fn kick(s: &Web) {
+    let state = s.clone();
+    tokio::spawn(Trace::current().scope(async move {
+        loop {
+            match advance(&state).await {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(e) => {
+                    let _ = state
+                        .node
+                        .db
+                        .audit("error", format!("Обслуживание · {}", short(&e)))
+                        .await;
+                    break;
+                }
+            }
+        }
+    }));
+}
+pub(super) async fn schedules(s: &Web) -> Result<Vec<Value>> {
+    let Some(p) = s.node.db.load::<Plan>(SLOT).await? else {
+        return Ok(Vec::new());
+    };
+    if !p.busy() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        json!({"id":p.id,"title":"План обслуживания","targets":p.spec.servers.iter().map(|r|r.node.clone()).collect::<Vec<_>>(),
+        "action":"maintenance","builtin":"maintenance","next":[p.spec.start],"paused":p.state=="paused","cron":"Однократно","zone":"UTC"}),
+    ])
+}
+
+pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> Result<Value> {
+    let db = &s.node.db;
+    match action {
+        "care-options" => return options(s, &source, text(&data, "node")?).await,
+        "care-plan" => return Ok(review(s, source, &data).await?.public()),
+        "care-status" => {
+            let result = db.load::<Plan>(SLOT).await?.map(|mut p| {
+                p.interrupted(s.maintenance.boot);
+                p.public()
+            });
+            return Ok(json!({"plan":result}));
+        }
+        _ => {}
+    }
+    let prepared = if action == "care-start" {
+        ensure!(
+            !db.load::<Plan>(SLOT)
+                .await?
+                .as_ref()
+                .is_some_and(Plan::busy),
+            "Сначала завершите действующий план"
+        );
+        let p = review(s, source.clone(), &data).await?;
+        validate(&p, &data)?;
+        Some(p)
+    } else {
+        None
+    };
+    ensure!(data["confirm"] == true, "Подтвердите действие");
+    let _hold = s.maintenance.care.lock().await;
+    let mut prior = db.load::<Plan>(SLOT).await?;
+    let mut plan = if let Some(p) = prepared {
+        ensure!(
+            !prior.as_ref().is_some_and(|r| r.busy() || r.id == p.id),
+            "Уже есть план или этот запуск завершён"
+        );
+        p
+    } else {
+        let mut p = prior
+            .take()
+            .filter(|r| data["id"] == r.id && data["cycle"] == r.cycle)
+            .context("План изменился. Обновите список")?;
+        ensure!(
+            source.manages(&p.source),
+            "Для этого плана нужен его автор или владелец"
+        );
+        p.interrupted(s.maintenance.boot);
+        p
+    };
+    match action {
+        "care-start" => plan.state = "waiting".into(),
+        "care-resume" => {
+            ensure!(
+                plan.state == "paused" && plan.spec.end > now(),
+                "Продолжить можно приостановленный план до конца окна"
+            );
+            ensure!(
+                !plan.risk() || data["impact"] == true,
+                "Подтвердите возможное влияние на работу приложений"
+            );
+            plan.recheck(s).await?;
+            plan.state = "waiting".into();
+            plan.cycle += 1;
+            plan.message.clear();
+            if let Some(index) = plan.next() {
+                plan.steps[index].state = "waiting".into();
+            }
+        }
+        "care-stop" => {
+            plan.state = match plan.state.as_str() {
+                "waiting" => "paused",
+                "running" => "stopping",
+                "paused" => "cancelled",
+                _ => bail!("Остановка недоступна на текущем этапе"),
+            }
+            .into();
+            if plan.state != "stopping" {
+                plan.cycle += 1;
+            }
+            plan.message = if plan.state == "cancelled" {
+                "Оставшиеся шаги отменены"
+            } else {
+                "Остановка по запросу пользователя"
+            }
+            .into();
+        }
+        _ => bail!("Неизвестная операция обслуживания"),
+    }
+    db.save(SLOT, &plan).await?;
+    drop(_hold);
+    db.record(
+        "schedule",
+        Some(("local", "owner", "done")),
+        format!(
+            "План обслуживания · {} · {}",
+            source.name,
+            match action {
+                "care-start" => "запуск подтверждён",
+                "care-resume" => "продолжение подтверждено",
+                _ => "остановка запрошена",
+            }
+        ),
+    )
+    .await?;
+    if plan.state == "waiting" {
+        kick(s);
+    }
+    if matches!(plan.state.as_str(), "cancelled" | "paused") {
+        notify(s, &plan).await?;
+    }
+    Ok(plan.public())
+}

@@ -413,6 +413,7 @@ async function run() {
     await shot('updates');
     console.log('ok  browser_all_sections_and_storage_policy');
     await require('./maintenance_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./automation_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });

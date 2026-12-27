@@ -133,6 +133,7 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
         jobs.sort_by_key(|j| (j.paused, j.next.first().copied()));
         let mut builtin = s.notify.daily_schedules(db).await?;
         builtin.extend(super::availability::schedules(s).await?);
+        builtin.extend(super::automation::schedules(s).await?);
         let checks = db.load::<bool>("check-updates").await?.unwrap_or(true);
         let last = db
             .load::<i64>("last-update-check")
@@ -485,6 +486,7 @@ async fn start(s: &Web, id: &str, at: i64, manual: bool) -> Result<Value> {
 }
 
 pub(super) async fn tick(s: &Web, minute: i64) -> Result<()> {
+    super::automation::tick(s);
     super::availability::kick(s).await?;
     let db = &s.node.db;
     for job in db.list::<Job>("job:").await? {

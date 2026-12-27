@@ -206,6 +206,7 @@ impl Node {
                 .run(crate::broker::Task::ApplicationUpdate {
                     id: text(&data, "id")?.into(),
                     refresh: data["refresh"] == true,
+                    planned_copy: data["planned_copy"] == true,
                 })
                 .await;
         }

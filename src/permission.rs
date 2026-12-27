@@ -38,6 +38,19 @@ impl Op {
             || self.name == "diagnose"
             || matches!(
                 self.name,
+                "profile-review"
+                    | "profile-exceptions"
+                    | "profile-apply"
+                    | "trigger-list"
+                    | "trigger-test"
+                    | "trigger-save"
+                    | "trigger-check"
+                    | "trigger-pause"
+                    | "trigger-delete"
+                    | "care-options"
+            )
+            || matches!(
+                self.name,
                 "software"
                     | "scan-software"
                     | "scan-updates"
@@ -49,7 +62,17 @@ impl Op {
     pub fn needs_human(&self) -> bool {
         matches!(
             self.name,
-            "ports-apply"
+            "profile-apply"
+                | "profile-exceptions"
+                | "profile-delete"
+                | "trigger-save"
+                | "trigger-check"
+                | "trigger-pause"
+                | "trigger-delete"
+                | "care-start"
+                | "care-resume"
+                | "care-stop"
+                | "ports-apply"
                 | "catalog-apply"
                 | "template-apply"
                 | "backup-save"
@@ -122,6 +145,132 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "panel",
+        "profile-list",
+        "profiles",
+        "read",
+        "Профили подготовки серверов",
+    ),
+    Op::new(
+        "panel",
+        "profile-save",
+        "profiles",
+        "change",
+        "Сохранить профиль без секретов",
+    ),
+    Op::new(
+        "panel",
+        "profile-delete",
+        "profiles",
+        "delete",
+        "Удалить профиль и локальные исключения",
+    ),
+    Op::new(
+        "panel",
+        "profile-review",
+        "profiles",
+        "read",
+        "Сравнить профиль с выбранным сервером",
+    ),
+    Op::new(
+        "panel",
+        "profile-exceptions",
+        "profiles",
+        "change",
+        "Изменить локальные исключения профиля",
+    ),
+    Op::new(
+        "panel",
+        "profile-apply",
+        "profiles",
+        "change",
+        "Применить выбранные настройки профиля",
+    ),
+    Op::new(
+        "panel",
+        "trigger-list",
+        "triggers",
+        "read",
+        "Правила по событиям и результаты",
+    ),
+    Op::new(
+        "panel",
+        "trigger-test",
+        "triggers",
+        "read",
+        "Проверить условие без запуска действия",
+    ),
+    Op::new(
+        "panel",
+        "trigger-save",
+        "triggers",
+        "change",
+        "Сохранить правило по событию",
+    ),
+    Op::new(
+        "panel",
+        "trigger-check",
+        "triggers",
+        "change",
+        "Проверить правило с учётом срока и паузы",
+    ),
+    Op::new(
+        "panel",
+        "trigger-pause",
+        "triggers",
+        "change",
+        "Приостановить или возобновить правило",
+    ),
+    Op::new(
+        "panel",
+        "trigger-delete",
+        "triggers",
+        "delete",
+        "Удалить правило по событию",
+    ),
+    Op::new(
+        "panel",
+        "care-options",
+        "maintenance",
+        "read",
+        "Доступные этапы обслуживания сервера",
+    ),
+    Op::new(
+        "panel",
+        "care-plan",
+        "maintenance",
+        "read",
+        "Подготовить план обслуживания без изменений",
+    ),
+    Op::new(
+        "panel",
+        "care-start",
+        "maintenance",
+        "change",
+        "Запустить подтверждённый план обслуживания",
+    ),
+    Op::new(
+        "panel",
+        "care-status",
+        "maintenance",
+        "read",
+        "Проверить состояние плана обслуживания",
+    ),
+    Op::new(
+        "panel",
+        "care-resume",
+        "maintenance",
+        "change",
+        "Продолжить проверенный план с безопасного шага",
+    ),
+    Op::new(
+        "panel",
+        "care-stop",
+        "maintenance",
+        "change",
+        "Остановить план после текущего действия",
+    ),
     Op::new(
         "node",
         "disk-overview",

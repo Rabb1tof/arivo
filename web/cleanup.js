@@ -25,6 +25,8 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh } from './client.js';
 import { diskPanel } from './disks.js';
+import { hasWorkflows } from './profiles.js';
+import { planButton } from './care.js';
 
 const categories = [
   ['Архивы логов', 'events', 'blue'],
@@ -74,6 +76,7 @@ export async function cleanup(signal) {
       <div class="spread wrap diskLegend">
         <span>Занято ${bytes(host.disk)} из ${bytes(host.host.capacity)}</span
         ><span id="available-clean"></span>
+        ${hasWorkflows() ? planButton() : ''}
       </div>
     </section>
     ${disks}

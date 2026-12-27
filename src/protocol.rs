@@ -153,6 +153,58 @@ fn parameters(op: &Op, tool: bool) -> Value {
     // Keep tool and HTTP request models in sync, including the optimistic
     // concurrency fields used by the existing UI.
     let extra: &[(&str, &str, bool)] = match op.name {
+        "profile-save" => &[
+            ("id", "string", false),
+            ("revision", "string", false),
+            ("settings", "object", true),
+        ],
+        "profile-delete" => &[
+            ("id", "string", true),
+            ("revision", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "profile-review" | "profile-exceptions" | "profile-apply" => &[
+            ("node", "string", true),
+            ("id", "string", true),
+            ("instance", "string", false),
+            ("created", "integer", op.name != "profile-review"),
+            ("plan", "string", op.name != "profile-review"),
+            ("only", "strings", op.name == "profile-apply"),
+            ("exceptions", "strings", op.name == "profile-exceptions"),
+            ("confirm", "boolean", op.name == "profile-apply"),
+            ("impact", "boolean", false),
+        ],
+        "trigger-list" | "care-options" => &[("node", "string", true)],
+        "trigger-test" | "trigger-save" => &[
+            ("node", "string", true),
+            ("id", "string", false),
+            ("generation", "integer", false),
+            ("rule", "object", true),
+            ("confirm", "boolean", false),
+        ],
+        "trigger-check" | "trigger-pause" | "trigger-delete" => &[
+            ("node", "string", true),
+            ("id", "string", true),
+            ("generation", "integer", true),
+            ("paused", "boolean", op.name == "trigger-pause"),
+            ("confirm", "boolean", op.name == "trigger-delete"),
+        ],
+        "care-plan" | "care-start" => &[
+            ("servers", "array", true),
+            ("min_free_mib", "integer", false),
+            ("created", "integer", op.name == "care-start"),
+            ("start", "integer", false),
+            ("end", "integer", false),
+            ("id", "string", op.name == "care-start"),
+            ("confirm", "boolean", op.name == "care-start"),
+            ("impact", "boolean", false),
+        ],
+        "care-resume" | "care-stop" => &[
+            ("id", "string", true),
+            ("cycle", "integer", true),
+            ("confirm", "boolean", true),
+            ("impact", "boolean", false),
+        ],
         "detect" => &[
             ("project", "string", false),
             ("git_access", "string", false),
@@ -476,6 +528,29 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{
                 "cpu_percent":{"type":"integer","minimum":0},"memory_high_mib":{"type":"integer","minimum":0},"tasks_max":{"type":"integer","minimum":0}
             }});
+        }
+        "profile-save" => {
+            fields["settings"] = json!({"type":"object","required":["name"],"additionalProperties":false,
+              "properties":{"name":{"type":"string","maxLength":80},"minutes":{"enum":[1,5]},"packages":{"type":"array","maxItems":12,"uniqueItems":true,"items":{"enum":crate::packages::COMPONENTS}},
+              "retention":{"type":"integer","minimum":1,"maximum":3650},"proxy":{"enum":["none","caddy","traefik"]},"managed_ssh":{"type":"boolean"},
+              "thresholds":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":1,"maximum":100}},
+              "backup":{"type":"object","additionalProperties":false,"required":["cron","zone","verify"],"properties":{"cron":{"type":"string"},"zone":{"type":"string"},"verify":{"type":"boolean"}}}}});
+        }
+        "trigger-test" | "trigger-save" => {
+            fields["rule"] = json!({"type":"object","required":["name","signal","action"],"additionalProperties":false,"properties":{
+                "name":{"type":"string","maxLength":80},"signal":{"enum":["service","disk","updates"]},"service":{"type":"string","description":"Идентификатор из списка services, для события service"},
+                "action":{"enum":["notify","restart","cleanup"]},"threshold":{"type":"integer","minimum":1,"maximum":100},
+                "delay":{"type":"integer","minimum":0,"maximum":1440},"cooldown":{"type":"integer","minimum":1,"maximum":10080},
+                "dry_run":{"type":"boolean","default":true},"ask":{"type":"boolean","description":"Запрашивать решение для перезапуска"}}});
+        }
+        "care-plan" | "care-start" => {
+            fields["servers"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["node"],"additionalProperties":false,"properties":{
+                "node":{"type":"string"},"services":{"type":"array","maxItems":32,"items":{"type":"string"}},
+                "backups":{"type":"array","maxItems":12,"items":{"type":"string"}},"packages":{"type":"array","maxItems":128,"items":{"type":"string","description":"Имя пакета вместе с архитектурой"}},
+                "apps":{"type":"array","maxItems":12,"items":{"type":"string"}},"channels":{"type":"array","items":{"enum":["telegram","discord","mail","webhook"]}}
+            }}});
+            fields["min_free_mib"] =
+                json!({"type":"integer","minimum":1,"maximum":1_000_000_000,"default":512});
         }
         "app-update-plan" | "app-update-start" => {
             fields["targets"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["node","id"],"properties":{"node":{"type":"string"},"id":{"type":"string"}}}});

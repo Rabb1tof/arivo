@@ -236,9 +236,81 @@ pub(super) async fn submit(
     a: &Actor,
     op: &'static Op,
     node: &str,
-    mut data: Value,
+    data: Value,
     mode: Mode,
 ) -> Result<Value> {
+    match prepare(s, a, op, node, data, mode).await? {
+        Prepared::Saved(value) => Ok(value),
+        Prepared::Run(work) => {
+            let (receipt, pending) = *work;
+            run(s, receipt, pending, None).await
+        }
+    }
+}
+
+enum Prepared {
+    Saved(Value),
+    Run(Box<(Receipt, Pending)>),
+}
+
+pub(in crate::api) async fn cancel_trigger(s: &Web, rule: Uuid, id: Uuid) -> Result<bool> {
+    let mut pending = s.control.gate.lock().await;
+    let Some(mut item) = load(s, id).await? else {
+        return Ok(false);
+    };
+    if item.kind != "trigger" || item.actor_id != rule || item.state != "pending" {
+        return Ok(false);
+    }
+    item.state = "expired".into();
+    item.save(s).await?;
+    pending.remove(&id);
+    Ok(true)
+}
+
+// A trigger can only enqueue a reviewed action. It cannot reach the
+// immediate branch or act as an owner. Re-check the live rule on approval.
+pub(in crate::api) async fn ask_rule(
+    s: &Web,
+    request: super::automation::Proposal<'_>,
+    data: Value,
+) -> Result<()> {
+    use crate::permission::{Policy, Target, lookup};
+    let op = lookup("node", request.operation).context("Неизвестное действие правила")?;
+    ensure!(
+        matches!(op.name, "service-restart" | "cleanup-run"),
+        "Действие правила не разрешено"
+    );
+    let actor = Actor {
+        id: request.id,
+        kind: "trigger",
+        name: format!("Правило · {}", request.title),
+        generation: request.generation,
+        policy: Policy {
+            mode: Mode::Ask,
+            targets: vec![Target {
+                node: request.node.into(),
+                ..Default::default()
+            }],
+            operations: vec![op.id()],
+            ..Default::default()
+        },
+    };
+    let saved = prepare(s, &actor, op, request.node, data, Mode::Ask).await?;
+    ensure!(
+        matches!(saved, Prepared::Saved(_)),
+        "Правилу нужно решение владельца"
+    );
+    Ok(())
+}
+
+async fn prepare(
+    s: &Web,
+    a: &Actor,
+    op: &'static Op,
+    node: &str,
+    mut data: Value,
+    mode: Mode,
+) -> Result<Prepared> {
     let id = Uuid::parse_str(text(&data, "request_id")?)
         .context("Для изменения передайте уникальный UUID в request_id")?;
     let hash = digest(serde_json::to_vec(&(
@@ -248,12 +320,12 @@ pub(super) async fn submit(
         op.id(),
         &data,
     ))?);
-    let repeat = |r: Receipt| -> Result<Value> {
+    let repeat = |r: Receipt| -> Result<Prepared> {
         ensure!(
             r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash,
             "Номер операции занят другим запросом"
         );
-        Ok(r.public(s))
+        Ok(Prepared::Saved(r.public(s)))
     };
     if let Some(existing) = load(s, id).await? {
         return repeat(existing);
@@ -275,6 +347,9 @@ pub(super) async fn submit(
         (String::new(), String::new())
     };
     let mut details = summary(&data);
+    if op.scope == "panel" && super::automation::handles(op.name) {
+        super::automation::decision(s, op.name, &data, &mut details).await?;
+    }
     if matches!(op.name, "package-install" | "package-upgrade") {
         details["Начало окна"] = json!(data["start"].as_i64());
         details["Пакеты"] = json!(
@@ -471,10 +546,10 @@ pub(super) async fn submit(
                     ),
                 )
                 .await?;
-            return Ok(receipt.public(s));
+            return Ok(Prepared::Saved(receipt.public(s)));
         }
     }
-    run(s, receipt, request, None).await
+    Ok(Prepared::Run(Box::new((receipt, request))))
 }
 
 async fn run(
@@ -515,7 +590,7 @@ async fn run(
             } else {
                 "Панель"
             });
-            execute(
+            let value = execute(
                 &web,
                 &actor,
                 request.operation,
@@ -523,7 +598,11 @@ async fn run(
                 request.data,
                 human.as_ref(),
             )
-            .await
+            .await?;
+            if actor.kind == "trigger" && request.operation.name == "service-restart" {
+                super::automation::verify_restart(&web, actor.id).await?;
+            }
+            Ok::<_, anyhow::Error>(value)
         }
         .await;
         record.state = if result.is_ok() { "done" } else { "failed" }.into();
@@ -553,6 +632,10 @@ async fn run(
                 Some(json!({"error":"Операция не выполнена. Проверьте права, версию и журнал."}))
         }
         record.save(&web).await?;
+        if record.kind == "trigger" {
+            super::automation::decision_result(&web, record.actor_id, record.id, &record.state)
+                .await?;
+        }
         web.node
             .db
             .audit(
@@ -622,6 +705,10 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
         )
         .await?;
     if !approve {
+        if record.kind == "trigger" {
+            super::automation::decision_result(s, record.actor_id, record.id, &record.state)
+                .await?;
+        }
         return Ok(record.public(s));
     }
     run(s, record, request, Some(g.clone())).await
