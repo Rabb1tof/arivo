@@ -308,6 +308,8 @@ async function run() {
     assert.ok((await by('#invitation').inputValue()).trim().length > 64);
     assert.ok(!(await by('dialog pre').innerText()).includes('--updates'));
     assert.ok(!(await by('dialog pre').innerText()).includes('--control'));
+    assert.ok(!(await by('dialog pre').innerText()).includes('curl'));
+    assert.match(await by('dialog').innerText(), /Установите агент/);
     await page.keyboard.press('Escape');
     await by('[data-action=stop-fleet]').click();
     await by('dialog [data-action=confirm]').click();
@@ -369,7 +371,9 @@ async function run() {
     await by('.connectorgrid').waitFor();
     console.log('ok  browser_default_domain_events_usage_and_delivery_history');
     await require('./team_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
+    await saveCoverage(true, 'controlled');
     await require('./delegation_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
+    await saveCoverage(true, 'live');
     await by('[data-action=channel][data-id=telegram]').click();
     await by('dialog [name=secret]').waitFor();
     assert.equal(await by('dialog [name=delete_commands]').isChecked(), true);
@@ -426,11 +430,16 @@ async function run() {
     await by('[data-action=check-release]').waitFor();
     await shot('updates');
     console.log('ok  browser_all_sections_and_storage_policy');
+    // All mocked responses and induced transport failures stay in the
+    // overall report. Follow-up flushes inside helpers keep the same phase.
+    await saveCoverage(true, 'controlled');
     await require('./release_tracks.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./feedback_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./account_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await saveCoverage(true, 'live');
     await require('./maintenance_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./automation_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await saveCoverage(true, 'controlled');
     await require('./member_workflows_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
     await require('./care_recovery_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
@@ -465,6 +474,7 @@ async function run() {
       saveCoverage,
     });
     await require('./migration_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
+    await saveCoverage(true, 'live');
     await nav('settings');
     await by('.section-links [data-id=appearance]').click();
     await by('[data-action=palette][data-id="1"]').click();

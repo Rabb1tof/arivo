@@ -37,7 +37,8 @@ import {
 } from './catalog.js';
 import { domainValues, domainEditor } from './domain-fields.js';
 import { deploying, submitTask } from './deployments.js';
-import { fixedPrimary, unlinkButton } from './publication.js';
+import { unlinkButton } from './publication.js';
+import { domainPolicy, checkDomains, fixedPrimary } from './domain-policy.js';
 import { unavailable } from './targets.js';
 import { routeCards, serverProxy, disabledProxy } from './proxy.js';
 
@@ -112,10 +113,12 @@ const count = (type) =>
         : rows.filter((r) => type === 'all' || r.kind === type).length;
 const canPublish = () =>
   local() && access.managed && access.local_port && !access.pending && gateway?.engine !== 'none';
+const destinationAllowed = (p) =>
+  p.port && domainPolicy(p).bindable && !p.runtime.publication_pending && !deploying(p.id);
 const apps = () =>
   state.nodes.find((n) => n.id === state.node)?.control === false || gateway?.engine === 'none'
     ? []
-    : items.filter((p) => p.port);
+    : items.filter(destinationAllowed);
 const freeNames = () => rows.filter((r) => r.kind === 'free').map((r) => r.host);
 function rowView(r) {
   const panelRow = r.kind === 'panel';
@@ -366,6 +369,18 @@ ${initial}</textarea></label
     >${help('Добавьте до 128 имён за раз. Разделяйте их переносом строки, пробелом или запятой.', 'Формат списка доменов')}
   </div>`;
 }
+async function verifyAssignment(project, domains, node) {
+  checkDomains(project, domains);
+  const latest = (await call('projects', {}, undefined, node)).find((p) => p.id === project.id);
+  if (
+    !latest ||
+    !destinationAllowed(latest) ||
+    latest.template !== project.template ||
+    JSON.stringify(latest.domains) !== JSON.stringify(project.domains)
+  )
+    throw Error('Настройки инстанса изменились. Обновите список перед сохранением.');
+  checkDomains(latest, domains);
+}
 function destination(selectTarget = false) {
   return select(
     'target',
@@ -438,6 +453,8 @@ async function assign(names, target, asZones, f) {
   submit.disabled = true;
   submit.textContent = 'Сохраняем…';
   try {
+    if (app) await verifyAssignment(app, next, node);
+    if (!f.isConnected || state.node !== node) return;
     await changeCatalog('add', names, asZones, node);
     if (!f.isConnected || state.node !== node) return;
     if (target === '@panel') return await stagePanel(names[0]);
@@ -509,17 +526,18 @@ function routeFields(id, add) {
     names,
     p.redirect_aliases,
     routes.some((r) => r.instance === id && r.external),
+    domainPolicy(p),
   );
 }
 
 function edit(host, instance) {
   const selected = instance || routes.find((r) => r.host === host)?.instance;
-  const projects = items.filter((p) => p.port && (!selected || p.id === selected));
+  const projects = items.filter((p) => destinationAllowed(p) && (!selected || p.id === selected));
   if (!projects.length) {
     dialog(
       'Привязать домен',
       empty(
-        'Нужен запущенный проект с HTTP-портом.',
+        'Выберите приложение с HTTP-портом, которое поддерживает дополнительные домены.',
         button('go', 'К проектам', { id: 'projects' }),
       ),
     );
@@ -574,10 +592,18 @@ onForm('bind-domain', async ({ id }, f) => {
   button.disabled = true;
   button.textContent = 'Сохраняем адреса…';
   try {
+    const node = state.node;
+    await verifyAssignment(project, names.domains, node);
+    if (!f.isConnected || node !== state.node) return;
     const removed = project.domains.filter((d) => !names.domains.includes(d));
-    if (removed.length) await changeCatalog('add', removed);
-    if (!f.isConnected) return;
-    await submitTask('bind-domains', { id, ...names, previous_domains: project.domains }, project);
+    if (removed.length) await changeCatalog('add', removed, false, node);
+    if (!f.isConnected || node !== state.node) return;
+    await submitTask(
+      'bind-domains',
+      { id, ...names, previous_domains: project.domains },
+      project,
+      node,
+    );
   } finally {
     button.disabled = false;
     button.textContent = 'Сохранить';
@@ -626,6 +652,7 @@ on('unlink', async (host, source) => {
       const current = (await call('projects', {}, undefined, node)).find((p) => p.id === id);
       if (
         !current ||
+        !destinationAllowed(current) ||
         fixedPrimary(current, host) ||
         JSON.stringify(current.domains) !== JSON.stringify(previous)
       )

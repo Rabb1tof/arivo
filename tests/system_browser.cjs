@@ -135,6 +135,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         wave = {
           ...data,
           state: 'paused',
+          generation: 9,
           steps: data.targets.map((t, i) => ({
             target: t,
             server: t.node,
@@ -146,7 +147,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         };
         return send(wave);
       case 'app-update-resume':
-        assert(data.confirm && data.id === 'group');
+        assert(data.confirm && data.id === 'group' && data.generation === 9 && !data.intent);
         wave.state = 'done';
         wave.steps = wave.steps.map((r) => ({ ...r, state: 'done', message: 'Запуск проверен' }));
         return send(wave);

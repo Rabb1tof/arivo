@@ -39,6 +39,16 @@ import { controlButtons } from './versions.js';
 import { submitTask } from './deployments.js';
 import { removeButton } from './instance-removal.js';
 
+function serviceStatus(s) {
+  if (['unknown', 'not-loaded'].includes(s.state))
+    return html`<small class="warn">Нет данных</small>`;
+  return status(
+    s.running,
+    s.kind === 'systemd' && s.state === 'exited' ? 'Выполнена' : 'Работает',
+    s.state === 'failed' ? 'Ошибка' : 'Остановлен',
+  );
+}
+
 async function openManaged(s, signal) {
   if (!s.managed_by || !s.running) return '';
   const p = (await call('projects', {}, signal)).find((p) => p.id === s.managed_by);
@@ -106,7 +116,7 @@ function renderList() {
                   html`<div><small>${text}</small><span data-value="${key}">—</span></div>`,
               )}
               <div class="svcActions">
-                ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${status(s.running, 'Работает', s.state === 'failed' ? 'Ошибка' : 'Остановлен')}
+                ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${serviceStatus(s)}
                 ${iconButton('service-menu', 'Действия · ' + s.name, 'more', s.id, 'ghost')}
               </div>
             </article>`,
@@ -184,24 +194,36 @@ function updateRows(s) {
   }
   if (document.activeElement !== active) active.focus({ preventScroll: true });
 }
+const inventoryRefresh = new WeakMap();
 export async function services(signal) {
-  inventory = await call('services', {}, signal);
+  const node = state.node;
+  const initial = await call('services', {}, signal, node);
+  if (signal.aborted || node !== state.node) return;
+  inventory = initial;
   let refreshing = false;
-  async function syncInventory(version) {
-    if (refreshing || version == null || version === inventory.version) return;
+  let generation = 0;
+  async function syncInventory(version, manual = false) {
+    if (!manual && (refreshing || version == null || version === inventory.version)) return;
+    const run = ++generation;
     refreshing = true;
     try {
-      const current = await call('services', {}, signal);
-      if (signal.aborted || current.version === inventory.version) return;
+      const current = await call('services', manual ? { refresh: true } : {}, signal, node);
+      if (
+        signal.aborted ||
+        run !== generation ||
+        node !== state.node ||
+        (!manual && current.version === inventory.version)
+      )
+        return;
       inventory = current;
       const warning = $('#inventory-warning');
       warning.textContent = current.warning;
       warning.hidden = !current.warning;
       renderList();
     } catch (e) {
-      if (!signal.aborted) toast(e.message);
+      if (!signal.aborted && run === generation && node === state.node) toast(e.message);
     } finally {
-      refreshing = false;
+      if (run === generation) refreshing = false;
     }
   }
   filter = ['selected', 'running', 'systemd', 'docker'].includes(state.id) ? state.id : 'all';
@@ -245,6 +267,7 @@ export async function services(signal) {
   return {
     view,
     mount() {
+      inventoryRefresh.set($('#view [data-action=sync-services]'), () => syncInventory(null, true));
       sortControls();
       renderList();
       $('#service-query').oninput = (e) => {
@@ -259,10 +282,7 @@ export async function services(signal) {
     },
   };
 }
-on('sync-services', async () => {
-  await call('services', { refresh: true });
-  refresh();
-});
+on('sync-services', (_, button) => inventoryRefresh.get(button)?.());
 on('service-filter', (id) =>
   id === 'components' ? go('components') : go('services', id === 'all' ? '' : id),
 );
@@ -273,7 +293,7 @@ on('service-menu', async (id, el) => {
   dialog(
     s.name,
     html`<div class="col">
-      <div class="spread"><small>${s.kind} · ${s.state}</small>${status(s.running)}</div>
+      <div class="spread"><small>${s.kind} · ${s.state}</small>${serviceStatus(s)}</div>
       ${open}
       ${button('service-view', s.kind === 'systemd' && state.accessVersion >= 6 ? 'Состояние, автозапуск и метрики' : 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}

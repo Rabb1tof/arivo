@@ -189,7 +189,13 @@ function choices(f, signal, action, selected) {
                   ['', 'Выберите службу'],
                   ...services.map((s) => [
                     s.id,
-                    s.name + ' · ' + (s.running ? 'работает' : 'остановлен'),
+                    s.name +
+                      ' · ' +
+                      (['unknown', 'not-loaded'].includes(s.state)
+                        ? 'нет данных'
+                        : s.running
+                          ? 'работает'
+                          : 'остановлен'),
                   ]),
                 ],
                 selected,
@@ -197,7 +203,7 @@ function choices(f, signal, action, selected) {
               )
             : html`<small>${issue || 'Нет доступных служб на этом сервере.'}</small>`
           : signal === 'disk'
-            ? field('threshold', 'Порог заполнения, %', selected ?? 90, {
+            ? field('threshold', 'Порог заполнения корня сервера (/), %', selected ?? 90, {
                 type: 'number',
                 min: 1,
                 max: 100,
@@ -214,6 +220,14 @@ function choices(f, signal, action, selected) {
   );
   advice(f);
 }
+function missingFeatures(f) {
+  const enabled = state.nodes.find((n) => n.id === contexts.get(f).node)?.snapshot?.privileges
+    ?.enabled;
+  const action = f.elements.action.value;
+  const required =
+    action === 'restart' ? ['services', 'auto-restart'] : action === 'cleanup' ? ['cleanup'] : [];
+  return required.filter((key) => Array.isArray(enabled) && !enabled.includes(key));
+}
 function advice(f) {
   const ctx = contexts.get(f);
   const what = f.elements.action.value;
@@ -227,8 +241,8 @@ function advice(f) {
           ${disabled ? html`<small class="warn">${!service ? 'Выберите службу с правом перезапуска.' : service.managed_by ? 'Служба принадлежит приложению. Измените настройки в его карточке.' : 'Владелец должен разрешить перезапуск в настройках этой службы.'}</small>` : ''}
           ${toggle('ask', 'Сначала запросить подтверждение', ctx.ask)}
           <small
-            >Только одна попытка. При ошибке придёт уведомление. Новый запуск возможен после
-            восстановления службы и окончания интервала.</small
+            >Исполнитель ещё раз проверит остановленную службу. При неполных данных придёт только
+            уведомление. Повтор возможен после восстановления и окончания интервала.</small
           >
         `
       : what === 'cleanup'
@@ -240,6 +254,18 @@ function advice(f) {
             >Уведомления поступают в колокольчик и подключённые каналы этого сервера.</small
           >`,
   );
+  const missing = missingFeatures(f);
+  if (missing.length)
+    paint(
+      f.querySelector('[data-rule-permissions]'),
+      html`<small class="warn"
+        >Доступны уведомления и тестовый режим. Чтобы включить действие, попросите администратора
+        сервера выполнить
+        <code class="break">sudo arivo settings --enable ${missing.join(',')}</code> и обновите
+        страницу.</small
+      >`,
+    );
+  else f.querySelector('[data-rule-permissions]').replaceChildren();
 }
 async function edit(r, b) {
   const node = state.node;
@@ -272,6 +298,7 @@ async function edit(r, b) {
         </div>
         ${toggle('dry_run', 'Тестовый режим', initial.dry_run ?? true, 'trigger-dry')}
         <small data-rule-mode></small>
+        <div data-rule-permissions role="status"></div>
         ${memberWorkflow() ? html`<small data-member-rule></small>` : ''}
         <div class="actions">
           ${button('trigger-test', 'Проверить без запуска', { symbol: 'monitor' })}
@@ -313,9 +340,14 @@ function showMode(f) {
       ? 'Сохранение подтвердит владелец. Решение появится в уведомлениях.'
       : 'Доступна проверка без сохранения и запуска действия.';
   }
+  const blocked = !f.elements.dry_run.checked && missingFeatures(f).length > 0;
+  const submit = f.querySelector('[type=submit]');
+  if (submit) submit.disabled = blocked;
   f.querySelector('[data-rule-mode]').textContent = f.elements.dry_run.checked
     ? 'Запишем результат в журнал. Ничего не изменится, уведомления не отправятся.'
-    : 'При выполнении условия действие будет запущено с проверкой прав автора.';
+    : blocked
+      ? 'Выберите «Уведомить» или включите тестовый режим.'
+      : 'При выполнении условия действие будет запущено с проверкой прав автора.';
 }
 onChange('trigger-dry', (_, el) => showMode(el.form));
 onChange('trigger-signal', (value, el) => {

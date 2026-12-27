@@ -14,7 +14,7 @@ import {
   on,
   onForm,
 } from './components.js';
-import { state, call, mutate } from './client.js';
+import { state, call, mutate, requestId } from './client.js';
 import { nodeName } from './targets.js';
 
 const providers = { outline: 'Outline', headscale: 'Headscale' };
@@ -114,7 +114,12 @@ export function clientButton(p, label = 'Клиенты') {
 }
 function actionButton(ctx, action, entry) {
   const op = operation(action);
-  if (!permitted(ctx, op) || (op === 'client-issue' && ctx.blocked)) return '';
+  if (
+    !permitted(ctx, op) ||
+    (op === 'client-issue' && ctx.blocked) ||
+    (op === 'client-user' && ctx.full)
+  )
+    return '';
   const title = labels[action];
   return button('client-command', title, {
     id: entry?.target || action,
@@ -178,7 +183,12 @@ function contents(ctx, query) {
   return html`${sections.length ? sections : empty('Совпадений нет. Проверьте имя или номер записи.')}`;
 }
 
-on('client-open', async (value) => {
+on('client-open', (value) => openClients(value, 0));
+on('client-page', (position) => {
+  const ctx = contexts.get($('#client-directory'));
+  if (ctx) return openClients(key(ctx), Number(position));
+});
+async function openClients(value, offset) {
   const [provider, id] = value.split('|');
   if (!Object.hasOwn(providers, provider) || !id) return;
   const ctx = { id, provider, node: state.node, owner: state.owner, member: state.member };
@@ -190,12 +200,19 @@ on('client-open', async (value) => {
   );
   const anchor = $('#client-directory');
   try {
-    const data = await call('client-list', { id }, undefined, ctx.node);
+    const data = await call(
+      'client-list',
+      { id, ...(offset ? { offset } : {}) },
+      undefined,
+      ctx.node,
+    );
     if (!present(ctx, anchor)) return;
     if (data.id !== id || data.provider !== provider || !Array.isArray(data.entries))
       throw Error('Сервис вернул неполные данные. Проверьте инстанс.');
     Object.assign(ctx, {
       endpoint: data.endpoint,
+      local: data.local === true,
+      full: data.capacity_reached === true,
       entries: data.entries,
       blocked: data.issue_blocked,
     });
@@ -208,8 +225,17 @@ on('client-open', async (value) => {
         >
         ${data.local ? html`<small class="warn">Клиентские порты доступны только на сервере. Внешнее подключение через интернет сейчас закрыто.</small>` : ''}
         ${ctx.blocked ? html`<small class="warn">${ctx.blocked}</small>` : ''}
-        ${ctx.entries.length > 5 ? field('client-filter', 'Поиск по имени или номеру', '', { type: 'search' }) : ''}
+        ${ctx.entries.length > 5 ? field('client-filter', offset || data.next_offset != null ? 'Поиск на странице' : 'Поиск по имени или номеру', '', { type: 'search' }) : ''}
         <div id="client-entries" class="col">${contents(ctx, '')}</div>
+        ${
+          offset || data.next_offset != null
+            ? html`<div class="actions wrap">
+                ${offset ? button('client-page', 'Назад', { id: String(Math.max(0, offset - 256)) }) : ''}
+                <small>${offset + 1}–${offset + ctx.entries.length} из ${data.total}</small>
+                ${data.next_offset != null ? button('client-page', 'Далее', { id: String(data.next_offset) }) : ''}
+              </div>`
+            : ''
+        }
         <div class="actions">
           ${button('client-open', 'Обновить', { id: value, symbol: 'rotate' })}
         </div> `,
@@ -232,7 +258,7 @@ on('client-open', async (value) => {
         ${button('client-open', 'Повторить проверку', { id: value })}`,
     );
   }
-});
+}
 
 on('client-command', async (id, b) => {
   const ctx = contexts.get($('#client-directory'));
@@ -269,9 +295,30 @@ onForm('client-editor', async (d, f) => {
 
 async function review(ctx, request, anchor) {
   if (!present(ctx, anchor)) throw Error('Сервер изменился. Откройте клиентов заново.');
+  const requested = Math.floor(Date.now() / 1000);
   const result = await call('client-plan', request, undefined, ctx.node);
   if (!present(ctx, anchor)) return;
   const op = operation(request.action);
+  const deadline =
+    result.valid_for == null ? result.prepared + 900 : requested + Math.min(900, result.valid_for);
+  if (
+    !ctx.endpoint ||
+    result.endpoint !== ctx.endpoint ||
+    (result.local === true) !== ctx.local ||
+    !Number.isSafeInteger(deadline) ||
+    deadline * 1000 <= Date.now()
+  ) {
+    dialog(
+      'Проверьте клиентов заново',
+      html`<div class="col">
+        <p role="alert">
+          Адрес, режим доступа или срок плана изменились. Обновите список перед подтверждением.
+        </p>
+        ${back(ctx)}
+      </div>`,
+    );
+    return;
+  }
   if (
     op !== result.operation ||
     result.action !== request.action ||
@@ -303,7 +350,7 @@ async function review(ctx, request, anchor) {
         }
         ${restricted() ? html`<small>Окончательное решение принимает владелец. Секреты доступны только ему.</small>` : ''}
         <small
-          >Подтвердите до ${stamp(result.prepared + 900)}. Перед выполнением сервис будет проверен
+          >Подтвердите до ${stamp(deadline)}. Перед выполнением сервис будет проверен
           повторно.</small
         >
         ${back(ctx)}
@@ -312,13 +359,62 @@ async function review(ctx, request, anchor) {
     ),
   );
   const f = $('[data-form=client-apply]');
-  contexts.set(f, { ctx, op, request, plan: result.plan, prepared: result.prepared });
+  contexts.set(f, {
+    ctx,
+    op,
+    request,
+    plan: result.plan,
+    prepared: result.prepared,
+    uuid: requestId(),
+    deadline,
+  });
+  expireApproval(f, deadline);
+}
+export function expireApproval(container, deadline) {
+  const expire = () => {
+    if (!container.isConnected) return;
+    for (const b of container.querySelectorAll('button[type=submit],[data-action=decide-yes]'))
+      b.disabled = true;
+    const notice = container.querySelector('[role=alert]') || document.createElement('p');
+    notice.setAttribute('role', 'alert');
+    notice.textContent = 'Срок подтверждения истёк. Запросите новый план.';
+    if (!notice.isConnected) container.append(notice);
+  };
+  if (deadline * 1000 <= Date.now()) {
+    expire();
+    return;
+  }
+  const alarm = setTimeout(expire, deadline * 1000 - Date.now());
+  $('#modal')?.addEventListener('close', () => clearTimeout(alarm), { once: true });
 }
 onForm('client-apply', async (d, f) => {
-  const { ctx, op, request, plan, prepared } = contexts.get(f);
+  const { ctx, op, request, plan, prepared, uuid, deadline } = contexts.get(f);
+  if (Date.now() >= deadline * 1000) throw Error('План истёк. Обновите список клиентов.');
   if (!present(ctx, f) || !permitted(ctx, op)) throw Error('Откройте список клиентов заново.');
   if (op === 'client-revoke' && !d.verified) throw Error('Сначала проверьте адресата.');
-  const result = await mutate(op, { ...request, plan, prepared, confirm: true }, ctx.node);
+  let result;
+  try {
+    result = await mutate(op, { ...request, plan, prepared, confirm: true }, ctx.node, {
+      requestId: uuid,
+    });
+  } catch (error) {
+    if (!present(ctx, f)) return;
+    dialog(
+      'Проверьте результат',
+      html`<div class="col">
+        ${identity(ctx)}
+        <p role="alert">
+          ${error.apiError ? error.message : 'Ответ не получен. Действие могло выполниться.'}
+        </p>
+        <p>
+          Проверьте список клиентов.
+          ${op === 'client-issue' ? 'Если доступ появился, а ключ не получен, отзовите его перед новой выдачей.' : 'Убедитесь в состоянии записи перед новой командой.'}
+        </p>
+        ${back(ctx)}
+      </div>`,
+    );
+    return;
+  }
   if (!present(ctx, f)) return;
   if (result.one_time) return showClientSecret(result.one_time, ctx.node);
   const pending = result.state === 'pending';

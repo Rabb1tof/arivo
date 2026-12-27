@@ -40,6 +40,7 @@ const status = {
   unknown: 'Нет данных',
   unchanged: 'Без изменений',
   available: 'Есть обновление',
+  review: 'Проверьте настройки запуска',
   'new-tag': 'Новый тег',
   major: 'Новая ветка',
   error: 'Ошибка проверки',
@@ -54,7 +55,10 @@ const compact = (v) =>
     : /^[a-f0-9]{40,64}$/i.test(v)
       ? v.slice(0, 12) + '…'
       : v || '—';
-const ready = (row) => !!(row.available || row.major || row.next_tag) && !row.snoozed;
+const targetVersion = (row) =>
+  row.offers?.find((o) => !o.snoozed)?.version || row.available || row.next_tag || row.major;
+const ready = (row) =>
+  !row.stale && (!!targetVersion(row) || row.status === 'review') && !row.snoozed;
 let current;
 on('project-versions', (id) => go('updates', 'project', id));
 on('node-components', (node) => {
@@ -83,10 +87,10 @@ function results(rows, more, offset) {
             >
             <code class="break"
               >${compact(r.version)}
-              ${r.major || r.next_tag || r.available ? ' → ' + compact(r.major || r.next_tag || r.available) : ''}</code
+              ${targetVersion(r) ? ' → ' + compact(targetVersion(r)) : ''}</code
             >
             <span class="${r.important ? 'warn' : ready(r) ? 'good' : 'soft'}"
-              >${r.snoozed ? 'Отложено' : r.important ? 'Важное обновление' : status[r.status] || '—'}</span
+              >${r.stale ? 'Нужна проверка' : r.snoozed ? 'Отложено' : r.important ? 'Важное обновление' : r.offers?.some((o) => o.snoozed) ? 'Есть обновление' : status[r.status] || '—'}</span
             >
           </button>`,
       )}
@@ -117,8 +121,8 @@ function render(reset = true) {
         {
           updates: ready(row),
           important: ready(row) && row.important,
-          problems: ['unknown', 'error'].includes(row.status),
-          later: row.snoozed,
+          problems: row.stale || ['unknown', 'error', 'review'].includes(row.status),
+          later: row.snoozed || row.offers?.some((o) => o.snoozed),
           managed: row.managed,
           other: !row.managed,
         }[data.filter]),
@@ -145,7 +149,7 @@ function render(reset = true) {
 }
 function listView(servers, versions) {
   const rows = servers.flatMap((v) =>
-    v.rows.map((r) => ({ ...r, node: v.node, checked: v.checked })),
+    v.rows.map((r) => ({ ...r, node: v.node, checked: r.checked ?? v.checked })),
   );
   rows.sort(
     (a, b) =>
@@ -213,6 +217,7 @@ function listView(servers, versions) {
                 >${nameOf(s.node)} ·
                 ${s.online ? '' : 'Нет связи · '}${s.checked ? stamp(s.checked) : 'Нет снимка'}${s.reboot ? ' · нужна перезагрузка' : ''}</small
               >
+              ${versions && s.apps_checked !== undefined ? html`<small>Приложения · ${s.apps_checked ? stamp(s.apps_checked) : 'ещё не проверялись'}</small>` : ''}
               ${s.metadata ? html`<small>Метаданные пакетов · ${stamp(s.metadata)}</small>` : ''}
               ${s.warnings?.map((w) => html`<small class="warn break">${w}</small>`)}
             </div>`,
@@ -310,6 +315,23 @@ on('software-check', async (kind, b) => {
   }
 });
 
+const viewed = new WeakMap();
+function originalRow(el) {
+  const saved = viewed.get(el.closest('[data-component-view]'));
+  const row = saved?.row;
+  const match = row && current.rows.find((r) => r.node === row.node && r.key === row.key);
+  if (
+    !match ||
+    saved.node !== state.node ||
+    saved.owner !== state.owner ||
+    saved.route !== location.hash ||
+    ['version', 'source', 'link', 'project', 'service', 'deployment', 'kind'].some(
+      (k) => match[k] !== row[k],
+    )
+  )
+    throw Error('Данные компонента изменились. Откройте карточку заново.');
+  return { row, match };
+}
 on('component-detail', (id) => {
   const row = current.filtered[Number(id)];
   const destination = row.project
@@ -323,7 +345,7 @@ on('component-detail', (id) => {
           : '';
   dialog(
     row.name,
-    html`<div class="col">
+    html`<div class="col" data-component-view>
       ${facts([
         ['Сервер', nameOf(row.node)],
         ['Тип', kind[row.kind]],
@@ -332,12 +354,12 @@ on('component-detail', (id) => {
           ? [['Тип выпуска', 'Предрелиз']]
           : []),
         ['Установлено', row.version || 'Не определено'],
-        ['Доступно', row.available || row.next_tag || row.major || 'Нет подтверждённых данных'],
-        ...(row.next_tag ? [['Новый тег', row.next_tag]] : []),
-        ...(row.major ? [['Новая основная версия', row.major]] : []),
+        ...(!current.versions || !row.offers?.length
+          ? [['Доступно', targetVersion(row) || 'Нет подтверждённых данных']]
+          : []),
         ['Источник', row.source],
         ['Архитектура', row.arch],
-        ['Последняя проверка', stamp(row.checked)],
+        ['Последняя проверка', row.checked ? stamp(row.checked) : 'Ещё не проверяли'],
         ['Управление', row.managed ? 'Arivo' : 'Система или другое ПО'],
         ...(row.service ? [['Служба', row.service]] : []),
         ...(row.project ? [['Инстанс', row.project]] : []),
@@ -368,25 +390,43 @@ on('component-detail', (id) => {
       }
       <div class="actions">
         ${destination ? button('component-open', row.project ? 'Открыть инстанс' : row.kind === 'catalog' ? 'К шаблонам' : row.kind === 'panel' ? 'Версия Arivo' : 'Открыть сервисы', { id }) : ''}
-        ${
-          current.versions && (row.available || row.major || row.next_tag)
-            ? row.snoozed
-              ? button('version-resume', 'Вернуть уведомления', { id })
-              : html`${button('version-day', 'Напомнить завтра', { id })}${button('version-skip', 'Пропустить эту версию', { id })}`
-            : ''
-        }
       </div>
+      ${row.stale ? html`<small class="warn">Данные устарели или проверка ещё не проводилась. Нажмите «Проверить версии».</small>` : ''}
+      ${
+        current.versions
+          ? row.offers?.map((offer, index) => {
+              const ref = { id: index };
+              return html`<div class="col">
+                <b class="break">${offer.label} · ${offer.version}</b>
+                <div class="actions">
+                  ${
+                    offer.snoozed
+                      ? button('version-resume', 'Вернуть уведомления', ref)
+                      : html`${button('version-day', 'Напомнить завтра', ref)}${button('version-skip', 'Пропустить ' + compact(offer.version), ref)}`
+                  }
+                </div>
+              </div>`;
+            })
+          : ''
+      }
     </div>`,
   );
+  viewed.set($('#modal [data-component-view]'), {
+    row,
+    node: state.node,
+    owner: state.owner,
+    route: location.hash,
+  });
 });
-onForm('version-source', async ({ source }, _, idx) => {
-  const row = current.filtered[Number(idx)];
+onForm('version-source', async ({ source }, form) => {
+  const { row } = originalRow(form);
   await panel('version-source', { node: row.node, key: row.key, source });
+  if (!form.isConnected) return;
   close();
   refresh();
 });
-on('component-open', (id) => {
-  const row = current.filtered[Number(id)];
+on('component-open', (_, button) => {
+  const { row } = originalRow(button);
   close();
   const route = row.project
     ? 'project'
@@ -403,14 +443,23 @@ on('component-open', (id) => {
     );
 });
 for (const action of ['day', 'skip', 'resume'])
-  on('version-' + action, async (id) => {
-    const row = current.filtered[Number(id)];
+  on('version-' + action, async (id, button) => {
+    const { row, match } = originalRow(button);
+    const offer = row.offers[Number(id)];
+    if (
+      !match.offers?.some(
+        (o) => o.kind === offer.kind && o.version === offer.version && o.snoozed === offer.snoozed,
+      )
+    )
+      throw Error('Предложение изменилось. Проверьте версию в списке заново.');
     await panel('version-reminder', {
       node: row.node,
       key: row.key,
-      version: row.major || row.next_tag || row.available,
+      offer: offer.kind,
+      version: offer.version,
       action,
     });
+    if (!button.isConnected) return;
     close();
     toast(
       action === 'resume'

@@ -1,4 +1,4 @@
-"""Run a real older build -> the exact CI binary -> rollback on a fresh VM.
+"""Exercise binary-only rollback with a synthetic compatible predecessor.
 
 Both builds use the same source. The earlier one has only its package version
 changed in a temporary directory. No test hooks, external signing or release.
@@ -54,6 +54,28 @@ def reject_invalid_mode_before_shutdown(binary):
     print("ok  invalid_install_mode_keeps_the_original_panel_running")
 
 
+def publish_fixture(binary, key, folder, channel):
+    """Sign for the VM's temporary file mirror without production credentials."""
+    subprocess.run(["sh", "packaging/package.sh", binary, key, folder,
+                    channel.as_uri()], stdout=subprocess.DEVNULL, check=True)
+    for item in folder.iterdir():
+        root("install", "-m", "0600", str(item), str(channel / item.name))
+
+
+def publish_preview(work, folder, channel, target):
+    """Expose the exact current payload through the real prerelease selector."""
+    releases = [dict(tag_name="v"+target, prerelease=True, draft=False, assets=[
+        dict(name="arivo-linux-"+platform.machine()+"."+ext, state="uploaded")
+        for ext in ["json", "sig", "gz"]])]
+    index = Path(work) / "prereleases.json"
+    index.write_text(json.dumps(releases))
+    root("install", "-m", "0600", str(index), str(channel/index.name))
+    preview = channel / "previews" / ("v"+target)
+    root("install", "-d", "-m", "0700", str(preview))
+    for item in folder.iterdir():
+        root("install", "-m", "0600", str(item), str(preview/item.name))
+
+
 def main():
     require_guest()
     assert not Path("/etc/arivo").exists() and not Path(INSTALLED).exists()
@@ -70,17 +92,11 @@ def main():
         channel = Path(root("mktemp", "-d", "/opt/arivo-channel.XXXXXXXX"))
         subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", key], check=True)
 
-        def publish_fixture(binary):
-            subprocess.run(["sh", "packaging/package.sh", binary, key, folder,
-                            channel.as_uri()], stdout=subprocess.DEVNULL, check=True)
-            for item in folder.iterdir():
-                root("install", "-m", "0600", str(item), str(channel / item.name))
-
-        publish_fixture(previous)
+        publish_fixture(previous, key, folder, channel)
         with socket.socket() as busy:
             busy.bind(("127.0.0.1", 8731))
             busy.listen()
-            setup = root("sh", str(channel / "install.sh"), "panel", "--local")
+            setup = root("sh", str(channel / "install.sh"), "panel", "--local", "--profile", "all")
             port = int(re.search(r"http://localhost:(\d+)", setup).group(1))
             assert 8731 < port <= 8831
             assert f"127.0.0.1:{port}:127.0.0.1:{port}" in setup
@@ -102,6 +118,12 @@ def main():
         assert json.loads(root("arivo", "update", "status"))["current"] == prior
         print("ok  status_cli_survives_closed_stdout_and_returns_valid_json_next_time")
         panel.send("panel/save-settings", {"zone": "staging.example.org"})
+        from control_scenarios import machine, policy
+        access = panel.send("panel/api-keys", dict(action="create", name="before-upgrade", policy=policy(zones=["servers"])))
+        team = panel.send("panel/team",dict(action="group-create",name="Prior",role="operator",
+            policy=policy(zones=["servers"],rights=["read","change"],mode="allow")))["group"]
+        job = panel.send("panel/job-save",dict(job=dict(action="inventory",targets=["local"],cron="0 8 * * 1",
+            zone="UTC",paused=True,title="Before upgrade")))["id"]
         place("qa-native", "#!/bin/sh\nexec /bin/sleep 1200\n")
         app = mutate(panel, "deploy", config=dict(project="native", instance="prod",
                     method="systemd", memory=32, cpu=0.25, source="qa-native"))
@@ -114,21 +136,10 @@ def main():
         assert original_pid
         assert root("systemctl", "show", native, "-p", "User", "--value").startswith("arivo-")
         assert root("systemctl", "show", native, "-p", "MemoryMax", "--value") == str(32 * 1024**2)
-        publish_fixture(current)
+        publish_fixture(current, key, folder, channel)
         is_preview = "-" in target.split("+")[0]
         if is_preview:
-            # Exercise the actual selector and systemd-run hand-off without
-            # publishing, reconfiguring DNS or replacing a trusted key.
-            releases = [dict(tag_name="v"+target,prerelease=True,draft=False,assets=[
-                dict(name="arivo-linux-"+platform.machine()+"."+ext,state="uploaded")
-                for ext in ["json","sig","gz"]])]
-            index = Path(work)/"prereleases.json"
-            index.write_text(json.dumps(releases))
-            root("install","-m","0600",str(index),str(channel/index.name))
-            preview = channel / "previews" / ("v"+target)
-            root("install","-d","-m","0700",str(preview))
-            for item in folder.iterdir():
-                root("install","-m","0600",str(item),str(preview/item.name))
+            publish_preview(work, folder, channel, target)
             panel.send("panel/release-track",{"track":"https://other.invalid"},400)
             panel.send("panel/release-track",{"track":"stable"},400)
             selected=panel.send("panel/release-track",{"track":"prerelease"})["release"]
@@ -159,12 +170,12 @@ def main():
             result = json.loads(root("arivo", "update", "status"))
             return result["current"] == target and result["last"].get("state") == "done"
 
-        def check_owner():
+        def check_owner(zone="staging.example.org"):
             panel.node("overview", expected=401)
             panel.token = None
             login = {"name": "owner", "password": password, "otp": code_for(secret)}
             panel.token = panel.send("auth/login", login)["token"]
-            assert panel.send("panel/settings")["zone"] == "staging.example.org"
+            assert panel.send("panel/settings")["zone"] == zone
             first = next(row for row in panel.node("projects") if row["id"] == app["id"])
             assert first["runtime"]["running"] and first["runtime"]["release"] == app["runtime"]["release"]
             assert pid() == original_pid
@@ -182,18 +193,26 @@ def main():
         attempt = completed["plan"]["steps"][0]["request_id"]
         assert attempt and completed["release"]["last"]["request_id"] == attempt
         print(f"ok  real_upgrade_{platform.machine()} {prior} -> {target} with the same app PID")
-        # This deployment is absent from the database backup that rollback restores.
+        # A manual rollback must retain changes made after the switch.
         extra = mutate(panel, "deploy", config=dict(project="native", instance="after-upgrade",
                        method="systemd", memory=32, source="qa-native"))
         extra_unit = extra["runtime"]["targets"][0].removeprefix("systemd:")
         extra_pid = root("systemctl", "show", "-p", "MainPID", "--value", extra_unit)
         assert int(extra_pid) > 0
         panel.send("panel/save-settings", {"zone": "changed.example.org"})
+        panel.send("panel/api-keys",dict(action="revoke",id=access["key"]["id"]))
+        edit=dict(action="group-edit",id=team["id"],name="Prior",role="viewer",policy=policy(zones=["servers"]))
+        review=panel.send("panel/team",edit | dict(preview=True))
+        panel.send("panel/team",edit | dict(plan=review["plan"],confirm=True))
+        panel.send("panel/job-delete",dict(id=job))
         reject_invalid_mode_before_shutdown(current)
         root("arivo", "rollback")
         assert filecmp.cmp(previous, INSTALLED, shallow=False)
         assert json.loads(root("arivo", "update", "status"))["last"]["state"] == "rolled_back"
-        check_owner()
+        check_owner("changed.example.org")
+        machine(panel,access["token"],"control/nodes/local/storage",{},401)
+        assert next(row for row in panel.send("panel/team",dict(action="list"))["groups"] if row["id"]==team["id"])["role"]=="viewer"
+        assert not any(row["id"]==job for row in panel.send("panel/jobs")["jobs"])
         def extra_recovered():
             return any(row["id"] == extra["id"]
                        and row["runtime"]["release"] == extra["runtime"]["release"]
@@ -204,7 +223,7 @@ def main():
         mutate(panel, "lifecycle", id=extra["id"], action="stop")
         print("ok  rollback_recovers_post_snapshot_deployment_without_restart")
         mutate(panel, "lifecycle", id=app["id"], action="stop")
-        print("ok  rollback_restores_previous_binary_owner_and_database_snapshot")
+        print("ok  manual rollback retained revoked access, role changes, current settings and removed schedule")
 
 
 if __name__ == "__main__":

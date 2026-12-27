@@ -256,6 +256,8 @@ const phases = {
   stopped: 'Перенос завершён',
 };
 const active = (plan) => ['running', 'stopping'].includes(plan.state);
+const uncertain = (plan) => !plan.migration && plan.state === 'unknown';
+const phase = (plan) => (uncertain(plan) ? 'Требуется сверка' : phases[plan.state]);
 const titles = { deploy: 'Групповой деплой', move: 'Перенос', copy: 'Копирование' };
 
 function resultCard(plan) {
@@ -280,6 +282,20 @@ function resultCard(plan) {
       </div>
       ${plan.domains.length ? html`<div class="row"><small class="break">DNS · ${plan.domains.join(', ')}</small>${help('Проверьте записи для этих доменов. Arivo не переключает DNS автоматически.', 'Настройки DNS')}</div>` : ''}
       ${
+        uncertain(plan)
+          ? html`<div class="col" role="status">
+              <p>
+                Панель не получила подтверждение. После подключения агента сверим квитанцию и работу
+                нужной версии. Повторного запуска не будет.
+              </p>
+              ${plan.mode === 'move' ? html`<small>Остановить исходный инстанс можно только после успешной сверки.</small>` : ''}
+              <div>
+                ${button('placement-detail', 'Сверить результат', { id: plan.id, symbol: 'rotate' })}
+              </div>
+            </div>`
+          : ''
+      }
+      ${
         plan.mode === 'move' && plan.state === 'done'
           ? html`<div class="placement-warning">
                 Новый инстанс запущен. Перед остановкой проверьте приложение, данные и переключение
@@ -292,7 +308,7 @@ function resultCard(plan) {
       }
       ${plan.mode === 'move' && plan.state === 'stopped' ? html`<p>Исходный инстанс остановлен. Его конфигурация и данные сохранены.</p>` : ''}
     </div>`,
-    html`<span class="soft">${phases[plan.state]}</span>`,
+    html`<span class="soft">${phase(plan)}</span>`,
   );
 }
 on('open-placement', (node, button) => {
@@ -305,6 +321,10 @@ on('open-placement', (node, button) => {
 on('stop-source', async (id) => {
   const plan = await panel('placements', { id });
   if (state.route !== 'placement' || state.id !== id) return;
+  if (plan.state !== 'done' || plan.migration) {
+    refresh();
+    return;
+  }
   confirmAction(
     'Остановить исходный инстанс?',
     plan.instance +
@@ -327,7 +347,8 @@ export async function placements(signal) {
   const result = await panel('placements', id ? { id } : {}, signal);
   const title = id ? titles[result.mode] : 'Последние размещения';
   const render = (plan) => html`<div data-instance="${plan.instance}">${resultCard(plan)}</div>`;
-  let timer;
+  let timer,
+    attempts = 0;
   async function poll() {
     if (signal.aborted) return;
     if (document.hidden) {
@@ -339,6 +360,10 @@ export async function placements(signal) {
       if (signal.aborted) return;
       if (!plan.migration) observePlacement(plan);
       paint('#placement-state', render(plan));
+      if (uncertain(plan)) {
+        if (++attempts < 12) timer = setTimeout(poll, 5000);
+        return;
+      }
       if (!active(plan)) return;
     } catch (error) {
       if (signal.aborted) return;
@@ -370,7 +395,7 @@ export async function placements(signal) {
                         </div>
                       </div>
                       <div class="actions">
-                        <span>${phases[plan.state]}</span
+                        <span>${phase(plan)}</span
                         >${button('placement-detail', 'Подробнее', { id: plan.id })}
                       </div>
                     </div>`,
@@ -379,7 +404,8 @@ export async function placements(signal) {
         }
       </div>`,
     mount() {
-      if (id && active(result)) timer = setTimeout(poll, 1500);
+      if (id && !result.migration) observePlacement(result);
+      if (id && (active(result) || uncertain(result))) timer = setTimeout(poll, 1500);
     },
     dispose() {
       clearTimeout(timer);

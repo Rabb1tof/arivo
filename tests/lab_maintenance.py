@@ -214,7 +214,7 @@ def sequential(panel):
         assert all(current[a["id"]]["runtime"]["release"]==a["runtime"]["release"] for a in apps[1:])
         assert panel.send("panel/app-update-status")["plan"]==stopped
         root("docker","image","tag",project+":approved",refs[1])
-        panel.send("panel/app-update-resume",dict(id=review["id"],confirm=True))
+        panel.send("panel/app-update-resume",dict(id=review["id"],generation=stopped["generation"],confirm=True))
         done=wait_for(panel,"done")
         assert [s["state"] for s in done["steps"]]==["done"]*3
         assert projects(panel)[apps[0]["id"]]["runtime"]["release"]==first

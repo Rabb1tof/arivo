@@ -166,7 +166,18 @@ async function run() {
       await act('editor-mode', 'pro').click();
       await act('editor-mode', 'simple').click();
       assert.equal((await input('compose.SAMPLE_PASSWORD').inputValue()).length, 48);
-      await by('#deploy-form button[type=submit]').click();
+      const [previewResponse] = await Promise.all([
+        page.waitForResponse((response) => response.url().endsWith('/preview')),
+        by('#deploy-form button[type=submit]').click(),
+      ]);
+      const checkedBuild = (await previewResponse.json()).build_review;
+      assert.match(checkedBuild, /^[a-f0-9]{64}$/);
+      await by('#map-preview').filter({ hasText: 'Сборка и запуск' }).waitFor();
+      const [launch] = await Promise.all([
+        page.waitForRequest((req) => req.url().endsWith('/deploy')),
+        by('#deploy-form button[type=submit]').filter({ hasText: 'Подтвердить запуск' }).click(),
+      ]);
+      assert.equal(launch.postDataJSON().reviewed_builds, checkedBuild);
       const id = 'single-' + project + ':prod';
       await act('redeploy', id).waitFor();
       await by('.projectHeader .status').filter({ hasText: 'Работает' }).waitFor();
@@ -283,9 +294,11 @@ async function run() {
       assert.doesNotMatch(await by('.instance-vars').innerText(), /CUSTOM_FLAG/);
       assert.equal(await serviceLink.getAttribute('href'), appUrl);
       console.log('ok  browser_saved_variable_edit_undo_add_and_delete_preserve_publication');
-      for (const dismiss of await by('#deploy-dock [data-action=dismiss-task]').all()) {
-        await dismiss.click();
+      const completedTasks = by('#deploy-dock [data-action=dismiss-task]');
+      for (let left = await completedTasks.count(); left > 0; left--) {
+        await completedTasks.first().click();
       }
+      assert.equal(await completedTasks.count(), 0);
       await act('update-git', id).click();
       const [update] = await Promise.all([
         page.waitForRequest((req) => req.url().endsWith('/deploy')),

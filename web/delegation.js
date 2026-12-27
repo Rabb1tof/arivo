@@ -1,4 +1,4 @@
-import { clientButton, showClientSecret } from './client-access.js';
+import { clientButton, showClientSecret, expireApproval } from './client-access.js';
 import { logView } from './logs.js';
 import { reviewDependencyBranch } from './dependency-branch.js';
 import { detailChart, draw } from './charts.js';
@@ -174,6 +174,8 @@ async function directory(type) {
     api,
     ops: (definitions || result).operations,
     components: (definitions || result).components || [],
+    defaultExpires: result.default_expires || Math.floor(Date.now() / 1000) + 90 * 86400,
+    unlimitedWrites: result.unlimited_writes === true,
   });
 }
 on('members', () => directory('team'));
@@ -212,9 +214,17 @@ function ruleRow(ops, rule = {}) {
       ${select('rule_mode', 'Разрешение', Object.entries(modes), rule.mode || 'deny')}
       ${button('drop-rule', 'Убрать')}
     </div>
+    <small data-client-read hidden
+      >Для списка и плана клиентов доступно только чтение с разрешением или запрет. Старое правило с
+      подтверждением закрывает доступ до пересмотра.</small
+    >
   </div>`;
 }
 
+function localExpiry(seconds) {
+  const date = new Date(seconds * 1000);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
 function editGrant(ctx, row) {
   const { api, ops, groups, group, draft } = ctx;
   const p = row?.policy?.targets?.length ? row.policy : {};
@@ -349,7 +359,8 @@ function editGrant(ctx, row) {
           ${
             api
               ? html`
-                  ${field('expires', 'Действует до', row?.expires ? new Date((row.expires - new Date(row.expires * 1000).getTimezoneOffset() * 60) * 1000).toISOString().slice(0, 16) : '', { type: 'datetime-local' })}
+                  ${field('expires', 'Ключ действует до', row?.expires === 0 ? '' : localExpiry(row?.expires || ctx.defaultExpires), { type: 'datetime-local' })}
+                  <small data-expiry></small>
                   ${toggle('full_spec', 'Передать полную спецификацию через MCP и API', p.full_spec)}
                   <small
                     >Клиент сможет прочитать описание всех функций. Права на операции выдаются
@@ -413,6 +424,13 @@ function summarize(f) {
   f.querySelector('[data-writes]').hidden = viewer;
   f.querySelector('[data-viewer]').hidden = !viewer;
   for (const select of f.querySelectorAll('[name=rule_operation]')) {
+    const box = select.closest('[data-rule]');
+    const read = ['node.client-list', 'node.client-plan'].includes(select.value);
+    const mode = box.querySelector('[name=rule_mode]');
+    const approval = mode.querySelector('option[value=ask]');
+    if (read && mode.value === 'ask') mode.value = 'deny';
+    approval.hidden = approval.disabled = read;
+    box.querySelector('[data-client-read]').hidden = !read;
     if (select.dataset.role === role) continue;
     select.dataset.role = role || '';
     for (const [i, option] of Array.from(select.options).entries()) {
@@ -422,6 +440,16 @@ function summarize(f) {
   }
   const zonesChosen = data.getAll('zones');
   const actions = viewer ? ['read'] : data.getAll('rights');
+  if (ctx.api) {
+    const expires = f.elements.expires;
+    const required = actions.some((r) => r !== 'read') && !ctx.unlimitedWrites;
+    if (required && !expires.required && !expires.value)
+      expires.value = localExpiry(ctx.defaultExpires);
+    expires.required = required;
+    f.querySelector('[data-expiry]').textContent = required
+      ? 'Для записи нужен срок действия. По умолчанию 90 дней. Бессрочную запись разрешает только администратор на сервере панели.'
+      : 'По умолчанию 90 дней. Чтобы выдать ключ без срока, очистите дату.';
+  }
   const grants = f.querySelector('[data-package-grant]');
   if (grants) grants.hidden = viewer || !zonesChosen.includes('package-install');
   paint(
@@ -492,7 +520,9 @@ function secretResult(type, result) {
       </p>
       ${
         api
-          ? ''
+          ? html`<small
+              >${result.key?.expires ? 'Действует до ' + stamp(result.key.expires) : 'Без ограничения срока'}</small
+            >`
           : facts([
               ['Адрес панели', location.origin],
               ['Логин', result.member.name],
@@ -592,11 +622,12 @@ onForm('access-policy', async (d, f) => {
   } else secretResult(type, result);
 });
 on('grant-rotate', (id) => {
-  const { type, list, api } = context(),
+  const { type, list, api, unlimitedWrites } = context(),
     row = list[id];
   confirmAction(
     api ? 'Заменить ключ?' : 'Выдать новый код?',
-    html`<p>Прежний ${api ? 'ключ' : 'код'} для «${row.name}» перестанет действовать.</p>`,
+    html`<p>Прежний ${api ? 'ключ' : 'код'} для «${row.name}» перестанет действовать.</p>
+      ${api && row.writes && !row.expires && !unlimitedWrites ? html`<p>Новый ключ с записью будет действовать 90 дней.</p>` : ''}`,
     'Заменить',
     async () => {
       secretResult(
@@ -719,13 +750,17 @@ export async function memberPage(signal) {
               facts([
                 ['CPU', Math.round(overview.cpu) + '%'],
                 ['Память', bytes(overview.ram)],
-                ['Свободно на диске', bytes(overview.free)],
+                [
+                  'Свободно на диске',
+                  overview.host?.capacity ? bytes(overview.free) : 'Нет данных',
+                ],
               ]),
             )
           : ''
       }
       ${can('deploy') ? button('member-install', 'Развернуть образ', { kind: 'primary', symbol: 'plus' }) : ''}
       ${can('access-log') ? button('go', 'Обращения', { id: 'requests', symbol: 'events' }) : ''}
+      ${can('backup-status') ? button('go', 'Резервные копии', { id: 'backups', symbol: 'disk' }) : ''}
       ${state.serverTools && allowed('panel.infrastructure') ? button('go', 'Карта', { id: 'infrastructure' }) : ''}
       ${workflowAreas().length ? button('go', 'Автоматизация', { id: 'workflows', symbol: 'list' }) : ''}
       ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', 'Пользователи и SSH', { id: node }) : state.serverTools && allowed('node.linux-accounts', '', true) ? button('linux-open', 'Пользователи и группы Linux') : ''}
@@ -1056,13 +1091,15 @@ on('review-op', (id) => {
     'Проверить план',
     html`<div class="col">
       <b>${row.title}</b>
-      ${facts([['Запросил', row.actor], ['Сервер', title(row.node)], ['Подтвердить до', stamp(row.expires)], ...values])}
+      ${facts([['Запросил', row.actor], ['Сервер', title(row.node)], ...(row.resource && !row.summary?.['Инстанс'] ? [['Объект', row.resource]] : []), ['Подтвердить до', stamp(row.expires)], ...values])}
       <small>${impact(row)}</small>
       <div class="actions">
         ${button('decide-no', 'Отклонить', { id })}${primary('decide-yes', 'Подтвердить один раз', 'check', id)}
       </div>
     </div>`,
   );
+  if (row.operation?.startsWith('node.client-'))
+    expireApproval($('#modal [data-action=decide-yes]').closest('.col'), row.expires);
 });
 function impact(row) {
   if (row.operation === 'node.client-issue')
@@ -1102,6 +1139,10 @@ function impact(row) {
   return 'Разрешение действует один раз и только для этого запроса.';
 }
 async function decide(id, approve) {
+  const plan = lastInbox?.items.find((r) => r.operation_id === id);
+  const client = plan?.operation?.startsWith('node.client-');
+  if (client && approve && Date.now() >= plan.expires * 1000)
+    throw Error('План истёк. Обновите список.');
   const buttons = $('#modal').querySelectorAll('[data-action^=decide-]');
   buttons.forEach((b) => (b.disabled = true));
   try {
@@ -1113,6 +1154,21 @@ async function decide(id, approve) {
       return;
     }
     await inbox('pending');
+  } catch (error) {
+    if (!client || !approve) throw error;
+    if (!buttons[0]?.isConnected) return;
+    dialog(
+      'Проверьте результат',
+      html`<div class="col">
+        <p role="alert">${error.apiError ? error.message : 'Не получен ответ на подтверждение.'}</p>
+        <p>
+          Откройте список клиентов ${plan.resource} на сервере ${title(plan.node)}. Если доступ
+          появился, а ключ не получен, отзовите его перед новой выдачей.
+        </p>
+        ${button('inbox', 'К уведомлениям')}
+      </div>`,
+    );
+    refreshBell();
   } finally {
     buttons.forEach((b) => (b.disabled = false));
   }

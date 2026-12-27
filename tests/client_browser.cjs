@@ -103,6 +103,9 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     ],
   };
   const changes = [];
+  let stale = false,
+    drop = false;
+  const dropped = [];
   let unavailable = true;
   let approved = false;
   const route =
@@ -132,7 +135,11 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
                 created: Math.floor(Date.now() / 1000),
                 expires: Math.floor(Date.now() / 1000) + 900,
                 state: 'pending',
-                summary: { Получатель: 'Support tablet' },
+                summary: {
+                  Получатель: 'Support tablet',
+                  Адрес: 'office.example.test:18388',
+                  Подключение: 'Только на сервере',
+                },
               },
             ],
       });
@@ -177,6 +184,7 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     if (op === 'client-plan')
       return send({
         ...info,
+        ...(stale ? { endpoint: 'changed.example.test:18388' } : {}),
         action,
         operation,
         recipient,
@@ -192,6 +200,12 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       });
     assert.equal(op, operation);
     assert(d.request_id && d.confirm && d.plan === target('f'));
+    if (drop) {
+      dropped.push(d.request_id);
+      // Truncated reply after sending a request. The client cannot know
+      // whether the provider accepted it.
+      return r.fulfill({ status: 200, contentType: 'application/json', body: '{"applied":' });
+    }
     changes.push(action);
     if (issuing)
       return send({
@@ -313,6 +327,8 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await act('inbox').click();
     await act('review-op').click();
     await by('dialog').getByText('Support tablet', { exact: true }).waitFor();
+    await by('dialog').getByText('outline:prod', { exact: true }).waitFor();
+    await by('dialog').getByText('office.example.test:18388', { exact: true }).waitFor();
     await issue(true);
     await act('inbox').click();
     await by('#inbox').waitFor();
@@ -327,6 +343,30 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       'expire-invite',
       'disconnect',
     ]);
+    await page.setViewportSize(wide);
+    await open('outline');
+    await act('client-command', 'issue-key').click();
+    await by('dialog [name=name]').fill('changed');
+    stale = true;
+    await submit('client-editor');
+    await by('dialog [role=alert]')
+      .getByText(/Обновите список/)
+      .waitFor();
+    assert.equal(await by('[data-form=client-apply]').count(), 0);
+    stale = false;
+    await by('dialog [data-action=client-open]').click();
+    await act('client-command', 'issue-key').click();
+    await by('dialog [name=name]').fill('lost');
+    await submit('client-editor');
+    drop = true;
+    await submit('client-apply');
+    await by('dialog')
+      .getByText(/отзовите его перед новой выдачей/)
+      .waitFor();
+    assert.equal(await by('[data-form=client-apply]').count(), 0);
+    assert.equal(dropped.length, 1);
+    await close();
+    drop = false;
   } finally {
     await page.unroute(route);
     await page.setViewportSize(wide);

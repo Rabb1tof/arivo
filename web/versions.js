@@ -1,5 +1,16 @@
-import { $, html, button, dialog, close, on, toast, confirmAction, help } from './components.js';
-import { state, call, mutate } from './client.js';
+import {
+  $,
+  html,
+  button,
+  dialog,
+  close,
+  on,
+  toast,
+  confirmAction,
+  help,
+  facts,
+} from './components.js';
+import { state, call, mutate, go } from './client.js';
 import { submitDeployment, submitTask } from './deployments.js';
 import { reviewTemplate } from './template-update.js';
 
@@ -41,6 +52,36 @@ function versionDetails(result) {
   )}`;
 }
 
+function settings(review, app, node) {
+  dialog(
+    'Проверьте настройки запуска',
+    html`<div class="col" id="version-review">
+      <b class="break">${app.id}</b>
+      <p>
+        Изменилась конфигурация проекта. Быстрое обновление остановлено. Прежние настройки
+        сохранены.
+      </p>
+      ${facts(Object.entries(review.deployment_review || {}))}
+      <small
+        >Проверьте изменения в редакторе и подтвердите запуск. При смене тома прежние данные
+        останутся в старом томе.</small
+      >
+      <div class="actions end">
+        ${button('close', 'Закрыть')}
+        ${button('review-settings', 'Сравнить настройки', { kind: 'primary', symbol: 'settings' })}
+      </div>
+    </div>`,
+  );
+  reviews.set($('#version-review [data-action=review-settings]'), { node, id: app.id });
+}
+on('review-settings', (_, button) => {
+  const review = reviews.get(button);
+  if (!review || review.node !== state.node)
+    throw Error('Сервер изменился. Откройте настройки заново.');
+  close();
+  go('edit-project', review.id);
+});
+
 async function check(id, external, project = false) {
   const node = state.node;
   const title = project ? 'Обновления проекта Compose' : 'Проверка обновлений';
@@ -58,6 +99,7 @@ async function check(id, external, project = false) {
       ? await mutate('service-control', { id, action: 'check', project })
       : await mutate('project-version', { id });
     if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
+    if (!external && result.kind === 'settings') return settings(result, app, node);
     const label =
       result.kind === 'git'
         ? 'Обновить до ' + short(result.latest)
@@ -88,6 +130,31 @@ async function check(id, external, project = false) {
       );
   }
 }
+on('update-git', async (id, el) => {
+  const node = state.node;
+  const p = (await call('projects')).find((v) => v.id === id);
+  if (!el.isConnected || node !== state.node || !p?.repo) return;
+  const version = await mutate('project-version', { id }, node);
+  if (!el.isConnected || node !== state.node || $('#modal').open) return;
+  if (version.kind === 'settings') return settings(version, p, node);
+  if (version.kind !== 'git' || !version.check || !version.latest)
+    throw Error('Не удалось подтвердить коммит. Сверьте настройки запуска.');
+  confirmAction(
+    'Обновить ' + id + '?',
+    'Arivo возьмёт коммит ' +
+      short(version.latest) +
+      ' из ветки ' +
+      version.branch +
+      ' и запустит его с сохранёнными переменными и адресами. Остальные инстансы не изменятся.',
+    'Обновить из Git',
+    async () => {
+      if (node !== state.node) throw Error('Сервер изменился. Откройте инстанс заново.');
+      close();
+      await submitDeployment({ update_id: id, check: version.check }, p, node);
+    },
+    'primary',
+  );
+});
 on('check-project', (id) => check(id, false));
 on('check-container', (id) => check(id, true));
 on('check-stack', (id) => check(id, true, true));

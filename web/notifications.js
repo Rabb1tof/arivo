@@ -198,6 +198,7 @@ export async function deliveries(signal) {
   const items = await panel('deliveries', {}, signal);
   const labels = {
     waiting: 'В очереди',
+    deferred: 'Ждёт места в очереди или предыдущей доставки',
     sent: 'Отправлено',
     failed: 'Ошибка',
     cancelled: 'Отменено',

@@ -28,6 +28,8 @@ def main():
         identifier=str(uuid.uuid4())
         proposal=rpc("node_deploy",node="local",config=cfg,request_id=identifier)
         assert proposal["state"]=="pending" and current() is None
+        assert "sleep" in proposal["summary"]["Настройки · Запуск"]
+        assert "Настройки · Адреса" in proposal["summary"]
         inbox=panel.send("panel/inbox",{"action":"read-all"})
         assert "not-part-of-the-inbox" not in json.dumps(inbox)
         assert any(row.get("operation_id")==identifier and row["can_decide"] for row in inbox["items"])
@@ -41,6 +43,20 @@ def main():
         panel.send("panel/decision",choice,400)
         assert rpc("node_deploy",node="local",config=cfg,request_id=identifier)["state"]=="done"
         assert current()["runtime"]["release"]==app["runtime"]["release"]
+        # A broader key still needs the owner's approval for new launch settings.
+        direct = panel.send("panel/api-keys",dict(action="create",name="release-test-direct",
+            policy=policy(targets=[dict(node="local",project=project,instance="test")],
+                          zones=["applications"],rights=["read","install","change"],mode="allow")))
+        try:
+            edit = dict(config=cfg | dict(start="exec /bin/busybox sleep 3600 && echo hidden-value"),
+                        edit=True, request_id=str(uuid.uuid4()))
+            edited = machine(panel, direct["token"],"control/nodes/local/deploy",edit,202)
+            assert edited["state"] == "pending" and "hidden-value" not in json.dumps(edited)
+            assert "echo" in edited["summary"]["Настройки · Запуск"]
+            panel.send("panel/decision",dict(id=edit["request_id"],approve=False))
+            assert current()["runtime"]["release"]==app["runtime"]["release"]
+        finally:
+            panel.send("panel/api-keys",{"action":"revoke","id":direct["key"]["id"]})
         second=str(uuid.uuid4())
         change=dict(id=app["id"],action="restart",request_id=second)
         machine(panel,token,"control/nodes/local/lifecycle",change,202)

@@ -63,8 +63,8 @@ export async function cleanup(signal) {
   const view = html`<section class="card pad col spaceHead">
       <div class="spread wrap">
         <div>
-          <div class="small">Свободно на диске</div>
-          <div class="largeAmount">${bytes(host.free, 2)}</div>
+          <div class="small">Свободно на корневом разделе сервера (/)</div>
+          <div class="largeAmount">${host.host.capacity ? bytes(host.free, 2) : 'Нет данных'}</div>
         </div>
         <div class="actions">
           ${button('inspect', 'К диску', { id: 'disk', symbol: 'disk' })}${primary('preview-clean', 'Предпросмотр очистки', 'list')}
@@ -74,10 +74,33 @@ export async function cleanup(signal) {
         <i style="width:${Math.min(100, (host.disk * 100) / (host.host.capacity || 1))}%"></i>
       </div>
       <div class="spread wrap diskLegend">
-        <span>Занято ${bytes(host.disk)} из ${bytes(host.host.capacity)}</span
+        <span
+          >${host.host.capacity ? 'Занято ' + bytes(host.disk) + ' из ' + bytes(host.host.capacity) : 'Проверьте связь с исполнителем. Правила диска и обслуживание будут ждать замера.'}</span
         ><span id="available-clean"></span>
         ${hasWorkflows() ? planButton() : ''}
       </div>
+      ${
+        host.filesystems
+          ? html`<details>
+              <summary>Данные Arivo и Docker</summary>
+              ${[
+                ['data', 'Данные Arivo'],
+                ['docker', 'Данные Docker'],
+              ].map(([key, title]) => {
+                const fs = host.filesystems[key];
+                return html`<div class="grant-row">
+                  <b>${title}</b
+                  ><span
+                    >${fs ? fs.path + ' · свободно ' + bytes(fs.free) + ' из ' + bytes(fs.capacity) : 'Нет данных'}</span
+                  >
+                </div>`;
+              })}
+              <small
+                >Каталоги могут находиться на одном разделе. Свободное место не суммируется.</small
+              >
+            </details>`
+          : ''
+      }
     </section>
     ${disks}
     <div class="careGrid">
@@ -118,6 +141,10 @@ export async function cleanup(signal) {
 }
 on('cleanup-config', () => {
   const p = policy;
+  const enabled = state.nodes.find((n) => n.id === state.node)?.snapshot?.privileges?.enabled;
+  const missing = ['cleanup', 'auto-cleanup'].filter(
+    (key) => Array.isArray(enabled) && !enabled.includes(key),
+  );
   dialog(
     'Настройки очистки',
     form(
@@ -143,16 +170,33 @@ on('cleanup-config', () => {
               </div>`,
           )}
         </div>
-        <small class="gold" id="schedule-warning" ${p.mode === 'auto' ? '' : 'hidden'}
-          >В выбранных категориях старые данные будут удаляться автоматически.</small
+        <small
+          class="gold"
+          role="status"
+          id="schedule-warning"
+          ${p.mode === 'auto' ? '' : 'hidden'}
         >
+          ${
+            missing.length
+              ? html`Для удаления по расписанию администратор сервера должен разрешить действие
+                  командой
+                  <code class="break">sudo arivo settings --enable ${missing.join(',')}</code>.
+                  Затем обновите страницу. Пока доступен режим «Только отчёт».`
+              : 'Для удаления по расписанию нужно отдельное разрешение на сервере. Перед удалением будут повторно проверены правила и состав файлов. Если измените режим во время проверки, старое действие отменится.'
+          }
+        </small>
       `,
     ),
   );
+  const save = $('[data-form=clean] [type=submit]');
+  save.dataset.blocked = missing.length ? 'yes' : 'no';
+  save.disabled = missing.length > 0 && p.mode === 'auto';
 });
-onChange('clean-mode', (value) => {
+onChange('clean-mode', (value, input) => {
   $('#schedule-fields').hidden = value === 'off';
   $('#schedule-warning').hidden = value !== 'auto';
+  const save = input.form.querySelector('[type=submit]');
+  save.disabled = save.dataset.blocked === 'yes' && value === 'auto';
 });
 onForm('clean', async (data) => {
   const [hour, minute] = data.at.split(':').map(Number);
@@ -181,7 +225,7 @@ on('preview-clean', async (_, buttonEl) => {
   ) {
     throw Error('Состав или правила изменились. Обновите страницу и проверьте список ещё раз.');
   }
-  report = { ...preview, items, node };
+  report = { ...preview, items, node, selection: 0 };
   $('#available-clean').textContent = 'Можно освободить до ' + bytes(report.bytes);
   const selectItems = report.selectable && policy.mode !== 'report' && items.length > 0;
   dialog(
@@ -217,6 +261,7 @@ on('preview-clean', async (_, buttonEl) => {
 });
 const boxes = () => Array.from(document.querySelectorAll('#modal [data-change=clean-one]'));
 function recalculate() {
+  report.selection++;
   const list = boxes();
   const checked = list.filter((el) => el.checked);
   const size = report.items.reduce((sum, row, i) => sum + (list[i]?.checked ? row.bytes : 0), 0);
@@ -234,6 +279,7 @@ onChange('clean-all', (_, el) => {
 onChange('clean-one', recalculate);
 on('remove-files', async (_, b) => {
   const snapshot = report;
+  const selection = snapshot.selection;
   if (state.node !== snapshot.node) throw Error('Сервер изменился. Откройте предпросмотр заново.');
   const ids = boxes()
     .filter((el) => el.checked)
@@ -242,21 +288,28 @@ on('remove-files', async (_, b) => {
   const subset = snapshot.selectable && ids.length !== snapshot.items.length;
   const pick = subset ? { only: ids } : {};
   const chosen = subset ? await call('cleanup-preview', pick, undefined, snapshot.node) : snapshot;
-  if (!b.isConnected || state.node !== snapshot.node || snapshot !== report) return;
+  if (state.node !== snapshot.node) throw Error('Сервер изменился. Откройте предпросмотр заново.');
+  if (!b.isConnected || !$('#modal').open || snapshot !== report) return;
+  if (selection !== snapshot.selection)
+    throw Error('Выбор изменился. Проверьте отмеченные объекты и нажмите «Очистить» ещё раз.');
   if (
     subset &&
     (chosen.snapshot !== snapshot.confirmed ||
       chosen.count !== ids.length ||
+      chosen.items.length !== ids.length ||
       chosen.items.some((i, index) => i.id !== ids[index]))
   ) {
     throw Error('Состав или правила изменились. Откройте предпросмотр заново.');
   }
-  const description = html`Будет удалено объектов · ${chosen.count}. Можно освободить до
-  ${bytes(chosen.bytes)}. Перед удалением состав будет проверен ещё раз. Отменить удаление нельзя.
-  ${chosen.items.length <= 6 ? html`<span class="clean-confirm break">${chosen.items.map((i) => i.name).join(' · ')}</span>` : ''}`;
+  const node = state.nodes.find((n) => n.id === snapshot.node);
+  const description = html`Сервер · ${node?.name || node?.snapshot?.host?.name || snapshot.node}.
+  Будет удалено объектов · ${chosen.count}. Можно освободить до ${bytes(chosen.bytes)}. Перед
+  удалением состав будет проверен ещё раз. Отменить удаление нельзя.`;
   confirmAction('Подтвердите очистку', description, 'Удалить', async () => {
     if (state.node !== snapshot.node)
       throw Error('Сервер изменился. Откройте предпросмотр заново.');
+    if (snapshot !== report || snapshot.selection !== selection)
+      throw Error('Выбор изменился. Откройте предпросмотр и сверьте список объектов.');
     const result = await mutate(
       'cleanup-run',
       { confirmed: chosen.confirmed, ...pick },
@@ -265,4 +318,14 @@ on('remove-files', async (_, b) => {
     toast('Удалено объектов · ' + result.count);
     refresh();
   });
+  const files = document.createElement('details');
+  files.open = chosen.items.length <= 6;
+  paint(
+    files,
+    html`<summary>Что будет удалено · ${chosen.items.length}</summary>
+      <ul class="break clean-confirm">
+        ${chosen.items.map((row) => html`<li>${row.name} · ${bytes(row.bytes)}</li>`)}
+      </ul>`,
+  );
+  $('#modal [data-action=confirm]').closest('.actions').before(files);
 });

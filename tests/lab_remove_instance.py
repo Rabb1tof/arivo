@@ -272,6 +272,8 @@ def main():
     panel = Panel("http://127.0.0.1:8731")
     panel.token = json.loads(fixture.read_text())["token"]
     before = set(projects(panel))
+    pending = json.loads(root("arivo", "removals"))
+    assert pending == panel.send("panel/removal-pending") and pending["items"] == []
     domains = panel.node("domains")
     prefix = "remove" + uuid.uuid4().hex[:12]
     assert not any(app.startswith(prefix) for app in before)
@@ -288,6 +290,7 @@ def main():
         removed += compose_cases(panel, prefix + "-stack", stack, native)
         restart_panel(panel, fixture)
         assert set(projects(panel)) == before
+        assert json.loads(root("arivo", "removals")) == panel.send("panel/removal-pending") == pending
         assert panel.node("domains") == domains
         for app in removed:
             check_receipt(app)

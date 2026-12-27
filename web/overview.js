@@ -69,7 +69,8 @@ function hero(s) {
     <h2>${h.name}</h2>
     <div class="details">
       <span>${h.os}</span><i></i><span>${h.cores} vCPU</span><i></i
-      ><span>${bytes(h.total, 1)} RAM</span><i></i><span>${bytes(h.capacity, 1)}</span>
+      ><span>${bytes(h.total, 1)} RAM</span><i></i
+      ><span>${h.capacity ? bytes(h.capacity, 1) : 'Нет данных о диске'}</span>
     </div>
   </section>`;
 }
@@ -79,7 +80,7 @@ function hostDetails(s) {
       ['Средняя нагрузка за 1 / 5 / 15 мин', s.load.map((v) => number(v, 2)).join(' / ')],
       ['Ожидание CPU на гипервизоре', s.steal == null ? '—' : number(s.steal, 2) + '%'],
       ['Swap', bytes(s.swap) + ' из ' + bytes(s.swap_total)],
-      ['Свободно на диске', bytes(s.free)],
+      ['Свободно на разделе /', s.host.capacity ? bytes(s.free) : 'Нет данных'],
     ])}
     ${facts([
       ['Чтение / запись', s.rd == null ? '—' : bytes(s.rd) + '/с · ' + bytes(s.wr) + '/с'],

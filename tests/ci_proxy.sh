@@ -73,7 +73,7 @@ check_free() {
 }
 install_panel() {
     check_free
-    "${admin[@]}" setsid --wait sh "$channel/install.sh" panel --native --proxy "$mode" "$@" > "$scratch/setup"
+    "${admin[@]}" setsid --wait sh "$channel/install.sh" panel --native --profile all --proxy "$mode" "$@" > "$scratch/setup"
     installed=yes
     cmp "$binary" /usr/local/bin/arivo
     curl --noproxy '*' -fsS --max-time 10 http://127.0.0.1:8731/healthz >/dev/null
@@ -160,7 +160,7 @@ subprocess.run([*admin, "sh", channel / "uninstall.sh", "--keep-apps", "--yes"],
 root("test", "!", "-e", cli)
 root("test", "-f", marker)
 renew(helper)
-install = [*admin, "sh", channel / "install.sh", "panel", "--native", "--local"]
+install = [*admin, "sh", channel / "install.sh", "panel", "--native", "--local", "--profile", "all"]
 checksum = root("cat", receipt)
 assert root("sha256sum", helper).split()[0] == checksum
 try:

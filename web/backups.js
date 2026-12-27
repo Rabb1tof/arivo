@@ -23,11 +23,55 @@ import {
 import { state, call, mutate, go, refresh, signedIn } from './client.js';
 import { review } from './packages.js';
 import { nodeName } from './targets.js';
+import { allowed } from './member-access.js';
 
 const label = { local: 'На этом сервере', s3: 'S3', sftp: 'Другой сервер по SFTP' };
 const copyDate = (time) => (time ? stamp(time) : 'Ещё нет');
 const name = (id) => id.replace(':', ' / ');
 const order = (a, b) => b.created - a.created;
+
+// Keep the node and the actual source view, even when the opening button
+// lives inside a template dialog which the backup form will replace.
+const origins = new WeakMap();
+function originOf(action) {
+  const { node, owner, member, route, id } = state;
+  const hash = location.hash;
+  const view = $('#view').firstElementChild;
+  const modal = $('#modal');
+  const previous = modal.open ? modal.firstElementChild : null;
+  const label = nodeName(state.nodes.find((entry) => entry.id === node) || { id: node });
+  const current = (el) =>
+    signedIn() &&
+    view?.isConnected &&
+    el?.isConnected &&
+    state.owner === owner &&
+    state.member === member &&
+    state.node === node &&
+    state.route === route &&
+    state.id === id &&
+    location.hash === hash;
+  return {
+    node,
+    current,
+    title: (text) =>
+      html`<span class="break"
+        >${text} · ${label === node ? node : label + ' (' + node + ')'}</span
+      >`,
+    ready: () => current(action) && (modal.open ? previous === modal.firstElementChild : !previous),
+  };
+}
+function openBackup(origin, title, content) {
+  dialog(origin.title(title), content);
+  origins.set($('#modal [data-form]'), origin);
+}
+function submitted(form) {
+  const origin = origins.get(form);
+  if (!origin?.current(form) || !$('#modal').open) {
+    if (form.isConnected) close();
+    throw Error('Страница или сервер изменились. Откройте форму заново.');
+  }
+  return origin;
+}
 
 function setup(info) {
   if (!info.executor)
@@ -72,7 +116,8 @@ function setup(info) {
     label[s.kind],
     html`<div class="col">
       <span class="break">${s.location}</span>
-      <small>Зашифровано · оставляем последние ${s.keep} копий каждого инстанса</small>
+      <small>Зашифровано · лимит копий на инстанс — ${s.keep}.</small>
+      ${modern(info) ? html`<small>Последнюю проверенную копию сохраняем даже сверх лимита.</small>` : ''}
       <div class="actions">
         ${button('backup-read', 'Обновить список', { symbol: 'rotate' })}
         ${button('backup-setup', 'Настроить', { symbol: 'settings' })}
@@ -81,7 +126,7 @@ function setup(info) {
   );
 }
 
-function trialCards(info) {
+function trialCards(info, readOnly) {
   if (!info.trials?.length) return '';
   return card(
     'Тестовые инстансы',
@@ -92,54 +137,130 @@ function trialCards(info) {
             <div class="col">
               <b>${name(t.id)} · ${stamp(t.created)}</b><code class="break">${t.key}</code>
               <small
-                >Внутренняя сеть Docker. После проверки удалите тестовый инстанс, чтобы освободить
-                место.</small
+                >${
+                  t.cleanup_pending
+                    ? 'Очистка не завершена. Проверьте Docker и повторите очистку. До этого удалить панель нельзя.'
+                    : 'Внутренняя сеть Docker. После проверки удалите тестовый инстанс, чтобы освободить место.'
+                }</small
               >
             </div>
-            ${button('backup-discard', 'Удалить тестовый инстанс', { id: t.key, kind: 'danger' })}
+            ${readOnly ? '' : button('backup-discard', t.cleanup_pending ? 'Повторить очистку' : 'Удалить тестовый инстанс', { id: t.key, kind: 'danger' })}
           </div>`,
       )}
     </div>`,
   );
 }
 
+const pageSize = 6;
+const restricted = () => !!state.member && state.access?.role !== 'owner';
+const modern = (info) => Array.isArray(info.instances) && !info.incomplete;
+
+async function backupIndex(node, requested, offset, signal) {
+  const request = requested ? { id: requested, offset, limit: pageSize } : { limit: pageSize };
+  const info = await call('backup-status', request, signal, node);
+  if (!Array.isArray(info.instances)) return info;
+  let previous = 0;
+  let next = info.next_instances_offset;
+  while (next != null) {
+    if (!Number.isSafeInteger(next) || next <= previous || next > 100000)
+      throw Error('Список проектов изменился. Обновите страницу резервных копий.');
+    const page = await call(
+      'backup-status',
+      { ...request, instances_offset: next, limit: 1 },
+      signal,
+      node,
+    );
+    info.instances.push(...page.instances);
+    previous = next;
+    next = page.next_instances_offset;
+  }
+  return info;
+}
+
 export async function backups(signal) {
+  const node = state.node;
+  const readOnly = restricted();
+  const requested = state.id;
+  const page = Number(state.tab);
+  const start = Number.isSafeInteger(page) && page > 0 ? page : 0;
+  const listProjects = !readOnly || allowed('node.projects');
   const [info, apps] = await Promise.all([
-    call('backup-status', {}, signal),
-    call('projects', {}, signal),
+    backupIndex(node, requested, start, signal),
+    listProjects ? call('projects', {}, signal, node) : [],
   ]);
-  const compose = apps.filter((p) => p.method === 'compose');
-  const ids = [...new Set([...compose.map((p) => p.id), ...info.items.map((r) => r.id)])];
-  const id = ids.includes(state.id) ? state.id : ids[0];
+  const compose = apps.filter(
+    (p) => p.method === 'compose' && (!readOnly || allowed('node.backup-status', p.id)),
+  );
+  const ids = [
+    ...new Set([...compose.map((p) => p.id), ...(info.instances || info.items).map((r) => r.id)]),
+  ];
+  const id = ids.includes(requested) ? requested : ids[0];
   const current = compose.find((p) => p.id === id);
   const isolated = ['outline', 'headscale', 'adguard-home'].includes(current?.template);
-  const rows = info.items.filter((r) => r.id === id).sort(order);
-  const checked = Math.max(0, ...rows.map((r) => r.checked));
+  const summary = info.instances?.find((r) => r.id === id);
+  const configured = !!info.settings || info.configured;
+  const offset = id === requested ? start : 0;
+  // The initial page without an id is node-wide. Fetch the selected
+  // instance explicitly, even when its newest copy is much older.
+  const selected =
+    id && requested !== id && summary?.count
+      ? await call('backup-status', { id, offset, limit: pageSize }, signal, node)
+      : info;
+  const paged = Array.isArray(selected.instances);
+  const all = selected.items.filter((r) => r.id === id).sort(order);
+  const rows = paged ? all : all.slice(offset, offset + pageSize);
+  const total = paged ? (requested === id || selected !== info ? selected.total : 0) : all.length;
+  const next = paged
+    ? selected.next_offset
+    : offset + rows.length < total
+      ? offset + rows.length
+      : null;
+  const checked = summary?.checked || Math.max(0, ...all.map((r) => r.checked));
   const controls =
-    current && info.settings && info.installed
+    current && !readOnly && info.settings && info.installed
       ? html`<div class="actions">
           ${primary('backup-start', 'Создать копию', 'plus', id)}${button('backup-schedule', 'По расписанию', { id })}
         </div>`
       : '';
   const row = (r) =>
-    html`<div class="spread wrap" data-ephemeral="${isolated ? 'yes' : 'no'}">
+    html`<div
+      class="spread wrap"
+      data-ephemeral="${isolated ? 'yes' : 'no'}"
+      data-instance="${id}"
+      data-offset="${offset}"
+    >
       <div class="col">
         <b>${stamp(r.created)} · ${bytes(r.bytes)}</b>
         <small
           >Тома · ${r.volumes.length} · Дампы · ${r.exports.length} ·
           ${r.checked ? 'Проверено ' + stamp(r.checked) : 'Восстановление не проверено'}</small
         >
+        ${r.protected ? html`<small>Сохранена сверх лимита до проверки более новой копии.</small>` : ''}
       </div>
-      ${button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, title: 'Восстановить для проверки от ' + stamp(r.created) })}
+      ${readOnly ? '' : button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, title: 'Восстановить для проверки от ' + stamp(r.created) })}
     </div>`;
+  const older = next != null && next > offset && next < total;
+  const navigation =
+    offset || older
+      ? html`<div class="actions" data-backup-id="${id}">
+          ${offset ? button('backup-page', 'Более новые', { id: String(Math.max(0, offset - pageSize)) }) : ''}
+          ${older ? button('backup-page', 'Предыдущие копии', { id: String(next) }) : ''}
+        </div>`
+      : '';
   return {
     view: html`<div class="col">
-      <div class="split setup">
-        ${!info.settings ? setup(info) : ''}
+      ${readOnly ? html`<small>Доступен просмотр резервных копий. Для проверки восстановления обратитесь к владельцу сервера.</small>` : ''}
+      ${info.installed && !modern(info) ? html`<p class="gold">Обновите агент Arivo на сервере. Старая версия может показывать неполный список и удалять последнюю проверенную копию при достижении лимита.</p>` : ''}
+      <div class="${readOnly ? 'col' : 'split setup'}">
+        ${!info.settings && !readOnly ? setup(info) : ''}
         ${card(
           'Приложение',
           !ids.length
-            ? empty('Доступно для приложений из шаблона и Compose. Разверните инстанс в «Проекты».')
+            ? empty(
+                readOnly
+                  ? 'Нет доступных копий для просмотра.'
+                  : 'Доступно для приложений из шаблона и Compose. Разверните инстанс в «Проекты».',
+              )
             : html`<div class="col">
                 ${select(
                   'instance',
@@ -149,33 +270,41 @@ export async function backups(signal) {
                   'backup-select',
                 )}
                 ${facts([
-                  ['Последняя копия', copyDate(rows[0]?.created)],
+                  ['Последняя копия', copyDate(summary?.latest || all[0]?.created)],
                   ['Успешное восстановление', copyDate(checked)],
                 ])}
+                ${summary?.protected ? html`<small>Последняя проверенная копия занимает дополнительное место сверх лимита. Arivo сохранит её до успешной проверки более новой.</small>` : ''}
                 ${controls}
-                ${!current ? html`<small>Остались только копии. Для тестового запуска нужны исходные образы Docker на этом сервере.</small>` : ''}
+                ${!current && !readOnly ? html`<small>Остались только копии. Для тестового запуска нужны исходные образы Docker на этом сервере.</small>` : ''}
               </div>`,
         )}
-        ${info.settings ? setup(info) : ''}
+        ${info.settings && !readOnly ? setup(info) : ''}
       </div>
-      ${trialCards(info)}
+      ${trialCards(info, readOnly)}
       ${
-        info.settings && id
+        configured && id
           ? card(
               'Копии · ' + name(id),
               rows.length
                 ? html`<div class="col">
-                    ${rows.slice(0, 6).map(row)}
-                    ${
-                      rows.length > 6
-                        ? html`<details>
-                            <summary>Предыдущие копии · ${rows.length - 6}</summary>
-                            <div class="col">${rows.slice(6).map(row)}</div>
-                          </details>`
-                        : ''
-                    }
+                    <small role="status" id="backup-page" tabindex="-1"
+                      >${rows.length === 1 ? 'Копия ' + (offset + 1) : 'Копии ' + (offset + 1) + '–' + (offset + rows.length)}
+                      из ${total}</small
+                    >
+                    ${rows.map(row)} ${navigation}
                   </div>`
-                : empty('Копий пока нет. Создайте первую вручную или настройте расписание.'),
+                : offset
+                  ? html`<div class="col">
+                      Список копий изменился.
+                      ${button('backup-select-page', 'К последним копиям', { id })}
+                    </div>`
+                  : empty(
+                      !modern(info)
+                        ? 'Копий нет в ответе агента. Обновите агент и проверьте снова.'
+                        : readOnly
+                          ? 'Для этого инстанса копий пока нет.'
+                          : 'Копий пока нет. Создайте первую вручную или настройте расписание.',
+                    ),
             )
           : ''
       }
@@ -196,9 +325,19 @@ export async function backups(signal) {
         </p>
       </details>
     </div>`,
+    mount() {
+      if (!state.tab || id !== requested) return;
+      const current = $('#backup-page');
+      current?.focus({ preventScroll: true });
+      current?.scrollIntoView({ block: 'center' });
+    },
   };
 }
 on('backup-select-page', (id) => go('backups', id));
+on('backup-page', (offset, action) => {
+  const id = action.closest('[data-backup-id]').dataset.backupId;
+  go('backups', id, offset);
+});
 onChange('backup-select', (id) => go('backups', id));
 on('backup-rescan', refresh);
 export function installRestic(node, valid, back) {
@@ -239,18 +378,20 @@ export function installRestic(node, valid, back) {
   );
 }
 on('backup-install', (_, b) => {
-  const node = state.node;
+  const origin = originOf(b);
   return installRestic(
-    node,
-    () => b.isConnected && state.node === node,
+    origin.node,
+    () => origin.current(b),
     () => {
       close();
       refresh();
     },
   );
 });
-on('backup-read', async () => {
-  await mutate('backup-refresh');
+on('backup-read', async (_, action) => {
+  const origin = originOf(action);
+  await mutate('backup-refresh', {}, origin.node);
+  if (!origin.current(action)) return;
   toast('Список обновлён');
   refresh();
 });
@@ -264,13 +405,16 @@ function updateDestination(value) {
     for (const input of section.querySelectorAll('input')) input.disabled = hidden;
   }
 }
-on('backup-setup', async () => {
-  const info = await call('backup-status');
+on('backup-setup', async (_, action) => {
+  const origin = originOf(action);
+  const info = await call('backup-status', { limit: 1 }, undefined, origin.node);
+  if (!origin.ready()) return;
   const current = info.settings || {};
   const type = current.kind || 'local';
   const required = { required: true };
   const pass = { required: true, type: 'password', maxLength: 256, autocomplete: 'new-password' };
-  dialog(
+  openBackup(
+    origin,
     'Хранилище приложений',
     form(
       'backup-storage',
@@ -305,8 +449,8 @@ on('backup-setup', async () => {
           ${field('keep', 'Копий на инстанс', current.keep || 7, { ...required, type: 'number', min: 1, max: 90 })}
         </div>
         <small
-          >У каждого сервера должна быть своя папка. После создания новой копии Arivo удалит лишние
-          старые копии этого инстанса.</small
+          >У каждого сервера должна быть своя папка.
+          ${modern(info) ? 'Последняя проверенная копия хранится сверх лимита до успешной проверки более новой. Оставьте для неё место.' : 'Старая версия агента удаляет копии сверх лимита сразу после записи.'}</small
         >
         ${toggle('initialize', 'Создать новое пустое хранилище', !current.kind)}
         <small
@@ -324,6 +468,7 @@ on('backup-setup', async () => {
 });
 onChange('backup-destination', updateDestination);
 onForm('backup-storage', async (d, f) => {
+  const origin = submitted(f);
   if (d.password.length < 16 || d.password.trim() !== d.password)
     throw Error('Нужно не менее 16 символов без пробелов по краям.');
   if (d.password !== d.repeat) throw Error('Пароли не совпадают.');
@@ -344,16 +489,20 @@ onForm('backup-storage', async (d, f) => {
     });
   if (d.kind === 'sftp')
     Object.assign(settings, { endpoint: d.sftp_host.trim(), login: d.login.trim() });
-  await mutate('backup-save', { settings, stored: true, initialize: !!d.initialize });
-  if (f.isConnected) {
-    close();
-    refresh();
-  }
+  await mutate('backup-save', { settings, stored: true, initialize: !!d.initialize }, origin.node);
+  if (!origin.current(f)) return;
+  close();
+  refresh();
   toast('Хранилище подключено');
 });
 
-on('backup-start', async (id) => {
-  const [info, apps] = await Promise.all([call('backup-status'), call('projects')]);
+on('backup-start', async (id, action) => {
+  const origin = originOf(action);
+  const [info, apps] = await Promise.all([
+    call('backup-status', { id, limit: 1 }, undefined, origin.node),
+    call('projects', {}, undefined, origin.node),
+  ]);
+  if (!origin.ready()) return;
   const app = apps.find((p) => p.id === id);
   if (!app) throw Error('Инстанс не найден. Обновите список.');
   if (!info.settings || !info.installed) {
@@ -361,7 +510,8 @@ on('backup-start', async (id) => {
     toast('Сначала подключите хранилище для этого сервера.');
     return;
   }
-  dialog(
+  openBackup(
+    origin,
     'Копия · ' + name(id),
     form(
       'backup-create',
@@ -381,36 +531,43 @@ on('backup-start', async (id) => {
   );
 });
 onForm('backup-create', async (d, f, id) => {
+  const origin = submitted(f);
   const progress = f.querySelector('[role=status]');
   progress.textContent = 'Создаём копию. Дождитесь завершения…';
-  const node = state.node;
   let saved;
   try {
-    saved = await mutate('backup-create', { id, release: d.release, confirm: true }, node);
+    saved = await mutate('backup-create', { id, release: d.release, confirm: true }, origin.node);
+    if (!origin.current(f)) return;
     if (d.verify) {
       progress.textContent = 'Копия сохранена. Проверяем восстановление…';
-      await mutate('backup-verify', { id, snapshot: saved.snapshot, confirm: true }, node);
+      await mutate('backup-verify', { id, snapshot: saved.snapshot, confirm: true }, origin.node);
     }
   } catch (e) {
     progress.textContent = '';
     if (saved) throw Error('Копия сохранена, но восстановление не подтверждено. ' + e.message);
     throw e;
   }
-  if (f.isConnected) {
-    close();
-    go('backups', id);
-  }
+  if (!origin.current(f)) return;
+  close();
+  go('backups', id);
   toast(d.verify ? 'Копия создана и проверена' : 'Копия создана');
 });
 
 on('backup-restore', async (snapshot, action) => {
-  const node = state.node;
-  const isolated = action.closest('[data-ephemeral]')?.dataset.ephemeral === 'yes';
-  const info = await call('backup-status');
-  if (state.node !== node || !action.isConnected) return;
-  const r = info.items.find((row) => row.snapshot === snapshot);
-  if (!r) throw Error('Копия уже удалена. Обновите список.');
-  dialog(
+  const origin = originOf(action);
+  const row = action.closest('[data-ephemeral]').dataset;
+  const isolated = row.ephemeral === 'yes';
+  const info = await call(
+    'backup-status',
+    { id: row.instance, offset: Number(row.offset), limit: pageSize },
+    undefined,
+    origin.node,
+  );
+  if (!origin.ready()) return;
+  const r = info.items.find((item) => item.id === row.instance && item.snapshot === snapshot);
+  if (!r) throw Error('Список копий изменился. Обновите страницу и выберите нужную дату заново.');
+  openBackup(
+    origin,
     'Проверить восстановление',
     form(
       'backup-recover',
@@ -445,22 +602,27 @@ on('backup-restore', async (snapshot, action) => {
   );
 });
 onForm('backup-recover', async (d, f, snapshot) => {
+  const origin = submitted(f);
   const progress = f.querySelector('[role=status]');
   progress.textContent = 'Восстанавливаем в отдельной сети. Дождитесь результата…';
   let result;
   try {
-    ({ result } = await mutate('backup-verify', {
-      snapshot,
-      id: d.instance,
-      confirm: true,
-      keep: !!d.keep,
-    }));
+    ({ result } = await mutate(
+      'backup-verify',
+      {
+        snapshot,
+        id: d.instance,
+        confirm: true,
+        keep: !!d.keep,
+      },
+      origin.node,
+    ));
   } finally {
     progress.textContent = '';
   }
-  if (!f.isConnected) return;
+  if (!origin.current(f)) return;
   dialog(
-    'Восстановление проверено',
+    origin.title('Восстановление проверено'),
     html`<div class="col">
       ${facts([
         ['Запущено служб', result.services],
@@ -485,20 +647,29 @@ on('backup-finish', (id) => {
   close();
   go('backups', id);
 });
-on('backup-discard', async (key) => {
-  const info = await call('backup-status');
+on('backup-discard', async (key, action) => {
+  const origin = originOf(action);
+  const info = await call('backup-status', { limit: 1 }, undefined, origin.node);
+  if (!origin.ready()) return;
   const t = info.trials.find((v) => v.key === key);
   if (!t) throw Error('Тестовый инстанс не найден.');
+  let confirmation;
   confirmAction(
-    'Удалить тестовый инстанс?',
+    origin.title('Удалить тестовый инстанс?'),
     'Будут удалены временные контейнеры и тома ' +
       key +
       '. Копия в хранилище и рабочий инстанс сохранятся.',
     'Удалить',
     async () => {
-      await mutate('backup-discard', { key, id: t.id, confirm: true });
+      if (!origin.current(confirmation) || !action.isConnected || !$('#modal').open) {
+        toast('Страница или сервер изменились. Снова выберите тестовый инстанс.');
+        return;
+      }
+      await mutate('backup-discard', { key, id: t.id, confirm: true }, origin.node);
+      if (!origin.current(confirmation)) return;
       toast('Тестовый инстанс удалён');
       refresh();
     },
   );
+  confirmation = $('#modal [data-action=confirm]');
 });

@@ -20,6 +20,7 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   await field('instance').fill('dev');
   await field('zones').filter({ visible: true }).first().waitFor();
   await by('dialog [name=zones][value=logs]').check();
+  await by('dialog [name=zones][value=backups]').check();
   await shot('invite-member');
   await submit();
   const invite = await by('#new-access').inputValue();
@@ -40,6 +41,46 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await visitor.locator('[data-action=go][data-id=settings]').last().waitFor();
     assert.equal(await visitor.locator('#side [data-rail][data-id=integrations]').count(), 0);
     await assertNoOverflow(visitor);
+    await visitor.route('**/nodes/local/backup-status', (route) =>
+      route.fulfill({
+        json: {
+          executor: true,
+          installed: true,
+          configured: true,
+          settings: null,
+          trials: [],
+          instances: [
+            { id: 'shop:dev', count: 1, latest: 1770000000, checked: 1770000040, protected: false },
+          ],
+          items: [
+            {
+              id: 'shop:dev',
+              snapshot: 'd'.repeat(64),
+              bytes: 155,
+              created: 1770000000,
+              checked: 1770000040,
+              volumes: ['data'],
+              exports: [],
+            },
+          ],
+          total: 1,
+          offset: 0,
+          next_offset: null,
+          next_instances_offset: null,
+        },
+      }),
+    );
+    await visitor.locator('#view [data-action=go][data-id=backups]').click();
+    await visitor.locator('#view').getByText('Копии · shop / dev').waitFor();
+    assert.equal(
+      await visitor
+        .locator(
+          '[data-action=backup-setup],[data-action=backup-start],[data-action=backup-restore]',
+        )
+        .count(),
+      0,
+    );
+    await assertNoOverflow(visitor);
     await action('members').click();
     await action('grant-revoke').click();
     await action('confirm').click();
@@ -55,6 +96,10 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   await action('manage-api').click();
   await action('grant-new').click();
   await field('name').fill('Agent');
+  const expires = by('dialog [name=expires]');
+  assert.ok(
+    Math.abs((new Date(await expires.inputValue()).getTime() - Date.now()) / 86400000 - 90) < 0.02,
+  );
   await action('grant-zones').click();
   assert.equal(await by('dialog [name=rights]:checked').count(), 1);
   assert.equal(await by('dialog [name=nodes]:checked').count(), 1);
@@ -64,13 +109,57 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   await by('dialog [data-review]').scrollIntoViewIfNeeded();
   await shot('api-key-mobile');
   await page.setViewportSize(viewport);
+  await expires.fill('');
   await action('grant-full').click();
+  assert.ok(await expires.evaluate((el) => el.required && !!el.value));
+  assert.match(await by('[data-expiry]').innerText(), /90 дней/);
   assert(await by('dialog [name=packages][value=restic]').isChecked());
   await action('grant-no-packages').click();
   assert.equal(await by('dialog [name=packages]:checked').count(), 0);
   await action('grant-packages').click();
   assert((await by('dialog [name=packages]:checked').count()) > 10);
   assert.equal(await by('dialog [name=rights]:checked').count(), 4);
+  const limits = by('dialog [data-limits]');
+  await limits.locator('summary').click();
+  await action('add-rule').click();
+  await field('rule_mode').selectOption('ask');
+  const ruleMode = field('rule_mode');
+  const menu = by('dialog #arivo-choices');
+  for (const op of ['node.client-list', 'node.client-plan']) {
+    await field('rule_operation').selectOption(op);
+    assert.equal(await ruleMode.inputValue(), 'deny');
+    assert.ok(
+      await ruleMode
+        .locator('option[value=ask]')
+        .evaluate((option) => option.disabled && option.hidden && option.matches(':disabled')),
+    );
+    // Let the modal finish scrolling before opening its non-scrolling menu.
+    await ruleMode.scrollIntoViewIfNeeded();
+    await ruleMode.focus();
+    await ruleMode.click();
+    await menu.waitFor();
+    assert.deepEqual(await menu.locator('[role=option]:visible span').allTextContents(), [
+      'Запрещено',
+      'Сразу',
+    ]);
+    await menu.getByRole('option', { name: 'Сразу' }).click();
+    assert.equal(await ruleMode.inputValue(), 'allow');
+    await ruleMode.press('Enter');
+    assert.equal(await menu.locator('[aria-selected=true] span').innerText(), 'Сразу');
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('Enter');
+    assert.equal(await ruleMode.inputValue(), 'deny');
+    await ruleMode.press('Enter');
+    assert.equal(await menu.locator('[aria-selected=true] span').innerText(), 'Запрещено');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    assert.equal(await ruleMode.inputValue(), 'allow');
+    await ruleMode.click();
+    await menu.getByRole('option', { name: 'Запрещено' }).click();
+    assert.equal(await ruleMode.inputValue(), 'deny');
+  }
+  await action('drop-rule').click();
+  await limits.locator('summary').click();
   assert.equal(await by('dialog [name=nodes]:checked').count(), 1);
   await field('mode').selectOption('ask');
   await field('full_spec').check();

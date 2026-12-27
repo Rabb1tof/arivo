@@ -1,4 +1,5 @@
 import { privateDns, headscale } from './network-templates.js';
+import { fixedPrimary } from './domain-policy.js';
 import {
   html,
   icon,
@@ -207,16 +208,12 @@ function directAccess(p, canEdit) {
     </div>
   </div>`;
 }
-// These recipes store their primary URL in the application configuration.
-export const fixedPrimary = (p, host) =>
-  p.domains[0] === host &&
-  ['n8n', 'gitea', 'nextcloud', 'vaultwarden', 'wg-easy'].includes(p.template);
 
 export function unlinkButton(p, host) {
   if (fixedPrimary(p, host))
     return html`<span class="row g6">
       ${button('redeploy', 'Настройки запуска', { id: p.id, kind: 'small' })}
-      ${help('Основной домен записан в настройках приложения. Чтобы изменить его, откройте настройки запуска и разверните инстанс заново. Дополнительные домены можно отвязать отдельно.', 'Почему нельзя отвязать основной домен')}
+      ${help(p.template === 'headscale' ? 'Headscale использует один домен HTTPS. Чтобы заменить его, откройте настройки запуска.' : 'Основной домен записан в настройках приложения. Чтобы изменить его, откройте настройки запуска и разверните инстанс заново. Дополнительные домены можно отвязать отдельно.', 'Почему нельзя отвязать основной домен')}
     </span>`;
   return button('unlink', 'Отвязать', { id: host, title: 'Отвязать ' + host });
 }

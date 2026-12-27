@@ -18,6 +18,7 @@ import {
 import { state, auth, refresh } from './client.js';
 import { credential, otpField } from './auth.js';
 import { teamEntry, memberSettings } from './delegation.js';
+import { serverAccess } from './server-access.js';
 
 const titles = {
   password: 'Изменить пароль',
@@ -93,6 +94,7 @@ export async function accountSettings() {
       </div>
       <div class="col">
         ${teamEntry()}
+        ${state.nodes.some((n) => n.control && n.snapshot?.privileges) ? card('Разрешения на серверах', html`<div class="col">${state.nodes.filter((n) => n.control && n.snapshot?.privileges).map((n) => html`<div><b class="break">${n.name || n.snapshot?.host?.name || n.id}</b>${serverAccess(n)}</div>`)}</div>`) : ''}
         ${
           !state.member
             ? html`<div class="card pad spread wrap">

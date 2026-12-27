@@ -228,6 +228,7 @@ export async function updates(signal) {
               >${title}</span
             >
           </div>
+          ${state.nodes.some((n) => n.control && n.snapshot?.privileges?.review) ? html`<div class="row wrap"><small class="warn grow">После обновления проверьте разрешения на серверах. Новые возможности по умолчанию выключены.</small>${button('go', 'Посмотреть разрешения', { id: 'nodes', symbol: 'lock' })}</div>` : ''}
           ${tracks(release, pending)}
           <div class="spread wrap">
             <small
@@ -237,9 +238,11 @@ export async function updates(signal) {
           </div>
           <div class="release-daily spread wrap">
             ${toggle('daily', 'Проверять раз в сутки', r.checks, 'update-checks')}
+            <small data-checks-status role="status"></small>
             ${help('Ежедневная проверка не устанавливает обновления. Установка начнётся только после вашего подтверждения.', 'Проверка обновлений')}
           </div>
           ${release.last?.message ? html`<small class="break">${release.last.message}</small>` : ''}
+          ${release.emergency_copy || release.legacy_emergency_copy ? html`<small class="warn break">После сбоя сохранена аварийная копия панели. Проверьте запуск, права и состояние копий приложений перед следующей установкой.</small>` : ''}
         </section>
         ${card(
           'Компоненты',
@@ -260,7 +263,7 @@ export async function updates(signal) {
                   </div>`
                 : ''
             }
-            ${release.rollback ? html`<div class="actions">${button('rollback-panel', 'Вернуть предыдущую версию', { symbol: 'events', disabled: pending })}</div>` : ''}`,
+            ${release.rollback ? html`<div class="actions">${button('rollback-panel', 'Вернуть предыдущую версию', { symbol: 'events', disabled: pending })}</div>` : release.rollback_reason ? html`<small>${release.rollback_reason}</small>` : ''}`,
         )}
       </div>
       ${history(release)}
@@ -310,7 +313,27 @@ export async function updates(signal) {
     },
   };
 }
-onChange('update-checks', (_, el) => panel('update-checks', { enabled: el.checked }));
+onChange('update-checks', async (_, el) => {
+  const status = el.closest('.release-daily').querySelector('[data-checks-status]');
+  const enabled = el.checked;
+  el.disabled = true;
+  el.setAttribute('aria-busy', 'true');
+  status.textContent = 'Сохраняем…';
+  try {
+    const saved = await panel('update-checks', { enabled });
+    if (typeof saved !== 'boolean') throw Error('Проверьте настройку заново');
+    el.checked = saved;
+    el.defaultChecked = saved;
+    status.textContent = saved ? 'Ежедневная проверка включена' : 'Ежедневная проверка выключена';
+  } catch (error) {
+    el.checked = el.defaultChecked;
+    status.textContent = 'Нет подтверждения. Обновите страницу для сверки.';
+    throw error;
+  } finally {
+    el.disabled = false;
+    el.removeAttribute('aria-busy');
+  }
+});
 on('check-release', async (_, el) => {
   const title = el.innerHTML;
   el.disabled = true;
@@ -355,14 +378,30 @@ on('plan-release', () => {
 on('retry-upgrade', () => {
   const plan = data.plan;
   const preview = previewVersion(plan.version);
+  const step = plan.steps.findIndex((s) => ['failed', 'reverted', 'unknown'].includes(s.state));
+  const item = plan.steps[step];
+  if (!item || !plan.id || !Number.isSafeInteger(plan.generation))
+    throw Error('Обновите страницу и заново проверьте очередь.');
+  const confirmation = {
+    plan_id: plan.id,
+    generation: plan.generation,
+    step,
+    server: item.id,
+    version: plan.version,
+    track: plan.track || 'installed',
+  };
   return confirmAction(
     (preview ? 'Продолжить установку предрелиза ' : 'Продолжить обновление до ') +
       plan.version +
       '?',
-    'Успешно обновлённые серверы будут пропущены.',
+    html`Шаг ${step + 1} · ${item.name} · ${plan.version}. Успешно обновлённые серверы будут
+    пропущены.`,
     'Продолжить',
     async () => {
-      await panel('retry-release', preview ? { accept_prerelease: true } : {});
+      await panel('retry-release', {
+        ...confirmation,
+        ...(preview ? { accept_prerelease: true } : {}),
+      });
       refresh();
     },
     'primary',
@@ -371,7 +410,7 @@ on('retry-upgrade', () => {
 on('rollback-panel', () =>
   confirmAction(
     'Вернуть предыдущую версию?',
-    'Будет восстановлена и соответствующая копия настроек. Изменения после обновления могут быть потеряны.',
+    'Вернётся предыдущая совместимая сборка. Действующие настройки, права, отозванные ключи и расписания сохранятся. Панель перезапустится.',
     'Восстановить',
     async () => {
       await panel('rollback-panel');

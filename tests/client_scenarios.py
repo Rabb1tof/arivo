@@ -33,7 +33,7 @@ class ServiceClients:
                     op, data = packet["action"], packet["data"]
                     assert packet["release"] == "b"*32 and data["id"] == service
                     assert secret not in json.dumps(packet)
-                    response = dict(id=service, provider="outline")
+                    response = dict(id=service, provider="outline", endpoint="office.example.test:18388", local=True)
                     if op == "client-list":
                         result = {"data": response | dict(entries=[dict(kind="key", title="Team", target=target,
                                    state="active", action="revoke-key")])}
@@ -93,9 +93,15 @@ class ServiceClients:
             change = issue("issue", ["read", "change"])
             remove = issue("remove", ["read", "delete"])
             basic = dict(id=service)
-            read_approval = issue("readreview", ["read"], rules=[
-                dict(operation="node.client-list", node=node, resource=service, mode="ask")])
-            api(read_approval, "list", operation(**basic, token=secret), 400)
+            for read_op in ["node.client-list","node.client-plan"]:
+                invalid = policy(targets=[dict(node=node,project="office",instance="prod")],
+                                 zones=["clients"],rights=["read"],mode="allow",
+                                 rules=[dict(operation=read_op,node=node,resource=service,mode="ask")])
+                self.panel.send("panel/api-keys",dict(action="create",name="readreview",policy=invalid),400)
+            blocked = issue("deny", ["read"], rules=[
+                dict(operation="node.client-list", node=node, resource=service, mode="deny")])
+            api(blocked, "list", basic, 403)
+            self.assertTrue(tool(blocked,"list",basic)["isError"])
             self.assertEqual(self.panel.send("panel/inbox")["decisions"], 0)
             for key in [issue("other", ["read"], project="other"),
                         issue("apps", ["read", "change"], zone="applications"),
@@ -119,6 +125,16 @@ class ServiceClients:
             api(change, "issue", approved | dict(token="must-not-save"), 400)
             pending = api(change, "issue", approved, 202)
             self.assertEqual(pending["state"], "pending")
+            self.assertEqual(pending["summary"]["Адрес"],"office.example.test:18388")
+            self.assertEqual(pending["summary"]["Инстанс"],service)
+            self.assertEqual(pending["summary"]["Подключение"],"Только на сервере")
+            broker.prepared -= 840
+            short = approved | dict(prepared=broker.prepared, request_id=str(uuid.uuid4()))
+            expires = api(change, "issue", short, 202)
+            self.assertEqual(expires["expires"],broker.prepared+900)
+            self.assertLessEqual(expires["expires"]-int(time.time()),60)
+            self.panel.send("panel/decision",dict(id=expires["operation_id"],approve=False))
+            broker.prepared += 840
             self.assertFalse(broker.writes)
             redacted(pending)
             decision = dict(id=pending["operation_id"], approve=True)

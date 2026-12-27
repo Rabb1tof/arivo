@@ -75,6 +75,34 @@ def issue_once(panel, app, action, **args):
     return secret
 
 
+def browser_roundtrip(panel, app):
+    """Use the installed panel and a live, disposable provider without exposing a key."""
+    hosted()
+    if os.environ.get("ARIVO_INSTALLED_UI") != "yes":
+        return
+    provider = app["template"]
+    label = "ui" + uuid.uuid4().hex[:10]
+    job = dict(provider=provider, id=app["id"], label=label)
+    # The browser authenticates with the temporary owner fixture. Neither a
+    # secret nor an arbitrary endpoint is accepted over this pipe.
+    result = subprocess.run(["node", "tests/installed_clients.cjs"], input=json.dumps(job),
+                            text=True, capture_output=True, timeout=180)
+    if result.returncode:
+        stage = result.stderr.strip()
+        if stage not in {"setup", "login", "project", "list", "prepare", "user", "issue",
+                          "issued", "revoke", "revoked", "verify"}:
+            stage = "browser"
+        raise AssertionError(f"{provider} live UI failed at {stage}")
+    entries = listing(panel, app)["entries"]
+    if provider == "headscale":
+        assert any(row["kind"] == "user" and row["title"] == label for row in entries)
+        assert any(row["kind"] == "invite" and label in row["subject"] and
+                   row["state"] == "expired" for row in entries)
+    else:
+        assert not any(row["title"] == label for row in entries)
+    print("ok  browser through installed panel and broker to live provider, issue and revoke", provider)
+
+
 def check_headscale(panel, app):
     """Called with the live instance from lab_network_templates on the integrated branch."""
     hosted()
@@ -106,6 +134,7 @@ def check_headscale(panel, app):
     final = listing(panel, app)["entries"]
     assert any(v["target"] == node["target"] and v["state"] == "expired" for v in final)
     clean_history(token)
+    browser_roundtrip(panel, app)
     print("ok  live Headscale user, one-use invitation, independent node expiry and private history")
 
 
@@ -153,6 +182,7 @@ def check_outline():
             clean_history(credential)
         finally:
             panel.send("panel/api-keys", dict(action="revoke", id=api["key"]["id"]))
+        browser_roundtrip(panel, app)
         print("ok  live Outline loopback API, certificate, non-replayable issue and approved revoke")
     finally:
         remove(panel, projects(panel)[key], True)

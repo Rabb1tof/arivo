@@ -45,6 +45,123 @@ class Delegation(unittest.TestCase):
         self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
         return reply["key"]["id"],reply["token"]
 
+    def test_api_and_mcp_bind_even_redacted_dockerfile_arguments_before_deploy(self):
+        from automation_scenarios import FakeExecutor
+
+        class Builds(FakeExecutor):
+            digest = "a"*64
+
+            def response(self, msg):
+                if msg["op"] == "preview":
+                    return dict(hash="c"*64, changes=[], missing=[], revision="", build_review=self.digest,
+                                deployment_review={"Сборка · api":"Dockerfile · RUN npm ci (часть аргументов скрыта)",
+                                                   "Тома · api":"data:/data → fresh:/data"})
+                if msg["op"] == "deploy":
+                    self.actions.append(msg.get("reviewed_builds"))
+                    return dict(config=msg["config"],runtime=dict(release="d"*32, revision="",
+                                running=True, targets=["docker:fixture"], changed=int(time.time())))
+                return super().response(msg)
+
+        path = str(self.db.parent/"builds.sock")
+        executor = Builds()
+        executor.features.append("apps")
+        broker = executor.start(path)
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        with serve("--broker", path) as (panel, code, _):
+            panel.enroll(code)
+            rights = policy(zones=["applications"], rights=["read", "install"], mode="allow")
+            key = panel.send("panel/api-keys",dict(action="create",name="builder",policy=rights))["token"]
+            config = dict(project="reviewed", instance="prod", method="compose", service="api",
+                          source="compose.yaml", env={"TOKEN":"not-in-owner-summary"})
+            query = dict(config=config, preview="c"*64, request_id=str(uuid.uuid4()))
+            pending = machine(panel, key, "control/nodes/local/deploy", query, 202)
+            self.assertEqual(pending["state"], "pending")
+            self.assertIn("data:/data → fresh:/data", pending["summary"].values())
+            self.assertNotIn("not-in-owner-summary", json.dumps(pending))
+            self.assertEqual(executor.actions, [])
+            # Only a hidden argument changes. The YAML and visible summary stay identical.
+            executor.digest = "b"*64
+            panel.send("panel/decision", dict(id=query["request_id"], approve=True), 400)
+            self.assertEqual(executor.actions, [])
+            query["request_id"] = str(uuid.uuid4())
+            body = dict(jsonrpc="2.0", id=7, method="tools/call",
+                        params=dict(name="node_deploy", arguments=query | dict(node="local")))
+            response = machine(panel, key, "mcp", body)["result"]
+            self.assertFalse(response["isError"])
+            proposal = json.loads(response["content"][0]["text"])
+            self.assertEqual(proposal["state"], "pending")
+            self.assertEqual(executor.actions, [])
+            done = panel.send("panel/decision", dict(id=query["request_id"], approve=True))
+            self.assertEqual(done["state"], "done")
+            self.assertEqual(executor.actions, [executor.digest])
+            repeated = machine(panel, key, "mcp", body)["result"]
+            self.assertEqual(json.loads(repeated["content"][0]["text"])["state"], "done")
+            self.assertEqual(executor.actions, [executor.digest])
+
+    def test_detached_instances_are_only_visible_to_the_local_owner(self):
+        self.assertEqual(self.owner.send("panel/removal-pending"), {"items":[]})
+        request = dict(id="test:prod", delete_data=True, expected="stale", request_id=str(uuid.uuid4()))
+        self.owner.send("panel/finish-removal", request, 400)
+        self.owner.node("finish-removal", request, 400)
+        _, token = self.issue(policy(rights=["read","install","delete"],mode="allow"))
+        for action in ["removal-pending","finish-removal"]:
+            machine(self.owner,token,"control/panel/"+action,request,403)
+            machine(self.owner,token,"control/nodes/local/"+action,request,403)
+
+    def test_placement_preview_separates_optional_transport_ids_from_configuration(self):
+        from automation_scenarios import FakeExecutor
+
+        class Preview(FakeExecutor):
+            def response(self, msg):
+                if msg["op"]=="preview":
+                    return dict(hash="c"*64, changes=[], missing=[], revision="",
+                                deployment_review={"Сервисы":"web","Образ":"fixture:1"})
+                return super().response(msg)
+        path=str(self.db.parent/"preview.sock")
+        executor=Preview()
+        server=executor.start(path)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with serve("--broker",path) as (panel,code,_):
+            panel.enroll(code)
+            rights=policy(zones=["applications"],rights=["read","install"],mode="allow")
+            token=panel.send("panel/api-keys",dict(action="create",name="release",policy=rights))["token"]
+            query=dict(mode="deploy",targets=["local"],config=dict(method="compose",project="example",
+                       instance="prod",service="web",source="compose.yaml",port=8080))
+            url="control/panel/placement-review"
+            for value,head in [(query,{}),(query|dict(request_id=str(uuid.uuid4())),{}),
+                               (query,{"Idempotency-Key":str(uuid.uuid4())})]:
+                result=machine(panel,token,url,value,**head)
+                self.assertEqual(result["state"],"review")
+                self.assertEqual(result["instance"],"example:prod")
+                body=dict(jsonrpc="2.0",id=2,method="tools/call",
+                          params=dict(name="panel_placement_review",arguments=value))
+                self.assertFalse(machine(panel,token,"mcp",body)["result"]["isError"])
+            machine(panel,token,url,query|dict(request_id="bad"),400)
+            machine(panel,token,url,query|dict(extra="reject"),400)
+            machine(panel,token,url,query|dict(request_id=str(uuid.uuid4())),400,
+                    **{"Idempotency-Key":str(uuid.uuid4())})
+            install=dict(id=result["id"],config=query["config"],request_id=str(uuid.uuid4()))
+            pending=machine(panel,token,"control/panel/placement-start",install,202)
+            self.assertEqual(pending["state"],"pending")
+            self.assertIn("fixture:1",pending["summary"].values())
+            self.assertLessEqual(pending["expires"],result["created"]+600)
+            panel.send("panel/decision",dict(id=install["request_id"],approve=False))
+            self.assertNotIn("deploy",executor.actions)
+
+    def test_write_keys_default_to_ninety_days_without_granting_indefinite_writes(self):
+        create = lambda body, status=200: self.owner.send("panel/api-keys",dict(action="create",name="operator") | body,status)
+        permission = policy(zones=["applications"],rights=["read","install"],mode="allow")
+        key = create(dict(policy=permission))["key"]
+        self.assertAlmostEqual(key["expires"]-time.time(),90*86400,delta=8)
+        create(dict(policy=permission,expires=0),400)
+        readonly = create(dict(policy=policy(),expires=0))["key"]
+        self.assertEqual(readonly["expires"],0)
+        self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",policy=permission,expires=0),400)
+        upgraded=self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",policy=permission))["key"]
+        self.assertAlmostEqual(upgraded["expires"]-time.time(),90*86400,delta=8)
+
     def test_prerelease_track_requires_permission_and_cannot_self_approve(self):
         _, read = self.issue(policy(zones=["updates"]))
         _, admin = self.issue(policy(zones=["updates"], rights=["read", "change", "install"],mode="allow"))

@@ -4,11 +4,40 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import subprocess
 import tempfile
 import uuid
 
 from lab_remove_instance import remove
 from lab_services import connect, mutate, root
+
+
+def blocked_uninstall(panel, trial):
+    """Keep the live trial, its receipt and an unrelated Compose stack intact."""
+    project = "outside-" + uuid.uuid4().hex[:12]
+    with tempfile.TemporaryDirectory() as work:
+        config = Path(work) / "compose.json"
+        config.write_text(json.dumps({"services": {"outside": {
+            "image": "arivo-test:local", "network_mode": "none",
+            "command": ["/bin/busybox", "sleep", "180"]}}}))
+        compose = ["docker", "compose", "-p", project, "-f", str(config)]
+        root(*compose, "up", "-d", "--no-build", "--pull", "never")
+        try:
+            foreign = root(*compose, "ps", "-q", "outside")
+            assert foreign
+            for mode in [[], ["--keep-apps"]]:
+                preview = root("arivo", "uninstall", "--dry-run", *mode)
+                assert trial in preview and "заблокировано" in preview
+                # No --yes: even a broken guard cannot uninstall this runner.
+                refused = subprocess.run(["sudo", "-n", "arivo", "uninstall", *mode],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=90, text=True)
+                assert refused.returncode and trial in refused.stdout
+                assert "заблокировано" in refused.stderr
+                assert root(*compose, "ps", "-q", "outside") == foreign
+                assert panel.node("backup-status")["trials"][0]["key"] == trial
+        finally:
+            root(*compose, "down", "--timeout", "2")
+    print("ok  both uninstall modes preserve recovery receipts and an unrelated stack")
 
 
 def rehearse(panel, app, sql=False):
@@ -29,7 +58,12 @@ def rehearse(panel, app, sql=False):
     assert result["result"]["isolated"] and result["result"]["databases"] == (2 if sql else 0)
     trial = result["result"]["trial"]["key"]
     assert trial.startswith("arivo-check-")
-    assert panel.node("backup-status")["trials"][0]["key"] == trial
+    status = panel.node("backup-status", {"id": key, "limit": 1})
+    assert status["trials"][0]["key"] == trial and not status["trials"][0]["cleanup_pending"]
+    assert status["items"][0]["snapshot"] == saved["snapshot"]
+    assert next(row for row in status["instances"] if row["id"] == key)["checked"] >= saved["created"]
+    if not sql and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+        blocked_uninstall(panel, trial)
     def restored(service):
         container = root("docker", "ps", "-q", "--filter", "label=com.docker.compose.project="+trial,
                          "--filter", "label=com.docker.compose.service="+service)
@@ -48,6 +82,8 @@ def rehearse(panel, app, sql=False):
     assert not panel.node("backup-status")["trials"]
     assert not root("docker", "ps", "-aq", "--filter", "name=arivo-check-")
     assert not root("docker", "volume", "ls", "-q", "--filter", "name=arivo-check-")
+    assert not root("docker", "network", "ls", "-q", "--filter", "name=" + trial)
+    assert not root("docker", "image", "ls", "-q", "--filter", "reference=" + trial + ":*")
     assert any(v["snapshot"] == saved["snapshot"] and v["checked"]
                for v in mutate(panel, "backup-refresh")["items"])
     current = next(r for r in panel.node("projects") if r["id"] == key)

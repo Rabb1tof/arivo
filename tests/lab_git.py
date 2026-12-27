@@ -111,7 +111,7 @@ def run(path, *args):
     return subprocess.check_output(args, cwd=path, stderr=subprocess.DEVNULL).decode().strip()
 
 
-def notify(p, hook, url, branch, oid, provider="github", expected=200, updates=1):
+def notify(p, hook, url, branch, oid, provider="github", expected=200, updates=1, blocked_id=None):
     body = {"ref": "refs/heads/" + branch, "after": oid}
     if provider == "github":
         body["repository"] = {"clone_url": url}
@@ -122,10 +122,22 @@ def notify(p, hook, url, branch, oid, provider="github", expected=200, updates=1
         body["project"] = {"git_http_url": url}
         message = json.dumps(body).encode()
         headers = {"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": hook["secret"]}
+    before = {job["id"] for job in p.node("deployment-tasks")} if expected == 409 else set()
     push = request.Request(p.base + "/hooks/local/" + hook["id"], data=message,
                            headers={"Content-Type": "application/json", **headers})
     try:
         with request.urlopen(push, timeout=150) as response:
+            if response.status == 202 and expected == 409:
+                assert json.load(response)["queued"]
+                deadline = time.monotonic() + 150
+                while time.monotonic() < deadline:
+                    current = [job for job in p.node("deployment-tasks")
+                               if job["id"] not in before and job["target"] == blocked_id]
+                    if current and current[0]["state"] != "running":
+                        assert current[0]["state"] == "failed"
+                        return
+                    time.sleep(.2)
+                raise AssertionError("deferred push did not report its deployment refusal")
             if response.status == 202 and expected == 200:
                 assert json.load(response)["queued"]
                 deadline = time.monotonic() + 150
@@ -276,7 +288,13 @@ def check_actions(p, url, path):
         (path / "Dockerfile").write_text(
             "FROM arivo-test:local\n"
             "RUN echo snapshot-marker >&2; echo PASSWORD=sensitive-fixture >&2; exit 23\n")
-        commit(path, "intentionally failing Dockerfile")
+        altered = commit(path, "intentionally failing Dockerfile")
+        blocked = mutate(p, "project-version", id=final["id"])
+        assert blocked["kind"] == "settings" and "check" not in blocked
+        assert "snapshot-marker" not in json.dumps(blocked) and "sensitive-fixture" not in json.dumps(blocked)
+        notify(p, new_hook, url, "dev", altered, expected=409, blocked_id=final["id"])
+        assert project_rows()["test"] == final and "snapshot-marker" not in snapshot_log(p, target)
+        print("ok  git_changed_dockerfile_requires_review_without_starting_a_build")
         update = p.node("dependency-plan", dict(id=final["id"], release=final["runtime"]["release"], reference="dev"))
         assert update["changed"] and "snapshot-marker" not in snapshot_log(p, target)
         failure = mutate(p, "dependency-apply", expected=400, **confirm(update))
