@@ -79,14 +79,9 @@ async fn pinned(
                 policy != Pull::Never,
                 "Образ отсутствует, а pull_policy запрещает загрузку"
             );
-            command(auth.apply(&mut docker()).args(["pull", image]), 300)
+            auth.pull(image, 300)
                 .await
-                .with_context(|| {
-                    format!(
-                        "Не удалось скачать {image}. Проверьте тег и доступ к {}",
-                        crate::connections::registry::host(image)
-                    )
-                })?;
+                .map_err(|error| anyhow::anyhow!("Не удалось скачать {image}. {error}"))?;
             lookup().await?
         }
     };

@@ -173,9 +173,9 @@ impl Image {
                 _ => &self.image,
             };
             let pinned = format!("{repo}@{}", self.latest);
-            auth.run(&["image", "pull", &pinned], 300)
-                .await
-                .context("Не удалось скачать проверенную версию образа")?;
+            auth.pull(&pinned, 300).await.map_err(|error| {
+                anyhow::anyhow!("Не удалось скачать проверенную версию образа. {error}")
+            })?;
             let got = inspect("image", &pinned).await?;
             let id = field(&got, "Id");
             ensure!(
