@@ -84,7 +84,13 @@ pub(super) fn trusted<'a>(
     Ok((name, pin))
 }
 
-pub(super) fn checked(item: &Deployment, name: &str, pin: &str, status: &Value) -> Result<Service> {
+pub(super) fn checked(
+    root: &Path,
+    item: &Deployment,
+    name: &str,
+    pin: &str,
+    status: &Value,
+) -> Result<Service> {
     let cfg = &item.config;
     let owner = cfg.runtime();
     let release = &item.runtime.release;
@@ -153,11 +159,20 @@ pub(super) fn checked(item: &Deployment, name: &str, pin: &str, status: &Value) 
         ensure!(
             ports
                 .values()
-                .all(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
-                && mounts
-                    .iter()
-                    .any(|m| m["Destination"] == "/etc/headscale/config.yaml" && m["RW"] == false),
-            "Проверьте конфигурацию и отсутствие прямой публикации портов Headscale"
+                .all(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
+            "Уберите прямую публикацию портов Headscale и оставьте только HTTPS"
+        );
+        let config = runtime::control_dir(root, item).join("headscale.yaml");
+        ensure!(
+            mounts
+                .iter()
+                .any(|m| m["Destination"] == "/etc/headscale/config.yaml"
+                    && m["Type"] == "bind"
+                    && m["RW"] == false
+                    && Path::new(field(m, "Source")) == config)
+                && runtime::read_limited(&config, 64 * 1024).context(UNTRUSTED)?
+                    == crate::network_templates::headscale_config(cfg)?.as_bytes(),
+            "Не удалось подтвердить настройки Headscale. Обновите шаблон и проверьте HTTPS"
         );
         (
             format!("https://{}", cfg.domains.first().context(UNTRUSTED)?),
@@ -185,6 +200,7 @@ pub(super) async fn inspect(root: &Path, item: &Deployment, release: &str) -> Re
     .await
     .context(OFFLINE)?;
     checked(
+        root,
         item,
         name,
         &pin,

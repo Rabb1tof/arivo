@@ -42,7 +42,7 @@ async fn provider_must_be_the_actual_template_primary_image_and_private_listener
        "network":format!("{owner}_default"),"instance":owner,"service":"app","project":owner,"privileged":false,
        "release":"b".repeat(12),"ports":{"9091/tcp":[{"HostIp":"127.0.0.1","HostPort":"19091"}]},
        "mounts":[{"Type":"volume","Name":format!("{owner}_state"),"Destination":"/state"}]});
-    let target = instance::checked(&item, container, &pin, &view)?;
+    let target = instance::checked(root, &item, container, &pin, &view)?;
     assert_eq!(target.endpoint, "office.example.org:18388");
     assert!(target.local);
     for (field, val) in [
@@ -62,7 +62,7 @@ async fn provider_must_be_the_actual_template_primary_image_and_private_listener
     ] {
         let mut bad = view.clone();
         bad[field] = val;
-        assert!(instance::checked(&item, container, &pin, &bad).is_err());
+        assert!(instance::checked(root, &item, container, &pin, &bad).is_err());
     }
     let request = json!({"id":"office:prod"});
     assert!(
@@ -76,15 +76,33 @@ async fn provider_must_be_the_actual_template_primary_image_and_private_listener
     other.config.template = "headscale".into();
     other.config.port = 8080;
     other.config.domains = vec!["office.example.org".into()];
-    view["ports"] = json!({});
+    other.config.ports.clear();
+    let dir = runtime::control_dir(root, &other);
+    crate::network_templates::write_config(&dir, &other.config)?;
+    let path = dir.join("headscale.yaml");
+    view["ports"] = json!({"8080/tcp":null});
     view["mounts"] = json!([{"Type":"volume","Name":format!("{owner}_data"),"Destination":"/var/lib/headscale"},
-        {"Destination":"/etc/headscale/config.yaml","RW":false}]);
-    assert_eq!(
-        instance::checked(&other, "office-app-1", &pin, &view)?.endpoint,
-        "https://office.example.org"
-    );
-    view["mounts"][1]["RW"] = json!(true);
-    assert!(instance::checked(&other, "office-app-1", &pin, &view).is_err());
+        {"Type":"bind","Source":path,"Destination":"/etc/headscale/config.yaml","RW":false}]);
+    let check = |v: &Value| instance::checked(root, &other, "office-app-1", &pin, v);
+    assert_eq!(check(&view)?.endpoint, "https://office.example.org");
+    for (field, bad) in [
+        ("RW", json!(true)),
+        ("Type", json!("volume")),
+        ("Source", json!("/foreign/headscale.yaml")),
+        ("Destination", json!("/other")),
+    ] {
+        let mut changed = view.clone();
+        changed["mounts"][1][field] = bad;
+        assert!(check(&changed).is_err());
+    }
+    let mut published = view.clone();
+    published["ports"]["8080/tcp"] = json!([{"HostIp":"0.0.0.0","HostPort":"8080"}]);
+    assert!(check(&published).is_err());
+    let mut missing = view.clone();
+    missing["mounts"].as_array_mut().unwrap().pop();
+    assert!(check(&missing).is_err());
+    crate::util::write_atomic(&path, "server_url: https://other.example.org", 0o444)?;
+    assert!(check(&view).is_err());
     Ok(())
 }
 
