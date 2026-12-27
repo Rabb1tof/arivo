@@ -648,6 +648,7 @@ async fn dispatch(
                         | "projects"
                         | "deployment-tasks"
                         | "templates"
+                        | "template-plan"
                         | "package-list"
                         | "package-requirements"
                         | "backup-status"
@@ -807,8 +808,9 @@ async fn execute(
             }
         }
         "template-plan"
-            if !permission::lookup("node", "dns-options")
-                .is_some_and(|required| p.mode_for(required, node, "") == Mode::Allow) =>
+            if !permission::lookup("node", "dns-options").is_some_and(|required| {
+                readers().any(|grant| grant.mode_for(required, node, "") == Mode::Allow)
+            }) =>
         {
             if let Some(report) = value.as_object_mut() {
                 report.remove("dns");
@@ -821,17 +823,24 @@ async fn execute(
                 "target"
             };
             let rows = value.as_array_mut().context("Неверный ответ агента")?;
-            rows.retain(|r| {
-                readers().any(|p| {
-                    p.permits(node, field(r, attr))
-                        && p.mode_for(op, node, field(r, attr)) == Mode::Allow
-                })
-            });
-            for row in rows {
+            let dns = permission::lookup("node", "dns-options");
+            rows.retain_mut(|row| {
+                let id = field(row, attr);
+                let mut grants = readers()
+                    .filter(|grant| {
+                        grant.permits(node, id) && grant.mode_for(op, node, id) == Mode::Allow
+                    })
+                    .peekable();
+                if grants.peek().is_none() {
+                    return false;
+                }
+                // DNS bindings must be visible under a single grant for this row.
+                let show_dns = row.get("dns").is_some()
+                    && dns.is_some_and(|required| {
+                        grants.any(|grant| grant.mode_for(required, node, "") == Mode::Allow)
+                    });
                 if let Some(obj) = row.as_object_mut() {
-                    if !permission::lookup("node", "dns-options")
-                        .is_some_and(|required| p.mode_for(required, node, "") == Mode::Allow)
-                    {
+                    if !show_dns {
                         obj.remove("dns");
                     }
                     // A viewer may inspect public state, not reuse source grants
@@ -847,7 +856,8 @@ async fn execute(
                         obj.remove(k);
                     }
                 }
-            }
+                true
+            });
         }
         "templates" => {
             if let Some(rows) = value.as_array_mut() {

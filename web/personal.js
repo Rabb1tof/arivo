@@ -90,6 +90,21 @@ function summary(recipe) {
 }
 
 export function personalButton(p) {
+  if (
+    [
+      'wg-easy',
+      'amneziawg',
+      'telemt',
+      'gost',
+      '3x-ui',
+      'outline',
+      'plainstats',
+      'adminer',
+      'headscale',
+      'adguard-home',
+    ].includes(p.template)
+  )
+    return '';
   const reason = unavailable(state.nodes.find((n) => n.id === state.node));
   if (reason || !(state.accessVersion >= 6) || !p.runtime?.release) return '';
   return button('personal-preview', 'Сохранить как шаблон', { id: p.id + '@' + p.runtime.release });

@@ -36,6 +36,11 @@ impl Request {
     pub(super) fn private_config(&self, original: &Config, source: &[u8]) -> Result<Config> {
         self.validate()?;
         ensure!(
+            original.dns.is_none()
+                && !matches!(original.template.as_str(), "adguard-home" | "headscale"),
+            "Выберите сеть и адреса этого приложения в каталоге на новом сервере"
+        );
+        ensure!(
             original.id() == self.id && original.method == Method::Compose,
             "Перенос данных доступен для Compose с именованными томами"
         );

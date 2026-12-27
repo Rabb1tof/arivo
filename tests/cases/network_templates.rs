@@ -14,6 +14,7 @@ fn application() -> Result<Config> {
 fn no_generic_low_port_or_direct_dns_and_only_explicit_private_ranges() -> Result<()> {
     let cfg = application()?;
     cfg.validate()?;
+    assert!(crate::runtime::validate_received(&cfg).is_err());
     let dns = cfg.dns.as_ref().unwrap();
     let mut rule = dns.clone();
     for invalid in [

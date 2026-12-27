@@ -365,7 +365,7 @@ export async function project(signal) {
             ],
           ])}${control(p, all.filter((v) => v.project === p.project).length === 1)}
           ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
-          ${state.nodes.length > 1 && !unavailable(state.nodes.find((n) => n.id === state.node)) ? html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>` : ''}`,
+          ${state.nodes.length > 1 && !unavailable(state.nodes.find((n) => n.id === state.node)) ? (['adguard-home', 'headscale'].includes(p.template) ? html`<small class="break">Для другого сервера выберите этот шаблон в каталоге и заново настройте адрес и сеть.</small>` : html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>`) : ''}`,
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
         <div class="col">

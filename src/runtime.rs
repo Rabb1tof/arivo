@@ -1294,6 +1294,10 @@ pub async fn deploy(
 /// private TCP binding in ports even when its primary web port is zero.
 pub(crate) fn validate_received(cfg: &Config) -> Result<()> {
     cfg.validate()?;
+    ensure!(
+        cfg.dns.is_none() && !matches!(cfg.template.as_str(), "adguard-home" | "headscale"),
+        "Настройте сетевой шаблон заново на целевом сервере"
+    );
     let local_database = matches!(cfg.template.as_str(), "postgres" | "mariadb" | "redis")
         && cfg.ports.len() == 1
         && !cfg.ports[0].public
