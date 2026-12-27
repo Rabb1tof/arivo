@@ -28,12 +28,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     runtime: { release: 'a'.repeat(32), running: true, targets: [], changed: 1770000000 },
   };
   const config = { arch: 'x86_64', docker: '29.1.0', compose: '2.37.1', restic: '0.16.4' };
+  const installed = [];
   let submitted = [],
     reviews = [],
     job,
     polls = 0;
   const routes =
-    /\/(?:nodes\/local\/projects|panel\/(?:nodes|migration-(?:review|start)|placements))$/;
+    /\/(?:nodes\/local\/projects|nodes\/(?:local|target)\/(?:backup-status|package-install(?:-plan)?)|panel\/(?:nodes|migration-(?:review|start)|placements))$/;
   await page.route(routes, async (r) => {
     const op = r.request().url().split('/').pop();
     const data = r.request().postDataJSON();
@@ -61,6 +62,46 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
       ]);
     }
     if (op === 'projects') return send([app]);
+    const node = r.request().url().split('/').at(-2);
+    if (op === 'backup-status')
+      return send({
+        executor: true,
+        installed: installed.includes(node),
+        settings: null,
+        items: [],
+        trials: [],
+      });
+    if (op === 'package-install-plan') {
+      assert.deepEqual(data, { component: 'restic' });
+      return send({
+        changes: [
+          {
+            name: 'restic',
+            id: 'restic:amd64',
+            arch: 'amd64',
+            source: 'Ubuntu',
+            version: '0.16.4',
+          },
+        ],
+        blocked: [],
+        services: [],
+        plan: 'for-' + node,
+        transaction: 'fixed',
+        start: 1770000000,
+        end: 1770001500,
+        download: 1024,
+        space: 1024,
+        system: { kernel: '6.8.0' },
+      });
+    }
+    if (op === 'package-install') {
+      assert(data.request_id && data.confirm);
+      assert.equal(data.component, 'restic');
+      assert.equal(data.plan, 'for-' + node);
+      assert(!installed.includes(node));
+      installed.push(node);
+      return send({ applied: true });
+    }
     if (op === 'migration-review') {
       reviews.push(data);
       job = {
@@ -131,6 +172,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await saveCoverage(true);
     await page.reload();
     await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await nav('backups');
+    await act('backup-install').click();
+    assert(!installed.length);
+    await send('os-approve');
+    await act('backup-setup').waitFor();
+    assert.deepEqual(installed, ['local']);
     await nav('projects');
     await act('project', id).click();
     await act('transfer', id).click();
@@ -145,6 +192,21 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await by('dialog details summary').click();
     await field('as_instance').fill('copy-a');
     await field('bind').fill('9041');
+    await act('migration-restic', 'target').click();
+    await by('dialog')
+      .getByText(/План · Другая площадка/)
+      .waitFor();
+    assert.deepEqual(installed, ['local']);
+    await act('os-back').click();
+    await act('migration-restic', 'target').click();
+    await send('os-approve');
+    await by('[data-form=migration-review]').waitFor();
+    await by('[data-restic-check]').waitFor({ state: 'hidden' });
+    assert.deepEqual(installed, ['local', 'target']);
+    assert.equal(await field('as_instance').inputValue(), 'copy-a');
+    assert.equal(await field('bind').inputValue(), '9041');
+    assert(await by('dialog [name=mode][value=copy]').isChecked());
+    assert(!submitted.length && !reviews.length);
     await send('migration-review');
     await field('confirm_data').check();
     await field('confirm_pause').check();
@@ -169,6 +231,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await shot('migration-review-mobile');
     await page.setViewportSize({ width: 320, height: 730 });
     await assertNoOverflow(page);
+    const binding = by('dialog dd').filter({ hasText: '127.0.0.1:9041' });
+    assert(
+      await binding.evaluate(
+        (el) => el.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(el).lineHeight)),
+      ),
+      'Local address should fit on a single line on a small phone',
+    );
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     await field('confirm_data').focus();
     await page.keyboard.press('Space');

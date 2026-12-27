@@ -3,6 +3,7 @@
 import {
   $,
   html,
+  paint,
   form,
   field,
   dialog,
@@ -15,8 +16,9 @@ import {
   stamp,
   card,
 } from './components.js';
-import { panel, state, go } from './client.js';
+import { panel, state, go, call, signedIn } from './client.js';
 import { nodeName, unavailable } from './targets.js';
+import { installRestic } from './backups.js';
 
 const forms = new WeakMap();
 const label = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
@@ -62,9 +64,10 @@ export function migrationForm(context) {
         </div>
         <p>
           Передадим настройки, переменные и именованные тома Docker. Временную копию шифруем. На
-          обоих серверах нужен restic.
+          обоих серверах нужен restic 0.16 или новее.
         </p>
         ${destination(context, selected)}
+        <div data-restic-check role="status" class="col" hidden></div>
         ${selected ? '' : html`<small class="gold">Нет доступных серверов с правом управления. Проверьте подключения агентов.</small>`}
         <fieldset class="migration-mode">
           <legend>Что сделать с исходником</legend>
@@ -115,9 +118,62 @@ export function migrationForm(context) {
       app.id,
     ),
   );
-  forms.set($('[data-form=migration-review]'), context);
+  const editor = $('[data-form=migration-review]');
+  forms.set(editor, context);
+  editor.elements.node.addEventListener('change', () => checkRestic(editor));
+  checkRestic(editor);
   resetDialog();
 }
+
+const checks = new WeakMap();
+async function checkRestic(editor) {
+  const context = forms.get(editor);
+  const target = editor.elements.node.value;
+  const slot = editor.querySelector('[data-restic-check]');
+  if (!target) {
+    slot.hidden = true;
+    return;
+  }
+  const check = { target };
+  checks.set(editor, check);
+  slot.hidden = false;
+  slot.textContent = 'Проверяем наличие restic на обоих серверах…';
+  const results = await Promise.all(
+    [context.source, target].map(async (node) => {
+      try {
+        const status = await call('backup-status', {}, AbortSignal.timeout(12000), node);
+        if (status.installed) return '';
+        if (status.executor)
+          return html`<div class="spread wrap">
+            <b class="break">${label(node)} · нет restic</b>
+            ${button('migration-restic', 'Установить restic', { id: node, title: 'Установить restic · ' + label(node) })}
+          </div>`;
+      } catch {
+        /* The actual migration review will independently probe versions. */
+      }
+      return html`<small
+        >${label(node)} · Не удалось проверить restic. Выполните проверку переноса.</small
+      >`;
+    }),
+  );
+  if (!editor.isConnected || checks.get(editor) !== check || editor.elements.node.value !== target)
+    return;
+  const issues = results.filter(Boolean);
+  slot.hidden = !issues.length;
+  if (issues.length) paint(slot, html`${issues}`);
+}
+on('migration-restic', (node, b) => {
+  const editor = b.form;
+  const ctx = contextOf(editor);
+  const draft = Object.fromEntries(new FormData(editor));
+  if (![ctx.source, draft.node].includes(node) || checks.get(editor)?.target !== draft.node)
+    throw Error('Выберите сервер заново.');
+  const view = $('#view').firstElementChild;
+  const valid = () => signedIn() && state.node === ctx.source && view?.isConnected;
+  return installRestic(node, valid, () => {
+    if (valid()) migrationForm({ ...ctx, draft });
+  });
+});
 
 on('migration-settings', (_, el) => contextOf(el).configuration());
 on('migration-edit', (_, el) => migrationForm(contextOf(el)));
@@ -200,7 +256,7 @@ function summary(plan) {
       ['Пробная скорость', m.sample_speed ? bytes(m.sample_speed) + '/с' : 'Нет данных'],
       ['Передача без подготовки', eta],
       ['Проверка', plan.health ? 'HTTP ' + plan.health : 'Состояние служб'],
-      ['Доступ до переключения', t.bind ? '127.0.0.1:' + t.bind : 'Без публикации портов'],
+      ['Локальный адрес', t.bind ? '127.0.0.1:' + t.bind : 'Без публикации портов'],
     ])}
     ${details(plan)}
     <div class="placement-warning">
