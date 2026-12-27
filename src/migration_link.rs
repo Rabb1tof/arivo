@@ -124,6 +124,17 @@ impl Tunnel {
         if !matches!(op, "commit" | "cancel" | "finish") {
             live.last = Instant::now();
             *session = Some(live);
+        } else {
+            // End the executor session first. This releases the write permit
+            // and marks the manifests dirty. Project views also consult the
+            // service inventory, which may still reflect the opposite state
+            // on both nodes until periodic discovery runs.
+            drop(live);
+            drop(session);
+            if let Err(error) = node.refresh_services().await {
+                // A failed refresh cannot undo an acknowledged cutover.
+                crate::trace::Trace::failure("migration-inventory", &error);
+            }
         }
         Ok(answer["data"].take())
     }
