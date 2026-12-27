@@ -301,6 +301,7 @@ pub async fn prepare(
             if item.config.template == "outline" {
                 crate::templates::outline_identity(root, item)?;
             }
+            crate::network_templates::write_acl(&dir, &item.config)?;
             write_atomic(
                 &dir.join("compose.json"),
                 serde_json::to_vec(&plan.model)?,
@@ -348,6 +349,7 @@ pub(crate) fn sync_ports(root: &Path, item: &Deployment) -> Result<()> {
         // Recreate the current listener and policy on restart or rollback.
         // Never restore the old DNS allow-list or control domain.
         crate::network_templates::render(&mut model, c)?;
+        crate::network_templates::write_acl(&dir, c)?;
         write_atomic(&path, serde_json::to_vec(&model)?, 0o600)?;
         return Ok(());
     }

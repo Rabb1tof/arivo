@@ -81,7 +81,13 @@ fn old_mapping_cannot_restore_previous_dns_clients_or_skip_acl() -> Result<()> {
         bad["services"]["dns"][field] = invalid;
         assert!(templates::configure(&mut bad, &item.config).is_err());
     }
-    assert!(field(&model["configs"]["acl"], "content").contains("drop net *"));
+    use std::os::unix::fs::PermissionsExt;
+    let old_name = crate::util::text(&model["services"]["dns"]["configs"][0], "source")?.to_owned();
+    assert_eq!(model["configs"][&old_name], json!({"file":"./Corefile"}));
+    write_acl(&dir, &item.config)?;
+    let path = dir.join("Corefile");
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o444);
+    assert!(fs::read_to_string(&path)?.contains("drop net *"));
     model["services"]["app"]["ports"] = json!(["0.0.0.0:53:5353/udp"]);
     fs::write(dir.join("compose.json"), serde_json::to_vec(&model)?)?;
     fs::write(dir.join("env"), item.config.env_text())?;
@@ -103,7 +109,11 @@ fn old_mapping_cannot_restore_previous_dns_clients_or_skip_acl() -> Result<()> {
             "10.70.0.1:53:1053/udp"
         ])
     );
-    let acl = field(&saved["configs"]["acl"], "content");
+    let source = crate::util::text(&saved["services"]["dns"]["configs"][0], "source")?;
+    assert_ne!(source, old_name);
+    assert!(saved["configs"].get(&old_name).is_none());
+    assert_eq!(saved["configs"][source], json!({"file":"./Corefile"}));
+    let acl = fs::read_to_string(&path)?;
     assert!(acl.contains("allow net 10.70.0.12\n") && !acl.contains("192.168."));
     assert!(!saved.to_string().contains("not-a-real-password"));
     Ok(())

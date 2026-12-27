@@ -785,8 +785,13 @@ mod review_tests {
             assert_eq!(next.cfg.env, current.config.env);
             assert!(!next.report.to_string().contains(&"a".repeat(32)));
             if id == "adguard-home" {
+                let name = field(&next.after["services"]["dns"]["configs"][0], "source");
+                assert!(name.starts_with("acl-"));
+                assert_eq!(next.after["configs"][name], json!({"file":"./Corefile"}));
+                let dir = tempfile::tempdir()?;
+                crate::network_templates::write_acl(dir.path(), &next.cfg)?;
                 assert!(
-                    field(&next.after["configs"]["acl"], "content")
+                    std::fs::read_to_string(dir.path().join("Corefile"))?
                         .contains("allow net 10.70.0.22/32")
                 );
                 assert_eq!(next.after["services"]["app"]["network_mode"], "service:dns");
