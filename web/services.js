@@ -29,6 +29,7 @@ import {
   segmented,
 } from './components.js';
 import { state, call, mutate, go, refresh, backgroundRefresh, stream } from './client.js';
+import { stopMessage } from './infrastructure.js';
 import { eventList } from './audit.js';
 import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
@@ -277,6 +278,7 @@ on('service-menu', async (id, el) => {
       ${button('service-view', s.kind === 'systemd' && state.accessVersion >= 6 ? 'Состояние, автозапуск и метрики' : 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
       ${state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
+      ${state.serverTools ? button('map-service', 'Связи', { id, symbol: 'projects' }) : ''}
       ${button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control })}
       ${settingsButton(s, 'Настройки сервиса')}
       ${s.managed_by ? removeButton(s.managed_by, { service: true }) : ''}
@@ -316,16 +318,18 @@ on('service-config', (id) => {
 onChange('manage-service', (_, el) => {
   $('#restart-only').hidden = el.checked;
 });
-on('service-power', (id) => {
+on('service-power', async (id, b) => {
   const s = found(id);
   const action = s.running ? 'stop' : 'start';
   const label = s.running ? 'Остановить' : 'Запустить';
   const node = state.node;
+  const message = s.running
+    ? await stopMessage('Доступ к сервису прервётся до следующего запуска.', 'service', id)
+    : 'Сервис запустится с текущей конфигурацией.';
+  if (!b.isConnected || node !== state.node) return;
   confirmAction(
     label + ' ' + s.name + '?',
-    s.running
-      ? 'Доступ к сервису прервётся до следующего запуска.'
-      : 'Сервис запустится с текущей конфигурацией.',
+    message,
     label,
     async () => {
       if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');

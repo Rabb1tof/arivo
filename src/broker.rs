@@ -39,6 +39,11 @@ pub enum Task {
         id: String,
     },
     MonitorSites,
+    Infrastructure,
+    SshAccess {
+        action: String,
+        data: Value,
+    },
     Advisories {
         remote: bool,
     },
@@ -471,6 +476,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         }
         Task::Disks { action, data } => crate::disks::executor(root, &action, &data).await,
         Task::MonitorSites => crate::observation::sites(root),
+        Task::SshAccess { action, data } => crate::ssh_access::executor(root, &action, &data).await,
+        Task::Infrastructure => {
+            crate::topology::executor(root, &inventory(root).await.unwrap_or_default())
+        }
         Task::Advisories { remote } => crate::advisories::host(remote).await,
         Task::Dependencies { id, release, links } => {
             crate::dependencies::executor(root, &id, &release, links).await
@@ -637,7 +646,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Security => security().await,
     }
 }
-fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
+pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     let v: Value = serde_json::from_slice(line).ok()?;
     let msg = v["MESSAGE"].as_str()?;
     let result = match kind {

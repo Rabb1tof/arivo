@@ -1,0 +1,1041 @@
+//! Build a bounded dependency graph from deployment receipts and installed
+//! routes. Raw configuration, environment, commands and URLs stay on the node.
+use crate::{
+    broker::Task,
+    deploy::{Deployment, Method, Protocol},
+    fleet::Fleet,
+    node::Node,
+    permission::{self, Mode, Policy},
+    routes::Route,
+    runtime,
+    util::{digest, field, ident, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, stream};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::Path,
+    time::Duration,
+};
+
+const MANUAL: &str = "map-links";
+const MAX_LOCAL: usize = 900;
+const MAX_ALL: usize = 6000;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Object {
+    node: String,
+    owner: String,
+    kind: String,
+    label: String,
+    // Only public deployment, service and domain identifiers for navigation.
+    reference: String,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Link {
+    from: String,
+    to: String,
+    evidence: String,
+    reason: String,
+}
+#[derive(Serialize, Deserialize, Default)]
+struct Map {
+    objects: BTreeMap<String, Object>,
+    links: BTreeSet<Link>,
+    partial: bool,
+}
+impl Map {
+    fn object(
+        &mut self,
+        kind: &str,
+        owner: &str,
+        key: &str,
+        label: &str,
+        reference: &str,
+    ) -> String {
+        let id = digest(format!("{kind}\n{owner}\n{key}"))[..32].to_owned();
+        if self.objects.len() >= MAX_LOCAL && !self.objects.contains_key(&id) {
+            self.partial = true;
+            return id;
+        }
+        self.objects.insert(
+            id.clone(),
+            Object {
+                node: String::new(),
+                owner: owner.into(),
+                kind: kind.into(),
+                label: label.chars().take(280).collect(),
+                reference: reference.chars().take(255).collect(),
+            },
+        );
+        id
+    }
+    fn connect(&mut self, from: &str, to: &str, evidence: &str, reason: &str) {
+        if from != to && self.objects.contains_key(from) && self.objects.contains_key(to) {
+            if self.links.len() >= MAX_LOCAL * 2 {
+                self.partial = true;
+                return;
+            }
+            self.links.insert(Link {
+                from: from.into(),
+                to: to.into(),
+                evidence: evidence.into(),
+                reason: reason.into(),
+            });
+        }
+    }
+    fn binding(&mut self, owner: &str, label: &str, service: &str) -> String {
+        let id = self.object("port", owner, &format!("{service}/{label}"), label, "");
+        self.connect(&id, service, "confirmed", "Порт сервиса");
+        id
+    }
+    fn route(&mut self, owner: &str, r: &Route, engine: &str, port: &str) {
+        if r.host.starts_with(':') {
+            return;
+        }
+        let domain = self.object("domain", owner, &r.host, &r.host, &r.host);
+        let mode = if r.external {
+            "Внешний прокси"
+        } else {
+            match engine {
+                "caddy" => "Caddy",
+                "traefik" => "Traefik",
+                _ => "Прокси неактивен",
+            }
+        };
+        // A proxy vertex represents one route. Sharing it across hosts would
+        // incorrectly mark unrelated sites as affected by a service stop.
+        let proxy = self.object("proxy", owner, &r.host, &format!("{mode} · {}", r.host), "");
+        self.connect(
+            &domain,
+            &proxy,
+            "confirmed",
+            if r.enabled {
+                "Настроенный маршрут"
+            } else {
+                "Неактивный маршрут"
+            },
+        );
+        self.connect(
+            &proxy,
+            port,
+            "confirmed",
+            if r.tcp {
+                "TCP по SNI"
+            } else {
+                "HTTP-маршрут"
+            },
+        );
+    }
+}
+
+fn database(image: &str) -> bool {
+    let image = image.split('@').next().unwrap_or("");
+    let repo = image
+        .rsplit_once(':')
+        .filter(|(_, tag)| !tag.contains('/'))
+        .map_or(image, |(name, _)| name);
+    let repo = repo.strip_prefix("docker.io/").unwrap_or(repo);
+    let repo = repo.strip_prefix("library/").unwrap_or(repo);
+    matches!(
+        repo,
+        "postgres"
+            | "mysql"
+            | "mariadb"
+            | "redis"
+            | "mongo"
+            | "cassandra"
+            | "valkey/valkey"
+            | "timescale/timescaledb"
+            | "pgvector/pgvector"
+            | "clickhouse/clickhouse-server"
+            | "bitnami/postgresql"
+            | "bitnami/redis"
+            | "bitnami/mariadb"
+            | "bitnami/mysql"
+    )
+}
+
+// Only exact references to a service on a shared Compose network count as
+// hints. A URL may contain credentials, so return names already in the model.
+fn hints(v: &Value, known: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+    let nets = |entry: &Value| -> BTreeSet<String> {
+        entry["networks"]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| BTreeSet::from(["default".into()]))
+    };
+    let networks = nets(v);
+    let mut result = BTreeSet::new();
+    let mut consider = |key: &str, val: &str| {
+        let key = key.to_ascii_uppercase();
+        if val.len() > 4096 || val.contains('$') {
+            return;
+        }
+        let host = if key.ends_with("_HOST")
+            || matches!(key.as_str(), "PGHOST" | "REDIS_HOSTNAME" | "DB_HOSTNAME")
+        {
+            val.split_once(':')
+                .filter(|(_, port)| port.parse::<u16>().is_ok())
+                .map_or(val, |(name, _)| name)
+                .to_owned()
+        } else if key.ends_with("_URL")
+            || key.ends_with("_URI")
+            || key.ends_with("_DSN")
+            || key == "DSN"
+        {
+            let Ok(url) = url::Url::parse(val) else {
+                return;
+            };
+            let Some(name) = url.host_str() else { return };
+            name.to_owned()
+        } else {
+            return;
+        };
+        if let Some(other) = known.get(&host)
+            && !networks.is_disjoint(&nets(other))
+        {
+            result.insert(host);
+        }
+    };
+    let vars = &v["environment"];
+    if let Some(map) = vars.as_object() {
+        for (k, v) in map {
+            if let Some(value) = v.as_str() {
+                consider(k, value)
+            }
+        }
+    } else if let Some(list) = vars.as_array() {
+        for (k, v) in list
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|s| s.split_once('='))
+        {
+            consider(k, v)
+        }
+    }
+    result
+}
+fn relations(g: &mut Map, app: &Deployment, model: &Value, services: &BTreeMap<String, String>) {
+    let Some(rows) = model["services"].as_object() else {
+        return;
+    };
+    let owner = app.config.id();
+    for (name, v) in rows {
+        let Some(source) = services.get(name) else {
+            continue;
+        };
+        let deps = &v["depends_on"];
+        let known = deps
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(
+                deps.as_object()
+                    .into_iter()
+                    .flat_map(|m| m.keys().map(String::as_str)),
+            )
+            .collect::<BTreeSet<_>>();
+        for label in &known {
+            if let Some(target) = services.get(*label) {
+                g.connect(source, target, "confirmed", "Зависимость depends_on")
+            }
+        }
+        for label in hints(v, rows) {
+            if !known.contains(label.as_str())
+                && let Some(target) = services.get(&label)
+            {
+                g.connect(source, target, "inferred", "Адрес в настройках подключения")
+            }
+        }
+        for volume in v["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if let Some((name, _)) = volume.split_once(':')
+                && ident(name).is_ok()
+                && model["volumes"].get(name).is_some()
+            {
+                let full = format!("{}_{name}", app.config.runtime());
+                let target = g.object("volume", &owner, name, name, &full);
+                g.connect(source, &target, "confirmed", "Именованный том Compose");
+            }
+        }
+    }
+}
+
+fn frozen(root: &Path, app: &Deployment) -> Result<(Value, Value)> {
+    let dir = runtime::control_dir(root, app);
+    let model = serde_json::from_slice(&runtime::read_limited(
+        &dir.join("compose.json"),
+        4 * 1024 * 1024,
+    )?)?;
+    // The pinned service image in compose.json is an internal release tag.
+    // Use the frozen source, never a newer checkout, to recognize DB images.
+    let source = if app.config.template.is_empty() {
+        "compose-source.yaml"
+    } else {
+        "template.yaml"
+    };
+    let original = runtime::read_limited(&dir.join(source), 256 * 1024)
+        .ok()
+        .and_then(|b| serde_saphyr::from_slice::<Value>(&b).ok())
+        .unwrap_or_default();
+    Ok((model, original))
+}
+
+fn add_app(
+    g: &mut Map,
+    app: &Deployment,
+    stack: Option<(Value, Value)>,
+    docker: &Value,
+    paths: &[Route],
+    engine: &str,
+) {
+    let c = &app.config;
+    let owner = c.id();
+    let id = g.object("instance", &owner, &owner, &owner, &owner);
+    let primary = app
+        .runtime
+        .primary
+        .as_ref()
+        .or_else(|| {
+            app.runtime
+                .targets
+                .first()
+                .filter(|_| app.runtime.targets.len() == 1)
+        })
+        .cloned()
+        .unwrap_or_default();
+    let mut services = BTreeMap::new();
+    if let Some((model, original)) = stack {
+        for name in model["services"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+        {
+            if ident(name).is_err() {
+                g.partial = true;
+                continue;
+            }
+            let ref_id = docker
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| {
+                    row["stack"] == c.runtime()
+                        && row["service"] == *name
+                        && app
+                            .runtime
+                            .targets
+                            .contains(&format!("docker:{}", field(row, "name")))
+                })
+                .map(|r| format!("docker:{}", field(r, "name")))
+                .unwrap_or_else(|| {
+                    if name == &c.service {
+                        primary.clone()
+                    } else {
+                        String::new()
+                    }
+                });
+            let is_db = database(field(&original["services"][name], "image"))
+                || database(field(&model["services"][name], "image"));
+            let svc = g.object(
+                if is_db { "database" } else { "service" },
+                &owner,
+                name,
+                name,
+                &ref_id,
+            );
+            g.connect(&id, &svc, "confirmed", "Сервис инстанса");
+            services.insert(name.clone(), svc);
+        }
+        relations(g, app, &model, &services);
+    }
+    if services.is_empty() {
+        if c.method == Method::Compose {
+            g.partial = true
+        }
+        for target in &app.runtime.targets {
+            let display = target
+                .split_once(':')
+                .map_or(target.as_str(), |(_, value)| value);
+            let name = if &primary == target {
+                c.service.as_str()
+            } else {
+                display
+            };
+            let kind = if c.method == Method::Docker && database(&c.source) {
+                "database"
+            } else {
+                "service"
+            };
+            let svc = g.object(kind, &owner, name, display, target);
+            g.connect(&id, &svc, "confirmed", "Сервис инстанса");
+            services.insert(name.into(), svc);
+        }
+    }
+    let primary = services.get(&c.service).unwrap_or(&id);
+    if c.host_port() > 0 {
+        g.binding(
+            &owner,
+            &format!("TCP {} · localhost", c.host_port()),
+            primary,
+        );
+    }
+    if c.publish > 0 {
+        g.binding(
+            &owner,
+            &format!("TCP {} · публикация по IP", c.publish),
+            primary,
+        );
+    }
+    for p in &c.ports {
+        let protocol = match p.protocol {
+            Protocol::Tcp => "TCP",
+            Protocol::Udp => "UDP",
+        };
+        let access = if p.public {
+            "публичный"
+        } else {
+            "localhost"
+        };
+        g.binding(
+            &owner,
+            &format!("{protocol} {} → {} · {access}", p.host, p.target),
+            primary,
+        );
+    }
+    for r in paths
+        .iter()
+        .filter(|r| crate::bindings::belongs_to(r, &owner))
+    {
+        let port = r.binding_port.unwrap_or(if c.host_port() > 0 {
+            c.host_port()
+        } else {
+            c.port
+        });
+        if port == 0 {
+            continue;
+        }
+        let target = g.binding(&owner, &format!("TCP {port} · приложение"), primary);
+        g.route(&owner, r, engine, &target);
+        for p in &c.paths {
+            if r.paths.contains_key(&p.prefix)
+                && let Some(service) = services.get(&p.service)
+            {
+                let key = g.binding(&owner, &format!("TCP {} · {}", p.port, p.prefix), service);
+                g.route(&owner, r, engine, &key);
+            }
+        }
+    }
+}
+pub(crate) fn executor(root: &Path, docker: &Value) -> Result<Value> {
+    let mut g = Map {
+        partial: docker.is_null(),
+        ..Default::default()
+    };
+    let paths = crate::routes::list(root)?.into_values().collect::<Vec<_>>();
+    let engine = crate::gateway::engine(root)?.as_str();
+    let active = runtime::deployment_index(root)?;
+    for (id, fingerprint) in active {
+        let Some(expected) = fingerprint else {
+            continue;
+        };
+        if g.objects.len() >= MAX_LOCAL {
+            g.partial = true;
+            break;
+        }
+        let app = runtime::active(root, &id)?;
+        ensure!(
+            app.fingerprint()? == expected,
+            "Список приложений изменился. Обновите карту"
+        );
+        let stack = (app.config.method == Method::Compose)
+            .then(|| frozen(root, &app).ok())
+            .flatten();
+        add_app(&mut g, &app, stack, docker, &paths, engine);
+    }
+    for r in &paths {
+        if !crate::bindings::custom(r) {
+            continue;
+        }
+        let Some((_, external)) = r.instance.split_once(':') else {
+            continue;
+        };
+        if let Ok((_, name)) = crate::broker::unit(external)
+            && let Some(port) = r.binding_port
+        {
+            let service = g.object("service", "", external, name, external);
+            let id = g.binding("", &format!("TCP {port} · служба"), &service);
+            g.route("", r, engine, &id);
+        }
+    }
+    Ok(json!(g))
+}
+
+pub(crate) async fn local(node: &Node) -> Result<Value> {
+    let mut g = if node.broker.enabled() {
+        serde_json::from_value::<Map>(node.broker.run(Task::Infrastructure).await?)?
+    } else {
+        let mut map = Map::default();
+        for app in node.deployments().await? {
+            add_app(&mut map, &app, None, &Value::Null, &[], "none");
+        }
+        map
+    };
+    let services = node.services.all.read().await;
+    for s in services
+        .iter()
+        .filter(|s| s.managed_by.is_none() && (s.running || s.policy.monitor || s.policy.manage))
+    {
+        let id = g.object("service", "", &s.id, &s.name, &s.id);
+        if s.kind == "docker"
+            && database(&s.description)
+            && let Some(row) = g.objects.get_mut(&id)
+        {
+            row.kind = "database".into();
+        }
+    }
+    drop(services);
+    Ok(json!(g))
+}
+
+fn allowed(policy: Option<&Policy>, node: &str, object: &Object) -> bool {
+    let Some(p) = policy else { return true };
+    if !p.permits(node, &object.owner) {
+        return false;
+    }
+    let Some(read) = permission::lookup("panel", "infrastructure") else {
+        return false;
+    };
+    if p.mode_for(read, node, &object.owner) != Mode::Allow {
+        return false;
+    }
+    // An explicit exception (including a per-project one) must not be
+    // circumvented by reading the same object on a different screen.
+    let area = match object.kind.as_str() {
+        "domain" => "domains",
+        "proxy" => "proxy",
+        "port" => "ports",
+        "volume" => "disk-overview",
+        "service" | "database" => "services",
+        _ => "projects",
+    };
+    p.rules.iter().all(|rule| {
+        rule.node != node
+            || rule.mode == Mode::Allow
+            || (!rule.resource.is_empty() && rule.resource != object.owner)
+            || (rule.operation != format!("node.{area}")
+                && (object.kind != "proxy" || rule.operation != "node.domains")
+                && (object.owner.is_empty() || rule.operation != "node.projects"))
+    })
+}
+impl Map {
+    fn merge(&mut self, node: &str, local: Map, policy: Option<&Policy>) {
+        let unrestricted = policy.is_none_or(|p| p.permits(node, ""));
+        self.partial |= local.partial && unrestricted;
+        let mut local_ids = BTreeMap::new();
+        for (key, mut item) in local.objects {
+            if !allowed(policy, node, &item) {
+                continue;
+            }
+            if self.objects.len() >= MAX_ALL {
+                self.partial = true;
+                break;
+            }
+            if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            item.node = node.into();
+            let id = format!("{node}/{key}");
+            local_ids.insert(key, id.clone());
+            self.objects.insert(id, item);
+        }
+        for link in local.links {
+            if let (Some(a), Some(b)) = (local_ids.get(&link.from), local_ids.get(&link.to)) {
+                self.links.insert(Link {
+                    from: a.clone(),
+                    to: b.clone(),
+                    evidence: link.evidence,
+                    reason: link.reason,
+                });
+            }
+        }
+    }
+    fn select(&self, node: &str, target: &str, kind: &str) -> Option<&str> {
+        self.objects
+            .iter()
+            .find(|(id, v)| match kind {
+                "instance" => v.node == node && v.kind == "instance" && v.reference == target,
+                "service" => {
+                    v.node == node
+                        && matches!(v.kind.as_str(), "service" | "database")
+                        && v.reference == target
+                }
+                _ => id.as_str() == target,
+            })
+            .map(|(k, _)| k.as_str())
+    }
+    fn impact(&self, id: &str) -> Result<Value> {
+        let selected = self.objects.get(id).context("Объект больше недоступен")?;
+        let mut reverse: BTreeMap<&str, Vec<(&str, u8)>> = BTreeMap::new();
+        for e in &self.links {
+            let trust = match e.evidence.as_str() {
+                "confirmed" => 0,
+                "manual" => 1,
+                _ => 2,
+            };
+            reverse.entry(&e.to).or_default().push((&e.from, trust));
+        }
+        // Activate an entire instance's service set for a group stop.
+        // Never propagate through an unrelated listener of the same proxy.
+        let mut levels = BTreeMap::from([(id, 0u8)]);
+        let mut queue = VecDeque::from([id]);
+        let mut included = vec![];
+        if selected.kind == "instance" {
+            for (key, item) in &self.objects {
+                if item.node == selected.node
+                    && item.owner == selected.owner
+                    && matches!(item.kind.as_str(), "service" | "database")
+                {
+                    levels.insert(key.as_str(), 0);
+                    queue.push_back(key);
+                    included.push(json!({"label":item.label,"kind":item.kind}));
+                }
+            }
+        }
+        while let Some(dst) = queue.pop_front() {
+            for &(src, weight) in reverse.get(dst).into_iter().flatten() {
+                let next = levels[dst].max(weight);
+                if levels.get(src).is_none_or(|&before| next < before) {
+                    levels.insert(src, next);
+                    queue.push_back(src);
+                }
+            }
+        }
+        let mut affected = Vec::new();
+        for (key, weight) in levels {
+            let Some(v) = self.objects.get(key) else {
+                continue;
+            };
+            if id == key || matches!(v.kind.as_str(), "proxy" | "port" | "volume") {
+                continue;
+            }
+            let same =
+                v.node == selected.node && !selected.owner.is_empty() && v.owner == selected.owner;
+            if same && (v.kind == "instance" || (selected.kind == "instance" && v.kind != "domain"))
+            {
+                continue;
+            }
+            affected.push(
+                json!({"key":key,"node":v.node,"owner":v.owner,"kind":v.kind,"label":v.label,
+                "evidence":match weight{0=>"confirmed",1=>"manual",_=>"inferred"}}),
+            );
+        }
+        Ok(json!({"affected":affected,"included":included,"partial":self.partial}))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+struct Manual {
+    from: String,
+    to: String,
+}
+impl Manual {
+    fn link(&self) -> Link {
+        Link {
+            from: self.from.clone(),
+            to: self.to.clone(),
+            evidence: "manual".into(),
+            reason: "Добавлено вручную".into(),
+        }
+    }
+}
+async fn edit(node: &Node, map: &Map, data: &Value, preview: bool) -> Result<Value> {
+    let entry = Manual {
+        from: text(data, "from")?.into(),
+        to: text(data, "to")?.into(),
+    };
+    let a = map
+        .objects
+        .get(&entry.from)
+        .context("Выберите потребителя на карте")?;
+    let b = map
+        .objects
+        .get(&entry.to)
+        .context("Выберите зависимость на карте")?;
+    ensure!(
+        a.node == text(data, "node")? && b.node == text(data, "other_node")?,
+        "Сервер изменился. Обновите карту"
+    );
+    ensure!(entry.from != entry.to, "Нельзя связать объект с собой");
+    let remove = match field(data, "action") {
+        "add" => false,
+        "remove" => true,
+        _ => bail!("Выберите действие со связью"),
+    };
+    ensure!(
+        remove
+            || !map
+                .links
+                .iter()
+                .any(|e| e.from == entry.from && e.to == entry.to && e.evidence == "confirmed"),
+        "Связь уже подтверждена конфигурацией"
+    );
+    if preview {
+        let label = |row: &Object| format!("{} · {} · {}", row.node, row.owner, row.label);
+        return Ok(json!({"from":label(a),"to":label(b)}));
+    }
+    let added = entry.clone();
+    node.db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            let mut links: Vec<Manual> = crate::store::get(&tx, MANUAL)?.unwrap_or_default();
+            if remove {
+                ensure!(links.contains(&added), "Связь уже удалена");
+                links.retain(|v| v != &added);
+            } else {
+                ensure!(!links.contains(&added), "Связь уже есть");
+                ensure!(links.len() < 512, "Уже добавлено 512 ручных связей");
+                links.push(added)
+            }
+            crate::store::put(&tx, MANUAL, &links)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    let action = if remove {
+        "Удалена"
+    } else {
+        "Добавлена"
+    };
+    node.db
+        .audit(
+            "infrastructure",
+            format!("{action} ручная связь · {} → {}", a.label, b.label),
+        )
+        .await?;
+    Ok(json!({"removed":remove,"link":entry.link()}))
+}
+
+pub async fn call(
+    hub: &Node,
+    fleet: &Fleet,
+    action: &str,
+    data: &Value,
+    policy: Option<&Policy>,
+) -> Result<Value> {
+    let node = text(data, "node")?;
+    let mut map = Map::default();
+    let available = fleet.nodes(hub).await?;
+    let read = permission::lookup("panel", "infrastructure").context("Карта недоступна")?;
+    let mut nodes = Vec::new();
+    let mut labels = BTreeMap::new();
+    let edit_link = matches!(action, "infrastructure-link" | "link-preview");
+    let all = data["all"] == true;
+    for row in available.as_array().context("Нет списка серверов")? {
+        let id = field(row, "id");
+        if id != node && !all && (!edit_link || field(data, "other_node") != id) {
+            continue;
+        }
+        if policy.is_some_and(|p| p.mode_for(read, id, "") != Mode::Allow) {
+            continue;
+        }
+        nodes.push((id.to_owned(), row["online"] == true));
+        labels.insert(id.to_owned(), field(row, "name").to_owned());
+    }
+    ensure!(labels.contains_key(node), "Сервер недоступен");
+    let mut unavailable = vec![];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut work = stream::iter(nodes)
+        .map(|(id, online)| async move {
+            let result = async {
+                ensure!(
+                    online && tokio::time::Instant::now() < deadline,
+                    "Нет связи"
+                );
+                let reply = if id == "local" {
+                    local(hub).await?
+                } else {
+                    fleet
+                        .call(&id, "monitor-infrastructure", &json!({}))
+                        .await?
+                };
+                Ok::<_, anyhow::Error>(serde_json::from_value::<Map>(reply)?)
+            };
+            let result = tokio::time::timeout_at(deadline, result).await;
+            (id, result)
+        })
+        .buffer_unordered(6);
+    while let Some((id, result)) = work.next().await {
+        if let Ok(Ok(graph)) = result {
+            map.merge(&id, graph, policy);
+        } else {
+            map.partial = true;
+            unavailable.push(id)
+        }
+    }
+    if edit_link {
+        if let Some(policy) = policy {
+            let op =
+                permission::lookup("panel", "infrastructure-link").context("Карта недоступна")?;
+            for key in ["from", "to"] {
+                let item = map
+                    .objects
+                    .get(text(data, key)?)
+                    .context("Связанный объект недоступен")?;
+                ensure!(
+                    policy.permits(&item.node, "")
+                        && policy.mode_for(op, &item.node, &item.owner) != Mode::Deny,
+                    "Нет права менять связи этого объекта"
+                );
+            }
+        }
+        return edit(hub, &map, data, action == "link-preview").await;
+    }
+    for entry in hub
+        .db
+        .load::<Vec<Manual>>(MANUAL)
+        .await?
+        .unwrap_or_default()
+    {
+        if map.objects.contains_key(&entry.from) && map.objects.contains_key(&entry.to) {
+            map.links.insert(entry.link());
+        }
+    }
+    let focus = field(data, "target");
+    let selected = map.select(node, focus, field(data, "target_type"));
+    if data["impact"] == true {
+        let selected = selected.context("Объект недоступен на карте")?;
+        let mut result = map.impact(selected)?;
+        result["nodes"] = json!(labels);
+        return Ok(result);
+    }
+    Ok(
+        json!({"objects":map.objects,"links":map.links,"selected":selected,"partial":map.partial,"unavailable":unavailable,"nodes":labels}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deploy::Runtime;
+    use std::fs;
+
+    fn shop() -> Result<Deployment> {
+        Ok(Deployment {
+            config: serde_json::from_value(
+                json!({"project":"shop","instance":"prod","service":"web","method":"compose","source":"app.yaml",
+                "port":8080,"domains":["shop.test"],"paths":[{"prefix":"/api","service":"worker","port":8001}],
+                "ports":[{"protocol":"udp","host":18082,"target":18081}]}),
+            )?,
+            runtime: Runtime {
+                release: uuid::Uuid::new_v4().simple().to_string(),
+                running: true,
+                targets: vec![
+                    "docker:web-1".into(),
+                    "docker:pg-1".into(),
+                    "docker:job-1".into(),
+                ],
+                primary: Some("docker:web-1".into()),
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn deployed_stack_consumers_come_from_receipts_and_explicit_references() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let app = shop()?;
+        let base = runtime::control_dir(root, &app);
+        fs::create_dir_all(&base)?;
+        fs::write(
+            base.parent().unwrap().join("active.json"),
+            serde_json::to_vec(&app)?,
+        )?;
+        let model = json!({"services":{
+            "web":{"depends_on":{"db":{"condition":"service_healthy"}},"environment":{"DATABASE_URL":"postgres://name:sensitive-value@db/site"}},
+            "worker":{"environment":["DB_HOST=db","SECRET=do-not-export"]},
+            "different":{"networks":["other"],"environment":{"DB_HOST":"db"}},
+            "search":{"image":"my-org/postgres:fake","environment":{"MESSAGE":"db"}},
+            "db-copy":{"image":"busybox"},
+            "db":{"image":"local-archive","volumes":["store:/var/lib/postgresql/data"]}},
+            "volumes":{"store":{}}});
+        fs::write(base.join("compose.json"), serde_json::to_vec(&model)?)?;
+        fs::write(
+            base.join("compose-source.yaml"),
+            "services:\n  db:\n    image: postgres:17-alpine\n",
+        )?;
+        fs::write(root.join("gateway"), "traefik")?;
+        fs::write(
+            root.join("routes.json"),
+            serde_json::to_vec(&json!({"shop.test":{
+                "host":"shop.test","instance":"shop:prod","target":"10.0.0.2:8080","enabled":true,"external":false,"paths":{"/api":"10.0.0.4:8001"}
+            }}))?,
+        )?;
+        let registry = json!([{"stack":app.config.runtime(),"service":"db","name":"pg-1"}]);
+        let raw = executor(root, &registry)?;
+        let exported = raw.to_string();
+        for secret in [
+            "sensitive-value",
+            "do-not-export",
+            "postgres://",
+            "10.0.0.2",
+            "DB_HOST",
+            "SECRET",
+            "DATABASE_URL",
+        ] {
+            assert!(!exported.contains(secret));
+        }
+        let mut map = Map::default();
+        map.merge("local", serde_json::from_value(raw)?, None);
+        let id = map.select("local", "docker:pg-1", "service").unwrap();
+        assert_eq!(map.objects[id].kind, "database");
+        assert_eq!(
+            map.objects
+                .values()
+                .filter(|v| v.kind == "database")
+                .count(),
+            1
+        );
+        assert!(
+            map.objects
+                .values()
+                .any(|v| v.kind == "proxy" && v.label.contains("Traefik"))
+        );
+        assert!(
+            map.objects
+                .values()
+                .any(|v| v.kind == "port" && v.label.contains("UDP 18082"))
+        );
+        assert!(
+            map.links
+                .iter()
+                .any(|e| e.from == id && map.objects[&e.to].kind == "volume")
+        );
+        let impact = map.impact(id)?;
+        let rows = impact["affected"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|v| v["label"] == "web" && v["evidence"] == "confirmed")
+        );
+        assert!(
+            rows.iter()
+                .any(|v| v["label"] == "worker" && v["evidence"] == "inferred")
+        );
+        assert!(rows.iter().any(|v| v["label"] == "shop.test"));
+        assert!(
+            !rows
+                .iter()
+                .any(|v| matches!(field(v, "label"), "search" | "different" | "db-copy"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_domains_are_not_revealed_by_proxy_labels_or_incident_edges() -> Result<()> {
+        let mut policy: Policy = serde_json::from_value(
+            json!({"targets":[{"node":"local"}],"rights":["read"],"zones":["infrastructure","network"],
+            "rules":[{"operation":"node.domains","node":"local","mode":"deny","resource":"shop:prod"}]}),
+        )?;
+        policy.prepare(&json!([{"id":"local"}]))?;
+        let mut raw = Map::default();
+        let hidden = raw.object("proxy", "shop:prod", "site", "Caddy · hidden.test", "");
+        let url = raw.object("domain", "shop:prod", "site", "hidden.test", "hidden.test");
+        let port = raw.object("port", "shop:prod", "tcp", "TCP 84", "");
+        raw.connect(&url, &hidden, "confirmed", "route");
+        raw.connect(&hidden, &port, "confirmed", "route");
+        let mut visible = Map::default();
+        visible.merge("local", raw, Some(&policy));
+        assert_eq!(visible.objects.len(), 1);
+        assert!(visible.links.is_empty());
+        assert!(!serde_json::to_string(&visible)?.contains("hidden.test"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_links_survive_restart_and_impact_handles_cycles() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = crate::store::Store::open(&tmp.path().join("db"))?;
+        let node = Node::new(store.clone(), tmp.path().into(), None);
+        let fleet = Fleet::new(store.clone());
+        for project in ["shop", "payments"] {
+            let mut item = shop()?;
+            item.config.project = project.into();
+            item.config.method = Method::Docker;
+            item.config.service.clear();
+            item.config.source = "postgres:17".into();
+            item.runtime.targets = vec![format!("docker:{project}")];
+            item.runtime.primary = item.runtime.targets.first().cloned();
+            store
+                .save(&format!("instance:{}", item.config.id()), &item)
+                .await?;
+        }
+        let map = call(
+            &node,
+            &fleet,
+            "infrastructure",
+            &json!({"node":"local"}),
+            None,
+        )
+        .await?;
+        let item = |owner: &str| {
+            map["objects"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, v)| v["kind"] == "instance" && v["owner"] == owner)
+                .unwrap()
+                .0
+                .clone()
+        };
+        let from = item("shop:prod");
+        let to = item("payments:prod");
+        let mut body =
+            json!({"node":"local","other_node":"local","action":"add","from":from,"to":to});
+        assert!(
+            call(&node, &fleet, "link-preview", &body, None).await?["from"]
+                .as_str()
+                .unwrap()
+                .contains("shop:prod")
+        );
+        call(&node, &fleet, "infrastructure-link", &body, None).await?;
+        assert!(
+            call(&node, &fleet, "infrastructure-link", &body, None)
+                .await
+                .is_err()
+        );
+        let reversed =
+            json!({"node":"local","other_node":"local","action":"add","from":to,"to":from});
+        call(&node, &fleet, "infrastructure-link", &reversed, None).await?;
+        let restarted = Node::new(store, tmp.path().into(), None);
+        let query =
+            json!({"node":"local","target_type":"instance","target":"payments:prod","impact":true});
+        let affect = call(&restarted, &fleet, "infrastructure", &query, None).await?;
+        assert_eq!(affect["affected"].as_array().unwrap().len(), 1);
+        assert_eq!(affect["affected"][0]["evidence"], "manual");
+        assert_eq!(affect["affected"][0]["label"], "shop:prod");
+        body["action"] = json!("remove");
+        call(&restarted, &fleet, "infrastructure-link", &body, None).await?;
+        assert!(
+            call(&restarted, &fleet, "infrastructure", &query, None).await?["affected"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        Ok(())
+    }
+}

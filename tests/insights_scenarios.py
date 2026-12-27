@@ -66,6 +66,52 @@ class Insights(unittest.TestCase):
             machine(self.owner,scheduler,"control/panel/"+op,dict(id=saved["id"],request_id=str(uuid.uuid4())),403)
         self.owner.send("panel/job-delete",{"id":saved["id"]})
 
+    def test_map_scope_hides_unrelated_vertices_links_and_impact_for_http_and_mcp(self):
+        other = "private:prod"
+        config = dict(project="private", instance="prod", method="docker", source="postgres:17",
+                      env={"DATABASE_URL": "not-a-public-value"})
+        runtime = dict(release="b"*32, revision="", targets=["docker:other-db"], running=True, changed=self.now)
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT INTO kv VALUES(?,?)", ("instance:"+other, json.dumps(dict(config=config,runtime=runtime))))
+        path, target = "control/panel/infrastructure", {"node":"local"}
+        self.owner.node("monitor-infrastructure", {}, 403)
+        tree = self.owner.send("panel/infrastructure", target)
+        self.assertNotIn("not-a-public-value",json.dumps(tree))
+        self.assertNotIn("never-public", json.dumps(tree))
+        by_owner = {r["owner"]:k for k,r in tree["objects"].items() if r["kind"]=="instance"}
+        link = {"node":"local", "other_node":"local", "action":"add",
+                "from":by_owner[other],"to":by_owner[self.app]}
+        reader = self.token(["infrastructure"],True)
+        denied = self.token(["applications"])
+        writer = self.owner.send("panel/api-keys",dict(action="create", name="map-author",
+            policy=policy(zones=["infrastructure"],rights=["read","change"],mode="allow")))["token"]
+        for key in [reader,denied]:
+            machine(self.owner,key,path+"-link",operation(**link),403)
+        machine(self.owner,denied,path,target,403)
+        proposal=machine(self.owner,writer,path+"-link",operation(**link),202)
+        self.assertEqual(proposal["state"],"pending")
+        self.assertIn(other,proposal["summary"]["Потребитель"])
+        inspect=target|dict(target_type="instance",target=self.app,impact=True)
+        self.assertFalse(machine(self.owner,writer,path,inspect)["affected"])
+        self.owner.send("panel/decision",dict(id=proposal["operation_id"],approve=True))
+        self.assertEqual(machine(self.owner,writer,path,inspect)["affected"][0]["label"],other)
+        self.assertFalse(machine(self.owner,reader,path,inspect)["affected"])
+        selected=machine(self.owner,reader,path,target|dict(all=True,target=other,target_type="instance"))
+        self.assertIsNone(selected["selected"])
+        self.assertTrue(all(r["owner"]==self.app for r in selected["objects"].values()))
+        self.assertNotIn(by_owner[other],json.dumps(selected))
+        for key,allowed in [(reader,True),(denied,False)]:
+            rpc=dict(jsonrpc="2.0",id=4,method="tools/call",params=dict(name="panel_infrastructure",arguments=target))
+            result=machine(self.owner,key,"mcp",rpc)["result"]
+            self.assertEqual(result["isError"],not allowed)
+            self.assertNotIn(other,json.dumps(result))
+        self.owner.send("panel/infrastructure-link",link|dict(action="remove"))
+        self.assertFalse(machine(self.owner,writer,path,inspect)["affected"])
+        paths=machine(self.owner,reader,"openapi.json")["paths"]
+        for op in ["ssh-users","ssh-access","ssh-plan","ssh-apply"]:
+            self.assertIn("/nodes/{node}/"+op,paths)
+            machine(self.owner,reader,"control/nodes/local/"+op,{},403)
+
     def test_build_bound_reports_defer_and_replacement(self):
         node=self.owner.node
         self.assertFalse(node("dependencies",dict(id=self.app))["reported"])

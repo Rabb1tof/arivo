@@ -416,6 +416,7 @@ async function run() {
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./server_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./insights_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
     await nav('settings');
     await by('.section-links [data-id=appearance]').click();

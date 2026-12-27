@@ -121,6 +121,18 @@ export async function overview(signal) {
         : ''
     }
     ${monitor ? '' : securityStrip(accessSummary)}
+    ${
+      !monitor && state.serverTools
+        ? html`<details class="server-manage">
+            <summary>Управление сервером</summary>
+            <div class="actions">
+              ${button('go', 'Все серверы', { id: 'nodes', symbol: 'server' })}
+              ${button('go', 'Карта', { id: 'infrastructure', symbol: 'projects' })}
+              ${state.nodes.find((n) => n.id === state.node)?.control !== false ? button('ssh-open', 'Пользователи и SSH', { id: state.node, symbol: 'terminal' }) : ''}
+            </div>
+          </details>`
+        : ''
+    }
     ${checks ? attention(projects, checks.items) : ''}
     <section id="home-projects">
       ${heading('Проекты', primary('go', 'Развернуть', 'plus', 'deploy'))} ${projectTable(projects)}

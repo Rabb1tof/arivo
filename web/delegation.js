@@ -26,6 +26,7 @@ import {
   bytes,
 } from './components.js';
 import { state, panel, call, mutate, refresh, go, clearSession, signedIn } from './client.js';
+import { stopMessage } from './infrastructure.js';
 import { nodeName } from './targets.js';
 
 const roles = { viewer: 'Наблюдатель', operator: 'Оператор', owner: 'Владелец' };
@@ -37,6 +38,8 @@ const zones = {
   advisories: 'Исправления и поддержка',
   addresses: 'Полные IP обращений',
   servers: 'Серверы',
+  infrastructure: 'Карта инфраструктуры',
+  ssh: 'Пользователи Linux и SSH',
   applications: 'Приложения',
   services: 'Сервисы',
   systemd: 'Автозапуск и лимиты systemd',
@@ -606,6 +609,8 @@ export async function memberPage(signal) {
       }
       ${can('deploy') ? button('member-install', 'Развернуть образ', { kind: 'primary', symbol: 'plus' }) : ''}
       ${can('access-log') ? button('go', 'Обращения', { id: 'requests', symbol: 'events' }) : ''}
+      ${state.serverTools && state.access.policy.operations.includes('panel.infrastructure') ? button('go', 'Карта', { id: 'infrastructure' }) : ''}
+      ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', 'Пользователи и SSH', { id: node }) : ''}
       ${
         apps.length
           ? apps.map((row) =>
@@ -647,16 +652,17 @@ function afterAction(reply) {
   refreshBell();
   refresh();
 }
-on('member-lifecycle', (value, b) => {
+on('member-lifecycle', async (value, b) => {
   const [id, action] = value.split('|');
-  confirmAction(
-    b.textContent + '?',
-    html`<p>${title(state.node)} · ${id}</p>`,
-    b.textContent,
-    async () => {
-      afterAction(await mutate('lifecycle', { id, action }));
-    },
-  );
+  const node = state.node;
+  const warning = title(node) + ' · ' + id;
+  const message = action === 'stop' ? await stopMessage(warning, 'instance', id) : warning;
+  if (!b.isConnected || node !== state.node) return;
+  confirmAction(b.textContent + '?', message, b.textContent, async () => {
+    if (!b.isConnected || node !== state.node)
+      throw Error('Сервер изменился. Откройте проект заново.');
+    afterAction(await mutate('lifecycle', { id, action }, node));
+  });
 });
 on('member-install', () => {
   const t = state.access.policy.targets.find((t) => t.node === state.node);
@@ -839,6 +845,10 @@ on('review-op', (id) => {
   );
 });
 function impact(row) {
+  if (row.operation === 'node.ssh-apply')
+    return 'Ключ даёт системный доступ. Проверьте отпечаток, срок и независимый способ входа. Отзыв не завершает открытый сеанс.';
+  if (row.operation === 'panel.infrastructure-link')
+    return 'Изменится только ручная запись на карте. Настройки служб и сети сохранятся.';
   if (row.operation === 'node.cleanup-run')
     return 'Удаление необратимо. Изменение состава или правил отменит этот план.';
   if (row.operation === 'node.disk-mount')

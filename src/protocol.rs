@@ -197,6 +197,33 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("plan", "string", op.name == "disk-mount"),
             ("confirm", "boolean", op.name == "disk-mount"),
         ],
+        "ssh-access" => &[("user", "string", true)],
+        "ssh-plan" | "ssh-apply" => &[
+            ("user", "string", true),
+            ("recovery", "string", true),
+            ("action", "string", true),
+            ("key", "string", false),
+            ("minutes", "integer", false),
+            ("id", "string", false),
+            ("prepared", "integer", op.name == "ssh-apply"),
+            ("plan", "string", op.name == "ssh-apply"),
+            ("verified_access", "boolean", op.name == "ssh-apply"),
+            ("confirm", "boolean", op.name == "ssh-apply"),
+        ],
+        "infrastructure" => &[
+            ("node", "string", true),
+            ("all", "boolean", false),
+            ("target", "string", false),
+            ("target_type", "string", false),
+            ("impact", "boolean", false),
+        ],
+        "infrastructure-link" => &[
+            ("node", "string", true),
+            ("other_node", "string", true),
+            ("from", "string", true),
+            ("to", "string", true),
+            ("action", "string", true),
+        ],
         "unit-info" => &[("id", "string", true)],
         "unit-plan" | "unit-apply" => &[
             ("id", "string", true),
@@ -471,6 +498,26 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
     }
     match op.name {
+        "ssh-plan" | "ssh-apply" => {
+            fields["action"] = json!({"enum":["grant","revoke"]});
+            fields["recovery"] = json!({"type":"string","description":"Локальный пользователь с другим постоянным ключом для резервного входа"});
+            fields["minutes"] = json!({"type":"integer","minimum":15,"maximum":1440,"description":"Срок доступа в минутах от времени предпросмотра, для grant"});
+            fields["key"] = json!({"type":"string","maxLength":16384,"description":"Одна строка публичного ключа для grant. Приватные ключи запрещены"});
+            fields["id"] = json!({"type":"string","format":"uuid","description":"Разрешение из ssh-access, для revoke"});
+            if op.name == "ssh-apply" {
+                fields["verified_access"] = json!({"const":true,"description":"Проверен независимый вход по резервному ключу"});
+                fields["confirm"] = json!({"const":true});
+            }
+        }
+        "infrastructure" => {
+            fields["target_type"] = json!({"enum":["instance","service","key"]});
+            fields["target"] = json!({"type":"string","description":"Ключ объекта или полное имя инстанса/службы согласно target_type"});
+        }
+        "infrastructure-link" => {
+            fields["action"] = json!({"enum":["add","remove"]});
+            fields["from"] = json!({"type":"string","description":"Ключ потребителя с карты"});
+            fields["to"] = json!({"type":"string","description":"Ключ зависимости с карты"});
+        }
         "unit-plan" | "unit-apply" => {
             fields["action"] = json!({"enum":["enable","disable","limits"]});
             fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{

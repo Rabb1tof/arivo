@@ -306,6 +306,31 @@ pub(super) async fn submit(
             ));
         }
     }
+    if op.name == "ssh-apply" {
+        let checked = node_call(s, node, "ssh-plan", data.clone()).await?;
+        ensure!(
+            data["confirm"] == true
+                && data["verified_access"] == true
+                && data["prepared"] == checked["prepared"]
+                && text(&data, "plan")? == text(&checked, "plan")?,
+            "План SSH изменился. Проверьте доступ заново"
+        );
+        details = json!({"Пользователь Linux":checked["user"],"Действие":if checked["action"]=="grant"{"Выдать временный доступ"}else{"Отозвать временный доступ"},
+            "Отпечаток":checked["fingerprint"],"Срок до (UTC)":time::OffsetDateTime::from_unix_timestamp(checked["expires"].as_i64().context("Укажите срок")?)?.to_string(),
+            "Резервная учётная запись":checked["recovery"]});
+    }
+    if op.name == "infrastructure-link" {
+        let plan = crate::topology::call(
+            &s.node,
+            &s.fleet,
+            "link-preview",
+            &data,
+            Some(&fresh.policy),
+        )
+        .await?;
+        details["Потребитель"] = plan["from"].clone();
+        details["Зависимость"] = plan["to"].clone();
+    }
     if op.name == "disk-mount" {
         let target = text(&data, "target")?;
         crate::disks::mount_unit(target)?;

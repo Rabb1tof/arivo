@@ -454,6 +454,7 @@ async fn auth_handler(
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
             info["access_version"] = json!(6);
+            info["server_tools"] = json!(true);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});
                 if let Some(id) = g.member {
@@ -770,6 +771,9 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         | "app-update-start" | "app-update-resume" | "app-update-stop" | "probe-list"
         | "probe-options" | "probe-save" | "probe-run" | "probe-delete" | "probe-pause"
         | "diagnose" => maintenance::call(s, action, data).await,
+        "infrastructure" | "infrastructure-link" => {
+            crate::topology::call(&s.node, &s.fleet, action, &data, None).await
+        }
         "access" => Ok(s.access.describe(&s.node)),
         "access-check" => {
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;
