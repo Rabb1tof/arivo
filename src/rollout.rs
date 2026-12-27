@@ -209,7 +209,7 @@ impl Rollout {
         for row in nodes.as_array_mut().context("Нет списка узлов")? {
             let needs_new_agent = row["local"] != true
                 && track != Track::Installed
-                && !crate::fleet::Fleet::supports_tracks(field(row, "version"));
+                && !crate::fleet::Fleet::at_least(field(row, "version"), (0, 11, 0));
             if needs_new_agent {
                 row["track_unsupported"] = json!(true);
             }
