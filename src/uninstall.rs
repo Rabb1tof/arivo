@@ -59,6 +59,7 @@ struct App {
     tags: BTreeSet<String>,
     images: BTreeMap<String, String>,
     releases: BTreeSet<String>,
+    dns_files: BTreeSet<String>,
     kept_work: BTreeSet<String>,
     kept_volumes: BTreeMap<String, String>,
     clones: BTreeSet<String>,
@@ -265,6 +266,17 @@ impl App {
                 "Не удалось подтвердить владельца сервиса {service}"
             );
             self.tags.insert(tag);
+        }
+        // The ACL is generated only for the verified CoreDNS service.
+        // Bind it to this exact release, including a failed Compose start
+        // which may not have an active manifest yet.
+        let mount = &model["services"]["dns"]["configs"][0];
+        if model["services"]["app"]["network_mode"] == "service:dns"
+            && mount["target"] == "/etc/coredns/Corefile"
+            && let Some(source) = mount["source"].as_str()
+            && model["configs"][source]["file"] == "./Corefile"
+        {
+            self.dns_files.insert(rel.into());
         }
         if let Some(volumes) = model["volumes"].as_object() {
             for (name, options) in volumes {
@@ -897,7 +909,7 @@ fn check_control(dir: &Path, app: &App) -> Result<()> {
                 let file = file?;
                 let meta = file.metadata()?;
                 ensure!(
-                    matches!(
+                    (matches!(
                         file.file_name().to_str(),
                         Some(
                             "manifest.json"
@@ -913,7 +925,13 @@ fn check_control(dir: &Path, app: &App) -> Result<()> {
                                 | "outline.crt"
                                 | "outline.key"
                         )
-                    ) && meta.is_file()
+                    ) || (file.file_name() == "Corefile"
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|rel| app.dns_files.contains(rel))
+                        && meta.mode() & 0o777 == 0o444))
+                        && meta.is_file()
                         && meta.uid() == 0
                         && meta.mode() & 0o022 == 0,
                     "Посторонний файл в описании релиза"
