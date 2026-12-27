@@ -212,17 +212,34 @@ async fn read(s: &Web, id: Uuid) -> Result<Rule> {
         .await?
         .context("Правило не найдено")
 }
-pub(super) async fn authorize(s: &Web, p: &Policy, action: &str, data: &Value) -> Result<()> {
+pub(super) async fn authorize(
+    s: &Web,
+    p: &Policy,
+    origin: &Origin,
+    action: &str,
+    data: &Value,
+) -> Result<()> {
     if action == "trigger-list" {
         return Ok(());
     }
     let node = text(data, "node")?;
+    // Check ownership before the approval summary can expose a rule.
+    let saved = if action != "trigger-test"
+        && (action != "trigger-save" || !field(data, "id").is_empty())
+    {
+        let r = read(s, uuid(data)?).await?;
+        ensure!(
+            origin.manages(&r.author) && r.node == node,
+            "Правило недоступно"
+        );
+        Some(r)
+    } else {
+        None
+    };
     let rule = if action == "trigger-save" || action == "trigger-test" {
         Spec::parse(data)?
     } else {
-        let r = read(s, uuid(data)?).await?;
-        ensure!(r.node == node, "Правило другого сервера");
-        r.spec
+        saved.context("Правило не найдено")?.spec
     };
     rule.rights(Some(p), node, action != "trigger-test")?;
     Ok(())

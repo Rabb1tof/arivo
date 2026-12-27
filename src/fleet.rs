@@ -171,6 +171,7 @@ impl Link {
             "package-list" | "package-install-plan" | "package-upgrade-plan" | "template-plan" => {
                 220
             }
+            "care-receipt" => 25,
             "dependency-plan" => 900,
             "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
             | "package-install" => 7500,
@@ -319,8 +320,20 @@ impl Fleet {
         Ok(item)
     }
 
+    pub(crate) async fn care_receipt(&self, id: &str, query: &Value) -> Result<Value> {
+        ensure!(self.device(id).await?.control, "Агент в режиме наблюдения");
+        let link = self.link(id).await?;
+        ensure!(
+            Self::at_least(&link.version, (0, 13, 0)),
+            "Агент не поддерживает проверку результата обслуживания"
+        );
+        link.request("care-receipt", query).await
+    }
     pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
-        ensure!(op != "transfer-source", "Недоступная операция");
+        ensure!(
+            !matches!(op, "transfer-source" | "care-receipt"),
+            "Недоступная операция"
+        );
         let d = self.device(id).await?;
         ensure!(
             Self::allowed(op, d.control, d.updates),
@@ -1051,6 +1064,8 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                                     Ok(item)=>serde_json::to_value(item).map_err(Into::into),
                                     Err(e)=>Err(e)
                                 }
+                            }else if f.kind=="care-receipt"{
+                                node.care_receipt(&data).await
                             }else{
                                 let work=trace.scope(node.call(&f.kind,data));
                                 tokio::pin!(work);
