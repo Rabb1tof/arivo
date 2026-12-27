@@ -59,6 +59,7 @@ struct App {
     tags: BTreeSet<String>,
     images: BTreeMap<String, String>,
     releases: BTreeSet<String>,
+    network_configs: BTreeMap<String, &'static str>,
     kept_work: BTreeSet<String>,
     kept_volumes: BTreeMap<String, String>,
     clones: BTreeSet<String>,
@@ -265,6 +266,24 @@ impl App {
                 "Не удалось подтвердить владельца сервиса {service}"
             );
             self.tags.insert(tag);
+        }
+        // Authorize only the generated file mounted by this exact release.
+        // A failed Compose start may not have an active manifest yet.
+        let mount = &model["services"]["dns"]["configs"][0];
+        if model["services"]["app"]["network_mode"] == "service:dns"
+            && mount["target"] == "/etc/coredns/Corefile"
+            && let Some(source) = mount["source"].as_str()
+            && model["configs"][source]["file"] == "./Corefile"
+        {
+            self.network_configs.insert(rel.into(), "Corefile");
+        }
+        let mount = &model["services"]["app"]["configs"][0];
+        if services.len() == 1
+            && mount["target"] == "/etc/headscale/config.yaml"
+            && let Some(source) = mount["source"].as_str()
+            && model["configs"][source]["file"] == "./headscale.yaml"
+        {
+            self.network_configs.insert(rel.into(), "headscale.yaml");
         }
         if let Some(volumes) = model["volumes"].as_object() {
             for (name, options) in volumes {
@@ -897,7 +916,7 @@ fn check_control(dir: &Path, app: &App) -> Result<()> {
                 let file = file?;
                 let meta = file.metadata()?;
                 ensure!(
-                    matches!(
+                    (matches!(
                         file.file_name().to_str(),
                         Some(
                             "manifest.json"
@@ -913,7 +932,13 @@ fn check_control(dir: &Path, app: &App) -> Result<()> {
                                 | "outline.crt"
                                 | "outline.key"
                         )
-                    ) && meta.is_file()
+                    ) || (entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|rel| app.network_configs.get(rel))
+                        .is_some_and(|name| file.file_name() == *name)
+                        && meta.mode() & 0o777 == 0o444))
+                        && meta.is_file()
                         && meta.uid() == 0
                         && meta.mode() & 0o022 == 0,
                     "Посторонний файл в описании релиза"

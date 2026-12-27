@@ -142,6 +142,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     }
     if (op === 'backup-verify') {
       assert.equal(body.snapshot, status.items[0].snapshot);
+      if (app.template === 'headscale') assert.equal(body.keep, false);
       status.items[0].checked = 1770000040;
       return send({ result: { services: 3, volumes: 1, databases: 1, port: 5678 } });
     }
@@ -192,6 +193,16 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('backup-restore').click();
     await field('keep').waitFor();
     await submit();
+    app.template = 'headscale';
+    await act('backup-finish').click();
+    await by('[data-ephemeral=yes] [data-action=backup-restore]').click();
+    await by('dialog')
+      .getByText(/удалён сразу после проверки/)
+      .waitFor();
+    assert.equal(await by('dialog [name=keep]').count(), 0);
+    await assertNoOverflow(page);
+    await submit();
+    app.template = 'n8n';
     await act('backup-finish').click();
     await act('backup-schedule').click();
     assert.equal(await field('job_action').inputValue(), 'backup');

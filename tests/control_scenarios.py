@@ -71,6 +71,37 @@ class Delegation(unittest.TestCase):
         self.owner.send("panel/release-track",{"track":"file:///other"},400)
         self.owner.node("system-update",dict(action="apply",version="5.6.7-rc.1",request_id=str(uuid.uuid4())),400)
 
+    def test_dns_settings_require_a_complete_grant_for_each_row_in_either_order(self):
+        dns=dict(interface="lan0",address="10.12.0.1",clients=["10.12.0.2/32"],confirm=True)
+        with sqlite3.connect(self.db) as conn:
+            for name in ("alpha","beta"):
+                cfg=dict(project=name,instance="prod",method="compose",template="adguard-home",
+                         source="templates/adguard-home/compose.yaml",dns=dns)
+                runtime=dict(release="a"*32,targets=[],running=False,changed=1,revision="")
+                conn.execute("INSERT INTO kv(k,v) VALUES(?,?)",
+                             ("instance:"+name+":prod",json.dumps(dict(config=cfg,runtime=runtime))))
+        self.assertEqual(len([r for r in self.owner.node("projects") if r.get("dns")]),2)
+        limited=policy(zones=["applications"])
+        combined=policy(zones=["applications","network"],rules=[
+            dict(node="local",operation="node.projects",resource="beta:prod",mode="deny")])
+        for i,(direct,other) in enumerate(((limited,combined),(combined,limited),
+                                           (limited,policy(zones=["network"])))):
+            name="reviewer"+str(i)
+            group=self.owner.send("panel/team",dict(action="group-create",name="group"+str(i),
+                                                    role="operator",policy=other))["group"]["id"]
+            invite=self.owner.send("panel/team",dict(action="invite",name=name,
+                role="operator",groups=[group],policy=direct))
+            guest=Panel(self.owner.base)
+            guest.token=guest.send("auth/join",dict(name=name,code=invite["code"],
+                password=uuid.uuid4().hex))["token"]
+            rows={r["id"]:r for r in guest.node("projects")}
+            self.assertEqual(set(rows),{"alpha:prod","beta:prod"})
+            self.assertNotIn("dns",rows["beta:prod"])
+            if i==2:
+                self.assertNotIn("dns",rows["alpha:prod"])
+            else:
+                self.assertEqual(rows["alpha:prod"]["dns"],dns)
+
     def test_scoped_login_invite_revoke_and_server_side_filters(self):
         for project in ("shop","other"):
             for instance in ("dev","prod"):

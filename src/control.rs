@@ -613,6 +613,17 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Требуется доступ к подключениям"
         );
     }
+    if matches!(op.name, "deploy" | "preview") && data["config"]["template"] == "adguard-home" {
+        let options =
+            permission::lookup("node", "dns-options").context("Проверка DNS недоступна")?;
+        ensure!(
+            p.mode_for(options, node, "") == Mode::Allow,
+            "Для публикации DNS нужен доступ к сетевым настройкам выбранного сервера"
+        );
+        if op.name == "deploy" {
+            return Ok(Mode::Ask);
+        }
+    }
     if matches!(op.name, "placement-review" | "placement-start") && !p.templates.is_empty() {
         ensure!(
             p.templates.iter().any(|v| data["config"]["template"] == *v),
@@ -664,6 +675,7 @@ async fn dispatch(
                         | "projects"
                         | "deployment-tasks"
                         | "templates"
+                        | "template-plan"
                         | "personal-templates"
                         | "package-list"
                         | "package-requirements"
@@ -703,8 +715,11 @@ async fn dispatch(
 
 // Lists and successful mutations both return instance metadata. Neither
 // grants a delegated caller the owner's source credentials or launch settings.
-fn redact_instance(value: &mut Value) {
+fn redact_instance(value: &mut Value, show_dns: bool) {
     if let Some(obj) = value.as_object_mut() {
+        if !show_dns {
+            obj.remove("dns");
+        }
         for key in [
             "connections",
             "build",
@@ -712,7 +727,6 @@ fn redact_instance(value: &mut Value) {
             "env",
             "variables",
             "compose_yaml",
-            "dns",
         ] {
             obj.remove(key);
         }
@@ -853,13 +867,15 @@ async fn execute(
             }
         }
         "deploy" | "lifecycle" | "bind-domains" | "template-apply" | "dependency-apply" => {
-            redact_instance(&mut value);
+            redact_instance(&mut value, false);
         }
-        "template-plan" => {
-            // A newer agent may include private network bindings that
-            // this panel cannot authorize.
-            if let Some(obj) = value.as_object_mut() {
-                obj.remove("dns");
+        "template-plan"
+            if !permission::lookup("node", "dns-options").is_some_and(|required| {
+                readers().any(|grant| grant.mode_for(required, node, "") == Mode::Allow)
+            }) =>
+        {
+            if let Some(report) = value.as_object_mut() {
+                report.remove("dns");
             }
         }
         "projects" | "deployment-tasks" => {
@@ -869,15 +885,25 @@ async fn execute(
                 "target"
             };
             let rows = value.as_array_mut().context("Неверный ответ агента")?;
-            rows.retain(|r| {
-                readers().any(|p| {
-                    p.permits(node, field(r, attr))
-                        && p.mode_for(op, node, field(r, attr)) == Mode::Allow
-                })
+            let dns = permission::lookup("node", "dns-options");
+            rows.retain_mut(|row| {
+                let id = field(row, attr);
+                let mut grants = readers()
+                    .filter(|grant| {
+                        grant.permits(node, id) && grant.mode_for(op, node, id) == Mode::Allow
+                    })
+                    .peekable();
+                if grants.peek().is_none() {
+                    return false;
+                }
+                // DNS bindings must be visible under a single grant for this row.
+                let show_dns = row.get("dns").is_some()
+                    && dns.is_some_and(|required| {
+                        grants.any(|grant| grant.mode_for(required, node, "") == Mode::Allow)
+                    });
+                redact_instance(row, show_dns);
+                true
             });
-            for row in rows {
-                redact_instance(row);
-            }
         }
         "templates" => {
             if let Some(rows) = value.as_array_mut() {

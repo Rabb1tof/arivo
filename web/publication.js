@@ -1,3 +1,4 @@
+import { privateDns, headscale } from './network-templates.js';
 import {
   html,
   icon,
@@ -250,6 +251,8 @@ function addressRow(p, url, canEdit) {
 }
 
 export function publication(p, direct = false, canEdit = true) {
+  if (p.template === 'adguard-home') return privateDns(p, canEdit);
+  if (p.template === 'headscale') return headscale(p, canEdit);
   if (!p.port && p.template && p.ports?.length) return templateAccess(p, canEdit);
   if (
     [

@@ -361,6 +361,47 @@ fn rejects_binds_hidden_from_host_mountinfo_and_replaced_or_external_volumes() -
 }
 
 #[test]
+fn dns_file_is_owned_only_by_the_release_with_the_exact_gate_mount() -> Result<()> {
+    let key = "arivo-0123456789abcdef";
+    let service = |id: &str| {
+        json!({"image":format!("{key}-{id}:{}",&RELEASE[..12]),
+        "labels":{"io.arivo.instance":key,"io.arivo.release":&RELEASE[..12]}})
+    };
+    let mut model = json!({"services":{"dns":service("dns"),"app":service("app")},
+        "configs":{"acl-1234":{"file":"./Corefile"}}});
+    model["services"]["app"]["network_mode"] = json!("service:dns");
+    model["services"]["dns"]["configs"] =
+        json!([{"target":"/etc/coredns/Corefile","source":"acl-1234"}]);
+    let mut app = App::default();
+    app.compose_assets(key, RELEASE, &model)?;
+    assert_eq!(app.network_configs.get(RELEASE), Some(&"Corefile"));
+    assert!(!app.network_configs.contains_key(&"a".repeat(32)));
+    for (field, invalid) in [
+        ("/services/app/network_mode", "host"),
+        ("/services/dns/configs/0/target", "/other"),
+        ("/services/dns/configs/0/source", "missing"),
+        ("/configs/acl-1234/file", "../Corefile"),
+    ] {
+        let mut bad = model.clone();
+        *bad.pointer_mut(field).unwrap() = json!(invalid);
+        let mut app = App::default();
+        app.compose_assets(key, RELEASE, &bad)?;
+        assert!(app.network_configs.is_empty());
+    }
+    let mut app = App::default();
+    let mut head = json!({"services":{"app":service("app")},"configs":{"control":{"file":"./headscale.yaml"}}});
+    head["services"]["app"]["configs"] =
+        json!([{"target":"/etc/headscale/config.yaml","source":"control"}]);
+    app.compose_assets(key, RELEASE, &head)?;
+    assert_eq!(app.network_configs.get(RELEASE), Some(&"headscale.yaml"));
+    head["configs"]["control"]["file"] = json!("../headscale.yaml");
+    let mut other = App::default();
+    other.compose_assets(key, RELEASE, &head)?;
+    assert!(other.network_configs.is_empty());
+    Ok(())
+}
+
+#[test]
 fn unchanged_project_name_does_not_authorize_another_instance_or_modified_compose_definition()
 -> Result<()> {
     let own = deployment(Method::Compose, "prod")?;

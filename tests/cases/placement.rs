@@ -27,6 +27,35 @@ async fn done(c: &Cluster, store: &Placements, id: &Value) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn headscale_requires_an_independent_domain_and_identity_on_each_server() -> Result<()> {
+    use crate::deploy::{Config, Deployment};
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let cfg = json!({"template":"headscale","method":"compose","service":"app","project":"mesh",
+        "instance":"prod","port":8080,"source":"templates/headscale/compose.yaml","domains":["mesh.test"]});
+    let config: Config = serde_json::from_value(cfg.clone())?;
+    config.validate()?;
+    let item = Deployment {
+        config,
+        runtime: crate::deploy::Runtime::default(),
+    };
+    c.hub.node.db.save("instance:mesh:prod", &item).await?;
+    for data in [
+        json!({"mode":"deploy","targets":[c.first.id,c.second.id],"config":cfg}),
+        json!({"mode":"copy","source":"local","targets":[c.first.id],"instance":"mesh:prod","data_ready":true}),
+        json!({"mode":"move","source":"local","targets":[c.first.id],"instance":"mesh:prod","data_ready":true}),
+    ] {
+        let err = invoke(&c, &store, "placement-review", data)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Headscale"), "{err}");
+    }
+    assert!(c.first.machine.node.tasks.list().is_empty());
+    assert!(c.second.machine.node.tasks.list().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn fleet_deploy_preflights_every_grant_and_binds_the_confirmed_config() -> Result<()> {
     let c = Cluster::new(false, false).await?;
     let store = Placements::default();

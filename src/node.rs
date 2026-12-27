@@ -132,6 +132,7 @@ impl Node {
             op,
             "overview"
                 | "ports"
+                | "dns-options"
                 | "proxy"
                 | "proxy-ca"
                 | "history"
@@ -603,6 +604,13 @@ impl Node {
             "proxy" if !self.broker.enabled() => Ok(
                 json!({"managed":false,"engine":"none","running":false,"routes":[],"sites":[],"conflicts":[]}),
             ),
+            "dns-options" => {
+                self.broker
+                    .run(crate::broker::Task::DnsOptions {
+                        id: field(&data, "id").to_owned(),
+                    })
+                    .await
+            }
             "ports" if !self.broker.enabled() => Ok(
                 json!({"active":false,"listeners":[],"apps":{},"rules":[],"unknown":[],"warnings":[],"reason":"Для просмотра портов установите исполнитель Arivo на сервере."}),
             ),

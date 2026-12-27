@@ -76,6 +76,13 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 "domains":{"type":"array","items":{"type":"string"}},"env":{"type":"object","writeOnly":true},
                 "connections":{"type":"object","description":"Только идентификаторы разрешённых подключений"}},
                 "example":{"project":"demo","instance":"test","method":"docker","source":"nginx:alpine","port":80}});
+            fields["config"]["properties"]["bind"] = json!({"type":"integer","oneOf":[{"const":0},{"minimum":1024,"maximum":65535}],"description":"0 или локальный порт. Для панели AdGuard Home нужен локальный порт от 1024 без внешней публикации и доменов"});
+            fields["config"]["properties"]["dns"] = json!({"type":"object","description":"Только adguard-home. Привязка TCP и UDP 53 к частному IPv4 из dns-options. При установке владелец подтверждает доступ.",
+                "required":["interface","address","clients","confirm"],"additionalProperties":false,
+                "properties":{"interface":{"type":"string"},"address":{"type":"string","format":"ipv4"},
+                    "clients":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Частные IPv4 и подсети CIDR клиентов без пересечений"},
+                    "confirm":{"const":true}}});
+            fields["config"]["properties"]["template"] = json!({"type":"string","description":"headscale требует один домен HTTPS и порт 8080. adguard-home требует bind, dns, порт 3000 и ADMIN_PASSWORD для первой установки"});
             fields["edit"] = json!({"type":"boolean"});
             fields["update_id"] = json!({"type":"string","description":"Вместо config для обновления ранее проверенной версии"});
             fields["preview"] = json!({"type":"string","description":"Хеш из ответа preview обязателен для Compose"});
@@ -443,6 +450,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("document", "object", true),
             ("confirm", "boolean", true),
         ],
+        "dns-options" => &[("id", "string", false)],
         "dependency-requests" => &[("id", "string", true)],
         "dependency-plan" => &[
             ("id", "string", true),

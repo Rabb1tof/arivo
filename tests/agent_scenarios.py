@@ -168,6 +168,10 @@ class AgentTests(LinuxFixture, unittest.TestCase):
                 self.assertTrue(missing["down_since"])
                 send("delete",request|dict(confirm=True))
 
+    def test_network_templates_mcp_and_http_require_review(self):
+        from network_permissions import check_access
+        check_access(self, agent, join)
+
     def test_migration_state_requires_both_nodes_and_does_not_expose_wire_commands(self):
         import sqlite3
         import uuid

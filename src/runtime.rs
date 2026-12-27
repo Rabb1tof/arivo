@@ -126,6 +126,7 @@ pub(crate) fn deployment_index(
 pub(crate) struct Reservation {
     pub owner: String,
     pub ports: Vec<crate::deploy::ContainerPort>,
+    pub dns: Option<crate::network_templates::Access>,
     pub host: u16,
     pub published: u16,
     pub running: bool,
@@ -146,6 +147,8 @@ pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
         bind: u16,
         #[serde(default)]
         ports: Vec<crate::deploy::ContainerPort>,
+        #[serde(default)]
+        dns: Option<crate::network_templates::Access>,
         #[serde(default)]
         publish: u16,
         #[serde(default)]
@@ -182,6 +185,7 @@ pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
                 list.push(Reservation {
                     owner,
                     ports: cfg.ports,
+                    dns: cfg.dns,
                     method: cfg.method,
                     host: cfg.method.host_port(cfg.port, cfg.bind, cfg.direct),
                     published: cfg.publish,
@@ -1290,6 +1294,10 @@ pub async fn deploy(
 /// private TCP binding in ports even when its primary web port is zero.
 pub(crate) fn validate_received(cfg: &Config) -> Result<()> {
     cfg.validate()?;
+    ensure!(
+        cfg.dns.is_none() && !matches!(cfg.template.as_str(), "adguard-home" | "headscale"),
+        "Настройте сетевой шаблон заново на целевом сервере"
+    );
     let local_database = matches!(cfg.template.as_str(), "postgres" | "mariadb" | "redis")
         && cfg.ports.len() == 1
         && !cfg.ports[0].public
@@ -1415,11 +1423,19 @@ fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()
     old.publish = current.publish;
     old.direct_public = current.direct_public;
     old.ports.clone_from(&current.ports);
+    old.dns.clone_from(&current.dns);
     // A previous container image must not re-enable a revoked proxy secret.
     // These recipes take their access settings exclusively from the env file.
     if matches!(
         current.template.as_str(),
-        "telemt" | "outline" | "gost" | "amneziawg" | "wg-easy" | "3x-ui"
+        "telemt"
+            | "outline"
+            | "gost"
+            | "amneziawg"
+            | "wg-easy"
+            | "3x-ui"
+            | "adguard-home"
+            | "headscale"
     ) {
         old.env.clone_from(&current.env);
         old.bind = current.bind;

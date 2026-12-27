@@ -110,6 +110,19 @@ async fn command(
     }
 }
 
+fn validate_placement(cfg: &Config) -> Result<()> {
+    cfg.validate()?;
+    ensure!(
+        cfg.dns.is_none(),
+        "Для DNS укажите интерфейс и клиентов отдельно на целевом сервере"
+    );
+    ensure!(
+        cfg.template != "headscale",
+        "Для Headscale создайте отдельный экземпляр через каталог и выберите новый домен"
+    );
+    Ok(())
+}
+
 async fn config_for(
     node: &Node,
     fleet: &Fleet,
@@ -131,13 +144,13 @@ async fn config_for(
         let mark = identity(&item)?;
         let mut cfg = item.config;
         cfg.automatic = false;
-        cfg.validate()?;
+        validate_placement(&cfg)?;
         ensure!(cfg.id() == instance, "Исходный инстанс изменился");
         Ok((cfg, mark, item.runtime.revision, item.runtime.running))
     } else {
         let mut cfg = draft.context("Проверьте параметры проекта")?;
         cfg.automatic = false;
-        cfg.validate()?;
+        validate_placement(&cfg)?;
         let mark = digest(serde_json::to_vec(&cfg)?);
         Ok((cfg, mark, String::new(), false))
     }

@@ -153,7 +153,8 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                 "Освободите место для восстановления и временных томов"
             );
             repo.unpack(&row, stage.path()).await?;
-            let result = recovery::verify(stage.path(), &row, input["keep"] == true).await?;
+            let result =
+                recovery::verify_saved(root, stage.path(), &row, input["keep"] == true).await?;
             repo.verified(&mut row)?;
             Ok(json!({"item":row.public(),"result":result}))
         }

@@ -248,14 +248,14 @@ jobs:
           printf '%s\n' "$SIGNING_KEY" > "$key"
           unset SIGNING_KEY
           openssl pkey -in "$key" -pubout | cmp - packaging/release.pub
-          python3 packaging/sign_catalog.py --key "$key" --label "$GITHUB_REF_NAME" --revision "$(git show -s --format=%ct HEAD)" --output arivo-catalog.json
+          python3 packaging/sign_catalog.py --key "$key" --label "$GITHUB_REF_NAME" --revision "$(git show -s --format=%ct HEAD)" --output arivo-catalog.json --network-output arivo-catalog-network.json
       - name: Publish only the signed catalog
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" arivo-catalog.json --verify-tag --latest=false --prerelease \
+          gh release create "$GITHUB_REF_NAME" arivo-catalog.json arivo-catalog-network.json --verify-tag --latest=false --prerelease \
             --title "Каталог Arivo · $GITHUB_REF_NAME" \
-            --notes "Проекты → Шаблоны → Статус каталога. Требуется Arivo 0.7.0-rc.1 или новее. Установленные приложения сохраняют свои версии."
+            --notes "Проекты → Шаблоны → Статус каталога. Для Arivo от 0.16.0-rc.1 с Headscale и AdGuard Home выберите arivo-catalog-network.json. На версиях от 0.7.0-rc.1 доступен arivo-catalog.json. Установленные приложения сохраняют свои версии."
 
   release:
     name: Sign and publish a versioned release
@@ -267,6 +267,7 @@ jobs:
       installer: ${{ steps.sign.outputs.installer }}
       uninstaller: ${{ steps.sign.outputs.uninstaller }}
       catalog: ${{ steps.sign.outputs.catalog }}
+      network_catalog: ${{ steps.sign.outputs.network_catalog }}
     permissions:
       contents: write
     timeout-minutes: 10
@@ -302,8 +303,9 @@ jobs:
             (cd "$dir" && sha256sum -c arivo.sha256)
             ARIVO_ARCH="$arch" ARIVO_VERSION="$version" sh packaging/package.sh "$dir/arivo" "$key" dist "$channel"
           done
-          python3 packaging/sign_catalog.py --key "$key" --label "$GITHUB_REF_NAME" --revision "$(git show -s --format=%ct HEAD)" --output dist/arivo-catalog.json
-          (cd dist && sha256sum arivo-catalog.json >> SHA256SUMS)
+          python3 packaging/sign_catalog.py --key "$key" --label "$GITHUB_REF_NAME" --revision "$(git show -s --format=%ct HEAD)" --output dist/arivo-catalog.json --network-output dist/arivo-catalog-network.json
+          (cd dist && sha256sum arivo-catalog.json arivo-catalog-network.json >> SHA256SUMS)
+          echo "network_catalog=$(sha256sum dist/arivo-catalog-network.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "catalog=$(sha256sum dist/arivo-catalog.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           (cd dist && sha256sum -c SHA256SUMS && sh -n install.sh && sh -n uninstall.sh)
           echo "installer=$(sha256sum dist/install.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -405,6 +407,7 @@ jobs:
           HASH: ${{ needs.release.outputs.installer }}
           UNINSTALL_HASH: ${{ needs.release.outputs.uninstaller }}
           CATALOG_HASH: ${{ needs.release.outputs.catalog }}
+          CATALOG_NETWORK_HASH: ${{ needs.release.outputs.network_catalog }}
           ROLE: ${{ matrix.role }}
         run: |
           (cd dist && sha256sum -c arivo.sha256)

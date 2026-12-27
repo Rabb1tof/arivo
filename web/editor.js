@@ -1,3 +1,4 @@
+import { dnsValues, dnsReview, checkDns } from './network-templates.js';
 import {
   $,
   html,
@@ -152,6 +153,7 @@ function model(f) {
     ...(f.direct && data.expose ? { direct_public: true } : {}),
     bind: method !== 'systemd' ? Number(data.bind) : 0,
     ...(ports.length || f.hadPorts ? { ports } : {}),
+    ...(recipe?.id === 'adguard-home' ? { dns: dnsValues(f) } : {}),
     memory: Number(data.memory),
     cpu: Number(data.cpu),
     restart: data.restart,
@@ -253,7 +255,12 @@ function sync(f) {
   ]) {
     $(name).hidden =
       !!f.direct ||
-      !!(f.recipe && (name === '#compose-paths' || !f.recipe.port || f.recipe.id === 'adminer'));
+      !!(
+        f.recipe &&
+        (name === '#compose-paths' ||
+          !f.recipe.port ||
+          ['adminer', 'adguard-home'].includes(f.recipe.id))
+      );
   }
   $('#no-proxy-note').hidden = !f.direct || !!(f.recipe && !f.recipe.port);
   if (f.recipe) {
@@ -262,8 +269,9 @@ function sync(f) {
     expose.closest('label').hidden =
       !f.recipe.port ||
       f.recipe.domain ||
-      ['wg-easy', 'amneziawg', '3x-ui', 'adminer'].includes(f.recipe.id);
-    bind.closest('label').hidden = !f.recipe.port;
+      ['wg-easy', 'amneziawg', '3x-ui', 'adminer', 'adguard-home'].includes(f.recipe.id);
+    bind.closest('label').hidden = !f.recipe.port || f.recipe.id === 'headscale';
+    if (['headscale', 'adguard-home'].includes(f.recipe.id)) port.readOnly = true;
   }
   const publishing = expose.checked;
   const native = f.direct && method === 'systemd';
@@ -556,6 +564,11 @@ export async function editor(signal) {
   const recipe = templateId
     ? await templateById(templateId, signal, edit && p.template_hash ? p.id : '')
     : null;
+  if (recipe?.id === 'adguard-home') {
+    recipe.dnsOptions = await call('dns-options', edit ? { id: p.id } : {}, signal).catch(
+      (error) => ({ error: error.message }),
+    );
+  }
   if (recipe && !edit) {
     const defaults = templateDraft(recipe, items);
     p = fork ? { ...defaults, project: p.project, id: p.id } : defaults;
@@ -715,7 +728,7 @@ export async function editor(signal) {
       >
         <div class="col">${source}</div>
         <div data-pro class="col">
-          ${recipe && (!edit || !p.variables.length) ? '' : variables}${config}
+          ${recipe && (!edit || !p.variables.length || recipe.id === 'adguard-home') ? '' : variables}${config}
         </div>
         <div class="col deploy-bottom">
           <small data-simple id="advanced-note"></small>
@@ -753,6 +766,8 @@ export async function editor(signal) {
             'Вы задали параметры в «Профи». Они сохранятся при запуске.';
         }
         const name = e.target.name;
+        if (['dnsIP', 'dnsClients'].includes(name) && f.elements.dnsConfirm)
+          f.elements.dnsConfirm.checked = false;
         if (!recipe && ['repo', 'branch', 'directory', 'source', 'yaml', 'method'].includes(name))
           reportImages(f);
         if (name === 'destination' || name === 'additional') {
@@ -933,7 +948,7 @@ async function preview(f) {
       ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
       ${telegram}
       ${usesYaml(f) ? html`<small>${serverTitle(target)} · После запуска проверенный файл Compose сохранится для обновлений.</small>` : ''}
-      ${connectionPreview(resolved)}
+      ${connectionPreview(resolved)} ${dnsReview(resolved.dns)}
       ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : !f.recipe && resolved.method === 'compose' ? html`<small>Исходный файл не публикует порты.</small>` : ''}
       ${resolved.ports?.map((p) => html`<div><span>Напрямую</span><code>${bindingLabel(p)}</code></div>`)}
       ${resolved.ports?.some((p) => p.public) ? html`<small class="warn">Доступ на всех IPv4 без прокси. Проверьте ограничения у провайдера и в Docker.</small>` : ''}
@@ -980,6 +995,7 @@ onForm('deploy', async (data, f) => {
   try {
     checkDelivery(f);
     const draft = model(f);
+    checkDns(f, draft);
     const targets = selected(f);
     const current = () =>
       f.isConnected &&

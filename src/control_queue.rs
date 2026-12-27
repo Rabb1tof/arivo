@@ -370,6 +370,14 @@ async fn prepare(
         // Persist only the node's redacted diff, never a caller's file body.
         details = json!({"git_change":review});
     }
+    if op.name == "deploy" && data["config"]["template"] == "adguard-home" {
+        let dns: crate::network_templates::Access =
+            serde_json::from_value(data["config"]["dns"].clone())
+                .context("Выберите привязку DNS")?;
+        dns.check()?;
+        details["DNS · TCP и UDP 53"] = json!(format!("{} · {}", dns.interface, dns.address));
+        details["Разрешённые клиенты"] = json!(dns.clients.join(", "));
+    }
     if matches!(op.name, "package-install" | "package-upgrade") {
         details["Начало окна"] = json!(data["start"].as_i64());
         details["Пакеты"] = json!(

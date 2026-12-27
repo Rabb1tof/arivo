@@ -1217,6 +1217,13 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "node",
+        "dns-options",
+        "network",
+        "read",
+        "Проверить частные адреса, TCP и UDP 53 для AdGuard Home",
+    ),
+    Op::new(
+        "node",
         "ports",
         "network",
         "read",

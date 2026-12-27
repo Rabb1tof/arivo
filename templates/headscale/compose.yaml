@@ -1,0 +1,22 @@
+x-arivo:
+  name: "Headscale"
+  category: "VPN и прокси"
+  about: "Свой координатор сети для клиентов Tailscale на компьютерах, телефонах и серверах."
+  docs: "https://headscale.net/stable/ref/registration/"
+  version: "0.29.9"
+  cpu: 1
+  memory: 512
+  disk: 1
+  port: 8080
+  domain: true
+  notice: "Нужен один домен с HTTPS на TCP 443. Внутренний порт 8080 принимает соединения прокси. API gRPC и метрики остаются внутри контейнера. Используется публичная карта ретрансляторов Tailscale."
+
+services:
+  app:
+    image: ghcr.io/juanfont/headscale:0.29.9@sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8
+    restart: unless-stopped
+    command: ["serve"]
+    expose: ["8080"]
+    volumes: [data:/var/lib/headscale]
+volumes:
+  data: {}

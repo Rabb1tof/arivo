@@ -358,6 +358,8 @@ fn proposal(item: &Deployment, source: Option<&[u8]>) -> Result<Draft> {
         !matches!(
             old.template.as_str(),
             "wg-easy"
+                | "adguard-home"
+                | "headscale"
                 | "amneziawg"
                 | "telemt"
                 | "gost"
@@ -859,8 +861,13 @@ x-note: private-note
                 format!("services:\n  web:\n    image: demo:1\n    {extra}\n");
             assert!(proposal(&app, None).is_err());
         }
-        app.config.template = "wg-easy".into();
-        assert!(proposal(&app, None).is_err());
+        for id in ["wg-easy", "adguard-home", "headscale"] {
+            app.config.template = id.into();
+            assert!(
+                proposal(&app, None)
+                    .is_err_and(|e| e.to_string().contains("через официальный каталог"))
+            );
+        }
         Ok(())
     }
 

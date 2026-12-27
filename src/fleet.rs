@@ -347,6 +347,19 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if op == "dns-options"
+            || (matches!(op, "preview" | "deploy")
+                && (data["config"].get("dns").is_some()
+                    || matches!(
+                        data["config"]["template"].as_str(),
+                        Some("adguard-home" | "headscale")
+                    )))
+        {
+            ensure!(
+                Self::at_least(&link.version, (0, 16, 0)),
+                "Для сетевых шаблонов нужен агент 0.16.0 или новее"
+            );
+        }
         if matches!(op, "personal-preview" | "code-profiles")
             || data.get("delivery").is_some() && matches!(op, "deploy" | "preview")
             || (op == "package-requirements" && data.get("runtime").is_some())
