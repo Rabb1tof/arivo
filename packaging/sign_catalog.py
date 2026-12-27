@@ -24,7 +24,11 @@ def sign(data, key, public, tmp):
     return dict(payload=payload, signature=base64.b64encode(signature.read_bytes()).decode())
 
 
-def package(root, key, public, label, revision):
+NETWORK_RECIPES = {"headscale", "adguard-home"}
+NETWORK_MINIMUM = "0.16.0-rc.1"
+
+
+def package(root, key, public, label, revision, network=False):
     if not re.fullmatch(r"[a-zA-Z0-9._-]{1,63}", label) or revision < 1:
         raise ValueError("Invalid catalog release")
     entries = []
@@ -36,15 +40,20 @@ def package(root, key, public, label, revision):
             tag = file.parent.name
             if not re.fullmatch(r"[a-z0-9-]{1,40}", tag):
                 raise ValueError("Invalid recipe id")
+            if not network and tag in NETWORK_RECIPES:
+                continue
             yaml = file.read_text(encoding="utf-8")
             metadata = yaml.split("\nservices:", 1)[0]
             arch = ["x86_64"] if re.search(r"^  amd64: true\s*$", metadata, re.M) else ["x86_64","aarch64"]
-            entry = dict(format="arivo.recipe.v1", id=tag, minimum="0.7.0-rc.1", platforms=arch, yaml=yaml)
+            minimum = NETWORK_MINIMUM if tag in NETWORK_RECIPES else "0.7.0-rc.1"
+            entry = dict(format="arivo.recipe.v1", id=tag, minimum=minimum, platforms=arch, yaml=yaml)
             entries.append(sign(entry, key, public, tmp))
         if not 1 <= len(entries) <= 128:
             raise ValueError("No compatible catalog")
-        index = dict(format="arivo.catalog.v1", revision=revision, label=label,
-                     minimum="0.7.0-rc.1", entries=entries)
+        # A panel upgraded after accepting the legacy file must still see the
+        # complete edition of the same release. Keep monotonic revision checks.
+        index = dict(format="arivo.catalog.v1", revision=revision + int(network), label=label,
+                     minimum=NETWORK_MINIMUM if network else "0.7.0-rc.1", entries=entries)
         result = sign(index, key, public, tmp)
         if len(result["payload"].encode()) > 480*1024:
             raise ValueError("Catalog exceeds the supported size")
@@ -58,8 +67,15 @@ def main():
     parser.add_argument("--label", required=True)
     parser.add_argument("--revision", required=True, type=int)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--network-output", type=Path)
     args = parser.parse_args()
-    args.output.write_bytes(package(Path("templates"), args.key, args.public, args.label, args.revision))
+    legacy = package(Path("templates"), args.key, args.public, args.label, args.revision)
+    if args.network_output:
+        if args.network_output.resolve() == args.output.resolve():
+            raise ValueError("Both editions need separate paths")
+        args.network_output.write_bytes(package(Path("templates"), args.key, args.public,
+                                                args.label, args.revision, network=True))
+    args.output.write_bytes(legacy)
 
 
 if __name__ == "__main__":

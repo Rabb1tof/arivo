@@ -23,10 +23,10 @@ SOURCES = frozenset("""
     ghcr.io/immich-app/postgres ghcr.io/open-webui/open-webui ghcr.io/telemt/telemt
     ghcr.io/umami-software/umami louislam/uptime-kuma mariadb n8nio/n8n n8nio/runners
     nextcloud postgres quay.io/outline/shadowbox redis valkey/valkey
-    vaultwarden/server wordpress
+    vaultwarden/server wordpress ghcr.io/juanfont/headscale adguard/adguardhome coredns/coredns
 """.split())
 LINKED = {"n8n": ("app", "runner"), "immich": ("app", "immich-machine-learning")}
-PRIVILEGED = {"amneziawg", "wg-easy"}
+PRIVILEGED = {"amneziawg", "wg-easy", "headscale", "adguard-home"}
 IMAGE = re.compile(r"([a-z0-9./_-]+):([a-zA-Z0-9_.-]{1,128})(?:@(sha256:[a-f0-9]{64}))?")
 STABLE = re.compile(r"(v?)(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(-(?:alpine|apache|standalone|php[\d.]+-apache))?")
 

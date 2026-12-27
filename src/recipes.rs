@@ -276,7 +276,10 @@ pub(crate) async fn download(
         )
     })
 }
-fn release(index: &Value, preview: bool) -> Option<(&str, &str)> {
+const LEGACY_CATALOG: &str = "arivo-catalog.json";
+const NETWORK_CATALOG: &str = "arivo-catalog-network.json";
+
+fn release(index: &Value, preview: bool) -> Option<(&str, &str, &str)> {
     index
         .as_array()?
         .iter()
@@ -292,14 +295,29 @@ fn release(index: &Value, preview: bool) -> Option<(&str, &str)> {
             {
                 return None;
             }
-            let asset = row["assets"]
-                .as_array()?
-                .iter()
-                .find(|a| a["name"] == "arivo-catalog.json")?;
-            Some((field(row, "published_at"), tag, field(asset, "digest")))
+            let assets = row["assets"].as_array()?;
+            // Older releases and a release still uploading its assets may
+            // advertise only the legacy file. Never fall back on a bad proof.
+            let (name, asset) = [NETWORK_CATALOG, LEGACY_CATALOG]
+                .into_iter()
+                .find_map(|name| {
+                    assets
+                        .iter()
+                        .find(|a| {
+                            a["name"] == name
+                                && a.get("state").is_none_or(|state| state == "uploaded")
+                        })
+                        .map(|a| (name, a))
+                })?;
+            Some((
+                field(row, "published_at"),
+                tag,
+                name,
+                field(asset, "digest"),
+            ))
         })
         .max_by_key(|r| r.0)
-        .map(|(_, tag, hash)| (tag, hash))
+        .map(|(_, tag, name, hash)| (tag, name, hash))
 }
 async fn latest(
     client: &reqwest::Client,
@@ -310,7 +328,7 @@ async fn latest(
     let rows: Value = serde_json::from_slice(
         &download(client, index, 2 * 1024 * 1024, "Список выпусков Arivo").await?,
     )?;
-    let (tag, asset) = release(&rows, env!("CARGO_PKG_VERSION").contains('-'))
+    let (tag, name, asset) = release(&rows, env!("CARGO_PKG_VERSION").contains('-'))
         .context("Подписанный каталог ещё не опубликован. Встроенный каталог доступен")?;
     let expected = asset.strip_prefix("sha256:");
     // A cached envelope still goes through stage(), including the index
@@ -322,7 +340,7 @@ async fn latest(
             }
         }
     }
-    let url = format!("{base}/{tag}/arivo-catalog.json");
+    let url = format!("{base}/{tag}/{name}");
     let bytes = download(client, &url, LIMIT + 128 * 1024, "Файл каталога Arivo").await?;
     ensure!(
         expected.is_none_or(|value| value == digest(&bytes)),
@@ -583,7 +601,45 @@ mod tests {
         let index: Signed = serde_json::from_slice(&std::fs::read(path.join("catalog.json"))?)?;
         let bundle = parse(&index, &key)?;
         assert_eq!(bundle.label, "catalog-test");
-        let rows = overlay(&bundle, &key)?;
+        let legacy = overlay(&bundle, &key)?;
+        assert_eq!(bundle.minimum, "0.7.0-rc.1");
+        for item in templates::list()?.as_array().unwrap() {
+            if item["amd64"] == true && cfg!(target_arch = "aarch64") {
+                continue;
+            }
+            let id = text(item, "id")?;
+            let candidate = legacy
+                .iter()
+                .find(|r| r["id"] == id)
+                .context("Missing legacy entry")?;
+            assert_eq!(candidate["hash"], item["hash"]);
+            if matches!(id, "headscale" | "adguard-home") {
+                assert!(candidate.get("catalog").is_none());
+            } else {
+                assert_eq!(candidate["catalog"], "catalog-test");
+            }
+        }
+        let network: Signed = serde_json::from_slice(&std::fs::read(path.join("network.json"))?)?;
+        network.verify(&key)?;
+        let expanded: Bundle = serde_json::from_str(&network.payload)?;
+        assert_eq!(expanded.minimum, "0.16.0-rc.1");
+        assert_eq!(expanded.revision, bundle.revision + 1);
+        assert_eq!(expanded.entries.len(), bundle.entries.len() + 2);
+        for proof in &expanded.entries {
+            proof.verify(&key)?;
+            let doc: Document = serde_json::from_str(&proof.payload)?;
+            if matches!(doc.id.as_str(), "headscale" | "adguard-home") {
+                assert_eq!(doc.minimum, expanded.minimum);
+                templates::validate_document(&doc.id, doc.yaml.as_bytes())?;
+            }
+        }
+        // Also run this signing fixture from a checkout before the release
+        // bump, which must continue rejecting a newer executor requirement.
+        if compatible(&expanded.minimum).is_err() {
+            assert!(parse(&network, &key).is_err());
+            return Ok(());
+        }
+        let rows = overlay(&parse(&network, &key)?, &key)?;
         for item in templates::list()?.as_array().unwrap() {
             let id = text(item, "id")?;
             if item["amd64"] == true && cfg!(target_arch = "aarch64") {
@@ -714,6 +770,21 @@ mod tests {
         let index = json!([{"tag_name":"v0.7.0-rc.1","prerelease":true,"assets":[{"name":"arivo-catalog.json"}]},
             {"tag_name":"../attacker","assets":[{"name":"arivo-catalog.json"}]}]);
         assert!(release(&index, false).is_none());
-        assert_eq!(release(&index, true), Some(("v0.7.0-rc.1", "")));
+        assert_eq!(
+            release(&index, true),
+            Some(("v0.7.0-rc.1", LEGACY_CATALOG, ""))
+        );
+        for tag in ["v0.16.0-rc.1", "catalog-20261227"] {
+            let partial = json!([{"tag_name":tag,"assets":[{"name":LEGACY_CATALOG,"digest":"legacy","state":"uploaded"},{"name":NETWORK_CATALOG,"state":"new"}]}]);
+            assert_eq!(
+                release(&partial, true),
+                Some((tag, LEGACY_CATALOG, "legacy"))
+            );
+            let both = json!([{"tag_name":tag,"assets":[{"name":LEGACY_CATALOG,"digest":"legacy"},{"name":NETWORK_CATALOG,"digest":"complete"}]}]);
+            assert_eq!(
+                release(&both, true),
+                Some((tag, NETWORK_CATALOG, "complete"))
+            );
+        }
     }
 }

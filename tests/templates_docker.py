@@ -4,6 +4,8 @@ Run only against fixtures produced from this checkout, on a disposable Docker
 engine. Never use a deployment directory. No host ports are published.
 """
 import argparse
+from contextlib import ExitStack
+from network_clients import NetworkFixture
 import json
 from pathlib import Path
 import re
@@ -17,9 +19,9 @@ PROBE = "busybox:1.37.0"
 VPN = {"wg-easy", "amneziawg"}
 
 
-def docker(*args, cwd=None, timeout=180):
+def docker(*args, cwd=None, timeout=180, stdin=None):
     # Avoid logging command arguments, keys and container output on failures.
-    result = subprocess.run(["docker", *args], cwd=cwd, capture_output=True,
+    result = subprocess.run(["docker", *args], cwd=cwd, input=stdin, capture_output=True,
                             timeout=timeout, encoding="utf-8", errors="replace")
     if result.returncode:
         raise RuntimeError(f"docker {args[0]} failed with status {result.returncode}")
@@ -39,13 +41,16 @@ def check_ready(compose, recipe, count):
                for s in status):
             raise RuntimeError(f"{name} container status {status}")
         if all("starting" not in s for s in status):
+            network = compose("ps", "--all", "--quiet", "dns") if name == "adguard-home" else primary
             listeners = docker("run", "--rm", "--pull", "never", "--cap-drop", "ALL",
-                               "--network", "container:" + primary, "--security-opt",
+                               "--network", "container:" + network, "--security-opt",
                                "no-new-privileges", PROBE, "netstat", "-ln")
             expected = []
             if recipe["port"]:
                 expected.append(("tcp", recipe["port"]))
-            if name == "outline":
+            if name == "adguard-home":
+                expected.extend([("tcp", 1053), ("udp", 1053), ("tcp", 5353), ("udp", 5353)])
+            elif name == "outline":
                 expected.append(("tcp", 9091))
             elif name != "3x-ui":  # An inbound is created later by the owner.
                 expected.extend((p["protocol"], p["target"]) for p in recipe["ports"])
@@ -53,8 +58,8 @@ def check_ready(compose, recipe, count):
                    for proto, port in expected):
                 if name == "outline":
                     # The test API secret is passed only inside the container.
-                    url = '"https://127.0.0.1:9091/$SB_API_PREFIX/access-keys"'
-                    cmd = 'curl -fsS --cacert /run/outline.crt --max-time 5 -X POST ' + url
+                    cmd = (r"""printf 'url = "https://127.0.0.1:9091/%s/access-keys"\n' "$SB_API_PREFIX" """
+                           '| curl --config - -fsS --cacert /run/outline.crt --max-time 5 -X POST')
                     key = json.loads(docker("exec", primary, "sh", "-ec", cmd))
                     assert key["port"] == recipe["ports"][0]["target"]
                     assert key["accessUrl"].startswith("ss://")
@@ -70,17 +75,23 @@ def run(directory, recipe, plainstats):
     model["networks"] = {"default": {"internal": True}}
     if name == "plainstats":
         model["services"]["app"]["image"] = plainstats
-    for service in model["services"].values():
-        assert not any(key in service for key in ("privileged", "network_mode", "build", "networks"))
+    for component, service in model["services"].items():
+        assert not any(key in service for key in ("privileged", "build", "networks"))
+        if name == "adguard-home" and component == "app":
+            assert service["network_mode"] == "service:dns" and "ports" not in service
+        else:
+            assert "network_mode" not in service
         assert all(mount.split(":")[0] in model["volumes"] for mount in service.get("volumes", []))
         assert service.get("cap_add", []) == (["NET_ADMIN"] if name in VPN else [])
         assert service.get("devices", []) == (["/dev/net/tun:/dev/net/tun"] if name == "amneziawg" else [])
-        if name in VPN:
+        if name in VPN | {"headscale", "adguard-home"}:
             assert "@sha256:" in service["image"]
         service.pop("ports", None)
         service["restart"] = "no"  # Catch first-boot crashes instead of retrying.
-    with tempfile.TemporaryDirectory(prefix="arivo-test-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="arivo-test-") as tmp, ExitStack() as stack:
         work = Path(tmp)
+        network = (NetworkFixture(stack, docker, project, name, model, directory, work)
+                   if name in {"headscale", "adguard-home"} else None)
         for file in ("env", "outline.key", "outline.crt"):
             if (directory / file).exists():
                 shutil.copyfile(directory / file, work / file)
@@ -91,8 +102,12 @@ def run(directory, recipe, plainstats):
                           "-f", "compose.json", *args, cwd=work, timeout=900)
 
         try:
+            if network:
+                network.prepare(compose)
             compose("up", "--detach", "--no-build", "--pull", "never" if name == "plainstats" else "missing")
             check_ready(compose, recipe, len(model["services"]))
+            if network:
+                network.verify(compose, second=False)
             # Stop cleanly, seed a unique marker in each local volume, then
             # recreate the stack without deleting persistent storage.
             compose("down", "--timeout", "25")
@@ -111,6 +126,8 @@ def run(directory, recipe, plainstats):
                        "sh", "-ec", 'echo "$1" > /data/.arivo-test', "check", marker)
             compose("up", "--detach", "--no-build", "--pull", "never")
             check_ready(compose, recipe, len(model["services"]))
+            if network:
+                network.verify(compose, second=True)
             for volume in volumes:
                 saved = docker("run", "--rm", "--network", "none", "--cap-drop", "ALL",
                                "--cap-add", "DAC_OVERRIDE", "-v", volume + ":/data:ro", PROBE,

@@ -22,11 +22,14 @@ import {
 import { call, mutate, state, go, refresh } from './client.js';
 import { serverProxy } from './proxy.js';
 import { templateIcons } from './template-icons.js';
+import { dnsForm } from './network-templates.js';
 import { containerPorts, readPorts } from './container-ports.js';
 
 const symbols = {
   '3x-ui': 'settings',
   amneziawg: 'security',
+  headscale: 'net',
+  'adguard-home': 'security',
   outline: 'outline',
   gost: 'net',
   'open-webui': 'cpu',
@@ -66,6 +69,7 @@ const detail = (t) =>
   [
     t.amd64 ? 'AMD64' : 'AMD64 / ARM64',
     ...(t.domain ? ['HTTPS'] : []),
+    ...(t.id === 'adguard-home' ? ['TCP и UDP 53'] : []),
     ...new Set(t.ports.map((p) => p.protocol.toUpperCase())),
     ...(['wg-easy', 'amneziawg'].includes(t.id) ? ['NET_ADMIN'] : []),
   ].join(' · ');
@@ -198,8 +202,8 @@ async function catalogStatus(node, result) {
       <details>
         <summary>Загрузить без доступа к GitHub</summary>
         <p>
-          Скачайте arivo-catalog.json из выпуска Arivo и выберите здесь. Перед применением проверим
-          подпись и совместимость.
+          Скачайте arivo-catalog-network.json из выпуска Arivo. Для прошлых выпусков подойдёт
+          arivo-catalog.json. Перед применением проверим подпись и совместимость.
         </p>
         <label class="col"
           >Подписанный каталог<input
@@ -225,12 +229,12 @@ onChange('catalog-import', async (_, input) => {
   if (!file) return;
   input.value = '';
   if (file.size > 608 * 1024)
-    throw Error('Файл больше 608 КиБ. Выберите arivo-catalog.json из выпуска Arivo.');
+    throw Error('Файл больше 608 КиБ. Выберите подписанный каталог из выпуска Arivo.');
   let bundle;
   try {
     bundle = JSON.parse(await file.text());
   } catch {
-    throw Error('Проверьте файл. Нужен arivo-catalog.json из выпуска Arivo.');
+    throw Error('Выберите подписанный файл arivo-catalog-network.json или arivo-catalog.json.');
   }
   if (!input.isConnected) return;
   await checkCatalog({ package: bundle });
@@ -276,6 +280,7 @@ export function templateDraft(t, items) {
     restart: '',
     variables: [],
     domains: [],
+    health: t.id === 'headscale' ? '/health' : '',
   };
 }
 const keyLabels = {
@@ -393,8 +398,8 @@ export function templateSetup(t, p, edit, direct) {
     ${warnings.length ? html`<small class="warn">${warnings.join(' · ')}</small>` : ''}
     ${t.notice ? html`<small>${t.notice}</small>` : ''}
     ${t.domain ? html`<small>Требуется основной домен с HTTPS. Он войдёт в настройки приложения.</small>` : ''}
-    ${bindings(t, p.ports || [])}
-    ${edit ? (p.variables.length ? html`<small>Изменить параметры и секреты можно в «Профи».</small>` : '') : parameters(t)}
+    ${t.id === 'adguard-home' ? dnsForm(t, p) : ''} ${bindings(t, p.ports || [])}
+    ${edit ? (t.id === 'adguard-home' ? html`<small>Вход сохранится с существующим томом настроек.</small>` : p.variables.length ? html`<small>Изменить параметры и секреты можно в «Профи».</small>` : '') : parameters(t)}
   </div>`;
 }
 export function templateEnv(f, values) {

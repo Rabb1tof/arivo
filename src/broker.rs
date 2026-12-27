@@ -38,6 +38,9 @@ pub enum Task {
     Diagnosis {
         id: String,
     },
+    DnsOptions {
+        id: String,
+    },
     MonitorSites,
     Advisories {
         remote: bool,
@@ -477,6 +480,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             crate::systemd::executor(Some(root), &action, &data).await
         }
         Task::Disks { action, data } => crate::disks::executor(root, &action, &data).await,
+        Task::DnsOptions { id } => crate::network_templates::options(root, &id).await,
         Task::MonitorSites => crate::observation::sites(root),
         Task::Advisories { remote } => crate::advisories::host(remote).await,
         Task::Dependencies { id, release, links } => {
@@ -577,6 +581,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                 "Новый инстанс уже изменён или остановлен"
             );
             crate::runtime::verify_running(&item).await?;
+            if item.config.template == "headscale" {
+                crate::network_templates::https(root, &item.config).await?;
+            }
             Ok(json!(true))
         }
         Task::Preview { mut config, create } => {

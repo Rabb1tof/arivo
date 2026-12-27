@@ -125,12 +125,20 @@ async fn config_for(
         let mut cfg = item.config;
         cfg.automatic = false;
         cfg.validate()?;
+        ensure!(
+            cfg.dns.is_none(),
+            "Для DNS укажите интерфейс и клиентов отдельно на целевом сервере"
+        );
         ensure!(cfg.id() == instance, "Исходный инстанс изменился");
         Ok((cfg, mark, item.runtime.revision))
     } else {
         let mut cfg = draft.context("Проверьте параметры проекта")?;
         cfg.automatic = false;
         cfg.validate()?;
+        ensure!(
+            cfg.dns.is_none(),
+            "Для DNS укажите интерфейс и клиентов отдельно на целевом сервере"
+        );
         let mark = digest(serde_json::to_vec(&cfg)?);
         Ok((cfg, mark, String::new()))
     }

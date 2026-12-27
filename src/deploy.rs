@@ -108,6 +108,8 @@ pub struct Config {
     pub recipe: Option<crate::recipes::Signed>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<crate::network_templates::Access>,
     #[serde(default)]
     pub build: String,
     #[serde(default)]
@@ -241,6 +243,14 @@ impl Config {
     fn edit_variables(&mut self, saved: BTreeMap<String, String>, data: &Value) -> Result<()> {
         let merge = data["merge_env"] == true;
         let replace = data["replace_env"] == true;
+        if self.template == "adguard-home" {
+            ensure!(
+                self.env
+                    .get("ADMIN_PASSWORD")
+                    .is_none_or(|v| Some(v) == saved.get("ADMIN_PASSWORD")),
+                "Первый пароль AdGuard Home уже записан в том. Измените учётную запись в сохранённой конфигурации сервиса"
+            );
+        }
         let remove: Vec<String> = match data.get("remove_env") {
             Some(keys) => serde_json::from_value(keys.clone())
                 .context("Проверьте список удаляемых переменных")?,
@@ -315,6 +325,10 @@ impl Config {
                 "Каталог указывается только для Git"
             );
         }
+        ensure!(
+            self.dns.is_none() || self.template == "adguard-home",
+            "Правила DNS разрешены только для AdGuard Home"
+        );
         ensure!(
             self.bind == 0 || (self.bind >= 1024 && self.port != 0),
             "Для привязки нужен локальный порт от 1024"

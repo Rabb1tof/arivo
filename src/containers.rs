@@ -331,6 +331,13 @@ pub(crate) fn sync_ports(root: &Path, item: &Deployment) -> Result<()> {
     }
     let path = dir.join("compose.json");
     let mut model: serde_json::Value = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
+    if matches!(c.template.as_str(), "adguard-home" | "headscale") {
+        // Recreate the current listener and policy on restart or rollback.
+        // Never restore the old DNS allow-list or control domain.
+        crate::network_templates::render(&mut model, c)?;
+        write_atomic(&path, serde_json::to_vec(&model)?, 0o600)?;
+        return Ok(());
+    }
     let service = model["services"]
         .get_mut(&c.service)
         .and_then(serde_json::Value::as_object_mut)
@@ -406,6 +413,9 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
         }
         Method::Compose => {
             sync_ports(root, item)?;
+            if item.config.template == "adguard-home" {
+                crate::network_templates::initialize(root, item).await?;
+            }
             command(
                 compose_cmd(root, item).args([
                     "up",

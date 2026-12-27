@@ -1,0 +1,28 @@
+x-arivo:
+  name: "AdGuard Home"
+  category: "Сеть"
+  about: "DNS с фильтрацией запросов для выбранных устройств домашней сети или VPN."
+  docs: "https://github.com/AdguardTeam/AdGuardHome/wiki"
+  version: "1.0.3"
+  cpu: 1
+  memory: 512
+  disk: 2
+  port: 3000
+  secrets: ["ADMIN_PASSWORD"]
+  notice: "Веб-панель доступна только через localhost. Логин admin. Первый пароль задаётся при создании тома. TCP и UDP 53 обслуживает CoreDNS с отдельным списком разрешённых сетей. AdGuard видит его как локального клиента."
+
+services:
+  app:
+    image: adguard/adguardhome:v1.0.3@sha256:3b4649c9b1488ba0f4aca57c9a054bf70af1d712d34accd061c7d6fb7e450eb5
+    restart: unless-stopped
+    depends_on: [dns]
+    volumes: [settings:/opt/adguardhome/conf, work:/opt/adguardhome/work]
+  dns:
+    image: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+    restart: unless-stopped
+    cap_drop: [ALL]
+    read_only: true
+    command: ["-conf", "/etc/coredns/Corefile"]
+volumes:
+  settings: {}
+  work: {}

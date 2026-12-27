@@ -24,6 +24,8 @@ const RECIPES: &[(&str, &[u8])] = recipes![
     "wg-easy",
     "amneziawg",
     "outline",
+    "headscale",
+    "adguard-home",
     "telemt",
     "3x-ui",
     "gost",
@@ -123,7 +125,15 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
     let recipe: Value = serde_saphyr::from_slice(bytes)?;
     if matches!(
         id,
-        "plainstats" | "wg-easy" | "amneziawg" | "outline" | "gost" | "telemt" | "3x-ui"
+        "plainstats"
+            | "wg-easy"
+            | "amneziawg"
+            | "outline"
+            | "gost"
+            | "telemt"
+            | "3x-ui"
+            | "headscale"
+            | "adguard-home"
     ) {
         let mut original: Value = serde_saphyr::from_slice(source(id)?)?;
         if id == "plainstats" {
@@ -132,21 +142,27 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
                 "Для новой сборки Plainstats обновите Arivo"
             );
         } else {
-            let image = crate::util::text(&recipe["services"]["app"], "image")?;
-            let before = crate::util::text(&original["services"]["app"], "image")?;
-            ensure!(
-                image.split(':').next() == before.split(':').next() && crate::deploy::image(image),
-                "Нельзя менять источник системного образа"
-            );
-            if matches!(id, "wg-easy" | "amneziawg") {
+            for (name, service) in original["services"]
+                .as_object_mut()
+                .context("Нет сервисов шаблона")?
+            {
+                let image = crate::util::text(&recipe["services"][name], "image")?;
+                let before = crate::util::text(service, "image")?;
                 ensure!(
-                    image
-                        .split_once('@')
-                        .is_some_and(|(_, hash)| crate::versions::image_id(hash)),
-                    "Для сетевого шаблона обязателен точный digest"
+                    image.split_once(':').map(|v| v.0) == before.split_once(':').map(|v| v.0)
+                        && crate::deploy::image(image),
+                    "Нельзя менять источник системного образа"
                 );
+                if matches!(id, "wg-easy" | "amneziawg" | "headscale" | "adguard-home") {
+                    ensure!(
+                        image
+                            .split_once('@')
+                            .is_some_and(|(_, hash)| crate::versions::image_id(hash)),
+                        "Для сетевого шаблона обязателен точный digest"
+                    );
+                }
+                service["image"] = json!(image);
             }
-            original["services"]["app"]["image"] = json!(image);
             original["x-arivo"]["version"] = json!(meta.version);
             ensure!(
                 original == recipe,
@@ -225,6 +241,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
         !matches!(id, "wg-easy" | "amneziawg" | "3x-ui") || cfg.publish == 0,
         "Для панели управления используйте localhost или HTTPS-домен"
     );
+    crate::network_templates::validate(cfg)?;
     if id == "3x-ui" {
         ensure!(
             cfg.ports
@@ -290,6 +307,13 @@ pub fn check_inputs(cfg: &Config, bytes: &[u8]) -> Result<()> {
         let hex = |n| value.len() == n && value.bytes().all(|b| b.is_ascii_hexdigit());
         match key.as_str() {
             "PUBLIC_HOST" => endpoint(value)?,
+            "ADMIN_PASSWORD" if cfg.template == "adguard-home" => ensure!(
+                (16..=72).contains(&value.len())
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+                "Пароль AdGuard должен содержать 16–72 латинские буквы, цифры, дефисы или подчёркивания"
+            ),
             "TG_SECRET" => ensure!(
                 hex(32),
                 "TG_SECRET должен содержать 32 шестнадцатеричных знака"
@@ -351,7 +375,7 @@ pub fn derived(cfg: &Config) -> BTreeMap<String, String> {
     env
 }
 
-pub fn configure(model: &mut Value, cfg: &Config) {
+pub fn configure(model: &mut Value, cfg: &Config) -> Result<()> {
     let app = &mut model["services"]["app"];
     match cfg.template.as_str() {
         "wg-easy" | "amneziawg" => {
@@ -380,6 +404,7 @@ pub fn configure(model: &mut Value, cfg: &Config) {
         }
         _ => {}
     }
+    crate::network_templates::render(model, cfg)
 }
 
 pub fn check_host(cfg: &Config) -> Result<()> {

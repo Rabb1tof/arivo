@@ -205,11 +205,11 @@ async function run() {
     await shot('services');
     await nav('projects');
     await by('[data-action=go][data-id=templates]').click();
-    await by('#recipe-count').filter({ hasText: '22 из 22' }).waitFor();
-    assert.equal(await by('.recipe-card').count(), 22);
+    await by('#recipe-count').filter({ hasText: '24 из 24' }).waitFor();
+    assert.equal(await by('.recipe-card').count(), 24);
     await shot('templates');
     await by('#recipe-catalog [name=category]').selectOption({ label: 'VPN и прокси' });
-    assert.equal(await by('.recipe-card').count(), 6);
+    assert.equal(await by('.recipe-card').count(), 7);
     await by('#recipe-catalog [name=query]').fill('прокси тг');
     assert.equal(await by('.recipe-card').count(), 1);
     assert.equal(await by('.recipe-card').getAttribute('data-id'), 'telemt');
@@ -418,6 +418,13 @@ async function run() {
     await require('./account_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./maintenance_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./network_templates_browser.cjs')({
+      page,
+      nav,
+      shot,
+      assertNoOverflow,
+      saveCoverage,
+    });
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./insights_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });

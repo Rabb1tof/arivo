@@ -16,6 +16,12 @@ fn example(id: &str) -> Result<Config> {
         cfg.repo = PLAINSTATS_REPO.into();
         cfg.branch = format!("v{}", entry.version);
     }
+    if id == "adguard-home" {
+        cfg.bind = 13000;
+        cfg.dns = Some(serde_json::from_value(
+            json!({"interface":"lan0","address":"192.168.10.1","clients":["192.168.10.2/32"],"confirm":true}),
+        )?);
+    }
     if id == "adminer" {
         cfg.bind = 18081;
     }
@@ -42,7 +48,7 @@ fn example(id: &str) -> Result<Config> {
 fn catalog_includes_original_and_all_new_installable_recipes() -> Result<()> {
     let listing = list()?;
     let records = listing.as_array().unwrap();
-    assert!(records.len() >= 22);
+    assert!(records.len() >= 24);
     assert_eq!(
         std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates"))?
             .flatten()
@@ -64,11 +70,24 @@ fn catalog_includes_original_and_all_new_installable_recipes() -> Result<()> {
         assert!(plan.missing.is_empty(), "{id}");
         assert_eq!(plan.builds.is_empty(), id != "plainstats");
         for (name, service) in plan.model["services"].as_object().unwrap() {
-            if name != "app" {
+            if id == "adguard-home" && name == "dns" {
+                assert_eq!(
+                    service["ports"],
+                    json!([
+                        "127.0.0.1:13000:3000",
+                        "192.168.10.1:53:1053/tcp",
+                        "192.168.10.1:53:1053/udp"
+                    ])
+                );
+            } else if name != "app" || id == "adguard-home" {
                 assert!(service.get("ports").is_none());
             }
             assert!(service.get("privileged").is_none());
-            assert!(service.get("network_mode").is_none());
+            if id == "adguard-home" && name == "app" {
+                assert_eq!(service["network_mode"], "service:dns");
+            } else {
+                assert!(service.get("network_mode").is_none());
+            }
             assert!(!service["image"].as_str().unwrap().ends_with(":latest"));
             assert_eq!(
                 service.get("cap_add").is_some(),
@@ -258,6 +277,9 @@ fn docker_compose_validates_each_rendered_template() -> Result<()> {
         let plan = compose::plan(bytes, &item.config, "sample")?;
         if id == "outline" {
             outline_identity(&root, &mut item)?;
+        }
+        if id == "adguard-home" {
+            crate::network_templates::seed(&dir, &item.config.env["ADMIN_PASSWORD"])?;
         }
         write_atomic(&dir.join("env"), item.config.env_text(), 0o600)?;
         write_atomic(

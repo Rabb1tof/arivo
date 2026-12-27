@@ -126,13 +126,18 @@ class AccessTests(unittest.TestCase):
                 self.assertEqual(r.status, 404)
 
     def test_application_templates_and_ephemeral_telegram_links(self):
-        for action in ["templates", "template-telegram"]:
+        for action in ["templates", "template-telegram", "dns-options"]:
             with raw(self.panel, "/api/v1/nodes/local/" + action, b"{}", session=False) as r:
                 self.assertEqual(r.status, 401)
         catalog = self.panel.node("templates")
-        self.assertEqual(len(catalog), 22)
+        self.assertEqual(len(catalog), 24)
         by_id = {row["id"]: row for row in catalog}
-        self.assertEqual(len(by_id), 22)
+        self.assertEqual(len(by_id), 24)
+        self.assertTrue(by_id["headscale"]["domain"])
+        self.assertEqual(by_id["headscale"]["port"], 8080)
+        self.assertEqual(by_id["adguard-home"]["port"], 3000)
+        self.assertEqual(by_id["adguard-home"]["secrets"], ["ADMIN_PASSWORD"])
+        self.assertFalse(by_id["adguard-home"]["ports"])
         self.assertIn("TG_SECRET", by_id["telemt"]["secrets"])
         self.assertEqual([p["protocol"] for p in by_id["outline"]["ports"]], ["tcp","udp","tcp"])
         self.assertTrue(all(not p["public"] for row in catalog for p in row["ports"]))

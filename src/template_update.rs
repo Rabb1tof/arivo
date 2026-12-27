@@ -165,7 +165,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     comparison.template.clear();
     comparison.recipe = None;
     let mut before = crate::compose::plan(source, &comparison, "review")?.model;
-    templates::configure(&mut before, old);
+    templates::configure(&mut before, old)?;
     let mut fields = Vec::new();
     let mut generated = Vec::new();
     let mut retired = Vec::new();
@@ -248,7 +248,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     raw.recipe = None;
     let mut after = crate::compose::plan(&bytes, &raw, "review")?.model;
     if cfg.ports.len() == meta.ports.len() || cfg.template == "3x-ui" {
-        templates::configure(&mut after, &cfg);
+        templates::configure(&mut after, &cfg)?;
     }
     let before_volumes = names(&before["volumes"]);
     let after_volumes = names(&after["volumes"]);
@@ -258,7 +258,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     }
     let report = json!({"id":old.id(),"template":old.template,"current":old.version,"next":meta.version,
         "installed":old.template_hash,"revision":req.revision,"legacy":legacy,
-        "domains":cfg.domains,"port":cfg.port,"bind":cfg.bind,"publish":cfg.publish,"ports":cfg.ports,"defaults":meta.ports,
+        "domains":cfg.domains,"port":cfg.port,"bind":cfg.bind,"publish":cfg.publish,"ports":cfg.ports,"defaults":meta.ports,"dns":cfg.dns,
         "retained":old.env.keys().collect::<Vec<_>>(),"added":fields,"generated":generated,"retired":retired,
         "volumes_before":before_volumes,"volumes_after":after_volumes,"disk":meta.disk,"arch":std::env::consts::ARCH});
     Ok(Proposed {
@@ -697,6 +697,45 @@ mod review_tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+    #[test]
+    fn network_recipes_preserve_domain_acls_and_hidden_credentials_on_update() -> Result<()> {
+        for id in ["headscale", "adguard-home"] {
+            let (mut current, request, source) = example(id)?;
+            if id == "adguard-home" {
+                current.config.bind = 18902;
+                current.config.domains.clear();
+                current.config.dns = Some(serde_json::from_value(
+                    json!({"interface":"wg0","address":"10.70.0.1",
+                    "clients":["10.70.0.22/32"],"confirm":true}),
+                )?);
+            }
+            // Model a prior release with a different pinned image.
+            let mut older = String::from_utf8(source)?;
+            let pos = older.find("@sha256:").unwrap() + 8;
+            older.replace_range(pos..pos + 64, &"b".repeat(64));
+            current.config.template_hash = digest(older.as_bytes());
+            let next = candidate(&current, older.as_bytes(), &request)?;
+            assert!(next.reasons.is_empty(), "{:?}", next.reasons);
+            assert!(next.cfg.dns == current.config.dns);
+            assert_eq!(next.cfg.domains, current.config.domains);
+            assert_eq!(next.cfg.bind, current.config.bind);
+            assert_eq!(next.cfg.env, current.config.env);
+            assert!(!next.report.to_string().contains(&"a".repeat(32)));
+            if id == "adguard-home" {
+                assert!(
+                    field(&next.after["configs"]["acl"], "content")
+                        .contains("allow net 10.70.0.22/32")
+                );
+                assert_eq!(next.after["services"]["app"]["network_mode"], "service:dns");
+            } else {
+                assert!(
+                    field(&next.after["configs"]["headscale"], "content")
+                        .contains("https://info.example.org")
+                );
+            }
+        }
         Ok(())
     }
     #[test]

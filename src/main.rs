@@ -28,6 +28,7 @@ mod lan;
 mod logs;
 mod metrics;
 mod netchange;
+mod network_templates;
 mod node;
 mod notify;
 mod observation;

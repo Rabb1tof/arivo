@@ -465,6 +465,17 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Требуется доступ к подключениям"
         );
     }
+    if matches!(op.name, "deploy" | "preview") && data["config"]["template"] == "adguard-home" {
+        let options =
+            permission::lookup("node", "dns-options").context("Проверка DNS недоступна")?;
+        ensure!(
+            p.mode_for(options, node, "") == Mode::Allow,
+            "Для публикации DNS нужен доступ к сетевым настройкам выбранного сервера"
+        );
+        if op.name == "deploy" {
+            return Ok(Mode::Ask);
+        }
+    }
     if matches!(op.name, "placement-review" | "placement-start") && !p.templates.is_empty() {
         ensure!(
             p.templates.iter().any(|v| data["config"]["template"] == *v),
@@ -573,6 +584,14 @@ async fn execute(
                 value["local"] = Value::Null;
             }
         }
+        "template-plan"
+            if !permission::lookup("node", "dns-options")
+                .is_some_and(|required| p.mode_for(required, node, "") == Mode::Allow) =>
+        {
+            if let Some(report) = value.as_object_mut() {
+                report.remove("dns");
+            }
+        }
         "projects" | "deployment-tasks" => {
             let attr = if op.name == "projects" {
                 "id"
@@ -586,6 +605,11 @@ async fn execute(
             });
             for row in rows {
                 if let Some(obj) = row.as_object_mut() {
+                    if !permission::lookup("node", "dns-options")
+                        .is_some_and(|required| p.mode_for(required, node, "") == Mode::Allow)
+                    {
+                        obj.remove("dns");
+                    }
                     // A viewer may inspect public state, not reuse source grants
                     // or recover private commands and variables.
                     for k in [

@@ -117,6 +117,10 @@ class AgentTests(unittest.TestCase):
                 self.assertTrue(missing["down_since"])
                 send("delete",request|dict(confirm=True))
 
+    def test_network_templates_mcp_and_http_require_review(self):
+        from network_permissions import check_access
+        check_access(self, agent, join)
+
     def test_one_time_invite_local_grants_stream_and_revocation(self):
         invite = self.invite()
         join(self.home, invite)
