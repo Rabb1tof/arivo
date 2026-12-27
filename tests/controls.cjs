@@ -1065,6 +1065,13 @@ async function run() {
     await act('go', 'deploy').click();
     await input('project').fill('weather-batch');
     await input('source').fill('weather:both');
+    const dock = by('#deploy-dock');
+    await dock.locator('[data-state=done]').first().waitFor();
+    const deployButton = by('#deploy-form [type=submit]');
+    await deployButton.scrollIntoViewIfNeeded();
+    const formBottom = await deployButton.evaluate((b) => b.getBoundingClientRect().bottom);
+    assert((await dock.boundingBox()).y >= formBottom, 'Previous deployment covers the next form');
+    await deployButton.click({ trial: true });
     await by('.also-deploy summary').click();
     assert.equal(await by('#deploy-form input[name=additional][value=watch]').isDisabled(), true);
     await by('#deploy-form [name=additional][value=edge]').check();
