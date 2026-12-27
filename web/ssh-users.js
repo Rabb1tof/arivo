@@ -25,11 +25,21 @@ const screens = new WeakMap();
 const plans = new WeakMap();
 const current = () => screens.get($('#ssh-access'));
 const restricted = () => state.member && state.access?.role !== 'owner';
-const writeAllowed = () =>
-  !restricted() ||
-  (state.access?.policy?.operations?.includes('node.ssh-apply') &&
-    state.access.policy.operations.includes('node.ssh-plan') &&
-    state.access.policy.mode !== 'deny');
+const writeAllowed = () => {
+  if (!restricted()) return true;
+  const policy = state.access?.policy;
+  if (!policy?.targets.some((t) => t.node === state.node && !t.project)) return false;
+  const mode = (op, fallback) => {
+    if (!policy.operations.includes(op)) return 'deny';
+    return (
+      policy.rules?.find((r) => r.operation === op && r.node === state.node && !r.resource)?.mode ||
+      fallback
+    );
+  };
+  return (
+    mode('node.ssh-plan', 'allow') === 'allow' && mode('node.ssh-apply', policy.mode) !== 'deny'
+  );
+};
 const server = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const time = (ts) =>
   new Date(ts * 1000).toLocaleString('ru-RU', {

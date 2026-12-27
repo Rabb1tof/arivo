@@ -236,6 +236,28 @@ class AgentTests(unittest.TestCase):
                 request=dict(user="testreader",recovery="admin",action="grant",minutes=30,key="public-key-placeholder")
                 preview=machine(self.panel,both,api+"ssh-plan",request)
                 change=request|dict(plan=preview["plan"],prepared=preview["prepared"],confirm=True,verified_access=True)
+                # The grant used for a write must authorize its own preview.
+                # A plan received via a different read grant is insufficient.
+                for label,rights,mode in [("write-only",["change"],None),
+                                          ("deny-plan",["read","change"],"deny"),
+                                          ("ask-plan",["read","change"],"ask")]:
+                    rules=[dict(operation="node.ssh-plan",node=b,mode=mode)] if mode else []
+                    policy_for_key=policy(zones=["ssh"],targets=[dict(node=b)],rights=rights,
+                                          rules=rules,mode="allow")
+                    token=self.panel.send("panel/api-keys",dict(action="create",name=label,
+                        policy=policy_for_key))["token"]
+                    machine(self.panel,token,api+"ssh-apply",operation(**change),403)
+                    rpc=dict(jsonrpc="2.0",id=13,method="tools/call",
+                             params=dict(name="node_ssh_apply",arguments=dict(node=b,**operation(**change))))
+                    self.assertTrue(machine(self.panel,token,"mcp",rpc)["result"]["isError"])
+                    caps=machine(self.panel,token,"control/capabilities")
+                    self.assertNotIn("node.ssh-apply",[r["operation"] for r in caps["targets"][0]["operations"]])
+                    self.assertNotIn("/nodes/{node}/ssh-apply",machine(self.panel,token,"openapi.json")["paths"])
+                    tools=machine(self.panel,token,"mcp",dict(jsonrpc="2.0",id=14,method="tools/list"))
+                    self.assertNotIn("node_ssh_apply",[r["name"] for r in tools["result"]["tools"]])
+                self.assertEqual(servers[1][1].writes,0)
+                self.assertFalse(any(row.get("operation")=="node.ssh-apply"
+                                     for row in self.panel.send("panel/inbox")["items"]))
                 item=machine(self.panel,both,api+"ssh-apply",operation(**change),202)
                 self.assertEqual(servers[1][1].writes,0)
                 self.assertNotIn("public-key-placeholder",json.dumps(item))

@@ -1389,6 +1389,14 @@ impl Policy {
         self.targets.iter().any(|t| t.node == node)
     }
     pub fn mode_for(&self, op: &Op, node: &str, resource: &str) -> Mode {
+        // A plan can be copied from a second grant. The assignment authorizing
+        // the change must independently allow reviewing the same server.
+        if op.name == "ssh-apply"
+            && !lookup("node", "ssh-plan")
+                .is_some_and(|read| self.mode_for(read, node, "") == Mode::Allow)
+        {
+            return Mode::Deny;
+        }
         if !self.includes(node)
             || !self.operations.contains(&op.id())
             || !op.applicable(self.permits(node, ""))
