@@ -382,7 +382,8 @@ async function run() {
     console.log('ok  browser_live_metrics_for_unselected_container');
     await monitor(true);
     await act('service-view', container).click();
-    await by('#service-chart svg').waitFor();
+    await by('#service-chart svg[data-detail]').waitFor();
+    await by('#service-chart [data-action=chart-events]').waitFor();
     await act('service-metric', 'ram').click();
     await by('#service-chart svg[data-detail=ram]').waitFor();
     await act('service-metric', 'rd').click();
@@ -466,7 +467,8 @@ async function run() {
     await act('project-metrics', project + ':prod')
       .first()
       .click();
-    await by('#project-chart svg').waitFor();
+    await by('#project-chart svg[data-detail]').waitFor();
+    await by('#project-chart [data-action=chart-events]').waitFor();
     await act('app-metric', 'ram').click();
     await by('#project-chart svg[data-detail=ram]').waitFor();
     console.log('ok  browser_instance_history_and_memory_graph');
