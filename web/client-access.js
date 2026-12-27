@@ -105,7 +105,7 @@ export function clientButton(p, label = 'Клиенты') {
   return button('client-open', label, {
     id: key(ctx),
     symbol: 'security',
-    title: 'Клиенты · ' + providers[p.template] + ' · ' + p.id,
+    title: label + ' · ' + providers[p.template] + ' · ' + p.id,
   });
 }
 function actionButton(ctx, action, entry) {
