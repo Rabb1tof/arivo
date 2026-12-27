@@ -66,6 +66,20 @@ class Insights(unittest.TestCase):
             machine(self.owner,scheduler,"control/panel/"+op,dict(id=saved["id"],request_id=str(uuid.uuid4())),403)
         self.owner.send("panel/job-delete",{"id":saved["id"]})
 
+    def test_stopped_instance_is_not_an_outage_and_missing_data_is_scoped_to_its_release(self):
+        node = self.owner.node
+        with sqlite3.connect(self.db) as db:
+            app=json.loads(db.execute("SELECT v FROM kv WHERE k=?",("instance:"+self.app,)).fetchone()[0])
+            app["runtime"]["running"]=False
+            db.execute("UPDATE kv SET v=? WHERE k=?",(json.dumps(app),"instance:"+self.app))
+        node("advisory-check",operation(vendor=False))
+        result=node("advisories")
+        self.assertNotIn("без ответа",json.dumps(result,ensure_ascii=False))
+        self.assertEqual(result["instance_checks"],[dict(id=self.app,stopped=True,unavailable=False)])
+        self.assertEqual(result["vendor_state"],"local")
+        self.set_active("f"*32,self.commit)
+        self.assertFalse(node("advisories")["instance_checks"])
+
     def test_build_bound_reports_defer_and_replacement(self):
         node=self.owner.node
         self.assertFalse(node("dependencies",dict(id=self.app))["reported"])
