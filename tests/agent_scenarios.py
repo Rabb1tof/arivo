@@ -3,6 +3,9 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import socket
+import socketserver
+import struct
+import threading
 import subprocess
 import tempfile
 import time
@@ -12,8 +15,8 @@ from http_scenarios import BINARY, operation, raw, serve
 
 
 @contextmanager
-def agent(home):
-    child = subprocess.Popen([BINARY, "--home", home, "agent"], stderr=subprocess.DEVNULL)
+def agent(home, *args):
+    child = subprocess.Popen([BINARY, "--home", home, "agent", *args], stderr=subprocess.DEVNULL)
     try:
         yield child
     finally:
@@ -58,6 +61,61 @@ class AgentTests(unittest.TestCase):
                         return item
             time.sleep(.1)
         self.fail("Timed out waiting for agent state")
+
+    def test_observer_grants_and_no_measurement_after_the_observer_leaves(self):
+        from control_scenarios import machine,policy
+        approved=dict(host="example.invalid",port=443,kind="dns",instance="sample:prod",code=0,expected=None)
+
+        # Both remote agents and the controller use the real loopback mTLS path.
+        # The target's unprivileged fixture advertises exactly one reserved
+        # non-resolving name. The observer never contacts an external service.
+        class Broker(socketserver.StreamRequestHandler):
+            def handle(self):
+                size=self.rfile.read(4)
+                if len(size)!=4:return
+                data=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
+                value={"data":[approved]} if data.get("op")=="monitor_sites" else {"error":"Fixture has no host services"}
+                raw=json.dumps(value).encode()
+                self.wfile.write(struct.pack(">I",len(raw))+raw)
+        sock=str(self.home/"probe.sock")
+        broker=socketserver.ThreadingUnixStreamServer(sock,Broker)
+        thread=threading.Thread(target=broker.serve_forever,daemon=True)
+        thread.start()
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        join(self.home,self.invite("target"),"--control")
+        with agent(self.home,"--broker",sock):
+            target=self.wait_for("target")["id"]
+            with tempfile.TemporaryDirectory() as tmp:
+                join(tmp,self.invite("watcher"),"--control")
+                with agent(tmp):
+                    watcher=self.wait_for("watcher")["id"]
+                    send=lambda op,body,status=200:self.panel.send("panel/probe-"+op,body,status)
+                    self.assertEqual(send("options",{"node":target})["sites"],[approved])
+                    cfg=dict(node=target,observer=watcher,site=approved,threshold=2,interval=60)
+                    send("save",cfg|{"site":approved|{"host":"foreign.invalid"}},400)
+                    check=send("save",cfg)
+                    request=dict(node=target,id=check["id"],observer=watcher)
+                    send("save",cfg,400)
+                    self.panel.send("nodes/"+watcher+"/monitor-observe",dict(site=approved),403)
+                    self.assertEqual(send("run",request)["state"],"warning")
+                    self.assertEqual(send("run",request)["state"],"down")
+                    self.assertEqual(send("run",request)["state"],"down")
+                    for i,nodes in enumerate([[target],[target,watcher]]):
+                        access=policy(targets=[dict(node=n) for n in nodes],zones=["availability"],rights=["read","change"],mode="allow")
+                        token=self.panel.send("panel/api-keys",dict(action="create",name="probe"+str(i),policy=access))["token"]
+                        visible=machine(self.panel,token,"control/panel/probe-list",dict(node=target))
+                        self.assertEqual(len(visible["items"]),i)
+                        if not i:
+                            machine(self.panel,token,"control/panel/probe-run",operation(**request),403)
+                    alerts=self.panel.node("events",dict(kind="alert"))
+                    self.assertEqual(len([v for v in alerts if watcher in v["message"] and target in v["message"]]),1)
+                self.wait_for("watcher",online=False)
+                missing=send("run",request)
+                self.assertEqual(missing["state"],"unknown")
+                self.assertIsNone(missing["last"]["ok"])
+                self.assertTrue(missing["down_since"])
+                send("delete",request|dict(confirm=True))
 
     def test_one_time_invite_local_grants_stream_and_revocation(self):
         invite = self.invite()

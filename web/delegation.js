@@ -31,6 +31,10 @@ import { nodeName } from './targets.js';
 const roles = { viewer: 'Наблюдатель', operator: 'Оператор', owner: 'Владелец' };
 const zones = {
   requests: 'Входящие обращения',
+  dependencies: 'Зависимости приложений',
+  diagnostics: 'Диагностика приложений',
+  availability: 'Проверки доступности',
+  advisories: 'Исправления и поддержка',
   addresses: 'Полные IP обращений',
   servers: 'Серверы',
   applications: 'Приложения',

@@ -777,11 +777,17 @@ impl Node {
         };
         let item: Deployment = serde_json::from_value(value)?;
         self.persist_deploy(&item).await?;
+        let before = all
+            .iter()
+            .find(|p| p.config.id() == id)
+            .map(crate::timeline::instance)
+            .unwrap_or_default();
         self.db
-            .record(
+            .record_change(
                 "deploy",
                 Some((&id, actor, "done")),
                 format!("{id} · Развёрнута версия {}", item.config.version),
+                crate::timeline::delta(&before, &crate::timeline::instance(&item)),
             )
             .await?;
         task.finish(true, &format!("Версия {}", item.config.version));
@@ -945,7 +951,9 @@ impl Node {
             }
             "bind-domains" => {
                 let id = text(&data, "id")?.to_owned();
-                let mut config = self.deployment(&id).await?.config;
+                let previous = self.deployment(&id).await?;
+                let before = crate::timeline::instance(&previous);
+                let mut config = previous.config;
                 ensure!(
                     data.get("domains").is_some()
                         || data.get("publish").is_some()
@@ -999,10 +1007,11 @@ impl Node {
                     "Обновлены домены".into()
                 };
                 self.db
-                    .record(
+                    .record_change(
                         "domain",
                         Some((&id, "owner", "done")),
                         format!("{id} · {action}"),
+                        crate::timeline::delta(&before, &crate::timeline::instance(&item)),
                     )
                     .await?;
                 Ok(item.exposed())
@@ -1072,7 +1081,15 @@ impl Node {
                     "{id} · {version} · обновление по шаблону и проверка запуска завершены"
                 );
                 self.db
-                    .record("deploy", Some((&id, "owner", "done")), message.clone())
+                    .record_change(
+                        "deploy",
+                        Some((&id, "owner", "done")),
+                        message.clone(),
+                        crate::timeline::delta(
+                            &crate::timeline::instance(&item),
+                            &crate::timeline::instance(&installed),
+                        ),
+                    )
                     .await?;
                 task.finish(true, &message);
                 Ok(
@@ -1215,10 +1232,11 @@ impl Node {
                     "Инстанс удалён. Постоянные данные сохранены"
                 };
                 self.db
-                    .record(
+                    .record_change(
                         if pending { "error" } else { "project" },
                         Some((id, "owner", if pending { "failed" } else { "done" })),
                         format!("{id} · {message}"),
+                        crate::timeline::delta(&crate::timeline::instance(&item), &Value::Null),
                     )
                     .await?;
                 // The removal has committed. A failed discovery must not invite
@@ -1289,6 +1307,7 @@ impl Node {
                         return Err(error);
                     }
                 };
+                let mut next = Value::Null;
                 let out = if action == Change::Remove {
                     self.forget_instance(&item).await?;
                     self.sync_instances.store(false, Ordering::Release);
@@ -1297,14 +1316,16 @@ impl Node {
                 } else {
                     let item: Deployment = serde_json::from_value(result)?;
                     self.persist_deploy(&item).await?;
+                    next = crate::timeline::instance(&item);
                     item.exposed()
                 };
                 let version = out["version"].as_str().unwrap_or(&item.config.version);
                 self.db
-                    .record(
+                    .record_change(
                         "project",
                         Some((id, "owner", "done")),
                         format!("{id} · {description} · {version}"),
+                        crate::timeline::delta(&crate::timeline::instance(&item), &next),
                     )
                     .await?;
                 Ok(out)

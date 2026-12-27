@@ -222,12 +222,13 @@ async fn resolve(
     names: &[String],
     selection: &Selection,
     apply: bool,
+    notices: &[Value],
 ) -> Result<Value> {
     let exe = ["/usr/bin/python3", "/usr/libexec/platform-python"]
         .into_iter()
         .find(|p| Path::new(p).is_file())
         .context("Нужен системный Python 3 с модулем пакетного менеджера")?;
-    let request = json!({"manager":manager,"mode":mode,"names":names,"catalog":COMPONENTS,
+    let request = json!({"manager":manager,"mode":mode,"names":names,"catalog":COMPONENTS,"notices":notices,
             "apply":apply,"transaction":selection.transaction,"start":selection.start,"end":selection.end,"confirm":selection.confirm,"impact":selection.impact});
     let raw = output(
         program(exe)
@@ -245,6 +246,10 @@ async fn resolve(
         bail!("{}", message.chars().take(300).collect::<String>())
     }
     Ok(result)
+}
+pub(crate) async fn advisories(notices: &[Value]) -> Result<Value> {
+    let manager = manager()?;
+    resolve(manager, "list", &[], &Selection::default(), false, notices).await
 }
 async fn transact(
     root: &Path,
@@ -275,7 +280,7 @@ async fn transact(
         );
     }
     let change = apply && !scheduled;
-    let mut result = resolve(manager, mode, &selected, &choice, change).await?;
+    let mut result = resolve(manager, mode, &selected, &choice, change, &[]).await?;
     if mode != "list" {
         if apply {
             let empty = result["changes"].as_array().is_some_and(|s| s.is_empty());
@@ -458,13 +463,16 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
         result["pending"] = json!(pending.map(|p| p.summary()));
         result["window_result"] = json!(node.db.load::<Value>("os-window-result").await?);
     } else if result["applied"] == true {
+        let values = |key: &str| json!({"packages":result["changes"].as_array().into_iter().flatten().take(32).map(|p|json!({"id":p["id"],"version":p[key]})).collect::<Vec<_>>()});
         node.db
-            .audit(
+            .record_change(
                 "update",
+                Some(("local", "owner", "done")),
                 format!(
                     "Проверены установленные версии · {} пакетов",
                     result["changes"].as_array().map_or(0, Vec::len)
                 ),
+                crate::timeline::delta(&values("current"), &values("version")),
             )
             .await?;
     } else if action == "server-reboot" {

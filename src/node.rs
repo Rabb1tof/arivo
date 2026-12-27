@@ -134,6 +134,7 @@ impl Node {
                 | "history"
                 | "traffic"
                 | "events"
+                | "timeline"
                 | "health"
                 | "services"
                 | "security"
@@ -149,6 +150,8 @@ impl Node {
                 | "package-install-plan"
                 | "package-upgrade-plan"
                 | "installed-recipe"
+                | "dependencies"
+                | "advisories"
                 | "template-plan"
                 | "deployment-tasks"
                 | "git-rule"
@@ -175,6 +178,20 @@ impl Node {
                 .requests
                 .call(&self.db, &self.broker, action, data)
                 .await;
+        }
+        if action == "monitor-sites" {
+            if !self.broker.enabled() {
+                return Ok(json!([]));
+            }
+            return self.broker.run(crate::broker::Task::MonitorSites).await;
+        }
+        if action == "monitor-observe" {
+            let site: crate::observation::Site = serde_json::from_value(data["site"].clone())
+                .context("Выберите опубликованный адрес")?;
+            return Ok(json!(crate::observation::measure(&site).await?));
+        }
+        if action == "monitor-diagnosis" {
+            return crate::diagnosis::diagnose(self, &data).await;
         }
         if action == "app-update-check" {
             let _slot = self
@@ -632,6 +649,12 @@ impl Node {
             | "server-reboot" => crate::packages::call(self, action, data).await,
             "backup-status" | "backup-save" | "backup-refresh" | "backup-create"
             | "backup-verify" | "backup-discard" => crate::backups::call(self, action, data).await,
+            "advisories" | "advisory-check" | "advisory-defer" => {
+                crate::advisories::call(self, action, &data).await
+            }
+            "dependencies" | "dependency-attach" | "dependency-requests" => {
+                crate::dependencies::call(self, action, &data).await
+            }
             "templates" | "catalog-status" | "catalog-check" | "catalog-apply"
             | "installed-recipe" => crate::recipes::call(self, action, &data).await,
             "template-plan" | "template-apply" | "source-files" | "port-status"
@@ -675,6 +698,7 @@ impl Node {
                         .await
                 }
             }
+            "timeline" => crate::timeline::query(self, data).await,
             "events" => {
                 let target = data["target"].as_str().map(str::to_owned);
                 let kind = data["kind"].as_str().map(str::to_owned);

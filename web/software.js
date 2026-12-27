@@ -169,6 +169,7 @@ function listView(servers, versions) {
             ['', 'Все результаты'],
             ['updates', 'Обновления'],
             ['important', 'Важные'],
+            ...(state.accessVersion >= 5 ? [['security', 'Безопасность']] : []),
             ['problems', 'Нужна проверка'],
             ['later', 'Отложенные'],
           ]
@@ -195,6 +196,7 @@ function listView(servers, versions) {
           ? html`<div class="actions">
               ${button('os-target', 'Системные пакеты', { symbol: 'layers' })}
               ${button('wave-open', 'Выбрать приложения', { symbol: 'projects' })}
+              ${state.accessVersion >= 5 ? button('insights-open', 'Безопасность', { symbol: 'security' }) : ''}
             </div>`
           : ''
       }
@@ -223,7 +225,18 @@ function listView(servers, versions) {
     view,
     mount() {
       current = { servers, rows, versions, page: 0 };
-      $('#component-filters').oninput = () => render();
+      $('#component-filters').oninput = () => {
+        const f = $('#component-filters').elements;
+        if (f.filter.value !== 'security') return render();
+        const selected = f.node?.value || state.node;
+        if (selected === state.node) go('updates', 'security');
+        else
+          window.dispatchEvent(
+            new CustomEvent('task-open', {
+              detail: { node: selected, route: 'updates', id: 'security' },
+            }),
+          );
+      };
       render();
     },
   };

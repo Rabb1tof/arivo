@@ -382,7 +382,8 @@ async function run() {
     console.log('ok  browser_live_metrics_for_unselected_container');
     await monitor(true);
     await act('service-view', container).click();
-    await by('#service-chart svg').waitFor();
+    await by('#service-chart svg[data-detail]').waitFor();
+    await by('#service-chart [data-action=chart-events]').waitFor();
     await act('service-metric', 'ram').click();
     await by('#service-chart svg[data-detail=ram]').waitFor();
     await act('service-metric', 'rd').click();
@@ -460,13 +461,24 @@ async function run() {
     await save('prod');
     assert.match(await by('#view').innerText(), /STATUS/);
     await act('release-history', project + ':prod').click();
-    await by('#release-history').filter({ hasText: 'Развёрнута версия 1.0' }).waitFor();
-    assert.match(await by('#release-history').innerText(), /Владелец/);
-    await page.keyboard.press('Escape');
+    const releaseEvent = by('#timeline-list .audit-row').filter({
+      hasText: project + ':prod · Развёрнута версия 1.0',
+    });
+    await releaseEvent.waitFor();
+    assert.equal(
+      await by('[data-form=timeline-filter] [name=target]').inputValue(),
+      project + ':prod',
+    );
+    assert.match(await releaseEvent.locator('.audit-meta').innerText(), /owner|Владелец/);
+    assert.match(await releaseEvent.locator('.audit-time').innerText(), /Выполнено/);
+    await releaseEvent.locator('summary').filter({ hasText: 'Что изменилось' }).click();
+    assert.match(await releaseEvent.innerText(), /Версия.*1\.0/);
+    await act('project', project + ':prod').click();
     await act('project-metrics', project + ':prod')
       .first()
       .click();
-    await by('#project-chart svg').waitFor();
+    await by('#project-chart svg[data-detail]').waitFor();
+    await by('#project-chart [data-action=chart-events]').waitFor();
     await act('app-metric', 'ram').click();
     await by('#project-chart svg[data-detail=ram]').waitFor();
     console.log('ok  browser_instance_history_and_memory_graph');

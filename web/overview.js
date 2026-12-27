@@ -20,10 +20,12 @@ import {
   on,
   toast,
 } from './components.js';
-import { state, call, go, refresh } from './client.js';
+import { state, call, panel, go, refresh } from './client.js';
+import { availability, attention } from './availability.js';
 import { metricCards, detailChart, renderCharts, series, addPoint, rangePicker } from './charts.js';
 import { PlotProbe } from './plot.js';
 import { eventList, securityStrip } from './audit.js';
+import { timeline } from './timeline.js';
 import { showScene, appearanceSettings } from './appearance.js';
 
 import { projectTable, projectNumbers } from './projects.js';
@@ -33,6 +35,7 @@ const overviewTabs = () =>
     [
       ['overview', 'Сводка'],
       ['monitor', 'Мониторинг'],
+      ...(state.accessVersion >= 5 ? [['availability', 'Доступность']] : []),
       ['events', 'События'],
     ],
     state.route,
@@ -87,13 +90,17 @@ function hostDetails(s) {
   </div>`;
 }
 export async function overview(signal) {
+  if (state.route === 'availability') return availability(signal, overviewTabs());
   const monitor = state.route === 'monitor';
-  const [s, points, events, projects, accessSummary] = await Promise.all([
+  const [s, points, events, projects, accessSummary, checks] = await Promise.all([
     call('overview', {}, signal),
     call('history', { range: state.range }, signal),
     call('events', {}, signal),
     call('projects', {}, signal),
     call('security-summary', {}, signal).catch(() => null),
+    !monitor && state.accessVersion >= 5
+      ? panel('probe-list', { node: state.node }, signal).catch(() => null)
+      : null,
   ]);
   if (!s.ts) throw Error('Сборщик ещё не получил показатели сервера.');
   state.snapshot = s;
@@ -114,6 +121,7 @@ export async function overview(signal) {
         : ''
     }
     ${monitor ? '' : securityStrip(accessSummary)}
+    ${checks ? attention(projects, checks.items) : ''}
     <section id="home-projects">
       ${heading('Проекты', primary('go', 'Развернуть', 'plus', 'deploy'))} ${projectTable(projects)}
     </section>
@@ -147,6 +155,7 @@ export async function overview(signal) {
   };
 }
 export async function activity(signal) {
+  if (state.accessVersion >= 5) return timeline(signal);
   const items = await call('events', {}, signal);
   return {
     view: html`${card('Журнал событий', eventList(items), iconButton('retry', 'Обновить', 'rotate'))}`,

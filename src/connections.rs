@@ -65,20 +65,7 @@ pub async fn checked_output(
         if git {
             bail!(git::message(&errors))
         }
-        let s = String::from_utf8_lossy(&errors).to_ascii_lowercase();
-        if s.contains("no such host") || s.contains("lookup ") {
-            bail!("Проверьте домен реестра и DNS на сервере")
-        }
-        if s.contains("certificate") || s.contains("x509") {
-            bail!("Docker не доверяет сертификату реестра. Проверьте CA на сервере")
-        }
-        if s.contains("timeout") || s.contains("connection refused") {
-            bail!("Нет связи с реестром. Проверьте адрес и порт с выбранной VPS")
-        }
-        if s.contains("manifest unknown") || s.contains("no such manifest") {
-            bail!("Манифест не найден. Проверьте имя и тег образа")
-        }
-        bail!("Не удалось получить образ. Проверьте имя, тег и право скачивания в реестре")
+        return Err(registry::failure(&errors));
     }
     Ok(bytes)
 }

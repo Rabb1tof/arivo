@@ -21,6 +21,18 @@ class GitEndpoint(BaseHTTPRequestHandler):
     def exchange(self):
         path = parse.urlsplit(self.path)
         access = getattr(self.server, "access", None)
+        if access and path.path == "/api/v1/repos/team/sample/pulls":
+            if self.headers.get("Authorization") != "token " + self.server.access:
+                self.send_error(403)
+                return
+            body=json.dumps([{"user":{"login":"renovate[bot]"},"head":{"ref":"renovate/sample-2.x"},"base":{"ref":"main"},"number":71,"html_url":"https://other.invalid/fake"},
+                             {"user":{"login":"visitor"},"head":{"ref":"dependabot/fake"},"base":{"ref":"main"},"number":72}]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if access and path.path == "/api/v1/user/repos":
             if self.headers.get("Authorization") != "token " + self.server.access:
                 self.send_error(403)
@@ -115,7 +127,7 @@ def check_actions(p, url, path):
     common = dict(repo=url, branch="main")
     hints = mutate(p, "detect", **common)
     assert set(hints["files"]) == {"Dockerfile", "compose.yaml", "Makefile"}
-    assert not mutate(p, "detect", directory="manual", **common)["files"]
+    assert mutate(p, "detect", directory="manual", **common)["files"] == ["requirements.txt"]
     assert project_rows() == {}
     print("ok  git_detect_without_build")
     run(path, "git", "switch", "-c", "dev")
@@ -274,6 +286,17 @@ def private_repository(panel, server, ca):
         cfg.update(branch="main", connections={"git":account["id"]})
         item = mutate(panel, "deploy", edit=True, config=cfg)
         assert not mutate(panel, "project-version", id=item["id"])["available"]
+        found=panel.node("dependencies",dict(id=item["id"]))
+        assert found["reported"] and found["artifact"]==item["runtime"]["revision"]
+        assert any(p["name"]=="sample" and p["version"]=="1.0.1" for p in found["items"])
+        assert "do-not-export" not in json.dumps(found)
+        links=mutate(panel,"dependency-requests",id=item["id"])
+        assert len(links["items"])==1 and links["items"][0]["link"]==repo.removesuffix(".git")+"/pulls/71"
+        assert server.access not in json.dumps(links)
+        events=panel.node("timeline",{"target":item["id"],"outcome":"done"})
+        assert any(row["changes"] for row in events["items"])
+        assert server.access not in json.dumps(events) and "do-not-export" not in json.dumps(events)
+        print("ok  exact private commit lock file, sanitized Git update links and change history")
         remove(panel, item, True)
         print("ok  private_git_one_time_access_filtered_repository_list_pinned_commit_and_saved_update")
     finally:
@@ -284,12 +307,13 @@ def private_repository(panel, server, ca):
 def main():
     panel = connect()
     with tempfile.TemporaryDirectory() as folder:
-        repo = Path(folder) / "sample.git"
-        repo.mkdir()
+        repo = Path(folder) / "team" / "sample.git"
+        repo.mkdir(parents=True)
         run(repo, "git", "init", "-b", "main")
         run(repo, "git", "config", "user.name", "Integration test")
         run(repo, "git", "config", "user.email", "test@example.invalid")
         (repo / "manual").mkdir()
+        (repo / "manual" / "requirements.txt").write_text("sample==1.0.1\n--index-url https://do-not-export@packages.example.org\n")
         (repo / "manual" / "app.sh").write_text("#!/bin/sh\nexec /bin/sleep 1200\n")
         (repo / "Makefile").write_text("all:\n\tfalse\n")
         (repo / "Dockerfile").write_text("FROM arivo-test:local\nCMD [\"/bin/sh\",\"-c\",\"trap 'exit 0' TERM; while :; do /bin/busybox sleep 1; done\"]\n")
@@ -319,7 +343,7 @@ def main():
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
                 try:
-                    server.repo = f"https://localhost:{server.server_port}/sample.git"
+                    server.repo = f"https://localhost:{server.server_port}/team/sample.git"
                     private_repository(panel, server, (Path(folder) / "cert.pem").read_text())
                     check_actions(panel, server.repo, repo)
                 finally:

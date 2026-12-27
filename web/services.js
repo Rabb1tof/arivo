@@ -267,6 +267,7 @@ on('service-menu', async (id, el) => {
       <div class="spread"><small>${s.kind} · ${s.state}</small>${status(s.running)}</div>
       ${open} ${button('service-view', 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
+      ${state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
       ${button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control })}
       ${settingsButton(s, 'Настройки сервиса')}
       ${s.managed_by ? removeButton(s.managed_by, { service: true }) : ''}

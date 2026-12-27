@@ -14,7 +14,7 @@ fn pinned(dir: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
-fn open(root: &Path, relative: &str, file: bool) -> Result<File> {
+pub(crate) fn open(root: &Path, relative: &str, file: bool) -> Result<File> {
     if !relative.is_empty() || file {
         safe_file(relative)?;
     }

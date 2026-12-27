@@ -308,11 +308,12 @@ impl Pin {
             ensure!(image["Id"] == self.config, "Локальный образ изменился");
         } else {
             let pinned = format!("{}@{}", repository(&self.reference), self.manifest);
-            auth.run(&["image", "pull", &pinned], 420)
-                .await
-                .with_context(|| {
-                    format!("{} · не удалось загрузить проверенный образ", self.service)
-                })?;
+            auth.pull(&pinned, 420).await.map_err(|error| {
+                anyhow::anyhow!(
+                    "{} · не удалось загрузить проверенный образ. {error}",
+                    self.service
+                )
+            })?;
             let got = versions::inspect("image", &pinned).await?;
             let arch = match std::env::consts::ARCH {
                 "x86_64" => "amd64",

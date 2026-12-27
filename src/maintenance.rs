@@ -17,6 +17,8 @@ use std::{
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
+#[path = "availability.rs"]
+mod availability;
 #[path = "batches.rs"]
 mod batches;
 #[path = "jobs.rs"]
@@ -591,6 +593,19 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
 }
 
 pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
+    if action.starts_with("probe-") {
+        return availability::call(s, action, &data).await;
+    }
+    if action == "diagnose" {
+        let node = text(&data, "node")?;
+        let id = text(&data, "id")?;
+        let mut result = command(s, node, "monitor-diagnosis", json!({"id":id})).await?;
+        let monitor =
+            availability::call(s, "probe-list", &json!({"node":node,"instance":id})).await?;
+        result["probes"] = monitor["items"].clone();
+        result["node"] = json!(node);
+        return Ok(result);
+    }
     if action.starts_with("app-update-") {
         return batches::call(s, action, &data).await;
     }

@@ -904,6 +904,7 @@ fn check_control(dir: &Path, app: &App) -> Result<()> {
                                 | "compose-images.json"
                                 | "template.yaml"
                                 | "compose-source.yaml"
+                                | "components.json"
                                 | "compose.json"
                                 | "outline.crt"
                                 | "outline.key"

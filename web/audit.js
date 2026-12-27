@@ -13,15 +13,63 @@ const labels = {
   update: 'Обновление',
   error: 'Ошибка',
   alert: 'Оповещения',
+  backup: 'Резервная копия',
+  schedule: 'Задание',
+  observation: 'Наблюдение',
+  dependencies: 'Состав сборки',
 };
 const verdicts = {
   done: 'Выполнено',
+  observed: 'Обнаружено',
   failed: 'Ошибка',
   accepted: 'Вход разрешён',
   denied: 'Отказ',
   blocked: 'Блокировка',
   packet: 'Пакет',
 };
+const names = {
+  running: 'Запущено',
+  state: 'Состояние',
+  release: 'Релиз',
+  commit: 'Коммит',
+  version: 'Версия',
+  template: 'Шаблон',
+  port: 'Порт',
+  bind: 'Локальный порт',
+  publish: 'Публикация',
+  public: 'Публичный доступ',
+  ports: 'Порты',
+  domains: 'Домены',
+  redirect: 'Перенаправление',
+  cpu: 'CPU',
+  memory: 'Память, МиБ',
+  monitor: 'Сбор метрик',
+  manage: 'Управление',
+  restart: 'Перезапуск',
+  enabled: 'Включено',
+  autostart: 'Автозапуск',
+  kernel: 'Ядро',
+  packages: 'Пакеты',
+  available: 'Доступно',
+};
+function show(value, key) {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'boolean') return value ? 'Да' : 'Нет';
+  if (Array.isArray(value))
+    return (
+      value
+        .map((v) =>
+          typeof v === 'string'
+            ? v
+            : v.host
+              ? v.protocol + ' ' + v.host + ' → ' + v.target + (v.public ? ' снаружи' : ' локально')
+              : v.id + ' ' + v.version,
+        )
+        .join(', ') || '—'
+    );
+  if (['release', 'commit'].includes(key)) return String(value).slice(0, 12);
+  return String(value);
+}
 export function eventList(items) {
   if (!items.length) return empty('Событий пока нет');
   return html`<div class="audit-events">
@@ -37,10 +85,19 @@ export function eventList(items) {
           : row.actor === 'owner'
             ? 'Владелец'
             : '';
+      const origin = {
+        observed: 'Обнаружено на сервере · автор неизвестен',
+        scheduler: 'Планировщик',
+        batch: 'Очередь обновлений',
+        backup: 'Исполнитель',
+        check: 'Проверка',
+        agent: 'Агент',
+        observer: 'Наблюдатель',
+      };
       const local = ['127.0.0.1', '::1'].includes(row.ip);
       const peer = row.ip ? row.ip + (local ? ' (локально, туннель или прокси)' : '') : '';
       const values = [
-        login,
+        login || origin[row.actor],
         peer,
         row.port ? 'порт ' + row.port : '',
         row.client,
@@ -52,7 +109,9 @@ export function eventList(items) {
             ? 'Вход отклонён'
             : 'Успешный вход'
           : verdicts[row.outcome] || labels[row.kind] || 'Событие';
-      const headline = external ? labels[row.kind] + ' · ' + label : row.message;
+      const [headline, ...details] = (
+        external ? labels[row.kind] + ' · ' + label : row.message
+      ).split('\n');
       const why =
         row.reason ||
         (row.actor === 'owner' && row.outcome === 'done'
@@ -68,6 +127,22 @@ export function eventList(items) {
         >
         <div class="grow break">
           <b>${headline}</b>
+          ${
+            details.length
+              ? html`<details class="audit-raw">
+                  <summary>Подробности</summary>
+                  ${details.map((s) => html`<div>${s}</div>`)}
+                </details>`
+              : ''
+          }
+          ${
+            row.changes?.length
+              ? html`<details class="audit-raw">
+                  <summary>Что изменилось · ${row.changes.length}</summary>
+                  ${row.changes.map((c) => html`<div class="break"><b>${names[c.field] || c.field}</b> · ${show(c.before, c.field)} → ${show(c.after, c.field)}</div>`)}
+                </details>`
+              : ''
+          }
           ${why ? html`<div class="audit-reason">${why}</div>` : ''}
           ${row.kind === 'error' && row.target?.includes(':') && /сборк|собрать Docker|OverlayFS|базовый образ/i.test(why) ? button('download-source', 'Скачать лог последней сборки', { id: 'build:' + row.target, symbol: 'download' }) : ''}
           ${values.length ? html`<small class="audit-meta">${values.join(' · ')}</small>` : security ? html`<small>Данные об источнике не записаны</small>` : ''}

@@ -1,4 +1,15 @@
-import { html, icon, number, bytes, stamp, segmented, paint, on, help } from './components.js';
+import {
+  html,
+  icon,
+  number,
+  bytes,
+  stamp,
+  segmented,
+  paint,
+  on,
+  help,
+  button,
+} from './components.js';
 import { state, refresh, go, call } from './client.js';
 import { PlotProbe } from './plot.js';
 import { appendSample, timeline, missingInterval, restoreSamples } from './history.js';
@@ -102,6 +113,13 @@ export function metricCards(s) {
   });
   return html`<div class="${compact ? 'card summary' : 'metrics'}">${cards}</div>`;
 }
+let selected;
+const chartScope = (key) => [state.node, state.route, state.id, state.tab, key].join('/');
+on('chart-events', (key) => {
+  const target = ['project-metrics', 'workload'].includes(state.route) ? state.id : 'host';
+  const instant = selected?.scope === chartScope(key) ? selected.ts : Math.floor(Date.now() / 1000);
+  go('events', target, String(instant));
+});
 export function detailChart(key, points) {
   return html`<div class="history-plot">
       <svg
@@ -119,7 +137,17 @@ export function detailChart(key, points) {
     <small class="history-gap" hidden
       >Есть пропуски в измерениях
       ${help('На выделенных участках нет измерений. Наведите курсор на график, чтобы увидеть время перерыва.', 'Пропуски в измерениях')}</small
-    >`;
+    >
+    ${
+      state.accessVersion >= 5 && (!state.member || state.access?.role === 'owner')
+        ? html`<div class="actions">
+            ${button('chart-events', 'События рядом с точкой', { id: key, symbol: 'events' })}
+            <small data-cursor
+              >${selected?.scope === chartScope(key) ? stamp(selected.ts) : 'Выберите время на графике'}</small
+            >
+          </div>`
+        : ''
+    }`;
 }
 function pathFor(values, positions, width, height, min, max) {
   let d = '',
@@ -190,6 +218,13 @@ export function draw(svg, samples, key, mini = false) {
     })}`,
   );
   PlotProbe.attach(svg, {
+    select: (i) => {
+      const sample = points[i];
+      const ts = sample.gap ? Math.floor((sample.from + sample.to) / 2) : sample.ts;
+      selected = { scope: chartScope(key), ts };
+      const caption = svg.closest('.history-plot')?.parentElement?.querySelector('[data-cursor]');
+      if (caption) caption.textContent = stamp(ts);
+    },
     lines,
     mini,
     min,

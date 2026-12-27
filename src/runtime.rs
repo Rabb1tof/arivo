@@ -787,6 +787,8 @@ async fn stage(
     if !c.repo.is_empty() {
         let access = crate::connections::git_for(root, &c.connections.git, &c.project, &c.repo)?;
         item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id, access.as_ref()).await?;
+        // Never fail deployment solely because its optional report is unavailable.
+        let _ = crate::dependencies::capture(&item, &meta);
         if c.template == "plainstats" {
             ensure!(
                 item.runtime.revision == crate::templates::PLAINSTATS_COMMIT,

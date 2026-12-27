@@ -75,6 +75,7 @@ root=$PWD
     python3 "$root/tests/http_scenarios.py" "$app"
     python3 "$root/tests/control_scenarios.py" "$app"
     python3 "$root/tests/maintenance_scenarios.py" "$app"
+    python3 "$root/tests/insights_scenarios.py" "$app"
     python3 "$root/tests/agent_scenarios.py" "$app"
 )
 if [[ "${ARIVO_BROWSER_TESTS:-}" == yes ]]; then

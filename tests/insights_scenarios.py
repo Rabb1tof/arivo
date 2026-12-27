@@ -1,0 +1,125 @@
+"""Isolated API contracts for reports, history, observers and diagnosis."""
+import json
+from pathlib import Path
+import sqlite3
+import time
+import unittest
+import uuid
+from control_scenarios import machine, policy
+from http_scenarios import serve, operation
+
+
+class Insights(unittest.TestCase):
+    def setUp(self):
+        fixture=serve()
+        self.owner, code, args=fixture.__enter__()
+        self.addCleanup(fixture.__exit__,None,None,None)
+        self.owner.enroll(code)
+        self.db=Path(args[-1])/"arivo.sqlite"
+        self.now=int(time.time())
+        self.app="store:prod"
+        self.commit="4"*40
+        self.release="a"*32
+        self.set_active(self.release,self.commit)
+
+    def set_active(self,release,commit):
+        config=dict(project="store",instance="prod",method="docker",source="Dockerfile",
+                    repo="https://git.example.org/team/shop",branch="main",env={"TOKEN":"never-public"})
+        runtime=dict(release=release,revision=commit,targets=["docker:store"],running=True,changed=self.now)
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT OR REPLACE INTO kv VALUES(?,?)",("instance:"+self.app,json.dumps(dict(config=config,runtime=runtime))))
+
+    def token(self,zones,scope=False):
+        target={"node":"local"}
+        if scope:
+            target.update(project="store",instance="prod")
+        return self.owner.send("panel/api-keys",dict(action="create",name="reader-"+uuid.uuid4().hex[:8],
+            policy=policy(zones=zones,targets=[target],full_spec=True)))["token"]
+
+    def test_build_bound_reports_defer_and_replacement(self):
+        node=self.owner.node
+        self.assertFalse(node("dependencies",dict(id=self.app))["reported"])
+        doc={"format":"arivo.ci.v1","artifact":self.commit,"private":"never-public","components":[
+            dict(name="example-lib",version="1.0",ecosystem="npm",advisories=[dict(id="GHSA-test",fixed="1.3",severity="high")])]}
+        body=dict(id=self.app,document=doc,artifact=self.commit,confirm=True,release=self.release)
+        node("dependency-attach",operation(**(body|dict(artifact="f"*40))),400)
+        node("dependency-attach",operation(**(body|dict(document=doc|dict(artifact="5"*40)))),400)
+        self.assertEqual(node("dependency-attach",operation(**body))["count"],1)
+        full=node("dependencies",dict(id=self.app))
+        self.assertEqual(full["items"][0]["findings"][0]["fixed"],"1.3")
+        self.assertNotIn("never-public",json.dumps(full))
+        node("advisory-check",operation(vendor=False))
+        review=node("advisories",dict(status="review",query="example-lib"))
+        self.assertEqual(review["items"][0]["instances"],[self.app])
+        key=review["items"][0]["key"]
+        node("advisory-defer",operation(key=key,reason="",until=self.now+500),400)
+        node("advisory-defer",operation(key=key,reason="after review",until=self.now+500))
+        self.assertEqual(node("advisories",dict(status="deferred"))["items"][0]["deferred"]["reason"],"after review")
+        node("advisory-defer",operation(key=key,resume=True))
+        self.assertEqual(node("advisories",dict(status="deferred"))["total"],0)
+        self.set_active("b"*32,"3"*40)
+        self.assertFalse(node("dependencies",dict(id=self.app))["reported"])
+        self.assertEqual(node("advisories",dict(query="example-lib"))["total"],0)
+        node("dependency-attach",operation(**body),400)
+
+    def test_scoped_api_mcp_and_time_correlation(self):
+        token=self.token(["logs","diagnostics","dependencies"],True)
+        denied=self.token(["applications"])
+        with sqlite3.connect(self.db) as con:
+            for project in [self.app, "other:prod"]:
+                con.execute("INSERT INTO events(ts,kind,target,message,outcome,login,method,changes) VALUES(?,?,?,?,?,?,?,?)",
+                    [self.now,"deploy",project,"limit","done","agent","MCP",json.dumps([dict(field="memory",before=64,after=128)])])
+        def api(key,op,body,status=200):
+            return machine(self.owner,key,"control/"+op,body,status)
+        events=api(token,"nodes/local/timeline",dict(target=self.app,actor="MCP",**{"from":self.now-40,"to":self.now+20}))
+        self.assertEqual(len(events["items"]),1)
+        self.assertEqual(events["items"][0]["changes"][0]["after"],128)
+        api(token,"nodes/local/timeline",{},403)
+        api(token,"nodes/local/timeline",dict(target="other:prod"),403)
+        api(token,"nodes/local/timeline",dict(target="docker:store"),403)
+        for endpoint in ["panel/diagnose","nodes/local/dependencies"]:
+            request=dict(id=self.app,node="local")
+            reply=api(token,endpoint,request)
+            self.assertNotIn("never-public",json.dumps(reply))
+            api(denied,endpoint,request,403)
+            api(token,endpoint,request|dict(id="other:prod"),403)
+        whole=self.token(["availability","advisories"])
+        api(whole,"panel/probe-list",dict(node="local"))
+        api(whole,"nodes/local/advisories",{})
+        api(denied,"nodes/local/advisories",{},403)
+        api(denied,"panel/probe-list",dict(node="local"),403)
+        for key,name,ok in [(token,"node_dependencies",True),(token,"panel_diagnose",True),(whole,"panel_probe_list",True),
+                            (whole,"node_advisories",True),(denied,"panel_diagnose",False),(denied,"node_dependencies",False)]:
+            rpc=dict(jsonrpc="2.0",id=31,method="tools/call",params={"name":name,"arguments":{"id":self.app,"node":"local"}})
+            self.assertEqual(machine(self.owner,key,"mcp",rpc)["result"]["isError"],not ok)
+
+    def test_unavailable_observer_keeps_history_separate_from_failures(self):
+        check=str(uuid.uuid4())
+        target=dict(id=check,node="local",observer="unavailable")
+        site=dict(instance=self.app,kind="https",host="shop.invalid",port=443,expected=None,code=200)
+        row=target|dict(site=site,interval=10,threshold=2,paused=True,next=self.now+600,
+            last_verified=self.now,failures=0,down_since=None,last_restored=None,last_duration=0,history=[],
+            last_run=0,worker=None,boot=str(uuid.uuid4()))
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT INTO kv VALUES(?,?)",("availability:"+check,json.dumps(row)))
+        send=lambda op,data,status=200:self.owner.send("panel/"+op,data,status)
+        self.owner.node("monitor-observe",dict(site=site),403)
+        self.owner.node("monitor-sites",{},403)
+        self.assertEqual(send("probe-options",dict(node="local"))["sites"],[])
+        send("probe-save",dict(node="local",observer="local",site=site,interval=1,threshold=2),400)
+        self.assertEqual(send("probe-run",target)["last"]["ok"],None)
+        send("probe-pause",target|dict(paused=False))
+        result=send("probe-list",dict(node="local",id=check))["items"][0]
+        self.assertEqual(result["state"],"unknown")
+        self.assertEqual(result["failures"],0)
+        self.assertEqual(len(result["history"]),1)
+        self.assertFalse(result["paused"])
+        partial=self.token(["availability"])
+        self.assertEqual(machine(self.owner,partial,"control/panel/probe-list",{"node":"local"})["items"],[])
+        self.assertTrue(any(v["id"]==check for v in send("jobs",{})["builtin"]))
+        send("probe-delete",target|dict(confirm=True))
+        self.assertFalse(send("probe-list",dict(node="local"))["items"])
+
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

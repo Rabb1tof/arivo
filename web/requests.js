@@ -101,7 +101,14 @@ export async function requests(signal) {
     : await call('access-log-settings', {}, signal);
   if (signal.aborted) return;
   policy = result.settings;
-  const { domain, port, project } = { [state.id]: state.tab };
+  const diagnostic = state.id === 'diagnosis' ? state.tab.split('@') : [];
+  const { domain, port, project = diagnostic[0] } = { [state.id]: state.tab };
+  const time = (delta) => {
+    const date = new Date((Number(diagnostic[1]) + delta) * 1000);
+    return Number.isFinite(date.getTime())
+      ? new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+      : '';
+  };
   return {
     view: html`<div class="col">
       ${heading(
@@ -129,8 +136,8 @@ export async function requests(signal) {
           <details ${project ? 'open' : ''}>
             <summary>Время, инстанс и источник</summary>
             <div class="component-filters">
-              ${field('from', 'С', '', { type: 'datetime-local' })}
-              ${field('to', 'По', '', { type: 'datetime-local' })}
+              ${field('from', 'С', time(-3600), { type: 'datetime-local' })}
+              ${field('to', 'По', time(60), { type: 'datetime-local' })}
               ${field('instance', 'Инстанс', project || '', { placeholder: 'shop:prod' })}
               ${select('origin', 'Источник', [['', 'Все'], ...Object.entries(clients)], '')}
             </div>

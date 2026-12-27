@@ -1,4 +1,5 @@
 import { bindingLabel } from './container-ports.js';
+import { dependencies } from './evidence.js';
 import {
   $,
   html,
@@ -221,6 +222,7 @@ export function header(p, all, tab) {
   </section>`;
 }
 on('release-history', async (id) => {
+  if (state.accessVersion >= 5) return go('events', id);
   const events = await call('events', { target: id });
   dialog(
     'История релизов и действий',
@@ -295,6 +297,7 @@ export async function project(signal) {
     };
   }
   const top = header(p, all, state.route);
+  if (state.route === 'dependencies') return dependencies(top, p, signal);
   if (state.route === 'project-logs') return logView(p.project, p.runtime.targets, top);
   if (state.route === 'branches') return branches(p, all, top, signal);
   if (state.route === 'project-metrics') return metrics(p, top, signal);
@@ -338,7 +341,7 @@ export async function project(signal) {
             [
               'Обновление',
               html`<div class="actions">
-                ${stamp(p.runtime.changed)}${button('project-versions', 'Версии', { id: p.id })}${button('incoming-project', 'Обращения', { id: p.id })}
+                ${stamp(p.runtime.changed)}${button('project-versions', 'Версии', { id: p.id })}${state.accessVersion >= 5 ? button('dependency-open', 'Зависимости', { id: p.id }) : ''}${button('incoming-project', 'Обращения', { id: p.id })}
               </div>`,
             ],
             [p.method === 'systemd' ? 'Порт приложения' : 'Порт контейнера', p.port || 'Не задан'],
@@ -362,7 +365,20 @@ export async function project(signal) {
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
         <div class="col">
-          ${card('Доступ к приложению', publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !unavailable(state.nodes.find((n) => n.id === state.node))))}
+          ${card(
+            'Доступ к приложению',
+            html`<div class="col">
+              ${publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !unavailable(state.nodes.find((n) => n.id === state.node)))}
+              ${
+                state.accessVersion >= 5
+                  ? html`<div class="actions">
+                      ${button('diagnose', 'Проверить', { id: p.id, symbol: 'monitor', title: 'Проверить, почему не работает' })}
+                      ${p.domains.length || p.publish || p.ports?.some((port) => port.public && port.protocol === 'tcp') ? button('probe-new', 'Добавить проверку', { id: p.id }) : ''}
+                    </div>`
+                  : ''
+              }
+            </div>`,
+          )}
           ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
           ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}

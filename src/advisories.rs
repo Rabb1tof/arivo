@@ -1,0 +1,524 @@
+//! Defensive update evidence. Use the vendor's branch and package versions.
+//! Imported CI results stay separate from a distribution's signed packages.
+use crate::{
+    broker::Task,
+    dependencies,
+    node::Node,
+    now,
+    util::{digest, field, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const CACHE: &str = "support:observations";
+const WAIVERS: &str = "support:waivers";
+
+fn distro(s: &str, key: &str) -> String {
+    s.lines()
+        .filter_map(|s| s.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.trim_matches(['"', '\'']).chars().take(120).collect())
+        .unwrap_or_default()
+}
+fn end_date(os: &str, csv: &str) -> String {
+    let own = distro(os, "SUPPORT_END");
+    if !own.is_empty() {
+        return own;
+    }
+    let code = distro(os, "VERSION_CODENAME");
+    let mut lines = csv.lines();
+    let mut names = lines.next().unwrap_or_default().split(',');
+    let index = names.position(|v| v == "series").unwrap_or(2);
+    let dates = csv
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .position(|k| k == "eol")
+        .unwrap_or(5);
+    for line in lines {
+        let col = line.split(',').collect::<Vec<_>>();
+        if col.get(index).copied() == Some(code.as_str()) {
+            return col.get(dates).copied().unwrap_or_default().into();
+        }
+    }
+    String::new()
+}
+fn support(os: &str, csv: &str, today: &str) -> Value {
+    let date = end_date(os, csv);
+    let valid = date.parse::<jiff::civil::Date>().is_ok();
+    let state = if !valid {
+        "unknown"
+    } else if date.as_str() <= today {
+        "ended"
+    } else {
+        "supported"
+    };
+    json!({"status":state,"name":distro(os,"PRETTY_NAME"),"version":distro(os,"VERSION_ID"),
+        "code":"OS","fixed":"","confidence":if valid{"vendor"}else{"unknown"},
+        "source":if distro(os,"SUPPORT_END").is_empty(){"distro-info"}else{"os-release"},"until":if valid{date.as_str()}else{""},"instances":[]})
+}
+fn release_notes(vendor: &str, series: &str, raw: &[u8]) -> Result<Vec<Value>> {
+    let mut list = Vec::new();
+    let mut add = |code: &str, name: &str, version: &str, source: bool| {
+        if list.len() < 300
+            && dependencies::tag(code)
+            && dependencies::name_ok(name)
+            && dependencies::tag(version)
+        {
+            list.push(
+                json!({"code":code,"name":name,"fixed":version,"source":source,"vendor":vendor}),
+            );
+        }
+    };
+    if vendor == "Ubuntu" {
+        let data: Value = serde_json::from_slice(raw)?;
+        for notice in data["notices"].as_array().context("Нет данных USN")? {
+            let code = field(notice, "id");
+            if !code.starts_with("USN-") || notice["is_hidden"] == true {
+                continue;
+            }
+            for p in notice["release_packages"][series]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if p["is_source"] != true {
+                    add(code, field(p, "name"), field(p, "version"), false);
+                }
+            }
+        }
+    } else if vendor == "Debian" {
+        let mut code = "";
+        let mut count = 0;
+        for line in std::str::from_utf8(raw)?.lines() {
+            if line.starts_with('[') {
+                count += 1;
+                if count > 150 {
+                    break;
+                }
+                code = line
+                    .split_once("] ")
+                    .and_then(|(_, v)| v.split_ascii_whitespace().next())
+                    .filter(|v| v.starts_with("DSA-"))
+                    .unwrap_or_default();
+            } else if let Some((branch, data)) = line
+                .trim_start()
+                .strip_prefix('[')
+                .and_then(|v| v.split_once("] - "))
+                && branch == series
+            {
+                let mut parts = data.split_ascii_whitespace();
+                if let (Some(name), Some(version)) = (parts.next(), parts.next()) {
+                    add(code, name, version, true)
+                }
+            }
+        }
+    }
+    Ok(list)
+}
+async fn fetch(vendor: &str, series: &str) -> Result<Vec<Value>> {
+    ensure!(
+        !series.is_empty()
+            && series.len() < 48
+            && series
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+        "Нет кода выпуска ОС"
+    );
+    let endpoint = match vendor {
+        "Ubuntu" => "https://ubuntu.com/security/notices.json?limit=60",
+        "Debian" => {
+            "https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/DSA/list"
+        }
+        _ => bail!("Используйте бюллетени менеджера пакетов"),
+    };
+    let mut res = reqwest::Client::builder()
+        .user_agent("Arivo software maintenance")
+        .timeout(std::time::Duration::from_secs(18))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
+        .get(endpoint)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut input = Vec::new();
+    while let Some(part) = res.chunk().await? {
+        ensure!(
+            input.len() + part.len() <= 8 * 1024 * 1024,
+            "Ограничение размера списка бюллетеней"
+        );
+        input.extend(part);
+    }
+    release_notes(vendor, series, &input)
+}
+pub async fn host(remote: bool) -> Result<Value> {
+    let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let (vendor, csv) = match distro(&os, "ID").as_str() {
+        "ubuntu" => ("Ubuntu", "/usr/share/distro-info/ubuntu.csv"),
+        "debian" => ("Debian", "/usr/share/distro-info/debian.csv"),
+        _ => ("", ""),
+    };
+    let today = time::OffsetDateTime::from_unix_timestamp(now())?
+        .date()
+        .to_string();
+    let mut warnings = Vec::new();
+    let mut list = vec![support(
+        &os,
+        &std::fs::read_to_string(csv).unwrap_or_default(),
+        &today,
+    )];
+    let series = distro(&os, "VERSION_CODENAME");
+    let records = if remote && !vendor.is_empty() {
+        match fetch(vendor, &series).await {
+            Ok(data) => data,
+            Err(_) => {
+                warnings.push("Не удалось получить свежие бюллетени. Показаны сведения из локальных источников.");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    if !vendor.is_empty() {
+        warnings.push("Срок относится к стандартной поддержке выпуска. Расширенные подписки и исключения отдельных пакетов требуют сверки.");
+    }
+    match crate::packages::advisories(&records).await {
+        Ok(report) => {
+            let mut covered = BTreeSet::new();
+            for entry in report["notices"].as_array().into_iter().flatten() {
+                let mut row = entry.clone();
+                row["confidence"] = json!(if row["status"] == "review" {
+                    "review"
+                } else {
+                    "vendor"
+                });
+                row["instances"] = json!([]);
+                if row["status"] == "vendor" {
+                    covered.insert(field(&row, "name").to_owned());
+                }
+                list.push(row);
+            }
+            for p in report["updates"].as_array().into_iter().flatten() {
+                if list.len() >= 1600 {
+                    warnings.push("Список сокращён. Уточните версии в системных пакетах.");
+                    break;
+                }
+                let name = field(p, "name");
+                if covered.contains(name) {
+                    continue;
+                }
+                let ids = p["notices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| dependencies::tag(s))
+                    .collect::<Vec<_>>();
+                let status = if p["trusted"] != true {
+                    "unknown"
+                } else if p["security"] == true {
+                    "vendor"
+                } else {
+                    "available"
+                };
+                list.push(json!({"name":name,"version":p["current"],"fixed":p["version"],"held":p["held"],
+                    "status":status,"source":p["source"],"confidence":if status=="vendor"{"vendor"}else{"package"},
+                    "code":if ids.is_empty(){if status=="vendor"{"Security update".into()}else{"Package".into()}}else{ids.join(", ")},"instances":[]}));
+            }
+        }
+        Err(_) => warnings.push(
+            "Сведения пакетного менеджера недоступны. Проверьте модуль APT или DNF и метаданные.",
+        ),
+    }
+    while serde_json::to_vec(&list)?.len() > 720 * 1024 {
+        list.truncate(list.len() * 3 / 4);
+        if !warnings.contains(&"Достигнут предел размера отчёта.") {
+            warnings.push("Достигнут предел размера отчёта.");
+        }
+    }
+    Ok(
+        json!({"items":list,"warnings":warnings,"notices":records.len(),"vendor":vendor,"series":series,"remote":remote}),
+    )
+}
+
+fn append_report(
+    groups: &mut BTreeMap<String, Value>,
+    id: &str,
+    artifact: &str,
+    label: &str,
+    report: &dependencies::Report,
+) {
+    let identity = if artifact.is_empty() { id } else { artifact };
+    let mut add = |code: &str,
+                   name: &str,
+                   version: &str,
+                   fixed: &str,
+                   severity: &str,
+                   status: &str,
+                   source: &str| {
+        let key = digest(json!([identity, code, name, version]).to_string());
+        if groups.len() >= 2000 && !groups.contains_key(&key) {
+            return;
+        }
+        let entry=groups.entry(key.clone()).or_insert_with(||json!({"key":key,"code":code,"name":name,"version":version,"fixed":fixed,"status":status,"severity":severity,"source":source,
+            "confidence":"report","artifact":artifact,"instances":[]}));
+        if entry["fixed"] != fixed || entry["status"] != status {
+            entry["status"] = json!("review");
+            entry["confidence"] = json!("conflict");
+        }
+        let ids = entry["instances"].as_array_mut().unwrap();
+        if !ids.iter().any(|v| *v == id) {
+            ids.push(json!(id));
+        }
+    };
+    if report.findings.is_empty() {
+        add(
+            "SBOM",
+            label,
+            "",
+            "",
+            "unknown",
+            "unknown",
+            if report.components.is_empty() {
+                "Нет отчёта о компонентах"
+            } else {
+                "Есть состав, оценка безопасности не приложена"
+            },
+        );
+    }
+    for f in &report.findings {
+        add(
+            &f.code,
+            &f.name,
+            &f.version,
+            &f.fixed,
+            &f.severity,
+            &f.state,
+            "Отчёт состава или CI",
+        );
+    }
+}
+async fn refresh(node: &Node, remote: bool) -> Result<Value> {
+    let _hold = node
+        .checks
+        .try_acquire()
+        .context("Уже идёт проверка приложений")?;
+    let mut observed = if node.broker.enabled() {
+        node.broker.run(Task::Advisories { remote }).await?
+    } else {
+        host(false).await?
+    };
+    let mut groups = BTreeMap::new();
+    let mut missing = 0;
+    for app in node.deployments().await? {
+        observed["releases"][app.config.id()] = json!(app.runtime.release);
+        match dependencies::inventory(node, &app).await {
+            Ok(items) => {
+                for (artifact, label, r, _) in items {
+                    append_report(&mut groups, &app.config.id(), &artifact, &label, &r);
+                }
+            }
+            Err(_) => missing += 1,
+        }
+    }
+    let entries = observed["items"]
+        .as_array_mut()
+        .context("Некорректный отчёт сервера")?;
+    for row in entries.iter_mut() {
+        row["key"] = json!(digest(
+            json!([
+                row["name"],
+                row["version"],
+                row["code"],
+                row["fixed"],
+                row["status"],
+                row["source"]
+            ])
+            .to_string()
+        ));
+    }
+    entries.extend(groups.into_values());
+    let count = entries.len();
+    let urgent = entries
+        .iter()
+        .filter(|v| matches!(field(v, "status"), "ended" | "vendor"))
+        .count();
+    if missing > 0 {
+        observed["warnings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(format!("Инстансов без ответа · {missing}")));
+    }
+    if count >= 2000 {
+        observed["warnings"].as_array_mut().unwrap().push(json!(
+            "Сводка ограничена по объёму. Подробности доступны в проектах."
+        ));
+    }
+    observed["checked"] = json!(now());
+    node.db.save(CACHE, &observed).await?;
+    node.db
+        .audit(
+            "update",
+            format!(
+                "Проверено записей поддержки и безопасности · {count}. Требуют внимания · {urgent}"
+            ),
+        )
+        .await?;
+    Ok(json!({"checked":observed["checked"],"count":count,"urgent":urgent}))
+}
+
+pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
+    if action == "advisory-check" {
+        return refresh(node, data["vendor"] == true).await;
+    }
+    let mut snapshot = node
+        .db
+        .load::<Value>(CACHE)
+        .await?
+        .unwrap_or_else(|| json!({"items":[],"warnings":[]}));
+    let mut waivers = node
+        .db
+        .load::<BTreeMap<String, Value>>(WAIVERS)
+        .await?
+        .unwrap_or_default();
+    waivers.retain(|_, v| v["until"].as_i64().is_some_and(|t| t > now()));
+    if action == "advisory-defer" {
+        let key = text(data, "key")?;
+        ensure!(
+            snapshot["items"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["key"] == key)),
+            "Предупреждение изменилось. Проверьте список"
+        );
+        if data["resume"] == true {
+            waivers.remove(key);
+        } else {
+            let until = data["until"].as_i64().unwrap_or_default();
+            let reason = text(data, "reason")?.trim();
+            ensure!(
+                until > now()
+                    && until <= now() + 90 * 86400
+                    && !reason.is_empty()
+                    && reason.len() <= 500
+                    && !reason.chars().any(|c| c.is_control()),
+                "Укажите причину и срок до 90 дней"
+            );
+            ensure!(
+                waivers.len() < 512 || waivers.contains_key(key),
+                "Слишком много отложенных предупреждений"
+            );
+            waivers.insert(key.to_owned(), json!({"until":until,"reason":reason}));
+        }
+        node.db.save(WAIVERS, &waivers).await?;
+        node.db
+            .audit("update", "Изменён срок рассмотрения предупреждения")
+            .await?;
+        return Ok(json!({"ok":true}));
+    }
+    ensure!(action == "advisories", "Выберите действие");
+    let category = field(data, "status");
+    let q = field(data, "query").to_lowercase();
+    ensure!(q.len() <= 150, "Сократите запрос");
+    let offset = data["offset"].as_u64().unwrap_or_default() as usize;
+    let active = node
+        .deployments()
+        .await?
+        .into_iter()
+        .map(|d| (d.config.id(), d.runtime.release))
+        .collect::<BTreeMap<_, _>>();
+    let mut rows = snapshot["items"]
+        .take()
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut totals = BTreeMap::<String, usize>::new();
+    rows.retain_mut(|r| {
+        let key = field(r, "key").to_owned();
+        if let Some(changes) = r["instances"].as_array_mut()
+            && !changes.is_empty()
+        {
+            changes.retain(|v| {
+                v.as_str().is_some_and(|id| {
+                    active.contains_key(id) && snapshot["releases"][id] == active[id]
+                })
+            });
+            if changes.is_empty() {
+                return false;
+            }
+        }
+        if let Some(waiver) = waivers.get(&key) {
+            r["deferred"] = waiver.clone();
+        }
+        let label = if !r["deferred"].is_null() {
+            "deferred"
+        } else {
+            field(r, "status")
+        };
+        *totals.entry(label.into()).or_default() += 1;
+        let show = if category == "attention" {
+            matches!(label, "review" | "vendor" | "ended")
+        } else {
+            category.is_empty() || label == category
+        };
+        show && (q.is_empty()
+            || ["name", "code", "source"]
+                .iter()
+                .any(|k| field(r, k).to_lowercase().contains(&q)))
+    });
+    let count = rows.len();
+    rows.sort_by_key(|r| match field(r, "status") {
+        "ended" => 0,
+        "vendor" => 1,
+        "review" => 2,
+        "unknown" => 3,
+        _ => 4,
+    });
+    snapshot.as_object_mut().unwrap().remove("releases");
+    snapshot["items"] = json!(rows.into_iter().skip(offset).take(100).collect::<Vec<_>>());
+    snapshot["total"] = json!(count);
+    snapshot["totals"] = json!(totals);
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_release_and_end_date_are_required() -> Result<()> {
+        let example = r#"{"notices":[{"id":"USN-77-1","release_packages":{"noble":[{"name":"demo","version":"1.0-2ubuntu0.2","is_source":false}],"other":[{"name":"wrong","version":"5"}]}}]}"#;
+        let notes = release_notes("Ubuntu", "noble", example.as_bytes())?;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["fixed"], "1.0-2ubuntu0.2");
+        let dsa=release_notes("Debian","trixie",b"[25 Dec 2026] DSA-881-1 demo - security update\n [trixie] - demo 1:1.0-4+deb13u8\n [bookworm] - demo 0.9\n")?;
+        assert_eq!(dsa[0]["name"], "demo");
+        let os = "VERSION_CODENAME=noble\nID=ubuntu\nPRETTY_NAME=\"Ubuntu test\"";
+        let csv = "version,codename,series,created,release,eol\n24,test,noble,1,1,2029-01-01\n";
+        assert_eq!(support(os, csv, "2028-01-01")["status"], "supported");
+        assert_eq!(support(os, csv, "2029-12-01")["status"], "ended");
+        assert_eq!(support(os, "", "2026-01-01")["status"], "unknown");
+        Ok(())
+    }
+    #[test]
+    fn one_artifact_merges_all_consumers_and_conflicting_reports_need_review() {
+        let mut groups = BTreeMap::new();
+        let mut report = dependencies::Report::default();
+        report.findings.push(dependencies::Finding {
+            code: "ADV-1".into(),
+            name: "library".into(),
+            version: "3".into(),
+            fixed: "4".into(),
+            state: "resolved".into(),
+            ..Default::default()
+        });
+        append_report(&mut groups, "shop:test", "same-image", "app", &report);
+        report.findings[0].state = "review".into();
+        append_report(&mut groups, "shop:prod", "same-image", "api", &report);
+        assert_eq!(groups.len(), 1);
+        let row = groups.values().next().unwrap();
+        assert_eq!(row["instances"].as_array().unwrap().len(), 2);
+        assert_eq!(row["confidence"], "conflict");
+    }
+}
