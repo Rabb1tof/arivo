@@ -136,6 +136,7 @@ impl Machine {
                         action: Op::Apply,
                         expected,
                         request_id,
+                        ..
                     } => {
                         assert_eq!(expected.as_deref(), Some(TARGET));
                         assert!(request_id.is_some() && request_id != attempt);
@@ -329,6 +330,23 @@ async fn expired_invite_is_rejected_before_connection() -> Result<()> {
 }
 #[tokio::test]
 async fn monitoring_and_update_grants_are_separate() {
+    assert!(!Fleet::at_least("0.10.0-rc.1", (0, 11, 0)));
+    assert!(Fleet::at_least("0.11.0-rc.1", (0, 11, 0)));
+    assert!(!Fleet::at_least("0.11.0", (0, 11, 1)));
+    assert!(Fleet::at_least("0.11.1-rc.1", (0, 11, 1)));
+    for data in [
+        json!({"action":"save","verify_account":true}),
+        json!({"action":"save","defer_host":true}),
+        json!({"action":"confirm-host"}),
+        json!({"action":"repositories","private":true}),
+        json!({"action":"repositories","page":2}),
+    ] {
+        assert!(Fleet::needs_git_verification(&data));
+    }
+    assert!(!Fleet::needs_git_verification(&json!({"action":"refs"})));
+    assert!(!Fleet::needs_git_verification(
+        &json!({"action":"save","kind":"registry"})
+    ));
     for version in ["0.9.9", "0.3.3", "unknown"] {
         assert!(!Fleet::supports_storage(version));
     }
@@ -351,6 +369,8 @@ async fn monitoring_and_update_grants_are_separate() {
     }
     for op in [
         "save-rule",
+        "package-requirements",
+        "dependency-plan",
         "deploy",
         "lifecycle",
         "service-config",

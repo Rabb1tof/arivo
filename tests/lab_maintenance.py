@@ -11,12 +11,22 @@ from control_scenarios import machine, policy
 def packages(panel):
     status=panel.node("package-list")
     assert status["manager"]=="apt" and status["available"]
+    check=dict(method="compose",git=True,ssh=True)
+    tools={item["kind"]:item for item in panel.node("package-requirements",check)["tools"]}
+    assert tools["ssh"]["providers"]==["openssh-client"] and tools["git"]["ready"]
+    assert tools["docker"]["ready"] and tools["compose"]["ready"],tools
+    assert "docker-compose-plugin" in tools["compose"]["providers"]
     review=mutate(panel,"advisory-check",vendor=True)
-    assert review["count"]>=1 and panel.node("advisories")["checked"]==review["checked"]
+    evidence=panel.node("advisories")
+    assert review["count"]>=1 and evidence["checked"]==review["checked"]
+    assert evidence["vendor_state"] in ("checked","unavailable") and "HTTP 422" not in evidence["vendor_error"]
     key=panel.send("panel/api-keys",dict(action="create",name="package-test",policy=policy(
         zones=["package-install","components"],rights=["read","install"],packages=["tree"],mode="allow")))["token"]
     granted=machine(panel,key,"control/nodes/local/package-list",{})
     assert all(c["name"]=="tree" for c in granted["choices"])
+    filtered=machine(panel,key,"control/nodes/local/package-requirements",check)
+    assert all(not item["providers"] for item in filtered["tools"])
+    machine(panel,key,"control/nodes/local/package-install-plan",dict(component="smartmontools"),403)
     machine(panel,key,"control/nodes/local/package-install-plan",dict(component="restic"),403)
     machine(panel,key,"control/nodes/local/server-reboot",{},403)
     choices=[c for target in ["tree","ncdu","htop","tmux","nano","lsof","sqlite3","rsync"]
@@ -137,6 +147,23 @@ def event_rule(panel):
         root("docker","rm","-f",name)
 
 
+def smart(panel):
+    # Keep system changes confined to the same disposable hosted Linux worker.
+    before=mutate(panel,"disk-devices")
+    assert before["smart_install"]
+    if not before["supported"]:
+        plan=panel.node("package-install-plan",dict(component="smartmontools"))
+        assert not plan["blocked"] and any(p["name"]=="smartmontools" and p["trusted"] for p in plan["changes"])
+        request={k:plan[k] for k in ("transaction","plan","start","end")}
+        request.update(component="smartmontools",confirm=True,impact=plan["possible_reboot"])
+        assert mutate(panel,"package-install",**request)["applied"]
+    after=mutate(panel,"disk-devices")
+    assert after["supported"] and isinstance(after["devices"],list)
+    assert all("serial_number" not in p and "serial_number" not in (p.get("smart") or {}) for p in after["devices"])
+    assert root("dpkg-query","-W","-f="+chr(36)+"{Status}","smartmontools")=="install ok installed"
+    print("ok  SMART component package and device recheck on a virtual machine, installed now:",not before["supported"])
+
+
 def wait_for(panel, desired):
     deadline=time.monotonic()+145
     while time.monotonic()<deadline:
@@ -200,5 +227,6 @@ if __name__=="__main__":
     assert os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
     panel=connect()
     packages(panel)
+    smart(panel)
     sequential(panel)
     event_rule(panel)

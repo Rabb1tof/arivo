@@ -26,15 +26,26 @@ pub(in crate::api) use triggers::{Proposal, check_proposal, decision_result, ver
 #[derive(Serialize, Deserialize, Clone)]
 pub(in crate::api) struct Origin {
     member: Option<Uuid>,
+    // Re-check the complete assignment that authorized the operation. In
+    // particular, a group must not borrow targets from the personal grant.
+    #[serde(default)]
+    source: Option<Uuid>,
     generation: u64,
     key: bool,
     owner: bool,
     name: String,
 }
 impl Origin {
-    pub(in crate::api) fn delegated(id: Uuid, generation: u64, key: bool, name: String) -> Self {
+    pub(in crate::api) fn delegated(
+        id: Uuid,
+        generation: u64,
+        key: bool,
+        name: String,
+        source: Option<Uuid>,
+    ) -> Self {
         Self {
             member: Some(id),
+            source,
             generation,
             key,
             owner: false,
@@ -51,7 +62,11 @@ impl Origin {
             (k.version, false, k.policy)
         } else {
             let m = s.auth.member(id).await?;
-            (m.version, m.role == "owner", m.policy)
+            (
+                m.version,
+                m.role == "owner",
+                m.assignment(self.source)?.clone(),
+            )
         };
         ensure!(
             version == self.generation && owner == self.owner,
@@ -145,6 +160,7 @@ pub(in crate::api) async fn owner(
     };
     let who = Origin {
         member: grant.member,
+        source: None,
         generation,
         key: false,
         owner: true,
@@ -265,6 +281,7 @@ mod tests {
             }));
         let owner = Origin {
             member: None,
+            source: None,
             generation: 0,
             key: false,
             owner: true,

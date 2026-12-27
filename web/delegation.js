@@ -1,4 +1,5 @@
 import { logView } from './logs.js';
+import { reviewDependencyBranch } from './dependency-branch.js';
 import { detailChart, draw } from './charts.js';
 import {
   $,
@@ -26,52 +27,35 @@ import {
   bytes,
 } from './components.js';
 import { state, panel, call, mutate, refresh, go, clearSession, signedIn } from './client.js';
+import { stopMessage } from './infrastructure.js';
 import { nodeName } from './targets.js';
 
-const roles = { viewer: 'Наблюдатель', operator: 'Оператор', owner: 'Владелец' };
-const zones = {
-  requests: 'Входящие обращения',
-  dependencies: 'Зависимости приложений',
-  diagnostics: 'Диагностика приложений',
-  availability: 'Проверки доступности',
-  advisories: 'Исправления и поддержка',
-  addresses: 'Полные IP обращений',
-  servers: 'Серверы',
-  applications: 'Приложения',
-  services: 'Сервисы',
-  systemd: 'Автозапуск и лимиты systemd',
-  disks: 'Замеры дисков и SMART',
-  mounts: 'Подключение хранилищ только для чтения',
-  network: 'Сеть',
-  panel: 'Панель',
-  updates: 'Обновления',
-  components: 'Список системных пакетов',
-  'app-updates': 'Групповое обновление приложений',
-  'package-install': 'Установка пакетов ОС',
-  'os-updates': 'Обновление пакетов ОС',
-  reboot: 'Перезагрузка сервера',
-  logs: 'Журналы',
-  access: 'Управление доступом',
-  integrations: 'Интеграции',
-  backup: 'Резервные копии',
-  automation: 'Задания',
-  profiles: 'Профили подготовки серверов',
-  triggers: 'Правила по событиям',
-  maintenance: 'Планы обслуживания',
-  backups: 'Резервные копии',
-  'backup-storage': 'Хранилище копий',
-};
-const rights = { read: 'Чтение', change: 'Изменения', install: 'Установка', delete: 'Удаление' };
-const modes = { deny: 'Запрещено', ask: 'С подтверждением', allow: 'Сразу' };
-const title = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
+import {
+  roles,
+  zones,
+  rights,
+  modes,
+  title,
+  effective,
+  groupRows,
+  reviewTeam,
+  checkAccess,
+} from './team.js';
+import { allowed, assignments, matches } from './member-access.js';
 export const isRestricted = () => !!state.member && state.access?.role !== 'owner';
-export const roleLabel = () => roles[state.access?.role] || roles.owner;
+export const roleLabel = () =>
+  state.access?.groups?.length && state.access.role !== 'groups'
+    ? 'Личные права и группы'
+    : roles[state.access?.role] || roles.owner;
 
 export function teamEntry() {
   if (!state.accessVersion || isRestricted()) return '';
   return card(
     'Пользователи и роли',
-    html`<p class="soft">Пригласите человека и выберите, какие серверы и проекты ему доступны.</p>
+    html`<p class="soft">
+        Назначайте права в Arivo лично или через группы. Пользователи Linux находятся в карточке
+        сервера.
+      </p>
       ${button('members', 'Управлять пользователями', { symbol: 'security' })}`,
   );
 }
@@ -91,7 +75,11 @@ const contexts = new WeakMap();
 const context = () => contexts.get($('#delegation'));
 const labelFor = (row) =>
   row.role
-    ? (row.pending ? 'Ожидает входа · ' : '') + roles[row.role]
+    ? (row.pending
+        ? row.invite_until > Date.now() / 1000
+          ? 'Ожидает входа · '
+          : 'Нужен код входа · '
+        : '') + roles[row.role]
     : row.expired
       ? 'Срок истёк'
       : row.expires
@@ -108,6 +96,7 @@ async function directory(type) {
   ]);
   if (state.owner !== identity || current !== state.node) return;
   const list = api ? result.keys : result.members;
+  const groups = result.groups || [];
   const rows = list.map(
     (row, i) =>
       html`<article class="grant-row">
@@ -117,14 +106,14 @@ async function directory(type) {
         <small class="break"
           >${row.role === 'owner' ? 'Управление установкой' : row.policy.targets.map((t) => [title(t.node), t.project, t.instance].filter(Boolean).join(' / ')).join(', ')}</small
         >
-        <small>${row.policy.zones.map((z) => zones[z] || z).join(' · ')}</small>
+        ${api ? html`<small>${row.policy.zones.map((z) => zones[z] || z).join(' · ')}</small>` : effective(row, groups)}
         ${
-          state.member === row.id
+          state.member === row.id || (!api && state.member && row.role === 'owner')
             ? ''
             : html`<div class="actions">
                 ${button('grant-edit', 'Изменить', { id: i })}
-                ${api ? button('grant-rotate', 'Заменить ключ', { id: i }) : row.pending ? button('grant-rotate', 'Новый код', { id: i }) : ''}
-                ${button('grant-revoke', 'Отозвать', { id: i, kind: 'danger' })}
+                ${api ? button('grant-rotate', 'Заменить ключ', { id: i }) : row.pending ? button('grant-rotate', row.invite_until ? 'Новый код' : 'Выдать код', { id: i }) : ''}
+                ${button('grant-revoke', api ? 'Отозвать ключ' : 'Удалить участника', { id: i, kind: 'danger' })}
               </div>`
         }
       </article>`,
@@ -156,12 +145,29 @@ async function directory(type) {
               <b>${result.owner}</b><small>Владелец установки · защищён от удаления</small>
             </div>`
       }
-      ${primary('grant-new', api ? 'Создать ключ' : 'Пригласить пользователя', 'plus')}
-      ${rows.length ? rows : html`<small>${api ? 'Ключей пока нет.' : 'Приглашений пока нет.'}</small>`}
+      <div class="actions">
+        ${primary('grant-new', api ? 'Создать ключ' : 'Пригласить пользователя', 'plus')}
+        ${api ? '' : button('grant-draft', 'Создать без приглашения')}
+        ${api ? '' : button('group-add', 'Создать группу', { symbol: 'plus' })}
+      </div>
+      ${
+        api
+          ? rows.length
+            ? rows
+            : html`<small>Ключей пока нет.</small>`
+          : html`<div class="team-directory">
+              <section class="col">
+                <h3>Участники · ${rows.length}</h3>
+                ${rows.length ? rows : html`<small>Чтобы дать коллеге доступ в Arivo, пригласите его или создайте запись без приглашения.</small>`}
+              </section>
+              <section class="col">${groupRows(groups, list)}</section>
+            </div>`
+      }
     </div>`,
   );
   contexts.set($('#delegation'), {
     list,
+    groups,
     type,
     api,
     ops: (definitions || result).operations,
@@ -208,9 +214,12 @@ function ruleRow(ops, rule = {}) {
 }
 
 function editGrant(ctx, row) {
-  const { api, ops } = ctx;
-  const p = row?.policy || {};
-  const selected = p.targets || [{ node: state.node }];
+  const { api, ops, groups, group, draft } = ctx;
+  const p = row?.policy?.targets?.length ? row.policy : {};
+  const selected = p.targets?.length ? p.targets : [{ node: state.node }];
+  const mixed =
+    !api &&
+    selected.some((t) => t.project !== selected[0].project || t.instance !== selected[0].instance);
   const known = [...new Set(ops.map((o) => o.zone))].map((k) => [k, zones[k] || k]);
   const allNodes = state.nodes.map((n) => [
     n.id,
@@ -218,22 +227,56 @@ function editGrant(ctx, row) {
   ]);
 
   dialog(
-    row ? 'Изменить права' : api ? 'Создать ключ API' : 'Пригласить пользователя',
+    group
+      ? row
+        ? 'Изменить группу'
+        : 'Создать группу'
+      : row
+        ? 'Изменить доступ'
+        : api
+          ? 'Создать ключ API'
+          : draft
+            ? 'Создать участника'
+            : 'Пригласить пользователя',
     form(
       'access-policy',
       html`
-        ${field('name', api ? 'Название ключа' : 'Логин', row?.name, { required: true, readonly: !!row && !api, maxLength: 64, placeholder: api ? 'Помощник по инфраструктуре' : 'alex' })}
+        ${field('name', api ? 'Название ключа' : group ? 'Название группы' : 'Логин', row?.name, { required: true, maxLength: 64, placeholder: api ? 'Помощник по инфраструктуре' : group ? 'Разработка' : 'alex' })}
+        ${draft ? html`<small>Участник появится в списке. Войти он сможет только после получения кода от вас. Пароль задаст сам.</small>` : ''}
+        ${!api && !group ? html`<small>Латинские буквы и цифры. Также подходят точка, дефис и подчёркивание внутри логина.</small>` : ''}
         ${
           api
             ? ''
             : select(
                 'role',
-                'Роль',
-                Object.entries(roles).filter(([id]) => id !== 'owner' || !state.member),
+                group ? 'Права группы' : 'Личная роль',
+                Object.entries(roles).filter(([id]) =>
+                  id === 'owner'
+                    ? !group && !state.member
+                    : id !== 'groups' || (!group && (groups.length || row?.role === 'groups')),
+                ),
                 row?.role || 'viewer',
                 'grant-role',
               )
         }
+        ${
+          !api && !group && groups.length
+            ? html`<fieldset data-membership>
+                <legend>Группы · по желанию</legend>
+                ${choices(
+                  'groups',
+                  groups.map((g) => [g.id, g.name]),
+                  row?.groups || [],
+                )}
+                <small
+                  >Права групп добавляются к личным назначениям. Чтобы оставить только групповые
+                  права, выберите роль «Только через группы».</small
+                >
+                <div data-inherited aria-live="polite"></div>
+              </fieldset>`
+            : ''
+        }
+        ${mixed ? html`<small>У этого назначения разные цели на серверах. Они сохранятся при изменении имени или групп.</small>` : ''}
         <div class="col" data-scoped>
           <fieldset>
             <legend>Где разрешён доступ</legend>
@@ -324,20 +367,42 @@ function editGrant(ctx, row) {
               </div>`
         }
       `,
-      row ? 'Сохранить права' : api ? 'Создать ключ' : 'Получить приглашение',
+      row
+        ? api
+          ? 'Сохранить права'
+          : 'Проверить изменения'
+        : group
+          ? 'Создать группу'
+          : draft
+            ? 'Создать участника'
+            : api
+              ? 'Создать ключ'
+              : 'Получить приглашение',
     ),
   );
   const f = $('[data-form=access-policy]');
-  contexts.set(f, { ...ctx, row });
+  contexts.set(f, { ...ctx, row, mixed, initial: policyFields(f) });
   f.oninput = () => summarize(f);
   summarize(f);
-  (row ? f.querySelector('[name=nodes]') : f.elements.name).focus();
+  f.elements.name.focus();
 }
+const policyFields = (f) =>
+  JSON.stringify([...new FormData(f)].filter(([k]) => !['name', 'groups'].includes(k)));
 function summarize(f) {
   const data = new FormData(f);
   const role = data.get('role');
   const viewer = role === 'viewer';
-  f.querySelector('[data-scoped]').hidden = role === 'owner';
+  const ctx = contexts.get(f);
+  f.querySelector('[data-scoped]').hidden = role === 'owner' || role === 'groups' || ctx.mixed;
+  const membership = f.querySelector('[data-membership]');
+  if (membership) {
+    membership.hidden = role === 'owner';
+    const ids = data.getAll('groups');
+    paint(
+      membership.querySelector('[data-inherited]'),
+      html`${ids.length ? effective({ groups: ids, role: 'groups' }, ctx.groups, true) : role === 'groups' ? 'Без групп нет доступа к серверам.' : ''}`,
+    );
+  }
   const ownership = f.querySelector('[data-ownership]');
   if (ownership) ownership.hidden = role !== 'owner';
   f.querySelector('[data-writes]').hidden = viewer;
@@ -359,7 +424,14 @@ function summarize(f) {
       > `,
   );
 }
+on('team-check', (id) => checkAccess(context().list.find((row) => row.id === id)));
 on('grant-new', () => editGrant(context()));
+on('grant-draft', () => editGrant({ ...context(), draft: true }));
+on('group-add', () => editGrant({ ...context(), group: true }));
+on('group-change', (id) => editGrant({ ...context(), group: true }, context().groups[id]));
+on('group-delete', (id, b) =>
+  reviewTeam(context(), { action: 'group-delete', id: context().groups[id].id }, b, directory),
+);
 on('grant-edit', (id) => editGrant(context(), context().list[id]));
 on('grant-zones', (_, b) => {
   for (const el of b.form.querySelectorAll('[name=zones]')) el.checked = true;
@@ -426,7 +498,8 @@ on('copy-access', async () => {
   toast('Скопировано');
 });
 onForm('access-policy', async (d, f) => {
-  const { row, api, type } = contexts.get(f);
+  const ctx = contexts.get(f);
+  const { row, api, type, group, draft } = ctx;
   const values = new FormData(f);
   const project = d.project.trim(),
     instance = d.instance.trim();
@@ -458,18 +531,43 @@ onForm('access-policy', async (d, f) => {
       };
     }),
   };
-  const result = await panel(type, {
-    action: row ? 'edit' : api ? 'create' : 'invite',
+  const body = {
+    action: group
+      ? row
+        ? 'group-edit'
+        : 'group-create'
+      : row
+        ? 'edit'
+        : api || draft
+          ? 'create'
+          : 'invite',
     id: row?.id,
     name: d.name.trim(),
     role: d.role,
     confirm_owner: !!d.confirm_owner,
     policy,
     expires: d.expires ? Math.floor(new Date(d.expires).getTime() / 1000) : 0,
-  });
+  };
+  if (!api && !group) {
+    body.groups = d.role === 'owner' ? [] : values.getAll('groups');
+    body.group_versions = Object.fromEntries(ctx.groups.map((g) => [g.id, g.version]));
+  }
+  if (row && !api) {
+    if (ctx.mixed && d.role !== row.role)
+      throw Error('Для смены роли с разными целями используйте отдельные группы.');
+    if (ctx.initial === policyFields(f)) delete body.policy;
+    return reviewTeam(ctx, body, f, directory);
+  }
+  const result = await panel(type, body);
   if (!f.isConnected) return;
-  if (row) {
-    toast('Права сохранены');
+  if (row || group || draft) {
+    toast(
+      group
+        ? 'Группа создана'
+        : draft
+          ? 'Участник создан. Выдайте код, когда будете готовы.'
+          : 'Права сохранены',
+    );
     await directory(type);
   } else secretResult(type, result);
 });
@@ -481,18 +579,24 @@ on('grant-rotate', (id) => {
     html`<p>Прежний ${api ? 'ключ' : 'код'} для «${row.name}» перестанет действовать.</p>`,
     'Заменить',
     async () => {
-      secretResult(type, await panel(type, { id: row.id, action: api ? 'rotate' : 'reinvite' }));
+      secretResult(
+        type,
+        await panel(type, {
+          id: row.id,
+          version: api ? undefined : row.version,
+          action: api ? 'rotate' : 'reinvite',
+        }),
+      );
     },
   );
 });
-on('grant-revoke', (id) => {
+on('grant-revoke', (id, b) => {
   const { type, list, api } = context(),
     row = list[id];
+  if (!api) return reviewTeam(context(), { id: row.id, action: 'revoke' }, b, directory);
   confirmAction(
     'Отозвать доступ?',
-    html`<p class="break">
-      ${row.name} · ${api ? 'Ключ перестанет работать.' : 'Сеансы пользователя завершатся.'}
-    </p>`,
+    html`<p class="break">${row.name} · Ключ перестанет работать.</p>`,
     'Отозвать',
     async () => {
       await panel(type, { id: row.id, action: 'revoke' });
@@ -512,6 +616,7 @@ export function memberSettings() {
             ['Логин', state.owner],
             ['Роль', roleLabel()],
           ])}
+          ${isRestricted() ? effective({ ...state.access, groups: (state.access.groups || []).map((g) => g.id) }, state.access.groups || [], true) : ''}
           ${form(
             'change-member-password',
             html` ${field('password', 'Текущий пароль', '', { type: 'password', required: true, autocomplete: 'current-password' })}
@@ -530,16 +635,8 @@ onForm('change-member-password', async (data) => {
   clearSession();
 });
 
-const can = (name, id = '') => {
-  const policy = state.access.policy;
-  const op = 'node.' + name;
-  if (!policy.operations.includes(op)) return false;
-  const rules = policy.rules.filter((r) => r.node === state.node && r.operation === op);
-  const rule = rules.find((r) => r.resource && r.resource === id) || rules.find((r) => !r.resource);
-  return rule
-    ? rule.mode !== 'deny'
-    : !['deploy', 'lifecycle'].includes(name) || policy.mode !== 'deny';
-};
+const can = (name, id = '') =>
+  allowed('node.' + name, id, ['overview', 'ssh-users'].includes(name));
 
 export async function memberPage(signal) {
   const node = state.node;
@@ -581,7 +678,7 @@ export async function memberPage(signal) {
       },
     };
   }
-  const whole = state.access.policy.targets.some((t) => t.node === node && !t.project);
+  const whole = assignments().some((p) => p.targets.some((t) => t.node === node && !t.project));
   const overview = whole && can('overview') ? await call('overview', {}, signal) : null;
   return {
     view: html`<div class="col">
@@ -609,6 +706,8 @@ export async function memberPage(signal) {
       }
       ${can('deploy') ? button('member-install', 'Развернуть образ', { kind: 'primary', symbol: 'plus' }) : ''}
       ${can('access-log') ? button('go', 'Обращения', { id: 'requests', symbol: 'events' }) : ''}
+      ${state.serverTools && allowed('panel.infrastructure') ? button('go', 'Карта', { id: 'infrastructure' }) : ''}
+      ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', 'Пользователи и SSH', { id: node }) : state.serverTools && allowed('node.linux-accounts', '', true) ? button('linux-open', 'Пользователи и группы Linux') : ''}
       ${
         apps.length
           ? apps.map((row) =>
@@ -650,19 +749,22 @@ function afterAction(reply) {
   refreshBell();
   refresh();
 }
-on('member-lifecycle', (value, b) => {
+on('member-lifecycle', async (value, b) => {
   const [id, action] = value.split('|');
-  confirmAction(
-    b.textContent + '?',
-    html`<p>${title(state.node)} · ${id}</p>`,
-    b.textContent,
-    async () => {
-      afterAction(await mutate('lifecycle', { id, action }));
-    },
-  );
+  const node = state.node;
+  const warning = title(node) + ' · ' + id;
+  const message = action === 'stop' ? await stopMessage(warning, 'instance', id, b) : warning;
+  if (!b.isConnected || node !== state.node) return;
+  confirmAction(b.textContent + '?', message, b.textContent, async () => {
+    if (!b.isConnected || node !== state.node)
+      throw Error('Сервер изменился. Откройте проект заново.');
+    afterAction(await mutate('lifecycle', { id, action }, node));
+  });
 });
 on('member-install', () => {
-  const t = state.access.policy.targets.find((t) => t.node === state.node);
+  const t = assignments()
+    .find((p) => matches(p, 'node.deploy'))
+    ?.targets.find((t) => t.node === state.node);
   dialog(
     'Развернуть образ',
     form(
@@ -694,6 +796,7 @@ const messageState = {
   failed: 'Ошибка',
   unknown: 'Проверьте результат',
   expired: 'Срок истёк',
+  cancelled: 'Отозвано при смене доступа',
 };
 export function bell() {
   if (!state.accessVersion) return '';
@@ -768,63 +871,160 @@ const names = {
   enabled: 'Включено',
   branch: 'Ветка',
 };
-let lastInbox;
+let lastInbox,
+  activeInboxFilter = 'all';
+const category = {
+  update: 'Обновление',
+  security: 'Доступ',
+  error: 'Ошибка',
+  deploy: 'Развёртывание',
+  backup: 'Резервная копия',
+  schedule: 'Задание',
+  alert: 'Оповещение',
+};
+const abbreviate = (value) =>
+  String(value || '').replace(/\b([0-9a-f]{12})[0-9a-f]{28,52}\b/gi, '$1…');
+function destination(row) {
+  if (row.kind !== 'update' || isRestricted()) return null;
+  if (row.destination === 'security' || row.title.startsWith('Проверено записей поддержки'))
+    return ['updates', 'security', 'К проверке'];
+  if (row.title.startsWith('Доступен каталог шаблонов')) return ['templates', '', 'К шаблонам'];
+  if (/^(Обновление Arivo|Предрелиз Arivo|Канал обновлений Arivo)/.test(row.title))
+    return ['updates', 'panel', 'Панель и агенты'];
+  if (/(обновление ОС|обновление пакетов|Проверены установленные версии)/i.test(row.title))
+    return ['updates', 'system', 'К пакетам'];
+  return ['updates', '', 'К обновлениям'];
+}
+function notice(row) {
+  const [main, ...lines] = row.title.split('\n').filter(Boolean);
+  const titleText = abbreviate(main),
+    detail = lines.slice(0, 2).map(abbreviate);
+  const long = titleText !== main || lines.length > 2 || lines.some((l) => abbreviate(l) !== l);
+  const action = destination(row);
+  const server = row.node && state.nodes.find((n) => n.id === row.node);
+  const label = row.can_decide
+    ? 'Требует решения'
+    : category[row.kind] || messageState[row.state] || 'Операция';
+  const meta = [
+    row.actor,
+    server && title(row.node),
+    row.resolved_by && 'Решение · ' + row.resolved_by,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return html`<article class="notice-item ${row.read ? '' : 'unread'}" data-notice="${row.id}">
+    <div class="notice-body">
+      <div class="notice-meta">
+        ${!row.read ? html`<span class="notice-dot" role="img" aria-label="Не прочитано"></span>` : ''}
+        <small
+          class="${row.can_decide ? 'gold' : row.kind === 'error' || row.state === 'failed' ? 'bad' : ''}"
+          >${label}</small
+        >
+        <time>${stamp(row.created).replace(/:\d\d$/, '')}</time>
+      </div>
+      <b class="break">${titleText}</b>
+      ${detail.map((line) => html`<span class="notice-line break">${line}</span>`)}
+      ${meta ? html`<small class="break">${meta}</small>` : ''}
+      ${row.resource ? html`<code class="break">${row.resource}</code>` : ''}
+      ${
+        long
+          ? html`<details>
+              <summary>Подробности</summary>
+              <div class="notice-full break">${row.title}</div>
+            </details>`
+          : ''
+      }
+    </div>
+    ${
+      action || row.can_decide || !row.read
+        ? html`<div class="actions notice-tools">
+            ${row.can_decide ? button('review-op', 'Проверить план', { id: row.operation_id, kind: 'primary' }) : ''}
+            ${action ? button('notice-open', action[2], { id: row.id }) : ''}
+            ${!row.can_decide && !row.read ? iconButton('read-notice', 'Отметить прочитанным', 'check', row.id, 'ghost') : ''}
+          </div>`
+        : ''
+    }
+  </article>`;
+}
 async function inbox(filter = 'all', change = {}) {
   const seq = ++generation;
   clearTimeout(timer);
+  const previous = $('#notice-list');
+  const scroll = activeInboxFilter === filter && previous ? previous.scrollTop : 0;
   const r = await panel('inbox', change);
   if (seq !== generation || !signedIn()) return;
   remember(r);
   timer = setTimeout(refreshBell, 60000);
   lastInbox = r;
+  activeInboxFilter = filter;
   const list = r.items.filter(
     (row) => filter === 'all' || (filter === 'pending' ? row.can_decide : row.kind === 'update'),
   );
   dialog(
     'Уведомления',
     html`<div class="col" id="inbox">
-      <div class="actions">
-        ${[
-          ['all', 'Все'],
-          ['pending', 'Требуют решения · ' + r.decisions],
-          ['update', 'Обновления'],
-        ].map(([key, label]) =>
-          button('inbox', label, { id: key, kind: filter === key ? 'primary' : '' }),
-        )}
+      <div class="spread wrap notice-controls">
+        <div class="actions" role="group" aria-label="Показать уведомления">
+          ${[
+            ['all', 'Все'],
+            ['pending', 'Требуют решения · ' + r.decisions],
+            ['update', 'Обновления'],
+          ].map(
+            ([key, label]) =>
+              html`<button
+                class="btn ${filter === key ? 'primary' : ''}"
+                type="button"
+                aria-pressed="${String(filter === key)}"
+                data-action="inbox"
+                data-id="${key}"
+              >
+                ${label}
+              </button>`,
+          )}
+        </div>
+        ${r.unread ? button('read-all', 'Прочитать всё', { id: filter, kind: 'ghost' }) : ''}
       </div>
-      ${r.unread ? button('read-all', 'Прочитать всё', { id: filter }) : ''}
-      ${
-        list.length
-          ? list.map(
-              (row) =>
-                html`<article class="notice-item grant-row ${row.read ? '' : 'unread'}">
-                  <small
-                    >${stamp(row.created)} ${row.actor ? '· ' + row.actor : ''}
-                    ${row.node ? '· ' + title(row.node) : ''}</small
-                  >
-                  <b class="break">${row.title}</b>
-                  ${row.kind === 'update' && !isRestricted() ? button('go', 'Посмотреть обновления', { id: 'updates' }) : ''}
-                  ${row.resource ? html`<code>${row.resource}</code>` : ''}
-                  <div class="spread wrap">
-                    <small
-                      >${messageState[row.state] || ''}
-                      ${row.resolved_by ? ' · ' + row.resolved_by : ''}</small
-                    >
-                    ${row.can_decide ? button('review-op', 'Проверить план', { id: row.operation_id, kind: 'primary' }) : row.read ? '' : button('read-notice', 'Прочитано', { id: row.id })}
-                  </div>
-                </article>`,
-            )
-          : empty('Здесь пока нет уведомлений.')
-      }
+      <div id="notice-list" role="region" aria-label="Список уведомлений" tabindex="0">
+        ${list.length ? list.map(notice) : empty(filter === 'pending' ? 'Нет запросов на подтверждение.' : filter === 'update' ? 'Нет уведомлений об обновлениях.' : 'Здесь пока нет уведомлений.')}
+      </div>
     </div>`,
   );
+  const d = $('#modal');
+  const anchor = $('#head .notice-bell')?.getBoundingClientRect();
+  const right =
+    anchor && anchor.width ? Math.max(14, Math.min(innerWidth - anchor.right, innerWidth / 5)) : 20;
+  d.style.setProperty('--notice-right', right + 'px');
+  $('#notice-list').scrollTop = scroll;
+  if (previous) $('[data-action=inbox][aria-pressed=true]')?.focus({ preventScroll: true });
 }
 on('inbox', (filter) => inbox(filter || 'all'));
 on('read-all', (filter) => inbox(filter, { action: 'read-all' }));
-on('read-notice', (id) => inbox('all', { action: 'read', id }));
+on('read-notice', (id) => inbox(activeInboxFilter, { action: 'read', id }));
+on('notice-open', (id) => {
+  const row = lastInbox?.items.find((i) => i.id === id);
+  const action = row && destination(row);
+  if (!action) return;
+  const [route, tab] = action;
+  const selected = row.node && state.nodes.find((n) => n.id === row.node);
+  if (!row.read)
+    panel('inbox', { action: 'read', id })
+      .then((r) => {
+        if (signedIn()) remember(r);
+      })
+      .catch(() => {});
+  close();
+  if (selected && selected.id !== state.node && tab !== 'panel') {
+    window.dispatchEvent(
+      new CustomEvent('task-open', { detail: { node: selected.id, route, id: tab } }),
+    );
+  } else go(route, tab);
+});
 on('review-op', (id) => {
   const row = lastInbox.items.find((r) => r.operation_id === id);
   if (!row?.can_decide) return;
+  if (row.operation === 'node.dependency-branch') {
+    return reviewDependencyBranch(row, title(row.node), refreshBell);
+  }
   const values = Object.entries(row.summary || {}).map(([k, v]) => [
     names[k.replace('config.', '')] || k,
     typeof v === 'string' ? v : JSON.stringify(v),
@@ -848,6 +1048,12 @@ function impact(row) {
     return 'Будут применены только выбранные настройки на этом сервере. Сетевой и SSH-доступ изменяются отдельно.';
   if (row.operation === 'panel.trigger-save')
     return 'Правило проверяется раз в минуту. Его права зависят от доступа автора и разрешений на сервере.';
+  if (row.operation === 'node.linux-account-apply' || row.operation === 'node.linux-account-delete')
+    return 'Изменится системная запись Linux. Проверьте сервер, имя и последствия. Пароли и права входа в Arivo не изменятся.';
+  if (row.operation === 'node.ssh-apply')
+    return 'Ключ даёт системный доступ. Проверьте отпечаток, срок и независимый способ входа. Отзыв не завершает открытый сеанс.';
+  if (row.operation === 'panel.infrastructure-link')
+    return 'Изменится только ручная запись на карте. Настройки служб и сети сохранятся.';
   if (row.operation === 'node.cleanup-run')
     return 'Удаление необратимо. Изменение состава или правил отменит этот план.';
   if (row.operation === 'node.disk-mount')

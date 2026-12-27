@@ -18,11 +18,13 @@ import {
   confirmAction,
   stamp,
 } from './components.js';
-import { state, mutate, requestId } from './client.js';
+import { state, call, mutate, requestId, signedIn } from './client.js';
+import { review } from './packages.js';
 import { selected } from './placements.js';
 import { serverTitle } from './sources.js';
 import {
   gitURL,
+  sshRepository,
   registryOf,
   guess,
   gitProviders,
@@ -47,7 +49,9 @@ export function sourceManager() {
       <h2>Git и реестры</h2>
       <small>Доступ к репозиториям и образам · ${serverTitle(state.node)}</small>
     </div>
-    ${button('source-profiles', 'Подключения', { symbol: 'branch' })}
+    <div class="actions">
+      ${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'SSH-ключ проекта')}${button('source-profiles', 'Все подключения')}
+    </div>
   </div>`;
 }
 
@@ -56,6 +60,7 @@ export function linkFields(kind) {
     ? html`<div class="col" id="git-grants">
         <div class="actions">
           ${button('git-connect', 'Добавить доступ', { symbol: 'plus' })}
+          ${button('deploy-key', 'Создать SSH-ключ', { symbol: 'lock' })}
           ${button('git-saved', 'Подключения')} ${button('git-refs', 'Ветки и теги')}
         </div>
         <small data-git-status class="break"></small>
@@ -152,14 +157,24 @@ export function syncConnections(f) {
   const gitGrant = r.git;
   const add = f.querySelector('[data-action=git-connect]');
   add.hidden = !repo;
-  add.textContent = gitGrant ? 'Сменить доступ' : 'Добавить доступ';
+  add.textContent = gitGrant
+    ? 'Сменить доступ'
+    : url.startsWith('ssh:')
+      ? 'Добавить свой ключ'
+      : 'Добавить токен';
+  const deployKey = f.querySelector('[data-action=deploy-key]');
+  deployKey.hidden = !!gitGrant;
+  f.querySelector('[data-action=git-saved]').textContent = repo
+    ? 'Подключения'
+    : 'Выбрать репозиторий';
   f.querySelector('[data-action=git-refs]').hidden = !repo;
   paint(
     f.querySelector('[data-git-status]'),
     gitGrant
       ? html`${gitGrant.temporary ? 'Только для этого запуска' : gitGrant.label}
+        ${gitGrant.public_key ? button('public-git-key', 'Публичный ключ') : ''}
         ${button('unlink-source', 'Отключить', { id: 'git' })}`
-      : html`${repo ? 'Для открытого проекта доступ не нужен.' : 'Можно выбрать закрытый проект из сохранённого подключения.'}`,
+      : html`${repo ? 'Для открытого проекта доступ не нужен. Для приватного выберите токен или создайте SSH-ключ только для этого репозитория.' : 'Можно вставить ссылку или выбрать приватный проект из подключения GitHub, GitLab, Gitea или Forgejo.'}`,
   );
   const container = $('#registry-grants');
   container.hidden = method === 'systemd';
@@ -289,6 +304,374 @@ on('use-ref', (id) => {
   el.dispatchEvent(new Event('input', { bubbles: true }));
 });
 
+// Repository credentials are scoped on the executor. The browser only
+// receives public key material and opaque handles.
+const keyDialogs = new WeakMap();
+function suggestProject(source) {
+  try {
+    const name = new URL(gitURL(source)).pathname
+      .split('/')
+      .at(-1)
+      .replace(/\.git$/, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+/, '');
+    const slug = (/^[a-z]/.test(name) ? name : 'app-' + name).slice(0, 40).replace(/-+$/, '');
+    return slug || '';
+  } catch {
+    return '';
+  }
+}
+function projectName(f, url) {
+  if (!f) return '';
+  const input = f.elements.project;
+  if (!input.value.trim()) {
+    input.value = suggestProject(url);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  const project = input.value.trim();
+  if (!project) throw Error('Введите название проекта в мастере.');
+  return project;
+}
+function keyLink(item, original) {
+  const provider = item.provider || guess(new URL(item.target).hostname);
+  const option = grantLink({ kind: 'git', target: item.target, provider });
+  if (original?.startsWith('https://')) {
+    const u = new URL(original);
+    const ssh = new URL(item.target);
+    if (u.hostname === ssh.hostname && u.port && new URL(option.href).hostname === u.hostname) {
+      const host = new URL(option.href);
+      host.port = u.port;
+      return { ...option, href: host.href };
+    }
+  }
+  return option;
+}
+function keySetup(f, initial = '', previous = null) {
+  const nodes = targets(f);
+  if (!nodes.length) throw Error('Сначала выберите сервер.');
+  const original = initial ? gitURL(initial) : '';
+  const provider = original ? guess(new URL(original).hostname) : 'github';
+  dialog(
+    'SSH-ключ для одного репозитория',
+    form(
+      'create-git-key',
+      html`
+        <p>
+          Ключ будет создан на сервере ${nodes.map(serverTitle).join(', ')}. В Git понадобится
+          только публичная часть. Доступ к аккаунту не требуется.
+        </p>
+        ${field('url', 'Репозиторий по HTTPS или SSH', original, { required: true, placeholder: 'https://github.com/team/app' })}
+        <div data-ssh-result class="col" role="status"></div>
+        ${select('provider', 'Git-сервер', gitProviders, provider)}
+        ${
+          f
+            ? html`${toggle('remember', 'Сохранить для обновлений этого проекта', previous ? previous.remember : true)}
+                <small
+                  >Если снять отметку, доступ истечёт через 15 минут или после первого
+                  деплоя.</small
+                >`
+            : html`<small
+                >Подключение сохранится на выбранном сервере только для этого репозитория.</small
+              >`
+        }
+        <div data-key-tools role="status"></div>
+        <small data-progress role="status"></small>
+      `,
+      'Создать SSH-ключ',
+    ),
+  );
+  const d = $('[data-form=create-git-key]');
+  forms.set(d, { f, nodes });
+  function update() {
+    const area = d.querySelector('[data-ssh-result]');
+    if (!d.elements.url.value.trim()) return paint(area, html``);
+    try {
+      const u = new URL(gitURL(d.elements.url.value));
+      const target = sshRepository(u.href);
+      d.elements.provider.value = guess(u.hostname);
+      paint(
+        area,
+        html`<small class="break">Ссылка для деплоя · ${target}</small> ${
+            u.protocol === 'https:' && u.hostname !== 'github.com'
+              ? html`<small
+                  >Для своего Git сверьте адрес с «Clone → SSH». Если порт или путь отличаются,
+                  вставьте SSH-ссылку целиком.</small
+                >`
+              : u.hostname === 'github.com' && !u.port
+                ? html`<small
+                    >Подлинность GitHub.com проверяется по опубликованному ключу сервера.</small
+                  >`
+                : ''
+          }`,
+      );
+    } catch (e) {
+      paint(area, html`<small>${e.message}</small>`);
+    }
+  }
+  update();
+  if (previous) {
+    d.elements.provider.value = previous.provider;
+    d.querySelector('[data-progress]').textContent = previous.message;
+  }
+  d.elements.url.addEventListener('input', update);
+}
+// A pasted HTTPS link can turn into an SSH clone here. Check all destinations
+// before generating even the first key. No repository URL is needed to do so.
+async function keyTools(form, nodes) {
+  const setup = forms.get(form);
+  const slot = form.querySelector('[data-key-tools]');
+  slot.replaceChildren();
+  for (const node of nodes) {
+    form.querySelector('[data-progress]').textContent =
+      'Проверяем Git и OpenSSH · ' + serverTitle(node);
+    // Older agents may already have the tools but no requirements endpoint.
+    const report = await call(
+      'package-requirements',
+      { method: 'systemd', git: true, ssh: true },
+      undefined,
+      node,
+    ).catch(() => null);
+    if (!form.isConnected || !current(setup.f, nodes)) return false;
+    const missing = report?.tools?.find(
+      (t) => ['ssh', 'git'].includes(t.kind) && t.required && !t.ready,
+    );
+    if (!missing) continue;
+    const pkg = missing.providers?.find((p) =>
+      ['git', 'openssh-client', 'openssh-clients'].includes(p),
+    );
+    setup.missing = { node, pkg };
+    paint(
+      slot,
+      html`<p>${serverTitle(node)} · ${missing.reason}</p>
+        ${report.manager && pkg ? button('key-plan-component', 'Проверить установку ' + pkg) : html`<small>Проверьте доступ к пакетам и поддержку APT или DNF.</small>`}`,
+    );
+    return false;
+  }
+  return true;
+}
+on('key-plan-component', (_, b) => {
+  const form = b.form;
+  const {
+    f,
+    nodes,
+    missing: { node, pkg },
+  } = forms.get(form);
+  const valid = () => signedIn() && current(f, nodes);
+  if (!valid()) throw Error('Выберите исходный сервер.');
+  const original = gitURL(form.elements.url.value);
+  const previous = {
+    provider: form.elements.provider.value,
+    remember: !!form.elements.remember?.checked,
+  };
+  const restore = (message) => {
+    if (valid()) keySetup(f, original, { ...previous, message });
+  };
+  return review(
+    'install',
+    { component: pkg },
+    {
+      node,
+      valid,
+      back: () => restore(''),
+      async apply(op, payload) {
+        dialog(
+          'Установка компонента',
+          html`<p id="key-install-progress" role="status">
+            Устанавливаем ${pkg} и проверяем версию на ${serverTitle(node)}…
+          </p>`,
+        );
+        const progress = $('#key-install-progress');
+        let note;
+        try {
+          const answer = await mutate(op, payload, node);
+          note =
+            answer.state === 'pending'
+              ? 'Запрос на установку отправлен владельцу.'
+              : pkg + ' установлен. Можно продолжить создание ключа.';
+        } catch (e) {
+          note = e.message;
+        }
+        if (!valid()) return;
+        if (f) f.querySelector('[data-action=recheck-tools]')?.click();
+        if (progress.isConnected) restore(note);
+        else toast(note);
+      },
+    },
+  );
+});
+on('deploy-key', (_, b) => {
+  const f =
+    b.form?.id === 'deploy-form' ? b.form : forms.get(b.form)?.f || profilesView()?.f || null;
+  keySetup(f, f?.elements.repo.value.trim() || '');
+});
+onForm('create-git-key', async (d, form) => {
+  const { f, nodes } = forms.get(form);
+  if (!current(f, nodes)) throw Error('Изменился выбранный сервер. Откройте настройки заново.');
+  const original = gitURL(d.url);
+  const target = sshRepository(original);
+  const project = projectName(f, target);
+  const scope = f ? (d.remember ? 'project' : 'once') : 'server';
+  const payload = {
+    id: requestId(),
+    kind: 'git',
+    target,
+    provider: d.provider,
+    generate: true,
+    defer_host: true,
+    project,
+    scope,
+    label: new URL(target).pathname
+      .slice(1)
+      .replace(/\.git$/, '')
+      .slice(0, 80),
+  };
+  const created = [];
+  const busy = form.querySelector('[data-progress]');
+  const submit = form.querySelector('button[type=submit]');
+  submit.disabled = true;
+  try {
+    if (!(await keyTools(form, nodes))) return;
+    if (
+      gitURL(form.elements.url.value) !== original ||
+      form.elements.provider.value !== d.provider ||
+      (f && !!form.elements.remember.checked !== !!d.remember)
+    ) {
+      throw Error('Параметры изменились. Проверьте ссылку и нажмите «Создать SSH-ключ» ещё раз.');
+    }
+    for (const node of nodes) {
+      busy.textContent = 'Создаём ключ · ' + serverTitle(node);
+      const key = await request(node, 'save', payload);
+      created.push({ ...key, node });
+      if (!form.isConnected || !current(f, nodes))
+        throw Error('Настройки изменились. Ключ отменён.');
+    }
+  } catch (e) {
+    await Promise.allSettled(created.map((c) => request(c.node, 'revoke', { id: c.id })));
+    throw e;
+  } finally {
+    submit.disabled = false;
+    busy.textContent = '';
+  }
+  if (f)
+    bind(f, { ...created[0], repo: target, branch: f.elements.branch.value, nodes, keys: created });
+  publicKeys(f, created, original);
+});
+function publicKeys(f, keys, original = '') {
+  const first = keys[0];
+  const option = keyLink(first, original);
+  const needs = keys.some((k) => k.needs_host_key);
+  const host = new URL(first.target).hostname;
+  dialog(
+    'Добавьте ключ в репозиторий',
+    html`<div id="ssh-copy" class="col">
+      <small class="break">${first.target}</small>
+      <b>1. Скопируйте публичный ключ</b>
+      ${keys.map(
+        (entry, i) =>
+          html`<div class="col">
+            <label class="field"
+              ><span>Публичный ключ · ${serverTitle(entry.node)}</span>
+              <textarea readonly rows="3" data-public-key="${i}">${entry.public_key}</textarea>
+            </label>
+            <div class="actions">${button('copy-git-key', 'Скопировать ключ', { id: i })}</div>
+          </div>`,
+      )}
+      <b>2. Сохраните ключ в Git</b>
+      <a class="source-url break" href="${option.href}" target="_blank" rel="noopener noreferrer"
+        >${option.label} ↗</a
+      >
+      <p>
+        ${first.provider === 'github' ? 'В Title укажите Arivo, в Key вставьте публичный ключ. Снимите Allow write access и нажмите Add key.' : option.help}
+      </p>
+      <b>3. Проверьте доступ</b>
+      ${
+        needs
+          ? html` <small class="break"
+                >Подтвердите подлинность ${host}. Возьмите у администратора Git публичный ключ
+                SSH-сервера или строку known_hosts. Проверьте отпечаток по независимому каналу. Это
+                отдельный ключ сервера.</small
+              >
+              ${area('server_public', 'Проверенный ключ SSH-сервера', '', 'ssh-ed25519 AAAA…', 2)}`
+          : ''
+      }
+      <div role="status" data-key-result></div>
+      <div class="actions end">
+        ${button('close', 'Закрыть')}${button('verify-git-key', 'Проверить доступ', { kind: 'primary' })}
+      </div>
+    </div>`,
+  );
+  keyDialogs.set($('#ssh-copy'), { f, keys });
+}
+on('copy-git-key', async (id, b) => {
+  const text = b.closest('#ssh-copy').querySelector('[data-public-key="' + id + '"]');
+  text.focus();
+  text.select();
+  try {
+    await navigator.clipboard.writeText(text.value);
+    toast('Публичный ключ скопирован');
+  } catch {
+    toast('Ключ выделен. Скопируйте его сочетанием клавиш или через меню.');
+  }
+});
+on('public-git-key', (id, b) => {
+  if (b.form?.id === 'deploy-form') {
+    const f = b.form,
+      c = refs.get(f).git;
+    return publicKeys(f, c.keys || [{ ...c, node: selected(f)[0] }]);
+  }
+  const { f, groups, nodes } = profilesView();
+  publicKeys(
+    f,
+    groups[id].map((c, i) => ({ ...c, node: nodes[i] })),
+  );
+});
+on('verify-git-key', async (_, b) => {
+  const area = b.closest('#ssh-copy');
+  const { f, keys } = keyDialogs.get(area);
+  const result = area.querySelector('[data-key-result]');
+  const known = area.querySelector('[name=server_public]')?.value.trim();
+  if (
+    !current(
+      f,
+      keys.map((c) => c.node),
+    )
+  )
+    throw Error('Выберите исходный сервер.');
+  b.disabled = true;
+  try {
+    for (const c of keys) {
+      result.textContent = 'Проверяем доступ · ' + serverTitle(c.node);
+      if (c.needs_host_key) {
+        if (!known) throw Error('Подтвердите публичный ключ SSH-сервера.');
+        await request(c.node, 'confirm-host', {
+          id: c.id,
+          public_key: c.public_key,
+          known_host: known,
+        });
+        c.needs_host_key = false;
+      }
+      const reply = await request(c.node, 'refs', {
+        repo: c.target,
+        project: c.project || '',
+        git_access: c.id,
+      });
+      if (!area.isConnected) return;
+      if (!reply.items.length)
+        throw Error('Доступ подтверждён, но в репозитории нет веток или тегов.');
+    }
+    result.textContent = f
+      ? 'Доступ подтверждён. Закройте это окно и нажмите «Определить по файлам».'
+      : 'Доступ подтверждён. Подключение доступно в мастере «Из Git».';
+    result.classList.add('good');
+  } catch (e) {
+    result.textContent = '';
+    throw e;
+  } finally {
+    b.disabled = false;
+  }
+});
+
 function authTarget(kind, value) {
   if (kind === 'registry') return value.trim().toLowerCase();
   return gitURL(value);
@@ -310,6 +693,7 @@ function updateLink(d) {
       provider: el.provider.value,
       base: el.base?.value,
       repo: ctx.repo,
+      account: !ctx.f && !ctx.project,
     });
     paint(
       region,
@@ -332,7 +716,10 @@ function accessDialog(kind, f, target = '', old = null) {
     ssh = target.startsWith('ssh://');
   const nodes = targets(f);
   const url = target && !registry ? new URL(gitURL(target)) : null;
-  const project = f?.elements.project.value.trim() || old?.project || '';
+  const project =
+    f && !registry
+      ? projectName(f, target)
+      : f?.elements.project.value.trim() || old?.project || '';
   const base = old?.base || (url ? url.origin + '/' : '');
   if (f && !project) throw Error('Сначала укажите название проекта.');
   let repo = '';
@@ -355,7 +742,11 @@ function accessDialog(kind, f, target = '', old = null) {
         >
         ${field(
           'target_address',
-          registry ? 'Адрес реестра' : f ? 'Репозиторий' : 'Адрес Git-сервера или репозитория',
+          registry
+            ? 'Адрес реестра'
+            : f || project
+              ? 'Репозиторий'
+              : 'Адрес Git-сервера с префиксом установки',
           target,
           {
             required: true,
@@ -365,10 +756,11 @@ function accessDialog(kind, f, target = '', old = null) {
         )}
         ${select('provider', registry ? 'Реестр' : 'Git-сервер', registry ? registryProviders : gitProviders, provider)}
         <div class="col" data-access-link></div>
+        ${!old && !registry && !ssh ? html`<div class="actions">${button('deploy-key', 'Вместо токена создать SSH-ключ')}</div>` : ''}
         ${
           ssh
             ? html`
-                ${area('known_host', 'Проверенный ключ сервера из known_hosts', '', (url.port && url.port !== '22' ? '[' + url.hostname + ']:' + url.port : url.hostname) + ' ssh-ed25519 …', 2)}
+                ${url.hostname === 'github.com' && (!url.port || url.port === '22') ? html`<small>GitHub.com · публичный ключ сервера уже известен Arivo.</small>` : area('known_host', 'Проверенный ключ сервера из known_hosts', '', (url.port && url.port !== '22' ? '[' + url.hostname + ']:' + url.port : url.hostname) + ' ssh-ed25519 …', 2)}
                 <small
                   >Сверьте ключ сервера с администратором. Он нужен для проверки подлинности
                   сервера.</small
@@ -453,7 +845,10 @@ function accessDialog(kind, f, target = '', old = null) {
         : 'По умолчанию только один запуск. Временный доступ истечёт через 15 минут.';
   };
   updateLink(d);
-  (target ? d.elements.known_host || d.elements.login : d.elements.target_address).focus();
+  (target
+    ? d.elements.known_host || d.elements.login || d.elements.generate
+    : d.elements.target_address
+  )?.focus();
 }
 on('git-connect', (_, b) => accessDialog('git', b.form, address(b.form)));
 on('registry-connect', (host, b) => accessDialog('registry', b.form, host));
@@ -498,6 +893,7 @@ onForm('grant-save', async (data, d) => {
     provider: data.provider,
     known_host: data.known_host || '',
     generate: !!data.generate,
+    defer_host: !!data.generate && !data.known_host,
     ca: data.ca || '',
     label: data.label.trim(),
     expires: data.until ? Math.floor(new Date(data.until).getTime() / 1000) : 0,
@@ -521,20 +917,11 @@ onForm('grant-save', async (data, d) => {
     d.querySelector('[type=submit]').disabled = false;
     busy.hidden = true;
   }
-  const link = { ...created[0], nodes };
+  const link = { ...created[0], nodes, keys: created };
   if (f) bind(f, link);
   d.reset();
   if (link.public_key) {
-    const option = grantLink({ kind, target, provider: payload.provider, base, repo: '' });
-    dialog(
-      'Добавьте ключ в проект Git',
-      html`<div class="col">
-        ${created.map((c) => html`<label class="field"><span>Публичный ключ · ${serverTitle(c.node)}</span><textarea rows="3" readonly>${c.public_key}</textarea></label>`)}
-        <a target="_blank" rel="noopener noreferrer" href="${option.href}">${option.label} ↗</a>
-        <small>После добавления вернитесь в мастер и нажмите «Определить по файлам».</small>
-        ${button('close', 'Готово')}
-      </div>`,
-    );
+    publicKeys(f, created, target);
   } else if (f) {
     close();
     toast(link.temporary ? 'Доступ добавлен для одного запуска' : 'Доступ сохранён для проекта');
@@ -564,9 +951,11 @@ async function profiles(f, kind = '') {
                   <b class="break">${c.label}</b>
                   <small class="break"
                     >${c.kind === 'git' ? 'Git' : 'Реестр'} · ${c.target} ·
-                    ${c.project || 'Весь сервер'}${c.expires ? ' · до ' + stamp(c.expires) : ''}</small
+                    ${c.project || (c.target.startsWith('ssh:') ? 'Один репозиторий' : 'Весь сервер')}${c.expires ? ' · до ' + stamp(c.expires) : ''}</small
                   >
                   <div class="actions">
+                    ${c.public_key ? button('public-git-key', 'Публичный ключ', { id: i }) : ''}
+                    ${!f && c.kind === 'git' && !c.project && !c.target.startsWith('ssh:') && c.provider !== 'other' ? button('browse-repos', 'Проверить и показать репозитории', { id: i }) : ''}
                     ${
                       f
                         ? html`${button('use-profile', 'Выбрать', { id: i })}${c.kind === 'git' && !c.project && !c.target.startsWith('ssh:') && c.provider !== 'other' ? button('browse-repos', 'Репозитории', { id: i }) : ''}`
@@ -579,10 +968,16 @@ async function profiles(f, kind = '') {
               ${f ? 'Нет подходящих подключений на выбранных серверах. Добавьте доступ в мастере.' : 'Сохранённых подключений пока нет.'}
             </p>`
       }
-      ${!f ? html`<div class="actions">${button('add-server-git', 'Подключить Git', { symbol: 'branch' })}${button('add-server-registry', 'Добавить реестр', { symbol: 'plus' })}</div>` : ''}
+      ${kind !== 'registry' ? html`<div class="actions">${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'Создать SSH-ключ')}</div>` : ''}
+      ${!f ? html`<div class="actions">${button('add-server-git', 'Другой Git-сервер')}${button('add-server-registry', 'Добавить реестр', { symbol: 'plus' })}</div>` : ''}
     </div>`,
   );
-  profileViews.set($('#source-profiles'), { rows, f, nodes });
+  profileViews.set($('#source-profiles'), {
+    rows,
+    f,
+    nodes,
+    groups: rows.map((c) => lists.map((list) => list.find((x) => x.id === c.id))),
+  });
 }
 const profilesView = () => profileViews.get($('#source-profiles'));
 on('source-profiles', () => profiles(null));
@@ -613,42 +1008,185 @@ on('use-profile', (id) => {
     c = rows[id];
   if (!current(f, nodes)) return;
   if (c.kind === 'git') {
-    if (!f.elements.repo.value.trim() && !c.project)
-      throw Error('Укажите ссылку в мастере или выберите «Репозитории».');
+    const ssh = c.target.startsWith('ssh:');
+    const exact = !!c.project || ssh;
+    const here = f.elements.repo.value.trim() ? address(f) : '';
+    if (!here && !exact) {
+      if (c.provider !== 'other') return browse({ f, nodes, c, priv: c.provider === 'github' });
+      throw Error('Укажите ссылку в мастере.');
+    }
+    const clean = (v) => v.replace(/\.git$/, '');
     if (
-      f.elements.repo.value.trim() &&
-      (c.project ? address(f) !== c.target : !address(f).startsWith(c.base))
+      here &&
+      (exact
+        ? clean(ssh ? sshRepository(here) : here) !== clean(c.target)
+        : !here.startsWith(c.base))
     )
       throw Error('Подключение относится к другому адресу.');
+    if (exact) projectName(f, c.target);
+    if (ssh) {
+      const keys = profilesView().groups[id].map((v, i) => ({ ...v, node: nodes[i] }));
+      bind(f, { ...c, repo: c.target, branch: f.elements.branch.value, nodes, keys });
+      if (keys.some((v) => v.needs_host_key)) return publicKeys(f, keys);
+      close();
+      return;
+    }
   }
   bind(f, { ...c, nodes });
   close();
 });
-on('browse-repos', async (id, b) => {
-  const { rows, f, nodes } = profilesView();
-  const c = rows[id];
-  const { repositories } = await request(nodes[0], 'repositories', { id: c.id });
-  if (!b.isConnected || !current(f, nodes)) return;
+function githubAccount(f) {
+  const nodes = targets(f);
+  if (!nodes.length) throw Error('Сначала выберите сервер.');
   dialog(
-    'Выберите репозиторий',
-    html`<div id="source-profiles" class="col">
-      ${field('repo-query', 'Поиск среди полученных проектов')}
-      <small
-        >До 100 проектов. Если нужного проекта нет в списке, вставьте его ссылку в мастере.</small
-      >
-      ${repositories.map(({ name }, i) => button('use-repo', name, { id: i }))}
+    'Подключить GitHub.com',
+    form(
+      'github-account',
+      html`
+        <small>${nodes.map(serverTitle).join(', ')}</small>
+        <p>
+          Один токен для выбранных репозиториев аккаунта. Подключение сохраняется на этих серверах и
+          доступно их проектам.
+        </p>
+        <a
+          class="source-url"
+          target="_blank"
+          rel="noopener noreferrer"
+          href="https://github.com/settings/personal-access-tokens/new?name=Arivo&contents=read"
+          >Создать токен GitHub для чтения ↗</a
+        >
+        <ol class="git-steps">
+          <li>В Resource owner выберите свой аккаунт или организацию.</li>
+          <li>В Repository access выберите All repositories или Only select repositories.</li>
+          <li>Для Contents оставьте Read-only. Скопируйте токен в поле ниже.</li>
+        </ol>
+        <small
+          >Для разных владельцев нужны отдельные подключения. Организация может потребовать
+          одобрение.</small
+        >
+        ${field('token', 'Токен GitHub', '', { type: 'password', required: true, autocomplete: 'new-password', maxLength: 8192 })}
+        ${field('label', 'Название подключения', 'GitHub.com', { required: true, maxLength: 90 })}
+        <small role="status"></small>
+      `,
+      'Проверить и сохранить',
+    ),
+  );
+  forms.set($('[data-form=github-account]'), { f, nodes });
+}
+on('github-account', (_, b) =>
+  githubAccount(b.form?.id === 'deploy-form' ? b.form : profilesView()?.f || null),
+);
+onForm('github-account', async (d, form) => {
+  const { f, nodes } = forms.get(form);
+  if (!current(f, nodes)) throw Error('Сервер изменился. Откройте настройки заново.');
+  const target = 'https://github.com/';
+  const payload = {
+    id: requestId(),
+    kind: 'git',
+    target,
+    base: target,
+    scope: 'server',
+    provider: 'github',
+    verify_account: true,
+    secret: d.token.trim(),
+    label: d.label.trim(),
+  };
+  const saved = [];
+  const submit = form.querySelector('button[type=submit]');
+  const status = form.querySelector('[role=status]');
+  submit.disabled = true;
+  try {
+    for (const node of nodes) {
+      status.textContent = 'Проверяем доступ к GitHub · ' + serverTitle(node);
+      saved.push({ ...(await request(node, 'save', payload)), node });
+      if (!form.isConnected || !current(f, nodes))
+        throw Error('Настройки изменились. Подключение отменено.');
+    }
+  } catch (e) {
+    await Promise.allSettled(saved.map((c) => request(c.node, 'revoke', { id: c.id })));
+    throw e;
+  } finally {
+    form.elements.token.value = '';
+    status.textContent = '';
+    submit.disabled = false;
+  }
+  toast('GitHub подключён. Доступ сохранён.');
+  if (f) return browse({ f, nodes, c: saved[0], priv: true });
+  await profiles(null);
+});
+async function browse({ f, nodes, c, priv = false, page = 1, q = '' }) {
+  if (!current(f, nodes)) return;
+  dialog(
+    'Репозитории · ' + c.label,
+    html`<div class="col" id="source-profiles">
+      <div role="status" id="repo-loading" class="row">
+        <i class="task-ring"></i>Получаем список из Git…
+      </div>
+      ${button('repo-back', 'К подключениям')}
+    </div>`,
+  );
+  const marker = $('#repo-loading');
+  profileViews.set($('#source-profiles'), { f, nodes, c });
+  let data;
+  try {
+    data = await request(nodes[0], 'repositories', { id: c.id, private: priv, page });
+  } catch (e) {
+    if (marker.isConnected) paint(marker, html`<p role="alert">${e.message}</p>`);
+    return;
+  }
+  if (!marker.isConnected || !current(f, nodes)) return;
+  const repositories = data.repositories;
+  const next = data.more;
+  const github = c.provider === 'github';
+  dialog(
+    'Репозитории · ' + c.label,
+    html`<div class="col" id="source-profiles">
+      ${field('repo-query', 'Поиск на странице', q, { type: 'search', placeholder: 'Владелец или название' })}
+      ${github ? toggle('private', 'Только приватные', priv, 'private-repos') : ''}
+      <div class="repo-choices">
+        ${repositories.map(({ name, private: closed }, i) => (f ? button('use-repo', name + (closed ? ' · приватный' : ''), { id: i }) : html`<div data-repo-item class="break">${name}${closed ? ' · приватный' : ''}</div>`))}
+        <small id="repo-empty" hidden>На этой странице совпадений нет.</small>
+      </div>
+      ${!repositories.length ? html`<p>Проверьте выбранного владельца и права доступа к приватным проектам. ${f ? 'Можно вставить ссылку прямо в мастер.' : ''}</p>` : ''}
+      <div class="spread wrap">
+        <small>Страница ${page} · ${repositories.length} репозиториев</small>
+        <div class="actions">
+          ${page > 1 ? button('repo-page', 'Назад', { id: page - 1 }) : ''}
+          ${next ? button('repo-page', 'Дальше', { id: page + 1 }) : ''}
+        </div>
+      </div>
+      <div class="actions">
+        ${button('repo-back', 'К подключениям')}${button('close', 'Закрыть')}
+      </div>
     </div>`,
   );
   const view = $('#source-profiles');
-  profileViews.set(view, { f, nodes, c, repositories });
-  view.querySelector('input').oninput = (e) => {
-    for (const b of view.querySelectorAll('button'))
-      b.hidden = !b.textContent.toLowerCase().includes(e.target.value.toLowerCase());
+  const ctx = { f, nodes, c, priv, repositories, page, q };
+  profileViews.set(view, ctx);
+  const search = view.querySelector('[name=repo-query]');
+  search.oninput = () => {
+    ctx.q = search.value;
+    let found = false;
+    for (const entry of view.querySelectorAll('.repo-choices button,[data-repo-item]')) {
+      entry.hidden = !entry.textContent.toLowerCase().includes(ctx.q.toLowerCase());
+      found ||= !entry.hidden;
+    }
+    $('#repo-empty').hidden = found;
   };
+  search.oninput();
+}
+on('repo-back', () => profiles(profilesView().f, 'git'));
+onChange('private-repos', (_, el) => browse({ ...profilesView(), priv: el.checked, page: 1 }));
+on('repo-page', (value) => browse({ ...profilesView(), page: Number(value) }));
+on('browse-repos', (id) => {
+  const { rows, f, nodes } = profilesView();
+  const c = rows[id];
+  return browse({ f, nodes, c, priv: c.provider === 'github' });
 });
 on('use-repo', (id) => {
   const { f, nodes, c, repositories } = profilesView();
   if (!current(f, nodes)) return;
+  projectName(f, repositories[id].repo);
   bind(f, { ...c, ...repositories[id], nodes });
   close();
 });

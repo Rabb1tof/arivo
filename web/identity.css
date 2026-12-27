@@ -117,6 +117,23 @@
   font-weight: 700;
   line-height: 1.25;
 }
+.dependency-diff {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  min-width: 0;
+  align-items: baseline;
+}
+.dependency-diff small {
+  flex: 1 1 160px;
+}
+.dependency-diff code {
+  max-width: 100%;
+  color: var(--red);
+}
+.dependency-diff code + code {
+  color: var(--green);
+}
 .grant-row,
 .grant-review {
   min-width: 0;
@@ -133,9 +150,179 @@
   border-radius: 10px;
   font-size: 0.875rem;
 }
-.notice-item.unread {
-  border-left: 3px solid var(--cta);
-  padding-left: 12px;
+.team-directory {
+  display: grid;
+  gap: 24px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.team-directory > section {
+  min-width: 0;
+  align-content: start;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 880px) {
+  #modal:has(.team-directory) {
+    width: min(64rem, 94vw);
+  }
+  .team-directory {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  }
+  .team-directory > section + section {
+    border-left: 1px solid var(--line);
+    padding-left: 24px;
+  }
+}
+.team-sources > b {
+  display: block;
+  margin: 12px 0 6px;
+}
+.team-sources .grant-review {
+  margin-bottom: 8px;
+}
+.team-sources summary,
+.team-group summary {
+  padding-block: 6px;
+}
+[data-team-impact] .grant-row {
+  padding-block: 6px;
+}
+#modal[open]:has(#inbox) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  width: min(46rem, 94vw);
+  max-height: min(80dvh, 52rem);
+}
+#modal:has(#inbox)::backdrop {
+  background: color-mix(in srgb, var(--bg) 26%, transparent);
+  backdrop-filter: none;
+}
+#modal:has(#inbox) > .spread {
+  flex: none;
+}
+#inbox {
+  min-height: 0;
+  gap: 12px;
+}
+#inbox .notice-controls {
+  gap: 8px;
+  flex-shrink: 0;
+}
+#notice-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+  padding-right: 4px;
+  border-top: 1px solid var(--line);
+}
+#inbox .notice-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+  padding: 13px 3px;
+}
+#inbox .notice-item + .notice-item {
+  border-top: 1px solid var(--rule);
+}
+#inbox .notice-body {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 5px;
+  line-height: 1.45;
+  font-size: 0.94rem;
+}
+#inbox .notice-body b {
+  font-weight: 500;
+}
+#inbox .unread .notice-body b {
+  font-weight: 650;
+}
+#inbox .notice-body small,
+#inbox .notice-body time {
+  font-size: 0.8rem;
+}
+#inbox .notice-body time,
+#inbox .notice-line {
+  color: var(--soft);
+}
+#inbox .notice-line {
+  font-size: 0.88rem;
+}
+#inbox .notice-meta {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+#inbox .notice-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  background: var(--cta);
+  border-radius: 50%;
+}
+#inbox summary {
+  color: var(--identity);
+  font-size: 0.83rem;
+  width: fit-content;
+}
+#inbox .notice-full {
+  white-space: pre-wrap;
+  font-size: 0.85rem;
+  padding-top: 6px;
+  overflow-wrap: anywhere;
+}
+#inbox .notice-tools {
+  flex: 0 0 auto;
+  gap: 6px;
+}
+#inbox .notice-tools .btn {
+  font-size: 0.85rem;
+  padding: 8px 12px;
+}
+@media (min-width: 880px) {
+  #modal[open]:has(#inbox) {
+    inset: 72px var(--notice-right, 24px) auto auto;
+    max-height: min(calc(100dvh - 100px), 52rem);
+    margin: 0;
+  }
+}
+@media (max-width: 670px) {
+  #modal[open]:has(#inbox) {
+    width: calc(100vw - 20px);
+    max-height: 92dvh;
+  }
+  #inbox .notice-controls .actions {
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  #inbox .notice-controls .btn {
+    font-size: 0.84rem;
+    padding: 8px 10px;
+    min-height: 40px;
+  }
+  #inbox .notice-item {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 7px;
+  }
+  #inbox .notice-tools .btn {
+    width: auto;
+    min-height: 42px;
+  }
+  #inbox .notice-tools {
+    justify-content: flex-end;
+  }
+  #inbox .notice-meta {
+    justify-content: flex-start;
+  }
+  #inbox .notice-meta time {
+    margin-left: auto;
+  }
 }
 [data-form='access-policy'] fieldset {
   margin: 0;
@@ -187,4 +374,36 @@
     min-width: 36px;
     min-height: 36px;
   }
+}
+
+.git-steps {
+  padding-left: 1.35rem;
+  margin: 0;
+  display: grid;
+  gap: 0.45rem;
+}
+.repo-choices {
+  display: grid;
+  gap: 6px;
+  max-height: 40dvh;
+  overflow: auto;
+}
+.repo-choices .btn {
+  text-align: left;
+  justify-content: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-height: 40px;
+  height: auto;
+}
+.repo-choices [data-repo-item] {
+  padding-block: 6px;
+  border-bottom: 1px solid var(--rule);
+}
+#ssh-copy textarea {
+  font-family: var(--mono);
+  font-size: 0.875rem;
+}
+#ssh-copy [data-key-result]:empty {
+  display: none;
 }

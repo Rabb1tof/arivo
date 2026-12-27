@@ -844,6 +844,7 @@ mod tests {
             paused: false,
             author: Origin {
                 member: None,
+                source: None,
                 generation: 0,
                 key: false,
                 owner: true,

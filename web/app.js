@@ -60,6 +60,8 @@ import { cleanup } from './cleanup.js';
 import { placements } from './placements.js';
 import { integrations, alerts, deliveries } from './notifications.js';
 import { nodes } from './fleet.js';
+import { infrastructure } from './infrastructure.js';
+import { sshUsers } from './ssh-users.js';
 import { traffic } from './traffic.js';
 import { updates } from './updates.js';
 import { software } from './software.js';
@@ -73,6 +75,8 @@ const routes = {
   requests: ['Обращения', requests],
   updates: ['Обновления', updates],
   nodes: ['Серверы', nodes],
+  infrastructure: ['Карта инфраструктуры', infrastructure],
+  'ssh-users': ['Пользователи и SSH', sshUsers],
   integrations: ['Интеграции', integrations],
   alerts: ['Оповещения', alerts],
   deliveries: ['Журнал доставки', deliveries],
@@ -119,6 +123,8 @@ const parents = {
   backups: 'cleanup',
   requests: 'events',
   nodes: 'overview',
+  infrastructure: 'overview',
+  'ssh-users': 'overview',
   domains: 'traffic',
   security: 'events',
   alerts: 'integrations',
@@ -293,7 +299,7 @@ function navigation() {
   const title =
     current === 'settings'
       ? 'Настройки'
-      : current === 'overview'
+      : current === 'overview' && !['ssh-users', 'infrastructure'].includes(state.route)
         ? 'Обзор'
         : routes[state.route][0];
   const host =
@@ -314,6 +320,7 @@ function navigation() {
   );
   const nodeLink = html`<button
     class="miniNode"
+    title="${host}"
     data-action="go"
     data-id="${isRestricted() ? 'overview' : 'nodes'}"
   >
@@ -399,7 +406,15 @@ async function render() {
   state.route = Object.hasOwn(routes, route) ? route : 'overview';
   if (
     isRestricted() &&
-    !['overview', 'settings', 'project-metrics', 'project-logs', 'requests'].includes(state.route)
+    ![
+      'overview',
+      'settings',
+      'project-metrics',
+      'project-logs',
+      'requests',
+      'infrastructure',
+      'ssh-users',
+    ].includes(state.route)
   )
     state.route = 'overview';
   state.id = parts[1] || '';
@@ -410,7 +425,8 @@ async function render() {
   target.setAttribute('aria-busy', 'true');
   try {
     const result = await (
-      isRestricted() && !['settings', 'requests'].includes(state.route)
+      isRestricted() &&
+        !['settings', 'requests', 'infrastructure', 'ssh-users'].includes(state.route)
         ? memberPage
         : routes[state.route][1]
     )(signal);
@@ -506,6 +522,17 @@ async function start() {
       // A stale task link must never open the same project on another server.
       history.replaceState(null, '', '#overview');
       active = nodes.find((n) => n.local) || nodes[0];
+      if (!active && isRestricted()) {
+        $('#view').removeAttribute('aria-busy');
+        paint(
+          '#view',
+          empty(
+            'Нет доступных серверов. Попросите владельца назначить права лично или через группу.',
+            button('sign-out', 'Выйти'),
+          ),
+        );
+        return;
+      }
       if (!active) throw Error('Сервер недоступен');
     }
     state.node = active.id;

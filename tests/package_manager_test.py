@@ -51,6 +51,18 @@ class Transactions(unittest.TestCase):
         archive.trusted=False
         self.assertFalse(packages.trusted_origin(archive,version,set()))
 
+    def test_deployment_packages_use_trusted_sources_and_modern_compose(self):
+        for manager, client in [("apt","openssh-client"), ("dnf","openssh-clients"), ("dnf5","openssh-clients")]:
+            for name in [client, "git", "smartmontools", "docker-compose"]:
+                self.data.update(manager=manager, names=[name], catalog=[name])
+                component=packages.row(name, "amd64", "", "2:2.33.1-1", "fixture", True)
+                preview=self.plan(component)
+                self.assertEqual(preview["blocked"],[])
+                self.assertTrue(self.plan(component|dict(trusted=False))["blocked"])
+                self.assertNotIn("sshd.service",preview["services"])
+                if name=="docker-compose":
+                    self.assertTrue(self.plan(component|dict(version="1.29.2"))["blocked"])
+
     def test_scoped_installer_and_dependent_upgrade_are_separate(self):
         with self.assertRaises(packages.Refused):
             packages.dispatch(self.data|{"names":["curl --other"]})

@@ -25,6 +25,16 @@ export function gitURL(value) {
   return u.href.replace(/\/$/, '');
 }
 
+// A write token is bound to the web origin. Only the standard, pinned
+// GitHub.com SSH endpoint has a known equivalent for an SSH checkout.
+export function branchURL(repo) {
+  if (!repo) return '';
+  if (repo.startsWith('https://')) return repo;
+  const found = /^ssh:\/\/git@github\.com(?::22)?\/([a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+)$/.exec(repo);
+  if (!found || found[1].split('/').some((s) => s === '.' || s === '..')) return '';
+  return 'https://github.com/' + found[1];
+}
+
 export function registryOf(image) {
   const [name, ...parts] = image.split('/');
   return parts.length && (/[.:]/.test(name) || name === 'localhost')
@@ -60,7 +70,7 @@ export function guess(host) {
   );
 }
 
-export function grantLink({ kind, target, provider, base = '', repo = '' }) {
+export function grantLink({ kind, target, provider, base = '', repo = '', account = false }) {
   const registry = kind === 'registry';
   if (registry && !/^[a-z0-9.-]+(:\d+)?$/.test(target))
     throw Error('Укажите домен реестра без пути к образу.');
@@ -68,12 +78,13 @@ export function grantLink({ kind, target, provider, base = '', repo = '' }) {
   const ssh = url.protocol === 'ssh:';
   const webHost = ssh ? url.hostname : url.host;
   const origin = 'https://' + webHost;
-  let home = origin;
+  let home = account && !registry && !ssh ? url.href.replace(/\/$/, '') : origin;
   if (base && !registry && !ssh) {
     const checked = new URL(gitURL(base));
     if (
       checked.origin !== url.origin ||
-      !url.href.startsWith(checked.href.replace(/\/$/, '') + '/')
+      (!url.href.startsWith(checked.href.replace(/\/$/, '') + '/') &&
+        !(account && checked.href === url.href))
     )
       throw Error('Укажите адрес этой же установки Git, включая префикс перед группой.');
     home = checked.href.replace(/\/$/, '');
@@ -138,13 +149,21 @@ export function grantLink({ kind, target, provider, base = '', repo = '' }) {
     };
   }
   if (provider === 'gitlab')
-    return {
-      href: project + '/-/settings/repository',
-      label: 'Открыть настройки проекта',
-      help: ssh
-        ? 'Deploy keys → Add new key. Оставьте режим чтения.'
-        : 'Deploy tokens → read_repository. Введите выданное имя пользователя. Для списка проектов нужен токен с доступом к API.',
-    };
+    return !ssh && (account || url.pathname === '/')
+      ? {
+          href:
+            home +
+            '/-/user_settings/personal_access_tokens?name=Arivo&scopes=read_api,read_repository',
+          label: 'Создать токен аккаунта GitLab',
+          help: 'Выберите read_api для списка проектов и read_repository для чтения кода. Токен развёртывания одного проекта не открывает список репозиториев.',
+        }
+      : {
+          href: project + '/-/settings/repository',
+          label: 'Открыть настройки проекта',
+          help: ssh
+            ? 'Deploy keys → Add new key. Оставьте режим чтения.'
+            : 'Deploy tokens → read_repository. Введите выданное имя пользователя. Для списка проектов нужен токен с доступом к API.',
+        };
   if (['gitea', 'forgejo'].includes(provider)) {
     return ssh
       ? {
@@ -168,4 +187,14 @@ export function grantLink({ kind, target, provider, base = '', repo = '' }) {
       ? 'Нужны имя пользователя и право скачивания образа.'
       : 'Выберите тип Git-сервера для точной ссылки. В настройках проекта найдите ключи развёртывания или токен с правом чтения.',
   };
+}
+
+export function sshRepository(value) {
+  const url = new URL(gitURL(value));
+  const path = url.pathname.replace(/\/$/, '');
+  if (!path || path === '/' || (url.hostname === 'github.com' && !/^\/[^/]+\/[^/]+$/.test(path)))
+    throw Error('Укажите ссылку на репозиторий, включая его владельца и имя.');
+  if (url.protocol === 'ssh:') return gitURL(value);
+  const repo = path.endsWith('.git') || url.hostname !== 'github.com' ? path : path + '.git';
+  return gitURL('ssh://git@' + url.hostname + repo);
 }

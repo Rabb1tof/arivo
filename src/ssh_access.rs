@@ -1,0 +1,1032 @@
+//! Server-side temporary SSH access. The privileged helper never edits
+//! sshd_config, reloads sshd or writes to a user's home. OpenSSH enforces
+//! expiry even if the hub and agent are both stopped.
+use crate::{
+    broker::{self, Task, output, program},
+    node::Node,
+    now, runtime,
+    util::{digest, field, text, write_atomic},
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{ErrorKind, Read},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{io::AsyncWriteExt, time::timeout};
+use uuid::Uuid;
+
+const DIR: &str = "/etc/ssh/arivo-keys";
+const SOURCE: &str = "/etc/ssh/arivo-keys/%u-%U";
+const SSHD: &str = "/usr/sbin/sshd";
+const KEYGEN: &str = "/usr/bin/ssh-keygen";
+const LEGACY: [&str; 2] = [".ssh/authorized_keys", ".ssh/authorized_keys2"];
+const MAX_FILE: u64 = 256 * 1024;
+#[derive(Clone, Serialize)]
+struct User {
+    user: String,
+    uid: u32,
+    shell: String,
+    login: bool,
+    #[serde(skip)]
+    home: PathBuf,
+}
+impl User {
+    fn eligible(&self) -> bool {
+        self.login
+            && (1000..60000).contains(&self.uid)
+            && self.user != "arivo"
+            && self.user != "nobody"
+            && !self.user.starts_with("arivo-")
+    }
+    fn file(&self) -> String {
+        format!("{}-{}", self.user, self.uid)
+    }
+}
+fn valid_login(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.as_bytes()[0] != b'-'
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && s != "."
+        && s != ".."
+}
+fn users(raw: &str) -> Vec<User> {
+    let mut list = raw
+        .lines()
+        .filter_map(|line| {
+            let p = line.split(':').collect::<Vec<_>>();
+            let [name, _, uid, _, _, home, shell] = p.as_slice() else {
+                return None;
+            };
+            if !valid_login(name) || shell.len() > 160 {
+                return None;
+            }
+            let uid = uid.parse::<u32>().ok()?;
+            let login = (uid == 0 || (1000..60000).contains(&uid))
+                && !matches!(
+                    shell.rsplit('/').next().unwrap_or(""),
+                    "" | "nologin" | "false" | "sync" | "shutdown" | "halt"
+                );
+            Some(User {
+                user: name.to_string(),
+                uid,
+                shell: shell.to_string(),
+                login,
+                home: PathBuf::from(home),
+            })
+        })
+        .collect::<Vec<_>>();
+    list.sort_by(|a, b| (!a.login, &a.user).cmp(&(!b.login, &b.user)));
+    list
+}
+fn find<'a>(list: &'a [User], name: &str) -> Result<&'a User> {
+    let account = list
+        .iter()
+        .find(|u| u.user == name)
+        .context("Выберите локального пользователя Linux")?;
+    ensure!(
+        list.iter()
+            .filter(|u| u.user == name || u.uid == account.uid)
+            .count()
+            == 1,
+        "Неоднозначная учётная запись"
+    );
+    Ok(account)
+}
+
+#[derive(Clone, Default)]
+struct Policy {
+    paths: Vec<String>,
+    managed: bool,
+    enabled: bool,
+    reason: String,
+}
+impl Policy {
+    fn from_effective(raw: &str, user: Option<&User>, recent: bool) -> Self {
+        let get = |key: &str| {
+            raw.lines()
+                .filter_map(|line| line.split_once(' '))
+                .find_map(|(name, v)| (name == key).then_some(v))
+                .unwrap_or("")
+        };
+        let paths = get("authorizedkeysfile")
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let enabled = get("pubkeyauthentication") == "yes"
+            && !user.is_some_and(|u| {
+                u.uid == 0 && matches!(get("permitrootlogin"), "no" | "forced-commands-only")
+            });
+        let managed = paths
+            .iter()
+            .any(|p| p == SOURCE || user.is_some_and(|u| *p == format!("{DIR}/{}", u.file())));
+        let known = paths.iter().any(|p| LEGACY.contains(&p.as_str()));
+        let reason = if !enabled {
+            "В настройках sshd выключен вход по ключу."
+        } else if !recent {
+            "Нужен OpenSSH 9 или новее с поддержкой срока действия в UTC."
+        } else if !known {
+            "Нестандартные источники ключей. Проверьте конфигурацию SSH вручную."
+        } else if !managed {
+            "Подключите на сервере отдельный источник временных ключей Arivo."
+        } else {
+            ""
+        };
+        Self {
+            paths,
+            managed: reason.is_empty(),
+            enabled,
+            reason: reason.into(),
+        }
+    }
+    fn suggestion(&self) -> String {
+        if self.enabled
+            && !self.paths.is_empty()
+            && self.paths.iter().all(|p| LEGACY.contains(&p.as_str()))
+        {
+            format!("AuthorizedKeysFile {} {SOURCE}", self.paths.join(" "))
+        } else {
+            String::new()
+        }
+    }
+}
+async fn policy(user: Option<&User>) -> Result<Policy> {
+    output(program(SSHD).arg("-t"), 4, 4096)
+        .await
+        .context("Не удалось проверить конфигурацию sshd")?;
+    let version = timeout(Duration::from_secs(3), program(SSHD).arg("-V").output()).await??;
+    let recent = String::from_utf8_lossy(&version.stderr)
+        .split_once("OpenSSH_")
+        .and_then(|(_, part)| part.split_once('.'))
+        .and_then(|(major, _)| major.parse::<u32>().ok())
+        .is_some_and(|v| v >= 9);
+    let mut cmd = program(SSHD);
+    cmd.arg("-T");
+    if let Some(u) = user {
+        cmd.args([
+            "-C",
+            &format!(
+                "user={},host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22",
+                u.user
+            ),
+        ]);
+    }
+    let raw = output(&mut cmd, 4, 256 * 1024).await?;
+    Ok(Policy::from_effective(
+        std::str::from_utf8(&raw)?,
+        user,
+        recent,
+    ))
+}
+async fn inspect_policy(user: Option<&User>) -> Policy {
+    policy(user).await.unwrap_or_else(|_|Policy{reason:"Не удалось проверить настройки OpenSSH. Проверьте установку службы и выполните sudo sshd -t.".into(),..Default::default()})
+}
+
+#[derive(Clone)]
+struct Public {
+    normalized: String,
+    fingerprint: String,
+}
+fn public(line: &str) -> Result<Public> {
+    let line = line.trim();
+    ensure!(
+        line.len() <= 16384 && !line.contains(['\n', '\r', '\0']) && !line.contains("PRIVATE KEY"),
+        "Вставьте одну строку публичного ключа, без параметров и приватной части"
+    );
+    let mut parts = line.split_ascii_whitespace();
+    let alg = parts.next().unwrap_or("");
+    ensure!(
+        matches!(
+            alg,
+            "ssh-ed25519"
+                | "ssh-rsa"
+                | "ecdsa-sha2-nistp256"
+                | "ecdsa-sha2-nistp384"
+                | "ecdsa-sha2-nistp521"
+                | "sk-ssh-ed25519@openssh.com"
+                | "sk-ecdsa-sha2-nistp256@openssh.com"
+        ),
+        "Используйте публичный ключ Ed25519, RSA или ECDSA"
+    );
+    let encoded = parts
+        .next()
+        .context("Укажите строку публичного ключа целиком")?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .context("Проверьте кодировку публичного ключа")?;
+    ensure!(
+        bytes.len() > 4 + alg.len()
+            && bytes[..4] == (alg.len() as u32).to_be_bytes()
+            && bytes[4..4 + alg.len()] == *alg.as_bytes(),
+        "Тип ключа не совпадает с его содержимым"
+    );
+    Ok(Public {
+        normalized: format!("{alg} {encoded}"),
+        fingerprint: format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(bytes))),
+    })
+}
+
+// Remove a single leading options field, including quoted whitespace.
+// Never accept comments, CA lines or malformed text as a fallback method.
+fn key_record(line: &str) -> Option<(Public, bool)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    if let Ok(key) = public(line) {
+        return Some((key, true));
+    }
+    let (mut quote, mut escaped) = (false, false);
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            quote = !quote
+        }
+        if ch.is_ascii_whitespace() && !quote {
+            return public(&line[i..]).ok().map(|key| (key, false));
+        }
+    }
+    None
+}
+
+async fn valid_keys(lines: &str) -> Result<BTreeSet<String>> {
+    if lines.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    ensure!(
+        lines.len() <= MAX_FILE as usize * 2,
+        "Список ключей слишком большой"
+    );
+    let mut child = program(KEYGEN)
+        .args(["-l", "-E", "sha256", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .context("Нет входного канала ssh-keygen")?;
+    let raw = timeout(Duration::from_secs(4), async {
+        let (sent, output) = tokio::join!(
+            async move { input.write_all(lines.as_bytes()).await },
+            child.wait_with_output()
+        );
+        sent?;
+        output
+    })
+    .await??;
+    ensure!(raw.status.success(), "OpenSSH не распознал публичный ключ");
+    Ok(std::str::from_utf8(&raw.stdout)?
+        .lines()
+        .filter_map(|line| {
+            let mut p = line.split_ascii_whitespace();
+            let bits = p.next()?.parse::<u32>().ok()?;
+            let id = p.next()?;
+            let alg = p.next_back()?;
+            (bits >= 256 && id.starts_with("SHA256:") && (alg != "(RSA)" || bits >= 2048))
+                .then(|| id.to_owned())
+        })
+        .collect())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Fingerprint {
+    fingerprint: String,
+    plain: bool,
+    source: String,
+}
+fn secure_file(path: &Path, uid: u32, dir: bool) -> Result<fs::File> {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | if dir { libc::O_DIRECTORY } else { 0 };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        (meta.uid() == uid || meta.uid() == 0)
+            && meta.mode() & 0o022 == 0
+            && if dir {
+                meta.is_dir()
+            } else {
+                meta.is_file() && meta.nlink() == 1 && meta.len() <= MAX_FILE
+            },
+        "Проверьте владельца и права файлов SSH"
+    );
+    Ok(file)
+}
+fn at(file: &fs::File, name: &str) -> PathBuf {
+    Path::new("/proc/self/fd")
+        .join(file.as_raw_fd().to_string())
+        .join(name)
+}
+fn missing(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == ErrorKind::NotFound)
+}
+async fn original(home: &Path, uid: u32) -> Result<Vec<Fingerprint>> {
+    let home = secure_file(home, uid, true)?;
+    let ssh = match secure_file(&at(&home, ".ssh"), uid, true) {
+        Ok(f) => f,
+        Err(e) if missing(&e) => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    let mut records = vec![];
+    let mut lines = String::new();
+    for file in LEGACY {
+        let keyfile = match secure_file(&at(&ssh, file.trim_start_matches(".ssh/")), uid, false) {
+            Ok(f) => f,
+            Err(e) if missing(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let mut raw = Vec::new();
+        keyfile.take(MAX_FILE + 1).read_to_end(&mut raw)?;
+        ensure!(raw.len() <= MAX_FILE as usize, "Файл ключей слишком велик");
+        for (key, plain) in String::from_utf8_lossy(&raw).lines().filter_map(key_record) {
+            ensure!(
+                records.len() < 512,
+                "В файле слишком много ключей для проверки"
+            );
+            lines.push_str(&key.normalized);
+            lines.push('\n');
+            records.push(Fingerprint {
+                source: file.into(),
+                fingerprint: key.fingerprint,
+                plain,
+            });
+        }
+    }
+    let verified = valid_keys(&lines).await?;
+    records.retain(|v| verified.contains(&v.fingerprint));
+    Ok(records)
+}
+
+// The normal broker retains ProtectHome=true. This CLI subcommand runs in a
+// transient read-only service as the account itself and returns hashes only.
+pub async fn read_public(name: &str) -> Result<()> {
+    ensure!(valid_login(name), "Некорректное имя пользователя");
+    let list = users(&fs::read_to_string("/etc/passwd")?);
+    let u = find(&list, name)?;
+    // SAFETY: geteuid has no arguments and returns a scalar, not a pointer.
+    ensure!(
+        unsafe { libc::geteuid() } == u.uid,
+        "Нужна соответствующая учётная запись"
+    );
+    ensure!(
+        u.login
+            && (u.home == Path::new("/home").join(&u.user)
+                || (u.eligible() && u.home == crate::linux_accounts::home(&u.user))
+                || (u.uid == 0 && u.home == Path::new("/root"))),
+        "Нестандартный домашний каталог"
+    );
+    let keys = original(&u.home, u.uid).await?;
+    crate::util::print_line(serde_json::to_string(&keys)?)?;
+    Ok(())
+}
+async fn fingerprints(user: &User, settings: &Policy) -> Result<Vec<Fingerprint>> {
+    ensure!(user.login, "У пользователя нет оболочки для входа");
+    let raw = output(
+        program("/usr/bin/systemd-run").args([
+            "--quiet",
+            "--collect",
+            "--wait",
+            "--pipe",
+            "--no-ask-password",
+            &format!("--uid={}", user.uid),
+            "--property=ProtectHome=read-only",
+            "--property=ProtectSystem=strict",
+            "--property=PrivateTmp=true",
+            "--property=PrivateDevices=true",
+            "--property=PrivateNetwork=true",
+            "--property=NoNewPrivileges=true",
+            "--property=RuntimeMaxSec=8s",
+            "--",
+            "/usr/local/bin/arivo",
+            "ssh-public",
+            "--user",
+            &user.user,
+        ]),
+        10,
+        128 * 1024,
+    )
+    .await?;
+    let mut values: Vec<Fingerprint> = serde_json::from_slice(&raw)?;
+    values.retain(|v| settings.paths.contains(&v.source));
+    Ok(values)
+}
+
+#[derive(Clone)]
+struct Entry {
+    key: Public,
+    id: Uuid,
+    expires: i64,
+}
+impl Entry {
+    fn line(&self) -> Result<String> {
+        let t = time::OffsetDateTime::from_unix_timestamp(self.expires)?;
+        let utc = format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        );
+        Ok(format!(
+            "restrict,pty,expiry-time=\"{utc}\" {} arivo:{}:{}\n",
+            self.key.normalized, self.id, self.expires
+        ))
+    }
+    fn parse(raw: &str) -> Result<Self> {
+        let fields = raw.split_ascii_whitespace().collect::<Vec<_>>();
+        let [_, alg, key, marker] = fields.as_slice() else {
+            bail!("Посторонняя запись в управляемом файле")
+        };
+        let (id, expires) = marker
+            .strip_prefix("arivo:")
+            .and_then(|v| v.split_once(':'))
+            .context("Ключ не принадлежит Arivo")?;
+        let entry = Self {
+            key: public(&format!("{alg} {key}"))?,
+            id: Uuid::parse_str(id)?,
+            expires: expires.parse()?,
+        };
+        ensure!(
+            entry.line()? == raw,
+            "Управляемая запись изменена вне Arivo"
+        );
+        Ok(entry)
+    }
+    fn summary(&self) -> Value {
+        json!({"fingerprint":self.key.fingerprint,"id":self.id,"expires":self.expires,"expired":self.expires<=now()})
+    }
+}
+fn read_managed(dir: &Path, u: &User, uid: u32) -> Result<(Vec<Entry>, String)> {
+    let empty = || Ok((Vec::new(), digest("")));
+    let root = match secure_file(dir, uid, true) {
+        Ok(f) => f,
+        Err(e) if missing(&e) => return empty(),
+        Err(e) => return Err(e),
+    };
+    let file = match secure_file(&at(&root, &u.file()), uid, false) {
+        Ok(f) => f,
+        Err(e) if missing(&e) => return empty(),
+        Err(e) => return Err(e),
+    };
+    let mut raw = String::new();
+    file.take(MAX_FILE + 1).read_to_string(&mut raw)?;
+    ensure!(
+        raw.len() <= MAX_FILE as usize,
+        "Управляемый файл слишком велик"
+    );
+    let rows = raw
+        .split_inclusive('\n')
+        .map(Entry::parse)
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(rows.len() <= 128, "Слишком много временных разрешений");
+    Ok((rows, digest(raw)))
+}
+fn publish(dir: &Path, u: &User, uid: u32, rows: &[Entry], stamp: &str) -> Result<()> {
+    let parent = dir.parent().context("Нет родительского каталога")?;
+    ensure!(
+        parent.canonicalize()? == parent,
+        "Каталог SSH перенаправлен"
+    );
+    secure_file(parent, uid, true)?;
+    if !dir.try_exists()? {
+        fs::create_dir(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    }
+    let (_, actual) = read_managed(dir, u, uid)?;
+    ensure!(
+        actual == stamp,
+        "Список ключей изменился. Проверьте разрешение заново"
+    );
+    let mut body = String::new();
+    for row in rows {
+        body.push_str(&row.line()?);
+    }
+    ensure!(
+        body.len() <= MAX_FILE as usize && rows.len() <= 128,
+        "Достигнут предел временных ключей"
+    );
+    write_atomic(&dir.join(u.file()), &body, 0o644)?;
+    ensure!(
+        read_managed(dir, u, uid)?.1 == digest(&body),
+        "Не удалось подтвердить запись ключей"
+    );
+    Ok(())
+}
+
+struct Review<'a> {
+    user: &'a User,
+    recovery: &'a User,
+    settings: &'a Policy,
+    existing: &'a [Fingerprint],
+    backup: &'a [Fingerprint],
+    stamp: &'a str,
+}
+impl Review<'_> {
+    async fn review(&self, request: &Value, rows: &mut Vec<Entry>) -> Result<Value> {
+        let now = now();
+        ensure!(
+            self.user.eligible() && self.settings.managed,
+            "Временный доступ для этого пользователя недоступен"
+        );
+        let account = &self.recovery.user;
+        let action = text(request, "action")?;
+        let at = request
+            .get("prepared")
+            .and_then(Value::as_i64)
+            .unwrap_or(now);
+        ensure!(
+            at <= now && at > now - 900,
+            "Запрос устарел. Проверьте ключ заново"
+        );
+        let (fingerprint, expires) = match action {
+            "grant" => {
+                let minutes = request["minutes"]
+                    .as_i64()
+                    .context("Выберите срок доступа")?;
+                ensure!(
+                    (15..=1440).contains(&minutes),
+                    "Укажите срок от 15 минут до 24 часов"
+                );
+                let key = public(text(request, "key")?)?;
+                let valid = valid_keys(&format!("{}\n", key.normalized)).await?;
+                ensure!(
+                    valid.contains(&key.fingerprint),
+                    "OpenSSH не подтвердил ключ. Для RSA требуется не менее 2048 бит"
+                );
+                let fingerprint = key.fingerprint.clone();
+                ensure!(
+                    !self.existing.iter().any(|k| k.fingerprint == fingerprint),
+                    "Ключ уже есть у пользователя. Временное ограничение не сработает"
+                );
+                rows.retain(|e| e.expires > now);
+                ensure!(rows.len() < 128, "У пользователя уже 128 временных ключей");
+                ensure!(
+                    !rows.iter().any(|e| e.key.fingerprint == fingerprint),
+                    "Этот ключ уже разрешён"
+                );
+                let expires = at + minutes * 60;
+                ensure!(
+                    expires >= now + 60,
+                    "Срок доступа почти истёк. Проверьте ключ заново"
+                );
+                rows.push(Entry {
+                    key,
+                    id: Uuid::new_v4(),
+                    expires,
+                });
+                (fingerprint, expires)
+            }
+            "revoke" => {
+                let id = Uuid::parse_str(text(request, "id")?)?;
+                let pos = rows
+                    .iter()
+                    .position(|v| v.id == id)
+                    .context("Разрешение не найдено")?;
+                let removed = rows.remove(pos);
+                (removed.key.fingerprint, removed.expires)
+            }
+            _ => bail!("Выберите выдачу или отзыв ключа"),
+        };
+        let recovery_keys = self
+            .backup
+            .iter()
+            .filter(|v| v.plain && v.fingerprint != fingerprint)
+            .map(|k| &k.fingerprint)
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            !recovery_keys.is_empty(),
+            "Не найден другой постоянный ключ без ограничений. Выберите учётную запись с проверенным резервным входом"
+        );
+        let hash = digest(serde_json::to_vec(&(
+            action,
+            &self.user.user,
+            self.user.uid,
+            &self.user.home,
+            &self.user.shell,
+            &self.settings.paths,
+            fingerprint.as_str(),
+            at,
+            expires,
+            field(request, "id"),
+            account,
+            self.recovery.uid,
+            recovery_keys,
+            self.stamp,
+        ))?);
+        Ok(
+            json!({"plan":hash,"user":self.user.user,"uid":self.user.uid,"recovery":account,"prepared":at,"expires":expires,"action":action,"fingerprint":fingerprint}),
+        )
+    }
+}
+
+fn sessions(raw: &str) -> Vec<Value> {
+    raw.lines()
+        .take(256)
+        .filter_map(|line| {
+            let mut words = line.split_ascii_whitespace();
+            let login = words.next()?;
+            let tty = words.next()?;
+            let date = words.next()?;
+            let time = words.next()?;
+            if !valid_login(login) || tty.len() > 64 || date.len() != 10 || time.len() < 5 {
+                return None;
+            }
+            let peer = words.next().and_then(|v| {
+                v.trim_start_matches('(')
+                    .trim_end_matches(')')
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            });
+            Some(json!({"user":login,"tty":tty,"time":format!("{date} {time}"),"ip":peer}))
+        })
+        .collect()
+}
+pub(crate) async fn logged_in() -> Option<Vec<Value>> {
+    let bytes = output(&mut program("/usr/bin/who"), 3, 128 * 1024)
+        .await
+        .ok()?;
+    Some(sessions(std::str::from_utf8(&bytes).ok()?))
+}
+async fn history(user: &str) -> Option<Vec<Value>> {
+    let bytes = output(
+        program("/usr/bin/journalctl").args([
+            "--no-pager",
+            "--output=json",
+            "--lines=240",
+            "--since=-24h",
+            "--output-fields=MESSAGE",
+            "-u",
+            "ssh.service",
+            "-u",
+            "sshd.service",
+        ]),
+        4,
+        1024 * 1024,
+    )
+    .await
+    .ok()?;
+    Some(
+        bytes
+            .split(|c| *c == b'\n')
+            .filter_map(|line| broker::security_event("ssh", line))
+            .filter(|v| v["login"] == user)
+            .map(|v| json!({"ts":v["ts"],"ip":v["ip"],"outcome":v["outcome"],"method":v["method"]}))
+            .take(24)
+            .collect(),
+    )
+}
+
+pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
+    let _hold = if op == "ssh-apply" {
+        Some(runtime::lock(root)?)
+    } else {
+        None
+    };
+    let raw = runtime::read_limited(Path::new("/etc/passwd"), 1024 * 1024)?;
+    let list = users(std::str::from_utf8(&raw)?);
+    let managed = Path::new(DIR);
+    if op == "ssh-users" {
+        let (settings, sessions) = tokio::join!(inspect_policy(None), logged_in());
+        let mut rows = Vec::new();
+        for user in list.iter().take(2048) {
+            let mut item = json!(user);
+            item["managed"] = json!(settings.managed && user.eligible());
+            rows.push(item);
+        }
+        let ready = rows.iter().any(|v| v["managed"] == true);
+        return Ok(
+            json!({"users":rows,"managed":ready,"reason":settings.reason,"sessions":sessions,"partial":list.len()>2048}),
+        );
+    }
+    let u = find(&list, text(data, "user")?)?;
+    let settings = inspect_policy(Some(u)).await;
+    if op == "ssh-access" {
+        let (baseline, sessions, recent) =
+            tokio::join!(fingerprints(u, &settings), logged_in(), history(&u.user));
+        let current = read_managed(managed, u, 0);
+        let allowed = u.eligible() && settings.managed && current.is_ok() && baseline.is_ok();
+        let reason = if !u.eligible() {
+            "Только просмотр. Выдавать временные ключи можно обычным пользователям Linux с оболочкой."
+        } else if !settings.managed {
+            &settings.reason
+        } else if current.is_err() {
+            "Управляемый источник изменён вне Arivo. Проверьте его на сервере."
+        } else if baseline.is_err() {
+            "Не удалось подтвердить отпечатки ключей в домашнем каталоге."
+        } else {
+            ""
+        };
+        return Ok(
+            json!({"user":u.user,"uid":u.uid,"shell":u.shell,"login":u.login,"managed":allowed,"reason":reason,
+            "original":baseline.ok(),"suggestion":if u.eligible() {settings.suggestion()}else{String::new()},
+            "grants":current.ok().map(|(rows,_)|rows.iter().map(Entry::summary).collect::<Vec<_>>()),
+            "sessions":sessions.map(|v|v.into_iter().filter(|s|s["user"]==u.user).collect::<Vec<_>>()),"history":recent,"server_time":now()}),
+        );
+    }
+    ensure!(
+        matches!(op, "ssh-plan" | "ssh-apply"),
+        "Неизвестная операция SSH"
+    );
+    ensure!(
+        u.eligible() && settings.managed,
+        "Проверьте доступность временных ключей в настройках пользователя"
+    );
+    let recovery = find(&list, text(data, "recovery")?)?;
+    let original = fingerprints(u, &settings)
+        .await
+        .context("Не удалось проверить существующие ключи")?;
+    let backup = if recovery.uid == u.uid {
+        original.clone()
+    } else {
+        let prefs = policy(Some(recovery)).await?;
+        ensure!(
+            prefs.enabled,
+            "Для резервной учётной записи выключен вход по ключу"
+        );
+        fingerprints(recovery, &prefs)
+            .await
+            .context("Не удалось проверить резервный доступ")?
+    };
+    let (mut entries, stamp) = read_managed(managed, u, 0)?;
+    let input = Review {
+        user: u,
+        recovery,
+        settings: &settings,
+        existing: &original,
+        backup: &backup,
+        stamp: &stamp,
+    };
+    let mut response = input.review(data, &mut entries).await?;
+    if op == "ssh-plan" {
+        return Ok(response);
+    }
+    ensure!(
+        data["confirm"] == true
+            && data["verified_access"] == true
+            && data["prepared"] == response["prepared"]
+            && data["plan"] == response["plan"],
+        "Проверьте запасной способ входа и повторите предпросмотр"
+    );
+    publish(managed, u, 0, &entries, &stamp)?;
+    response["applied"] = json!(true);
+    Ok(response)
+}
+pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
+    let _guard = node
+        .checks
+        .try_acquire()
+        .context("Дождитесь завершения проверки на сервере")?;
+    let _hold = if op == "ssh-apply" {
+        Some(node.write_slot().await?)
+    } else {
+        None
+    };
+    let mut reply = node
+        .broker
+        .run(Task::SshAccess {
+            action: op.into(),
+            data,
+        })
+        .await?;
+    if op == "ssh-apply" {
+        let verb = if reply["action"] == "grant" {
+            "Выдан временный ключ"
+        } else {
+            "Отозван временный ключ"
+        };
+        let target = format!("ssh:{}", text(&reply, "user")?);
+        let expires = time::OffsetDateTime::from_unix_timestamp(
+            reply["expires"]
+                .as_i64()
+                .context("Неизвестен срок действия")?,
+        )?;
+        let message = format!(
+            "{verb} · {} · {} · срок до {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            field(&reply, "user"),
+            field(&reply, "fingerprint"),
+            expires.year(),
+            u8::from(expires.month()),
+            expires.day(),
+            expires.hour(),
+            expires.minute(),
+            expires.second()
+        );
+        node.db
+            .record("ssh-access", Some((&target, "owner", "done")), message)
+            .await?;
+    }
+    if op == "ssh-access" {
+        reply["audit"] = json!(
+            node.db
+                .event_list(
+                    Some("ssh-access".into()),
+                    Some(format!("ssh:{}", text(&reply, "user")?)),
+                    24,
+                    None
+                )
+                .await?
+        );
+    }
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn test_key() -> String {
+        let public = ed25519_dalek::SigningKey::from_bytes(&rand::random()).verifying_key();
+        let mut bytes = Vec::new();
+        bytes.extend(11u32.to_be_bytes());
+        bytes.extend(b"ssh-ed25519");
+        bytes.extend(32u32.to_be_bytes());
+        bytes.extend(public.as_bytes());
+        format!("ssh-ed25519 {} ephemeral@fixture", STANDARD.encode(bytes))
+    }
+    #[test]
+    fn only_regular_accounts_and_opted_in_public_key_sources_are_writable() -> Result<()> {
+        let list = users(
+            "root:x:0:0::/root:/bin/bash\narivo:x:100:100::/var/lib/arivo:/usr/sbin/nologin\nworker:x:1010:1010::/home/worker:/bin/bash\n../bad:x:1234:1234::/tmp:/bin/sh",
+        );
+        assert_eq!(list.len(), 3);
+        let user = find(&list, "worker")?;
+        assert!(user.eligible());
+        assert!(!find(&list, "root")?.eligible() && !find(&list, "arivo")?.login);
+        let default = "pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2";
+        let supported = format!("{default} {SOURCE}");
+        let legacy = Policy::from_effective(default, Some(user), true);
+        assert!(!legacy.managed);
+        assert_eq!(
+            legacy.suggestion(),
+            format!("AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 {SOURCE}")
+        );
+        assert!(Policy::from_effective(&supported, Some(user), true).managed);
+        assert!(!Policy::from_effective(&supported, Some(user), false).managed);
+        assert!(
+            !Policy::from_effective(
+                &format!("pubkeyauthentication yes\nauthorizedkeysfile {SOURCE}"),
+                Some(user),
+                true
+            )
+            .managed
+        );
+        assert!(!Policy::from_effective(&supported.replace("yes", "no"), Some(user), true).managed);
+        let sessions =
+            sessions("worker pts/0 2026-03-01 09:00 (192.0.2.1)\nroot tty1 2026-03-01 09:02\n");
+        assert_eq!(sessions[0]["ip"], "192.0.2.1");
+        assert!(sessions[1]["ip"].is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_keys_options_and_symlinks_are_refused_even_inside_homes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let uid = home.path().metadata()?.uid();
+        let key = test_key();
+        let fp = public(&key)?.fingerprint;
+        for rejected in [
+            format!("{key}\n{key}"),
+            format!("command=\"id\" {key}"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+            "ssh-ed25519 c3RyaW5n".into(),
+            key.replace("ssh-ed25519", "ssh-rsa"),
+        ] {
+            assert!(public(&rejected).is_err());
+        }
+        assert!(read_public("../wrong").await.is_err());
+        assert!(original(home.path(), uid).await?.is_empty());
+        let dot = home.path().join(".ssh");
+        fs::create_dir(&dot)?;
+        let file = dot.join("authorized_keys");
+        let body = format!("# unused\n{key}\ncommand=\"echo test\" {key}\n");
+        fs::write(&file, &body)?;
+        let data = original(home.path(), uid).await?;
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0].fingerprint, fp);
+        assert!(data[0].plain && !data[1].plain);
+        assert!(!serde_json::to_string(&data)?.contains("ephemeral@fixture"));
+        assert_eq!(fs::read_to_string(&file)?, body);
+        std::os::unix::fs::symlink(&file, dot.join("authorized_keys2"))?;
+        assert!(original(home.path(), uid).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_access_has_native_utc_expiry_fresh_plan_and_a_distinct_recovery_method()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let uid = tmp.path().metadata()?.uid();
+        let dir = tmp.path().join("arivo-keys");
+        let users = users("worker:x:1001:1001::/home/worker:/bin/bash");
+        let worker = &users[0];
+        let backup_key = public(&test_key())?;
+        let rescue = [Fingerprint {
+            fingerprint: backup_key.fingerprint.clone(),
+            source: LEGACY[0].into(),
+            plain: true,
+        }];
+        let options = Policy::from_effective(
+            &format!("pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys {SOURCE}"),
+            Some(worker),
+            true,
+        );
+        let (mut rows, stamp) = read_managed(&dir, worker, uid)?;
+        let input = Review {
+            user: worker,
+            recovery: worker,
+            settings: &options,
+            existing: &rescue,
+            backup: &rescue,
+            stamp: &stamp,
+        };
+        let now = now();
+        let req = json!({"action":"grant","prepared":now,"key":test_key(),"minutes":120});
+        let mut bad = req.clone();
+        bad["minutes"] = json!(0);
+        assert!(input.review(&bad, &mut rows).await.is_err());
+        bad["minutes"] = json!(1441);
+        assert!(input.review(&bad, &mut rows).await.is_err());
+        bad["minutes"] = json!(15);
+        bad["key"] = json!(backup_key.normalized);
+        assert!(input.review(&bad, &mut rows).await.is_err());
+        bad = req.clone();
+        bad["prepared"] = json!(now - 901);
+        assert!(input.review(&bad, &mut rows).await.is_err());
+        let no_backup = Review {
+            backup: &[],
+            ..input
+        };
+        assert!(no_backup.review(&req, &mut Vec::new()).await.is_err());
+        let preview = input.review(&req, &mut rows).await?;
+        assert_eq!(preview["expires"], now + 7200);
+        assert_eq!(
+            input.review(&req, &mut Vec::new()).await?["plan"],
+            preview["plan"]
+        );
+        assert!(input.review(&req, &mut rows).await.is_err());
+        assert!(!dir.exists());
+        let key = rows[0].line()?;
+        assert!(key.starts_with("restrict,pty,expiry-time=\"") && key.contains("Z\" ssh-ed25519 "));
+        assert!(!key.contains("ephemeral"));
+        let mut revoked = rows[0].clone();
+        revoked.expires = 1704067200;
+        assert!(revoked.line()?.contains("20240101000000Z"));
+        assert_eq!(revoked.summary()["expired"], true);
+        publish(&dir, worker, uid, &rows, &stamp)?;
+        assert!(publish(&dir, worker, uid, &[], &stamp).is_err());
+        let (mut loaded, new_stamp) = read_managed(&dir, worker, uid)?;
+        assert_eq!(rows[0].line()?, loaded[0].line()?);
+        let fresh = Review {
+            stamp: &new_stamp,
+            ..input
+        };
+        let second = json!({"action":"grant","prepared":now,"key":test_key(),"minutes":60});
+        fresh.review(&second, &mut loaded).await?;
+        let keep = loaded[1].line()?;
+        let revoke = json!({"action":"revoke","id":loaded[0].id,"prepared":now});
+        assert!(
+            no_backup
+                .review(&revoke, &mut loaded.clone())
+                .await
+                .is_err()
+        );
+        fresh.review(&revoke, &mut loaded).await?;
+        assert_eq!(loaded.len(), 1);
+        publish(&dir, worker, uid, &loaded, &new_stamp)?;
+        assert_eq!(fs::read_to_string(dir.join(worker.file()))?, keep);
+        let foreign = test_key();
+        fs::write(dir.join(worker.file()), &foreign)?;
+        assert!(read_managed(&dir, worker, uid).is_err());
+        assert!(publish(&dir, worker, uid, &[], &new_stamp).is_err());
+        assert_eq!(fs::read_to_string(dir.join(worker.file()))?, foreign);
+        Ok(())
+    }
+}

@@ -29,6 +29,7 @@ pub struct Settings {
     pub panel: bool,
     pub proxy: bool,
     pub identify: bool,
+    pub user_agent: bool,
     pub network: bool,
     pub full_ip: bool,
     pub days: i64,
@@ -43,6 +44,7 @@ impl Default for Settings {
             panel: true,
             proxy: false,
             identify: false,
+            user_agent: false,
             network: false,
             full_ip: false,
             days: 7,
@@ -110,8 +112,130 @@ pub struct Event {
     pub upstream: Option<u16>,
     pub duration_ms: u64,
     pub actor: String,
+    pub user_agent: String,
+    pub stage: String,
+    pub reason: String,
     pub network: String,
 }
+// Do not persist the header itself. It is controlled by the caller and can
+// include arbitrary URLs, IPs, API credentials or identifying free text.
+// The order matters: a crawler can also include browser compatibility tokens.
+const CLIENTS: &[(&str, &str)] = &[
+    ("googlebot", "Googlebot"),
+    ("googleother", "GoogleOther"),
+    ("adsbot-google", "AdsBot-Google"),
+    ("bingbot", "Bingbot"),
+    ("yandexbot", "YandexBot"),
+    ("yandeximages", "YandexImages"),
+    ("duckduckbot", "DuckDuckBot"),
+    ("baiduspider", "Baiduspider"),
+    ("petalbot", "PetalBot"),
+    ("applebot", "Applebot"),
+    ("bytespider", "Bytespider"),
+    ("facebookexternalhit", "FacebookExternalHit"),
+    ("meta-externalagent", "Meta-ExternalAgent"),
+    ("telegrambot", "TelegramBot"),
+    ("discordbot", "Discordbot"),
+    ("twitterbot", "Twitterbot"),
+    ("whatsapp", "WhatsApp"),
+    ("slackbot", "Slackbot"),
+    ("linkedinbot", "LinkedInBot"),
+    ("ahrefsbot", "AhrefsBot"),
+    ("semrushbot", "SemrushBot"),
+    ("mj12bot", "MJ12bot"),
+    ("gptbot", "GPTBot"),
+    ("oai-searchbot", "OAI-SearchBot"),
+    ("chatgpt-user", "ChatGPT-User"),
+    ("claudebot", "ClaudeBot"),
+    ("claude-user", "Claude-User"),
+    ("perplexitybot", "PerplexityBot"),
+    ("uptime-kuma", "Uptime-Kuma"),
+    ("uptimerobot", "UptimeRobot"),
+    ("go-http-client", "Go-HTTP-Client"),
+    ("prometheus", "Prometheus"),
+    ("kube-probe", "kube-probe"),
+    ("python-requests", "python-requests"),
+    ("python-urllib", "Python-urllib"),
+    ("python-httpx", "python-httpx"),
+    ("aiohttp", "aiohttp"),
+    ("postmanruntime", "Postman"),
+    ("curl", "curl"),
+    ("wget", "Wget"),
+    ("okhttp", "OkHttp"),
+    ("headlesschrome", "HeadlessChrome"),
+    ("firefox", "Firefox"),
+    ("fxios", "Firefox"),
+    ("edg/", "Edge"),
+    ("opr/", "Opera"),
+    ("chrome", "Chrome"),
+    ("crios", "Chrome"),
+    ("safari", "Safari"),
+    ("spider", "Spider"),
+    ("crawler", "Crawler"),
+    ("bot", "Bot"),
+];
+pub(super) fn claimed(raw: &str) -> String {
+    let value = raw
+        .chars()
+        .take(768)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if value.trim().is_empty() {
+        return String::new();
+    }
+    CLIENTS
+        .iter()
+        .find(|(marker, _)| value.contains(marker))
+        .map_or("Другой клиент", |(_, label)| *label)
+        .into()
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Denial(pub &'static str);
+pub(crate) fn reject(
+    mut response: axum::response::Response,
+    reason: &'static str,
+) -> axum::response::Response {
+    response.extensions_mut().insert(Denial(reason));
+    response
+}
+fn describe_result(event: &mut Event) {
+    if event.status < 400 {
+        return;
+    }
+    let stage = if event.origin == "panel" {
+        "Панель Arivo"
+    } else if event.upstream.is_some_and(|s| s == event.status) {
+        "Приложение"
+    } else if event.origin == "traefik" && event.upstream.is_none() {
+        "Traefik"
+    } else if event.origin == "caddy" && event.upstream.is_none() {
+        "Caddy или приложение"
+    } else {
+        "Прокси"
+    };
+    event.stage = stage.into();
+    if !event.reason.is_empty() {
+        return;
+    }
+    event.reason = match event.status {
+        401 if event.origin == "panel" => "Требуется действующий сеанс или ключ доступа",
+        401 => "Запрошена аутентификация. Причина отказа не передана.",
+        403 if stage == "Приложение" => {
+            "Приложение отказало в доступе. Проверьте его журнал."
+        }
+        403 => "Доступ запрещён. Точное правило не сообщено источником.",
+        404 => "Адрес не найден. Сам по себе этот ответ не означает блокировку.",
+        405 => "Метод запроса не поддерживается",
+        413 => "Превышен допустимый размер запроса",
+        429 => "Ограничена частота или число запросов. Конкретный лимит не передан.",
+        502..=504 => {
+            "Ошибка при обработке запроса. Проверьте доступность приложения и журнал прокси."
+        }
+        _ => "Источник сообщил только код ответа",
+    }
+    .into()
+}
+
 fn mask(ip: &str) -> String {
     match ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
         Ok(IpAddr::V4(ip)) => {
@@ -128,6 +252,9 @@ fn mask(ip: &str) -> String {
 }
 impl Event {
     fn clean(&mut self, options: &Settings) {
+        if !options.user_agent {
+            self.user_agent.clear();
+        }
         if !options.identify {
             self.actor.clear();
         }
@@ -168,11 +295,19 @@ pub async fn capture<F: Future<Output = axum::response::Response>>(
             let result = f.await;
             event.duration_ms = begin.elapsed().as_millis() as u64;
             event.status = result.status().as_u16();
+            if let Some(reason) = result.extensions().get::<Denial>() {
+                event.reason = reason.0.into();
+            }
+            describe_result(&mut event);
             let (actor, ip) = ATTRIBUTION.with(|a| a.borrow().clone());
             event.actor = actor;
             if let Some(ip) = ip {
                 if event.client != ip.to_string() {
                     event.trusted_proxy = true;
+                    if event.protocol == "HTTP" {
+                        event.protocol = "HTTPS".into();
+                        event.port = Some(443);
+                    }
                 }
                 event.client = ip.to_string();
             }
@@ -209,7 +344,19 @@ pub fn panel_event(
         } else {
             "/api/v1/…".into()
         }
-    } else if matches!(path, "/" | "/healthz") {
+    } else if matches!(
+        path,
+        "/" | "/healthz"
+            | "/robots.txt"
+            | "/favicon.ico"
+            | "/login"
+            | "/wp-login.php"
+            | "/wp-admin"
+            | "/.env"
+            | "/.git/config"
+            | "/xmlrpc.php"
+            | "/sitemap.xml"
+    ) {
         path.into()
     } else if path.starts_with("/hooks/") {
         "/hooks/…".into()
@@ -286,7 +433,12 @@ impl Journal {
     }
     async fn consume(&self, broker: &Client) -> Result<()> {
         let _hold = self.write.lock().await;
-        let data = broker.run(Task::Observe { settings: None }).await?;
+        let data = broker
+            .run(Task::Observe {
+                settings: None,
+                user_agent: false,
+            })
+            .await?;
         self.missing.fetch_add(
             data["missing"].as_u64().unwrap_or_default(),
             Ordering::Relaxed,
@@ -364,7 +516,9 @@ impl Journal {
                     *self.active.read().unwrap() == prev,
                     "Настройки уже изменились. Откройте их заново"
                 );
-                if (prev.enabled && prev.proxy) != (next.enabled && next.proxy) {
+                if (prev.enabled && prev.proxy) != (next.enabled && next.proxy)
+                    || (next.enabled && next.proxy && prev.user_agent != next.user_agent)
+                {
                     ensure!(
                         broker.enabled(),
                         "Для журналов прокси нужен установленный исполнитель"
@@ -372,6 +526,7 @@ impl Journal {
                     broker
                         .run(Task::Observe {
                             settings: Some(next.enabled && next.proxy),
+                            user_agent: next.user_agent,
                         })
                         .await?;
                 }
@@ -380,6 +535,7 @@ impl Journal {
                         let _ = broker
                             .run(Task::Observe {
                                 settings: Some(prev.enabled && prev.proxy),
+                                user_agent: prev.user_agent,
                             })
                             .await;
                     }
@@ -387,7 +543,8 @@ impl Journal {
                 }
                 let reset = (prev.full_ip && !next.full_ip)
                     || (prev.identify && !next.identify)
-                    || (prev.network && !next.network);
+                    || (prev.network && !next.network)
+                    || (prev.user_agent && !next.user_agent);
                 *self.active.write().unwrap() = next.clone();
                 if reset {
                     self.buffer.lock().unwrap().clear();
@@ -411,7 +568,12 @@ impl Journal {
                 ensure!(data["confirm"] == true, "Подтвердите очистку журнала");
                 let _hold = self.write.lock().await;
                 if prev.enabled && prev.proxy {
-                    broker.run(Task::Observe { settings: None }).await?;
+                    broker
+                        .run(Task::Observe {
+                            settings: None,
+                            user_agent: false,
+                        })
+                        .await?;
                 }
                 self.buffer.lock().unwrap().clear();
                 self.missing.store(0, Ordering::Relaxed);
@@ -443,6 +605,7 @@ async fn query(db: &Store, data: Value, full: bool, settings: &Settings) -> Resu
     let before = data["before"].as_i64().unwrap_or(i64::MAX);
     let limit = data["limit"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
     let identify = settings.identify;
+    let show_agent = settings.user_agent;
     let network = settings.network;
     db.run(move|c|{
         let mut stmt=c.prepare_cached("SELECT id,body FROM requests WHERE id<? AND ts>=? AND ts<=? ORDER BY id DESC LIMIT 5000")?;
@@ -457,6 +620,8 @@ async fn query(db: &Store, data: Value, full: bool, settings: &Settings) -> Resu
             let mut item:Event=serde_json::from_str(&record.get::<_,String>(1)?)?;
             if !full{item.client=mask(&item.client);item.peer=mask(&item.peer);}
             if !identify{item.actor.clear()}
+            if !show_agent{item.user_agent.clear()}
+            describe_result(&mut item);
             if !network{item.network.clear()}
             if let Some(allowed)=data["allowed_targets"].as_array() && !allowed.iter().any(|t|{
                 let project=field(t,"project");
@@ -468,6 +633,8 @@ async fn query(db: &Store, data: Value, full: bool, settings: &Settings) -> Resu
             let project=field(&data,"instance");
             if !host.is_empty()&&!item.host.contains(&host) || !ip.is_empty()&& !item.peer.contains(ip)&&!item.client.contains(ip)
                 || !project.is_empty()&&item.instance!=project
+                || data["denied"]==true && !matches!(item.status,401|403|429)
+                || !field(&data,"agent").is_empty()&&!item.user_agent.to_lowercase().contains(&field(&data,"agent").to_lowercase())
                 || data["status"].as_u64().is_some_and(|n|n!=item.status as u64)
                 || data["port"].as_u64().is_some_and(|n|item.port.map(u64::from)!=Some(n)&&item.peer_port.map(u64::from)!=Some(n))
                 || !field(&data,"origin").is_empty()&&data["origin"]!=item.origin{continue}

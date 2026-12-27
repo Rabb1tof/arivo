@@ -1,0 +1,178 @@
+"""Temporary SQLite installation with actual invited users and machine clients."""
+import json
+from pathlib import Path
+import secrets
+import sqlite3
+import unittest
+import uuid
+
+from control_scenarios import machine, policy
+from http_scenarios import serve
+from http_smoke import Panel
+
+
+class Identities(unittest.TestCase):
+    def setUp(self):
+        fixture = serve()
+        self.owner, code, args = fixture.__enter__()
+        self.addCleanup(fixture.__exit__, None, None, None)
+        self.owner.enroll(code)
+        self.db = Path(args[-1]) / "arivo.sqlite"
+        self.password = secrets.token_urlsafe(24)
+
+    def team(self, action, status=200, **args):
+        return self.owner.send("panel/team", args | {"action": action}, status)
+
+    def reviewed(self, action, **args):
+        result = self.team(action, preview=True, **args)
+        return self.team(action, confirm=True, plan=result["plan"], **args)
+
+    def sign_in(self, name, code=None, password=None):
+        visitor = Panel(self.owner.base)
+        fields = dict(name=name, password=password or self.password)
+        if code:
+            fields["code"] = code
+        visitor.token = visitor.send("auth/join" if code else "auth/member-login", fields)["token"]
+        return visitor
+
+    def test_group_scope_never_combines_applications_and_permissions(self):
+        with sqlite3.connect(self.db) as c:
+            for project in ("store", "forum", "private"):
+                for instance in ("dev", "prod"):
+                    config = dict(project=project, instance=instance, method="docker", source="nginx:alpine",
+                                  env={"PRIVATE": "test-only"}, connections={"git": "hidden"})
+                    runtime = dict(release="a"*32, targets=["docker:"+project+"-"+instance],
+                                   running=False, changed=1, revision="")
+                    c.execute("INSERT INTO kv(k,v) VALUES(?,?)",
+                              (f"instance:{project}:{instance}", json.dumps(dict(config=config, runtime=runtime))))
+        grant = policy(targets=[dict(node="local", project="forum", instance="dev")],
+                       zones=["applications", "logs", "servers"], rights=["read", "change"], mode="ask")
+        group = self.team("group-create", name="Разработка", role="operator", policy=grant)["group"]
+        self.team("group-create", 400, name="разработка", role="viewer", policy=policy())
+        self.team("group-create", 400, name="Owners", role="owner", policy=policy())
+        initial = policy(targets=[dict(node="local", project="store")], zones=["applications"])
+        invite = self.team("invite", name="editor", role="viewer", policy=initial, groups=[group["id"]])
+        selection = dict(id=invite["member"]["id"], node="local", project="forum", instance="dev")
+        approved = self.team("check", operation="lifecycle", **selection)
+        self.assertEqual(approved["mode"], "ask")
+        self.assertEqual(approved["sources"], [dict(group="Разработка", mode="ask")])
+        denied = self.team("check", operation="lifecycle", **(selection | {"instance": "prod"}))
+        self.assertEqual(denied["mode"], "deny")
+        personal = self.team("check", operation="projects", **(selection | {"project": "store"}))
+        self.assertEqual(personal["sources"], [dict(group=None, mode="allow")])
+        self.assertEqual(self.team("check", operation="overview", **selection)["mode"], "deny")
+        self.assertEqual(self.owner.send("panel/inbox")["decisions"], 0)
+        guest = self.sign_in("editor", invite["code"])
+        guest.send("panel/team", selection | dict(action="check", operation="overview"), 403)
+        self.assertEqual(guest.send("panel/my-access")["groups"], [group])
+        projects = guest.node("projects")
+        self.assertEqual({p["id"] for p in projects}, {"store:dev", "store:prod", "forum:dev"})
+        self.assertNotIn("PRIVATE", json.dumps(projects))
+        guest.node("overview", expected=403)
+        guest.node("history", {"series": "docker:store-dev"}, 403)
+        guest.node("history", {"series": "docker:forum-dev"})
+        guest.node("history", {"series": "docker:forum-prod"}, 403)
+        for instance in ("forum:prod", "private:dev", "store:dev"):
+            guest.node("lifecycle", dict(id=instance, action="restart", request_id=str(uuid.uuid4())), 403)
+        pending = guest.node("lifecycle", dict(id="forum:dev", action="restart", request_id=str(uuid.uuid4())), 202)
+        self.assertEqual(pending["state"], "pending")
+        guest.send("panel/team", dict(action="edit", id=invite["member"]["id"], role="owner"), 403)
+        guest.send("panel/team", dict(action="group-delete", id=group["id"]), 403)
+        old = self.team("group-delete", id=group["id"], preview=True)
+        self.assertEqual(old["requests"], 1)
+        self.assertEqual(old["sessions"], 1)
+        self.assertNotIn(guest.token, json.dumps(old))
+        second = self.sign_in("editor")
+        self.team("group-delete", 400, id=group["id"], confirm=True, plan=old["plan"])
+        fresh = self.team("group-delete", id=group["id"], preview=True)
+        self.assertEqual(fresh["sessions"], 2)
+        self.assertEqual(fresh["impact"][0]["groups"], [])
+        self.team("group-delete", id=group["id"], confirm=True, plan=fresh["plan"])
+        for session in (guest, second):
+            session.node("projects", expected=401)
+        inbox = self.owner.send("panel/inbox")
+        self.assertEqual(inbox["decisions"], 0)
+        self.assertIn("cancelled", json.dumps(inbox))
+        self.owner.send("panel/decision", dict(id=pending["operation_id"], approve=True), 400)
+        guest = self.sign_in("editor")
+        self.assertEqual({p["id"] for p in guest.node("projects")}, {"store:dev", "store:prod"})
+        self.assertEqual(self.team("list")["members"][0]["policy"], invite["member"]["policy"])
+
+    def test_legacy_record_add_remove_membership_and_suspend_invitation(self):
+        person = self.team("create", name="newuser", role="viewer", policy=policy(zones=["applications"]))
+        self.assertFalse(person["code"])
+        mid = person["member"]["id"]
+        self.team("create", 400, name="owner", role="viewer", policy=policy())
+        self.team("create", 400, name="other", password=self.password, role="viewer", policy=policy())
+        self.team("create", 400, name="bad", role="groups", groups=[str(uuid.uuid4())])
+        with sqlite3.connect(self.db) as c:
+            key = "member:" + mid
+            legacy = json.loads(c.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()[0])
+            del legacy["groups"], legacy["version"]
+            legacy["policy"]["operations"] = ["node.projects"]
+            c.execute("UPDATE kv SET v=? WHERE k=?", (json.dumps(legacy), key))
+        row = self.team("list")["members"][0]
+        self.assertEqual(row["groups"], [])
+        self.assertEqual(row["policy"]["operations"], ["node.projects"])
+        self.team("reinvite", 400, id=mid, version=999)
+        old = self.team("reinvite", id=mid)
+        server = policy(zones=["servers"], rights=["read", "change"], mode="ask")
+        group = self.team("group-create", name="Servers", role="operator", policy=server)["group"]
+        self.team("edit", 400, name="newname", id=mid, groups=[group["id"]], group_versions={group["id"]: 0}, preview=True)
+        self.reviewed("edit", name="newname", id=mid, groups=[group["id"]])
+        self.owner.send("auth/join", dict(name="newname", code=old["code"], password=self.password), 400)
+        code = self.team("reinvite", id=mid)["code"]
+        guest = self.sign_in("newname", code)
+        self.team("reinvite", 400, id=mid)
+        self.assertIn("snapshot", guest.send("panel/my-access")["nodes"][0])
+        guest.node("overview")
+        pending = guest.node("save-storage", dict(minutes=5, request_id=str(uuid.uuid4())), 202)
+        self.owner.send("panel/decision", dict(id=pending["operation_id"], approve=True))
+        self.assertEqual(guest.node("storage")["minutes"], 5)
+        self.reviewed("group-edit", id=group["id"], name="Servers", role="viewer", policy=server)
+        guest.node("overview", expected=401)
+        guest = self.sign_in("newname")
+        guest.node("save-storage", dict(minutes=1, request_id=str(uuid.uuid4())), 403)
+        self.assertEqual(guest.send("panel/my-access")["policy"]["operations"], ["node.projects"])
+        self.reviewed("edit", id=mid, groups=[])
+        guest.node("overview", expected=401)
+        guest = self.sign_in("newname")
+        guest.node("overview", expected=403)
+        guest.node("projects")
+        replacement = secrets.token_urlsafe(18)
+        guest.send("panel/team", dict(action="password", password=self.password, new_password=replacement))
+        guest.node("projects", expected=401)
+        self.sign_in("newname", password=replacement)
+        self.reviewed("revoke", id=mid)
+        self.assertEqual(self.team("list")["members"], [])
+        with sqlite3.connect(self.db) as c:
+            events = str(c.execute("SELECT message FROM events WHERE kind='security'").fetchall())
+        self.assertIn("Изменение группы", events)
+        self.assertIn("Отзыв доступа", events)
+        for secret in (self.password, replacement, code):
+            self.assertNotIn(secret, events)
+
+    def test_owner_protection_and_no_machine_credential_handoff(self):
+        with sqlite3.connect(self.db) as c:
+            primary = json.loads(c.execute("SELECT v FROM kv WHERE k='owner'").fetchone()[0])["id"]
+        self.team("revoke", 400, id=primary, preview=True)
+        self.team("invite", 400, role="owner", name="another")
+        invited = self.team("invite", name="second", role="owner", confirm_owner=True)
+        second = self.sign_in("second", invited["code"])
+        another = self.team("invite", name="third", role="owner", confirm_owner=True)
+        for identifier in (primary, invited["member"]["id"], another["member"]["id"]):
+            second.send("panel/team", dict(action="revoke", id=identifier, preview=True), 400)
+        second.send("panel/team", dict(action="reinvite", id=another["member"]["id"]), 400)
+        second.send("panel/api-keys", dict(action="list"), 403)
+        key = self.owner.send("panel/api-keys", dict(action="create", name="api",
+              policy=policy(zones=["access", "panel"], rights=["read", "change", "delete"],
+                            mode="allow", full_spec=True)))["token"]
+        spec = machine(self.owner, key, "openapi.json")
+        self.assertNotIn("/panel/team", spec["paths"])
+        machine(self.owner, key, "control/panel/team", dict(action="list"), 403)
+        rpc = dict(jsonrpc="2.0", id=1, method="tools/call",
+                   params=dict(name="panel_team", arguments=dict(action="list")))
+        self.assertTrue(machine(self.owner, key, "mcp", rpc)["result"]["isError"])
+        self.reviewed("revoke", id=invited["member"]["id"])
+        second.node("overview", expected=401)
+        self.owner.node("overview")

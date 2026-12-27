@@ -26,7 +26,39 @@ const TRAEFIK: &str = "/run/arivo-traefik/access.jsonl";
 pub fn enabled(root: &Path) -> bool {
     root.join(FLAG).is_file()
 }
-pub fn caddy(conf: &mut String, all: &BTreeMap<String, Route>) {
+pub fn agents(root: &Path) -> bool {
+    fs::read_to_string(root.join(FLAG)).is_ok_and(|v| v.trim() == "client-labels")
+}
+pub fn caddy(conf: &mut String, all: &BTreeMap<String, Route>, with_agent: bool) {
+    let mut fields = String::from(
+        "  log_append arivo_local {http.request.local}\n  log_append arivo_scheme {http.request.scheme}\n  log_append arivo_backend {http.reverse_proxy.upstream.hostport}\n  log_append arivo_status {http.reverse_proxy.status_code}\n",
+    );
+    // Map to a small vocabulary before writing to the private runtime file.
+    // Unknown paths can carry tokens. Do not copy a request URI.
+    fields.push_str("  map {http.request.uri.path} {arivo_page} {\n");
+    for path in [
+        "/",
+        "/robots.txt",
+        "/favicon.ico",
+        "/login",
+        "/healthz",
+        "/wp-login.php",
+        "/wp-admin",
+        "/.env",
+        "/.git/config",
+        "/xmlrpc.php",
+        "/sitemap.xml",
+    ] {
+        fields.push_str(&format!("    {path} {path}\n"));
+    }
+    fields.push_str("    default other\n  }\n  log_append arivo_path {arivo_page}\n");
+    if with_agent {
+        fields.push_str("  map {http.request.header.User-Agent} {arivo_product} {\n");
+        for (marker, label) in super::CLIENTS {
+            fields.push_str(&format!("    ~(?i){marker} {label}\n"));
+        }
+        fields.push_str("    default other\n  }\n  log_append arivo_agent {arivo_product}\n");
+    }
     let block = format!(
         r#"  log {{
     output file {CADDY} {{
@@ -57,10 +89,10 @@ pub fn caddy(conf: &mut String, all: &BTreeMap<String, Route>) {
             ""
         };
         let marker = format!("\n{scheme}{} {{\n", route.host);
-        *conf = conf.replacen(&marker, &format!("{marker}{block}"), 1);
+        *conf = conf.replacen(&marker, &format!("{marker}{block}{fields}"), 1);
     }
 }
-pub fn traefik(config: &mut Value) {
+pub fn traefik(config: &mut Value, with_agent: bool) {
     let mut names = json!({});
     for key in [
         "StartUTC",
@@ -80,6 +112,9 @@ pub fn traefik(config: &mut Value) {
     }
     config["accessLog"] = json!({"format":"json","filePath":TRAEFIK,"addInternals":false,
         "fields":{"defaultMode":"drop","names":names,"headers":{"defaultMode":"drop"}}});
+    if with_agent {
+        config["accessLog"]["fields"]["headers"]["names"] = json!({"User-Agent":"keep"});
+    }
 }
 fn parse(input: &str, all: &BTreeMap<String, Route>) -> Option<Event> {
     let raw: Value = serde_json::from_str(input).ok()?;
@@ -135,6 +170,45 @@ fn parse(input: &str, all: &BTreeMap<String, Route>) -> Option<Event> {
             ..Event::default()
         }
     };
+    if event.origin == "caddy" {
+        let product = field(&raw, "arivo_agent");
+        if let Some((_, label)) = super::CLIENTS.iter().find(|(_, label)| *label == product) {
+            event.user_agent = (*label).to_owned();
+        } else if product == "other" {
+            event.user_agent = "Другой клиент".into();
+        }
+        if let Ok(local) = field(&raw, "arivo_local").parse::<SocketAddr>() {
+            event.address = local.ip().to_string();
+            event.port = Some(local.port());
+        }
+        let status = raw["arivo_status"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .or_else(|| field(&raw, "arivo_status").parse().ok());
+        event.upstream = status.filter(|n| (100..=599).contains(n));
+        if let Ok(target) = field(&raw, "arivo_backend").parse::<SocketAddr>() {
+            event.backend = target.to_string();
+        }
+    } else {
+        event.user_agent = super::claimed(field(&raw, "request_User-Agent"));
+    }
+    if event.port.is_none() {
+        event.port = match field(
+            &raw,
+            if event.origin == "caddy" {
+                "arivo_scheme"
+            } else {
+                "RequestScheme"
+            },
+        ) {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        };
+    }
+    if event.address.is_empty() && event.host.parse::<std::net::IpAddr>().is_ok() {
+        event.address = event.host.clone();
+    }
     if event.host.len() > 255 || event.host.contains(['?', '/', '@']) || event.ts > now() + 60 {
         return None;
     }
@@ -147,7 +221,25 @@ fn parse(input: &str, all: &BTreeMap<String, Route>) -> Option<Event> {
     if event.backend.is_empty() && route.paths.is_empty() && route.redirect_to.is_none() {
         event.backend = route.target.clone()
     }
-    event.path = "/…".into();
+    event.path = match field(&raw, "arivo_path") {
+        label @ ("/" | "/robots.txt" | "/favicon.ico" | "/login" | "/healthz" | "/wp-login.php"
+        | "/wp-admin" | "/.env" | "/.git/config" | "/xmlrpc.php" | "/sitemap.xml") => {
+            label.to_owned()
+        }
+        _ => "/…".into(),
+    };
+    if event.path == "/…" && !event.backend.is_empty() && route.target != event.backend {
+        let mut matches = route
+            .paths
+            .iter()
+            .filter(|(_, addr)| addr.as_str() == event.backend);
+        if let Some((prefix, _)) = matches.next()
+            && matches.next().is_none()
+        {
+            event.path = format!("{prefix}/…");
+        }
+    }
+    super::describe_result(&mut event);
     Some(event)
 }
 
@@ -234,7 +326,7 @@ fn read(root: &Path, mode: Engine) -> Result<Value> {
     Ok(json!({"events":events,"missing":missing}))
 }
 
-pub async fn handle(root: &Path, change: Option<bool>) -> Result<Value> {
+pub async fn handle(root: &Path, change: Option<bool>, with_agent: bool) -> Result<Value> {
     let mode = gateway::engine(root)?;
     let Some(want) = change else {
         return read(root, mode);
@@ -242,7 +334,8 @@ pub async fn handle(root: &Path, change: Option<bool>) -> Result<Value> {
     let _hold = crate::runtime::lock(root)?;
     let original = enabled(root);
     let file = root.join(FLAG);
-    if want == original {
+    let original_ua = agents(root);
+    if want == original && (!want || original_ua == with_agent) {
         return Ok(json!(true));
     }
     ensure!(
@@ -250,19 +343,19 @@ pub async fn handle(root: &Path, change: Option<bool>) -> Result<Value> {
         "Сначала включите управляемый прокси или оставьте только журнал панели"
     );
     let routes = routes::list(root)?;
-    let set = |flag: bool| -> Result<()> {
+    let set = |flag: bool, ua: bool| -> Result<()> {
         if flag {
-            write_atomic(&file, "1", 0o600)?;
+            write_atomic(&file, if ua { "client-labels" } else { "1" }, 0o600)?;
         } else if file.exists() {
             fs::remove_file(&file)?;
         }
         Ok(())
     };
-    set(want)?;
+    set(want, with_agent)?;
     if routes.values().any(|r| r.enabled && !r.external)
         && let Err(e) = gateway::apply(root, mode, &routes).await
     {
-        set(original)?;
+        set(original, original_ua)?;
         gateway::apply(root, mode, &routes)
             .await
             .context("Не удалось восстановить параметры прокси")?;
@@ -302,10 +395,10 @@ mod tests {
         assert_eq!(event.peer, "192.0.2.42");
         assert_eq!(event.upstream, Some(404));
         let mut conf = crate::routes::render(&routes).unwrap();
-        caddy(&mut conf, &routes);
+        caddy(&mut conf, &routes, false);
         assert!(conf.contains("request>headers delete") && conf.contains("request>uri delete"));
         let mut config = json!({});
-        traefik(&mut config);
+        traefik(&mut config, false);
         assert_eq!(config["accessLog"]["fields"]["defaultMode"], "drop");
         assert!(
             config["accessLog"]["fields"]["names"]
@@ -318,8 +411,8 @@ mod tests {
     #[tokio::test]
     async fn disabled_reader_needs_no_proxy_service() -> Result<()> {
         let d = tempfile::tempdir()?;
-        assert_eq!(handle(d.path(), None).await?["events"], json!([]));
-        assert_eq!(handle(d.path(), Some(false)).await?, true);
+        assert_eq!(handle(d.path(), None, false).await?["events"], json!([]));
+        assert_eq!(handle(d.path(), Some(false), false).await?, true);
         Ok(())
     }
 
@@ -335,13 +428,20 @@ mod tests {
         let mut all = routes();
         let mut rule = all.remove("app.example.org").unwrap();
         rule.host = format!(":{}", addr.port());
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream = backend.local_addr()?;
+        rule.target = upstream.to_string();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::FORBIDDEN });
+            let _ = axum::serve(backend, app).await;
+        });
         all.insert(rule.host.clone(), rule);
         let log = temp.path().join("requests.jsonl");
         let mut conf = format!(
-            "{{\n admin off\n auto_https off\n}}\n\nhttp://:{} {{\n bind 127.0.0.1\n respond 403\n}}\n",
+            "{{\n admin off\n auto_https off\n}}\n\nhttp://:{} {{\n bind 127.0.0.1\n reverse_proxy {upstream}\n}}\n",
             addr.port()
         );
-        caddy(&mut conf, &all);
+        caddy(&mut conf, &all, true);
         fs::write(
             temp.path().join("Caddyfile"),
             conf.replace(CADDY, log.to_str().unwrap()),
@@ -358,6 +458,10 @@ mod tests {
                 if let Ok(resp) = client
                     .get(format!("http://{addr}/private?secret=do-not-log"))
                     .header("Cookie", "example=do-not-log")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (compatible; Googlebot/2.1; do-not-log)",
+                    )
                     .header("X-Example", "do-not-log")
                     .send()
                     .await
@@ -378,6 +482,13 @@ mod tests {
         let event =
             parse(data.lines().next().unwrap(), &all).context("Не получено событие Caddy")?;
         assert_eq!(event.status, 403);
+        assert_eq!(event.user_agent, "Googlebot");
+        assert_eq!(event.address, "127.0.0.1");
+        assert_eq!(event.port, Some(addr.port()));
+        assert_eq!(event.upstream, Some(403));
+        assert_eq!(event.backend, upstream.to_string());
+        assert_eq!(event.stage, "Приложение");
+        server.abort();
         Ok(())
     }
 }

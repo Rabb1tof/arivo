@@ -4,6 +4,7 @@ use super::{Auth, Grant, INVALID, Owner, State, password};
 use crate::{
     now,
     permission::{Mode, Policy},
+    store::{get, put},
     trace::Trace,
     util::{digest, field, ident, random_token, secure_eq, text},
 };
@@ -11,6 +12,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+#[path = "team_change.rs"]
+mod change;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Member {
@@ -23,12 +27,64 @@ pub struct Member {
     password: Option<String>,
     #[serde(default)]
     pub version: u64,
+    // Legacy records contain only the direct assignment. Never rewrite their
+    // policy or rebuild the snapshot of operations when changing membership.
+    #[serde(default)]
+    groups: Vec<Uuid>,
+    #[serde(skip)]
+    pub inherited: Vec<Group>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Group {
+    pub id: Uuid,
+    pub name: String,
+    role: String,
+    pub policy: Policy,
+    version: u64,
 }
 
 impl Member {
     fn public(&self) -> Value {
         json!({"id":self.id,"name":self.name,"role":self.role,"policy":self.policy,
-            "pending":self.password.is_none(),"invite_until":self.invite_until})
+            "pending":self.password.is_none(),"invite_until":self.invite_until,
+            "version":self.version,"groups":self.groups})
+    }
+
+    pub fn assignment(&self, source: Option<Uuid>) -> Result<&Policy> {
+        match source {
+            Some(id) => self
+                .inherited
+                .iter()
+                .find(|g| g.id == id)
+                .map(|g| &g.policy)
+                .context("Группа больше недоступна"),
+            None => Ok(&self.policy),
+        }
+    }
+
+    pub fn assignments(&self) -> impl Iterator<Item = (Option<Uuid>, &Policy)> {
+        std::iter::once((None, &self.policy))
+            .chain(self.inherited.iter().map(|g| (Some(g.id), &g.policy)))
+    }
+
+    pub fn visible<'a>(nodes: &Value, assignments: impl Iterator<Item = &'a Policy>) -> Value {
+        // Merge already redacted node descriptions, never rights and targets.
+        let mut visible: Vec<Value> = Vec::new();
+        for p in assignments {
+            if let Value::Array(rows) = p.visible(nodes) {
+                for row in rows {
+                    if let Some(old) = visible.iter_mut().find(|v| v["id"] == row["id"]) {
+                        if row.get("snapshot").is_some() {
+                            *old = row;
+                        }
+                    } else {
+                        visible.push(row)
+                    }
+                }
+            }
+        }
+        Value::Array(visible)
     }
 }
 
@@ -47,11 +103,44 @@ impl State {
 
 impl Auth {
     pub async fn member(&self, id: Uuid) -> Result<Member> {
+        let member = self.member_for_review(id).await?;
+        ensure!(member.password.is_some(), INVALID);
+        Ok(member)
+    }
+
+    /// Includes pending invitations. Only suitable for a rights preview.
+    pub async fn member_for_review(&self, id: Uuid) -> Result<Member> {
         self.db
-            .load::<Member>(&format!("member:{id}"))
-            .await?
-            .filter(|m| m.password.is_some())
-            .context(INVALID)
+            .run(move |c| {
+                let mut member = get::<Member>(c, &format!("member:{id}"))?
+                    .filter(|m| m.id == id)
+                    .context(INVALID)?;
+                for id in &member.groups {
+                    let group = get::<Group>(c, &format!("member-group:{id}"))?
+                        .filter(|g| g.id == *id && matches!(g.role.as_str(), "operator" | "viewer"))
+                        .context("Группа не найдена. Проверьте права участника")?;
+                    member.inherited.push(group);
+                }
+                Ok(member)
+            })
+            .await
+    }
+
+    // Directory commits hold this same state lock until revocation is
+    // complete. An old browser session must never see newly promoted rights.
+    pub async fn current_member(&self, g: &Grant) -> Result<Member> {
+        let id = g.member.context(INVALID)?;
+        let member = self.member(id).await?;
+        let state = self.inner.lock().await;
+        ensure!(
+            !*g.revoked.borrow()
+                && state
+                    .sessions
+                    .get(&g.key)
+                    .is_some_and(|s| s.member == Some(id) && s.expires > now()),
+            INVALID
+        );
+        Ok(member)
     }
 
     pub(super) async fn member_login(&self, action: &str, data: &Value) -> Result<(Uuid, String)> {
@@ -76,6 +165,7 @@ impl Auth {
                 INVALID
             );
             member.password = Some(password(text(data, "password")?, None).await?);
+            member.version += 1;
             member.invite_hash.clear();
             member.invite_until = 0;
             self.db
@@ -94,134 +184,61 @@ impl Auth {
         Ok((member.id, member.name))
     }
 
-    pub async fn team(&self, g: &Grant, data: &Value, nodes: &Value) -> Result<Value> {
+    /// Called while the approval queue is locked. Returns the IDs of all
+    /// withdrawn requests, so their private bodies are also dropped from RAM.
+    pub async fn team(
+        &self,
+        g: &Grant,
+        data: &Value,
+        nodes: &Value,
+        requests: &[(Uuid, Uuid)],
+    ) -> Result<(Value, Vec<Uuid>)> {
         let _hold = self
             .gate
             .try_acquire()
             .context("Уже меняются настройки входа")?;
         ensure!(
-            !*g.revoked.borrow() && self.inner.lock().await.sessions.contains_key(&g.key),
+            !*g.revoked.borrow()
+                && g.expires > now()
+                && self.inner.lock().await.sessions.contains_key(&g.key),
             INVALID
         );
         let owner = self.db.load::<Owner>("owner").await?.context(INVALID)?;
         let action = field(data, "action");
         if let Some(id) = g.member {
-            let member = self.member(id).await?;
+            let mut member = self.member(id).await?;
             if action == "password" {
                 password(
                     text(data, "password")?,
                     Some(member.password.clone().context(INVALID)?),
                 )
                 .await?;
-                let mut next = member;
-                next.password = Some(password(text(data, "new_password")?, None).await?);
-                next.version += 1;
-                self.db.save(&format!("member:{id}"), &next).await?;
-                self.inner.lock().await.revoke_member(id);
-                self.db
-                    .audit("security", format!("Смена пароля · {}", next.name))
-                    .await?;
-                return Ok(json!({"ok":true}));
+                member.password = Some(password(text(data, "new_password")?, None).await?);
+                member.version += 1;
+                return change::Change::password(member)
+                    .commit(self, g, data, requests)
+                    .await;
             }
             ensure!(member.role == "owner", "Нужны права владельца");
         }
         let mut team = self.db.list::<Member>("member:").await?;
+        let mut groups = self.db.list::<Group>("member-group:").await?;
         if action == "list" {
             team.sort_by(|a, b| a.name.cmp(&b.name));
-            return Ok(
-                json!({"owner":owner.name,"members":team.iter().map(Member::public).collect::<Vec<_>>()}),
-            );
+            groups.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok((
+                json!({"owner":owner.name,"members":team.iter().map(Member::public).collect::<Vec<_>>(),"groups":groups}),
+                vec![],
+            ));
         }
-        let new = action == "invite";
-        let mut member = if new {
-            let name = ident(text(data, "name")?.trim())?;
-            ensure!(team.len() < 128, "Достигнут лимит пользователей");
-            ensure!(
-                !name.eq_ignore_ascii_case(&owner.name)
-                    && !team.iter().any(|m| m.name.eq_ignore_ascii_case(name)),
-                "Этот логин уже занят"
-            );
-            Member {
-                id: Uuid::new_v4(),
-                name: name.into(),
-                role: String::new(),
-                policy: Policy::default(),
-                invite_hash: String::new(),
-                invite_until: 0,
-                password: None,
-                version: 0,
-            }
-        } else {
-            let id = Uuid::parse_str(text(data, "id")?).context("Выберите участника")?;
-            ensure!(
-                id != owner.id && Some(id) != g.member,
-                "Нельзя удалить владельца или изменить собственные права"
-            );
-            team.into_iter()
-                .find(|m| m.id == id)
-                .context("Участник не найден")?
-        };
-        let key = format!("member:{}", member.id);
-        let mut code = None;
-        let label = match action {
-            "invite" | "edit" => {
-                let role = text(data, "role")?;
-                ensure!(
-                    matches!(role, "viewer" | "operator" | "owner"),
-                    "Укажите роль"
-                );
-                member.role = role.into();
-                if role == "owner" {
-                    ensure!(
-                        g.member.is_none() && data["confirm_owner"] == true,
-                        "Подтвердите полный доступ владельца"
-                    );
-                    member.policy = Policy::default();
-                } else {
-                    let mut policy: Policy = serde_json::from_value(data["policy"].clone())
-                        .context("Проверьте права пользователя")?;
-                    if role == "viewer" {
-                        policy.rights = vec!["read".into()];
-                        policy.mode = Mode::Deny;
-                        policy.rules.clear();
-                    }
-                    policy.prepare(nodes)?;
-                    member.policy = policy;
-                }
-                if new {
-                    let token = random_token(24);
-                    member.invite_hash = digest(&token);
-                    member.invite_until = now() + 86400;
-                    code = Some(token);
-                    "Приглашение пользователя"
-                } else {
-                    "Изменение прав"
-                }
-            }
-            "revoke" => "Отзыв доступа",
-            "reinvite" => {
-                ensure!(member.password.is_none(), "Приглашение уже принято");
-                let token = random_token(24);
-                member.invite_hash = digest(&token);
-                member.invite_until = now() + 86400;
-                code = Some(token);
-                "Новое приглашение"
-            }
-            _ => bail!("Неизвестное действие пользователя"),
-        };
-        member.version += 1;
-        if action == "revoke" {
-            self.db.delete(&key).await?;
-        } else {
-            self.db.save(&key, &member).await?;
+        let change = change::Directory {
+            owner: &owner,
+            team: &team,
+            groups: &groups,
+            grant: g,
+            nodes,
         }
-        self.inner.lock().await.revoke_member(member.id);
-        self.db
-            .audit(
-                "security",
-                format!("{label} · {} · {}", member.name, member.role),
-            )
-            .await?;
-        Ok(json!({"member":member.public(),"code":code}))
+        .prepare(data)?;
+        change.commit(self, g, data, requests).await
     }
 }

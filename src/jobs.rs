@@ -523,7 +523,12 @@ pub(super) async fn tick(s: &Web, minute: i64) -> Result<()> {
                     .as_array()
                     .is_some_and(|r| r.iter().any(|n| n["update_available"] == true))
             {
-                let message = format!("Обновление Arivo · {ver}");
+                let label = if crate::update::preview(ver) {
+                    "Предрелиз Arivo"
+                } else {
+                    "Обновление Arivo"
+                };
+                let message = format!("{label} · {ver}");
                 s.notify
                     .scheduled(
                         db,

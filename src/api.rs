@@ -230,7 +230,7 @@ async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let event = crate::requests::panel_event(
+    let mut event = crate::requests::panel_event(
         host,
         address,
         s.listen,
@@ -238,12 +238,21 @@ async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
         req.uri().path(),
         req.extensions().get::<TlsListener>().is_some(),
     );
+    event.user_agent = crate::requests::claimed(
+        req.headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+    );
     let log = s.node.requests.clone();
     crate::requests::capture(&log, event, secure_inner(s, req, next)).await
 }
 async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     let Ok(_permit) = s.connections.try_acquire() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+        return crate::requests::reject(
+            StatusCode::TOO_MANY_REQUESTS.into_response(),
+            "Достигнут лимит одновременных соединений панели",
+        );
     };
     let api = req.uri().path().starts_with("/api/");
     let req_version_probe = req.uri().path() == "/healthz";
@@ -285,28 +294,12 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if api
-        && (origin(&s, req.headers()).is_none()
-            || (!control::machine_path(req.uri().path())
-                && req.headers().get("x-arivo").and_then(|v| v.to_str().ok()) != Some("1")))
-    {
-        return error(StatusCode::FORBIDDEN, "Недопустимый источник запроса");
-    }
-    if let Some(path) = req.uri().path().strip_prefix("/api/v1/tab/") {
-        let expected = bearer(req.headers()).map(Auth::cookie_name);
-        if expected
-            .as_deref()
-            .is_none_or(|name| path.split_once('/').is_none_or(|(scope, _)| scope != name))
-        {
-            return unauthorized();
-        }
-    }
     let agent = req
         .headers()
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let audit_ip = if api
+    let audit_ip = if (api || s.node.requests.panel())
         && let Some(connection) = connection
         && let Some(port) = s.access.local_port
         && s.access.panel_domain(&host)
@@ -322,6 +315,22 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     };
     if let Some(ip) = audit_ip {
         crate::requests::trusted(ip);
+    }
+    if api
+        && (origin(&s, req.headers()).is_none()
+            || (!control::machine_path(req.uri().path())
+                && req.headers().get("x-arivo").and_then(|v| v.to_str().ok()) != Some("1")))
+    {
+        return error(StatusCode::FORBIDDEN, "Недопустимый источник запроса");
+    }
+    if let Some(path) = req.uri().path().strip_prefix("/api/v1/tab/") {
+        let expected = bearer(req.headers()).map(Auth::cookie_name);
+        if expected
+            .as_deref()
+            .is_none_or(|name| path.split_once('/').is_none_or(|(scope, _)| scope != name))
+        {
+            return unauthorized();
+        }
     }
     let trace = crate::trace::Trace::from_peer(audit_ip, agent);
     let mut res = trace.scope(next.run(req)).await;
@@ -385,7 +394,33 @@ async fn static_file(uri: axum::http::Uri, h: HeaderMap) -> Response {
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({"error":message}))).into_response()
+    let response = (status, Json(json!({"error":message}))).into_response();
+    if status == StatusCode::FORBIDDEN {
+        // Only fixed reasons for the request log. Do not copy returned
+        // validation errors, credentials, origins or other caller input.
+        let reason = match message {
+            "Неверный адрес запроса" => {
+                "Неверный или противоречивый заголовок Host"
+            }
+            "Вход по HTTP для этого адреса отключён" => {
+                "Вход по HTTP для этого адреса отключён"
+            }
+            "Вход по этому адресу отключён" => {
+                "Адрес не разрешён для входа в панель"
+            }
+            "Недопустимый источник запроса" => {
+                "Не пройдена проверка источника API или обязательного заголовка Arivo"
+            }
+            "Нет доступа к этой операции или цели" => {
+                "Недостаточно прав на эту операцию или объект"
+            }
+            "Нет доступа к потоку метрик" => "Недостаточно прав на метрики",
+            "Нет доступа к журналу" => "Недостаточно прав на журнал",
+            _ => "Запрос отклонён политикой панели. Точное правило не сообщено.",
+        };
+        return crate::requests::reject(response, reason);
+    }
+    response
 }
 fn json_result(result: Result<Value>) -> Response {
     match result {
@@ -454,6 +489,7 @@ async fn auth_handler(
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
             info["access_version"] = json!(6);
+            info["server_tools"] = json!(true);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});
                 if let Some(id) = g.member {
@@ -675,8 +711,8 @@ async fn call(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
-    if let Some(id) = g.member {
-        let Ok(member) = s.auth.member(id).await else {
+    if g.member.is_some() {
+        let Ok(member) = s.auth.current_member(&g).await else {
             return unauthorized();
         };
         if member.role != "owner" {
@@ -698,7 +734,7 @@ async fn call(
     } else if h.get("x-arivo-task").is_some_and(|v| v == "1")
         && matches!(
             action.as_str(),
-            "deploy" | "bind-domains" | "lifecycle" | "remove-instance"
+            "deploy" | "dependency-apply" | "bind-domains" | "lifecycle" | "remove-instance"
         )
     {
         s.node.write_operation(&action, data, true).await
@@ -750,8 +786,8 @@ async fn panel(
     ) {
         return control::manage(&s, &g, &action, data).await;
     }
-    if let Some(id) = g.member {
-        let Ok(member) = s.auth.member(id).await else {
+    if g.member.is_some() {
+        let Ok(member) = s.auth.current_member(&g).await else {
             return unauthorized();
         };
         if member.role != "owner" {
@@ -773,6 +809,9 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         | "app-update-start" | "app-update-resume" | "app-update-stop" | "probe-list"
         | "probe-options" | "probe-save" | "probe-run" | "probe-delete" | "probe-pause"
         | "diagnose" => maintenance::call(s, action, data).await,
+        "infrastructure" | "infrastructure-link" => {
+            crate::topology::call(&s.node, &s.fleet, action, &data, None).await
+        }
         "access" => Ok(s.access.describe(&s.node)),
         "access-check" => {
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;
@@ -802,12 +841,13 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
                 .broker
                 .run(crate::broker::Task::Update {
                     action: crate::update::Op::Rollback,
+                    track: crate::update::Track::Installed,
                     expected: None,
                     request_id: None,
                 })
                 .await
         }
-        "release" | "check-release" | "start-release" | "retry-release" => {
+        "release" | "release-track" | "check-release" | "start-release" | "retry-release" => {
             s.rollout.call(action, data).await
         }
         "update-checks" => {
