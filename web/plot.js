@@ -56,6 +56,7 @@ const PlotProbe = (() => {
       if (active !== svg) hide();
       active = svg;
       last = i;
+      if (!mini) config.select?.(i);
       keyboard = keyIndex != null;
       if (!tip) {
         tip = part('sampleTip');

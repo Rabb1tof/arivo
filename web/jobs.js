@@ -25,6 +25,7 @@ import { state, panel, refresh, go } from './client.js';
 import { nodeName } from './targets.js';
 
 const labels = {
+  availability: 'Доступность приложения',
   backup: 'Резервная копия',
   catalog: 'Проверить каталог шаблонов',
   updates: 'Проверить обновления',
@@ -274,7 +275,9 @@ function editJob(action, job, instance = job?.instance || '') {
           'job_action',
           'Действие',
           Object.entries(labels).filter(
-            ([id]) => id !== 'panel' && (backup ? id === 'backup' : id !== 'backup'),
+            ([id]) =>
+              !['panel', 'availability'].includes(id) &&
+              (backup ? id === 'backup' : id !== 'backup'),
           ),
           action,
         )}

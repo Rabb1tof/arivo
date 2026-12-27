@@ -16,6 +16,7 @@ import {
 import { panel, state, refresh, backgroundRefresh } from './client.js';
 import { systemPackages } from './packages.js';
 import { batches } from './batches.js';
+import { advisories } from './evidence.js';
 import { versionCenter } from './software.js';
 
 let data;
@@ -82,6 +83,7 @@ const labels = {
 export async function updates(signal) {
   if (state.accessVersion >= 4 && state.id === 'system') return systemPackages(signal);
   if (state.accessVersion >= 4 && state.id === 'apps') return batches(signal);
+  if (state.accessVersion >= 5 && state.id === 'security') return advisories(signal);
   const center = await versionCenter(signal);
   const r = (data = await panel('release', {}, signal)),
     release = r.release;
