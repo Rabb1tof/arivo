@@ -11,10 +11,19 @@ use tokio::net::UnixStream;
 
 #[derive(Default)]
 pub(super) struct Counter {
+    pub deployment: std::sync::Mutex<Option<crate::deploy::Deployment>>,
     pub started: AtomicUsize,
     pub committed: AtomicUsize,
     pub resumed: AtomicUsize,
     pub changed: AtomicBool,
+}
+
+fn shop(instance: &str) -> Result<crate::deploy::Deployment> {
+    Ok(serde_json::from_value(json!({
+        "config":{"project":"shop","instance":instance,"service":"web","method":"compose","source":"compose.yaml"},
+        "runtime":{"release":if instance=="prod"{"a".repeat(32)}else{"b".repeat(32)},
+          "targets":["docker:shop-web"],"running":true,"changed":1,"revision":""}
+    }))?)
 }
 
 async fn answer(sock: &mut UnixStream, body: Value) -> Result<()> {
@@ -61,7 +70,12 @@ pub(super) async fn serve(
                         c.resumed.fetch_add(1,O::SeqCst);
                         return answer(&mut sock,json!({"source_running":true})).await
                     }
-                    "finish"=>return answer(&mut sock,json!({"finished":true,"source_running":data["request"]["moving"]==false})).await,
+                    "finish"=>{
+                        if let Some(item) = c.deployment.lock().unwrap().as_mut(){
+                            item.runtime.running=data["request"]["moving"]==false;
+                        }
+                        return answer(&mut sock,json!({"finished":true,"source_running":data["request"]["moving"]==false})).await
+                    }
                     _=>bail!("unexpected source request")
                 }
             }
@@ -87,6 +101,7 @@ pub(super) async fn serve(
                     "commit"=>{
                         c.committed.fetch_add(1,O::SeqCst);
                         if id.ends_with(":lost"){return Ok(())}
+                        if id=="shop:new"{ *c.deployment.lock().unwrap()=Some(shop("new")?); }
                         return answer(&mut sock,json!({"committed":!id.ends_with(":bad"),"clean":true,
                             "release":"b".repeat(32),"id":id,"checks":{"isolated":true,"databases":1}})).await
                     }
@@ -129,6 +144,20 @@ async fn relay_binds_the_two_nodes_never_returns_keys_and_deduplicates_an_approv
 -> Result<()> {
     let c = Cluster::new(false, false).await?;
     let store = Placements::default();
+    // Both agents have already discovered services. The next periodic
+    // refresh is not scheduled in this fixture and must not be required.
+    *c.first.machine.migrations.deployment.lock().unwrap() = Some(shop("prod")?);
+    c.first.machine.node.refresh_services().await?;
+    assert_eq!(
+        c.fleet.call(&c.first.id, "projects", &json!({})).await?[0]["runtime"]["running"],
+        true
+    );
+    c.second
+        .machine
+        .node
+        .metrics
+        .inventory_version
+        .store(1, O::Release);
     let review = json!({"source":c.first.id,"node":c.second.id,"instance":"shop:prod","as_instance":"new","mode":"move"});
     let plan = invoke(&c, &store, "migration-review", review).await?;
     assert_eq!(plan["migration"]["source_instance"], "shop:prod");
@@ -191,6 +220,17 @@ async fn relay_binds_the_two_nodes_never_returns_keys_and_deduplicates_an_approv
     let complete = wait(&c, &store, start.clone()).await?;
     assert_eq!(complete["state"], "done", "{complete}");
     assert_eq!(complete["migration"]["source_running"], false);
+    let dest = c.fleet.call(&c.second.id, "projects", &json!({})).await?;
+    let original = c.fleet.call(&c.first.id, "projects", &json!({})).await?;
+    assert_eq!(dest[0]["id"], "shop:new");
+    assert_eq!(original[0]["id"], "shop:prod");
+    assert_eq!(
+        (
+            &dest[0]["runtime"]["running"],
+            &original[0]["runtime"]["running"]
+        ),
+        (&json!(true), &json!(false))
+    );
     assert_eq!(complete["migration"]["checks"]["databases"], 1);
     assert_eq!(c.first.machine.migrations.started.load(O::SeqCst), 1);
     assert_eq!(c.second.machine.migrations.committed.load(O::SeqCst), 1);
