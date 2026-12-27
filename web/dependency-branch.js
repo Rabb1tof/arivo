@@ -13,7 +13,7 @@ import {
   onForm,
 } from './components.js';
 import { state, call, mutate, requestId, panel } from './client.js';
-import { gitURL, grantLink } from './source-links.js';
+import { gitURL, grantLink, branchURL } from './source-links.js';
 import { nodeName } from './targets.js';
 
 const selectors = new WeakMap();
@@ -24,7 +24,8 @@ const sha = (s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s);
 const explanation = html`<details>
   <summary>Какие версии можно изменить</summary>
   <p>
-    Ветка Git по HTTPS должна указывать на установленный коммит. Доступ для чтения нужен на сервере.
+    Установленный коммит должен быть последним в выбранной ветке. Нужен доступ на чтение по HTTPS
+    или SSH-ключ репозитория на GitHub.com.
   </p>
   <p>
     Python · отдельные строки пакет==1.2.3 в requirements.txt без условий, хешей и вложенных файлов.
@@ -64,7 +65,7 @@ export function branchPicker(p, data, draw) {
   const canEdit =
     !observing &&
     data.has_git &&
-    p.repo?.startsWith('https://') &&
+    !!branchURL(p.repo) &&
     data.artifact === p.runtime.revision &&
     p.runtime.release === data.release &&
     !p.template;
@@ -76,7 +77,7 @@ export function branchPicker(p, data, draw) {
         ? button('dependency-select', 'Изменить версии', { symbol: 'branch' })
         : '',
     info: html`${ctx.active ? html`<small role="status">Выберите до восьми пакетов. Выбор сохраняется при поиске.</small>` : ''}
-    ${data.has_git && observing ? html`<small>Агент в режиме наблюдения. Для изменений Git нужен доступ к управлению сервером.</small>` : data.has_git && (!eligible || ctx.active) ? explanation : ''}`,
+    ${data.has_git && observing ? html`<small>Агент в режиме наблюдения. Для изменений Git нужен доступ к управлению сервером.</small>` : data.has_git && !branchURL(p.repo) ? html`<small>Для создания ветки на своём Git-сервере подключите репозиторий по HTTPS в настройках запуска. Обновить приложение из готового коммита можно и по SSH.</small>` : data.has_git && (!eligible || ctx.active) ? explanation : ''}`,
     row(c, index) {
       const title = html`<b class="break">${c.name} · ${c.version}</b>`;
       return ctx.active && c.editable
@@ -199,7 +200,7 @@ onForm('dependency-branch-plan', async (d, f) => {
   }
   if (!f.isConnected || ctx !== current() || state.node !== ctx.node) return;
   if (
-    review.approval?.repo !== ctx.p.repo ||
+    review.approval?.repo !== branchURL(ctx.p.repo) ||
     review.artifact !== query.artifact ||
     review.id !== query.id ||
     review.release !== query.release ||
@@ -225,8 +226,19 @@ function guidance(review) {
     gitea: 'Разрешите запись репозитория и укажите логин владельца токена.',
     forgejo: 'Разрешите запись репозитория и укажите логин владельца токена.',
   };
-  const href =
+  let href =
     provider === 'gitlab' ? repo.replace(/\.git$/, '') + '/-/settings/access_tokens' : grant.href;
+  if (provider === 'github' && new URL(repo).origin === 'https://github.com') {
+    const owner = new URL(repo).pathname.split('/')[1];
+    href =
+      'https://github.com/settings/personal-access-tokens/new?' +
+      new URLSearchParams({
+        name: 'Arivo dependencies',
+        target_name: owner,
+        expires_in: '1',
+        contents: 'write',
+      });
+  }
   return html`<small>
     <a target="_blank" rel="noopener noreferrer" href="${href}"
       >${suggestions[provider] ? 'Создать отдельный токен' : 'Открыть Git-сервер'} ↗</a

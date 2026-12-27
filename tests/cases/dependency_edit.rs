@@ -399,6 +399,47 @@ async fn unsupported_requirements_and_ambiguous_names_do_not_leak_lines() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn github_deploy_key_reads_only_and_push_uses_the_reviewed_web_origin() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let (mut item, query) = fixture(root, &package_lock(3), REQUIREMENTS).await?;
+    let ssh = "ssh://git@github.com/team/demo.git";
+    let saved = connections::manage(
+        root,
+        "save",
+        &json!({
+            "kind":"git","scope":"project","provider":"github","target":ssh,"project":"app",
+            "generate":true,"defer_host":true
+        }),
+    )
+    .await?;
+    item.config.repo = ssh.into();
+    item.config.connections.git = saved["id"].as_str().unwrap().into();
+    fs::write(
+        runtime::state_dir(root, "app:prod").join("active.json"),
+        serde_json::to_vec(&item)?,
+    )?;
+    assert!(connections::git::installation(ssh, None).is_err());
+    let preview = executor(root, false, query.clone()).await?;
+    assert_eq!(
+        preview["approval"]["repo"],
+        "https://github.com/team/demo.git"
+    );
+    assert_eq!(preview["provider"], "github");
+    let mut bad = confirm(&query, &preview);
+    bad["approval"]["repo"] = json!("https://github.com/other/demo.git");
+    assert!(executor(root, true, bad).await.is_err());
+    let saved_change = executor(root, true, confirm(&query, &preview)).await?;
+    assert_eq!(saved_change["verified"], true);
+    assert_eq!(
+        git_cmd(&root.join("origin.git"), &["rev-parse", "main"]).trim(),
+        item.runtime.revision
+    );
+    assert_eq!(runtime::active(root, "app:prod")?.config.repo, ssh);
+    Ok(())
+}
+
 #[test]
 fn creates_provider_links_only_for_the_deployment_origin() -> Result<()> {
     let approval = Approval {
@@ -419,6 +460,18 @@ fn creates_provider_links_only_for_the_deployment_origin() -> Result<()> {
         connections::git::installation("https://github.com/acme/demo.git", None)?.0,
         "github"
     );
+    assert_eq!(
+        connections::git::branch_url("ssh://git@github.com:22/team/demo.git")?,
+        "https://github.com/team/demo.git"
+    );
+    for invalid in [
+        "ssh://git@github.com.evil.example/team/demo.git",
+        "ssh://git@github.com:2222/team/demo.git",
+        "ssh://git@github.com/team/deep/demo.git",
+        "ssh://git@internal.example/team/demo.git",
+    ] {
+        assert!(connections::git::branch_url(invalid).is_err());
+    }
     for invalid in [
         "https://a:b@git.test/team/name",
         "ssh://git@git.test/name",

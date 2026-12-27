@@ -259,7 +259,7 @@ pub(crate) async fn executor(root: &Path, publish: bool, data: Value) -> Result<
         &content,
     ))?);
     let approval = Approval {
-        repo: cfg.repo.clone(),
+        repo: connections::git::branch_url(&cfg.repo)?,
         branch,
         files,
         plan,
@@ -282,7 +282,8 @@ pub(crate) async fn executor(root: &Path, publish: bool, data: Value) -> Result<
         "Изменились репозиторий, исходники или план. Проверьте изменения заново"
     );
     let access = request.write.as_ref().context("Введите токен для записи")?;
-    let writer = connections::git::writer(read.as_ref(), &cfg.repo, &access.login, &access.token)?;
+    let writer =
+        connections::git::writer(read.as_ref(), &approval.repo, &access.login, &access.token)?;
     let commit = source.commit(&request, &patches).await?;
     source.publish(&request, &approval, &writer, &commit).await
 }

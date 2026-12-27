@@ -198,15 +198,13 @@ pub(crate) fn writer(
     })
 }
 
-pub(crate) fn installation(
-    repo: &str,
-    reader: Option<&Credential>,
-) -> Result<(String, String, String)> {
+/// GitHub.com publishes a fixed SSH to HTTPS mapping. Never infer a
+/// credential destination from a self-hosted SSH hostname, path or port.
+pub(crate) fn branch_url(repo: &str) -> Result<String> {
     check_repo(repo)?;
     let url = Url::parse(repo)?;
     ensure!(
-        repo.starts_with("https://")
-            && repo == url.as_str()
+        repo == url.as_str()
             && !url.path().contains("//")
             && url
                 .path()
@@ -216,8 +214,43 @@ pub(crate) fn installation(
                     && segment
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))),
-        "Для записи нужна прямая HTTPS-ссылка на Git без специальных символов"
+        "Укажите прямую ссылку Git без специальных символов"
     );
+    if url.scheme() == "https" {
+        return Ok(repo.to_owned());
+    }
+    let path = url.path().trim_start_matches('/');
+    ensure!(
+        url.host_str() == Some("github.com")
+            && url.port().is_none_or(|p| p == 22)
+            && path
+                .split_once('/')
+                .is_some_and(|(owner, name)| !owner.is_empty()
+                    && !name.contains('/')
+                    && !name.trim_end_matches(".git").is_empty()),
+        "Для своего Git-сервера используйте проверенное HTTPS-подключение к репозиторию"
+    );
+    Ok(format!("https://github.com/{path}"))
+}
+
+pub(crate) fn installation(
+    repo: &str,
+    reader: Option<&Credential>,
+) -> Result<(String, String, String)> {
+    let destination = branch_url(repo)?;
+    if destination != repo {
+        ensure!(
+            reader
+                .is_some_and(|c| c.known_host == GITHUB_HOST && c.matches(&c.project, "git", repo)),
+            "Проверьте SSH-ключ репозитория и подлинность GitHub.com"
+        );
+        return Ok((
+            "github".into(),
+            "https://github.com/".into(),
+            crate::util::digest(GITHUB_HOST),
+        ));
+    }
+    let url = Url::parse(repo)?;
     let (provider, base) = if let Some(c) = reader {
         (c.provider.clone(), c.base.clone())
     } else {

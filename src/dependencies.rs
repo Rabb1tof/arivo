@@ -722,6 +722,8 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
         .filter(|c| c.name.to_lowercase().contains(&query))
         .collect::<Vec<_>>();
     let offset = data["offset"].as_u64().unwrap_or_default() as usize;
+    let branch_available = !item.config.repo.is_empty()
+        && crate::connections::git::branch_url(&item.config.repo).is_ok();
     let rows = matches
         .iter()
         .skip(offset)
@@ -732,7 +734,7 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
                 obj.remove("direct");
             }
             row["editable"] = json!(
-                item.config.repo.starts_with("https://")
+                branch_available
                     && item.config.template.is_empty()
                     && *artifact == item.runtime.revision
                     && p.direct != Some(false)

@@ -251,6 +251,28 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     ]);
     assert.equal(await by('dialog [data-action=dependency-update]').count(), 0);
     await act('close').click();
+    app.repo = 'ssh://git@github.com/team/notes.git';
+    review.provider = 'github';
+    review.installation = 'https://github.com/';
+    approval.repo = 'https://github.com/team/notes.git';
+    await nav('projects');
+    await act('project', id).click();
+    await act('dependency-open').click();
+    await act('dependency-select').click();
+    await selected.first().check();
+    await act('dependency-versions').click();
+    await by('[name=target0]').fill('1.2.1');
+    await submit('dependency-branch-plan');
+    await by('[data-form=dependency-publish]').waitFor();
+    const url = new URL(await by('dialog a').first().getAttribute('href'));
+    assert.equal(url.origin, 'https://github.com');
+    assert.equal(url.searchParams.get('target_name'), 'team');
+    assert.equal(url.searchParams.get('expires_in'), '1');
+    assert.equal(url.searchParams.get('contents'), 'write');
+    assert.equal(await by('dialog [name=token]').inputValue(), '');
+    assert.equal(writes.length, 1);
+    await page.keyboard.press('Escape');
+    await nav('overview');
     console.log('ok  dependency_git_diff_selection_token_owner_and_mobile');
   } finally {
     await page.unroute(routes);

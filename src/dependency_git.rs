@@ -105,6 +105,11 @@ impl<'a> Repository<'a> {
             // Exercise the real plumbing without contacting a network service
             // or requiring an installed systemd. Only this fixture is reachable.
             let mut cmd = crate::broker::program("/usr/bin/git");
+            let target = if args.first() == Some(&"push") {
+                crate::connections::git::branch_url(self.repo)?
+            } else {
+                self.repo.to_owned()
+            };
             cmd.current_dir(self.dir.path())
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_ALLOW_PROTOCOL", "file")
@@ -113,7 +118,7 @@ impl<'a> Repository<'a> {
                 .arg(format!(
                     "url.file://{}/origin.git.insteadOf={}",
                     self.root.display(),
-                    self.repo
+                    target
                 ))
                 .args(&fixed);
             crate::connections::checked_output(&mut cmd, 12, true).await?
@@ -253,7 +258,7 @@ impl<'a> Repository<'a> {
                     "--recurse-submodules=no",
                     &format!("--force-with-lease={target}:"),
                     "--",
-                    self.repo,
+                    &approval.repo,
                     &format!("{commit}:{target}"),
                 ],
                 Some(writer),
