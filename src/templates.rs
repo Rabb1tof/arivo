@@ -424,6 +424,24 @@ pub fn configure(model: &mut Value, cfg: &Config) -> Result<()> {
             model["configs"] =
                 json!({"cert":{"file":"./outline.crt"},"key":{"file":"./outline.key"}});
         }
+        "adguard-home" => {
+            // The upstream CoreDNS executable has cap_net_bind_service=ep.
+            // Linux can reject exec before it reads the high-port Corefile
+            // if that file capability is missing from the bounding set.
+            let gate = &mut model["services"]["dns"];
+            ensure!(
+                gate["image"]
+                    .as_str()
+                    .and_then(|image| image.split_once('@'))
+                    .is_some_and(|(name, digest)| name.starts_with("coredns/coredns:")
+                        && crate::versions::image_id(digest))
+                    && gate["cap_drop"] == json!(["ALL"])
+                    && gate["read_only"] == true
+                    && gate["security_opt"] == json!(["no-new-privileges:true"]),
+                "Проверьте образ и ограничения CoreDNS в сетевом шаблоне"
+            );
+            gate["cap_add"] = json!(["NET_BIND_SERVICE"]);
+        }
         _ => {}
     }
     crate::network_templates::render(model, cfg)

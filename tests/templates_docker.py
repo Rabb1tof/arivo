@@ -101,7 +101,12 @@ def run(directory, recipe, plainstats):
         else:
             assert "network_mode" not in service
         assert all(mount.split(":")[0] in model["volumes"] for mount in service.get("volumes", []))
-        assert service.get("cap_add", []) == (["NET_ADMIN"] if name in VPN else [])
+        if name == "adguard-home" and component == "dns":
+            assert service["image"].startswith("coredns/coredns:")
+            assert service["cap_drop"] == ["ALL"] and service["cap_add"] == ["NET_BIND_SERVICE"]
+            assert service["read_only"] and service["security_opt"] == ["no-new-privileges:true"]
+        else:
+            assert service.get("cap_add", []) == (["NET_ADMIN"] if name in VPN else [])
         assert service.get("devices", []) == (["/dev/net/tun:/dev/net/tun"] if name == "amneziawg" else [])
         if name in VPN | {"headscale", "adguard-home"}:
             assert "@sha256:" in service["image"]

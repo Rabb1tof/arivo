@@ -70,6 +70,17 @@ fn old_mapping_cannot_restore_previous_dns_clients_or_skip_acl() -> Result<()> {
     fs::create_dir_all(&dir)?;
     let template = templates::source("adguard-home")?;
     let mut model = compose::plan(template, &item.config, "sample")?.model;
+    for (field, invalid) in [
+        ("image", json!("different/coredns:1.15.0")),
+        ("image", json!("coredns/coredns:latest")),
+        ("cap_drop", json!([])),
+        ("read_only", json!(false)),
+        ("security_opt", json!([])),
+    ] {
+        let mut bad = model.clone();
+        bad["services"]["dns"][field] = invalid;
+        assert!(templates::configure(&mut bad, &item.config).is_err());
+    }
     assert!(field(&model["configs"]["acl"], "content").contains("drop net *"));
     model["services"]["app"]["ports"] = json!(["0.0.0.0:53:5353/udp"]);
     fs::write(dir.join("compose.json"), serde_json::to_vec(&model)?)?;
@@ -79,6 +90,11 @@ fn old_mapping_cannot_restore_previous_dns_clients_or_skip_acl() -> Result<()> {
     let saved: Value = serde_json::from_slice(&fs::read(dir.join("compose.json"))?)?;
     assert!(saved["services"]["app"].get("ports").is_none());
     assert_eq!(saved["services"]["app"]["network_mode"], "service:dns");
+    assert_eq!(
+        saved["services"]["dns"]["cap_add"],
+        json!(["NET_BIND_SERVICE"])
+    );
+    assert!(saved["services"]["app"].get("cap_add").is_none());
     assert_eq!(
         saved["services"]["dns"]["ports"],
         json!([
