@@ -42,6 +42,8 @@ pub(crate) struct Component {
     pub name: String,
     pub version: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<bool>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(crate) struct Finding {
@@ -88,6 +90,7 @@ impl Report {
             name: name.into(),
             version: version.into(),
             source: source.into(),
+            direct: None,
         });
     }
     fn issue(&mut self, id: &str, name: &str, version: &str, fix: &str, level: &str, state: &str) {
@@ -120,7 +123,18 @@ impl Report {
     }
     fn normalize(&mut self) {
         self.components.sort();
-        self.components.dedup();
+        // A direct package may also appear below another node_modules.
+        // Eligibility is metadata, not part of the component's identity.
+        self.components.dedup_by(|next, kept| {
+            let same = next.ecosystem == kept.ecosystem
+                && next.source == kept.source
+                && next.name == kept.name
+                && next.version == kept.version;
+            if same {
+                kept.direct = kept.direct.max(next.direct);
+            }
+            same
+        });
         self.files.sort();
         self.files.dedup();
         if self.components.len() >= MAX_COMPONENTS || self.findings.len() >= 1500 {
@@ -241,19 +255,41 @@ impl Report {
                 if let Some(map) = doc["packages"].as_object() {
                     for (path, pkg) in map {
                         if let Some((_, name)) = path.rsplit_once("node_modules/") {
+                            let start = self.components.len();
                             self.add(
                                 "npm",
                                 pkg["name"].as_str().unwrap_or(name),
                                 field(pkg, "version"),
                                 file,
                             );
+                            if let Some(added) = self.components.get_mut(start) {
+                                added.direct = Some(
+                                    matches!(doc["lockfileVersion"].as_u64(), Some(2 | 3))
+                                        && path == &format!("node_modules/{name}")
+                                        && added.name == name
+                                        && pkg["resolved"]
+                                            == crate::dependency_edit::archive(
+                                                name,
+                                                &added.version,
+                                            )
+                                        && ["dependencies", "devDependencies"].iter().any(
+                                            |group| {
+                                                doc["packages"][""][*group][name] == added.version
+                                            },
+                                        ),
+                                );
+                            }
                         }
                     }
                 } else {
                     let mut todo = vec![&doc];
                     while let Some(root) = todo.pop() {
                         for (name, pkg) in root["dependencies"].as_object().into_iter().flatten() {
+                            let start = self.components.len();
                             self.add("npm", name, field(pkg, "version"), file);
+                            if let Some(added) = self.components.get_mut(start) {
+                                added.direct = Some(false);
+                            }
                             todo.push(pkg);
                         }
                     }
@@ -316,12 +352,15 @@ impl Report {
             "requirements.txt" => {
                 for line in raw.lines() {
                     if let Some((k, v)) = line.split_once("==") {
-                        self.add(
-                            "pypi",
-                            k.trim(),
-                            v.split([' ', ';', '#']).next().unwrap_or(""),
-                            file,
-                        )
+                        let v = v.trim_start();
+                        let version = v.split([' ', '\t', ';', '#']).next().unwrap_or("");
+                        let start = self.components.len();
+                        self.add("pypi", k.trim(), version, file);
+                        if let Some(added) = self.components.get_mut(start)
+                            && v.split('#').next().unwrap_or("").trim() != version
+                        {
+                            added.direct = Some(false);
+                        }
                     }
                 }
             }
@@ -686,6 +725,16 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
         .take(100)
         .map(|p| {
             let mut row = json!(p);
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("direct");
+            }
+            row["editable"] = json!(
+                item.config.repo.starts_with("https://")
+                    && item.config.template.is_empty()
+                    && *artifact == item.runtime.revision
+                    && p.direct != Some(false)
+                    && crate::dependency_edit::supported(&p.source, &p.name, &p.version)
+            );
             row["findings"] = json!(
                 report
                     .findings
@@ -706,6 +755,47 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editable_rows_keep_distinct_versions_but_not_duplicate_install_paths() -> Result<()> {
+        let mut report = Report::default();
+        report.locks("package-lock.json",r#"{"lockfileVersion":3,"packages":{
+            "":{"dependencies":{"example":"1.0.0"}},
+            "node_modules/example":{"version":"1.0.0","resolved":"https://registry.npmjs.org/example/-/example-1.0.0.tgz"},
+            "node_modules/sub/node_modules/example":{"version":"1.0.0"},
+            "node_modules/other/node_modules/example":{"version":"2.0.0"}
+        }}"#)?;
+        report.locks(
+            "requirements.txt",
+            "example == 3.2.1  # note\nconditional==3.1.1 ; python_version=='3.10'",
+        )?;
+        report.normalize();
+        assert_eq!(report.components.len(), 4);
+        assert!(
+            report
+                .components
+                .iter()
+                .any(|c| c.version == "1.0.0" && c.direct == Some(true))
+        );
+        assert!(
+            report
+                .components
+                .iter()
+                .any(|c| c.version == "2.0.0" && c.direct == Some(false))
+        );
+        assert!(
+            report
+                .components
+                .iter()
+                .any(|c| c.version == "3.2.1" && c.direct.is_none())
+        );
+        assert!(
+            report
+                .components
+                .iter()
+                .any(|c| c.version == "3.1.1" && c.direct == Some(false))
+        );
+        Ok(())
+    }
     #[test]
     fn reads_declarative_locks_without_exporting_urls_or_scripts() -> Result<()> {
         let mut r = Report::default();

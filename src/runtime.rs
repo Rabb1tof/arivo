@@ -428,7 +428,7 @@ fn commit_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|v| v.is_ascii_hexdigit())
 }
 
-async fn git_job(
+pub(crate) async fn git_job(
     account: &str,
     work: &Path,
     args: &[&str],
@@ -447,19 +447,22 @@ async fn git_job(
     run_job(account, work, "/usr/bin/git", &fixed, seconds, access).await
 }
 
+pub(crate) async fn reader_workspace(prefix: &str) -> Result<tempfile::TempDir> {
+    mkdir(Path::new(APPS), 0o711)?;
+    let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(APPS)?;
+    let (uid, _) = user("arivo-reader").await?;
+    std::os::unix::fs::chown(dir.path(), Some(uid), None)?;
+    Ok(dir)
+}
+
 async fn references(
     repo: &str,
     access: Option<&crate::connections::Credential>,
     patterns: &[&str],
 ) -> Result<Vec<(String, String)>> {
     check_repo(repo)?;
-    mkdir(Path::new(APPS), 0o711)?;
-    let dir = tempfile::Builder::new()
-        .prefix("version-")
-        .tempdir_in(APPS)?;
+    let dir = reader_workspace("version-").await?;
     let account = "arivo-reader";
-    let (uid, _) = user(account).await?;
-    std::os::unix::fs::chown(dir.path(), Some(uid), None)?;
     let mut args = vec!["ls-remote", "--", repo];
     args.extend_from_slice(patterns);
     let bytes = git_job(account, dir.path(), &args, 30, access).await?;
@@ -528,13 +531,8 @@ pub async fn detect(
     id: &str,
 ) -> Result<Value> {
     let access = crate::connections::git_for(root, id, project, repo)?;
-    mkdir(Path::new(APPS), 0o711)?;
-    let d = tempfile::Builder::new()
-        .prefix("detect-")
-        .tempdir_in(APPS)?;
+    let d = reader_workspace("detect-").await?;
     let name = "arivo-reader";
-    let (uid, _) = user(name).await?;
-    std::os::unix::fs::chown(d.path(), Some(uid), None)?;
     let revision = clone_git(repo, git_branch, d.path(), name, access.as_ref()).await?;
     let path = inside(&d.path().join("repo"), directory)?;
     let mut result = discover_files(&path, &revision)?;

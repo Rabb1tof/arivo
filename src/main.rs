@@ -15,6 +15,7 @@ mod compose;
 mod connections;
 mod containers;
 mod dependencies;
+mod dependency_edit;
 mod deploy;
 mod diagnosis;
 mod disks;

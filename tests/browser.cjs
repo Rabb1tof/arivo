@@ -417,6 +417,13 @@ async function run() {
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./insights_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
+    await require('./dependency_edit_browser.cjs')({
+      page,
+      nav,
+      shot,
+      assertNoOverflow,
+      saveCoverage,
+    });
     await nav('settings');
     await by('.section-links [data-id=appearance]').click();
     await by('[data-action=palette][data-id="1"]').click();

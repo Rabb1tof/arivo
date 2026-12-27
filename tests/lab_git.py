@@ -45,8 +45,13 @@ class GitEndpoint(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        writing = path.path.endswith("/git-receive-pack") or path.query == "service=git-receive-pack"
+        if writing and not access:
+            self.send_error(403)
+            return
         if access:
-            expected = "Basic " + base64.b64encode(("reader:" + access).encode()).decode()
+            identity = ("writer:" + self.server.writer) if writing else ("reader:" + access)
+            expected = "Basic " + base64.b64encode(identity.encode()).decode()
             if self.headers.get("Authorization") != expected:
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", 'Basic realm="Private repository"')
@@ -56,6 +61,10 @@ class GitEndpoint(BaseHTTPRequestHandler):
         opts = dict(GIT_PROJECT_ROOT=self.server.base, GIT_HTTP_EXPORT_ALL="1",
                     PATH_INFO=path.path, QUERY_STRING=path.query, REQUEST_METHOD=self.command,
                     CONTENT_TYPE=self.headers.get("Content-Type", ""), CONTENT_LENGTH=str(n))
+        if writing:
+            opts.update(REMOTE_USER="writer", AUTH_TYPE="Basic")
+            if self.command == "POST":
+                self.server.writes += 1
         response = subprocess.run(["git", "http-backend"], input=self.rfile.read(n),
                                   capture_output=True, env=os.environ | opts, check=True).stdout
         hdr, body = response.split(b"\r\n\r\n", 1)
@@ -258,9 +267,39 @@ def check_actions(p, url, path):
                 mutate(p, "lifecycle", id=item["id"], action="stop")
 
 
+def dependency_branch(panel, server, item, found):
+    source = item["runtime"]["revision"]
+    path = Path(server.base) / "team" / "sample.git"
+    query = dict(id=item["id"], artifact=source, base="main", release=found["release"],
+                 changes=[dict(source="requirements.txt", name="sample", version="1.0.1", target="1.0.2")])
+    checked = panel.node("dependency-plan", query)
+    approval = checked["approval"]
+    branch = approval["branch"]
+    assert approval["repo"] == server.repo and approval["files"] == ["manual/requirements.txt"]
+    assert checked["compare"] == server.repo.removesuffix(".git") + "/compare/main..." + branch
+    assert "do-not-export" not in json.dumps(checked)
+    assert server.writes == 0 and run(path, "git", "branch", "--list", branch) == ""
+    body = dict(**query, request_id=str(uuid.uuid4()), approval=approval, confirm=True,
+                write={"login": "writer", "token": server.writer})
+    done = panel.node("dependency-branch", body)
+    assert done["verified"] and done["base_current"] and done["commit"] == run(path, "git", "rev-parse", branch)
+    assert done == panel.node("dependency-branch", body)
+    assert server.writes == 1
+    assert source == run(path, "git", "rev-parse", "main") == run(path, "git", "rev-parse", branch + "^")
+    assert run(path, "git", "diff", "--name-only", "main", branch) == "manual/requirements.txt"
+    assert run(path, "git", "show", branch + ":manual/requirements.txt") == run(
+        path, "git", "show", "main:manual/requirements.txt").replace("1.0.1", "1.0.2")
+    assert next(row for row in panel.node("projects") if row["id"] == item["id"]) == item
+    for secret in [server.writer, server.access]:
+        assert secret not in json.dumps([checked, done, panel.node("events", {"target": item["id"]})])
+    print("ok  separate HTTPS write token creates one review branch without changing live Git source")
+
+
 def private_repository(panel, server, ca):
     repo = server.repo
     server.access = uuid.uuid4().hex
+    server.writer = uuid.uuid4().hex
+    server.writes = 0
     project = "private" + uuid.uuid4().hex[:6]
     request = dict(kind="git", provider="gitea", project=project, target=repo,
                    login="reader", secret=server.access, ca=ca)
@@ -297,6 +336,7 @@ def private_repository(panel, server, ca):
         assert any(row["changes"] for row in events["items"])
         assert server.access not in json.dumps(events) and "do-not-export" not in json.dumps(events)
         print("ok  exact private commit lock file, sanitized Git update links and change history")
+        dependency_branch(panel, server, item, found)
         remove(panel, item, True)
         print("ok  private_git_one_time_access_filtered_repository_list_pinned_commit_and_saved_update")
     finally:

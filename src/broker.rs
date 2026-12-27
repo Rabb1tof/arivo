@@ -42,6 +42,10 @@ pub enum Task {
     Advisories {
         remote: bool,
     },
+    DependencyEdit {
+        publish: bool,
+        data: Value,
+    },
     Dependencies {
         id: String,
         release: String,
@@ -285,7 +289,8 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
         Task::Deploy {
             accept_progress: true,
             ..
-        } | Task::Backup { .. }
+        } | Task::DependencyEdit { .. }
+            | Task::Backup { .. }
             | Task::RecipeUpdate { .. }
             | Task::Packages { .. }
     );
@@ -472,6 +477,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Disks { action, data } => crate::disks::executor(root, &action, &data).await,
         Task::MonitorSites => crate::observation::sites(root),
         Task::Advisories { remote } => crate::advisories::host(remote).await,
+        Task::DependencyEdit { publish, data } => {
+            crate::dependency_edit::executor(root, publish, data).await
+        }
         Task::Dependencies { id, release, links } => {
             crate::dependencies::executor(root, &id, &release, links).await
         }

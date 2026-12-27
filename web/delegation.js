@@ -1,4 +1,5 @@
 import { logView } from './logs.js';
+import { reviewDependencyBranch } from './dependency-branch.js';
 import { detailChart, draw } from './charts.js';
 import {
   $,
@@ -32,6 +33,7 @@ const roles = { viewer: 'Наблюдатель', operator: 'Оператор', 
 const zones = {
   requests: 'Входящие обращения',
   dependencies: 'Зависимости приложений',
+  'git-write': 'Запись обновлений в новую ветку Git',
   diagnostics: 'Диагностика приложений',
   availability: 'Проверки доступности',
   advisories: 'Исправления и поддержка',
@@ -822,6 +824,9 @@ on('read-notice', (id) => inbox('all', { action: 'read', id }));
 on('review-op', (id) => {
   const row = lastInbox.items.find((r) => r.operation_id === id);
   if (!row?.can_decide) return;
+  if (row.operation === 'node.dependency-branch') {
+    return reviewDependencyBranch(row, title(row.node), refreshBell);
+  }
   const values = Object.entries(row.summary || {}).map(([k, v]) => [
     names[k.replace('config.', '')] || k,
     typeof v === 'string' ? v : JSON.stringify(v),

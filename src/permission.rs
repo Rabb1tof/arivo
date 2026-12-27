@@ -85,6 +85,7 @@ impl Op {
                 | "revoke"
                 | "disable-fleet"
                 | "placement-stop"
+                | "dependency-branch"
         ) || (self.name.starts_with("access") && self.right != "read")
     }
     pub fn applicable(&self, whole_node: bool) -> bool {
@@ -275,6 +276,20 @@ pub static OPS: &[Op] = &[
         "dependencies",
         "change",
         "Прикрепить отчёт к конкретному коммиту или образу",
+    ),
+    Op::new(
+        "node",
+        "dependency-plan",
+        "dependencies",
+        "read",
+        "Проверить исходный коммит и сравнить точные изменения зависимостей Git",
+    ),
+    Op::new(
+        "node",
+        "dependency-branch",
+        "git-write",
+        "change",
+        "Создать ветку обновления зависимостей с отдельным токеном владельца",
     ),
     Op::new(
         "node",
@@ -1403,6 +1418,8 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
         "dependencies"
         | "dependency-attach"
         | "dependency-requests"
+        | "dependency-plan"
+        | "dependency-branch"
         | "template-plan"
         | "template-apply"
         | "backup-create"

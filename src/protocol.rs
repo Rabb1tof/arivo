@@ -345,6 +345,14 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("confirm", "boolean", true),
         ],
         "dependency-requests" => &[("id", "string", true)],
+        "dependency-plan" | "dependency-branch" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("artifact", "string", true),
+            ("base", "string", true),
+            ("changes", "array", true),
+            ("public_npm", "boolean", false),
+        ],
         "template-plan" => &[("id", "string", true), ("values", "object", false)],
         "template-apply" => &[
             ("id", "string", true),
@@ -471,6 +479,26 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
     }
     match op.name {
+        "dependency-plan" | "dependency-branch" => {
+            fields["base"] = json!({"type":"string","description":"Ветка, указывающая на установленный коммит Git"});
+            fields["artifact"] =
+                json!({"type":"string","description":"Полный SHA из dependencies"});
+            fields["changes"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{
+            "type":"object","required":["name","source","version","target"],"additionalProperties":false,
+            "properties":{
+                "source":{"enum":["requirements.txt","package-lock.json"]},
+                "name":{"type":"string"},"version":{"type":"string","description":"Текущая точная версия"},
+                "target":{"type":"string","description":"Новая точная числовая версия"}
+            }}});
+            fields["public_npm"] = json!({"type":"boolean","description":"Разрешить отправку названий и целевых версий выбранных публичных npm-пакетов в registry.npmjs.org"});
+            if op.name == "dependency-branch" {
+                required.extend(["confirm", "approval"]);
+                fields.insert("confirm".into(),json!({"const":true,"description":"Явное согласие на отдельную ветку. Токен вводит владелец при подтверждении в панели"}));
+                fields.insert("approval".into(),json!({"type":"object","description":"Объект approval из dependency-plan без изменений",
+                    "required":["repo","branch","files","plan"],"additionalProperties":false,
+                    "properties":{"repo":{"type":"string"},"branch":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"plan":{"type":"string"}}}));
+            }
+        }
         "unit-plan" | "unit-apply" => {
             fields["action"] = json!({"enum":["enable","disable","limits"]});
             fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{
@@ -509,7 +537,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
         fields.insert("minutes".into(), json!({"type":"integer","enum":[1,5]}));
         required.push("minutes");
     }
-    json!({"type":"object","properties":fields,"required":required,"additionalProperties":true})
+    let extensible = !matches!(op.name, "dependency-plan" | "dependency-branch");
+    json!({"type":"object","properties":fields,"required":required,"additionalProperties":extensible})
 }
 
 fn contract(actor: &Actor) -> Value {
