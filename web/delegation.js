@@ -113,7 +113,7 @@ async function directory(type) {
             : html`<div class="actions">
                 ${button('grant-edit', 'Изменить', { id: i })}
                 ${api ? button('grant-rotate', 'Заменить ключ', { id: i }) : row.pending ? button('grant-rotate', row.invite_until ? 'Новый код' : 'Выдать код', { id: i }) : ''}
-                ${button('grant-revoke', 'Отозвать', { id: i, kind: 'danger' })}
+                ${button('grant-revoke', api ? 'Отозвать ключ' : 'Удалить участника', { id: i, kind: 'danger' })}
               </div>`
         }
       </article>`,
@@ -148,10 +148,21 @@ async function directory(type) {
       <div class="actions">
         ${primary('grant-new', api ? 'Создать ключ' : 'Пригласить пользователя', 'plus')}
         ${api ? '' : button('grant-draft', 'Создать без приглашения')}
+        ${api ? '' : button('group-add', 'Создать группу', { symbol: 'plus' })}
       </div>
-      ${!api ? html`<h3>Участники · ${rows.length}</h3>` : ''}
-      ${rows.length ? rows : html`<small>${api ? 'Ключей пока нет.' : 'Участников пока нет.'}</small>`}
-      ${api ? '' : groupRows(groups, list)}
+      ${
+        api
+          ? rows.length
+            ? rows
+            : html`<small>Ключей пока нет.</small>`
+          : html`<div class="team-directory">
+              <section class="col">
+                <h3>Участники · ${rows.length}</h3>
+                ${rows.length ? rows : html`<small>Чтобы дать коллеге доступ в Arivo, пригласите его или создайте запись без приглашения.</small>`}
+              </section>
+              <section class="col">${groupRows(groups, list)}</section>
+            </div>`
+      }
     </div>`,
   );
   contexts.set($('#delegation'), {

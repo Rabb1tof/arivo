@@ -104,6 +104,11 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await visitor.reload();
     await visitor.locator('[data-action=member-login]').waitFor();
     await act('grant-revoke');
+    await by('dialog').getByText('Удалить участника из Arivo?').waitFor();
+    await by('dialog')
+      .getByText(/запись в Linux останутся/)
+      .waitFor();
+    await fit();
     await act('confirm');
     await by('#delegation').waitFor();
     assert.equal(await by('[data-action=grant-revoke]').count(), 0);

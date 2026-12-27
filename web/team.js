@@ -95,10 +95,7 @@ export function effective(row, groups, open = false) {
   </details>`;
 }
 export function groupRows(groups, members) {
-  return html`<div class="spread wrap">
-      <h3>Группы · ${groups.length}</h3>
-      ${button('group-add', 'Создать группу', { symbol: 'plus' })}
-    </div>
+  return html`<h3>Группы · ${groups.length}</h3>
     <small>Сначала задайте права группы. Затем выберите группу в карточке участника.</small>
     ${groups.map((g, i) => {
       const people = members.filter((m) => m.groups.includes(g.id));
@@ -143,7 +140,7 @@ export async function reviewTeam(ctx, body, anchor, reload) {
         ? 'Участники потеряют назначения этой группы. Личные права и доступ через другие группы сохранятся.'
         : 'Проверьте, кому и к каким ресурсам будет открыт доступ.';
   confirmAction(
-    remove ? (grouped ? 'Удалить группу?' : 'Отозвать доступ?') : 'Проверить изменения',
+    remove ? (grouped ? 'Удалить группу?' : 'Удалить участника из Arivo?') : 'Проверить изменения',
     html`<div class="col" data-team-impact>
       <b class="break">${name}</b>
       <span>${warning}</span>
@@ -175,12 +172,14 @@ export async function reviewTeam(ctx, body, anchor, reload) {
         </article>`;
       })}
     </div>`,
-    remove ? (grouped ? 'Удалить группу' : 'Отозвать') : 'Сохранить',
+    remove ? (grouped ? 'Удалить группу' : 'Удалить участника') : 'Сохранить',
     async () => {
       if (active !== state.owner || session !== state.member)
         throw Error('Сеанс изменился. Откройте список заново.');
       await panel('team', { ...body, confirm: true, plan: review.plan });
-      toast(remove ? 'Доступ отозван' : 'Изменения сохранены');
+      toast(
+        remove ? (grouped ? 'Группа удалена' : 'Участник удалён из Arivo') : 'Изменения сохранены',
+      );
       await reload('team');
     },
     remove ? 'danger' : 'primary',

@@ -583,6 +583,7 @@ async fn dispatch(
                         | "deployment-tasks"
                         | "templates"
                         | "package-list"
+                        | "package-requirements"
                         | "backup-status"
                         | "probe-list"
                         | "diagnose"
@@ -685,7 +686,9 @@ async fn execute(
         "package-requirements" => {
             for tool in value["tools"].as_array_mut().into_iter().flatten() {
                 if let Some(choices) = tool["providers"].as_array_mut() {
-                    choices.retain(|name| p.packages.iter().any(|allowed| name == allowed));
+                    choices.retain(|name| {
+                        readers().any(|grant| grant.packages.iter().any(|allowed| name == allowed))
+                    });
                 }
             }
         }

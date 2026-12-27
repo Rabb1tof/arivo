@@ -20,6 +20,9 @@ class LinuxFixture:
                     return
                 packet = json.loads(self.rfile.read(struct.unpack(">I", size)[0]))
                 result = {"error": "no host services"}
+                if packet.get("op") == "deploy_tools":
+                    result = {"data": {"tools": [{"kind":"compose", "providers":[
+                        "docker-compose-plugin","docker-compose-v2","docker-compose"]}]}}
                 if packet.get("op") == "linux_accounts":
                     action, data = packet["action"], packet["data"]
                     delete = data.get("action") == "group-delete"
@@ -100,6 +103,24 @@ class LinuxFixture:
             self.assertIn("/nodes/{node}/linux-account-delete", schema)
             self.assertNotIn("/nodes/{node}/linux-account-apply", schema)
             self.assertIn("confirm_name", json.dumps(schema["/nodes/{node}/linux-account-delete"]))
+
+            # The installer and the wizard must show exactly the packages
+            # readable via complete grants on this server, in either order.
+            import secrets
+            from http_smoke import Panel
+            def packages(host, name):
+                return policy(targets=[dict(node=host)],zones=["components"],packages=[name])
+            groups=[self.panel.send("panel/team",dict(action="group-create", name=package,
+                role="viewer",policy=packages(target,package)))["group"]["id"]
+                for target,package in [(node,"docker-compose-v2"),("local","docker-compose")]]
+            invite=self.panel.send("panel/team",dict(action="invite",name="tools-reviewer",
+                role="viewer",groups=groups,policy=packages(node,"docker-compose-plugin")))
+            guest=Panel(self.panel.base)
+            guest.token=guest.send("auth/join",dict(name="tools-reviewer",code=invite["code"],
+                password=secrets.token_urlsafe(20)))["token"]
+            tools=guest.send("nodes/"+node+"/package-requirements",dict(method="compose"))
+            self.assertEqual(tools["tools"][0]["providers"],["docker-compose-plugin","docker-compose-v2"])
+            guest.send("nodes/"+node+"/package-install-plan",dict(component="docker-compose"),403)
 
     def test_group_and_personal_rights_use_distinct_remote_and_local_targets(self):
         from agent_scenarios import agent, join

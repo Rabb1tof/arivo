@@ -150,6 +150,28 @@
   border-radius: 10px;
   font-size: 0.875rem;
 }
+.team-directory {
+  display: grid;
+  gap: 24px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.team-directory > section {
+  min-width: 0;
+  align-content: start;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 880px) {
+  #modal:has(.team-directory) {
+    width: min(64rem, 94vw);
+  }
+  .team-directory {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  }
+  .team-directory > section + section {
+    border-left: 1px solid var(--line);
+    padding-left: 24px;
+  }
+}
 .team-sources > b {
   display: block;
   margin: 12px 0 6px;
