@@ -36,6 +36,97 @@ pub fn host(image: &str) -> &str {
     }
 }
 
+// Never return the daemon's raw message. It can contain a signed blob
+// URL or the response body from a private registry.
+#[derive(Debug)]
+struct Temporary;
+impl std::fmt::Display for Temporary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Временная ошибка связи с реестром. Проверьте сеть и повторите загрузку позже")
+    }
+}
+impl std::error::Error for Temporary {}
+
+pub(super) fn failure(raw: &[u8]) -> anyhow::Error {
+    let s = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|v| s.contains(v));
+    let reason = if has(&["toomanyrequests", "too many requests", "rate limit", "429 "]) {
+        "Реестр ограничил частоту скачиваний. Подождите или подключите учётную запись"
+    } else if has(&["certificate", "x509"]) {
+        "Docker не доверяет сертификату реестра. Проверьте CA на сервере"
+    } else if has(&[
+        "unauthorized",
+        "forbidden",
+        "denied",
+        "authentication required",
+        "insufficient_scope",
+        "401 ",
+        "403 ",
+    ]) {
+        "Реестр отклонил запрос. Проверьте имя образа и права на скачивание"
+    } else if has(&["manifest unknown", "no such manifest", "not found", "404 "]) {
+        "Манифест не найден. Проверьте имя и тег образа"
+    } else if has(&["no matching manifest", "no match for platform"]) {
+        "Образ не поддерживает платформу сервера"
+    } else if has(&[
+        "digest mismatch",
+        "verification failed",
+        "checksum mismatch",
+    ]) {
+        "Не удалось проверить содержимое образа"
+    } else if has(&["no such host"]) {
+        "Проверьте домен реестра и DNS на сервере"
+    } else if has(&[
+        "i/o timeout",
+        "connection reset",
+        "connection refused",
+        "tls handshake timeout",
+        "timeout awaiting response",
+        "temporary failure",
+        "context deadline exceeded",
+        "unexpected eof",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "502 bad",
+        "503 service",
+        "504 gateway",
+    ]) || s.trim_end().ends_with(": eof")
+    {
+        return Temporary.into();
+    } else if has(&["lookup "]) {
+        "Проверьте домен реестра и DNS на сервере"
+    } else {
+        "Не удалось получить образ. Проверьте имя, тег и право скачивания в реестре"
+    };
+    anyhow::anyhow!(reason)
+}
+
+// Only the pull is safe to repeat. Keep the same arguments, credentials,
+// pinned reference and total time budget. Do not retry a build or deployment.
+async fn pull_command(cmd: &mut Command, seconds: u64) -> Result<()> {
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep, timeout_at};
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    timeout_at(deadline, async {
+        let mut attempt = super::checked_output(cmd, seconds, false).await;
+        for delay in [1, 3] {
+            if !matches!(&attempt,Err(e) if e.is::<Temporary>()) {
+                break;
+            }
+            ensure!(
+                Instant::now() + Duration::from_secs(delay) < deadline,
+                "Истекло время загрузки образа. Проверьте соединение с реестром"
+            );
+            sleep(Duration::from_secs(delay)).await;
+            attempt = super::checked_output(cmd, seconds, false).await;
+        }
+        attempt.map(|_| ())
+    })
+    .await
+    .context("Истекло время загрузки образа. Проверьте соединение с реестром")?
+}
+
 #[derive(Default)]
 pub struct Auth(Option<tempfile::TempDir>);
 
@@ -86,6 +177,12 @@ impl Auth {
         )?
         .trim()
         .to_owned())
+    }
+    pub async fn pull(&self, image: &str, seconds: u64) -> Result<()> {
+        let mut cmd = program("/usr/bin/docker");
+        self.apply(&mut cmd)
+            .args(["image", "pull", "--quiet", "--", image]);
+        pull_command(&mut cmd, seconds).await
     }
     pub fn enabled(&self) -> bool {
         self.0.is_some()
@@ -298,6 +395,90 @@ pub(super) async fn releases(root: &Path, data: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn temporary_registry_errors_repeat_only_the_same_pull_without_leaking_output()
+    -> Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let mut cli = program("/bin/sh");
+        cli.current_dir(dir.path()).args([
+            "-c",
+            r#"
+          printf '%s\n' "$1" >> calls
+          if test ! -f fetched; then
+              echo 'Get "https://private.invalid/image?secret=hidden": i/o timeout' >&2
+              touch fetched
+              exit 1
+          fi
+          echo ok
+        "#,
+            "pull",
+            "example/app@sha256:fixture",
+        ]);
+        pull_command(&mut cli, 10).await?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("calls"))?,
+            "example/app@sha256:fixture\nexample/app@sha256:fixture\n"
+        );
+        let cases = [
+            "429 Too Many Requests",
+            "unauthorized",
+            "x509: expired certificate",
+            "manifest unknown",
+            "pull access denied",
+            "no matching manifest",
+            "digest mismatch",
+            "no such host",
+            "unknown failure",
+        ];
+        for permanent in cases {
+            let mut denied = program("/bin/sh");
+            denied.current_dir(dir.path()).args([
+                "-c",
+                r#"echo x >> permanent; echo "$1 private.invalid?secret=hidden" >&2; exit 1"#,
+                "pull",
+                permanent,
+            ]);
+            let error = pull_command(&mut denied, 5).await.unwrap_err();
+            assert!(!error.is::<Temporary>());
+            assert!(!format!("{error:#}").contains("hidden"));
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("permanent"))?
+                .lines()
+                .count(),
+            cases.len()
+        );
+        for cause in [
+            "TLS handshake timeout",
+            "503 Service Unavailable",
+            "read: connection reset by peer",
+            "unexpected EOF",
+        ] {
+            assert!(failure(cause.as_bytes()).is::<Temporary>());
+        }
+        let transient = failure(b"Get https://private.invalid/image?secret=hidden: i/o timeout");
+        assert!(transient.to_string().contains("Временная ошибка"));
+        assert!(!format!("{transient:#}").contains("hidden"));
+        assert!(!failure(b"unauthorized: context deadline exceeded").is::<Temporary>());
+        let mut unavailable = program("/bin/sh");
+        unavailable.current_dir(dir.path()).args([
+            "-c",
+            "echo retry >> bounded; echo 'i/o timeout' >&2; exit 1",
+        ]);
+        let error = pull_command(&mut unavailable, 1).await.unwrap_err();
+        assert!(error.to_string().contains("Истекло время"));
+        assert_eq!(fs::read_to_string(dir.path().join("bounded"))?, "retry\n");
+        let exhausted = pull_command(&mut unavailable, 10).await.unwrap_err();
+        assert!(exhausted.is::<Temporary>());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("bounded"))?
+                .lines()
+                .count(),
+            4
+        );
+        Ok(())
+    }
     #[test]
     fn stable_tags_are_independent_from_major_versions_and_digest_changes() {
         let set = alternatives(
