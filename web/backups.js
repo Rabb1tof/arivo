@@ -112,6 +112,7 @@ export async function backups(signal) {
   const ids = [...new Set([...compose.map((p) => p.id), ...info.items.map((r) => r.id)])];
   const id = ids.includes(state.id) ? state.id : ids[0];
   const current = compose.find((p) => p.id === id);
+  const isolated = ['outline', 'headscale', 'adguard-home'].includes(current?.template);
   const rows = info.items.filter((r) => r.id === id).sort(order);
   const checked = Math.max(0, ...rows.map((r) => r.checked));
   const controls =
@@ -121,7 +122,7 @@ export async function backups(signal) {
         </div>`
       : '';
   const row = (r) =>
-    html`<div class="spread wrap">
+    html`<div class="spread wrap" data-ephemeral="${isolated ? 'yes' : 'no'}">
       <div class="col">
         <b>${stamp(r.created)} · ${bytes(r.bytes)}</b>
         <small
@@ -402,8 +403,11 @@ onForm('backup-create', async (d, f, id) => {
   toast(d.verify ? 'Копия создана и проверена' : 'Копия создана');
 });
 
-on('backup-restore', async (snapshot) => {
+on('backup-restore', async (snapshot, action) => {
+  const node = state.node;
+  const isolated = action.closest('[data-ephemeral]')?.dataset.ephemeral === 'yes';
   const info = await call('backup-status');
+  if (state.node !== node || !action.isConnected) return;
   const r = info.items.find((row) => row.snapshot === snapshot);
   if (!r) throw Error('Копия уже удалена. Обновите список.');
   dialog(
@@ -421,10 +425,18 @@ on('backup-restore', async (snapshot) => {
           Запустим отдельный тестовый инстанс без открытых портов и доступа в интернет. Проверим
           содержимое, запуск и доступность. Работающий инстанс не изменится.
         </p>
-        ${toggle('keep', 'Оставить тестовый инстанс для ручной проверки', false)}
-        <small
-          >Пока он работает, ему нужны память и место на диске. Удалить его можно здесь же.</small
-        >
+        ${
+          isolated
+            ? html`<small
+                >Для сетевого шаблона временный инстанс будет удалён сразу после проверки. Копия в
+                хранилище сохранится.</small
+              >`
+            : html`${toggle('keep', 'Оставить тестовый инстанс для ручной проверки', false)}
+                <small
+                  >Пока он работает, ему нужны память и место на диске. Удалить его можно здесь
+                  же.</small
+                >`
+        }
         <input type="hidden" name="instance" value="${r.id}" />
         <span role="status"></span>`,
       'Восстановить для проверки',
