@@ -412,6 +412,7 @@ async function run() {
     await by('[data-action=check-release]').waitFor();
     await shot('updates');
     console.log('ok  browser_all_sections_and_storage_policy');
+    await require('./maintenance_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await nav('settings');
     await by('.section-links [data-id=appearance]').click();
     await by('[data-action=palette][data-id="1"]').click();

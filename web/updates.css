@@ -211,3 +211,62 @@ input.rel-pick {
     font-size: 0.82rem;
   }
 }
+/* Software snapshots, scheduler and the request journal use the same
+   responsive list. Only the diagnostic detail dialog shows full digests. */
+.component-entry,
+.component-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 0.9fr);
+  gap: 12px;
+  width: 100%;
+  padding: 13px 10px;
+  text-align: left;
+  align-items: center;
+  color: var(--text);
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.component-head {
+  color: var(--soft);
+  font-size: 0.875rem;
+}
+.component-entry:hover {
+  background: var(--hover);
+}
+.component-entry small,
+#component-results small,
+.component-grid small {
+  display: block;
+  color: var(--muted);
+  margin-top: 5px;
+}
+.component-entry code {
+  white-space: normal;
+}
+.component-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.component-grid {
+  min-width: 0;
+}
+[data-form='scheduled-job'] fieldset {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  min-width: 0;
+}
+@media (max-width: 680px) {
+  .component-entry {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .component-head {
+    display: none;
+  }
+}
