@@ -11,6 +11,7 @@ mod catalog;
 mod cert;
 mod chart;
 mod cleanup;
+mod client_access;
 mod compose;
 mod connections;
 mod containers;

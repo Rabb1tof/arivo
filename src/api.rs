@@ -751,6 +751,9 @@ async fn call(
     } else {
         s.node.call(&action, data).await
     };
+    if action == "client-issue" && (*g.revoked.borrow() || g.expires <= crate::now()) {
+        return unauthorized();
+    }
     if action == "history"
         && let Ok(v) = &response
     {

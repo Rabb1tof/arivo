@@ -75,6 +75,7 @@ python3 -u tests/lab_stream.py
 python3 -u tests/lab_deploy.py
 if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     python3 -u tests/lab_catalog.py
+    python3 -u tests/lab_clients.py
     python3 -u tests/lab_maintenance.py
     python3 -u tests/lab_systemd.py
 fi

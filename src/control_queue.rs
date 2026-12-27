@@ -239,6 +239,11 @@ pub(super) async fn submit(
     mut data: Value,
     mode: Mode,
 ) -> Result<Value> {
+    if op.zone == "clients" {
+        // Validate even custom approval rules on reads before an untrusted
+        // request can be summarized or kept in the volatile approval queue.
+        crate::client_access::Request::parse(op.name, &data)?;
+    }
     let id = Uuid::parse_str(text(&data, "request_id")?)
         .context("Для изменения передайте уникальный UUID в request_id")?;
     let hash = digest(serde_json::to_vec(&(
@@ -275,6 +280,12 @@ pub(super) async fn submit(
         (String::new(), String::new())
     };
     let mut details = summary(&data);
+    if op.zone == "clients" && op.right != "read" {
+        let checked = node_call(s, node, "client-plan", data.clone()).await?;
+        crate::client_access::confirm(op.name, &data, &checked)?;
+        details = json!({"Сервис":checked["provider"],"Действие":checked["title"],
+            "Получатель":checked["recipient"],"Последствия":checked["impact"]});
+    }
     if matches!(op.name, "package-install" | "package-upgrade") {
         details["Начало окна"] = json!(data["start"].as_i64());
         details["Пакеты"] = json!(
@@ -503,6 +514,7 @@ async fn run(
     // Finish and persist even if the caller drops the HTTP connection.
     let web = s.clone();
     tokio::spawn(Trace::current().scope(async move {
+        let issuing = request.operation.name == "client-issue";
         let result = async {
             let actor = request.actor.refresh(&web).await?;
             let current =
@@ -588,7 +600,19 @@ async fn run(
             )
             .await?;
         let mut view = record.public(&web);
-        if human.is_none() {
+        if issuing {
+            // Only the approving human's live session receives the one-time
+            // credential. It is not part of the persisted result or status.
+            let g = human
+                .as_ref()
+                .context("Требуется подтверждение владельца")?;
+            ensure!(
+                !*g.revoked.borrow() && g.expires > now(),
+                "Сеанс завершён. Проверьте список клиентов"
+            );
+            let mut value = result?;
+            view["one_time"] = value["one_time"].take();
+        } else if human.is_none() {
             view["result"] = result?;
         } else {
             result?;

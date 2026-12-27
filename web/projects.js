@@ -1,3 +1,4 @@
+import { clientButton } from './client-access.js';
 import { bindingLabel } from './container-ports.js';
 import { dependencies } from './evidence.js';
 import {
@@ -368,6 +369,7 @@ export async function project(signal) {
           ${card(
             'Доступ к приложению',
             html`<div class="col">
+              ${!deploying(p.id) ? clientButton(p) : ''}
               ${publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !unavailable(state.nodes.find((n) => n.id === state.node)))}
               ${
                 state.accessVersion >= 5

@@ -1,3 +1,4 @@
+import { clientButton, showClientSecret } from './client-access.js';
 import { logView } from './logs.js';
 import { detailChart, draw } from './charts.js';
 import {
@@ -30,6 +31,7 @@ import { nodeName } from './targets.js';
 
 const roles = { viewer: 'Наблюдатель', operator: 'Оператор', owner: 'Владелец' };
 const zones = {
+  clients: 'Клиенты VPN и прокси',
   requests: 'Входящие обращения',
   dependencies: 'Зависимости приложений',
   diagnostics: 'Диагностика приложений',
@@ -617,6 +619,7 @@ export async function memberPage(signal) {
                     ['Версия', row.version || '—'],
                   ])}
                   <div class="actions">
+                    ${clientButton(row)}
                     ${row.runtime.targets.length && can('history', row.id) ? button('member-metrics', 'Метрики', { id: row.id }) : ''}
                     ${row.runtime.targets.length && can('service-log-export', row.id) ? button('member-logs', 'Логи', { id: row.id }) : ''}
                     ${
@@ -933,6 +936,10 @@ on('review-op', (id) => {
   );
 });
 function impact(row) {
+  if (row.operation === 'node.client-issue')
+    return 'Ключ увидите только вы, один раз. В запросивший клиент вернётся только статус.';
+  if (row.operation === 'node.client-revoke')
+    return 'Проверьте получателя. Изменение может прервать доступ к серверу.';
   if (row.operation === 'node.cleanup-run')
     return 'Удаление необратимо. Изменение состава или правил отменит этот план.';
   if (row.operation === 'node.disk-mount')
@@ -955,7 +962,13 @@ async function decide(id, approve) {
   const buttons = $('#modal').querySelectorAll('[data-action^=decide-]');
   buttons.forEach((b) => (b.disabled = true));
   try {
-    await panel('decision', { id, approve });
+    const result = await panel('decision', { id, approve });
+    if (result?.one_time) {
+      if (buttons[0]?.isConnected && $('#modal').open)
+        showClientSecret(result.one_time, result.node);
+      refreshBell();
+      return;
+    }
     await inbox('pending');
   } finally {
     buttons.forEach((b) => (b.disabled = false));

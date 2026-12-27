@@ -349,6 +349,16 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("confirm", "boolean", true),
         ],
         "dependency-requests" => &[("id", "string", true)],
+        "client-list" => &[("id", "string", true)],
+        "client-plan" | "client-user" | "client-issue" | "client-revoke" => &[
+            ("id", "string", true),
+            ("action", "string", true),
+            ("target", "string", op.name == "client-revoke"),
+            ("name", "string", op.name == "client-user"),
+            ("prepared", "integer", op.right != "read"),
+            ("plan", "string", op.right != "read"),
+            ("confirm", "boolean", op.right != "read"),
+        ],
         "template-plan" => &[("id", "string", true), ("values", "object", false)],
         "template-apply" => &[
             ("id", "string", true),
@@ -516,6 +526,32 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 "bucket":{"type":"string"},"region":{"type":"string"},"login":{"type":"string"},
                 "access_key":{"type":"string","writeOnly":true},"secret_key":{"type":"string","writeOnly":true}}});
         }
+        "client-list" | "client-plan" | "client-user" | "client-issue" | "client-revoke" => {
+            fields["id"] = json!({"type":"string","description":"Установленный инстанс шаблона Outline или Headscale в формате проект:инстанс"});
+            if op.name != "client-list" {
+                let actions: &[&str] = match op.name {
+                    "client-user" => &["add-user"],
+                    "client-issue" => &["issue-key", "invite"],
+                    "client-revoke" => &["revoke-key", "expire-invite", "disconnect"],
+                    _ => &[
+                        "add-user",
+                        "issue-key",
+                        "invite",
+                        "revoke-key",
+                        "expire-invite",
+                        "disconnect",
+                    ],
+                };
+                fields["action"] = json!({"enum":actions,"description":"issue-key и revoke-key для Outline. В Headscale expire-invite отзывает приглашение, disconnect требует повторного входа узла"});
+                fields["name"] = json!({"type":"string","maxLength":32,"description":"Только для issue-key и add-user. Публичное имя без секретов"});
+                fields["target"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Для остальных действий передайте target выбранной записи из client-list. Никогда не передавайте сам ключ"});
+                if op.right != "read" {
+                    fields["confirm"] = json!({"const":true});
+                    fields["plan"] = json!({"type":"string","description":"План из client-plan. Изменения подтверждает владелец, только он получает новый секрет"});
+                    fields["prepared"] = json!({"type":"integer","description":"Время из client-plan. Срок действия плана 15 минут"});
+                }
+            }
+        }
         "template-apply" => {
             fields["approval"] = json!({"type":"object","required":["plan","expires","confirm"],"properties":{
                 "plan":{"type":"string","description":"План из template-plan"},"expires":{"type":"integer"},"confirm":{"const":true},
@@ -535,7 +571,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         fields.insert("minutes".into(), json!({"type":"integer","enum":[1,5]}));
         required.push("minutes");
     }
-    json!({"type":"object","properties":fields,"required":required,"additionalProperties":true})
+    json!({"type":"object","properties":fields,"required":required,"additionalProperties":op.zone!="clients"})
 }
 
 fn contract(actor: &Actor) -> Value {

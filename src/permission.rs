@@ -52,6 +52,9 @@ impl Op {
             "ports-apply"
                 | "catalog-apply"
                 | "template-apply"
+                | "client-user"
+                | "client-issue"
+                | "client-revoke"
                 | "backup-save"
                 | "package-refresh"
                 | "package-install"
@@ -100,6 +103,11 @@ impl Op {
                     | "dependency-attach"
                     | "dependency-requests"
                     | "template-plan"
+                    | "client-list"
+                    | "client-plan"
+                    | "client-user"
+                    | "client-issue"
+                    | "client-revoke"
                     | "template-apply"
                     | "backup-status"
                     | "backup-create"
@@ -123,6 +131,41 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "node",
+        "client-list",
+        "clients",
+        "read",
+        "Клиенты сервиса и приглашения без секретов",
+    ),
+    Op::new(
+        "node",
+        "client-plan",
+        "clients",
+        "read",
+        "Проверить действие с клиентом установленного сервиса",
+    ),
+    Op::new(
+        "node",
+        "client-user",
+        "clients",
+        "change",
+        "Создать пользователя Headscale",
+    ),
+    Op::new(
+        "node",
+        "client-issue",
+        "clients",
+        "change",
+        "Запросить выдачу ключа или приглашения владельцу",
+    ),
+    Op::new(
+        "node",
+        "client-revoke",
+        "clients",
+        "delete",
+        "Отозвать ключ, приглашение или отключить узел",
+    ),
     Op::new(
         "node",
         "disk-overview",
@@ -1308,6 +1351,15 @@ impl Policy {
         {
             return Mode::Deny;
         }
+        if op.zone == "clients"
+            && op.right != "read"
+            && !["client-list", "client-plan"].into_iter().all(|name| {
+                lookup("node", name)
+                    .is_some_and(|read| self.mode_for(read, node, resource) == Mode::Allow)
+            })
+        {
+            return Mode::Deny;
+        }
         let applicable = |r: &&Rule| {
             r.operation == op.id()
                 && r.node == node
@@ -1417,6 +1469,11 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
         "dependencies"
         | "dependency-attach"
         | "dependency-requests"
+        | "client-list"
+        | "client-plan"
+        | "client-user"
+        | "client-issue"
+        | "client-revoke"
         | "template-plan"
         | "template-apply"
         | "backup-create"

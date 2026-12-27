@@ -35,6 +35,11 @@ pub enum Task {
         action: String,
         data: Value,
     },
+    ClientAccess {
+        action: String,
+        release: String,
+        data: Value,
+    },
     Diagnosis {
         id: String,
     },
@@ -472,6 +477,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             user_agent,
         } => crate::requests::proxy::handle(root, settings, user_agent).await,
         Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
+        Task::ClientAccess {
+            action,
+            release,
+            data,
+        } => crate::client_access::executor(root, &action, &release, &data).await,
         Task::Diagnosis { id } => crate::diagnosis::executor(root, &id).await,
         Task::Systemd { action, data } => {
             crate::systemd::executor(Some(root), &action, &data).await

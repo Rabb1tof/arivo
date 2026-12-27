@@ -158,6 +158,8 @@ impl Node {
                 | "installed-recipe"
                 | "dependencies"
                 | "advisories"
+                | "client-list"
+                | "client-plan"
                 | "template-plan"
                 | "deployment-tasks"
                 | "git-rule"
@@ -340,6 +342,12 @@ impl Node {
                     pending.fingerprint == hash,
                     "Номер операции занят другим запросом"
                 );
+                // The first response can contain a newly issued credential.
+                // A concurrent retry must not subscribe to that private reply.
+                ensure!(
+                    action != "client-issue",
+                    "Выдача уже выполняется. Дождитесь результата и обновите список клиентов"
+                );
                 Some(pending.reply.subscribe())
             } else {
                 active.insert(
@@ -450,6 +458,9 @@ impl Node {
         };
         let result = self.dispatch(&action, data).await;
         let record = match &result {
+            Ok(_) if action == "client-issue" => {
+                json!({"ok":{"ok":true,"applied":true,"repeat":true}})
+            }
             Ok(v) => json!({"ok":v}),
             Err(e) => {
                 // Deploy and lifecycle errors already have an instance-specific entry.
@@ -469,6 +480,9 @@ impl Node {
                         "package-refresh" => "Обновление списков репозиториев",
                         "package-install" => "Установка компонента",
                         "package-upgrade" => "Обновление системных пакетов",
+                        "client-issue" | "client-user" | "client-revoke" => {
+                            "Управление клиентами сервиса"
+                        }
                         "unit-plan" | "unit-apply" => "Настройки службы systemd",
                         "disk-mount" | "disk-mount-plan" => "Подключение диска",
                         "disk-scan" | "disk-devices" => "Проверка дисков",
@@ -685,6 +699,9 @@ impl Node {
             }
             "templates" | "catalog-status" | "catalog-check" | "catalog-apply"
             | "installed-recipe" => crate::recipes::call(self, action, &data).await,
+            "client-list" | "client-plan" | "client-user" | "client-issue" | "client-revoke" => {
+                crate::client_access::call(self, action, data).await
+            }
             "template-plan" | "template-apply" | "source-files" | "port-status"
             | "project-version" | "bind-domains" | "projects" | "preview" | "deploy" | "detect"
             | "lifecycle" | "remove-instance" | "git-rule" | "save-rule" => {

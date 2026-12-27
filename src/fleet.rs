@@ -426,7 +426,7 @@ impl Fleet {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
-        if op.starts_with("package-") {
+        if op.starts_with("package-") || op.starts_with("client-") {
             return control;
         }
         if op == "system-update" {

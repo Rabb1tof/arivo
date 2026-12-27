@@ -247,7 +247,7 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
     }
-    if op.name.starts_with("package-") {
+    if op.name.starts_with("package-") || op.zone == "clients" {
         return server["control"] == true;
     }
     if op.name == "system-update" {
@@ -417,7 +417,14 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     }
     if matches!(
         op.name,
-        "installed-recipe" | "template-plan" | "template-apply"
+        "installed-recipe"
+            | "template-plan"
+            | "template-apply"
+            | "client-list"
+            | "client-plan"
+            | "client-user"
+            | "client-issue"
+            | "client-revoke"
     ) && !p.templates.is_empty()
     {
         let apps = node_call(s, node, "projects", json!({})).await?;
@@ -511,6 +518,9 @@ async fn execute(
     human: Option<&Grant>,
 ) -> Result<Value> {
     let p = &a.policy;
+    if op.name == "client-issue" {
+        ensure!(human.is_some(), Denied);
+    }
     if op.name == "nodes" {
         return Ok(p.visible(&s.fleet.nodes(&s.node).await?));
     }

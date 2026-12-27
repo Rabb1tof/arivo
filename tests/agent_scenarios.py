@@ -12,6 +12,7 @@ import time
 import unittest
 
 from http_scenarios import BINARY, operation, raw, serve
+from client_scenarios import ServiceClients
 
 
 @contextmanager
@@ -32,7 +33,7 @@ def join(home, invitation, *flags, accepted=True):
     assert invitation not in result.stderr + result.stdout
 
 
-class AgentTests(unittest.TestCase):
+class AgentTests(ServiceClients, unittest.TestCase):
     def setUp(self):
         fixture = serve()
         self.panel, code, _ = fixture.__enter__()
@@ -183,6 +184,7 @@ class AgentTests(unittest.TestCase):
                 denial = self.panel.send(prefix + action, operation(id="api:prod", **args), 400)
                 self.assertEqual(denial["error"], "Агент в режиме наблюдения")
             self.panel.send(prefix + "system-update", operation(action="apply"), 400)
+            self.panel.send(prefix + "client-list", {"id": "office:prod"}, 400)
             self.assertEqual(self.panel.send(prefix + "storage")["minutes"], 1)
             with raw(self.panel, "/api/v1/" + prefix + "stream") as stream:
                 self.assertEqual(stream.status, 200)
