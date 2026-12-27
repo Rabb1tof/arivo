@@ -320,6 +320,7 @@ function navigation() {
   );
   const nodeLink = html`<button
     class="miniNode"
+    title="${host}"
     data-action="go"
     data-id="${isRestricted() ? 'overview' : 'nodes'}"
   >

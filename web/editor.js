@@ -357,10 +357,12 @@ on('detect', async (_, el) => {
   let r;
   const title = el.innerHTML;
   el.disabled = true;
-  el.textContent = 'Читаем репозиторий…';
+  el.textContent = 'Проверяем компоненты…';
   try {
     const [target] = selected(f);
-    verifyDraft(f, true);
+    await verifyDraft(f, true);
+    if (!f.isConnected || sourceKey(f) !== at || selected(f)[0] !== target) return;
+    el.textContent = 'Читаем репозиторий…';
     r = await mutate(
       'detect',
       {
@@ -799,10 +801,16 @@ onChange('launch-method', (_, el) => {
   sync(el.form);
 });
 async function preview(f) {
-  verifyDraft(f);
   const config = model(f);
   const payload = payloadFor(f, config);
   const [target] = selected(f);
+  await verifyDraft(f);
+  if (
+    !f.isConnected ||
+    target !== selected(f)[0] ||
+    JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f)))
+  )
+    throw Error('Настройки изменились. Проверьте запуск заново.');
   const result = await mutate('preview', payload, target);
   if (f.recipe && result.hash !== f.recipe.hash)
     throw Error('Шаблон изменился. Откройте каталог заново.');
@@ -934,7 +942,11 @@ onForm('deploy', async (data, f) => {
       }
       return;
     }
-    verifyDraft(f);
+    note.textContent = 'Проверяем компоненты выбранных серверов…';
+    await verifyDraft(f);
+    if (!current()) return;
+    if (JSON.stringify(draft) !== JSON.stringify(model(f)))
+      throw Error('Настройки изменились. Проверьте запуск заново.');
     if (draft.method === 'systemd' && !draft.repo && targets.length === 1) {
       note.textContent = 'Проверяем файл на ' + serverTitle(targets[0]) + '…';
       await mutate('preview', payloadFor(f, draft), targets[0]);

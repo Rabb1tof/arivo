@@ -333,6 +333,23 @@ impl Fleet {
                 "Обновите агент до 0.12.0 для карты сервисов и временного доступа по SSH"
             );
         }
+        if matches!(op, "package-install-plan" | "package-install")
+            && matches!(
+                data["component"].as_str(),
+                Some(
+                    "smartmontools"
+                        | "openssh-client"
+                        | "openssh-clients"
+                        | "docker-buildx"
+                        | "docker-compose"
+                )
+            )
+        {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 1)),
+                "Для этого компонента обновите агент до 0.11.1"
+            );
+        }
         if matches!(
             op,
             "package-requirements" | "dependency-plan" | "dependency-apply"
