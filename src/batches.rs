@@ -60,7 +60,10 @@ impl Plan {
             .position(|s| s.state != "done" && s.state != "unchanged")
     }
     fn pending(&self) -> bool {
-        matches!(self.state.as_str(), "waiting" | "running" | "stopping")
+        matches!(
+            self.state.as_str(),
+            "waiting" | "running" | "stopping" | "paused"
+        )
     }
     fn reserve(&mut self, boot: Uuid, at: i64) -> Option<usize> {
         if self.state == "running" || self.state == "stopping" {
@@ -434,6 +437,15 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     );
     let id = text(data, "id")?;
     let prepared = if action == "app-update-start" {
+        // Avoid needless remote version checks while a previous queue owns
+        // the slot. The check under the lock below still resolves races.
+        ensure!(
+            !db.load::<Plan>(KEY)
+                .await?
+                .as_ref()
+                .is_some_and(Plan::pending),
+            "Сначала завершите или отмените текущее обновление"
+        );
         let plan = review(s, data).await?;
         ensure!(
             plan.id == id,
@@ -455,9 +467,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     let current = db.load::<Plan>(KEY).await?;
     let plan = if let Some(new) = prepared {
         ensure!(
-            !current
-                .as_ref()
-                .is_some_and(|p| p.pending() || p.state == "paused"),
+            !current.as_ref().is_some_and(Plan::pending),
             "Сначала завершите или отмените текущее обновление"
         );
         new
@@ -521,6 +531,18 @@ mod tests {
                     at: 0,
                 })
                 .collect(),
+        }
+    }
+    #[test]
+    fn stopped_or_paused_queue_holds_its_progress_until_explicit_cancellation() {
+        let mut current = queue();
+        for state in ["waiting", "running", "stopping", "paused"] {
+            current.state = state.into();
+            assert!(current.pending(), "{state}");
+        }
+        for state in ["done", "cancelled"] {
+            current.state = state.into();
+            assert!(!current.pending(), "{state}");
         }
     }
     #[test]
