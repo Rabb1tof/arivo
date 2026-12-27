@@ -35,6 +35,22 @@ class Identities(unittest.TestCase):
         visitor.token = visitor.send("auth/join" if code else "auth/member-login", fields)["token"]
         return visitor
 
+    def test_viewer_keeps_read_exclusions_on_group_downgrade_and_personal_invite(self):
+        deny=dict(node="local",operation="node.overview",resource="",mode="deny")
+        original=policy(zones=["servers"],rights=["read","change"],mode="allow",
+            rules=[deny,dict(node="local",operation="node.save-storage",mode="allow")])
+        group=self.team("group-create",name="Limited",role="operator",policy=original)["group"]
+        self.reviewed("group-edit",id=group["id"],name=group["name"],role="viewer",policy=original)
+        saved=self.team("list")["groups"][0]["policy"]
+        self.assertEqual(saved["rules"],[deny])
+        self.assertEqual(saved["rights"],["read"])
+        invite=self.team("invite",name="limited",role="viewer",policy=original,groups=[group["id"]])
+        self.assertEqual(invite["member"]["policy"]["rules"],[deny])
+        guest=self.sign_in("limited",invite["code"])
+        guest.node("overview",expected=403)
+        guest.node("save-storage",dict(minutes=1,request_id=str(uuid.uuid4())),403)
+        self.assertNotIn("snapshot",guest.send("panel/my-access")["nodes"][0])
+
     def test_group_scope_never_combines_applications_and_permissions(self):
         with sqlite3.connect(self.db) as c:
             for project in ("store", "forum", "private"):
