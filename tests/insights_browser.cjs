@@ -191,6 +191,10 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await by('#timeline-list').waitFor();
     await nav('projects');
     await act('project', id).click();
+    await act('release-history', id).click();
+    await by('#timeline-list').waitFor();
+    assert.equal(await by('[data-form=timeline-filter] [name=target]').inputValue(), id);
+    await act('project', id).click();
     await act('dependency-open').click();
     await by('#dependency-list')
       .getByText(/нет отчёта/)
