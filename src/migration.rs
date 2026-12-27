@@ -97,7 +97,40 @@ async fn receipt(node: &Node, mut plan: Value) -> Result<()> {
         .await
 }
 
+fn destination_id(source: &str, alias: &str) -> Result<String> {
+    let (project, instance) = source.split_once(':').context("Укажите проект и инстанс")?;
+    let destination = if alias.is_empty() { instance } else { alias };
+    ensure!(
+        [project, instance, destination]
+            .iter()
+            .all(|v| crate::deploy::slug(v)),
+        "Проверьте имя инстанса"
+    );
+    Ok(format!("{project}:{destination}"))
+}
+
 impl Placements {
+    /// For an existing transfer the plan, never the caller, owns both resource IDs.
+    pub(crate) async fn migration_instances(
+        &self,
+        node: &Node,
+        action: &str,
+        data: &Value,
+    ) -> Result<(String, String)> {
+        if action == "migration-review" {
+            let from = text(data, "instance")?;
+            return Ok((
+                from.into(),
+                destination_id(from, field(data, "as_instance"))?,
+            ));
+        }
+        let plan = self.status(node, text(data, "id")?).await?;
+        match_servers(&plan, data)?;
+        Ok((
+            text(&plan["migration"], "source_instance")?.into(),
+            text(&plan, "instance")?.into(),
+        ))
+    }
     pub(super) async fn status(&self, node: &Node, id: &str) -> Result<Value> {
         if let Ok(plan) = self.get(id) {
             return Ok(serde_json::to_value(plan)?);
@@ -148,21 +181,7 @@ impl Placements {
             q.mode != Mode::Deploy && q.source != q.node,
             "Выберите другой сервер для переноса или копии"
         );
-        let (project, instance) = q
-            .instance
-            .split_once(':')
-            .context("Укажите проект и инстанс")?;
-        let destination = if q.as_instance.is_empty() {
-            instance
-        } else {
-            &q.as_instance
-        };
-        ensure!(
-            [project, instance, destination]
-                .iter()
-                .all(|v| crate::deploy::slug(v)),
-            "Проверьте имя инстанса"
-        );
+        let destination = destination_id(&q.instance, &q.as_instance)?;
         let nodes = fleet.nodes(node).await?;
         let from = server_name(&nodes, &q.source)?;
         let name = server_name(&nodes, &q.node)?;
@@ -183,7 +202,7 @@ impl Placements {
         let id = Uuid::new_v4().to_string();
         let request = Request {
             id: q.instance.clone(),
-            target: format!("{project}:{destination}"),
+            target: destination,
             bind: q.bind,
             moving: q.mode == Mode::Move,
         };
