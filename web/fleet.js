@@ -31,6 +31,7 @@ import {
 import { state, panel, refresh, go } from './client.js';
 
 import { totals, nodeName } from './targets.js';
+import { profiles, hasWorkflows } from './profiles.js';
 
 function infrastructure(list) {
   const t = totals(list);
@@ -90,6 +91,7 @@ function nodeCard(n) {
       ${button('switch-node', active ? 'Открыть обзор' : 'Выбрать сервер', { id: n.id, symbol: 'overview', kind: active ? 'primary' : '', disabled: !n.online })}
       ${n.control ? button('node-components', 'Компоненты', { id: n.id }) : ''}
       ${state.serverTools && n.control ? button('ssh-open', 'Пользователи и SSH', { id: n.id, disabled: !n.online }) : ''}
+      ${hasWorkflows() && n.control && n.online ? button('profile-open', 'Применить профиль', { id: n.id }) : ''}
       ${!n.local ? button('revoke', 'Отключить', { kind: 'danger', id: n.id }) : ''}
     </div>
   </section>`;
@@ -97,6 +99,7 @@ function nodeCard(n) {
 export async function nodes(signal) {
   const list = await panel('nodes', {}, signal);
   state.nodes = list;
+  if (hasWorkflows() && state.id === 'profiles') return profiles(list, signal);
   let timer;
   async function poll() {
     if (signal.aborted) return;
@@ -124,7 +127,7 @@ export async function nodes(signal) {
     dispose() {
       clearTimeout(timer);
     },
-    view: html`${heading(html`<span id="fleet-count">В сети · ${list.filter((n) => n.online).length} из ${list.length}</span>`, html`<div class="actions">${iconButton('retry', 'Обновить', 'rotate')}${state.serverTools ? button('go', 'Карта', { id: 'infrastructure', symbol: 'projects' }) : ''}${primary('invite', 'Добавить сервер', 'plus')}</div>`, 'Агент сам подключается к панели. Если связь прервалась, проекты продолжают работать, а устаревшие команды не отправляются повторно.')}
+    view: html`${heading(html`<span id="fleet-count">В сети · ${list.filter((n) => n.online).length} из ${list.length}</span>`, html`<div class="actions">${iconButton('retry', 'Обновить', 'rotate')}${state.serverTools ? button('go', 'Карта', { id: 'infrastructure', symbol: 'projects' }) : ''}${hasWorkflows() ? button('profile-open', 'Профили') : ''}${primary('invite', 'Добавить сервер', 'plus')}</div>`, 'Агент сам подключается к панели. Если связь прервалась, проекты продолжают работать, а устаревшие команды не отправляются повторно.')}
       <div class="col" id="fleet-content">${infrastructure(list)}</div>
       <div class="actions">
         ${button('stop-fleet', 'Закрыть порт агентов', { symbol: 'lock' })}
@@ -190,6 +193,7 @@ ${result.code}</textarea>
       </label>
       ${button('copy-invite', 'Скопировать приглашение', { symbol: 'list' })}
       <span>Отпечаток панели</span><code class="break">${result.fingerprint}</code>
+      ${hasWorkflows() && request.control ? html`<small>После подключения нажмите «Применить профиль» в карточке нового сервера. Сначала покажем отличия.</small>` : ''}
       <div class="actions end">${primary('retry', 'Проверить подключение')}</div>
     </div>`,
   );

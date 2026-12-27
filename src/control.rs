@@ -1,5 +1,6 @@
 //! All delegated calls use the same registry, grants and node dispatch as the
 //! UI. A key is never converted into an installation owner's browser session.
+use super::maintenance::automation;
 use super::{
     Grant, HeaderMap, IntoResponse, Json, NodeOperation, Operation, OperationInput, Path, Response,
     Router, State, StatusCode, Web, error, get, json_result, panel_call, post, unauthorized,
@@ -22,6 +23,7 @@ use uuid::Uuid;
 mod protocol;
 #[path = "control_queue.rs"]
 mod queue;
+pub(super) use queue::{ask_rule, cancel_trigger};
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
@@ -72,6 +74,15 @@ impl From<Key> for Actor {
     }
 }
 impl Actor {
+    fn workflow_origin(&self) -> automation::Origin {
+        automation::Origin::delegated(
+            self.id,
+            self.generation,
+            self.kind == "key",
+            self.name.clone(),
+            self.source,
+        )
+    }
     async fn lookup(s: &Web, h: &HeaderMap) -> Option<Self> {
         let token = h
             .get("authorization")?
@@ -85,6 +96,10 @@ impl Actor {
         Some(key.into())
     }
     async fn refresh(&self, s: &Web) -> Result<Self> {
+        if self.kind == "trigger" {
+            automation::check_proposal(s, self.id, self.generation).await?;
+            return Ok(self.clone());
+        }
         let current: Self = if self.kind == "key" {
             Key::active(&s.node.db, self.id).await?.into()
         } else {
@@ -361,6 +376,9 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             list.iter().all(|r| p.permits(field(r, "id"), "")),
             "Нужен доступ ко всем серверам"
         );
+    }
+    if op.scope == "panel" && automation::handles(op.name) {
+        automation::authorize(s, p, &a.workflow_origin(), op.name, data).await?;
     }
     if matches!(op.name, "history" | "log-export" | "service-log-export") {
         let target = field(
@@ -659,6 +677,9 @@ async fn execute(
                 .collect::<Vec<_>>()
         );
     }
+    if op.scope == "panel" && automation::handles(op.name) {
+        return automation::call(s, a.workflow_origin(), op.name, data).await;
+    }
     if matches!(op.name, "infrastructure" | "infrastructure-link") {
         return crate::topology::call_with_groups(
             &s.node,
@@ -865,7 +886,20 @@ pub(super) async fn manage(s: &Web, g: &Grant, action: &str, data: Value) -> Res
             let nodes = s.fleet.nodes(&s.node).await?;
             return Ok(match member {
                 Some(m) if m.role != "owner" => {
-                    json!({"role":m.role,"nodes":Member::visible(&nodes,m.assignments().map(|(_,p)|p)),"policy":m.policy,"groups":m.inherited})
+                    // A client cannot infer fleet-wide authority from the
+                    // already filtered list of visible nodes. Do not send the
+                    // identities or number of any hidden servers.
+                    let workflows = m.assignments()
+                        .filter(|(_, p)| {
+                            p.targets.iter().any(|t| t.project.is_empty()) &&
+                            p.operations.iter().any(|op| op.strip_prefix("panel.").is_some_and(automation::handles))
+                        })
+                        .map(|(source,p)| {
+                            let all=nodes.as_array().is_some_and(|rows|rows.iter().all(|n|p.permits(field(n,"id"),"")));
+                            json!({"source":source,"all":all})
+                        })
+                        .collect::<Vec<_>>();
+                    json!({"role":m.role,"nodes":Member::visible(&nodes,m.assignments().map(|(_,p)|p)),"policy":m.policy,"groups":m.inherited,"workflows":workflows})
                 }
                 _ => json!({"role":"owner","primary":primary,"nodes":nodes}),
             });

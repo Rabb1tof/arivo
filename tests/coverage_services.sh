@@ -4,7 +4,9 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
 [[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
-cli=$(sudo mktemp -d /run/arivo-ci.XXXXXXXX)
+# Thousands of raw profiles can fill /run and prevent systemd from
+# reloading units. Use disk outside the installation and PrivateTmp.
+cli=$(sudo mktemp -d /var/lib/arivo-ci.XXXXXXXX)
 sudo chown "$(id -u):$(id -g)" "$cli"
 chmod 1733 "$cli"
 trap 'sudo rm -rf -- "$cli"' EXIT

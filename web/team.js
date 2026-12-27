@@ -52,6 +52,9 @@ export const zones = {
   integrations: 'Интеграции',
   backup: 'Резервные копии',
   automation: 'Задания',
+  profiles: 'Профили подготовки серверов',
+  triggers: 'Правила по событиям',
+  maintenance: 'Планы обслуживания',
   backups: 'Резервные копии',
   'backup-storage': 'Хранилище копий',
 };

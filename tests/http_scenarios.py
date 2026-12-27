@@ -17,7 +17,7 @@ BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 else 'target/debug/arivo').re
 
 
 @contextmanager
-def serve():
+def serve(*extra):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -25,7 +25,7 @@ def serve():
         cmd = [BINARY, "--home", home]
         panel = Panel(f"http://127.0.0.1:{port}")
         code = subprocess.check_output(cmd + ["setup-code"], text=True).strip()
-        app = subprocess.Popen(cmd + ["serve", "--listen", f"127.0.0.1:{port}"],
+        app = subprocess.Popen(cmd + ["serve", "--listen", f"127.0.0.1:{port}", *extra],
                                stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):

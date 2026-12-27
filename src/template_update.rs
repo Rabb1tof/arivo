@@ -545,6 +545,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
             match crate::backups::require_verified(root, &item, req.approval.is_some()).await {
                 Ok(id) => id,
                 Err(e) => {
+                    changes.report["backup_only_block"] = json!(changes.reasons.is_empty());
                     changes.report["needs_backup"] = json!(true);
                     changes.reasons.push(format!(
                         "Потребуется проверенная копия текущего инстанса за последние сутки. {e}"
@@ -562,6 +563,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         .unwrap_or_else(|| crate::now() + 900);
     changes.report["plan"] = json!(stamp(&item, &req, &pins, &backup, expires)?);
     changes.report["basis"] = json!(stamp(&item, &req, &pins, &backup, 0)?);
+    changes.report["care_basis"] = json!(stamp(&item, &req, &pins, "", 0)?);
     changes.report["release"] = json!(item.runtime.release);
     changes.report["expires"] = json!(expires);
     let Some(approval) = req.approval else {

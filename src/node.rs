@@ -220,6 +220,7 @@ impl Node {
                 .run(crate::broker::Task::ApplicationUpdate {
                     id: text(&data, "id")?.into(),
                     refresh: data["refresh"] == true,
+                    planned_copy: data["planned_copy"] == true,
                 })
                 .await;
         }
@@ -329,6 +330,58 @@ impl Node {
         } else {
             json!({"state":"done","result":result["ok"]})
         })
+    }
+
+    // Internal hub-only lookup. A missing row is not evidence that a
+    // mutation never ran. Never disclose a deployment or backup document.
+    pub(crate) async fn care_receipt(&self, query: &Value) -> Result<Value> {
+        use rusqlite::OptionalExtension;
+        let action = text(query, "action")?;
+        let data = &query["payload"];
+        let key = text(data, "request_id")?.to_owned();
+        ensure!(
+            matches!(
+                action,
+                "backup-create" | "backup-verify" | "package-upgrade" | "template-apply" | "deploy"
+            ) && uuid::Uuid::try_parse(&key).is_ok(),
+            "Неверный запрос результата обслуживания"
+        );
+        let hash = crate::util::digest(serde_json::to_vec(&(action, data))?);
+        let raw: Option<String> = self
+            .db
+            .run(move |db| {
+                let query = "SELECT result FROM operations
+                WHERE id=? AND fingerprint=? AND result IS NOT NULL";
+                Ok(db
+                    .query_row(query, rusqlite::params![key, hash], |row| row.get(0))
+                    .optional()?)
+            })
+            .await?;
+        let Some(raw) = raw else {
+            return Ok(json!({"state":"unknown"}));
+        };
+        let record: Value = serde_json::from_str(&raw)?;
+        if record.get("error").is_some() {
+            return Ok(
+                json!({"state":if record["before_send"]==true{"not_started"}else{"unknown"}}),
+            );
+        }
+        let v = &record["ok"];
+        let result = match action {
+            "backup-create" => {
+                json!({"id":v["id"],"release":v["release"],"snapshot":v["snapshot"]})
+            }
+            "backup-verify" => {
+                json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"]}})
+            }
+            "package-upgrade" => {
+                json!({"scheduled":v["scheduled"],"applied":v["applied"],"unchanged":v["unchanged"],
+                "system":{"boot":v["system"]["boot"],"reboot_required":v["system"]["reboot_required"]}})
+            }
+            "template-apply" => json!({"release":v["release"]}),
+            _ => json!({"runtime":{"release":v["runtime"]["release"]}}),
+        };
+        Ok(json!({"state":"done","result":result}))
     }
 
     pub(crate) async fn write_operation(
@@ -467,7 +520,21 @@ impl Node {
             }
             _ => None,
         };
-        let result = self.dispatch(&action, data).await;
+        // Only these operations perform their entire system mutation via
+        // an awaited broker call. No error text or timeout implies non-start.
+        let (result, before_send) = if matches!(
+            action.as_str(),
+            "backup-create" | "backup-verify" | "package-upgrade" | "deploy" | "template-apply"
+        ) {
+            crate::broker::SENT
+                .scope(std::cell::Cell::new(false), async {
+                    let result = self.dispatch(&action, data).await;
+                    (result, !crate::broker::SENT.with(std::cell::Cell::get))
+                })
+                .await
+        } else {
+            (self.dispatch(&action, data).await, false)
+        };
         let record = match &result {
             Ok(v) => json!({"ok":v}),
             Err(e) => {
@@ -519,7 +586,11 @@ impl Node {
                     );
                     let _ = self.db.audit("error", message).await;
                 }
-                json!({"error":e.to_string()})
+                if before_send {
+                    json!({"error":e.to_string(),"before_send":true})
+                } else {
+                    json!({"error":e.to_string()})
+                }
             }
         };
         self.db.finish_operation(key, fingerprint, record).await?;

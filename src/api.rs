@@ -794,6 +794,9 @@ async fn panel(
             return control::member_call(&s, member, "panel", "local", &action, data).await;
         }
     }
+    if maintenance::automation::handles(&action) {
+        return json_result(maintenance::automation::owner(&s, &g, &action, data).await);
+    }
     json_result(panel_call(&s, Some(&g), &action, data).await)
 }
 async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -> Result<Value> {

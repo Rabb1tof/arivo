@@ -51,6 +51,100 @@ def packages(panel):
     # The runner is never asked to reboot. The refusal is checked on the actual binary.
     mutate(panel,"server-reboot",expected=400,boot="wrong",confirmation="test",confirm=False)
     print("ok  trusted component dependency review, API restriction, install, exact version, repeat and no reboot")
+    check_profile(panel,choice["name"])
+
+
+def check_profile(panel,installed):
+    """Compare the package installed above. This cannot request another install."""
+    existing=panel.node("storage")["minutes"]
+    changed=1 if existing==5 else 5
+    current=panel.node("cleanup-policy")["policy"]
+    profile=panel.send("panel/profile-save",{"settings":dict(
+        name="Verify setup "+uuid.uuid4().hex[:6], packages=[installed], minutes=changed,retention=35)})
+    target={"node":"local","id":profile["id"]}
+
+    def review():
+        result=panel.send("panel/profile-review",target)
+        rows={item["key"]:item for item in result["rows"]}
+        request=target|dict(plan=result["plan"],created=result["created"])
+        return rows,request
+
+    try:
+        rows,before=review()
+        assert rows["package:"+installed]["state"]=="matched"
+        panel.send("panel/profile-exceptions",before|dict(exceptions=["retention"]))
+        panel.send("panel/profile-apply",before|dict(only=["metrics"],confirm=True),400)
+        rows,verified=review()
+        assert rows["retention"]["state"]=="excluded" and rows["metrics"]["state"]=="change"
+        panel.send("panel/profile-apply",verified|dict(only=["metrics"],confirm=True))
+        assert panel.node("storage")["minutes"]==changed
+        assert panel.node("cleanup-policy")["policy"]==current
+        assert not any(row["state"]=="change" for row in review()[0].values())
+        print("ok  live profile assignment, local exceptions, stale comparison and idempotent recheck")
+    finally:
+        mutate(panel,"save-storage",minutes=existing)
+        panel.send("panel/profile-delete",dict(id=profile["id"],revision=profile["revision"],confirm=True))
+
+
+def care_app(panel,app,ref):
+    build(ref,"v3")
+    draft=panel.send("panel/care-plan",dict(servers=[dict(node="local",apps=[app["id"]])],min_free_mib=1))
+    assert not draft["blocked"] and draft["risk"]
+    assert projects(panel)[app["id"]]["runtime"]["release"]==app["runtime"]["release"]
+    payload=dict(id=draft["id"],confirm=True,**draft["spec"])
+    panel.send("panel/care-start",payload,400)
+    panel.send("panel/care-start",payload|dict(impact=True))
+    for _ in range(120):
+        result=panel.send("panel/care-status")["plan"]
+        if result["state"] not in ("waiting","running"):
+            break
+        time.sleep(.5)
+    assert result["state"]=="done" and result["steps"][-1]["applied"],result["message"]
+    updated=projects(panel)[app["id"]]
+    assert updated["runtime"]["running"] and updated["runtime"]["release"]!=app["runtime"]["release"]
+    print("ok  confirmed live maintenance step updates and verifies an installed app")
+
+
+def event_rule(panel):
+    name="worker-"+uuid.uuid4().hex[:8]
+    target="docker:"+name
+    root("docker","run","-d","--name",name,"--network","none","--user","65534:65534",
+         "--cap-drop=ALL","--read-only","arivo-test:local","/bin/busybox","sleep","300")
+    rule=None
+    def latest():
+        return next(v for v in panel.send("panel/trigger-list",{"node":"local"})["items"]
+                    if v["id"]==rule["id"])
+    try:
+        panel.node("services",{"refresh":True})
+        mutate(panel,"service-config",id=target,restart=True,monitor=True)
+        args=dict(name=name,service=target,action="restart",signal="service",delay=0,cooldown=10,
+                  ask=False,dry_run=False)
+        rule=panel.send("panel/trigger-save",dict(node="local",rule=args,confirm=True))
+        root("docker","stop","-t","1",name)
+        # A concurrent scheduled evaluation may already own the reservation.
+        state=latest()
+        if not state["last_fired"]:
+            try:
+                panel.send("panel/trigger-check",dict(node="local",id=state["id"],generation=state["generation"]))
+            except AssertionError:
+                assert latest()["last_fired"]
+        for _ in range(40):
+            state=latest()
+            if state["last"] and state["last"]["status"]=="done":
+                break
+            time.sleep(.25)
+        assert state["last"]["status"]=="done",state["last"]
+        pid=root("docker","inspect","-f","{{.State.Pid}}",name)
+        assert int(pid)>0
+        panel.send("panel/trigger-check",dict(node="local",id=state["id"],generation=state["generation"]))
+        assert root("docker","inspect","-f","{{.State.Pid}}",name)==pid
+        print("ok  stopped Docker service uses one authorized restart and confirms recovery")
+    finally:
+        if rule:
+            state=latest()
+            panel.send("panel/trigger-delete",dict(node="local",id=state["id"],generation=state["generation"],confirm=True))
+        mutate(panel,"service-config",id=target,restart=False,monitor=False)
+        root("docker","rm","-f",name)
 
 
 def smart(panel):
@@ -123,6 +217,7 @@ def sequential(panel):
         assert projects(panel)[apps[0]["id"]]["runtime"]["release"]==first
         assert all(s["after"] and s["after"]!=s["release"] for s in done["steps"])
         print("ok  three real apps, second tag moved, third untouched, retry starts at second")
+        care_app(panel,projects(panel)[apps[2]["id"]],refs[2])
     finally:
         for app in apps:
             remove(panel,projects(panel)[app["id"]],True)
@@ -134,3 +229,4 @@ if __name__=="__main__":
     packages(panel)
     smart(panel)
     sequential(panel)
+    event_rule(panel)

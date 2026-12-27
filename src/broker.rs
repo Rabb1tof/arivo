@@ -66,6 +66,8 @@ pub enum Task {
     ApplicationUpdate {
         id: String,
         refresh: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        planned_copy: bool,
     },
     Packages {
         action: String,
@@ -221,6 +223,9 @@ pub enum Task {
     },
     Security,
 }
+// Scoped to a single node operation. Mark before the first byte goes on
+// the wire, so even a partial write counts as an uncertain delivery.
+tokio::task_local! {pub(crate) static SENT: std::cell::Cell<bool>;}
 #[derive(Clone, Default)]
 pub struct Client(pub Option<PathBuf>);
 impl Client {
@@ -236,6 +241,7 @@ impl Client {
             .await
             .context("Нет связи с локальным исполнителем Arivo")?;
         let data = serde_json::to_vec(&task)?;
+        let _ = SENT.try_with(|sent| sent.set(true));
         write_packet(&mut sock, &data).await?;
         let mut reply = read_reply(&mut sock, Duration::from_secs(900)).await?;
         if let Some(e) = reply["error"].as_str() {
@@ -494,7 +500,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             settings,
             user_agent,
         } => crate::requests::proxy::handle(root, settings, user_agent).await,
-        Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
+        Task::ApplicationUpdate {
+            id,
+            refresh,
+            planned_copy,
+        } => crate::versions::batch(root, &id, refresh, planned_copy).await,
         Task::Diagnosis { id } => crate::diagnosis::executor(root, &id).await,
         Task::Systemd { action, data } => {
             crate::systemd::executor(Some(root), &action, &data).await

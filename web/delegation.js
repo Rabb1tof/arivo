@@ -42,6 +42,7 @@ import {
   checkAccess,
 } from './team.js';
 import { allowed, assignments, matches } from './member-access.js';
+import { workflowAreas } from './workflow-access.js';
 export const isRestricted = () => !!state.member && state.access?.role !== 'owner';
 export const roleLabel = () =>
   state.access?.groups?.length && state.access.role !== 'groups'
@@ -725,6 +726,7 @@ export async function memberPage(signal) {
       ${can('deploy') ? button('member-install', 'Развернуть образ', { kind: 'primary', symbol: 'plus' }) : ''}
       ${can('access-log') ? button('go', 'Обращения', { id: 'requests', symbol: 'events' }) : ''}
       ${state.serverTools && allowed('panel.infrastructure') ? button('go', 'Карта', { id: 'infrastructure' }) : ''}
+      ${workflowAreas().length ? button('go', 'Автоматизация', { id: 'workflows', symbol: 'list' }) : ''}
       ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', 'Пользователи и SSH', { id: node }) : state.serverTools && allowed('node.linux-accounts', '', true) ? button('linux-open', 'Пользователи и группы Linux') : ''}
       ${
         apps.length
@@ -857,6 +859,7 @@ export async function refreshBell() {
   }
   if (seq === generation && signedIn()) timer = setTimeout(refreshBell, 60000);
 }
+window.addEventListener('workflow-request', refreshBell);
 window.addEventListener('signed-out', () => {
   clearTimeout(timer);
   generation++;
@@ -1060,6 +1063,12 @@ on('review-op', (id) => {
   );
 });
 function impact(row) {
+  if (row.operation === 'panel.care-start' || row.operation === 'panel.care-resume')
+    return 'Подтверждается только показанный порядок работ. При сбое план остановится. Перезагрузка требует отдельного решения.';
+  if (row.operation === 'panel.profile-apply')
+    return 'Будут применены только выбранные настройки на этом сервере. Сетевой и SSH-доступ изменяются отдельно.';
+  if (row.operation === 'panel.trigger-save')
+    return 'Правило проверяется раз в минуту. Его права зависят от доступа автора и разрешений на сервере.';
   if (row.operation === 'node.linux-account-apply' || row.operation === 'node.linux-account-delete')
     return 'Изменится системная запись Linux. Проверьте сервер, имя и последствия. Пароли и права входа в Arivo не изменятся.';
   if (row.operation === 'node.ssh-apply')

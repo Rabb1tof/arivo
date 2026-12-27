@@ -274,6 +274,10 @@ async fn transact(
     let scheduled = choice.start > now;
     if apply {
         ensure!(
+            !scheduled || data["immediate_only"] != true,
+            "Время сервера вне окна обслуживания"
+        );
+        ensure!(
             choice.confirm
                 && !choice.transaction.is_empty()
                 && choice.token(manager, mode, &current, &selected)? == choice.plan,
