@@ -523,6 +523,9 @@ pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<
         let latest = field(&status["release"], "available");
         if let Some(panel) = inv.rows.iter_mut().find(|c| c.kind == "panel") {
             compare(panel, latest);
+            if crate::update::preview(latest) {
+                panel.detail = format!("Предрелиз · {latest}. Установка требует подтверждения.");
+            }
             if latest.is_empty() {
                 panel.detail =
                     "Проверка канала Arivo ещё не выполнена или канал не настроен".into();

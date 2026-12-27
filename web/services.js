@@ -324,7 +324,7 @@ on('service-power', async (id, b) => {
   const label = s.running ? 'Остановить' : 'Запустить';
   const node = state.node;
   const message = s.running
-    ? await stopMessage('Доступ к сервису прервётся до следующего запуска.', 'service', id)
+    ? await stopMessage('Доступ к сервису прервётся до следующего запуска.', 'service', id, b)
     : 'Сервис запустится с текущей конфигурацией.';
   if (!b.isConnected || node !== state.node) return;
   confirmAction(

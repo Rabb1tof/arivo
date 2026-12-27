@@ -93,6 +93,10 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     fingerprint: 'SHA256:' + 'z'.repeat(43),
   };
   let calls = [];
+  let releaseImpact;
+  const pendingImpact = new Promise((resolve) => {
+    releaseImpact = resolve;
+  });
   const routes =
     /\/(?:panel\/infrastructure(?:-link)?|nodes\/local\/(?:projects|ssh-(users|access|plan|apply)))$/;
   await page.route(routes, async (r) => {
@@ -103,13 +107,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       case 'projects':
         return send([app]);
       case 'infrastructure':
-        if (data.impact)
+        if (data.impact) {
+          await pendingImpact;
           return send({
             nodes: info.nodes,
             affected: [{ ...objects.ext, evidence: 'manual' }],
             included: [{ label: 'web' }],
             partial: false,
           });
+        }
         return send({ ...info, selected: data.target === owner ? 'shop' : data.target || 'shop' });
       case 'infrastructure-link':
         calls.push(data);
@@ -196,6 +202,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await nav('projects');
     await act('project', app.id).click();
     await act('stop', app.id).click();
+    await act('stop', app.id)
+      .getByText(/Проверяем связи/)
+      .waitFor();
+    assert(await act('stop', app.id).isDisabled());
+    assert.equal(await by('dialog[open]').count(), 0);
+    releaseImpact();
     await by('dialog')
       .getByText(/Reports · external-worker/)
       .waitFor();
@@ -247,6 +259,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await page.setViewportSize(wide);
     await nav('overview');
   } finally {
+    releaseImpact();
     await page.unroute(routes);
     await page.setViewportSize(wide);
   }

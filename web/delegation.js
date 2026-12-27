@@ -1,4 +1,5 @@
 import { logView } from './logs.js';
+import { reviewDependencyBranch } from './dependency-branch.js';
 import { detailChart, draw } from './charts.js';
 import {
   $,
@@ -741,7 +742,7 @@ on('member-lifecycle', async (value, b) => {
   const [id, action] = value.split('|');
   const node = state.node;
   const warning = title(node) + ' · ' + id;
-  const message = action === 'stop' ? await stopMessage(warning, 'instance', id) : warning;
+  const message = action === 'stop' ? await stopMessage(warning, 'instance', id, b) : warning;
   if (!b.isConnected || node !== state.node) return;
   confirmAction(b.textContent + '?', message, b.textContent, async () => {
     if (!b.isConnected || node !== state.node)
@@ -859,63 +860,160 @@ const names = {
   enabled: 'Включено',
   branch: 'Ветка',
 };
-let lastInbox;
+let lastInbox,
+  activeInboxFilter = 'all';
+const category = {
+  update: 'Обновление',
+  security: 'Доступ',
+  error: 'Ошибка',
+  deploy: 'Развёртывание',
+  backup: 'Резервная копия',
+  schedule: 'Задание',
+  alert: 'Оповещение',
+};
+const abbreviate = (value) =>
+  String(value || '').replace(/\b([0-9a-f]{12})[0-9a-f]{28,52}\b/gi, '$1…');
+function destination(row) {
+  if (row.kind !== 'update' || isRestricted()) return null;
+  if (row.destination === 'security' || row.title.startsWith('Проверено записей поддержки'))
+    return ['updates', 'security', 'К проверке'];
+  if (row.title.startsWith('Доступен каталог шаблонов')) return ['templates', '', 'К шаблонам'];
+  if (/^(Обновление Arivo|Предрелиз Arivo|Канал обновлений Arivo)/.test(row.title))
+    return ['updates', 'panel', 'Панель и агенты'];
+  if (/(обновление ОС|обновление пакетов|Проверены установленные версии)/i.test(row.title))
+    return ['updates', 'system', 'К пакетам'];
+  return ['updates', '', 'К обновлениям'];
+}
+function notice(row) {
+  const [main, ...lines] = row.title.split('\n').filter(Boolean);
+  const titleText = abbreviate(main),
+    detail = lines.slice(0, 2).map(abbreviate);
+  const long = titleText !== main || lines.length > 2 || lines.some((l) => abbreviate(l) !== l);
+  const action = destination(row);
+  const server = row.node && state.nodes.find((n) => n.id === row.node);
+  const label = row.can_decide
+    ? 'Требует решения'
+    : category[row.kind] || messageState[row.state] || 'Операция';
+  const meta = [
+    row.actor,
+    server && title(row.node),
+    row.resolved_by && 'Решение · ' + row.resolved_by,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return html`<article class="notice-item ${row.read ? '' : 'unread'}" data-notice="${row.id}">
+    <div class="notice-body">
+      <div class="notice-meta">
+        ${!row.read ? html`<span class="notice-dot" role="img" aria-label="Не прочитано"></span>` : ''}
+        <small
+          class="${row.can_decide ? 'gold' : row.kind === 'error' || row.state === 'failed' ? 'bad' : ''}"
+          >${label}</small
+        >
+        <time>${stamp(row.created).replace(/:\d\d$/, '')}</time>
+      </div>
+      <b class="break">${titleText}</b>
+      ${detail.map((line) => html`<span class="notice-line break">${line}</span>`)}
+      ${meta ? html`<small class="break">${meta}</small>` : ''}
+      ${row.resource ? html`<code class="break">${row.resource}</code>` : ''}
+      ${
+        long
+          ? html`<details>
+              <summary>Подробности</summary>
+              <div class="notice-full break">${row.title}</div>
+            </details>`
+          : ''
+      }
+    </div>
+    ${
+      action || row.can_decide || !row.read
+        ? html`<div class="actions notice-tools">
+            ${row.can_decide ? button('review-op', 'Проверить план', { id: row.operation_id, kind: 'primary' }) : ''}
+            ${action ? button('notice-open', action[2], { id: row.id }) : ''}
+            ${!row.can_decide && !row.read ? iconButton('read-notice', 'Отметить прочитанным', 'check', row.id, 'ghost') : ''}
+          </div>`
+        : ''
+    }
+  </article>`;
+}
 async function inbox(filter = 'all', change = {}) {
   const seq = ++generation;
   clearTimeout(timer);
+  const previous = $('#notice-list');
+  const scroll = activeInboxFilter === filter && previous ? previous.scrollTop : 0;
   const r = await panel('inbox', change);
   if (seq !== generation || !signedIn()) return;
   remember(r);
   timer = setTimeout(refreshBell, 60000);
   lastInbox = r;
+  activeInboxFilter = filter;
   const list = r.items.filter(
     (row) => filter === 'all' || (filter === 'pending' ? row.can_decide : row.kind === 'update'),
   );
   dialog(
     'Уведомления',
     html`<div class="col" id="inbox">
-      <div class="actions">
-        ${[
-          ['all', 'Все'],
-          ['pending', 'Требуют решения · ' + r.decisions],
-          ['update', 'Обновления'],
-        ].map(([key, label]) =>
-          button('inbox', label, { id: key, kind: filter === key ? 'primary' : '' }),
-        )}
+      <div class="spread wrap notice-controls">
+        <div class="actions" role="group" aria-label="Показать уведомления">
+          ${[
+            ['all', 'Все'],
+            ['pending', 'Требуют решения · ' + r.decisions],
+            ['update', 'Обновления'],
+          ].map(
+            ([key, label]) =>
+              html`<button
+                class="btn ${filter === key ? 'primary' : ''}"
+                type="button"
+                aria-pressed="${String(filter === key)}"
+                data-action="inbox"
+                data-id="${key}"
+              >
+                ${label}
+              </button>`,
+          )}
+        </div>
+        ${r.unread ? button('read-all', 'Прочитать всё', { id: filter, kind: 'ghost' }) : ''}
       </div>
-      ${r.unread ? button('read-all', 'Прочитать всё', { id: filter }) : ''}
-      ${
-        list.length
-          ? list.map(
-              (row) =>
-                html`<article class="notice-item grant-row ${row.read ? '' : 'unread'}">
-                  <small
-                    >${stamp(row.created)} ${row.actor ? '· ' + row.actor : ''}
-                    ${row.node ? '· ' + title(row.node) : ''}</small
-                  >
-                  <b class="break">${row.title}</b>
-                  ${row.kind === 'update' && !isRestricted() ? button('go', 'Посмотреть обновления', { id: 'updates' }) : ''}
-                  ${row.resource ? html`<code>${row.resource}</code>` : ''}
-                  <div class="spread wrap">
-                    <small
-                      >${messageState[row.state] || ''}
-                      ${row.resolved_by ? ' · ' + row.resolved_by : ''}</small
-                    >
-                    ${row.can_decide ? button('review-op', 'Проверить план', { id: row.operation_id, kind: 'primary' }) : row.read ? '' : button('read-notice', 'Прочитано', { id: row.id })}
-                  </div>
-                </article>`,
-            )
-          : empty('Здесь пока нет уведомлений.')
-      }
+      <div id="notice-list" role="region" aria-label="Список уведомлений" tabindex="0">
+        ${list.length ? list.map(notice) : empty(filter === 'pending' ? 'Нет запросов на подтверждение.' : filter === 'update' ? 'Нет уведомлений об обновлениях.' : 'Здесь пока нет уведомлений.')}
+      </div>
     </div>`,
   );
+  const d = $('#modal');
+  const anchor = $('#head .notice-bell')?.getBoundingClientRect();
+  const right =
+    anchor && anchor.width ? Math.max(14, Math.min(innerWidth - anchor.right, innerWidth / 5)) : 20;
+  d.style.setProperty('--notice-right', right + 'px');
+  $('#notice-list').scrollTop = scroll;
+  if (previous) $('[data-action=inbox][aria-pressed=true]')?.focus({ preventScroll: true });
 }
 on('inbox', (filter) => inbox(filter || 'all'));
 on('read-all', (filter) => inbox(filter, { action: 'read-all' }));
-on('read-notice', (id) => inbox('all', { action: 'read', id }));
+on('read-notice', (id) => inbox(activeInboxFilter, { action: 'read', id }));
+on('notice-open', (id) => {
+  const row = lastInbox?.items.find((i) => i.id === id);
+  const action = row && destination(row);
+  if (!action) return;
+  const [route, tab] = action;
+  const selected = row.node && state.nodes.find((n) => n.id === row.node);
+  if (!row.read)
+    panel('inbox', { action: 'read', id })
+      .then((r) => {
+        if (signedIn()) remember(r);
+      })
+      .catch(() => {});
+  close();
+  if (selected && selected.id !== state.node && tab !== 'panel') {
+    window.dispatchEvent(
+      new CustomEvent('task-open', { detail: { node: selected.id, route, id: tab } }),
+    );
+  } else go(route, tab);
+});
 on('review-op', (id) => {
   const row = lastInbox.items.find((r) => r.operation_id === id);
   if (!row?.can_decide) return;
+  if (row.operation === 'node.dependency-branch') {
+    return reviewDependencyBranch(row, title(row.node), refreshBell);
+  }
   const values = Object.entries(row.summary || {}).map(([k, v]) => [
     names[k.replace('config.', '')] || k,
     typeof v === 'string' ? v : JSON.stringify(v),

@@ -25,6 +25,7 @@ export const roles = {
 export const zones = {
   requests: 'Входящие обращения',
   dependencies: 'Зависимости приложений',
+  'git-write': 'Запись обновлений в новую ветку Git',
   diagnostics: 'Диагностика приложений',
   availability: 'Проверки доступности',
   advisories: 'Исправления и поддержка',

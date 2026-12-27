@@ -258,6 +258,7 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.name.starts_with("package-")
         || op.name.starts_with("ssh-")
         || op.name.starts_with("linux-account")
+        || op.name == "dependency-plan"
     {
         return server["control"] == true;
     }
@@ -493,6 +494,34 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нужно право просмотра обращений"
         );
     }
+    if matches!(op.name, "dependency-branch-plan" | "dependency-branch") {
+        // These reuse the installation's read grant on the selected server.
+        // A per-resource deny or a lack of Git/plan access also blocks writes.
+        for action in ["source-access", "dependencies", "dependency-branch-plan"] {
+            let needed = permission::lookup("node", action).context("Неизвестная операция")?;
+            ensure!(
+                p.mode_for(needed, node, &resource) == Mode::Allow,
+                "Нужны права чтения зависимостей и подключений на сервере"
+            );
+        }
+    }
+    if matches!(op.name, "dependency-plan" | "dependency-apply") {
+        ensure!(
+            p.templates.is_empty(),
+            "Обновление готовой сборки недоступно при ограничении по шаблонам"
+        );
+        for name in ["project-version", "dependencies", "dependency-plan"] {
+            let read = permission::lookup("node", name).context("Проверка сборки недоступна")?;
+            ensure!(
+                p.check(read, node, &resource, data)? == Mode::Allow,
+                "Нужен доступ к версии и зависимостям инстанса"
+            );
+        }
+        if op.name == "dependency-apply" {
+            let deploy = permission::lookup("node", "deploy").context("Обновление недоступно")?;
+            p.check(deploy, node, &resource, &json!({"update_id":resource}))?;
+        }
+    }
     if op.name == "dependency-requests"
         || data["config"].get("connections").is_some()
         || data.get("git_access").is_some()
@@ -651,6 +680,13 @@ async fn execute(
                             && p.mode_for(read, observer, "") == Mode::Allow
                     })
                 });
+            }
+        }
+        "package-requirements" => {
+            for tool in value["tools"].as_array_mut().into_iter().flatten() {
+                if let Some(choices) = tool["providers"].as_array_mut() {
+                    choices.retain(|name| p.packages.iter().any(|allowed| name == allowed));
+                }
             }
         }
         "package-list" => {

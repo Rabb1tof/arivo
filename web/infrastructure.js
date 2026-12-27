@@ -113,7 +113,7 @@ function pathView(snapshot, key) {
   const path = [...before.reverse(), key, ...stretch(false, before)];
   if (path.length < 3) return '';
   return html`<details class="map-route" ${matchMedia('(min-width: 821px)').matches ? 'open' : ''}>
-    <summary>Пример подтверждённой цепочки</summary>
+    <summary>Цепочка подтверждённых связей</summary>
     <ol>
       ${path.map((id) => {
         const row = snapshot.objects[id];
@@ -312,17 +312,36 @@ function update(ctx, link, remove) {
 on('map-save', (to) => update(page(), { from: page().key, to }, false));
 on('map-unlink', (index) => update(page(), page().snapshot.links[Number(index)], true));
 
-export async function stopMessage(warning, kind, id) {
+export async function stopMessage(warning, kind, id, trigger) {
   if (!state.serverTools) return warning;
   if (limited() && !memberMap())
     return html`${warning}<span class="map-warning"
         >Для проверки зависимостей требуется доступ к карте.</span
       >`;
-  const data = await panel(
-    'infrastructure',
-    { node: state.node, all: true, impact: true, target: id, target_type: kind },
-    AbortSignal.timeout(11000),
-  ).catch(() => null);
+  const contents = [...trigger.childNodes];
+  const label = trigger.getAttribute('aria-label');
+  trigger.disabled = true;
+  trigger.setAttribute('aria-busy', 'true');
+  trigger.setAttribute('aria-label', 'Проверяем зависимости перед остановкой');
+  paint(
+    trigger,
+    html`<span class="task-ring" aria-hidden="true"></span
+      ><span role="status">Проверяем связи…</span>`,
+  );
+  let data;
+  try {
+    data = await panel(
+      'infrastructure',
+      { node: state.node, all: true, impact: true, target: id, target_type: kind },
+      AbortSignal.timeout(11000),
+    ).catch(() => null);
+  } finally {
+    trigger.replaceChildren(...contents);
+    trigger.disabled = false;
+    trigger.removeAttribute('aria-busy');
+    if (label === null) trigger.removeAttribute('aria-label');
+    else trigger.setAttribute('aria-label', label);
+  }
   return html`${warning}
   ${data?.included.length ? html`<span class="map-warning">Компоненты · ${data.included.map((v) => v.label).join(', ')}</span>` : ''}
   ${

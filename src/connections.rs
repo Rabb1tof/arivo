@@ -135,7 +135,7 @@ impl Credential {
         json!({"id":self.id,"kind":self.kind,"target":self.target,
             "project":self.project,"label":self.label,"provider":self.provider,
             "public_key":self.public_key,"expires":self.expires,"base":self.base,
-            "temporary": self.id.starts_with("once-")})
+            "temporary": self.id.starts_with("once-"),"needs_host_key":self.target.starts_with("ssh:")&&self.known_host.is_empty()})
     }
     fn matches(&self, project: &str, kind: &str, target: &str) -> bool {
         if self.kind != kind || (!self.project.is_empty() && self.project != project) {
@@ -144,11 +144,12 @@ impl Credential {
         if kind == "registry" {
             return self.target == target;
         }
-        if self.project.is_empty() {
+        if self.project.is_empty() && !self.target.starts_with("ssh:") {
             // Shared credentials can only be used on their declared installation.
             return target.starts_with(&self.base);
         }
-        self.target.trim_end_matches(".git") == target.trim_end_matches(".git")
+        self.target.strip_suffix(".git").unwrap_or(&self.target)
+            == target.strip_suffix(".git").unwrap_or(target)
     }
 }
 
@@ -215,7 +216,12 @@ pub fn git_for(root: &Path, id: &str, project: &str, repo: &str) -> Result<Optio
         );
         return Ok(None);
     }
-    Ok(Some(resolve(root, id, project, "git", repo)?))
+    let setup = resolve(root, id, project, "git", repo)?;
+    ensure!(
+        !repo.starts_with("ssh:") || !setup.known_host.is_empty(),
+        "Подтвердите публичный ключ Git-сервера в настройках подключения"
+    );
+    Ok(Some(setup))
 }
 
 fn files(root: &Path, temporary: bool) -> Result<Vec<Credential>> {
@@ -374,7 +380,14 @@ async fn save(root: &Path, data: &Value) -> Result<Value> {
         base: field(data, "base").into(),
     };
     match kind {
-        "git" => git::validate(&mut item, data["generate"] == true).await?,
+        "git" => {
+            git::validate(
+                &mut item,
+                data["generate"] == true,
+                data["defer_host"] == true,
+            )
+            .await?
+        }
         "registry" => {
             registry::check_host(target)?;
             if let Some(id) = data["gitlab_access"].as_str() {
@@ -415,6 +428,17 @@ async fn save(root: &Path, data: &Value) -> Result<Value> {
             );
         }
         _ => bail!("Неизвестный тип подключения"),
+    }
+    if data["verify_account"] == true {
+        ensure!(
+            item.provider == "github"
+                && item.target == "https://github.com/"
+                && item.base == item.target
+                && item.ca.is_empty()
+                && item.project.is_empty(),
+            "Для общего GitHub.com используйте подключение аккаунта"
+        );
+        git::repositories(&item, "", 1, true).await?;
     }
     let folder = dir(root, temporary);
     if !folder.exists() {
@@ -464,8 +488,35 @@ pub async fn manage(root: &Path, action: &str, data: &Value) -> Result<Value> {
             purge(root, None)?;
             Ok(json!(true))
         }
+        "confirm-host" => {
+            let _guard = crate::runtime::lock(root)?;
+            let id = text(data, "id")?;
+            let mut item = read(root, id)?;
+            ensure!(
+                item.kind == "git"
+                    && item.known_host.is_empty()
+                    && item.target.starts_with("ssh:")
+                    && item.public_key == text(data, "public_key")?
+                    && (item.expires == 0 || item.expires > now()),
+                "Подключение изменилось или истекло. Откройте его заново"
+            );
+            item.known_host = git::host_key(
+                &url::Url::parse(&item.target)?,
+                text(data, "known_host")?.trim(),
+            )?;
+            write_atomic(&path(root, id)?, serde_json::to_vec(&item)?, 0o600)?;
+            Ok(item.description())
+        }
         "repositories" => {
-            git::repositories(&read(root, text(data, "id")?)?, field(data, "query")).await
+            git::repositories(
+                &read(root, text(data, "id")?)?,
+                field(data, "query"),
+                data.get("page")
+                    .map_or(Some(1), Value::as_u64)
+                    .context("Неверная страница")?,
+                data["private"] == true,
+            )
+            .await
         }
         "refs" => crate::runtime::refs(root, data).await,
         "image" => registry::inspect(root, data).await,
@@ -562,6 +613,93 @@ mod tests {
         assert!(!format!("{cmd:?}").contains("PRIVATE KEY"));
         purge(root, Some("shop"))?;
         assert!(read(root, text(&desc, "id")?).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_repo_key_pins_github_and_is_never_an_account_credential() -> Result<()> {
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+        };
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let repo = "ssh://git@github.com/team/shop.git";
+        let args = json!({"kind":"git","scope":"server","provider":"github","target":repo,"generate":true,"defer_host":true});
+        let item = save(root, &args).await?;
+        assert!(
+            item["public_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("ssh-ed25519 ")
+        );
+        assert_eq!(item["needs_host_key"], false);
+        let id = text(&item, "id")?;
+        let key = git_for(root, id, "shop", repo)?.unwrap();
+        let bytes = STANDARD.decode(key.known_host.split_ascii_whitespace().nth(2).unwrap())?;
+        assert_eq!(
+            STANDARD_NO_PAD.encode(Sha256::digest(bytes)),
+            "+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+        );
+        assert!(git_for(root, id, "app", "ssh://git@github.com/team/other.git").is_err());
+        assert!(git_for(root, id, "app", "https://github.com/team/shop.git").is_err());
+        assert!(git_for(root, id, "app", "ssh://git@github.com/team/shop.git.git").is_err());
+        assert!(git_for(root, id, "app", "ssh://git@github.com/team/shop").is_ok());
+        let serialized = manage(root, "list", &json!({})).await?.to_string();
+        assert!(!serialized.contains("PRIVATE KEY") && !serialized.contains(&key.secret));
+        assert!(
+            manage(root, "repositories", &json!({"id":id}))
+                .await
+                .is_err()
+        );
+        let mut wrong = args.clone();
+        wrong["known_host"] = json!("github.com ssh-ed25519 forged");
+        assert!(save(root, &wrong).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_git_can_generate_before_pin_but_never_connect_or_swap_its_host() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let repo = "ssh://git@git.example.test:2222/private/shop.git";
+        let item=save(root,&json!({"kind":"git","scope":"project","project":"shop","target":repo,"generate":true,"defer_host":true})).await?;
+        let id = text(&item, "id")?;
+        assert_eq!(item["needs_host_key"], true);
+        assert!(git_for(root, id, "shop", repo).is_err());
+        let mut verify =
+            json!({"id":id,"public_key":item["public_key"],"known_host":"ssh-ed25519 invalid"});
+        assert!(manage(root, "confirm-host", &verify).await.is_err());
+        verify["known_host"] = json!(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFWc8Q9D5+88VDpKQpCH+1IB1v+ufU5qFvY1q93bXZ9q"
+        );
+        let done = manage(root, "confirm-host", &verify).await?;
+        assert_eq!(done["needs_host_key"], false);
+        assert_eq!(done["public_key"], item["public_key"]);
+        assert!(
+            git_for(root, id, "shop", repo)?
+                .unwrap()
+                .known_host
+                .starts_with("[git.example.test]:2222 ssh-ed25519 ")
+        );
+        assert!(manage(root, "confirm-host", &verify).await.is_err());
+        assert!(
+            git_for(
+                root,
+                id,
+                "shop",
+                "ssh://git@git.example.test:2221/private/shop.git"
+            )
+            .is_err()
+        );
+        assert!(git_for(root, id, "other", repo).is_err());
+        assert!(
+            manage(root, "repositories", &json!({"id":id,"page":0}))
+                .await
+                .is_err()
+        );
         Ok(())
     }
 

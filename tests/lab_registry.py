@@ -17,6 +17,7 @@ from pathlib import Path
 from lab_domains import free_port
 from lab_services import connect, mutate, require_guest, root
 from lab_remove_instance import remove
+from lab_dependency_update import registry_update
 from lab_git import GitEndpoint, commit, run as git
 
 
@@ -173,6 +174,7 @@ def run():
             updates = mutate(panel,"project-version",id=app["id"])
             assert updates["available"]
             updated = mutate(panel, "deploy", update_id=app["id"], check=updates["check"])
+            updated = registry_update(panel, updated, server, versions, tag, digest)
             remove(panel, updated, True)
             assert grant["id"] not in json.dumps(mutate(panel,"source-access",action="list"))
             print("ok  private_registry_no_anonymous_access_checked_download_update_and_revoke")

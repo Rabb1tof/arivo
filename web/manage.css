@@ -725,6 +725,36 @@ input[aria-invalid='true'] {
 #project-source {
   gap: 15px;
 }
+.deploy-tools {
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.deploy-tools summary {
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.deploy-tools[open] summary {
+  margin-bottom: 12px;
+}
+.deploy-tools summary.gold {
+  color: var(--gold);
+}
+.deploy-tools small {
+  display: block;
+}
+.deploy-tools .list-row {
+  flex-wrap: wrap;
+  padding-block: 8px;
+  gap: 8px;
+}
+.deploy-tools .list-row .grow {
+  flex: 1 1 11rem;
+}
+#instance-tools {
+  margin-top: 12px;
+}
 #command-hint {
   display: grid;
   gap: 4px;
@@ -985,4 +1015,26 @@ input[aria-invalid='true'] {
   .compose-var label {
     flex-basis: 100%;
   }
+}
+
+.release-track {
+  display: grid;
+  gap: 8px;
+  padding-block: 14px;
+  border-block: 1px solid var(--rule);
+}
+.release-component code small {
+  display: block;
+  margin-top: 3px;
+  font-family: inherit;
+  font-size: 0.79rem;
+}
+.release-component code,
+.release-versions b,
+.release-versions strong {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.release-track .field {
+  min-width: 0;
 }

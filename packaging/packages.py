@@ -86,6 +86,8 @@ def details(data, changes, warnings, services, start_space=0):
     changes.sort(key=lambda r:r["id"])
     mode = data["mode"]
     requested = set(data["names"])
+    if mode=="install" and any(r["name"]=="docker-compose" and not re.match(r"^(?:\d+:)?(?:[2-9]|\d{2,})\.",r["version"]) for r in changes):
+        warnings.append("Нужен подключаемый модуль Docker Compose версии 2 или новее. Проверьте доступные источники пакетов.")
     if mode=="install" and any(r["current"] for r in changes):
         warnings.append("Требуется обновить уже установленные зависимости. Сначала согласуйте их в обновлениях ОС.")
     if any(not c["trusted"] for c in changes):
@@ -217,7 +219,9 @@ def apt_operation(data):
         if data["mode"]=="list":
             choices=[describe(cache[n]) for n in data["catalog"] if n in cache and cache[n].candidate]
             updates=[describe(p) for p in cache if p.is_installed and (p.is_upgradable or held(p))]
-            return dict(choices=choices,updates=updates,notices=distro_fixes(cache,data.get("notices",[]),apt_pkg.version_compare,insecure))
+            indexed=any(f.index_type=="Debian Package Index" and f.archive!="now" for f in cache._cache.file_list)
+            return dict(choices=choices,updates=updates,indexed=indexed,
+                        notices=distro_fixes(cache,data.get("notices",[]),apt_pkg.version_compare,insecure))
         pending=[]
         warnings=[]
         for name in data["names"]:

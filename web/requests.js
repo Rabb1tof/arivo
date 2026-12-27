@@ -42,20 +42,24 @@ function list(rows) {
           data-action="request-detail"
           data-id="${i}"
         >
-          <span class="break"
-            ><b>${entry.client || 'Адрес неизвестен'}</b
-            ><small
-              >${entry.actor || entry.network || 'Не определено'} · ${stamp(entry.ts)}</small
-            ></span
-          >
-          <span class="break"
-            >${address(entry.host || entry.address, entry.port)}<small
-              >${entry.method} ${entry.path} · ${clients[entry.origin] || entry.origin}</small
-            ></span
-          >
-          <span class="${entry.status >= 400 ? 'warn' : 'good'}"
-            >HTTP ${entry.status}<small>${entry.duration_ms} мс</small></span
-          >
+          <span class="break">
+            <b>${entry.actor || entry.client || 'Адрес неизвестен'}</b>
+            <small
+              >${entry.actor && entry.client ? entry.client + ' · ' : ''}${entry.user_agent ? 'Представился как ' + entry.user_agent : entry.network || 'Клиент не определён'}</small
+            >
+            <small>${stamp(entry.ts)}</small>
+          </span>
+          <span class="break">
+            <b>${address(entry.host || entry.address, entry.port)}</b>
+            <small
+              >${entry.method} ${entry.path} ·
+              ${entry.instance === '@panel' ? 'Arivo' : entry.instance || clients[entry.origin] || entry.origin}</small
+            >
+          </span>
+          <span class="break ${entry.status >= 400 ? 'warn' : 'good'}">
+            HTTP ${entry.status} · ${entry.duration_ms} мс
+            ${entry.reason ? html`<small>${entry.stage ? entry.stage + ' · ' : ''}${entry.reason}</small>` : ''}
+          </span>
         </button>`,
     )}
   </div>`;
@@ -67,6 +71,8 @@ async function load(f, older = false) {
     host: values.host.trim().toLowerCase(),
     instance: values.instance.trim(),
     origin: values.origin,
+    agent: values.agent?.trim() || '',
+    denied: !!values.denied,
   };
   for (const key of ['port', 'status']) if (values[key]) options[key] = Number(values[key]);
   for (const key of ['from', 'to'])
@@ -141,9 +147,14 @@ export async function requests(signal) {
               ${field('to', 'По', time(60), { type: 'datetime-local' })}
               ${field('instance', 'Инстанс', project || '', { placeholder: 'shop:prod' })}
               ${select('origin', 'Источник', [['', 'Все'], ...Object.entries(clients)], '')}
+              ${policy.user_agent || limited ? field('agent', 'Программа или бот', '', { placeholder: 'Googlebot, TelegramBot, curl' }) : ''}
             </div>
           </details>
-          ${policy.full_ip ? toggle('full', 'Показать полные IP в этой выборке', false) : ''}
+          <div class="actions">
+            ${toggle('denied', 'Только отказы · 401, 403, 429', false)}
+            ${policy.full_ip ? toggle('full', 'Показать полные IP в этой выборке', false) : ''}
+          </div>
+          ${!limited && policy.enabled && policy.user_agent === false ? html`<small>Имена ботов и программ выключены. Включите «Распознавать User-Agent» в настройках сбора.</small>` : ''}
           <div class="actions">
             ${button('request-reset', 'Сбросить')}<button class="btn primary" type="submit">
               Показать
@@ -171,25 +182,48 @@ on('request-detail', (idx) => {
   dialog(
     'Обращение · ' + stamp(r.ts),
     html`<div class="col">
+      <div class="spread wrap">
+        <b>HTTP ${r.status} · ${r.duration_ms} мс</b><span>${clients[r.origin] || r.origin}</span>
+      </div>
+      ${
+        r.status >= 400
+          ? html`<div class="grant-review">
+              <b>${r.stage || 'Источника отказа нет в журнале'}</b>
+              <span class="break"
+                >${r.reason || 'Известен только код ответа. Проверьте логи приложения или прокси.'}</span
+              >
+            </div>`
+          : ''
+      }
+      <h3>Откуда</h3>
       ${facts([
-        ['Источник данных', clients[r.origin]],
-        ['Соединение', address(r.peer, r.peer_port)],
         ['Клиент', r.client || 'Не определено'],
+        [
+          'Представился как',
+          r.user_agent || (policy.user_agent === false ? 'Сбор User-Agent выключен' : 'Нет данных'),
+        ],
+        ['Учётная запись Arivo', r.actor || 'Не определено'],
+        ['Соединение', address(r.peer, r.peer_port)],
         [
           'Передал прокси',
           r.trusted_proxy ? 'Доверенный прокси Arivo' : 'Нет подтверждённых данных',
         ],
-        ['Учётная запись', r.actor || 'Не определено'],
         ['Сеть', r.network || '—'],
-        ['Домен', r.host || '—'],
-        ['Адрес сервера', address(r.address, r.port)],
-        ['Инстанс', r.instance === '@panel' ? 'Arivo' : r.instance || '—'],
-        ['Цель', r.backend || '—'],
-        ['Запрос', r.protocol + ' · ' + r.method + ' ' + r.path],
-        ['Ответ клиенту', r.status],
-        ['Статус от прокси для приложения', r.upstream || 'Нет данных'],
-        ['Время', r.duration_ms + ' мс'],
       ])}
+      <h3>Куда</h3>
+      ${facts([
+        ['Адрес запроса', address(r.host || r.address, r.port)],
+        ['Приложение', r.instance === '@panel' ? 'Панель Arivo' : r.instance || '—'],
+        ['Запрос', r.protocol + ' · ' + r.method + ' ' + r.path],
+        [
+          'Адрес приёма',
+          r.address && r.address !== '0.0.0.0' && r.address !== '::' ? r.address : 'Нет данных',
+        ],
+        ['Сервис', r.backend || 'Нет данных'],
+        ['Ответ приложения', r.upstream ? 'HTTP ' + r.upstream : 'Нет данных'],
+      ])}
+      ${r.user_agent ? html`<small>Имя получено из User-Agent. Клиент может указать чужое имя.</small>` : ''}
+      ${r.path?.includes('…') ? html`<small>Часть пути скрыта, чтобы не сохранять токены и личные данные.</small>` : ''}
       <small
         >IP может принадлежать NAT, VPN или прокси. Определённый адрес сам по себе не подтверждает
         личность.</small
@@ -216,6 +250,16 @@ on('request-settings', () => {
           ${field('domains', 'Домены через запятую', policy.domains.join(', '), { placeholder: 'Все домены' })}
         </details>
         ${toggle('identify', 'Определять пользователя Arivo или ключ API', policy.identify)}
+        ${
+          Object.hasOwn(policy, 'user_agent')
+            ? html`${toggle('user_agent', 'Распознавать User-Agent', policy.user_agent)}
+                <small
+                  >Сохраняем название программы или бота, которым представился клиент. В режиме
+                  Traefik заголовок временно попадает в закрытый журнал прокси. В историю Arivo
+                  попадает только распознанное имя.</small
+                >`
+            : ''
+        }
         ${toggle('network', 'Показывать тип сети без сторонних сервисов', policy.network)}
         ${toggle('full_ip', 'Хранить полные IP', policy.full_ip)}
         <small
@@ -240,6 +284,7 @@ onForm('request-settings', async (d) => {
   };
   for (const k of ['enabled', 'panel', 'proxy', 'identify', 'full_ip', 'network'])
     settings[k] = !!d[k];
+  if (Object.hasOwn(policy, 'user_agent')) settings.user_agent = !!d.user_agent;
   await mutate('access-log-save', { settings, confirm: true });
   close();
   toast('Настройки журнала сохранены');

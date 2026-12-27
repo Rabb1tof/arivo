@@ -159,6 +159,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
         ],
         "source-files" => &[("directory", "string", false), ("method", "string", true)],
         "source-access" => &[
+            ("page", "integer", false),
+            ("private", "boolean", false),
             ("image", "string", false),
             ("query", "string", false),
             ("git_access", "string", false),
@@ -333,6 +335,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("status", "integer", false),
             ("instance", "string", false),
             ("origin", "string", false),
+            ("agent", "string", false),
+            ("denied", "boolean", false),
             ("limit", "integer", false),
         ],
         "access-log-save" => &[("settings", "object", true), ("confirm", "boolean", true)],
@@ -384,11 +388,38 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("confirm", "boolean", true),
         ],
         "dependency-requests" => &[("id", "string", true)],
+        "dependency-plan" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("reference", "string", false),
+            ("expires", "integer", false),
+        ],
+        "dependency-apply" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("reference", "string", true),
+            ("expires", "integer", true),
+            ("plan", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "dependency-branch-plan" | "dependency-branch" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("artifact", "string", true),
+            ("base", "string", true),
+            ("changes", "array", true),
+            ("public_npm", "boolean", false),
+        ],
         "template-plan" => &[("id", "string", true), ("values", "object", false)],
         "template-apply" => &[
             ("id", "string", true),
             ("values", "object", false),
             ("approval", "object", true),
+        ],
+        "package-requirements" => &[
+            ("method", "string", true),
+            ("git", "boolean", false),
+            ("ssh", "boolean", false),
         ],
         "package-install-plan" => &[("component", "string", true)],
         "package-upgrade-plan" => &[
@@ -418,7 +449,18 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "save-cleanup" => &[("policy", "object", true)],
         "cleanup-preview" => &[("only", "strings", false)],
         "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
-        "system-update" => &[("action", "string", true), ("version", "string", false)],
+        "release-track" => &[("track", "string", true)],
+        "start-release" => &[
+            ("track", "string", false),
+            ("accept_prerelease", "boolean", false),
+        ],
+        "retry-release" => &[("accept_prerelease", "boolean", false)],
+        "system-update" => &[
+            ("action", "string", true),
+            ("version", "string", false),
+            ("track", "string", false),
+            ("accept_prerelease", "boolean", false),
+        ],
         "access-stage" | "access-check" | "domain-check" => &[("domain", "string", true)],
         "access-ip" => &[("enabled", "boolean", true)],
         "access-lan" => &[("enabled", "boolean", true), ("host", "string", false)],
@@ -561,6 +603,37 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["from"] = json!({"type":"string","description":"Ключ потребителя с карты"});
             fields["to"] = json!({"type":"string","description":"Ключ зависимости с карты"});
         }
+        "dependency-branch-plan" | "dependency-branch" => {
+            fields["base"] = json!({"type":"string","description":"Ветка, указывающая на установленный коммит Git"});
+            fields["artifact"] =
+                json!({"type":"string","description":"Полный SHA из dependencies"});
+            fields["changes"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{
+            "type":"object","required":["name","source","version","target"],"additionalProperties":false,
+            "properties":{
+                "source":{"enum":["requirements.txt","package-lock.json"]},
+                "name":{"type":"string"},"version":{"type":"string","description":"Текущая точная версия"},
+                "target":{"type":"string","description":"Новая точная числовая версия"}
+            }}});
+            fields["public_npm"] = json!({"type":"boolean","description":"Разрешить отправку названий и целевых версий выбранных публичных npm-пакетов в registry.npmjs.org"});
+            if op.name == "dependency-branch" {
+                required.extend(["confirm", "approval"]);
+                fields.insert("confirm".into(),json!({"const":true,"description":"Явное согласие на отдельную ветку. Токен вводит владелец при подтверждении в панели"}));
+                fields.insert("approval".into(),json!({"type":"object","description":"Объект approval из dependency-branch-plan без изменений",
+                    "required":["repo","branch","files","plan"],"additionalProperties":false,
+                    "properties":{"repo":{"type":"string"},"branch":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"plan":{"type":"string"}}}));
+            }
+        }
+        "release-track" | "start-release" | "retry-release" | "system-update" => {
+            if op.name != "retry-release" {
+                fields["track"] = json!({"enum":["installed","stable","prerelease"],"description":"Канал установщика, стабильные версии или предрелизы"});
+            }
+            if op.name != "release-track" {
+                fields["accept_prerelease"] = json!({"type":"boolean","description":"Для установки предварительной версии явно передайте true"});
+            }
+            if op.name == "system-update" {
+                fields["action"] = json!({"enum":["status","check","apply","rollback"]});
+            }
+        }
         "unit-plan" | "unit-apply" => {
             fields["action"] = json!({"enum":["enable","disable","limits"]});
             fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{
@@ -569,6 +642,22 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "app-update-plan" | "app-update-start" => {
             fields["targets"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["node","id"],"properties":{"node":{"type":"string"},"id":{"type":"string"}}}});
+        }
+        "dependency-plan" | "dependency-apply" => {
+            fields["reference"] = json!({"type":"string","maxLength":240,"description":"Ветка, тег или полный SHA Git. Для Docker образ из того же репозитория с тегом или digest. Для Compose без Git оставьте строку пустой."});
+            fields["release"] =
+                json!({"type":"string","description":"Действующий релиз из dependencies."});
+            fields["expires"] = json!({"type":"integer","description":"Срок действия плана в секундах Unix. Для новой проверки не передавайте."});
+            if op.name == "dependency-apply" {
+                fields["confirm"] = json!({"const":true});
+                fields["plan"] = json!({"type":"string","description":"Идентификатор из dependency-plan. Применяется только после одобрения владельца."});
+            }
+        }
+        "package-requirements" => {
+            fields["method"] = json!({"enum":["docker","compose","systemd"]});
+            fields["git"] = json!({"type":"boolean","description":"Нужен репозиторий Git. URL и данные доступа не передаются."});
+            fields["ssh"] =
+                json!({"type":"boolean","description":"Нужен клиент OpenSSH для репозитория."});
         }
         "package-install-plan" | "package-install" => {
             fields["component"] = json!({"type":"string","enum":crate::packages::COMPONENTS});
@@ -599,7 +688,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
         fields.insert("minutes".into(), json!({"type":"integer","enum":[1,5]}));
         required.push("minutes");
     }
-    json!({"type":"object","properties":fields,"required":required,"additionalProperties":true})
+    let extensible = !matches!(op.name, "dependency-branch-plan" | "dependency-branch");
+    json!({"type":"object","properties":fields,"required":required,"additionalProperties":extensible})
 }
 
 fn contract(actor: &Actor) -> Value {
