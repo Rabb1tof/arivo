@@ -610,7 +610,8 @@ for (const [action, label, warning] of [
   on(action, async (id, button) => {
     const node = state.node;
     const server = nodeName(state.nodes.find((n) => n.id === node) || { id: node });
-    const message = action === 'stop' ? await stopMessage(warning, 'instance', id) : warning;
+    const message =
+      action === 'stop' ? await stopMessage(warning, 'instance', id, button) : warning;
     if (!button.isConnected || state.node !== node) return;
     confirmAction(label + ' ' + id + ' · ' + server + '?', message, label, async () => {
       if (!button.isConnected || state.node !== node)

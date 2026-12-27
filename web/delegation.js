@@ -658,7 +658,7 @@ on('member-lifecycle', async (value, b) => {
   const [id, action] = value.split('|');
   const node = state.node;
   const warning = title(node) + ' · ' + id;
-  const message = action === 'stop' ? await stopMessage(warning, 'instance', id) : warning;
+  const message = action === 'stop' ? await stopMessage(warning, 'instance', id, b) : warning;
   if (!b.isConnected || node !== state.node) return;
   confirmAction(b.textContent + '?', message, b.textContent, async () => {
     if (!b.isConnected || node !== state.node)
