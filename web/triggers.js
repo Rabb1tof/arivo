@@ -24,14 +24,14 @@ import { panel, state, call, refresh } from './client.js';
 import { nodeName } from './targets.js';
 
 const signals = [
-  ['service', 'Служба или контейнер остановлены'],
-  ['disk', 'Диск заполнен выше порога'],
+  ['service', 'Сервис остановлен'],
+  ['disk', 'Диск заполнен до порога'],
   ['updates', 'Доступны обновления'],
 ];
 const actions = {
-  notify: 'Отправить уведомление',
+  notify: 'Уведомить',
   restart: 'Перезапустить один раз',
-  cleanup: 'Запросить очистку у владельца',
+  cleanup: 'Запросить очистку',
 };
 const statuses = {
   failed: 'Ошибка',

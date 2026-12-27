@@ -162,6 +162,33 @@ class Workflow(PanelCase):
         self.assertTrue(restored["paused"])
         self.assertTrue(any("приостановлено" in e["message"] for e in self.owner.node("events",dict(kind="alert"))))
 
+    def test_trigger_uses_its_authorizing_group_and_pauses_when_that_group_is_removed(self):
+        from http_smoke import Panel
+        import secrets
+        group = self.panel("team", action="group-create", name="Service operations", role="operator",
+                           policy=policy(zones=["triggers","servers"], rights=["read","change"],mode="allow"))["group"]
+        invitation = self.panel("team", action="invite", name="operator", role="viewer",
+                                groups=[group["id"]], policy=policy(zones=["applications"]))
+        guest = Panel(self.owner.base)
+        guest.token=guest.send("auth/join",dict(name="operator",password=secrets.token_urlsafe(20),
+                                                code=invitation["code"]))["token"]
+        spec=dict(name="Disk",signal="disk",action="notify",threshold=1,delay=0,cooldown=1,dry_run=True)
+        pending=guest.send("panel/trigger-save",operation(node="local",rule=spec),202)
+        self.assertEqual(pending["state"],"pending")
+        self.panel("decision",id=pending["operation_id"],approve=True)
+        row=guest.send("panel/trigger-list",{"node":"local"})["items"][0]
+        def check(rule):
+            return self.panel("trigger-check", id=rule["id"], node="local",generation=rule["generation"])
+        active=check(row)
+        self.assertFalse(active["paused"])
+        self.assertTrue(active["last_sample"])
+        preview=self.panel("team",action="group-delete",id=group["id"],preview=True)
+        self.panel("team",action="group-delete",id=group["id"],plan=preview["plan"],confirm=True)
+        guest.node("overview",expected=401)
+        stopped=check(active)
+        self.assertTrue(stopped["paused"])
+        self.assertEqual(stopped["last"]["status"],"revoked")
+
     def test_plan_is_read_only_until_confirmed_and_time_slot_can_be_cancelled(self):
         source=dict(servers=[dict(node="local")],min_free_mib=1)
         self.assertIsNone(self.panel("care-status")["plan"])
