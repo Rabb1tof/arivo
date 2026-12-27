@@ -135,7 +135,10 @@ def check_outline():
         label = "Live client"
         credential = issue_once(panel, app, "issue-key", name=label)
         assert credential.startswith("ss://")
-        row = next(v for v in listing(panel, app)["entries"] if v["title"] == label)
+        from lab_network_templates import verified_snapshot
+        verified_snapshot(panel, app)
+        row = next(v for v in listing(panel, app, True)["entries"] if v["title"] == label)
+        clean_history(credential)
         op, body = reviewed(panel, app, "revoke-key", target=row["target"])
         assert op == "client-revoke"
         grant = policy(zones=["clients"], rights=["read", "delete"], mode="allow",

@@ -309,12 +309,11 @@ fn release(index: &Value, preview: bool) -> Option<(&str, &str, &str)> {
                         })
                         .map(|a| (name, a))
                 })?;
-            Some((
-                field(row, "published_at"),
-                tag,
-                name,
-                field(asset, "digest"),
-            ))
+            // Catalog revisions use the source commit time. A delayed or
+            // retried build can publish an older revision after a newer one.
+            let published = field(row, "published_at");
+            let commit = row["created_at"].as_str().unwrap_or(published);
+            Some(((commit, published), tag, name, field(asset, "digest")))
         })
         .max_by_key(|r| r.0)
         .map(|(_, tag, name, hash)| (tag, name, hash))
@@ -763,6 +762,30 @@ mod tests {
         }
         worker.abort();
         Ok(())
+    }
+
+    #[test]
+    fn catalog_order_tracks_signed_revision_even_if_an_older_build_finishes_later() {
+        let releases = json!([
+            {"tag_name":"v0.11.0-rc.1","prerelease":true,
+             "created_at":"2026-12-27T11:11:47Z","published_at":"2026-12-27T12:45:21Z",
+             "assets":[{"name":"arivo-catalog.json","state":"uploaded"}]},
+            {"tag_name":"v0.11.1-rc.1","prerelease":true,
+             "created_at":"2026-12-27T11:56:30Z","published_at":"2026-12-27T12:39:15Z",
+             "assets":[{"name":"arivo-catalog.json","state":"uploaded"}]},
+            {"tag_name":"catalog-3","prerelease":false,
+             "created_at":"2026-12-26T14:00:00Z","published_at":"2026-12-26T15:00:00Z",
+             "assets":[{"name":"arivo-catalog.json","state":"uploaded"}]},
+        ]);
+        assert_eq!(release(&releases, true).unwrap().0, "v0.11.1-rc.1");
+        assert_eq!(release(&releases, false).unwrap().0, "catalog-3");
+        let mut pending = releases.clone();
+        pending[1]["assets"][0]["state"] = json!("starter");
+        assert_eq!(release(&pending, true).unwrap().0, "v0.11.0-rc.1");
+        let mut updated = releases;
+        updated[2]["created_at"] = json!("2026-12-27T12:00:00Z");
+        updated[2]["published_at"] = json!("2026-12-27T12:01:00Z");
+        assert_eq!(release(&updated, true).unwrap().0, "catalog-3");
     }
 
     #[test]

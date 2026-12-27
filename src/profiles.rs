@@ -29,6 +29,18 @@ struct Profile {
     id: Uuid,
     revision: Uuid,
     settings: Settings,
+    // Existing and owner-defined profiles are shared definitions. Personal
+    // drafts belong to the issuing principal, independently of display names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<Uuid>,
+}
+impl Profile {
+    fn visible(&self, source: &Origin) -> bool {
+        source.owner || self.author.is_none() || self.author == source.member
+    }
+    fn public(&self) -> Value {
+        json!({"id":self.id,"revision":self.revision,"settings":self.settings})
+    }
 }
 
 impl Settings {
@@ -138,6 +150,11 @@ impl Settings {
             }
         }
         if let Some(backup) = &self.backup {
+            let id = field(data, "instance");
+            ensure!(
+                id.is_empty() || project_visible(policy, node, id),
+                "Инстанс недоступен для этого назначения"
+            );
             for (scope, name) in [
                 ("node", "backup-status"),
                 ("node", "projects"),
@@ -165,12 +182,23 @@ async fn load(s: &Web, id: Uuid) -> Result<Profile> {
         .await?
         .context("Профиль удалён")
 }
-pub(super) async fn authorize(s: &Web, p: &Policy, action: &str, data: &Value) -> Result<()> {
+pub(super) async fn authorize(
+    s: &Web,
+    p: &Policy,
+    origin: &Origin,
+    action: &str,
+    data: &Value,
+) -> Result<()> {
+    if action == "profile-list" || (action == "profile-save" && field(data, "id").is_empty()) {
+        return Ok(());
+    }
+    let profile = load(s, uuid(data)?).await?;
+    ensure!(profile.visible(origin), "Профиль недоступен");
     if matches!(
         action,
         "profile-review" | "profile-exceptions" | "profile-apply"
     ) {
-        let config = load(s, uuid(data)?).await?.settings;
+        let config = profile.settings;
         config.rights(p, action, data)?;
         if config.thresholds.is_some() || config.backup.is_some() {
             // These nested operations are hub-wide in the base registry.
@@ -462,7 +490,7 @@ struct Review {
 }
 impl Review {
     fn public(&self) -> Value {
-        json!({"profile":self.profile,"name":self.server,"created":self.created,"exceptions":self.exceptions,
+        json!({"profile":self.profile.public(),"name":self.server,"created":self.created,"exceptions":self.exceptions,
             "rows":self.rows,"plan":self.plan,"instances":self.bindings})
     }
     fn selected(&self, data: &Value) -> Result<Vec<&Row>> {
@@ -665,7 +693,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
     let db = &s.node.db;
     if action == "profile-list" {
         return Ok(
-            json!({"profiles":db.list::<Profile>("profile:").await?,"components":crate::packages::COMPONENTS}),
+            json!({"profiles":db.list::<Profile>("profile:").await?.iter().filter(|p|p.visible(&source)).map(Profile::public).collect::<Vec<_>>(),"components":crate::packages::COMPONENTS}),
         );
     }
     let _hold = s.maintenance.profiles.lock().await;
@@ -675,12 +703,17 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         )?;
         settings.validate()?;
         let mut all = db.list::<Profile>("profile:").await?;
+        let mut author = if source.owner { None } else { source.member };
         let id = if field(&data, "id").is_empty() {
             ensure!(all.len() < 64, "Можно сохранить до 64 профилей");
             Uuid::new_v4()
         } else {
             let id = uuid(&data)?;
-            let previous = all.iter().find(|p| p.id == id).context("Профиль удалён")?;
+            let previous = all
+                .iter()
+                .find(|p| p.id == id && p.visible(&source))
+                .context("Профиль удалён или недоступен")?;
+            author = previous.author;
             ensure!(
                 data["revision"] == json!(previous.revision),
                 "Профиль изменился"
@@ -698,6 +731,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         );
         let profile = Profile {
             id,
+            author,
             settings,
             revision: Uuid::new_v4(),
         };
@@ -707,10 +741,11 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             format!("Сохранён профиль · {}", profile.settings.name),
         )
         .await?;
-        return Ok(json!(profile));
+        return Ok(profile.public());
     }
     let id = uuid(&data)?;
     let profile = load(s, id).await?;
+    ensure!(profile.visible(&source), "Профиль недоступен");
     if action == "profile-delete" {
         ensure!(
             data["confirm"] == true && data["revision"] == json!(profile.revision),
@@ -732,7 +767,12 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         return Ok(json!({"ok":true}));
     }
     let node = text(&data, "node")?;
-    let report = review(s, &data, profile).await?;
+    let mut report = review(s, &data, profile).await?;
+    if let Some(policy) = source.policy(s).await? {
+        report
+            .bindings
+            .retain(|id| project_visible(&policy, node, id));
+    }
     match action {
         "profile-review" => Ok(report.public()),
         "profile-exceptions" => {

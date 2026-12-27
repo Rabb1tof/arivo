@@ -32,6 +32,41 @@ def deploy(panel, cfg, edit=False):
     return mutate(panel, "deploy", config=cfg, edit=edit, preview=preview["hash"])
 
 
+def verified_snapshot(panel, app):
+    """Reusable by the Outline client suite on the same disposable runner."""
+    assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    target, release = app["id"], app["runtime"]["release"]
+    info = panel.node("backup-status")
+    assert info["installed"] and info["executor"]
+    if not info.get("settings"):
+        settings = dict(kind="local", namespace="net-" + uuid.uuid4().hex[:8],
+                        password=secrets.token_urlsafe(27), keep=2)
+        mutate(panel, "backup-save", initialize=True, settings=settings, stored=True)
+    saved = mutate(panel, "backup-create", id=target, release=release, confirm=True)
+    volumes = {"headscale":{"data"}, "adguard-home":{"settings","work"}, "outline":{"state"}}
+    assert set(saved["volumes"]) == volumes[app["template"]] and not saved["checked"]
+    if app["template"] == "headscale":
+        assert any(name.endswith(".db") for name in saved["exports"])
+    verified = mutate(panel, "backup-verify", id=target, snapshot=saved["snapshot"], confirm=True)
+    assert verified["item"]["checked"] >= saved["created"]
+    proof = verified["result"]
+    assert proof["isolated"] and proof["services"] == 1 and proof.get("trial") is None
+    assert proof["volumes"] == len(saved["volumes"])
+    assert proof["port"] == {"headscale":8080, "adguard-home":3000, "outline":9091}[app["template"]]
+    assert not docker("ps", "--all", "--quiet", "--filter", "name=arivo-check-")
+    assert not docker("volume", "ls", "--quiet", "--filter", "name=arivo-check-")
+    assert any(v["snapshot"] == saved["snapshot"] and v["checked"]
+               for v in mutate(panel, "backup-refresh")["items"])
+    current = projects(panel)[target]
+    assert current["runtime"]["running"] and current["runtime"]["release"] == release
+    review = panel.node("template-plan", {"id":target})
+    assert review["installed"] == current["template_hash"] and not review.get("needs_backup")
+    assert set(review["volumes_before"]) == set(saved["volumes"])
+    if review["changed"]:
+        assert review["backup"] == saved["snapshot"]
+    print("ok  verified encrypted snapshot, private health and template review", app["template"])
+
+
 def check_headscale(panel):
     name = "headscale" + uuid.uuid4().hex[:6]
     host = name + ".test"
@@ -59,6 +94,8 @@ def check_headscale(panel):
             assert app["runtime"]["release"] != old_release
             assert mutate(panel, "verify-instance", id=target, release=app["runtime"]["release"])
             registered(docker, app["runtime"]["primary"].split(":", 1)[1], member)
+            verified_snapshot(panel, app)
+            registered(docker, projects(panel)[target]["runtime"]["primary"].split(":", 1)[1], member)
             import lab_clients
             lab_clients.check_headscale(panel, app)
             print("ok  Headscale HTTPS and actual node retained through restart and deployment")
@@ -175,6 +212,9 @@ def check_adguard(panel):
             eventually(login)
             test("3", "2")
             mutate(panel, "lifecycle", id=target, action="rollback")
+            eventually(login)
+            test("3", "2")
+            verified_snapshot(panel, projects(panel)[target])
             eventually(login)
             test("3", "2")
             gate = docker("ps", "--filter", "label=com.docker.compose.project="+key(app),

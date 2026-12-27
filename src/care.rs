@@ -123,6 +123,13 @@ impl Request {
             }
             if !host.backups.is_empty() || !host.apps.is_empty() {
                 require("node", "projects", empty)?;
+                ensure!(
+                    host.apps
+                        .iter()
+                        .chain(&host.backups)
+                        .all(|id| project_visible(policy, &host.node, id)),
+                    "Инстанс недоступен для этого назначения"
+                );
             }
             if !host.backups.is_empty() {
                 require("node", "backup-status", empty)?;
@@ -193,7 +200,19 @@ impl Step {
         }
     }
     fn public(&self) -> Value {
-        json!({"index":self.index,"kind":self.kind,"object":self.object,"label":self.label,"impact":self.warning,
+        let recovery = if self.state != "failed"
+            || self.kind == "check"
+            || self.kind == "app" && self.planned["update"] != true
+        {
+            ""
+        } else if self.receipt.is_some() {
+            "applied"
+        } else if self.dispatch.is_some() {
+            "unknown"
+        } else {
+            "not_started"
+        };
+        json!({"index":self.index,"kind":self.kind,"object":self.object,"label":self.label,"impact":self.warning,"recovery":recovery,
             "planned":self.planned,"state":self.state,"at":self.at,"message":self.message,
             "reboot":self.receipt.as_ref().is_some_and(|v|v.reboot),"applied":self.receipt.is_some()})
     }
@@ -244,9 +263,26 @@ impl Plan {
             "created":self.spec.created,"start":self.spec.start,"end":self.spec.end,"message":self.message,"risk":self.risk(),
             "steps":self.steps.iter().map(Step::public).collect::<Vec<_>>(),"blocked":self.blocked,"next":self.next(),"cycle":self.cycle})
     }
+    // care-stop requests a pause for active plans but cancels the rest of
+    // an already paused plan. Never carry the same confirmation across that
+    // boundary, even if a failed worker (rather than a person) paused it.
+    fn pause(&mut self) {
+        self.state = "paused".into();
+        self.cycle += 1;
+    }
+    fn check_control(&mut self, data: &Value, boot: Uuid) -> Result<()> {
+        // care-status projects an interrupted step as paused before the
+        // scheduler persists it. Compare against exactly that same view.
+        self.interrupted(boot);
+        ensure!(
+            data["id"] == self.id && data["cycle"] == self.cycle,
+            "План изменился. Обновите список"
+        );
+        Ok(())
+    }
     fn interrupted(&mut self, boot: Uuid) -> bool {
         if matches!(self.state.as_str(), "running" | "stopping") && self.boot != boot {
-            self.state = "paused".into();
+            self.pause();
             self.message="Панель перезапустилась во время операции. Проверьте журнал и состояние перед продолжением.".into();
             if let Some(i) = self.next() {
                 self.steps[i].state = "failed".into();
@@ -265,7 +301,13 @@ impl Plan {
     }
 }
 
-pub(super) async fn authorize(s: &Web, p: &Policy, action: &str, data: &Value) -> Result<()> {
+pub(super) async fn authorize(
+    s: &Web,
+    p: &Policy,
+    origin: &Origin,
+    action: &str,
+    data: &Value,
+) -> Result<()> {
     match action {
         "care-options" => {
             check(Some(p), "node", "overview", text(data, "node")?, &json!({}))?;
@@ -273,6 +315,13 @@ pub(super) async fn authorize(s: &Web, p: &Policy, action: &str, data: &Value) -
         "care-plan" | "care-start" => Request::parse(data)?.rights(p, action == "care-start")?,
         "care-status" | "care-resume" | "care-stop" => {
             if let Some(previous) = s.node.db.load::<Plan>(SLOT).await? {
+                if !origin.manages(&previous.source) {
+                    ensure!(
+                        action == "care-status",
+                        "Для управления нужен автор плана или владелец"
+                    );
+                    return Ok(());
+                }
                 previous.spec.rights(p, action != "care-status")?;
             }
         }
@@ -304,7 +353,23 @@ pub(super) async fn describe(
         validate(&prepared, data)?;
         Some(prepared)
     } else if matches!(action, "care-stop" | "care-resume") {
-        s.node.db.load::<Plan>(SLOT).await?
+        let mut current = current(s).await?;
+        current.check_control(data, s.maintenance.boot)?;
+        details["Действие"] = json!(if action == "care-resume" {
+            if current
+                .next()
+                .is_some_and(|index| current.steps[index].dispatch.is_some())
+            {
+                "Сверить итог по прежнему номеру без повтора команды. Продолжить только после подтверждения результата"
+            } else {
+                "Продолжить обслуживание"
+            }
+        } else if current.state == "paused" {
+            "Отменить оставшиеся шаги"
+        } else {
+            "Приостановить обслуживание"
+        });
+        Some(current)
     } else {
         None
     };
@@ -380,7 +445,9 @@ async fn options(s: &Web, source: &Origin, node: &str) -> Result<Value> {
     let mut instances = Vec::new();
     if read("node", "projects") {
         if let Ok(apps) = command(s, node, "projects", json!({})).await {
-            instances=apps.as_array().into_iter().flatten().map(|app|json!({"id":app["id"],"backup":app["method"]=="compose",
+            instances=apps.as_array().into_iter().flatten()
+                .filter(|app|p.as_ref().is_none_or(|policy|project_visible(policy,node,field(app,"id"))))
+                .map(|app|json!({"id":app["id"],"backup":app["method"]=="compose",
                 "update":app["runtime"]["running"]==true&&app["template"]!="plainstats"&&(app["method"]!="systemd"||!field(app,"repo").is_empty())})).collect();
         } else {
             warnings.push("Список приложений недоступен");
@@ -723,15 +790,45 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
     Ok((operation.into(), data))
 }
 
-async fn apply(s: &Web, host: &Server, step: &Step) -> Result<Outcome> {
+enum Attempt {
+    Applied(Outcome),
+    NotStarted(String),
+}
+async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<Attempt> {
     let (action, payload) = step
         .dispatch
         .as_ref()
         .context("Нет подготовленного действия")?;
-    let actual = if host.node == "local" {
-        s.node.call(action, payload.clone()).await?
+    // A previous dispatch without a receipt can only be reconciled, never
+    // sent again. This also covers a crash between the checkpoint and send.
+    let first = if reconcile {
+        None
+    } else if host.node == "local" {
+        Some(s.node.call(action, payload.clone()).await)
     } else {
-        s.fleet.call(&host.node, action, payload).await?
+        Some(s.fleet.call(&host.node, action, payload).await)
+    };
+    let actual = match first {
+        Some(Ok(value)) => value,
+        failed => {
+            let query = json!({"action":action,"payload":payload});
+            let receipt = if host.node == "local" {
+                s.node.care_receipt(&query).await
+            } else {
+                s.fleet.care_receipt(&host.node, &query).await
+            };
+            let reason = failed
+                .and_then(Result::err)
+                .map(|err| short(&err))
+                .unwrap_or_default();
+            match receipt {
+                Ok(v) if v["state"] == "done" => v["result"].clone(),
+                Ok(v) if v["state"] == "not_started" => return Ok(Attempt::NotStarted(reason)),
+                _ => bail!(
+                    "Результат не подтверждён. Команду не повторяем. Проверьте сервер и журнал перед новым планом. {reason}"
+                ),
+            }
+        }
     };
     let mut reboot = false;
     let (reference, message) = match action.as_str() {
@@ -779,11 +876,11 @@ async fn apply(s: &Web, host: &Server, step: &Step) -> Result<Outcome> {
         }
         _ => bail!("Неизвестное действие"),
     };
-    Ok(Outcome {
+    Ok(Attempt::Applied(Outcome {
         reference: reference.into(),
         message: message.into(),
         reboot,
-    })
+    }))
 }
 
 async fn current(s: &Web) -> Result<Plan> {
@@ -819,14 +916,23 @@ async fn run_step(s: &Web, plan: &Plan, index: usize) -> Result<String> {
         return Ok("Связь, свободное место и выбранные службы проверены".into());
     }
     if step.receipt.is_none() && !unchanged {
-        if step.dispatch.is_none() {
+        let reconcile = step.dispatch.is_some();
+        if !reconcile {
             step.dispatch = Some(data_for(s, plan, &step).await?);
         }
         plan.recheck(s).await?;
         checkpoint(s, plan, index, &step, true).await?;
-        let result = apply(s, host, &step).await?;
+        match apply(s, host, &step, reconcile).await? {
+            Attempt::Applied(result) => step.receipt = Some(result),
+            Attempt::NotStarted(reason) => {
+                step.dispatch = None;
+                checkpoint(s, plan, index, &step, false).await?;
+                bail!(
+                    "Узел подтвердил, что команда не отправлялась исполнителю. Устраните причину и продолжите. {reason}"
+                );
+            }
+        }
         step.dispatch = None;
-        step.receipt = Some(result);
         checkpoint(s, plan, index, &step, false).await?;
     }
     guard(s, plan, step.index).await?;
@@ -957,7 +1063,7 @@ async fn advance(s: &Web) -> Result<bool> {
         }
         let index = live.next().context("Нет следующего этапа")?;
         if live.spec.end <= now() {
-            live.state = "paused".into();
+            live.pause();
             live.message = "Окно обслуживания закрыто. Подготовьте новый план.".into();
             db.save(SLOT, &live).await?;
             drop(_hold);
@@ -984,27 +1090,24 @@ async fn advance(s: &Web) -> Result<bool> {
     step.at = now();
     step.state = if success { "done" } else { "failed" }.into();
     step.message = details.clone();
-    let host = &latest.spec.servers[step.index];
+    let host = step.index;
     latest.message = format!(
         "{} · {} · {details}",
         latest.title[step.index].name, step.label
     );
-    latest.state = if !success {
-        "paused"
+    if !success || (latest.state == "stopping" && latest.next().is_some()) {
+        latest.pause();
     } else if latest.next().is_none() {
-        "done"
-    } else if latest.state == "stopping" {
-        "paused"
+        latest.state = "done".into();
     } else {
-        "waiting"
+        latest.state = "waiting".into();
     }
-    .into();
     db.save(SLOT, &latest).await?;
     drop(_hold);
     db.record(
         "schedule",
         Some((
-            &host.node,
+            &latest.spec.servers[host].node,
             "scheduler",
             if success { "done" } else { "failed" },
         )),
@@ -1055,11 +1158,17 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         "care-options" => return options(s, &source, text(&data, "node")?).await,
         "care-plan" => return Ok(review(s, source, &data).await?.public()),
         "care-status" => {
-            let result = db.load::<Plan>(SLOT).await?.map(|mut p| {
-                p.interrupted(s.maintenance.boot);
-                p.public()
-            });
-            return Ok(json!({"plan":result}));
+            let Some(mut plan) = db.load::<Plan>(SLOT).await? else {
+                return Ok(json!({"plan":null}));
+            };
+            if !source.manages(&plan.source) {
+                return Ok(json!({"plan":null,"busy":plan.busy()}));
+            }
+            if let Some(policy) = source.policy(s).await? {
+                plan.spec.rights(&policy, false)?;
+            }
+            plan.interrupted(s.maintenance.boot);
+            return Ok(json!({"plan":plan.public()}));
         }
         _ => {}
     }
@@ -1087,15 +1196,12 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         );
         p
     } else {
-        let mut p = prior
-            .take()
-            .filter(|r| data["id"] == r.id && data["cycle"] == r.cycle)
-            .context("План изменился. Обновите список")?;
+        let mut p = prior.take().context("План изменился. Обновите список")?;
+        p.check_control(&data, s.maintenance.boot)?;
         ensure!(
             source.manages(&p.source),
             "Для этого плана нужен его автор или владелец"
         );
-        p.interrupted(s.maintenance.boot);
         p
     };
     match action {
@@ -1118,15 +1224,14 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             }
         }
         "care-stop" => {
-            plan.state = match plan.state.as_str() {
-                "waiting" => "paused",
-                "running" => "stopping",
-                "paused" => "cancelled",
+            match plan.state.as_str() {
+                "waiting" => plan.pause(),
+                "running" => plan.state = "stopping".into(),
+                "paused" => {
+                    plan.state = "cancelled".into();
+                    plan.cycle += 1;
+                }
                 _ => bail!("Остановка недоступна на текущем этапе"),
-            }
-            .into();
-            if plan.state != "stopping" {
-                plan.cycle += 1;
             }
             plan.message = if plan.state == "cancelled" {
                 "Оставшиеся шаги отменены"
