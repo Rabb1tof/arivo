@@ -302,6 +302,18 @@ pub fn detect(root: &Path, files: &[String]) -> Value {
     json!(result)
 }
 
+/// Installing the pinned file server is part of an explicit deployment
+/// of the built-in static profile, never of discovery or a preview.
+pub(crate) fn needs_file_server(cfg: &Config) -> bool {
+    cfg.method == crate::deploy::Method::Systemd
+        && !cfg.repo.is_empty()
+        && cfg.template.is_empty()
+        && [".", "dist", "public"].into_iter().any(|dir| {
+            let profile = site(dir);
+            cfg.start == profile.start && cfg.build == profile.build
+        })
+}
+
 /// Only preserve commands known to be literal, reusable defaults. Arbitrary
 /// commands may contain inline credentials and always require fresh input.
 pub(crate) fn reusable(command: &str) -> bool {
@@ -440,6 +452,15 @@ mod tests {
         }
         let site = profiles.iter().find(|p| p["id"] == "static").unwrap();
         assert!(field(site, "start").contains("public/.arivo-public"));
+        let mut native: Config = serde_json::from_value(json!({
+            "project":"site","instance":"prod","method":"systemd",
+            "repo":"https://git.example.test/team/site.git","branch":"main",
+            "build":site["build"],"start":site["start"],"port":8080
+        }))?;
+        native.validate()?;
+        assert!(needs_file_server(&native));
+        native.build.push_str(" && echo different");
+        assert!(!needs_file_server(&native));
         assert!(field(site, "build").contains("-type f"));
         assert!(field(site, "build").contains("-prune"));
         assert!(

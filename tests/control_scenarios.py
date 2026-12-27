@@ -182,6 +182,10 @@ class Delegation(unittest.TestCase):
         check=dict(method="compose",git=True,ssh=True)
         self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",check)["reason"])
         self.owner.node("package-requirements",dict(method="shell"),400)
+        self.owner.node("package-requirements",dict(method="systemd",runtime="shell"),400)
+        self.owner.node("package-requirements",dict(method="docker",runtime="node"),400)
+        for runtime in ["python","python-venv","node","dotnet"]:
+            self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",dict(method="systemd",runtime=runtime))["reason"])
         self.owner.node("package-requirements",dict(method="systemd",git="yes"),400)
         self.owner.node("package-requirements",dict(method="systemd",command="unexpected"),400)
         self.owner.node("package-requirements",dict(method="systemd",git=False,ssh=True),400)

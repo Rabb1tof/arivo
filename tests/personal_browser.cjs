@@ -69,14 +69,29 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   const apps = [app],
     writes = [],
     deploys = [];
+  const toolChecks = [];
   let saved = false;
   const routes =
-    /\/(?:nodes\/local\/(?:projects|personal-preview|detect|preview|deploy)|panel\/personal-[a-z-]+)$/;
+    /\/(?:nodes\/local\/(?:projects|package-requirements|personal-preview|detect|preview|deploy)|panel\/personal-[a-z-]+)$/;
   await page.route(routes, async (r) => {
     const op = r.request().url().split('/').pop(),
       d = r.request().postDataJSON();
     const send = (json) => r.fulfill({ json });
     if (op === 'projects') return send(apps);
+    if (op === 'package-requirements') {
+      toolChecks.push(d);
+      return send({
+        manager: 'apt',
+        tools: d.runtime
+          ? [
+              { kind: 'python', ready: true, required: true, providers: ['python3'] },
+              ...(d.runtime === 'python-venv'
+                ? [{ kind: 'venv', ready: true, required: true, providers: ['python3-venv'] }]
+                : []),
+            ]
+          : [],
+      });
+    }
     if (op === 'personal-preview') {
       assert.deepEqual(d, { id: app.id, release: app.runtime.release });
       return send(draft);
@@ -248,6 +263,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('apply-profile', 'python-worker').click();
     assert.equal(await by('#domain-fields').isVisible(), false);
     await act('apply-profile', 'python-bot').click();
+    await by('[data-deploy-tools] summary').filter({ hasText: 'Компоненты готовы' }).waitFor();
+    assert.deepEqual(toolChecks.at(-1), {
+      method: 'systemd',
+      git: true,
+      ssh: false,
+      runtime: 'python-venv',
+    });
     await by('#command-hint').getByText('exec python3 bot.py').waitFor();
     assert.equal(await by('[name=port]').isVisible(), false);
     await shot('code-profile-bot');

@@ -62,6 +62,35 @@ def polling(panel, url, path, run, commit):
         assert root("cat", "/var/lib/" + key(source) + "/profile") == secret
         assert projects(panel)[source["id"]]["runtime"]["release"] == source["runtime"]["release"]
         print("ok  polling bot starts without port, webhook needs an address, template creates isolated instance")
+        # A site serves only its public output, with Caddy as an unprivileged
+        # project process. No change to the server's proxy mode or DNS.
+        from lab_domains import free_port
+        from urllib.request import build_opener, ProxyHandler
+        from urllib.error import HTTPError
+        web = path / "public"
+        web.mkdir()
+        (web / "index.html").write_text("arivo-static-fixture")
+        (web / ".env").write_text("skip-me")
+        (web / "link.html").symlink_to(".env")
+        commit(path,"static site")
+        files = mutate(panel,"detect",repo=url,branch=project)
+        static=next(p for p in files["profiles"] if p["id"]=="static")
+        port=free_port()
+        site=mutate(panel,"deploy",config=dict(project=project,instance="site",method=static["method"],
+            repo=url,branch=project,build=static["build"],start=static["start"],port=port,health="/"))
+        apps.append(site)
+        assert site["runtime"]["endpoint"]=="127.0.0.1:"+str(port)
+        client=build_opener(ProxyHandler({}))
+        base="http://127.0.0.1:"+str(port)
+        with client.open(base+"/",timeout=8) as response:
+            assert response.read()==b"arivo-static-fixture"
+        for name in ("/.env","/link.html"):
+            try:
+                client.open(base+name,timeout=8)
+                raise AssertionError("Private file presented by static site")
+            except HTTPError as exc:
+                assert exc.code==404
+        print("ok  isolated local static site profile without hidden files or symbolic links")
     finally:
         run(path, "git", "switch", "main")
         for app in reversed(apps):

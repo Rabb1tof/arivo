@@ -12,6 +12,11 @@ const labels = {
   docker: 'Docker Engine',
   compose: 'Docker Compose',
   buildx: 'Docker Buildx',
+  python: 'Python 3',
+  venv: 'Виртуальное окружение Python',
+  node: 'Node.js',
+  npm: 'npm',
+  dotnet: '.NET SDK',
 };
 const contexts = new WeakMap(),
   dialogs = new WeakMap(),
@@ -117,9 +122,9 @@ async function probe(ctx) {
   draw(ctx);
 }
 
-function check(el, nodes, method, git, ssh) {
+function check(el, nodes, method, git, ssh, runtime) {
   if (!el) return;
-  const requirements = { method, git, ssh };
+  const requirements = { method, git, ssh, ...(runtime ? { runtime } : {}) };
   const signature = JSON.stringify([nodes, requirements]);
   const old = contexts.get(el);
   if (old?.signature === signature) return;
@@ -142,7 +147,14 @@ export function checkDraft(f) {
   } catch {
     /* The form reports invalid selections before submission. */
   }
-  check(el, nodes, f.elements.method.value, git, git && sshLink(f.elements.repo.value));
+  const method = f.elements.method.value;
+  const profile = git && method === 'systemd' ? f.code?.item?.id : '';
+  let runtime;
+  if (profile === 'fastapi' || profile?.startsWith('python-'))
+    runtime = f.elements.build.value.includes('-m venv') ? 'python-venv' : 'python';
+  else if (profile === 'node' || profile?.startsWith('node-')) runtime = 'node';
+  else if (profile === 'dotnet') runtime = 'dotnet';
+  check(el, nodes, method, git, git && sshLink(f.elements.repo.value), runtime);
 }
 export function checkProject(p) {
   check($('#instance-tools'), [state.node], p.method, !!p.repo, sshLink(p.repo));

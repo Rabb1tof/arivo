@@ -70,7 +70,7 @@ export function useProfile(f, item, mode) {
       }
       <p role="status">${message}</p>
       ${bot ? html`<small>Выберите режим, который поддерживает код бота. Токен добавьте в переменные окружения в «Профи».</small>` : ''}
-      ${item.id === 'static' ? html`<small>Нужен исполняемый файл Caddy в /usr/local/lib/arivo/. Опубликуем только файлы сайта. Проверьте перечень расширений в команде сборки.</small>` : ''}
+      ${item.id === 'static' ? html`<small>При развёртывании Arivo при необходимости скачает и проверит Caddy для раздачи файлов. Режим прокси сервера сохранится. Проверьте список публичных расширений в команде сборки.</small>` : ''}
       ${mode === 'webhook' && external ? toggle('external_https', 'Мой HTTPS-прокси направит запросы на порт приложения.', false) : ''}
       <div>${button('code-profile-edit', 'Команды и переменные')}</div>
     </div>`,

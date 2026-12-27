@@ -476,6 +476,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("method", "string", true),
             ("git", "boolean", false),
             ("ssh", "boolean", false),
+            ("runtime", "string", false),
         ],
         "package-install-plan" => &[("component", "string", true)],
         "package-upgrade-plan" => &[
@@ -803,6 +804,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "package-requirements" => {
             fields["method"] = json!({"enum":["docker","compose","systemd"]});
+            fields["runtime"] = json!({"enum":["python","python-venv","node","dotnet"],"description":"Проверить инструменты для запуска системной службы. Команды проекта не выполняются."});
             fields["git"] = json!({"type":"boolean","description":"Нужен репозиторий Git. URL и данные доступа не передаются."});
             fields["ssh"] =
                 json!({"type":"boolean","description":"Нужен клиент OpenSSH для репозитория."});

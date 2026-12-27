@@ -102,6 +102,8 @@ pub enum Task {
         method: crate::deploy::Method,
         git: bool,
         ssh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime: Option<crate::deploy_tools::RuntimeTools>,
     },
     ReadDeployment {
         id: String,
@@ -560,9 +562,12 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
         Task::Software => Ok(json!(crate::software::scan(true).await?)),
         Task::DeploymentIndex => Ok(json!(crate::runtime::deployment_index(root)?)),
-        Task::DeployTools { method, git, ssh } => {
-            crate::deploy_tools::inspect(method, git, ssh).await
-        }
+        Task::DeployTools {
+            method,
+            git,
+            ssh,
+            runtime,
+        } => crate::deploy_tools::inspect(method, git, ssh, runtime).await,
         Task::ReadDeployment { id, fingerprint } => {
             let _guard = crate::runtime::lock_raw(root)?;
             let item = crate::runtime::active(root, &id)?;

@@ -834,6 +834,11 @@ async fn stage(
         }
     }
     if c.method == Method::Systemd {
+        if crate::code_profiles::needs_file_server(c) {
+            crate::routes::provision(root)
+                .await
+                .context("Не удалось подготовить файловый сервер Caddy для статического сайта")?;
+        }
         if c.repo.is_empty() {
             let src = inside(Path::new(SOURCES), &c.source)?;
             ensure!(

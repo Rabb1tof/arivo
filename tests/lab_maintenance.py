@@ -16,6 +16,9 @@ def packages(panel):
     assert tools["ssh"]["providers"]==["openssh-client"] and tools["git"]["ready"]
     assert tools["docker"]["ready"] and tools["compose"]["ready"],tools
     assert "docker-compose-plugin" in tools["compose"]["providers"]
+    python=panel.node("package-requirements",dict(method="systemd",runtime="python-venv"))
+    assert python["tools"][0]["kind"]=="python" and python["tools"][0]["ready"]
+    assert python["tools"][1]["providers"]==["python3-venv"]
     review=mutate(panel,"advisory-check",vendor=True)
     evidence=panel.node("advisories")
     assert review["count"]>=1 and evidence["checked"]==review["checked"]
