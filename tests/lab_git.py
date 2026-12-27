@@ -127,7 +127,7 @@ def check_actions(p, url, path):
     common = dict(repo=url, branch="main")
     hints = mutate(p, "detect", **common)
     assert set(hints["files"]) == {"Dockerfile", "compose.yaml", "Makefile"}
-    assert not mutate(p, "detect", directory="manual", **common)["files"]
+    assert mutate(p, "detect", directory="manual", **common)["files"] == ["requirements.txt"]
     assert project_rows() == {}
     print("ok  git_detect_without_build")
     run(path, "git", "switch", "-c", "dev")
