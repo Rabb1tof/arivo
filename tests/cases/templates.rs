@@ -44,7 +44,7 @@ fn catalog_includes_original_and_all_new_installable_recipes() -> Result<()> {
     let records = listing.as_array().unwrap();
     assert!(records.len() >= 22);
     assert_eq!(
-        std::fs::read_dir("templates")?
+        std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates"))?
             .flatten()
             .filter(|e| e.path().join("compose.yaml").is_file())
             .count(),
