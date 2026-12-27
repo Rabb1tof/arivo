@@ -730,6 +730,35 @@ input[aria-invalid='true'] {
 #project-source {
   gap: 15px;
 }
+.personal-file {
+  max-height: 16rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+#code-profile:empty,
+#code-choices + .actions:empty {
+  display: none;
+}
+#code-choices [aria-pressed='true'] {
+  border-color: var(--cta);
+}
+.launch-profile {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: 12px;
+  border-radius: 12px;
+}
+.launch-profile label span,
+.launch-profile small {
+  overflow-wrap: anywhere;
+}
+.launch-profile p {
+  margin: 0;
+}
+.launch-profile .seg {
+  flex-wrap: wrap;
+}
 .deploy-tools {
   padding: 10px 12px;
   background: var(--bg);

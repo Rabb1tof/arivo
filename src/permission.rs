@@ -34,6 +34,7 @@ impl Op {
     }
     pub fn per_server(&self) -> bool {
         self.scope == "node"
+            || self.name.starts_with("personal-")
             || self.name.starts_with("probe-")
             || self.name.starts_with("migration-")
             || matches!(
@@ -78,6 +79,8 @@ impl Op {
                 | "care-stop"
                 | "ports-apply"
                 | "catalog-apply"
+                | "personal-save"
+                | "personal-delete"
                 | "template-apply"
                 | "dependency-apply"
                 | "backup-save"
@@ -129,6 +132,7 @@ impl Op {
                 "nodes"
                     | "projects"
                     | "templates"
+                    | "code-profiles"
                     | "installed-recipe"
                     | "dependencies"
                     | "dependency-attach"
@@ -1340,6 +1344,48 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "node",
+        "personal-preview",
+        "personal",
+        "read",
+        "Показать переносимые настройки инстанса без секретов",
+    ),
+    Op::new(
+        "panel",
+        "personal-save",
+        "personal",
+        "change",
+        "Сохранить проверенный личный шаблон",
+    ),
+    Op::new(
+        "panel",
+        "personal-templates",
+        "personal",
+        "read",
+        "Список личных шаблонов",
+    ),
+    Op::new(
+        "panel",
+        "personal-template",
+        "personal",
+        "read",
+        "Открыть настройки для независимой установки",
+    ),
+    Op::new(
+        "panel",
+        "personal-delete",
+        "personal",
+        "delete",
+        "Удалить личный шаблон без изменения инстансов",
+    ),
+    Op::new(
+        "node",
+        "code-profiles",
+        "applications",
+        "read",
+        "Пресеты запуска ботов, обработчиков и сайтов из Git",
+    ),
+    Op::new(
+        "node",
         "deployment-tasks",
         "applications",
         "read",
@@ -1364,7 +1410,7 @@ pub static OPS: &[Op] = &[
         "detect",
         "applications",
         "install",
-        "Определить способ запуска из Git",
+        "Проверить файлы Git и получить настройки запуска без исполнения кода",
     ),
     Op::new(
         "node",
@@ -1705,7 +1751,7 @@ impl Policy {
 }
 pub fn resource(op: &Op, data: &Value) -> Result<String> {
     Ok(match op.name {
-        "diagnose" => crate::util::text(data, "id")?.into(),
+        "personal-preview" | "personal-save" | "diagnose" => crate::util::text(data, "id")?.into(),
         "timeline" => field(data, "target").into(),
         "deploy" if data.get("update_id").is_some() => crate::util::text(data, "update_id")?.into(),
         "deploy" | "preview" => {

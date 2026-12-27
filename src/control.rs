@@ -273,7 +273,7 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.name.starts_with("package-")
         || op.name.starts_with("ssh-")
         || op.name.starts_with("linux-account")
-        || op.name == "dependency-plan"
+        || matches!(op.name, "dependency-plan" | "personal-preview")
     {
         return server["control"] == true;
     }
@@ -341,7 +341,16 @@ pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Optio
 async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Result<Mode> {
     let p = &a.policy;
     ensure!(p.operations.contains(&op.id()), Denied);
-    let resource = permission::resource(op, data)?;
+    let resource = if matches!(op.name, "personal-template" | "personal-delete") {
+        ensure!(p.templates.is_empty() && p.permits(node, ""), Denied);
+        // Missing rows must still allow replay of the caller's own completed
+        // deletion receipt. New requests re-read the saved row before approval.
+        crate::personal::saved_origin(&s.node, data)
+            .await?
+            .unwrap_or_default()
+    } else {
+        permission::resource(op, data)?
+    };
     let servers = s.fleet.nodes(&s.node).await?;
     let list = servers.as_array().context("Нет серверов")?;
     let node = if op.name == "nodes" {
@@ -537,6 +546,30 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Групповое обновление требует доступа к приложениям без ограничения по шаблону"
         );
     }
+    if op.name.starts_with("personal-") {
+        ensure!(
+            p.templates.is_empty() && p.permits(node, ""),
+            "Нужен доступ к шаблонам всего выбранного сервера"
+        );
+        let read =
+            permission::lookup("node", "projects").context("Нет операции просмотра проектов")?;
+        ensure!(
+            p.check(read, node, &resource, data)? == Mode::Allow,
+            "Нужен доступ к проектам на выбранном сервере"
+        );
+        if op.name == "personal-save" || op.name == "personal-delete" {
+            let view = if op.name == "personal-save" {
+                permission::lookup("node", "personal-preview")
+            } else {
+                permission::lookup("panel", "personal-template")
+            }
+            .context("Предпросмотр недоступен")?;
+            ensure!(
+                p.check(view, node, &resource, data)? == Mode::Allow,
+                "Нужен доступ к предпросмотру шаблона"
+            );
+        }
+    }
     if op.name == "access-log-full" {
         ensure!(
             p.operations.iter().any(|id| id == "node.access-log"),
@@ -631,6 +664,7 @@ async fn dispatch(
                         | "projects"
                         | "deployment-tasks"
                         | "templates"
+                        | "personal-templates"
                         | "package-list"
                         | "package-requirements"
                         | "backup-status"
@@ -728,6 +762,28 @@ async fn execute(
         panel_call(s, human, op.name, data).await?
     };
     match op.name {
+        "personal-templates" => {
+            let projects = permission::lookup("node", "projects")
+                .context("Нет операции просмотра проектов")?;
+            // Even the summary includes the origin, variable names and plan.
+            // A second grant cannot contribute missing rights to this row.
+            let detail = permission::lookup("panel", "personal-template")
+                .context("Нет операции просмотра шаблона")?;
+            let items = value["items"]
+                .as_array_mut()
+                .context("Нет списка личных шаблонов")?;
+            items.retain(|row| {
+                let origin = field(row, "origin");
+                row["node"] == node
+                    && !origin.is_empty()
+                    && readers().any(|grant| {
+                        grant.permits(node, origin)
+                            && grant.mode_for(projects, node, origin) == Mode::Allow
+                            && grant.mode_for(detail, node, origin) == Mode::Allow
+                            && grant.mode_for(op, node, origin) == Mode::Allow
+                    })
+            });
+        }
         "placements" => {
             // The migration capability is independent of ordinary deployments.
             if let Some(rows) = value.as_array_mut() {

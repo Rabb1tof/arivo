@@ -1,4 +1,5 @@
 import { bindingLabel } from './container-ports.js';
+import { personalButton } from './personal.js';
 import { dependencies } from './evidence.js';
 import { checkProject } from './deploy-tools.js';
 import {
@@ -383,7 +384,7 @@ export async function project(signal) {
             </div>`,
           )}
           ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
-          ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}</div>`)}
+          ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}${personalButton(p)}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>
       </div>`,

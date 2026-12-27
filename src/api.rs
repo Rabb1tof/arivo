@@ -815,6 +815,9 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         | "app-update-start" | "app-update-resume" | "app-update-stop" | "probe-list"
         | "probe-options" | "probe-save" | "probe-run" | "probe-delete" | "probe-pause"
         | "diagnose" => maintenance::call(s, action, data).await,
+        "personal-save" | "personal-delete" | "personal-template" | "personal-templates" => {
+            crate::personal::panel(&s.node, &s.fleet, action, &data).await
+        }
         "infrastructure" | "infrastructure-link" => {
             crate::topology::call(&s.node, &s.fleet, action, &data, None).await
         }

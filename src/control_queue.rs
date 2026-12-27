@@ -490,6 +490,36 @@ async fn prepare(
             "Объекты"
         }] = json!(names);
     }
+    if op.name == "personal-save" || op.name == "personal-delete" {
+        let saving = op.name == "personal-save";
+        let checked = if saving {
+            node_call(
+                s,
+                node,
+                "personal-preview",
+                json!({"id":text(&data,"id")?,"release":data["release"]}),
+            )
+            .await?
+        } else {
+            crate::personal::panel(&s.node, &s.fleet, "personal-template", &data).await?
+        };
+        ensure!(
+            data["confirm"] == true && text(&data, "plan")? == text(&checked, "plan")?,
+            "Просмотрите личный шаблон заново"
+        );
+        details["Личный шаблон"] = json!(
+            text(if saving { &data } else { &checked }, "name")?
+                .chars()
+                .take(64)
+                .collect::<String>()
+        );
+        details["Способ запуска"] = checked["recipe"]["config"]["method"].clone();
+        details["Переменных без значений"] = json!(
+            checked["recipe"]["fields"]
+                .as_object()
+                .map_or(0, |x| x.len())
+        );
+    }
     if op.name == "unit-apply" {
         let id = text(&data, "id")?;
         let action = text(&data, "action")?;

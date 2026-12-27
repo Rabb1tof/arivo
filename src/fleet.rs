@@ -347,6 +347,28 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if matches!(op, "personal-preview" | "code-profiles")
+            || data.get("delivery").is_some() && matches!(op, "deploy" | "preview")
+            || (op == "package-requirements" && data.get("runtime").is_some())
+            || (matches!(op, "package-install-plan" | "package-install")
+                && matches!(
+                    data["component"].as_str(),
+                    Some(
+                        "python3"
+                            | "python3-venv"
+                            | "python3-pip"
+                            | "nodejs"
+                            | "npm"
+                            | "dotnet-sdk-8.0"
+                            | "dotnet-sdk-10.0"
+                    )
+                ))
+        {
+            ensure!(
+                Self::at_least(&link.version, (0, 15, 0)),
+                "Обновите агент до 0.15.0 для личных шаблонов и профилей запуска"
+            );
+        }
         if op.starts_with("linux-account") {
             ensure!(
                 Self::at_least(&link.version, (0, 12, 1)),
@@ -495,7 +517,7 @@ impl Fleet {
         if op.starts_with("package-")
             || op.starts_with("ssh-")
             || op.starts_with("linux-account")
-            || op == "dependency-plan"
+            || matches!(op, "dependency-plan" | "personal-preview")
         {
             return control;
         }

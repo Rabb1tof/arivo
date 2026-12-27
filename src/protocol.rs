@@ -69,6 +69,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["config"] = json!({"type":"object","required":["project","instance","method"],"properties":{
                 "project":{"type":"string"},"instance":{"type":"string"},"method":{"enum":["compose","docker","systemd"]},
                 "source":{"type":"string","description":"Образ, относительный путь на VPS или имя файла из Git"},
+                "build":{"type":"string","description":"Команда сборки профиля systemd"},
+                "start":{"type":"string","description":"Команда запуска из профиля или собственная команда"},
                 "template":{"type":"string"},"port":{"type":"integer"},"publish":{"type":"integer"},
                 "repo":{"type":"string"},"branch":{"type":"string"},"service":{"type":"string"},
                 "domains":{"type":"array","items":{"type":"string"}},"env":{"type":"object","writeOnly":true},
@@ -218,6 +220,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("git_access", "string", false),
         ],
         "deploy" | "preview" => &[
+            ("delivery", "string", false),
+            ("external_https", "boolean", false),
             ("merge_env", "boolean", false),
             ("remove_env", "strings", false),
             ("keep_compose", "boolean", false),
@@ -472,6 +476,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("method", "string", true),
             ("git", "boolean", false),
             ("ssh", "boolean", false),
+            ("runtime", "string", false),
         ],
         "package-install-plan" => &[("component", "string", true)],
         "package-upgrade-plan" => &[
@@ -498,6 +503,23 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "catalog-check" => &[("package", "object", false)],
         "catalog-apply" => &[("hash", "string", true)],
         "installed-recipe" => &[("id", "string", true)],
+        "personal-preview" => &[("id", "string", true), ("release", "string", true)],
+        "personal-save" => &[
+            ("node", "string", true),
+            ("id", "string", true),
+            ("release", "string", true),
+            ("plan", "string", true),
+            ("name", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "personal-templates" => &[("node", "string", true)],
+        "personal-template" => &[("node", "string", true), ("id", "string", true)],
+        "personal-delete" => &[
+            ("node", "string", true),
+            ("id", "string", true),
+            ("plan", "string", true),
+            ("confirm", "boolean", true),
+        ],
         "save-cleanup" => &[("policy", "object", true)],
         "cleanup-preview" => &[("only", "strings", false)],
         "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
@@ -712,6 +734,14 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 fields["action"] = json!({"enum":["status","check","apply","rollback"]});
             }
         }
+        "personal-save" | "personal-delete" => {
+            fields["plan"] = json!({"type":"string","description":"Действующий план из personal-preview для сохранения, из personal-template для удаления."});
+            fields["confirm"] = json!({"const":true});
+        }
+        "deploy" | "preview" => {
+            fields["delivery"] = json!({"enum":["polling","worker","webhook"],"description":"Для профиля из detect. Опрос и фоновый обработчик работают без публикации, а для вебхука нужны домен и порт."});
+            fields["external_https"] = json!({"type":"boolean","description":"Подтверждён собственный HTTPS-прокси для вебхука."});
+        }
         "unit-plan" | "unit-apply" => {
             fields["action"] = json!({"enum":["enable","disable","limits"]});
             fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{
@@ -774,6 +804,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "package-requirements" => {
             fields["method"] = json!({"enum":["docker","compose","systemd"]});
+            fields["runtime"] = json!({"enum":["python","python-venv","node","dotnet"],"description":"Проверить инструменты для запуска системной службы. Команды проекта не выполняются."});
             fields["git"] = json!({"type":"boolean","description":"Нужен репозиторий Git. URL и данные доступа не передаются."});
             fields["ssh"] =
                 json!({"type":"boolean","description":"Нужен клиент OpenSSH для репозитория."});

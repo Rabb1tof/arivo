@@ -434,6 +434,7 @@ async function run() {
     await require('./member_workflows_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
     await require('./care_recovery_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./personal_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./deploy_tools_browser.cjs')({

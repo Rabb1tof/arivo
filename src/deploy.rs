@@ -1170,6 +1170,7 @@ impl Node {
                     config.automatic = false;
                 }
                 config.validate()?;
+                crate::code_profiles::check(&config, &data)?;
                 if op == "preview" {
                     check_conflicts(&config, &self.deployments().await?)?;
                     return self

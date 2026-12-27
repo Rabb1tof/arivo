@@ -401,6 +401,7 @@ async fn monitoring_and_update_grants_are_separate() {
         "events",
         "projects",
         "unit-info",
+        "code-profiles",
         "disk-overview",
         "disk-history",
     ] {
@@ -416,6 +417,7 @@ async fn monitoring_and_update_grants_are_separate() {
         "service-restart",
         "cleanup-run",
         "unit-apply",
+        "personal-preview",
         "disk-mount",
         "disk-scan",
         "disk-devices",
