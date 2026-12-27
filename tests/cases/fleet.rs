@@ -9,12 +9,15 @@ use tokio::{
 };
 
 const TARGET: &str = "99.0.0";
+#[path = "migration.rs"]
+mod migration;
 #[path = "placement.rs"]
 mod placement;
 struct Machine {
     _dir: tempfile::TempDir,
     node: Node,
     upgrades: Arc<AtomicUsize>,
+    migrations: Arc<migration::Counter>,
     socket: tokio::task::JoinHandle<()>,
 }
 impl Drop for Machine {
@@ -34,6 +37,8 @@ impl Machine {
         );
         let upgrades = Arc::new(AtomicUsize::new(0));
         let count = upgrades.clone();
+        let migrations = Arc::new(migration::Counter::default());
+        let transfers = migrations.clone();
         let socket = tokio::spawn(async move {
             let mut last = "idle";
             let mut attempt = None;
@@ -44,6 +49,13 @@ impl Machine {
                 let mut buf = vec![0; len as usize];
                 stream.read_exact(&mut buf).await.unwrap();
                 let call: Task = serde_json::from_slice(&buf).unwrap();
+                if let Task::Migration { operation, data } = call {
+                    let counters = transfers.clone();
+                    tokio::spawn(async move {
+                        let _ = migration::serve(stream, operation, data, counters).await;
+                    });
+                    continue;
+                }
                 if let Task::Logs { target } = &call {
                     assert!(matches!(
                         target.as_str(),
@@ -159,6 +171,7 @@ impl Machine {
             _dir: dir,
             node,
             upgrades,
+            migrations,
             socket,
         })
     }

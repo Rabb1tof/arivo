@@ -18,6 +18,8 @@ use std::{
 
 #[path = "backup_data.rs"]
 mod data;
+#[path = "migration_executor.rs"]
+pub(crate) mod migration;
 #[path = "recovery.rs"]
 mod recovery;
 #[path = "backup_store.rs"]
@@ -82,7 +84,9 @@ fn regular(dir: &Path, file: &str, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn stage(root: &Path) -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
     Ok(tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
         .prefix("staging-")
         .tempdir_in(store::work(root)?)?)
 }

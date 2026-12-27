@@ -684,6 +684,12 @@ async fn call(
         }
     }
     // Only the hub may dispatch an already validated managed destination.
+    if action == "transfer-data" {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Используйте план размещения через панель",
+        );
+    }
     if action.starts_with("monitor-") || action == "app-update-check" {
         return (
             StatusCode::FORBIDDEN,
@@ -791,7 +797,8 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         }
         "channels" | "channel-set" | "rules-set" | "test-channel" | "deliveries"
         | "retry-delivery" => s.notify.call(&s.node, action, data).await,
-        "placement-review" | "placement-start" | "placement-stop" | "placements" => {
+        "placement-review" | "placement-start" | "placement-stop" | "placements"
+        | "migration-review" | "migration-start" | "migration-status" => {
             s.placements.call(&s.node, &s.fleet, action, data).await
         }
         "rollback-panel" => {

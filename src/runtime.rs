@@ -1256,6 +1256,41 @@ pub async fn deploy(
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
+/// A migration can only create a new, private Compose deployment. The broker
+/// holds deployment.lock while revalidating and copying the named volumes.
+pub(crate) async fn stage_received(
+    root: &Path,
+    mut cfg: Config,
+    pins: &crate::versions::Reviewed,
+) -> Result<Deployment> {
+    ensure!(
+        cfg.method == Method::Compose
+            && cfg.repo.is_empty()
+            && !cfg.automatic
+            && cfg.publish == 0
+            && cfg.domains.is_empty()
+            && cfg.ports.is_empty()
+            && cfg.connections.is_empty(),
+        "Проверьте параметры переноса"
+    );
+    configure_access(root, &mut cfg)?;
+    check_destination(root, &cfg)?;
+    if !cfg.template.is_empty() {
+        crate::templates::check_host(&cfg)?;
+        crate::templates::check_inputs(&cfg, &crate::recipes::bytes(&cfg)?)?;
+        ensure!(
+            cfg.template_hash == pins.hash,
+            "Редакция шаблона изменилась"
+        );
+    }
+    stage(root, cfg, None, Some(&pins.hash), None, Some(pins), None).await
+}
+
+pub(crate) async fn launch_received(root: &Path, item: Deployment) -> Result<Deployment> {
+    check_destination(root, &item.config)?;
+    switch(root, item, None).await
+}
+
 /// The caller owns deployment.lock, the active release and the reviewed pins.
 pub(crate) async fn apply_template(
     root: &Path,
@@ -1337,6 +1372,11 @@ pub(crate) async fn remove_instance(
 
 pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
     let _lock = lock(root)?;
+    lifecycle_locked(root, id, action).await
+}
+
+/// The caller already owns deployment.lock for the full source pause.
+pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> Result<Value> {
     let mut item = active(root, id)?;
     match action {
         Change::Stop => {

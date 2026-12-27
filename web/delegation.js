@@ -38,6 +38,7 @@ const zones = {
   addresses: 'Полные IP обращений',
   servers: 'Серверы',
   applications: 'Приложения',
+  migration: 'Перенос с данными между серверами',
   services: 'Сервисы',
   systemd: 'Автозапуск и лимиты systemd',
   disks: 'Замеры дисков и SMART',
@@ -839,6 +840,8 @@ on('review-op', (id) => {
   );
 });
 function impact(row) {
+  if (row.operation === 'panel.migration-start')
+    return 'Приложение может быть временно недоступно. Проверьте серверы, режим переноса и необходимость второго запуска.';
   if (row.operation === 'node.cleanup-run')
     return 'Удаление необратимо. Изменение состава или правил отменит этот план.';
   if (row.operation === 'node.disk-mount')

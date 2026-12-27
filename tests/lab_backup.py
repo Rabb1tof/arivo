@@ -121,6 +121,8 @@ volumes:
         assert root("docker","exec",db,"sh","-ec",
                     'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -Nse "SELECT answer FROM demo.proof"') == "42"
         print("ok  PostgreSQL and MariaDB dumps, cold volumes, SQL responses in isolated verification")
+        from lab_migration import copy_sql
+        copy_sql(panel,app)
     finally:
         remove(panel, app, True)
 

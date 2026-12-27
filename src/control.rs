@@ -444,6 +444,28 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             return Ok(Mode::Ask);
         }
     }
+    if op.name.starts_with("migration-") {
+        let source = text(data, "source")?;
+        ensure!(
+            node != source
+                && p.templates.is_empty()
+                && p.permits(node, "")
+                && p.permits(source, "")
+                && list.iter().any(|r| r["id"] == source),
+            "Нужен доступ к обоим серверам"
+        );
+        if op.name != "migration-status" {
+            ensure!(
+                list.iter()
+                    .filter(|r| r["id"] == source || r["id"] == node)
+                    .all(|r| r["control"] == true),
+                "На одном из серверов разрешено только наблюдение"
+            );
+        }
+        if p.check(op, source, "", data)? == Mode::Ask {
+            return Ok(Mode::Ask);
+        }
+    }
     if op.name.starts_with("app-update-") {
         ensure!(
             p.templates.is_empty(),
@@ -529,6 +551,14 @@ async fn execute(
         panel_call(s, human, op.name, data).await?
     };
     match op.name {
+        "placements" => {
+            // The migration capability is independent of ordinary deployments.
+            if let Some(rows) = value.as_array_mut() {
+                rows.retain(|p| p.get("migration").is_none());
+            } else if value.get("migration").is_some() {
+                return Err(Denied.into());
+            }
+        }
         "probe-list" | "diagnose" => {
             let read = permission::lookup("panel", "probe-list").context("Проверки недоступны")?;
             if op.name == "diagnose"

@@ -274,7 +274,11 @@ pub(super) async fn submit(
     } else {
         (String::new(), String::new())
     };
-    let mut details = summary(&data);
+    let mut details = if op.name == "migration-start" {
+        s.placements.migration_summary(&data)?
+    } else {
+        summary(&data)
+    };
     if matches!(op.name, "package-install" | "package-upgrade") {
         details["Начало окна"] = json!(data["start"].as_i64());
         details["Пакеты"] = json!(

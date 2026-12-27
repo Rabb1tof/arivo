@@ -22,6 +22,12 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
+    // Internal hub/agent stream. No transfer payload ever enters Node's
+    // idempotency table or a JSON response to an API client.
+    Migration {
+        operation: String,
+        data: Value,
+    },
     Disks {
         action: String,
         data: Value,
@@ -212,7 +218,12 @@ impl Client {
             .context("Нет связи с локальным исполнителем Arivo")?;
         let data = serde_json::to_vec(&task)?;
         write_packet(&mut sock, &data).await?;
-        let mut reply = read_reply(&mut sock, Duration::from_secs(900)).await?;
+        let idle = if matches!(task, Task::Migration { .. }) {
+            7500
+        } else {
+            900
+        };
+        let mut reply = read_reply(&mut sock, Duration::from_secs(idle)).await?;
         if let Some(e) = reply["error"].as_str() {
             bail!("{e}")
         }
@@ -222,7 +233,7 @@ impl Client {
         Ok(self.open(task).await?.0)
     }
 }
-async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<Value> {
+pub(crate) async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<Value> {
     loop {
         let packet = tokio::time::timeout(idle, read_packet(sock))
             .await
@@ -233,14 +244,14 @@ async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<Value> {
         }
     }
 }
-async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
+pub(crate) async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
     let size = stream.read_u32().await? as usize;
     ensure!(size <= MAX_PACKET, "Сообщение превышает допустимый размер");
     let mut buffer = vec![0; size];
     stream.read_exact(&mut buffer).await?;
     Ok(buffer)
 }
-async fn write_packet(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
+pub(crate) async fn write_packet(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
     ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
     stream.write_u32(data.len() as u32).await?;
     stream.write_all(data).await?;
@@ -263,6 +274,21 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     );
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
+    if let Task::Migration { operation, data } = task {
+        let result = crate::backups::migration::serve(root, socket, &operation, data).await;
+        return match result {
+            Ok(data) => write_packet(socket, &serde_json::to_vec(&json!({"data":data}))?).await,
+            Err(e) => {
+                write_packet(
+                    socket,
+                    &serde_json::to_vec(
+                        &json!({"error":e.to_string().chars().take(360).collect::<String>()}),
+                    )?,
+                )
+                .await
+            }
+        };
+    }
     if let Task::Logs { target } = task {
         match log_source(&target, None) {
             Ok(mut command) => {
@@ -633,7 +659,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             }
             Ok(json!(true))
         }
-        Task::Logs { .. } => unreachable!(),
+        Task::Logs { .. } | Task::Migration { .. } => unreachable!(),
         Task::Security => security().await,
     }
 }

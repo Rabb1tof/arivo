@@ -437,6 +437,28 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("updates", "boolean", false),
         ],
         "revoke" => &[("id", "string", true)],
+        "migration-review" => &[
+            ("source", "string", true),
+            ("node", "string", true),
+            ("mode", "string", true),
+            ("instance", "string", true),
+            ("as_instance", "string", false),
+            ("bind", "integer", false),
+        ],
+        "migration-start" => &[
+            ("id", "string", true),
+            ("source", "string", true),
+            ("node", "string", true),
+            ("confirm_data", "boolean", true),
+            ("confirm_pause", "boolean", false),
+            ("confirm_stop", "boolean", false),
+            ("confirm_parallel", "boolean", false),
+        ],
+        "migration-status" => &[
+            ("id", "string", true),
+            ("source", "string", true),
+            ("node", "string", true),
+        ],
         "placement-review" => &[
             ("mode", "string", true),
             ("targets", "strings", true),
@@ -445,7 +467,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("instance", "string", false),
             ("data_ready", "boolean", false),
         ],
-        "placement-start" => &[("id", "string", true), ("config", "object", false)],
+        "placement-start" => &[
+            ("id", "string", true),
+            ("config", "object", false),
+            ("confirm_parallel", "boolean", false),
+        ],
         "placement-stop" => &[("id", "string", true), ("confirm_stop", "boolean", true)],
         "placements" => &[("id", "string", false)],
         "update-checks" => &[("enabled", "boolean", false)],
@@ -476,6 +502,24 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{
                 "cpu_percent":{"type":"integer","minimum":0},"memory_high_mib":{"type":"integer","minimum":0},"tasks_max":{"type":"integer","minimum":0}
             }});
+        }
+        "migration-review" | "migration-start" | "migration-status" => {
+            fields["source"] =
+                json!({"type":"string","description":"Идентификатор исходного сервера"});
+            fields["node"] =
+                json!({"type":"string","description":"Идентификатор другого, целевого сервера"});
+            if op.name == "migration-review" {
+                fields["mode"] = json!({"enum":["move","copy"],"description":"Перенос с остановкой источника или независимая копия"});
+                fields["instance"] = json!({"type":"string","description":"Инстанс на источнике, например store:prod"});
+                fields["as_instance"] = json!({"type":"string","description":"Новое имя инстанса без проекта. По умолчанию сохраняется прежнее имя"});
+                fields["bind"] = json!({"type":"integer","minimum":0,"maximum":65535,"description":"Локальный порт нового инстанса. Ноль оставляет выбор серверу"});
+            } else if op.name == "migration-start" {
+                fields["confirm_data"] = json!({"const":true,"description":"Согласие на передачу данных и ключей самого приложения"});
+                fields["confirm_pause"] =
+                    json!({"type":"boolean","description":"Обязательно для работающего источника"});
+                fields["confirm_stop"] = json!({"type":"boolean","description":"При move работающий источник останется остановленным"});
+                fields["confirm_parallel"] = json!({"type":"boolean","description":"При copy работающего инстанса разрешает два активных экземпляра"});
+            }
         }
         "app-update-plan" | "app-update-start" => {
             fields["targets"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["node","id"],"properties":{"node":{"type":"string"},"id":{"type":"string"}}}});

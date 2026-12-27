@@ -1,0 +1,593 @@
+//! Hub side of a data placement. Review receipts contain metadata only.
+//! The encrypted repository flows directly between the selected endpoints
+//! in bounded packets. No transfer key, deployment or payload is serialized
+//! into the panel's operations, event log or stored placement receipts.
+use super::*;
+use crate::{
+    backups::migration::{Request, Source, Target, check_target},
+    fleet::Tunnel,
+};
+use tokio::time::{Duration, Instant};
+const RECEIPTS: &str = "migration-history-v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    mode: Mode,
+    source: String,
+    node: String,
+    instance: String,
+    #[serde(default)]
+    as_instance: String,
+    #[serde(default)]
+    bind: u16,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Details {
+    #[serde(skip)]
+    source: Source,
+    #[serde(skip)]
+    target: Target,
+    #[serde(flatten)]
+    public: Value,
+}
+
+pub(super) fn match_servers(plan: &Value, input: &Value) -> Result<()> {
+    ensure!(
+        plan["migration"].is_object()
+            && plan["source"] == text(input, "source")?
+            && plan["targets"][0]["node"] == text(input, "node")?,
+        "Этот план относится к другим серверам. Проверьте перенос заново"
+    );
+    Ok(())
+}
+
+fn confirm(plan: &Plan, data: &Value) -> Result<()> {
+    let m = plan
+        .migration
+        .as_ref()
+        .context("Выберите план переноса данных")?;
+    ensure!(
+        data["confirm_data"] == true,
+        "Подтвердите передачу данных и переменных на выбранный сервер"
+    );
+    ensure!(
+        !m.source.running || data["confirm_pause"] == true,
+        "Подтвердите остановку записи на время переноса"
+    );
+    if m.source.running {
+        match plan.mode {
+            Mode::Copy => ensure!(
+                data["confirm_parallel"] == true,
+                "Разрешите одновременную работу двух экземпляров или выберите перенос"
+            ),
+            Mode::Move => ensure!(
+                data["confirm_stop"] == true,
+                "Подтвердите, что после успешного переноса исходник останется остановленным"
+            ),
+            Mode::Deploy => bail!("Выберите перенос или копирование"),
+        }
+    }
+    Ok(())
+}
+
+// Keep a small, public history across panel restarts. A lost session never
+// becomes a retry instruction or an assertion that either server is active.
+async fn receipt(node: &Node, mut plan: Value) -> Result<()> {
+    if plan["state"] == "running" {
+        plan["state"] = json!("unknown");
+        plan["targets"][0]["state"] = json!("unknown");
+        plan["targets"][0]["message"] = json!(
+            "Панель перезапустилась во время операции. Сверьте оба инстанса перед любым запуском."
+        );
+        plan["migration"]["source_running"] = Value::Null;
+    }
+    node.db
+        .run(move |c| {
+            let tx = c.transaction()?;
+            let mut rows: Vec<Value> = crate::store::get(&tx, RECEIPTS)?.unwrap_or_default();
+            rows.retain(|v| v["id"] != plan["id"]);
+            rows.insert(0, plan);
+            rows.truncate(20);
+            crate::store::put(&tx, RECEIPTS, &rows)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+}
+
+impl Placements {
+    pub(super) async fn status(&self, node: &Node, id: &str) -> Result<Value> {
+        if let Ok(plan) = self.get(id) {
+            return Ok(serde_json::to_value(plan)?);
+        }
+        node.db
+            .load::<Vec<Value>>(RECEIPTS)
+            .await?
+            .unwrap_or_default()
+            .into_iter()
+            .find(|row| row["id"] == id)
+            .context("План недоступен. Проверьте инстансы на серверах")
+    }
+    pub(super) async fn history(&self, node: &Node) -> Result<Value> {
+        let mut rows = {
+            let list = self
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Планы размещений недоступны"))?;
+            list.iter()
+                .filter(|p| p.state != "review")
+                .take(20)
+                .map(serde_json::to_value)
+                .collect::<serde_json::Result<Vec<_>>>()?
+        };
+        for saved in node
+            .db
+            .load::<Vec<Value>>(RECEIPTS)
+            .await?
+            .unwrap_or_default()
+        {
+            if !rows.iter().any(|r| r["id"] == saved["id"]) {
+                rows.push(saved);
+            }
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r["created"].as_i64()));
+        rows.truncate(20);
+        Ok(Value::Array(rows))
+    }
+    pub(super) async fn migration_review(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        data: Value,
+    ) -> Result<Value> {
+        let q: Input = serde_json::from_value(data)
+            .context("Проверьте серверы, имя инстанса и тип переноса")?;
+        ensure!(
+            q.mode != Mode::Deploy && q.source != q.node,
+            "Выберите другой сервер для переноса или копии"
+        );
+        let (project, instance) = q
+            .instance
+            .split_once(':')
+            .context("Укажите проект и инстанс")?;
+        let destination = if q.as_instance.is_empty() {
+            instance
+        } else {
+            &q.as_instance
+        };
+        ensure!(
+            [project, instance, destination]
+                .iter()
+                .all(|v| crate::deploy::slug(v)),
+            "Проверьте имя инстанса"
+        );
+        let nodes = fleet.nodes(node).await?;
+        let from = server_name(&nodes, &q.source)?;
+        let name = server_name(&nodes, &q.node)?;
+        for server in nodes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v["id"] == q.node || v["id"] == q.source)
+        {
+            let version = field(server, "version");
+            ensure!(
+                version == env!("CARGO_PKG_VERSION")
+                    || semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 14)),
+                "Обновите оба агента Arivo до 0.14.0 или новее"
+            );
+        }
+        let link = Tunnel::default();
+        let id = Uuid::new_v4().to_string();
+        let request = Request {
+            id: q.instance.clone(),
+            target: format!("{project}:{destination}"),
+            bind: q.bind,
+            moving: q.mode == Mode::Move,
+        };
+        let source: Source = serde_json::from_value(
+            link.request(node, fleet, &q.source, &id, "source", json!(request))
+                .await?,
+        )
+        .context("Обновите Arivo и restic на источнике")?;
+        source.validate()?;
+        ensure!(
+            source.request.id == request.id
+                && source.request.target == request.target
+                && source.request.moving == request.moving
+                && source.request.bind == q.bind,
+            "Исходный сервер не подтвердил цель переноса"
+        );
+        let target: Target = serde_json::from_value(
+            link.request(node, fleet, &q.node, &id, "destination", json!(source))
+                .await?,
+        )
+        .context("Обновите Arivo и restic на новом сервере")?;
+        ensure!(
+            source.arch == target.arch,
+            "Нужна одинаковая архитектура на обоих серверах"
+        );
+        let sample = crate::util::random_token(192 * 1024);
+        let started = Instant::now();
+        for server in [&q.source, &q.node] {
+            let reply = link
+                .request(node, fleet, server, &id, "ping", json!({"sample":sample}))
+                .await?;
+            ensure!(
+                reply == digest(&sample),
+                "Сервер не подтвердил пробный пакет"
+            );
+        }
+        let speed = (sample.len() as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
+        let public = json!({"source_instance":source.request.id,"from":from,"source_running":source.running,
+            "volume_bytes":source.bytes,"volumes":source.volumes,"databases":source.databases,
+            "variables":source.vars,"git":source.git,"registries":source.registries,
+            "version":source.version,"template":source.template,
+            "source_free":source.free,"source_profile":{"arch":source.arch,"docker":source.docker,"compose":source.compose,"restic":source.restic},
+            "target_profile":target,"sample_speed":speed,"phase":"review","sent":0,"total":0});
+        let plan = Plan {
+            id,
+            instance: source.request.target.clone(),
+            mode: q.mode,
+            method: Method::Compose,
+            source: Some(q.source),
+            created: now(),
+            targets: vec![Step {
+                node: q.node,
+                name,
+                request_id: Uuid::new_v4().to_string(),
+                state: "ready",
+                message: String::new(),
+                changes: 0,
+                preview: None,
+                release: String::new(),
+            }],
+            state: "review",
+            variables: source.vars.len(),
+            publish: source.publish,
+            ports: source.original_ports.clone(),
+            domains: source.domains.clone(),
+            health: source.health.clone(),
+            revision: String::new(),
+            fingerprint: source.identity.clone(),
+            parallel_required: source.running && !source.request.moving,
+            migration: Some(Details {
+                source,
+                target,
+                public,
+            }),
+        };
+        self.remember(plan)
+    }
+
+    pub(crate) fn migration_summary(&self, data: &Value) -> Result<Value> {
+        let plan = self.get(text(data, "id")?)?;
+        confirm(&plan, data)?;
+        let value = serde_json::to_value(&plan)?;
+        match_servers(&value, data)?;
+        ensure!(
+            plan.state == "review" && plan.created + 600 > now(),
+            "Проверьте перенос ещё раз"
+        );
+        Ok(json!({
+            "Исходник":format!("{} · {}",value["migration"]["from"].as_str().unwrap_or_default(),field(&value["migration"],"source_instance")),
+            "Назначение":format!("{} · {}",plan.targets[0].name,plan.instance),
+            "Действие":match plan.mode{
+                Mode::Copy=>"Создать вторую активную копию",
+                _=>"Перенести и оставить исходник остановленным",
+            },
+            "Томов":value["migration"]["volumes"].as_object().map_or(0,serde_json::Map::len),
+            "Переменных":plan.variables,
+            "Данные и ключи":"Будут переданы новому серверу. Возможен простой.",
+        }))
+    }
+
+    pub(super) async fn migration_start(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        plan: Plan,
+        data: Value,
+    ) -> Result<Value> {
+        let response = serde_json::to_value(&plan)?;
+        match_servers(&response, &data)?;
+        if plan.state != "review" {
+            return Ok(response);
+        }
+        confirm(&plan, &data)?;
+        let nodes = fleet.nodes(node).await?;
+        let from = plan.source.as_ref().context("Нет исходника")?;
+        server_name(&nodes, from)?;
+        server_name(&nodes, &plan.targets[0].node)?;
+        let job = Job {
+            link: Tunnel::default(),
+            node: node.clone(),
+            fleet: fleet.clone(),
+            plans: self.clone(),
+            id: plan.id.clone(),
+            source: from.clone(),
+            destination: plan.targets[0].node.clone(),
+            info: plan.migration.context("Нет плана переноса")?,
+            uncertain: false,
+        };
+        let response = {
+            let mut list = self
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Планы размещения недоступны"))?;
+            let saved = list
+                .iter_mut()
+                .find(|p| p.id == job.id)
+                .context("План недоступен")?;
+            if saved.state != "review" {
+                return Ok(serde_json::to_value(&*saved)?);
+            }
+            ensure!(
+                saved.created + 600 > now(),
+                "План устарел. Повторите проверку"
+            );
+            saved.state = "running";
+            saved.targets[0].state = "running";
+            saved.targets[0].message = "Повторно проверяем оба сервера".into();
+            serde_json::to_value(&*saved)?
+        };
+        let initial = response.clone();
+        tokio::spawn(Trace::current().scope(async move { job.run(initial).await }));
+        Ok(response)
+    }
+}
+
+struct Job {
+    link: Tunnel,
+    node: Node,
+    fleet: Fleet,
+    plans: Placements,
+    id: String,
+    source: String,
+    destination: String,
+    info: Details,
+    uncertain: bool,
+}
+impl Job {
+    async fn send(&self, server: &str, op: &str, data: Value) -> Result<Value> {
+        self.link
+            .request(&self.node, &self.fleet, server, &self.id, op, data)
+            .await
+    }
+    async fn receiving(&self, op: &str, data: Value) -> Result<Value> {
+        let receive = self.send(&self.destination, op, data);
+        tokio::pin!(receive);
+        loop {
+            tokio::select! {
+                result=&mut receive=>return result,
+                _=tokio::time::sleep(Duration::from_secs(20))=>{
+                    let pulse=self.send(&self.source,"pulse",Value::Null).await;
+                    if op!="commit"{pulse?;}
+                }
+            }
+        }
+    }
+    fn progress(&self, phase: &str, message: &str, sent: u64, total: u64) -> Result<()> {
+        let mut list = self
+            .plans
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Планы размещения недоступны"))?;
+        let plan = list
+            .iter_mut()
+            .find(|p| p.id == self.id)
+            .context("Перенос прерван")?;
+        plan.targets[0].message = message.into();
+        let meta = &mut plan
+            .migration
+            .as_mut()
+            .context("Нет параметров копии")?
+            .public;
+        meta["phase"] = json!(phase);
+        meta["sent"] = json!(sent);
+        meta["total"] = json!(total);
+        Ok(())
+    }
+    async fn execute(&mut self, initial: Value) -> Result<Value> {
+        receipt(&self.node, initial).await?;
+        let source = &self.info.source;
+        let current: Source = serde_json::from_value(
+            self.send(&self.source, "source", json!(source.request))
+                .await?,
+        )?;
+        source.unchanged(&current)?;
+        let target: Target = serde_json::from_value(
+            self.send(&self.destination, "destination", json!(current))
+                .await?,
+        )?;
+        check_target(&self.info.target, &target)?;
+        self.progress(
+            "prepare",
+            "Проверяем точные версии образов до остановки",
+            0,
+            0,
+        )?;
+        let warmed: Target =
+            serde_json::from_value(self.send(&self.destination, "warm", json!(current)).await?)?;
+        check_target(&self.info.target, &warmed)?;
+        self.progress(
+            "pause",
+            "Останавливаем запись и создаём зашифрованную копию",
+            0,
+            0,
+        )?;
+        let ticket = self.send(&self.source, "export", json!(current)).await?;
+        let total = ticket["total"]
+            .as_u64()
+            .context("Не получен размер снимка")?;
+        ensure!(
+            total > 0 && total <= source.limit(),
+            "Изменился размер данных"
+        );
+        self.progress("copy", "Передаём копию по защищённому каналу", 0, total)?;
+        self.receiving(
+            "import",
+            json!({"source":current,"ticket":ticket,"target":self.info.target}),
+        )
+        .await?;
+        let started = Instant::now();
+        let mut sent = 0;
+        while sent < total {
+            let block = self.send(&self.source, "pull", Value::Null).await?;
+            let next = self
+                .send(&self.destination, "block", block)
+                .await?
+                .as_u64()
+                .context("Получатель не подтвердил пакет")?;
+            ensure!(
+                next > sent && next <= total,
+                "Неверное подтверждение размера"
+            );
+            sent = next;
+            self.progress("copy", "Передаём копию по защищённому каналу", sent, total)?;
+        }
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let checksum = self.send(&self.source, "seal", Value::Null).await?;
+        self.progress(
+            "rehearsal",
+            "Проверяем сумму, пробное восстановление, службы и базы",
+            sent,
+            total,
+        )?;
+        let ready = self.receiving("restore", checksum).await?;
+        ensure!(
+            ready["ready"] == true && ready["checks"]["isolated"] == true,
+            "На новом сервере не подтверждён пробный запуск"
+        );
+        self.progress(
+            "start",
+            "Возвращаем данные в новые тома и проверяем запуск",
+            sent,
+            total,
+        )?;
+        ensure!(
+            self.send(&self.source, "arm", Value::Null).await? == true,
+            "Источник не подтвердил остановку записи"
+        );
+        // Once the request has left this process, a transport error is NOT
+        // evidence of failure. Never blindly re-enable a second writer.
+        self.uncertain = true;
+        let mut result = self.receiving("commit", Value::Null).await?;
+        if result["committed"] == false {
+            self.uncertain = false;
+            if result["clean"] != true {
+                bail!("Рабочий запуск не удался. Проверьте оставшиеся тома на новом сервере")
+            }
+            bail!("Новый запуск не прошёл проверку. Проверьте тома и состояние служб")
+        }
+        ensure!(
+            result["committed"] == true
+                && result["id"] == source.request.target
+                && result["release"]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 32 && s.bytes().all(|v| v.is_ascii_hexdigit())),
+            "Нет подтверждения запуска"
+        );
+        let final_state = self.send(&self.source, "finish", Value::Null).await?;
+        ensure!(
+            final_state["finished"] == true,
+            "Не подтверждено состояние источника"
+        );
+        self.uncertain = false;
+        result["source_running"] = final_state["source_running"].clone();
+        result["rate"] = json!((total as f64 / elapsed) as u64);
+        Ok(result)
+    }
+
+    async fn run(mut self, initial: Value) {
+        let outcome = self.execute(initial).await;
+        if self.uncertain {
+            // Release the source lock but keep the application stopped while
+            // the outcome of activation is uncertain.
+            let _ = self.send(&self.source, "finish", Value::Null).await;
+        }
+        let src = &self.info.source;
+        let (state,message,src_running)=match &outcome {
+            Ok(result) => (
+                "done",
+                "Данные сверены. Новый инстанс запущен без публикации внешних адресов".to_owned(),
+                result["source_running"].clone(),
+            ),
+            Err(_) if self.uncertain => (
+                "unknown",
+                "Потеряно подтверждение запуска. Сначала проверьте оба сервера. Не запускайте второй экземпляр до сверки.".to_owned(),
+                Value::Null,
+            ),
+            Err(_) => {
+                let _ = self.send(&self.destination,"cancel",Value::Null).await;
+                let resumed = self.send(&self.source,"cancel",Value::Null).await;
+                let running = src.running && (
+                    resumed.is_ok_and(|v|v["source_running"]==true)
+                    || command(
+                        &self.node,&self.fleet,&self.source,"verify-instance",
+                        json!({"id":src.request.id,"release":src.release}),
+                    ).await.is_ok_and(|v|v==true)
+                );
+                let status=if running{
+                    "Исходный инстанс работает."
+                }else if src.running{
+                    "Проверьте исходный инстанс. Нет подтверждения запуска."
+                }else{
+                    "Исходник был остановлен."
+                };
+                // A remote interpreter can include private details in its
+                // errors. Keep only the local stage and recovery result.
+                let current=self.plans.get(&self.id).ok().and_then(|p|p.migration);
+                let reason=match current.as_ref().map(|d|field(&d.public,"phase")){
+                    Some("prepare")=>"Загрузите на новый сервер точные версии образов и повторите проверку.",
+                    Some("pause")=>"Не удалось остановить запись или создать копию. Проверьте место и состояние служб.",
+                    Some("copy")=>"Передача прервана. Проверьте связь с агентами и свободное место.",
+                    Some("rehearsal")=>"Копия не прошла проверку суммы, данных или запуска. Проверьте доступность образов и служб.",
+                    Some("start")=>"Ошибка запуска после восстановления. Проверьте состояние служб и оставшиеся тома на новом сервере.",
+                    _=>"Настройки, состояние или доступ изменились. Повторите проверку.",
+                };
+                let confirmed=if src.running&&!running{Value::Null}else{json!(running)};
+                ("failed",format!("{reason} {status}"),confirmed)
+            }
+        };
+        let final_plan = {
+            let Ok(mut list) = self.plans.0.lock() else {
+                return;
+            };
+            let Some(plan) = list.iter_mut().find(|p| p.id == self.id) else {
+                return;
+            };
+            plan.state = state;
+            plan.targets[0].state = state;
+            plan.targets[0].message = message.clone();
+            if let Some(detail) = &mut plan.migration {
+                detail.public["phase"] = json!(state);
+                detail.public["source_running"] = src_running;
+                if let Ok(result) = outcome {
+                    detail.public["checks"] = result["checks"].clone();
+                    detail.public["speed"] = result["rate"].clone();
+                    plan.targets[0].release = field(&result, "release").into();
+                }
+            }
+            serde_json::to_value(&*plan)
+        };
+        if let Ok(plan) = final_plan {
+            let _ = receipt(&self.node, plan).await;
+        }
+        let outcome = if state == "done" { "done" } else { "failed" };
+        let _ = self
+            .node
+            .db
+            .record(
+                "migration",
+                Some((&src.request.id, "owner", outcome)),
+                format!(
+                    "Перенос {} · {} → {} · {message}",
+                    src.request.id, self.source, self.destination
+                ),
+            )
+            .await;
+    }
+}
