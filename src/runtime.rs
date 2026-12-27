@@ -1290,6 +1290,28 @@ pub async fn deploy(
     .await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
+/// Checks shared by preflight and activation. A catalog database uses a
+/// private TCP binding in ports even when its primary web port is zero.
+pub(crate) fn validate_received(cfg: &Config) -> Result<()> {
+    cfg.validate()?;
+    let local_database = matches!(cfg.template.as_str(), "postgres" | "mariadb" | "redis")
+        && cfg.ports.len() == 1
+        && !cfg.ports[0].public
+        && cfg.ports[0].protocol == crate::deploy::Protocol::Tcp;
+    ensure!(
+        cfg.method == Method::Compose
+            && cfg.repo.is_empty()
+            && !cfg.automatic
+            && !cfg.direct_public
+            && cfg.publish == 0
+            && cfg.domains.is_empty()
+            && (cfg.ports.is_empty() || local_database)
+            && cfg.connections.is_empty(),
+        "Проверьте параметры переноса"
+    );
+    Ok(())
+}
+
 /// A migration can only create a new, private Compose deployment. The broker
 /// holds deployment.lock while revalidating and copying the named volumes.
 pub(crate) async fn stage_received(
@@ -1297,16 +1319,7 @@ pub(crate) async fn stage_received(
     mut cfg: Config,
     pins: &crate::versions::Reviewed,
 ) -> Result<Deployment> {
-    ensure!(
-        cfg.method == Method::Compose
-            && cfg.repo.is_empty()
-            && !cfg.automatic
-            && cfg.publish == 0
-            && cfg.domains.is_empty()
-            && cfg.ports.is_empty()
-            && cfg.connections.is_empty(),
-        "Проверьте параметры переноса"
-    );
+    validate_received(&cfg)?;
     configure_access(root, &mut cfg)?;
     check_destination(root, &cfg)?;
     if !cfg.template.is_empty() {

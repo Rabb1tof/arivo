@@ -86,7 +86,7 @@ impl Request {
                 .context("Фоновой службе локальный порт не нужен")?;
             port.host = self.bind;
         }
-        cfg.validate().context("Шаблон нельзя запустить без внешнего адреса или специальных разрешений. Выберите перенос настроек")?;
+        runtime::validate_received(&cfg).context("Шаблон нельзя запустить без внешнего адреса или специальных разрешений. Выберите перенос настроек")?;
         let plan = crate::compose::plan(source, &cfg, "migration")?;
         ensure!(
             plan.builds.is_empty() && plan.missing.is_empty(),
@@ -678,8 +678,19 @@ mod tests {
             bind: 25432,
             moving: true,
         };
-        let candidate = req.private_config(&cfg, raw)?;
+        let mut candidate = req.private_config(&cfg, raw)?;
         assert_eq!(candidate.mappings(), ["127.0.0.1:25432:5432/tcp"]);
+        runtime::validate_received(&candidate)?;
+        candidate.ports[0].public = true;
+        assert!(runtime::validate_received(&candidate).is_err());
+        candidate.ports[0].public = false;
+        candidate.ports[0].target = 5433;
+        assert!(runtime::validate_received(&candidate).is_err());
+        candidate.ports[0].target = 5432;
+        candidate.template.clear();
+        candidate.template_hash.clear();
+        candidate.source = "compose.yaml".into();
+        assert!(runtime::validate_received(&candidate).is_err());
         assert!(req.private_config(&cfg, b"other recipe").is_err());
         Ok(())
     }
