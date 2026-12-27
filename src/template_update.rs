@@ -54,7 +54,7 @@ fn major(tag: &str) -> Option<u64> {
         .parse()
         .ok()
 }
-fn repository(image: &str) -> &str {
+pub(crate) fn repository(image: &str) -> &str {
     let base = image.split('@').next().unwrap_or("");
     base.rsplit_once(':')
         .filter(|(_, tag)| !tag.contains('/'))
@@ -270,14 +270,14 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     })
 }
 #[derive(Clone, Serialize)]
-struct Pin {
-    service: String,
-    reference: String,
-    manifest: String,
-    config: String,
+pub(crate) struct Pin {
+    pub(crate) service: String,
+    pub(crate) reference: String,
+    pub(crate) manifest: String,
+    pub(crate) config: String,
 }
 impl Pin {
-    async fn resolve(auth: &Auth, service: &str, reference: &str) -> Result<Self> {
+    pub(crate) async fn resolve(auth: &Auth, service: &str, reference: &str) -> Result<Self> {
         ensure!(crate::deploy::image(reference), "Проверьте имя образа");
         let raw = auth
             .run(&["manifest", "inspect", "--verbose", "--", reference], 25)
@@ -302,7 +302,7 @@ impl Pin {
             config: config.into(),
         })
     }
-    async fn fetch(&self, auth: &Auth) -> Result<String> {
+    pub(crate) async fn fetch(&self, auth: &Auth) -> Result<String> {
         if self.manifest.is_empty() {
             let image = versions::inspect("image", &self.config).await?;
             ensure!(image["Id"] == self.config, "Локальный образ изменился");

@@ -87,6 +87,9 @@ python3 -u tests/lab_domains.py
 python3 -u tests/lab_remove_instance.py
 python3 -u tests/lab_access.py
 python3 -u tests/lab_git.py
+if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    /usr/bin/python3 -u tests/lab_ssh_git.py
+fi
 python3 -u tests/lab_cleanup.py
 python3 -u tests/lab_examples.py
 python3 -u tests/lab_external.py

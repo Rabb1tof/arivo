@@ -230,3 +230,27 @@ async fn automation_cannot_replace_a_sibling_from_a_different_source() -> Result
     assert!(node.db.events(Some("deploy".into()), 10).await?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn signed_dependency_ref_is_ignored_even_by_all_branches_rule() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let node = Node::new(
+        crate::store::Store::open(&temp.path().join("db"))?,
+        temp.path().into(),
+        None,
+    );
+    let mut h = hook();
+    h.rule.mode = "all".into();
+    h.rule.max = 2;
+    node.db.save("hook:api", &h).await?;
+    let body = payload(
+        REPO,
+        "refs/heads/arivo-deps-0123456789abcdef0123",
+        &"b".repeat(40),
+    );
+    let reply = node.webhook(&h.id, &github(&h.key, &body), &body).await?;
+    assert_eq!(reply, json!({"updated":0,"ignored":true}));
+    assert!(node.webhook(&h.id, &HeaderMap::new(), &body).await.is_err());
+    assert!(node.db.list::<Value>("pending-push:").await?.is_empty());
+    Ok(())
+}

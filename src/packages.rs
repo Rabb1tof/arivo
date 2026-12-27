@@ -20,6 +20,11 @@ pub const COMPONENTS: &[&str] = &[
     "docker-compose-plugin",
     "docker-compose-v2",
     "docker-buildx-plugin",
+    "docker-buildx",
+    "docker-compose",
+    "openssh-client",
+    "openssh-clients",
+    "smartmontools",
     "podman",
     "git",
     "rsync",
@@ -43,7 +48,7 @@ const PENDING: &str = "os-maintenance-window";
 const RECEIPT: &str = "packages-last.json";
 const RESTART: &str = "requested-restart.json";
 
-fn manager() -> Result<&'static str> {
+pub(crate) fn manager() -> Result<&'static str> {
     if Path::new("/usr/bin/apt-get").is_file() && Path::new("/var/lib/dpkg/status").is_file() {
         return Ok("apt");
     }
@@ -326,6 +331,146 @@ async fn transact(
     Ok(result)
 }
 
+const ACTIVITY: &str = "os-operation-status";
+const LAST_SYNC: &str = "os-last-refresh";
+
+// Show a durable status after navigation. A lost worker cannot be treated
+// as success and never starts another write by itself.
+async fn activity(node: &Node) -> Result<Value> {
+    let mut record = node
+        .db
+        .load::<Value>(ACTIVITY)
+        .await?
+        .unwrap_or(Value::Null);
+    if record["state"] == "running" && !node.operation_active(field(&record, "request")) {
+        record["state"] = json!("unknown");
+        record["message"] =
+            json!("Результат не подтверждён. Проверьте версии перед повторным запуском.");
+    }
+    if let Some(fields) = record.as_object_mut() {
+        fields.remove("request");
+    }
+    Ok(record)
+}
+async fn package_action(node: &Node, action: &str, data: &Value) -> Result<Value> {
+    let mut record = json!({"action":action,"state":"running","started":now(),"request":text(data,"request_id")?});
+    node.db.save(ACTIVITY, &record).await?;
+    let result = dispatch(node, action, data.clone()).await;
+    record["finished"] = json!(now());
+    match &result {
+        Ok(v) => {
+            if action == "package-refresh" {
+                let refreshed = v["refreshed"].as_i64().unwrap_or_else(now);
+                node.db.save(LAST_SYNC, &refreshed).await?;
+            }
+            record["state"] = json!(if v["scheduled"] == true {
+                "scheduled"
+            } else if v["unchanged"] == true {
+                "unchanged"
+            } else {
+                "done"
+            });
+            record["count"] = json!(v["changes"].as_array().map_or(0, Vec::len));
+        }
+        Err(e) => {
+            record["state"] = json!("failed");
+            record["message"] = json!(e.to_string().chars().take(360).collect::<String>());
+        }
+    }
+    node.db.save(ACTIVITY, &record).await?;
+    if action == "package-refresh" && result.is_ok() {
+        node.db
+            .record(
+                "packages",
+                Some(("local", "owner", "done")),
+                "Обновлены списки пакетов из репозиториев",
+            )
+            .await?;
+    }
+    result
+}
+
+fn refresh_error(stderr: &[u8]) -> &'static str {
+    let s = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let matches = |terms: &[&str]| terms.iter().any(|term| s.contains(term));
+    if matches(&[
+        "could not get lock",
+        "unable to acquire",
+        "unable to lock",
+        "another app",
+        "locked by",
+    ]) {
+        "Пакетный менеджер занят. Дождитесь окончания другой операции."
+    } else if matches(&[
+        "no_pubkey",
+        "signature",
+        "not signed",
+        "certificate",
+        "gpg",
+        "signed-by",
+    ]) {
+        "Не подтверждена подпись или сертификат источника. Проверьте ключи и дату на сервере."
+    } else if matches(&[
+        "temporary failure resolving",
+        "could not resolve",
+        "network is unreachable",
+        "failed to connect",
+        "connection failed",
+        "timed out",
+        "timeout",
+        "curl error",
+    ]) {
+        "Нет связи с репозиторием. Проверьте сеть и DNS сервера."
+    } else if matches(&[
+        "401 ",
+        "403 ",
+        "forbidden",
+        "unauthorized",
+        "permission denied",
+    ]) {
+        "Репозиторий отклонил запрос. Проверьте права доступа."
+    } else if matches(&[
+        "404 ",
+        "does not have a release file",
+        "malformed",
+        "invalid entry",
+    ]) {
+        "Проверьте адреса и версию ОС в настройках репозиториев."
+    } else {
+        "Не удалось обновить список. Проверьте доступ к источникам и журнал пакетного менеджера."
+    }
+}
+
+// Read the diagnostic stream locally. Never echo repository credentials,
+// mirror URLs or the raw output of the package manager.
+async fn refresh_metadata(command: &mut tokio::process::Command) -> Result<()> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncReadExt;
+    let mut process = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Не удалось запустить пакетный менеджер")?;
+    let mut errors = process
+        .stderr
+        .take()
+        .context("Нет ответа пакетного менеджера")?;
+    let mut prefix = Vec::new();
+    tokio::time::timeout(Duration::from_secs(480), async {
+        (&mut errors)
+            .take(64 * 1024)
+            .read_to_end(&mut prefix)
+            .await?;
+        tokio::io::copy(&mut errors, &mut tokio::io::sink()).await?;
+        let status = process.wait().await?;
+        ensure!(status.success(), refresh_error(&prefix));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Истекло время обновления списка. Проверьте доступность репозиториев.")?
+}
+
 pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
     if action == "system-boot" {
         return boot_status(root);
@@ -372,8 +517,16 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
                 dnf.args(["--refresh", "--assumeno", "makecache"]);
                 dnf
             };
-            output(&mut cmd,480,8*1024*1024).await.context("Не удалось обновить список. Проверьте доступ к источникам и не занят ли пакетный менеджер")?;
-            Ok(json!({"refreshed":now(),"manager":manager}))
+            refresh_metadata(&mut cmd).await?;
+            let catalog=resolve(manager,"list",&[],&Selection::default(),false,&[]).await
+                .context("Списки получены, но перечитать их не удалось. Проверьте состояние пакетного менеджера.")?;
+            ensure!(
+                catalog["indexed"] != false,
+                "Не найдено индексов пакетов. Проверьте включённые репозитории и повторите обновление списка."
+            );
+            Ok(
+                json!({"refreshed":now(),"manager":manager,"updates":catalog["updates"].as_array().map_or(0,Vec::len)}),
+            )
         }
         "package-list" => transact(root, manager, "list", &json!({}), false).await,
         "package-install-plan" | "package-install" => {
@@ -444,7 +597,24 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
             "Сначала дождитесь или отмените запланированное обновление ОС"
         );
     }
-    let mut result = dispatch(node, action, data.clone()).await?;
+    let mut result = if matches!(
+        action,
+        "package-install" | "package-upgrade" | "package-refresh"
+    ) {
+        package_action(node, action, &data).await?
+    } else if action == "package-list" {
+        let record = activity(node).await?;
+        let last = node.db.load::<i64>(LAST_SYNC).await?;
+        if record["state"] == "running" {
+            return Ok(json!({"available":true,"busy":true,"activity":record,"refreshed":last}));
+        }
+        let mut current = dispatch(node, action, data.clone()).await?;
+        current["activity"] = record;
+        current["refreshed"] = json!(last);
+        current
+    } else {
+        dispatch(node, action, data.clone()).await?
+    };
     if result["scheduled"] == true && action == "package-upgrade" {
         let summary = Pending {
             id: Uuid::new_v4(),
@@ -527,6 +697,121 @@ pub async fn tick(node: &Node) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn repository_failures_are_actionable_and_do_not_echo_the_remote_url() -> Result<()> {
+        for (msg, expected) in [
+            ("E: Could not get lock /var/lib/apt/lists/lock", "занят"),
+            ("Temporary failure resolving", "сеть"),
+            ("NO_PUBKEY 7543", "подпись"),
+            ("401 Unauthorized", "права"),
+            ("404 Not Found", "адреса"),
+            ("daemon unavailable", "журнал"),
+        ] {
+            let mut cmd = program("/bin/sh");
+            cmd.args([
+                "-c",
+                r#"echo "$1 https://login:do-not-print@example.invalid/apt" >&2; exit 100"#,
+                "test",
+                msg,
+            ]);
+            let error = refresh_metadata(&mut cmd).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("do-not-print") && !error.contains("example.invalid"));
+        }
+        refresh_metadata(&mut program("/usr/bin/true")).await?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn in_flight_package_check_is_visible_after_navigation_and_a_failure_preserves_success()
+    -> Result<()> {
+        use tokio::sync::oneshot;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixListener,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = crate::store::Store::open(&root.join("data.sqlite"))?;
+        let path = root.join("broker.sock");
+        let sock = UnixListener::bind(&path)?;
+        let node = Node::new(db.clone(), root.to_owned(), Some(path));
+        let (ready, await_ready) = oneshot::channel();
+        let (resume, await_resume) = oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let mut pause = Some((ready, await_resume));
+            for action in [
+                "package-refresh",
+                "package-list",
+                "package-refresh",
+                "package-list",
+            ] {
+                let (mut client, _) = sock.accept().await?;
+                let count = client.read_u32().await?;
+                let mut input = vec![0; count as usize];
+                client.read_exact(&mut input).await?;
+                let Task::Packages { action: verb, .. } = serde_json::from_slice(&input)? else {
+                    bail!("unexpected operation")
+                };
+                assert_eq!(action, verb);
+                let reply = if let Some((ready, resume)) = pause.take() {
+                    ready.send(()).unwrap();
+                    resume.await?;
+                    json!({"data":{"refreshed":1721599789,"updates":0,"manager":"apt"}})
+                } else if verb == "package-refresh" {
+                    json!({"error":"Пакетный менеджер занят."})
+                } else {
+                    json!({"data":{"updates":[],"choices":[],"indexed":true,"manager":"apt"}})
+                };
+                let bytes = serde_json::to_vec(&reply)?;
+                client.write_u32(bytes.len() as u32).await?;
+                client.write_all(&bytes).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let origin = node.clone();
+        let id = Uuid::new_v4();
+        let task = tokio::spawn(async move {
+            origin
+                .call("package-refresh", json!({"request_id":id}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(8), await_ready).await??;
+        let pending = node.call("package-list", json!({})).await?;
+        assert_eq!(pending["busy"], true);
+        assert!(pending["activity"].get("request").is_none());
+        assert_eq!(pending["activity"]["state"], "running");
+        assert!(
+            node.call("package-refresh", json!({"request_id":Uuid::new_v4()}))
+                .await
+                .is_err()
+        );
+        resume.send(()).unwrap();
+        assert_eq!(task.await??["updates"], 0);
+        let done = node.call("package-list", json!({})).await?;
+        assert_eq!(done["refreshed"], 1721599789);
+        assert_eq!(done["activity"]["state"], "done");
+        assert_eq!(
+            node.call("package-refresh", json!({"request_id":id}))
+                .await?["updates"],
+            0
+        );
+        assert!(
+            node.call("package-refresh", json!({"request_id":Uuid::new_v4()}))
+                .await
+                .is_err()
+        );
+        let failed = node.call("package-list", json!({})).await?;
+        assert_eq!(failed["activity"]["state"], "failed");
+        assert_eq!(failed["refreshed"], 1721599789);
+        broker.await??;
+        db.save(
+            ACTIVITY,
+            &json!({"state":"running","request":Uuid::new_v4()}),
+        )
+        .await?;
+        assert_eq!(activity(&node).await?["state"], "unknown");
+        Ok(())
+    }
     #[test]
     fn package_selection_cannot_turn_into_shell_arguments() -> Result<()> {
         for bad in [

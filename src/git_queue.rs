@@ -83,6 +83,11 @@ impl Node {
             .context("Неизвестный webhook")?;
         let (branch, repo, revision) = verify_push(&hook, h, bytes)?;
         check_repo(&repo)?;
+        // A proposed dependency update must never turn into a deployment,
+        // even for another project with an "all branches" webhook.
+        if crate::dependency_edit::reserved(&branch) {
+            return Ok(json!({"updated":0,"ignored":true}));
+        }
         let job = Pending::new(&hook, branch, &repo, revision)?;
         let key = job.key();
         let duplicate = self

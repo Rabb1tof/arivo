@@ -25,6 +25,16 @@ export function gitURL(value) {
   return u.href.replace(/\/$/, '');
 }
 
+// A write token is bound to the web origin. Only the standard, pinned
+// GitHub.com SSH endpoint has a known equivalent for an SSH checkout.
+export function branchURL(repo) {
+  if (!repo) return '';
+  if (repo.startsWith('https://')) return repo;
+  const found = /^ssh:\/\/git@github\.com(?::22)?\/([a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+)$/.exec(repo);
+  if (!found || found[1].split('/').some((s) => s === '.' || s === '..')) return '';
+  return 'https://github.com/' + found[1];
+}
+
 export function registryOf(image) {
   const [name, ...parts] = image.split('/');
   return parts.length && (/[.:]/.test(name) || name === 'localhost')
@@ -168,4 +178,14 @@ export function grantLink({ kind, target, provider, base = '', repo = '' }) {
       ? 'Нужны имя пользователя и право скачивания образа.'
       : 'Выберите тип Git-сервера для точной ссылки. В настройках проекта найдите ключи развёртывания или токен с правом чтения.',
   };
+}
+
+export function sshRepository(value) {
+  const url = new URL(gitURL(value));
+  const path = url.pathname.replace(/\/$/, '');
+  if (!path || path === '/' || (url.hostname === 'github.com' && !/^\/[^/]+\/[^/]+$/.test(path)))
+    throw Error('Укажите ссылку на репозиторий, включая его владельца и имя.');
+  if (url.protocol === 'ssh:') return gitURL(value);
+  const repo = path.endsWith('.git') || url.hostname !== 'github.com' ? path : path + '.git';
+  return gitURL('ssh://git@' + url.hostname + repo);
 }

@@ -48,7 +48,12 @@ const status = {
   local: 'Только локально',
 };
 const nameOf = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
-const compact = (v) => (v?.startsWith('sha256:') ? v.slice(0, 19) + '…' : v || '—');
+const compact = (v) =>
+  v?.startsWith('sha256:')
+    ? v.slice(0, 19) + '…'
+    : /^[a-f0-9]{40,64}$/i.test(v)
+      ? v.slice(0, 12) + '…'
+      : v || '—';
 const ready = (row) => !!(row.available || row.major || row.next_tag) && !row.snoozed;
 let current;
 on('project-versions', (id) => go('updates', 'project', id));
@@ -260,7 +265,7 @@ export async function versionCenter(signal) {
   return listView(data.servers, true);
 }
 onForm('component-search', () => render());
-on('arivo-versions', () => $('.release-layout')?.scrollIntoView({ block: 'start' }));
+on('arivo-versions', () => go('updates', 'panel'));
 on('component-page', (n) => {
   current.page += Number(n);
   render(false);
@@ -322,6 +327,10 @@ on('component-detail', (id) => {
       ${facts([
         ['Сервер', nameOf(row.node)],
         ['Тип', kind[row.kind]],
+        ...(row.kind === 'panel' &&
+        (/^\d+\.\d+\.\d+-/.test(row.available) || /^\d+\.\d+\.\d+-/.test(row.version))
+          ? [['Тип выпуска', 'Предрелиз']]
+          : []),
         ['Установлено', row.version || 'Не определено'],
         ['Доступно', row.available || row.next_tag || row.major || 'Нет подтверждённых данных'],
         ...(row.next_tag ? [['Новый тег', row.next_tag]] : []),
@@ -386,6 +395,7 @@ on('component-open', (id) => {
       : row.kind === 'panel'
         ? 'updates'
         : 'services';
+  if (row.kind === 'panel') return go('updates', 'panel');
   if (row.node === state.node) go(route, row.project);
   else
     window.dispatchEvent(

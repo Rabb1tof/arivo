@@ -327,3 +327,116 @@ fn atomic_copy_preserves_installed_version_on_missing_source() -> Result<()> {
     assert_eq!(fs::read(old)?, b"next");
     Ok(())
 }
+
+#[test]
+fn prereleases_require_matching_architecture_published_assets_and_semver() -> Result<()> {
+    let entry = |tag: &str, arch: &str| {
+        json!({
+            "tag_name":tag,"draft":false,"prerelease":true,
+            "assets":(["gz","json","sig"]).map(|ext|json!({"state":"uploaded","name":format!("arivo-linux-{arch}.{ext}")}))
+        })
+    };
+    let mut list = vec![
+        entry("v1.0.0-rc.2", "aarch64"),
+        entry("v1.0.0-rc.12", "aarch64"),
+        entry("v1.0.0", "aarch64"),
+        entry("v2.0.0-rc.1", "x86_64"),
+        entry("../../other", "aarch64"),
+        entry("catalog-2099", "aarch64"),
+    ];
+    let mut draft = entry("v10.0.0-alpha", "aarch64");
+    draft["draft"] = json!(true);
+    list.push(draft);
+    let mut invalid = entry("v10.0.0-alpha", "aarch64");
+    invalid["prerelease"] = json!(false);
+    list.push(invalid);
+    let mut missing = entry("v10.0.0-alpha", "aarch64");
+    missing["assets"][2]["state"] = json!("starter");
+    list.push(missing);
+    assert_eq!(candidate(&json!(list), "aarch64")?, "1.0.0-rc.12");
+    assert_eq!(candidate(&json!(list), "x86_64")?, "2.0.0-rc.1");
+    assert!(candidate(&json!(list), "unknown").is_err());
+    assert!(official(
+        "https://github.com/Rabb1tof/arivo/releases/latest/download"
+    ));
+    assert!(official(
+        "https://github.com/Rabb1tof/arivo/releases/download/v1.0.0-rc.2"
+    ));
+    assert!(!official(
+        "https://github.com/Rabb1tof/arivo/releases/download/v1.0.0/other"
+    ));
+    assert!(!official(
+        "https://example.com/Rabb1tof/arivo/releases/latest/download"
+    ));
+    assert_eq!(Track::parse(&json!({}))?, Track::Installed);
+    assert!(Track::parse(&json!({"track":"file:///tmp/other"})).is_err());
+    assert!(preview("1.2.0-alpha.1+build"));
+    assert!(!preview("1.2.0+build-1"));
+    let mut r = json!({"checked_track":"prerelease","current":"1.0.0","available":"1.1.0-rc.1","checked":123,"notes":{"text":"preview"}});
+    annotate(&mut r, Track::Prerelease);
+    assert!(r["available_prerelease"] == true && r["prerelease"] == false);
+    annotate(&mut r, Track::Stable);
+    assert!(r["available"].is_null() && r["notes"].is_null() && r["checked"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prerelease_index_cannot_substitute_a_signed_build_or_url() -> Result<()> {
+    let from = tempfile::tempdir()?;
+    let tmp = tempfile::tempdir()?;
+    let signing = SigningKey::from_bytes(&rand::random());
+    let channel = || Channel {
+        base: format!("file://{}", from.path().display()),
+        key: signing.verifying_key(),
+    };
+    let arch = std::env::consts::ARCH;
+    let version = "2.1.0-rc.1";
+    assert!(!supports(&channel().base));
+    fs::write(
+        from.path().join("prereleases.json"),
+        serde_json::to_vec(&json!([{
+            "tag_name":format!("v{version}"),"draft":false,"prerelease":true,
+            "assets":(["json","gz","sig"]).map(|ext|json!({"state":"uploaded","name":format!("arivo-linux-{arch}.{ext}"),"browser_download_url":"https://other.invalid/file"}))
+        }]))?,
+    )?;
+    assert!(supports(&channel().base));
+    let target = from.path().join("previews").join(format!("v{version}"));
+    fs::create_dir_all(&target)?;
+    let (mut manifest, _) = seal(b"test")?;
+    let publish = |m: &Manifest| -> Result<()> {
+        let raw = serde_json::to_vec(m)?;
+        fs::write(target.join(format!("arivo-linux-{arch}.json")), &raw)?;
+        fs::write(
+            target.join(format!("arivo-linux-{arch}.sig")),
+            signing.sign(&raw).to_bytes(),
+        )?;
+        Ok(())
+    };
+    publish(&manifest)?;
+    assert!(
+        channel()
+            .checked(Track::Prerelease, tmp.path())
+            .await
+            .is_err()
+    );
+    manifest.version = version.into();
+    publish(&manifest)?;
+    assert_eq!(
+        channel()
+            .checked(Track::Prerelease, tmp.path())
+            .await?
+            .version,
+        version
+    );
+    assert!(channel().checked(Track::Stable, tmp.path()).await.is_err());
+    fs::write(target.join(format!("arivo-linux-{arch}.sig")), [0u8; 64])?;
+    assert!(
+        channel()
+            .checked(Track::Prerelease, tmp.path())
+            .await
+            .is_err()
+    );
+    assert!(crate::fleet::Fleet::at_least("0.11.0-rc.1", (0, 11, 0)));
+    assert!(!crate::fleet::Fleet::at_least("0.10.0-rc.1", (0, 11, 0)));
+    Ok(())
+}
