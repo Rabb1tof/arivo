@@ -232,6 +232,36 @@ fn parameters(op: &Op, tool: bool) -> Value {
         ],
         "access-log-save" => &[("settings", "object", true), ("confirm", "boolean", true)],
         "access-log-clear" => &[("confirm", "boolean", true)],
+        "backup-save" => &[
+            ("settings", "object", true),
+            ("stored", "boolean", true),
+            ("initialize", "boolean", true),
+        ],
+        "backup-create" => &[
+            ("id", "string", true),
+            ("release", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "backup-verify" => &[
+            ("id", "string", true),
+            ("snapshot", "string", true),
+            ("confirm", "boolean", true),
+            ("keep", "boolean", false),
+        ],
+        "backup-discard" => &[
+            ("id", "string", true),
+            ("key", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "template-plan" => &[("id", "string", true), ("values", "object", false)],
+        "template-apply" => &[
+            ("id", "string", true),
+            ("values", "object", false),
+            ("approval", "object", true),
+        ],
+        "catalog-check" => &[("package", "object", false)],
+        "catalog-apply" => &[("hash", "string", true)],
+        "installed-recipe" => &[("id", "string", true)],
         "save-cleanup" => &[("policy", "object", true)],
         "cleanup-run" => &[("confirmed", "string", true)],
         "system-update" => &[("action", "string", true), ("version", "string", false)],
@@ -324,6 +354,29 @@ fn parameters(op: &Op, tool: bool) -> Value {
         if mandatory && !required.contains(&key) {
             required.push(key)
         }
+    }
+    match op.name {
+        "backup-save" => {
+            fields["settings"] = json!({"type":"object","required":["kind","namespace","keep","password"],
+                "properties":{"kind":{"enum":["local","s3","sftp"]},"namespace":{"type":"string","maxLength":40},"keep":{"type":"integer","minimum":1,"maximum":90},
+                "password":{"type":"string","minLength":16,"writeOnly":true},"endpoint":{"type":"string","description":"Адрес HTTPS для S3 или доменное имя для SFTP"},
+                "bucket":{"type":"string"},"region":{"type":"string"},"login":{"type":"string"},
+                "access_key":{"type":"string","writeOnly":true},"secret_key":{"type":"string","writeOnly":true}}});
+        }
+        "template-apply" => {
+            fields["approval"] = json!({"type":"object","required":["plan","expires","confirm"],"properties":{
+                "plan":{"type":"string","description":"План из template-plan"},"expires":{"type":"integer"},"confirm":{"const":true},
+                "major":{"type":"boolean"},"reviewed_legacy":{"type":"boolean"}}});
+        }
+        "catalog-check" => {
+            fields["package"] = json!({"type":"object","required":["payload","signature"],"properties":{"payload":{"type":"string"},"signature":{"type":"string"}}});
+        }
+        "job-save" => {
+            fields["job"] = json!({"type":"object","required":["action","targets","cron","zone","title"],"properties":{
+                "action":{"enum":["updates","inventory","catalog","cleanup","summary","backup"]},"instance":{"type":"string"},
+                "verify":{"type":"boolean"},"targets":{"type":"array","items":{"type":"string"}},"zone":{"type":"string"},"cron":{"type":"string"},"title":{"type":"string"}}});
+        }
+        _ => {}
     }
     if op.name == "save-storage" {
         fields.insert("minutes".into(), json!({"type":"integer","enum":[1,5]}));

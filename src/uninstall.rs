@@ -512,7 +512,7 @@ fn volume_identity(v: &Value, key: &str, name: &str) -> Result<(String, PathBuf)
     Ok((stamp, path.to_owned()))
 }
 
-async fn volume_stamp(key: &str, name: &str) -> Result<(String, PathBuf)> {
+pub(crate) async fn volume_stamp(key: &str, name: &str) -> Result<(String, PathBuf)> {
     let raw = docker(&["volume", "inspect", "--format", "{{json .}}", name]).await?;
     let (stamp, path) = volume_identity(&serde_json::from_str(&raw)?, key, name)?;
     ensure!(
@@ -902,6 +902,8 @@ fn check_control(dir: &Path, app: &App) -> Result<()> {
                                 | "env"
                                 | "image"
                                 | "compose-images.json"
+                                | "template.yaml"
+                                | "compose-source.yaml"
                                 | "compose.json"
                                 | "outline.crt"
                                 | "outline.key"

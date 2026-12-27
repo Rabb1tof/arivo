@@ -104,6 +104,10 @@ pub struct Config {
     pub connections: crate::connections::Links,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<crate::recipes::Signed>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_hash: String,
     #[serde(default)]
     pub build: String,
     #[serde(default)]
@@ -262,6 +266,10 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.connections.validate(self)?;
+        ensure!(
+            !self.template.is_empty() || (self.recipe.is_none() && self.template_hash.is_empty()),
+            "Описание доступно только для шаблона"
+        );
         if !self.compose_yaml.is_empty() {
             ensure!(
                 self.method == Method::Compose
@@ -516,6 +524,7 @@ impl Deployment {
     fn public_config(&self, address: &std::cell::OnceCell<Option<std::net::Ipv4Addr>>) -> Value {
         let mut v = serde_json::to_value(&self.config).unwrap();
         v.as_object_mut().unwrap().remove("env");
+        v.as_object_mut().unwrap().remove("recipe");
         if v.as_object_mut().unwrap().remove("compose_yaml").is_some() {
             v["inline_compose"] = json!(true);
         }
@@ -724,6 +733,15 @@ impl Node {
         check_conflicts(&config, &all)?;
         let id = config.id();
         if let Some(old) = all.iter().find(|p| p.config.id() == id) {
+            if !config.template.is_empty() {
+                ensure!(
+                    crate::recipes::bytes(&old.config)? == crate::recipes::bytes(&config)?
+                        && (old.config.template_hash.is_empty()
+                            || old.config.template_hash
+                                == crate::util::digest(crate::recipes::bytes(&config)?)),
+                    "Для перехода на новую редакцию используйте сравнение шаблона"
+                );
+            }
             ensure!(
                 old.config.method == config.method && old.config.template == config.template,
                 "Способ уже созданного инстанса закреплён. Создайте новый инстанс"
@@ -835,7 +853,7 @@ impl Node {
         }
         let _slot = if matches!(
             op,
-            "detect" | "preview" | "source-files" | "project-version"
+            "detect" | "preview" | "source-files" | "project-version" | "template-plan"
         ) {
             self.checks
                 .try_acquire()
@@ -997,8 +1015,76 @@ impl Node {
                     })
                     .await
             }
+            "template-plan" | "template-apply" => {
+                let _guard = if op == "template-apply" {
+                    Some(
+                        self.checks
+                            .try_acquire()
+                            .context("Уже идёт проверка приложений")?,
+                    )
+                } else {
+                    None
+                };
+                let item = self.deployment(text(&data, "id")?).await?;
+                let id = item.config.id();
+                let recipe = crate::recipes::selected(self, &item.config.template).await?;
+                let apply = op == "template-apply";
+                let request = crate::template_update::Request {
+                    id: id.clone(),
+                    recipe: serde_json::from_value(recipe["recipe"].clone())?,
+                    revision: text(&recipe, "hash")?.to_owned(),
+                    values: data
+                        .get("values")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_default(),
+                    approval: if apply {
+                        Some(
+                            serde_json::from_value(data["approval"].clone())
+                                .context("Нужно подтверждение проверенного плана")?,
+                        )
+                    } else {
+                        None
+                    },
+                };
+                let action = Task::RecipeUpdate {
+                    request: Box::new(request),
+                };
+                if !apply {
+                    return self.broker.run(action).await;
+                }
+                let task = self
+                    .tasks
+                    .begin(&item.config, "owner", data["request_id"].as_str());
+                self.sync_instances.store(true, Ordering::Release);
+                let result = self.broker.run(action).await;
+                let installed: Deployment = match result {
+                    Ok(v) => serde_json::from_value(v)?,
+                    Err(e) => {
+                        task.finish(false, &e.to_string());
+                        return Err(e);
+                    }
+                };
+                self.persist_deploy(&installed).await?;
+                let version = &installed.config.version;
+                let message = format!(
+                    "{id} · {version} · обновление по шаблону и проверка запуска завершены"
+                );
+                self.db
+                    .record("deploy", Some((&id, "owner", "done")), message.clone())
+                    .await?;
+                task.finish(true, &message);
+                Ok(
+                    json!({"id":id,"version":version,"release":installed.runtime.release,"healthy":installed.runtime.running,"http":!installed.config.health.is_empty()}),
+                )
+            }
             "deploy" if data.get("update_id").is_some() => {
                 let item = self.deployment(text(&data, "update_id")?).await?;
+                ensure!(
+                    item.config.template.is_empty(),
+                    "Перед обновлением откройте сравнение в карточке шаблона"
+                );
                 let check = data["check"].as_str().map(str::to_owned);
                 ensure!(
                     !item.config.repo.is_empty() || check.is_some(),

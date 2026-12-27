@@ -1,6 +1,7 @@
 import { $, html, button, dialog, close, on, toast, confirmAction, help } from './components.js';
 import { state, call, mutate } from './client.js';
 import { submitDeployment, submitTask } from './deployments.js';
+import { reviewTemplate } from './template-update.js';
 
 const reviews = new WeakMap();
 const short = (sha) => sha?.replace(/^sha256:/, '').slice(0, 12) || '—';
@@ -51,6 +52,8 @@ async function check(id, external, project = false) {
   try {
     const app = external ? null : (await call('projects')).find((p) => p.id === id);
     if (!external && !app) throw Error('Инстанс не найден');
+    if (app?.template && state.accessVersion >= 3 && app.template !== 'plainstats')
+      return reviewTemplate(id);
     const result = external
       ? await mutate('service-control', { id, action: 'check', project })
       : await mutate('project-version', { id });

@@ -355,6 +355,55 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нет доступа к журналу проекта"
         );
     }
+    if matches!(op.name, "job-save" | "job-pause" | "job-run" | "job-delete") {
+        let id = if op.name == "job-save" {
+            field(&data["job"], "id")
+        } else {
+            field(data, "id")
+        };
+        let saved = if id.is_empty() {
+            Value::Null
+        } else {
+            s.node
+                .db
+                .load::<Value>(&format!("job:{id}"))
+                .await?
+                .unwrap_or_default()
+        };
+        let mut backup = false;
+        for job in [&saved, &data["job"]] {
+            if job["action"] != "backup" {
+                continue;
+            }
+            let server = job["targets"][0].as_str().context("Укажите один сервер")?;
+            let resource = text(job, "instance")?;
+            for action in ["backup-create", "backup-verify"] {
+                if action == "backup-verify" && job["verify"] != true {
+                    continue;
+                }
+                let required =
+                    permission::lookup("node", action).context("Неизвестное действие")?;
+                p.check(required, server, resource, &json!({}))?;
+            }
+            backup = true;
+        }
+        if backup {
+            return Ok(Mode::Ask);
+        }
+    }
+    if matches!(
+        op.name,
+        "installed-recipe" | "template-plan" | "template-apply"
+    ) && !p.templates.is_empty()
+    {
+        let apps = node_call(s, node, "projects", json!({})).await?;
+        ensure!(
+            apps.as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|r| r["id"] == resource && p.templates.iter().any(|v| r["template"] == *v))),
+            "Только выбранные шаблоны"
+        );
+    }
     if op.name == "access-log-full" {
         ensure!(
             p.operations.iter().any(|id| id == "node.access-log"),
@@ -431,6 +480,21 @@ async fn execute(
         panel_call(s, human, op.name, data).await?
     };
     match op.name {
+        "backup-status" => {
+            for key in ["items", "trials"] {
+                if let Some(items) = value[key].as_array_mut() {
+                    items.retain(|row| {
+                        p.permits(node, field(row, "id"))
+                            && p.mode_for(op, node, field(row, "id")) == Mode::Allow
+                    });
+                }
+            }
+            if !p.operations.iter().any(|id| id == "node.backup-save") || !p.permits(node, "") {
+                value["configured"] = json!(value["settings"].is_object());
+                value["settings"] = Value::Null;
+                value["local"] = Value::Null;
+            }
+        }
         "projects" | "deployment-tasks" => {
             let attr = if op.name == "projects" {
                 "id"
@@ -468,6 +532,12 @@ async fn execute(
                     let id = field(row, "id").to_owned();
                     row["config"] = json!({"project":id,"instance":"prod","method":"compose","service":"app","template":id,
                         "source":format!("templates/{id}/compose.yaml"),"port":row["port"],"repo":field(row,"repo"),"branch":field(row,"branch")});
+                    if let Some(proof) = row.get("recipe").cloned() {
+                        row["config"]["recipe"] = proof;
+                    }
+                    if row["ports"].is_array() {
+                        row["config"]["ports"] = row["ports"].clone();
+                    }
                 }
             }
         }

@@ -73,6 +73,12 @@ python3 -u tests/lab_ports.py
 python3 -u tests/lab_monitoring.py
 python3 -u tests/lab_stream.py
 python3 -u tests/lab_deploy.py
+if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    python3 -u tests/lab_catalog.py
+fi
+if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${ARIVO_CONTAINER_TEST:-}" == yes ]]; then
+    python3 -u tests/lab_backup.py
+fi
 python3 -u tests/lab_control.py
 python3 -u tests/lab_domains.py
 python3 -u tests/lab_remove_instance.py

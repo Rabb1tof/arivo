@@ -96,7 +96,7 @@ async fn pinned(
     );
     Ok(id)
 }
-fn compose_cmd(root: &Path, item: &Deployment) -> Command {
+pub(crate) fn compose_cmd(root: &Path, item: &Deployment) -> Command {
     let mut cmd = docker();
     let dir = control_dir(root, item);
     cmd.current_dir(&dir).args([
@@ -217,6 +217,14 @@ pub async fn prepare(
         }
         Method::Compose => {
             let source = compose_source(item)?;
+            // A file on the server or in the checkout may be edited after
+            // this deployment. Backups must use exactly the reviewed source.
+            let frozen = if cfg.template.is_empty() {
+                "compose-source.yaml"
+            } else {
+                "template.yaml"
+            };
+            write_atomic(&dir.join(frozen), &source, 0o600)?;
             ensure!(
                 preview.is_none_or(|hash| hash == crate::util::digest(&source)),
                 "Файл Compose изменился. Откройте предпросмотр заново"

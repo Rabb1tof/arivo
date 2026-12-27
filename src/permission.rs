@@ -48,6 +48,10 @@ impl Op {
         matches!(
             self.name,
             "ports-apply"
+                | "catalog-apply"
+                | "template-apply"
+                | "backup-save"
+                | "backup-discard"
                 | "access-log-save"
                 | "access-log-clear"
                 | "job-delete"
@@ -76,6 +80,13 @@ impl Op {
                 "nodes"
                     | "projects"
                     | "templates"
+                    | "installed-recipe"
+                    | "template-plan"
+                    | "template-apply"
+                    | "backup-status"
+                    | "backup-create"
+                    | "backup-verify"
+                    | "backup-discard"
                     | "history"
                     | "lifecycle"
                     | "verify-instance"
@@ -92,6 +103,90 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "node",
+        "template-plan",
+        "updates",
+        "read",
+        "Сравнить установленный шаблон, настройки и образы с каталогом",
+    ),
+    Op::new(
+        "node",
+        "template-apply",
+        "updates",
+        "install",
+        "Применить подтверждённое обновление шаблона и проверить инстанс",
+    ),
+    Op::new(
+        "node",
+        "backup-status",
+        "backups",
+        "read",
+        "Резервные копии приложений и даты проверки восстановления",
+    ),
+    Op::new(
+        "node",
+        "backup-save",
+        "backup-storage",
+        "change",
+        "Подключить зашифрованное хранилище",
+    ),
+    Op::new(
+        "node",
+        "backup-refresh",
+        "backup-storage",
+        "change",
+        "Обновить список копий из хранилища",
+    ),
+    Op::new(
+        "node",
+        "backup-create",
+        "backups",
+        "change",
+        "Остановить запись, создать копию и возобновить работу",
+    ),
+    Op::new(
+        "node",
+        "backup-verify",
+        "backups",
+        "change",
+        "Восстановить для проверки без публикации портов, оставить по выбору",
+    ),
+    Op::new(
+        "node",
+        "backup-discard",
+        "backups",
+        "delete",
+        "Удалить изолированный тестовый инстанс",
+    ),
+    Op::new(
+        "node",
+        "catalog-status",
+        "applications",
+        "read",
+        "Действующий и доступный каталоги",
+    ),
+    Op::new(
+        "node",
+        "installed-recipe",
+        "applications",
+        "read",
+        "Применённая редакция шаблона",
+    ),
+    Op::new(
+        "node",
+        "catalog-check",
+        "updates",
+        "change",
+        "Проверить подпись, совместимость и изменения каталога",
+    ),
+    Op::new(
+        "node",
+        "catalog-apply",
+        "updates",
+        "install",
+        "Принять проверенную редакцию каталога",
+    ),
     Op::new(
         "node",
         "access-log",
@@ -858,8 +953,8 @@ impl Policy {
                 && self
                     .templates
                     .iter()
-                    .all(|id| crate::templates::get(id).is_ok()),
-            "Неизвестный шаблон"
+                    .all(|id| id == "3x-ui" || crate::deploy::slug(id)),
+            "Проверьте идентификатор шаблона"
         );
         self.operations = OPS
             .iter()
@@ -1003,8 +1098,11 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
             }
             format!("{project}:{instance}")
         }
-        "lifecycle" | "verify-instance" | "remove-instance" | "project-version"
-        | "bind-domains" => crate::util::text(data, "id")?.into(),
+        "template-plan" | "template-apply" | "backup-create" | "backup-verify"
+        | "backup-discard" | "installed-recipe" | "lifecycle" | "verify-instance"
+        | "remove-instance" | "project-version" | "bind-domains" => {
+            crate::util::text(data, "id")?.into()
+        }
         _ => String::new(),
     })
 }

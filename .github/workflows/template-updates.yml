@@ -1,0 +1,94 @@
+name: Проверка образов Arivo
+
+on:
+  schedule:
+    - cron: '41 3 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arivo-template-discovery
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    # Only trusted project code can select upstreams or prepare a proposal.
+    if: github.ref_name == github.event.repository.default_branch && !github.event.repository.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install inspection tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo python3-yaml
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
+      - name: Check allowed sources, Compose, start and persistent data
+        id: check
+        run: bash tests/check_catalog.sh --discover
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.check.outputs.changed == 'true'
+        with:
+          name: arivo-catalog-proposal
+          path: ${{ runner.temp }}/proposal
+          if-no-files-found: error
+          retention-days: 7
+
+  propose:
+    needs: discover
+    if: needs.discover.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-catalog-proposal
+          path: ${{ runner.temp }}/proposal
+      - name: Propose a single reviewed group without executing any changed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="$GITHUB_REF_NAME"
+          test "$(git ls-remote origin "refs/heads/$base" | cut -f1)" = "$GITHUB_SHA"
+          existing=$(gh pr list --base "$base" --state open --json headRefName --limit 200 \
+            --jq '[.[] | select(.headRefName | startswith("bot/arivo-catalog-"))] | length')
+          if [[ "$existing" != 0 ]]; then
+            echo "Ранее подготовленный каталог уже ожидает ревью." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git apply --index --whitespace=error -- "$RUNNER_TEMP/proposal/changes.patch"
+          python3 - <<'PY'
+          import re, subprocess
+          diff = subprocess.check_output(["git", "diff", "--cached", "--raw", "--no-abbrev", "-z"]).split(b"\0")
+          assert len(diff) > 2 and len(diff) % 2 == 1
+          for meta, path in zip(diff[::2], diff[1::2]):
+              assert re.fullmatch(rb":100644 100644 [a-f0-9]+ [a-f0-9]+ M", meta)
+              assert re.fullmatch(rb"templates/[a-z0-9-]+/compose\.yaml", path)
+          PY
+          branch="bot/arivo-catalog-$(git write-tree | cut -c1-16)"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Update reviewed Arivo application image candidates'
+          if [[ -z "$(git ls-remote origin "refs/heads/$branch")" ]]; then
+            git push origin "HEAD:refs/heads/$branch"
+          else
+            git fetch origin "refs/heads/$branch"
+            test "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')"
+          fi
+          previous=$(gh pr list --state all --head "$branch" --base "$base" --json number --jq length)
+          if [[ "$previous" == 0 ]]; then
+            gh pr create --head "$branch" --base "$base" --title 'Обновить образы приложений в каталоге' \
+              --body-file "$RUNNER_TEMP/proposal/report.md"
+          fi

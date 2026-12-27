@@ -25,6 +25,8 @@ import { state, panel, refresh, go } from './client.js';
 import { nodeName } from './targets.js';
 
 const labels = {
+  backup: 'Резервная копия',
+  catalog: 'Проверить каталог шаблонов',
   updates: 'Проверить обновления',
   cleanup: 'Отчёт об очистке',
   inventory: 'Собрать сведения о ПО',
@@ -92,7 +94,9 @@ export async function jobs(signal) {
           </div>
           ${rows.length ? lines(rows) : empty('Расписаний пока нет.')}
         </div>`,
-        primary('job-open', 'Добавить задание', 'plus', 'updates'),
+        html`<div class="actions">
+          ${state.accessVersion >= 3 ? button('go', 'Расписание копий', { id: 'backups' }) : ''}${primary('job-open', 'Добавить задание', 'plus', 'updates')}
+        </div>`,
       )}
       ${card(
         'Последние события',
@@ -137,6 +141,12 @@ on('job-detail', (id) => {
               ['Результат', jobState(j)],
               ['Пропущено', j.skipped || 0],
             ]),
+        ...(j.instance
+          ? [
+              ['Инстанс', j.instance],
+              ['Проверка восстановления', j.verify ? 'Да' : 'Нет'],
+            ]
+          : []),
         ...(j.last?.at
           ? [
               ['Время', stamp(j.last.at)],
@@ -242,7 +252,8 @@ const periods = [
   ['cron', 'Профи · cron'],
 ];
 const days = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
-function editJob(action, job) {
+function editJob(action, job, instance = job?.instance || '') {
+  const backup = action === 'backup';
   const targets = job?.targets || [state.node];
   const cron = job?.cron || '0 9 * * *';
   const simple = /^(\d+) (\d+) \* \* (\*|1-5|[0-7])$/.exec(cron);
@@ -262,10 +273,12 @@ function editJob(action, job) {
         ${select(
           'job_action',
           'Действие',
-          Object.entries(labels).filter(([id]) => id !== 'panel'),
+          Object.entries(labels).filter(
+            ([id]) => id !== 'panel' && (backup ? id === 'backup' : id !== 'backup'),
+          ),
           action,
         )}
-        ${field('title', 'Название', job?.title || labels[action], { required: true, maxLength: 80 })}
+        ${field('title', 'Название', job?.title || labels[action] + (backup ? ' · ' + instance : ''), { required: true, maxLength: 80 })}
         ${select(
           'source',
           'Какие версии проверять',
@@ -276,23 +289,40 @@ function editJob(action, job) {
           ],
           job?.source || 'all',
         )}
-        <fieldset>
-          <legend>Серверы</legend>
-          <div class="grant-choices">
-            ${state.nodes.map(
-              (n) =>
-                html`<label>
-                  <input
-                    type="checkbox"
-                    name="targets"
-                    value="${n.id}"
-                    ${targets.includes(n.id) ? 'checked' : ''}
-                  />
-                  <span class="break">${nodeName(n)}</span>
-                </label>`,
-            )}
-          </div>
-        </fieldset>
+        ${
+          backup
+            ? html`
+                <input type="hidden" name="targets" value="${targets[0]}" />
+                <input type="hidden" name="instance" value="${instance}" />
+                <b>${name(targets[0])} · ${instance}</b>
+                <p>
+                  На время создания копии приложение будет недоступно. Выберите период с небольшой
+                  нагрузкой.
+                </p>
+                ${toggle('verify', 'Проверять восстановление после копирования', job?.verify ?? true)}
+                <small
+                  >Ошибки копирования приходят в колокольчик и в подключённые каналы для срочных
+                  уведомлений.</small
+                >
+              `
+            : html` <fieldset>
+                <legend>Серверы</legend>
+                <div class="grant-choices">
+                  ${state.nodes.map(
+                    (n) =>
+                      html`<label>
+                        <input
+                          type="checkbox"
+                          name="targets"
+                          value="${n.id}"
+                          ${targets.includes(n.id) ? 'checked' : ''}
+                        />
+                        <span class="break">${nodeName(n)}</span>
+                      </label>`,
+                  )}
+                </div>
+              </fieldset>`
+        }
         ${select('period', 'Как часто', periods, period)}
         <div class="grid2">
           ${select(
@@ -347,6 +377,14 @@ function editJob(action, job) {
   f.dataset.expression = cron;
   preview(f);
 }
+on('backup-schedule', async (instance, b) => {
+  const data = await panel('jobs');
+  if (!b.isConnected) return;
+  const found = data.jobs.find(
+    (j) => j.action === 'backup' && j.targets.includes(state.node) && j.instance === instance,
+  );
+  editJob('backup', found, instance);
+});
 on('job-open', async (kind, b) => {
   const data = await panel('jobs');
   if (!b.isConnected) return;
@@ -374,6 +412,7 @@ onForm('scheduled-job', async (data, f, id) => {
       cron: expression(f),
       zone: data.zone.trim(),
       source: action === 'updates' ? data.source : '',
+      ...(action === 'backup' ? { instance: data.instance, verify: !!data.verify } : {}),
       paused: prior?.paused || false,
       notify: !!data.notify,
     },

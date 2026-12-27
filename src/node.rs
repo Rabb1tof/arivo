@@ -136,6 +136,10 @@ impl Node {
                 | "service-log-export"
                 | "projects"
                 | "templates"
+                | "catalog-status"
+                | "backup-status"
+                | "installed-recipe"
+                | "template-plan"
                 | "deployment-tasks"
                 | "git-rule"
                 | "cleanup-policy"
@@ -385,7 +389,7 @@ impl Node {
                 .ok()
                 .map(str::to_owned),
             "service-control" | "service-config" | "service-restart" | "bind-domains"
-            | "lifecycle" | "remove-instance" | "project-version" => {
+            | "lifecycle" | "remove-instance" | "project-version" | "template-apply" => {
                 let id = field(&data, "id");
                 (id.len() <= 150
                     && id.split(':').count() <= 2
@@ -594,10 +598,15 @@ impl Node {
                     .run(crate::broker::Task::CheckInstance { id, release })
                     .await
             }
-            "templates" => crate::templates::list(),
-            "source-files" | "port-status" | "project-version" | "bind-domains" | "projects"
-            | "preview" | "deploy" | "detect" | "lifecycle" | "remove-instance" | "git-rule"
-            | "save-rule" => self.project_call(action, data).await,
+            "backup-status" | "backup-save" | "backup-refresh" | "backup-create"
+            | "backup-verify" | "backup-discard" => crate::backups::call(self, action, data).await,
+            "templates" | "catalog-status" | "catalog-check" | "catalog-apply"
+            | "installed-recipe" => crate::recipes::call(self, action, &data).await,
+            "template-plan" | "template-apply" | "source-files" | "port-status"
+            | "project-version" | "bind-domains" | "projects" | "preview" | "deploy" | "detect"
+            | "lifecycle" | "remove-instance" | "git-rule" | "save-rule" => {
+                self.project_call(action, data).await
+            }
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
             "save-storage" => {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();

@@ -95,6 +95,44 @@ class Delegation(unittest.TestCase):
         self.owner.send("panel/team",{"action":"revoke","id":"owner"},400)
         self.owner.node("projects")
 
+    def test_catalog_snapshots_and_template_reviews_have_distinct_scopes(self):
+        _,token=self.issue(policy(zones=["applications","backups","updates","automation"],
+                                  rights=["read","change","install"],mode="allow"))
+        _,none=self.issue(policy(zones=["servers"],full_spec=True))
+        def api(key,op,body=None,status=200):
+            return machine(self.owner,key,"control/nodes/local/"+op,body or {},status)
+        def rpc(key,op):
+            body=dict(jsonrpc="2.0",id=4,method="tools/call",
+                      params=dict(name="node_"+op.replace("-","_"),arguments={"node":"local"}))
+            return machine(self.owner,key,"mcp",body)["result"]
+        self.assertIn("Встроенный",api(token,"catalog-status")["active"]["label"])
+        self.assertFalse(api(token,"backup-status")["executor"])
+        for op in ["catalog-status","backup-status"]:
+            self.assertFalse(rpc(token,op)["isError"])
+            self.assertTrue(rpc(none,op)["isError"])
+        spec=machine(self.owner,none,"openapi.json")["paths"]
+        for op in ["catalog-status","catalog-check","catalog-apply","installed-recipe",
+                   "backup-status","backup-save","backup-create","backup-refresh","backup-verify",
+                   "backup-discard","template-plan","template-apply"]:
+            self.assertIn("/nodes/{node}/"+op,spec)
+            api(none,op,{"id":"shop:prod","request_id":str(uuid.uuid4())},403)
+        api(token,"backup-save",{"request_id":str(uuid.uuid4())},403)
+        job=dict(title="Nightly",action="backup",instance="sample:prod",verify=True,targets=["local"],
+                 cron="0 5 * * *",zone="UTC",paused=True)
+        _,scheduler=self.issue(policy(zones=["automation"],rights=["read","change"],mode="allow"))
+        machine(self.owner,scheduler,"control/panel/job-save",dict(job=job,request_id=str(uuid.uuid4())),403)
+        self.owner.send("panel/job-save",{"job":job|{"instance":""}},400)
+        saved=self.owner.send("panel/job-save",{"job":job})
+        self.assertEqual(self.owner.send("panel/jobs")["jobs"][0]["instance"],"sample:prod")
+        machine(self.owner,scheduler,"control/panel/job-run",dict(id=saved["id"],request_id=str(uuid.uuid4())),403)
+        self.owner.send("panel/job-delete",{"id":saved["id"]})
+        # A malformed offline document may be larger than an ordinary API body.
+        self.owner.node("catalog-check",dict(request_id=str(uuid.uuid4()),package={
+            "signature":"broken","payload":"x"*72000}),400)
+        self.assertNotIn("available",self.owner.node("catalog-status"))
+        waiting=api(token,"catalog-apply",dict(hash="stale",request_id=str(uuid.uuid4())),202)
+        self.assertEqual(waiting["state"],"pending")
+
     def test_full_schema_is_not_authority_key_rotation_and_protocol(self):
         identifier,token=self.issue(policy(zones=["servers"],full_spec=True))
         def api(path,body=None,expected=200,**extra):

@@ -64,10 +64,12 @@ import { traffic } from './traffic.js';
 import { updates } from './updates.js';
 import { software } from './software.js';
 import { jobs } from './jobs.js';
+import { backups } from './backups.js';
 import { requests } from './requests.js';
 const routes = {
   components: ['Компоненты', software],
   jobs: ['Задания', jobs],
+  backups: ['Резервные копии', backups],
   requests: ['Обращения', requests],
   updates: ['Обновления', updates],
   nodes: ['Серверы', nodes],
@@ -112,6 +114,7 @@ const groups = [
 const parents = {
   components: 'services',
   jobs: 'cleanup',
+  backups: 'cleanup',
   requests: 'events',
   nodes: 'overview',
   domains: 'traffic',
@@ -185,6 +188,7 @@ const sections = [
       ['cleanup', 'Диски и очистка'],
       ['updates', 'Обновления'],
       ['jobs', 'Задания'],
+      ['backups', 'Резервные копии'],
     ],
   ],
   [

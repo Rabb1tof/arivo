@@ -93,7 +93,31 @@ def run(directory, recipe, plainstats):
         try:
             compose("up", "--detach", "--no-build", "--pull", "never" if name == "plainstats" else "missing")
             check_ready(compose, recipe, len(model["services"]))
-            print("ok ", name, flush=True)
+            # Stop cleanly, seed a unique marker in each local volume, then
+            # recreate the stack without deleting persistent storage.
+            compose("down", "--timeout", "25")
+            marker = secrets.token_hex(18)
+            volumes = []
+            for key in model.get("volumes", {}):
+                if not re.fullmatch(r"[a-z0-9_-]+", key):
+                    raise ValueError("Invalid fixture volume")
+                volume = f"{project}_{key}"
+                info = json.loads(docker("volume", "inspect", volume))[0]
+                assert info["Driver"] == "local" and not info.get("Options")
+                assert info["Labels"]["com.docker.compose.project"] == project
+                volumes.append(volume)
+                docker("run", "--rm", "--network", "none", "--cap-drop", "ALL",
+                       "--cap-add", "DAC_OVERRIDE", "-v", volume + ":/data", PROBE,
+                       "sh", "-ec", 'echo "$1" > /data/.arivo-test', "check", marker)
+            compose("up", "--detach", "--no-build", "--pull", "never")
+            check_ready(compose, recipe, len(model["services"]))
+            for volume in volumes:
+                saved = docker("run", "--rm", "--network", "none", "--cap-drop", "ALL",
+                               "--cap-add", "DAC_OVERRIDE", "-v", volume + ":/data:ro", PROBE,
+                               "cat", "/data/.arivo-test")
+                if saved != marker:
+                    raise RuntimeError("Stored data not preserved after container recreation")
+            print("ok ", name, "installation, readiness, recreation, verified volumes", len(volumes), flush=True)
         finally:
             compose("down", "--volumes", "--timeout", "6")
 
