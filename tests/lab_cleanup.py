@@ -1,4 +1,5 @@
 from lab_services import connect, root, mutate
+from control_scenarios import machine, policy
 import os
 import uuid
 
@@ -30,7 +31,27 @@ def main():
     root("touch", file)
     mutate(panel, "cleanup-run", expected=400, confirmed=report["confirmed"])
     root("test", "-f", file)
-    root("touch", "-d", "30 days ago", file)
+    second = path + uuid.uuid4().hex + ".tmp"
+    root("touch", "-d", "30 days ago", file, second)
+    initial = panel.node("cleanup-preview")
+    only = [next(i["id"] for i in initial["items"] if i["name"] == os.path.basename(second))]
+    chosen = panel.node("cleanup-preview", {"only": only})
+    assert chosen["count"] == 1 and chosen["items"][0]["id"] == only[0]
+    assert chosen["confirmed"] != initial["confirmed"] and chosen["snapshot"] == initial["confirmed"]
+    mutate(panel,"cleanup-run",expected=400,confirmed=chosen["confirmed"])
+    agent = panel.send("panel/api-keys", dict(action="create",name="cleaner",
+        policy=policy(zones=["servers"],rights=["read","delete"],mode="allow")))
+    try:
+        proposal = dict(request_id=str(uuid.uuid4()),only=only,confirmed=chosen["confirmed"])
+        pending = machine(panel,agent["token"],"control/nodes/local/cleanup-run",proposal,202)
+        assert pending["state"]=="pending" and pending["summary"]["Объекты"]==os.path.basename(second)
+        root("test","-f",second)
+        panel.send("panel/decision",dict(id=proposal["request_id"],approve=True))
+    finally:
+        panel.send("panel/api-keys",dict(action="revoke",id=agent["key"]["id"]))
+    root("test","-f",file)
+    root("test","!","-e",second)
+    print("ok  cleanup_subset_requires_selected_token_and_preserves_every_unselected_file")
     preview = panel.node("cleanup-preview")
     done = mutate(panel, "cleanup-run", confirmed=preview["confirmed"])
     assert done["count"] == preview["count"]
