@@ -88,6 +88,7 @@ function nodeCard(n) {
     }
     <div class="actions">
       ${button('switch-node', active ? 'Открыть обзор' : 'Выбрать сервер', { id: n.id, symbol: 'overview', kind: active ? 'primary' : '', disabled: !n.online })}
+      ${n.control ? button('node-components', 'Компоненты', { id: n.id }) : ''}
       ${!n.local ? button('revoke', 'Отключить', { kind: 'danger', id: n.id }) : ''}
     </div>
   </section>`;

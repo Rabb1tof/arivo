@@ -785,6 +785,9 @@ pub(crate) async fn apply_caddy(
         return Ok(());
     }
     let mut conf = rendered(all, certs)?;
+    if crate::requests::proxy::enabled(root) && !root.join("kept-apps").exists() {
+        crate::requests::proxy::caddy(&mut conf, all);
+    }
     if has_sites(all)
         && let Ok(env) = fs::read_to_string("/etc/arivo/panel.env")
         && let Some(s) = env

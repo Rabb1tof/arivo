@@ -318,7 +318,12 @@ export async function project(signal) {
                 ]
               : []),
             ['Ветка', p.branch || '—'],
-            ['Обновление', stamp(p.runtime.changed)],
+            [
+              'Обновление',
+              html`<div class="actions">
+                ${stamp(p.runtime.changed)}${button('project-versions', 'Версии', { id: p.id })}${button('incoming-project', 'Обращения', { id: p.id })}
+              </div>`,
+            ],
             [p.method === 'systemd' ? 'Порт приложения' : 'Порт контейнера', p.port || 'Не задан'],
             ...(p.ports || []).map((port) => ['Прямой порт', bindingLabel(port)]),
             ...(p.paths || []).map((r) => [r.prefix, r.service + ':' + r.port]),

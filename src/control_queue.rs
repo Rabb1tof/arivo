@@ -482,8 +482,24 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     records.retain(|r| owner || Some(r.actor_id) == g.member);
     records.sort_by_key(|r| std::cmp::Reverse(r.created));
     let mut messages = Vec::new();
-    if owner {
+    let viewer = if let Some(id) = g.member {
+        Some(s.auth.member(id).await?)
+    } else {
+        None
+    };
+    {
         for event in s.node.db.events(None, 60).await? {
+            if !owner
+                && !(event["kind"] == "update"
+                    && viewer.as_ref().is_some_and(|viewer| {
+                        let id = field(&event, "target");
+                        viewer.policy.permits(id, "")
+                            && crate::permission::lookup("panel", "update-center")
+                                .is_some_and(|op| viewer.policy.mode_for(op, id, "") == Mode::Allow)
+                    }))
+            {
+                continue;
+            }
             if matches!(
                 field(&event, "kind"),
                 "update" | "error" | "deploy" | "security" | "alert" | "backup" | "schedule"

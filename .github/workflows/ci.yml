@@ -22,6 +22,10 @@ env:
 jobs:
   quality:
     name: Rust, HTTP and browser
+    # Forking tests briefly inherit other threads' open file descriptions.
+    # Keep unrelated lock and socket fixtures apart, including the LLVM run.
+    env:
+      RUST_TEST_THREADS: '1'
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -48,6 +52,7 @@ jobs:
           python3 tests/http_smoke.py target/debug/arivo
           python3 tests/http_scenarios.py target/debug/arivo
           python3 tests/control_scenarios.py target/debug/arivo
+          python3 tests/maintenance_scenarios.py target/debug/arivo
           python3 tests/agent_scenarios.py target/debug/arivo
           sh tests/ufw.sh
       - name: Test UI components and workflows

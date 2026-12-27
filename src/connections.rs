@@ -482,6 +482,7 @@ pub async fn manage(root: &Path, action: &str, data: &Value) -> Result<Value> {
         }
         "refs" => crate::runtime::refs(root, data).await,
         "image" => registry::inspect(root, data).await,
+        "tags" => registry::releases(root, data).await,
         _ => bail!("Операция подключения не поддерживается"),
     }
 }

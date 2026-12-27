@@ -14,6 +14,7 @@ import {
   stamp,
 } from './components.js';
 import { panel, refresh, backgroundRefresh } from './client.js';
+import { versionCenter } from './software.js';
 
 let data;
 function changeList(notes) {
@@ -77,6 +78,7 @@ const labels = {
   queued: 'Задание принято',
 };
 export async function updates(signal) {
+  const center = await versionCenter(signal);
   const r = (data = await panel('release', {}, signal)),
     release = r.release;
   const needsHub = r.nodes.some((n) => n.local && n.update_available);
@@ -204,8 +206,9 @@ export async function updates(signal) {
     }`;
   let timer;
   return {
-    view: result,
+    view: html`<div class="col">${center?.view}${result}</div>`,
     mount() {
+      center?.mount();
       selection();
       if (pending) timer = setTimeout(backgroundRefresh, 5500);
     },

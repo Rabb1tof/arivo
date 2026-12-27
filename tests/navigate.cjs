@@ -5,6 +5,8 @@ module.exports = async function navigate(page, id) {
     domains: 'traffic',
     security: 'events',
     journal: 'events',
+    requests: 'events',
+    jobs: 'cleanup',
     alerts: 'integrations',
     updates: 'cleanup',
     deliveries: 'events',

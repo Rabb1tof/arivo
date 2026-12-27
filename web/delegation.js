@@ -30,6 +30,8 @@ import { nodeName } from './targets.js';
 
 const roles = { viewer: 'Наблюдатель', operator: 'Оператор', owner: 'Владелец' };
 const zones = {
+  requests: 'Входящие обращения',
+  addresses: 'Полные IP обращений',
   servers: 'Серверы',
   applications: 'Приложения',
   services: 'Сервисы',
@@ -546,6 +548,7 @@ export async function memberPage(signal) {
           : ''
       }
       ${can('deploy') ? button('member-install', 'Развернуть образ', { kind: 'primary', symbol: 'plus' }) : ''}
+      ${can('access-log') ? button('go', 'Обращения', { id: 'requests', symbol: 'events' }) : ''}
       ${
         apps.length
           ? apps.map((row) =>
@@ -740,6 +743,7 @@ async function inbox(filter = 'all', change = {}) {
                     ${row.node ? '· ' + title(row.node) : ''}</small
                   >
                   <b class="break">${row.title}</b>
+                  ${row.kind === 'update' && !isRestricted() ? button('go', 'Посмотреть обновления', { id: 'updates' }) : ''}
                   ${row.resource ? html`<code>${row.resource}</code>` : ''}
                   <div class="spread wrap">
                     <small

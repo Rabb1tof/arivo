@@ -22,6 +22,10 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
+    Observe {
+        settings: Option<bool>,
+    },
+    Software,
     Inventory,
     DeploymentIndex,
     ReadDeployment {
@@ -429,6 +433,8 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory => inventory(root).await,
+        Task::Observe { settings } => crate::requests::proxy::handle(root, settings).await,
+        Task::Software => Ok(json!(crate::software::scan(true).await?)),
         Task::DeploymentIndex => Ok(json!(crate::runtime::deployment_index(root)?)),
         Task::ReadDeployment { id, fingerprint } => {
             let _guard = crate::runtime::lock_raw(root)?;

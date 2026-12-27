@@ -29,10 +29,13 @@ mod peer;
 mod permission;
 mod placement;
 mod ports;
+mod requests;
 mod rollout;
 mod routes;
 mod runtime;
+mod schedule;
 mod services;
+mod software;
 mod sources;
 mod store;
 mod tasks;
@@ -271,6 +274,9 @@ async fn start(args: Cli) -> Result<()> {
             ensure!(!install::root(), "Запуск агента от root запрещён");
             let db = database(&args.home)?;
             let node = Node::new(db, args.home, broker);
+            node.requests
+                .start(node.db.clone(), node.broker.clone())
+                .await?;
             let (stop, rx) = watch::channel(false);
             let sampler = tokio::spawn(node.metrics.clone().run(rx));
             tokio::spawn(node.clone().discovery());

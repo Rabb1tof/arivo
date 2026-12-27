@@ -62,7 +62,13 @@ import { integrations, alerts, deliveries } from './notifications.js';
 import { nodes } from './fleet.js';
 import { traffic } from './traffic.js';
 import { updates } from './updates.js';
+import { software } from './software.js';
+import { jobs } from './jobs.js';
+import { requests } from './requests.js';
 const routes = {
+  components: ['Компоненты', software],
+  jobs: ['Задания', jobs],
+  requests: ['Обращения', requests],
   updates: ['Обновления', updates],
   nodes: ['Серверы', nodes],
   integrations: ['Интеграции', integrations],
@@ -104,6 +110,9 @@ const groups = [
   ['integrations', 'settings'],
 ];
 const parents = {
+  components: 'services',
+  jobs: 'cleanup',
+  requests: 'events',
   nodes: 'overview',
   domains: 'traffic',
   security: 'events',
@@ -163,6 +172,7 @@ const sections = [
     'Журнал',
     [
       ['events', 'События'],
+      ['requests', 'Обращения'],
       ['security', 'Входы и действия'],
       ['journal', 'Логи сервера'],
       ['panel-logs', 'Логи Arivo'],
@@ -174,6 +184,7 @@ const sections = [
     [
       ['cleanup', 'Диски и очистка'],
       ['updates', 'Обновления'],
+      ['jobs', 'Задания'],
     ],
   ],
   [
@@ -380,7 +391,7 @@ async function render() {
   state.route = Object.hasOwn(routes, route) ? route : 'overview';
   if (
     isRestricted() &&
-    !['overview', 'settings', 'project-metrics', 'project-logs'].includes(state.route)
+    !['overview', 'settings', 'project-metrics', 'project-logs', 'requests'].includes(state.route)
   )
     state.route = 'overview';
   state.id = parts[1] || '';
@@ -391,7 +402,9 @@ async function render() {
   target.setAttribute('aria-busy', 'true');
   try {
     const result = await (
-      isRestricted() && state.route !== 'settings' ? memberPage : routes[state.route][1]
+      isRestricted() && !['settings', 'requests'].includes(state.route)
+        ? memberPage
+        : routes[state.route][1]
     )(signal);
     if (here !== generation || !signedIn()) return;
     paint(

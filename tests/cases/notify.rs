@@ -691,6 +691,19 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
     let event = get(&mut replies, "sendMessage").await?;
     assert!(event.get("reply_markup").is_none());
     assert_eq!(db.load::<i64>("tg-menu").await?, Some(42));
+    // The local HTTP handler publishes the request before returning its
+    // response. A clean restart must wait for the sender's durable receipt;
+    // otherwise the pending notification is correctly retried on startup.
+    timeout(Duration::from_secs(3),async{
+        loop{
+            let sent=db.run(|c|Ok(c.query_row(
+                "SELECT state='sent' FROM deliveries WHERE channel='telegram' ORDER BY id DESC LIMIT 1",
+                [],|r|r.get::<_,bool>(0))?)).await?;
+            if sent{break}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<(),anyhow::Error>(())
+    }).await??;
     worker.abort();
     let _ = worker.await;
     let restarted = Notifications {

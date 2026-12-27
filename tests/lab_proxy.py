@@ -520,13 +520,33 @@ def rotate(panel, credentials, stack, gateway):
     before, during = [], []
     initial = pids(stack)
 
-    def restart():
+    def restart(expected_network):
+        # The broker switches the proxy before it returns the new leases for
+        # persistence by the panel. Wait for BOTH observations, and compare
+        # every destination with Docker in both directions.
+        addresses = {}
+        for record in json.loads(root("docker", "inspect", *names)):
+            service = record["Config"]["Labels"]["com.docker.compose.service"]
+            lease = record["NetworkSettings"]["Networks"][expected_network]["IPAddress"]
+            assert lease
+            addresses[service] = lease
+        expected = f'{addresses[stack["service"]]}:{stack["port"]}'
+        paths = {r["prefix"]: f'{addresses[r["service"]]}:{r["port"]}' for r in stack["paths"]}
+
+        def synchronized():
+            current = next(r for r in panel.node("projects") if r["id"] == stack["id"])["runtime"]
+            assert current["endpoint"] == expected, (current["endpoint"], expected)
+            assert current["path_targets"] == paths, (current["path_targets"], paths)
+            assert current["release"] == stack["runtime"]["release"]
+            return current
+
         root("systemctl", "restart", "arivo")
         eventually(lambda: panel.send("auth/status"))
         login(panel, credentials)
         eventually(gateway.stack, 30)
+        current = eventually(synchronized, 20)
         assert pids(stack) == initial
-        return next(r for r in panel.node("projects") if r["id"] == stack["id"])["runtime"]
+        return current
 
     root("docker", "network", "create", network)
     try:
@@ -535,7 +555,7 @@ def rotate(panel, credentials, stack, gateway):
             before.append(name)
             root("docker", "network", "disconnect", original, name)
             during.append(name)
-        current = restart()
+        current = restart(network)
         assert current["endpoint"] != stack["runtime"]["endpoint"]
         for path, dest in stack["runtime"]["path_targets"].items():
             assert current["path_targets"][path] != dest
@@ -545,7 +565,7 @@ def rotate(panel, credentials, stack, gateway):
         for name in before:
             root("docker", "network", "disconnect", network, name)
         root("docker", "network", "rm", network)
-    assert restart()["release"] == stack["runtime"]["release"]
+    assert restart(original)["release"] == stack["runtime"]["release"]
     print("ok  changed Compose addresses, repaired frontend and API routes, same container PIDs")
 
 

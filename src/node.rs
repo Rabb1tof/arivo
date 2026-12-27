@@ -48,6 +48,7 @@ pub struct Node {
     pub(crate) sync_instances: Arc<std::sync::atomic::AtomicBool>,
     pub checks: Arc<Semaphore>,
     pub tasks: crate::tasks::Tasks,
+    pub requests: crate::requests::Journal,
 }
 impl Node {
     pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
@@ -65,6 +66,7 @@ impl Node {
             background_sync: Default::default(),
             checks: Arc::new(Semaphore::new(1)),
             tasks: Default::default(),
+            requests: Default::default(),
         }
     }
     // Let an in-flight metadata sync finish before checking for competing
@@ -94,44 +96,6 @@ impl Node {
                         data: Value::Null,
                     })
                     .await;
-            }
-            if self.broker.enabled()
-                && !self.home.join("agent.json").exists()
-                && self
-                    .db
-                    .load::<bool>("check-updates")
-                    .await
-                    .unwrap_or_default()
-                    .unwrap_or(true)
-            {
-                let last = self
-                    .db
-                    .load::<i64>("last-update-check")
-                    .await
-                    .unwrap_or_default()
-                    .unwrap_or(0);
-                if now() - last >= 86400 {
-                    let _ = self.db.save("last-update-check", &now()).await;
-                    if let Ok(status) = self
-                        .broker
-                        .run(crate::broker::Task::Update {
-                            action: crate::update::Op::Status,
-                            expected: None,
-                            request_id: None,
-                        })
-                        .await
-                        && status["configured"] == true
-                    {
-                        let _ = self
-                            .broker
-                            .run(crate::broker::Task::Update {
-                                action: crate::update::Op::Check,
-                                expected: None,
-                                request_id: None,
-                            })
-                            .await;
-                    }
-                }
             }
             if let Err(e) = self.cleanup_tick().await {
                 let _ = self.db.audit("error", format!("Обслуживание · {e}")).await;
@@ -183,6 +147,28 @@ impl Node {
         )
     }
     pub async fn call(&self, action: &str, data: Value) -> Result<Value> {
+        if matches!(
+            action,
+            "access-log"
+                | "access-log-full"
+                | "access-log-settings"
+                | "access-log-save"
+                | "access-log-clear"
+        ) {
+            // Neither raw IPs nor individual access records belong in the
+            // general durable operations table.
+            return self
+                .requests
+                .call(&self.db, &self.broker, action, data)
+                .await;
+        }
+        if action == "software-snapshot" {
+            let _slot = self
+                .checks
+                .try_acquire()
+                .context("Уже выполняется проверка на этом узле")?;
+            return crate::software::collect(self).await;
+        }
         if action == "source-access" {
             let operation = text(&data, "action")?.to_owned();
             let _slot = self

@@ -204,6 +204,7 @@ export async function services(signal) {
       ['docker', 'Контейнеры'],
       ['selected', 'Мониторинг'],
       ['running', 'Активные'],
+      ['components', 'Компоненты'],
     ],
     filter,
     'service-filter',
@@ -253,7 +254,9 @@ on('sync-services', async () => {
   await call('services', { refresh: true });
   refresh();
 });
-on('service-filter', (id) => go('services', id === 'all' ? '' : id));
+on('service-filter', (id) =>
+  id === 'components' ? go('components') : go('services', id === 'all' ? '' : id),
+);
 on('service-menu', async (id, el) => {
   const s = found(id);
   const open = await openManaged(s);
