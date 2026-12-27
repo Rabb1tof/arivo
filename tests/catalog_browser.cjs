@@ -25,7 +25,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     .getByText(/Нужен исполнитель/)
     .waitFor();
   const match =
-    /\/nodes\/local\/(catalog-check|catalog-apply|catalog-status|projects|backup-[a-z]+|template-(plan|apply))$/;
+    /\/nodes\/local\/(catalog-check|catalog-apply|catalog-status|projects|package-requirements|backup-[a-z]+|template-(plan|apply))$/;
   const id = 'notes:prod';
   const app = {
     id,
@@ -59,6 +59,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     const body = route.request().postDataJSON();
     const send = (json) => route.fulfill({ json });
     if (op === 'projects') return send([app]);
+    if (op === 'package-requirements') {
+      assert.deepEqual(body, { method: 'compose', git: false, ssh: false });
+      return send({
+        manager: 'apt',
+        tools: [{ kind: 'compose', required: true, ready: true, providers: [] }],
+      });
+    }
     if (op === 'catalog-status') return send(catalog);
     if (op === 'backup-status') return send(status);
     if (op === 'template-plan')
@@ -143,6 +150,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       assert.equal(body.approval.major, true);
       assert.deepEqual(body.values, {});
       approved = true;
+      app.version = '2.0.1';
       return send({ id, version: '2.0.1', healthy: true, http: true });
     }
     throw new Error('unexpected ' + op);
@@ -203,6 +211,11 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await submit();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     assert.equal(approved, true);
+    // Keep this fixture active until the updated project and its component
+    // check have settled. The next suite owns a different package fixture.
+    await by('#view').getByText('2.0.1', { exact: true }).first().waitFor();
+    await by('#instance-tools').getByText('Компоненты готовы').waitFor();
+    await nav('overview');
   } finally {
     await page.unroute(match);
     await page.setViewportSize(view);
