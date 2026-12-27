@@ -453,7 +453,7 @@ async fn auth_handler(
     let g = grant(&s, &h).await;
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
-            info["access_version"] = json!(4);
+            info["access_version"] = json!(5);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});
                 if let Some(id) = g.member {
@@ -652,6 +652,7 @@ impl FromRequest<Web> for OperationInput {
                     | "placement-start"
                     | "source-access"
                     | "catalog-check"
+                    | "dependency-attach"
                     | "mcp"
             )
         ) {
@@ -679,6 +680,14 @@ async fn call(
         if member.role != "owner" {
             return control::member_call(&s, member, "node", &node, &action, data).await;
         }
+    }
+    // Only the hub may dispatch an already validated managed destination.
+    if action.starts_with("monitor-") || action == "app-update-check" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Используйте проверку опубликованного адреса через панель"})),
+        )
+            .into_response();
     }
     let response = if node != "local" {
         s.fleet.call(&node, &action, &data).await
@@ -756,9 +765,9 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         "software" | "scan-software" | "scan-updates" | "update-center" | "version-source"
         | "version-reminder" | "jobs" | "job-preview" | "job-save" | "job-pause" | "job-delete"
         | "job-run" | "app-update-options" | "app-update-status" | "app-update-plan"
-        | "app-update-start" | "app-update-resume" | "app-update-stop" => {
-            maintenance::call(s, action, data).await
-        }
+        | "app-update-start" | "app-update-resume" | "app-update-stop" | "probe-list"
+        | "probe-options" | "probe-save" | "probe-run" | "probe-delete" | "probe-pause"
+        | "diagnose" => maintenance::call(s, action, data).await,
         "access" => Ok(s.access.describe(&s.node)),
         "access-check" => {
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;

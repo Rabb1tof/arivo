@@ -145,6 +145,41 @@ def trusted_origin(origin, version, excluded):
             and version.uri.startswith("mirror+file:/"))
 
 
+def distro_fixes(cache, records, compare, insecure):
+    # Compare complete distribution versions, including epochs and backports.
+    # An upstream version or a matching package name alone is not proof.
+    if not records:
+        return []
+    by_name={}
+    for entry in records:
+        by_name.setdefault((entry["name"],entry["source"]),[]).append(entry)
+    result=[]
+    for p in cache:
+        if not p.is_installed:
+            continue
+        old=p.installed
+        for label,actual,src in [(p.shortname,old.version,False),(old.source_name,old.source_version,True)]:
+            for notice in by_name.get((label,src),[]):
+                def trusted(version):
+                    origins=[o for o in version.origins if o.archive!="now"]
+                    return bool(origins) and all(trusted_origin(o,version,insecure)
+                        and o.origin==notice["vendor"] for o in origins)
+                candidate=p.candidate
+                fixed=notice["fixed"]
+                status="review"
+                if compare(actual,fixed)>=0 and trusted(old):
+                    status="resolved"
+                elif candidate and trusted(candidate) and compare(actual,fixed)<0:
+                    current=candidate.source_version if src else candidate.version
+                    if compare(current,fixed)>=0 and candidate.source_name==old.source_name:
+                        status="vendor"
+                result.append(dict(name=p.shortname,version=actual,fixed=fixed,status=status,
+                                   code=notice["code"],source=notice["vendor"]))
+                if len(result)>=700:
+                    return result
+    return result
+
+
 def apt_operation(data):
     import apt
     import apt_pkg
@@ -182,7 +217,7 @@ def apt_operation(data):
         if data["mode"]=="list":
             choices=[describe(cache[n]) for n in data["catalog"] if n in cache and cache[n].candidate]
             updates=[describe(p) for p in cache if p.is_installed and (p.is_upgradable or held(p))]
-            return dict(choices=choices,updates=updates)
+            return dict(choices=choices,updates=updates,notices=distro_fixes(cache,data.get("notices",[]),apt_pkg.version_compare,insecure))
         pending=[]
         warnings=[]
         for name in data["names"]:
@@ -295,11 +330,12 @@ def dnf_operation(data):
         held=held_rpms()
         def describe(p):
             version,prior=installed.get(key(p),("",None))
-            security=bool(prior and any(a.type==hawkey.ADVISORY_SECURITY
-                                        for a in prior.get_advisories(hawkey.GT)))
+            advisories=[a for a in prior.get_advisories(hawkey.GT) if a.type==hawkey.ADVISORY_SECURITY] if prior else []
+            security=bool(advisories)
             entry=row(p.name,p.arch,version,p.evr,p.repoid,p.repo.gpgcheck,
                       p.downloadsize,p.installsize-(prior.installsize if prior else 0),
                       security,p.name in held)
+            entry["notices"]=[a.id for a in advisories][:12]
             checksum=p.returnIdSum()
             entry["checksum"]=checksum[1] if checksum else ""
             return entry
@@ -364,13 +400,18 @@ def dnf5_operation(data):
     security=d.advisory.AdvisoryQuery(base)
     security.filter_type(["security"])
     security.filter_packages(present,d.common.QueryCmp_GT)
-    fixes={key(p) for p in security.get_advisory_packages_sorted(present,d.common.QueryCmp_GT)}
+    fixes={}
+    for issue in security.get_advisory_packages_sorted(present,d.common.QueryCmp_GT):
+        ids=fixes.setdefault(key(issue),[])
+        if hasattr(issue,"get_advisory"):
+            ids.append(issue.get_advisory().get_name())
     def describe(p):
         version,prior=installed.get(key(p),("",None))
         entry=row(p.get_name(),p.get_arch(),version,p.get_evr(),p.get_repo_id(),
                   p.is_pkg_gpgcheck_enabled(),p.get_download_size(),
                   p.get_install_size()-(prior.get_install_size() if prior else 0),
                   key(p) in fixes,p.get_name() in held)
+        entry["notices"]=sorted(set(fixes.get(key(p),[])))[:12]
         entry["checksum"]=p.get_checksum().get_checksum()
         return entry
     wanted=rpm_request(data,installed,available,upgrades,held,describe)

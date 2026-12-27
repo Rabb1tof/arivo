@@ -352,6 +352,16 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нет доступа к источнику"
         );
     }
+    if op.name == "timeline" && !p.permits(node, "") {
+        let key = text(data, "target")?;
+        ensure!(
+            !key.starts_with("docker:")
+                && !key.starts_with("systemd:")
+                && field(data, "project").is_empty()
+                && p.permits(node, key),
+            "Выберите разрешённый инстанс"
+        );
+    }
     if op.name == "events" && !p.permits(node, "") {
         ensure!(
             p.permits(node, text(data, "target")?),
@@ -407,6 +417,22 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Только выбранные шаблоны"
         );
     }
+    if matches!(
+        op.name,
+        "probe-save" | "probe-run" | "probe-pause" | "probe-delete"
+    ) {
+        let observer = text(data, "observer")?;
+        ensure!(
+            observer != node
+                && p.permits(node, "")
+                && p.permits(observer, "")
+                && list.iter().any(|r| r["id"] == observer),
+            "Нужен доступ и к наблюдателю, и к целевому серверу"
+        );
+        if p.check(op, observer, "", data)? == Mode::Ask {
+            return Ok(Mode::Ask);
+        }
+    }
     if op.name.starts_with("app-update-") {
         ensure!(
             p.templates.is_empty(),
@@ -419,7 +445,10 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нужно право просмотра обращений"
         );
     }
-    if data["config"].get("connections").is_some() || data.get("git_access").is_some() {
+    if op.name == "dependency-requests"
+        || data["config"].get("connections").is_some()
+        || data.get("git_access").is_some()
+    {
         ensure!(
             p.operations.iter().any(|v| v == "node.source-access"),
             "Требуется доступ к подключениям"
@@ -489,6 +518,30 @@ async fn execute(
         panel_call(s, human, op.name, data).await?
     };
     match op.name {
+        "probe-list" | "diagnose" => {
+            let read = permission::lookup("panel", "probe-list").context("Проверки недоступны")?;
+            if op.name == "diagnose"
+                && !permission::lookup("node", "access-log")
+                    .is_some_and(|o| p.mode_for(o, node, "") == Mode::Allow)
+            {
+                value["access_log"] = json!(false);
+            }
+            if let Some(rows) = value[if op.name == "diagnose" {
+                "probes"
+            } else {
+                "items"
+            }]
+            .as_array_mut()
+            {
+                rows.retain(|r| {
+                    let observer = field(r, "observer");
+                    p.permits(node, "")
+                        && p.permits(observer, "")
+                        && p.mode_for(read, node, "") == Mode::Allow
+                        && p.mode_for(read, observer, "") == Mode::Allow
+                });
+            }
+        }
         "package-list" => {
             if let Some(list) = value["choices"].as_array_mut() {
                 list.retain(|pck| p.packages.iter().any(|id| pck["name"] == *id));

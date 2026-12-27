@@ -212,12 +212,43 @@ impl Node {
         let mut current = self.services.all.write().await;
         let mut previous_warning = self.services.warning.write().await;
         let warning = warning.join(". ");
+        let mut observed = Vec::new();
+        if warning.is_empty()
+            && previous_warning.is_empty()
+            && self.jobs.available_permits() != 0
+            && !current.is_empty()
+        {
+            let by_id = current
+                .iter()
+                .map(|s| (s.id.as_str(), s.running))
+                .collect::<BTreeMap<_, _>>();
+            for unit in units.iter().filter(|s| s.policy.monitor) {
+                if let Some(previous) = by_id.get(unit.id.as_str())
+                    && *previous != unit.running
+                {
+                    observed.push((unit.id.clone(), *previous, unit.running));
+                }
+            }
+        }
         if *current != units || *previous_warning != warning {
             *current = units;
             *previous_warning = warning;
             self.metrics
                 .inventory_version
                 .fetch_add(1, Ordering::Release);
+        }
+        drop(previous_warning);
+        drop(current);
+        for (id, old, new) in observed.into_iter().take(24) {
+            let _ = self
+                .db
+                .record_change(
+                    "observation",
+                    Some((&id, "observed", "observed")),
+                    format!("Изменилось состояние · {id}"),
+                    crate::timeline::delta(&json!({"running":old}), &json!({"running":new})),
+                )
+                .await;
         }
         Ok(())
     }
@@ -407,11 +438,13 @@ impl Node {
             if operation != Operation::Check {
                 self.refresh_services().await?;
                 let outcome = if result.is_ok() { "done" } else { "failed" };
+                let current = self.service(&id).await.ok();
                 self.db
-                    .record(
+                    .record_change(
                         "service",
                         Some((&id, "owner", outcome)),
                         format!("{label} · {id}"),
+                        crate::timeline::delta(&json!({"running":service.running,"state":service.state}),&json!({"running":current.as_ref().map(|s|s.running),"state":current.as_ref().map(|s|&s.state)})),
                     )
                     .await?;
             }
@@ -493,6 +526,7 @@ impl Node {
                     "запрещено"
                 }
             );
+            let changes = crate::timeline::delta(&json!(service.policy), &json!(policy));
             if policy.monitor || policy.restart || policy.manage {
                 policies.insert(id.clone(), policy);
             } else {
@@ -501,10 +535,11 @@ impl Node {
             self.db.save("monitored", &policies).await?;
             crate::trace::Trace::reason(&details);
             self.db
-                .record(
+                .record_change(
                     "service",
                     Some((&id, "owner", "done")),
                     format!("Настройки наблюдения · {id}"),
+                    changes,
                 )
                 .await?;
         }

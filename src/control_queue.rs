@@ -291,6 +291,21 @@ pub(super) async fn submit(
                 .join(", ")
         );
     }
+    if op.name.starts_with("probe-") {
+        details["Наблюдатель"] = json!(
+            field(&data, "observer")
+                .chars()
+                .take(80)
+                .collect::<String>()
+        );
+        if let Ok(site) = serde_json::from_value::<crate::observation::Site>(data["site"].clone()) {
+            site.validate()?;
+            details["Адрес"] = json!(format!(
+                "{} · {}:{} · {}",
+                site.instance, site.host, site.port, site.kind
+            ));
+        }
+    }
     if op.name == "app-update-start" {
         let targets = data["targets"]
             .as_array()

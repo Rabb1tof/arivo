@@ -247,3 +247,165 @@ pub(super) async fn repositories(c: &Credential, query: &str) -> Result<Value> {
     }).take(100).collect::<Vec<_>>();
     Ok(json!({"repositories":items}))
 }
+
+/// Opt-in discovery through the deployment's own HTTPS installation. A
+/// returned URL, title or fork name can never redirect the authorization.
+pub(crate) async fn update_requests(root: &Path, cfg: &crate::deploy::Config) -> Result<Value> {
+    use crate::util::field;
+    check_repo(&cfg.repo)?;
+    ensure!(
+        cfg.repo.starts_with("https://"),
+        "Для поиска PR подключите HTTPS-доступ к API Git"
+    );
+    let credential = super::git_for(root, &cfg.connections.git, &cfg.project, &cfg.repo)?;
+    let (provider, base) = if let Some(c) = &credential {
+        (c.provider.as_str(), c.base.as_str())
+    } else if cfg.repo.starts_with("https://github.com/") {
+        ("github", "https://github.com/")
+    } else if cfg.repo.starts_with("https://gitlab.com/") {
+        ("gitlab", "https://gitlab.com/")
+    } else {
+        bail!("Подключите сохранённый доступ к API выбранного Git-сервера")
+    };
+    let path = cfg
+        .repo
+        .strip_prefix(base)
+        .context("Проверьте адрес подключения")?
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    let (api, route) = pull_endpoints(provider, base, path)?;
+    let mut client = reqwest::Client::builder()
+        .user_agent("Arivo")
+        .https_only(true)
+        .no_proxy()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(c) = &credential
+        && !c.ca.is_empty()
+    {
+        client = client.add_root_certificate(reqwest::Certificate::from_pem(c.ca.as_bytes())?);
+    }
+    let mut req = client.build()?.get(api);
+    if let Some(c) = &credential {
+        req = match provider {
+            "gitlab" => req.header("PRIVATE-TOKEN", &c.secret),
+            "github" => req.bearer_auth(&c.secret),
+            _ => req.header("Authorization", format!("token {}", c.secret)),
+        };
+    }
+    let mut res = req
+        .send()
+        .await
+        .context("Нет ответа API Git")?
+        .error_for_status()
+        .context("Проверьте право чтения открытых PR и MR")?;
+    let mut bytes = Vec::new();
+    while let Some(part) = res.chunk().await? {
+        ensure!(
+            bytes.len() + part.len() <= 4 * 1024 * 1024,
+            "API вернул слишком много данных"
+        );
+        bytes.extend_from_slice(&part);
+    }
+    let rows: Vec<Value> = serde_json::from_slice(&bytes).context("Некорректный ответ API Git")?;
+    let mut matches = Vec::new();
+    for row in rows.iter().take(100) {
+        let gitlab = provider == "gitlab";
+        let (login, branch, target, num) = if gitlab {
+            (
+                field(&row["author"], "username"),
+                field(row, "source_branch"),
+                field(row, "target_branch"),
+                row["iid"].as_u64(),
+            )
+        } else {
+            (
+                field(&row["user"], "login"),
+                field(&row["head"], "ref"),
+                field(&row["base"], "ref"),
+                row["number"].as_u64(),
+            )
+        };
+        let product = login.trim_end_matches("[bot]").to_ascii_lowercase();
+        let Some(number) = num.filter(|v| *v > 0) else {
+            continue;
+        };
+        if !(product == "dependabot" || product == "renovate" || product.starts_with("renovate-"))
+            || (!cfg.branch.is_empty() && cfg.branch != target)
+        {
+            continue;
+        }
+        let candidate = branch
+            .strip_prefix("dependabot/")
+            .or_else(|| branch.strip_prefix("renovate/"))
+            .filter(|s| crate::dependencies::name_ok(s))
+            .unwrap_or("");
+        matches.push(json!({"number":number,"author":product,"branch":candidate,"link":format!("{route}/{number}")}));
+    }
+    Ok(json!({"items":matches,"limited":rows.len()>=100}))
+}
+fn pull_endpoints(provider: &str, base: &str, path: &str) -> Result<(String, String)> {
+    ensure!(
+        path.split('/').count() >= 2
+            && path.split('/').all(|p| !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))),
+        "Проверьте имя проекта Git"
+    );
+    let route = format!("{base}{path}");
+    let result = match provider {
+        "github" => {
+            let api = if base == "https://github.com/" {
+                "https://api.github.com/".into()
+            } else {
+                format!("{base}api/v3/")
+            };
+            (
+                format!("{api}repos/{path}/pulls?state=open&per_page=100"),
+                format!("{route}/pull"),
+            )
+        }
+        "gitlab" => (
+            format!(
+                "{base}api/v4/projects/{}/merge_requests?state=opened&per_page=100",
+                path.replace('/', "%2F")
+            ),
+            format!("{route}/-/merge_requests"),
+        ),
+        "gitea" | "forgejo" => (
+            format!("{base}api/v1/repos/{path}/pulls?state=open&limit=100"),
+            format!("{route}/pulls"),
+        ),
+        _ => bail!("Поиск поддерживается для GitHub, GitLab, Gitea и Forgejo"),
+    };
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn changes_stay_on_the_configured_installation() -> Result<()> {
+        let prefix = "https://git.example.test/prefix/";
+        assert_eq!(
+            pull_endpoints("gitlab", prefix, "group/tools/api")?.0,
+            "https://git.example.test/prefix/api/v4/projects/group%2Ftools%2Fapi/merge_requests?state=opened&per_page=100"
+        );
+        assert!(
+            pull_endpoints("github", "https://github.com/", "club/app")?
+                .0
+                .starts_with("https://api.github.com/repos/")
+        );
+        assert!(
+            pull_endpoints("forgejo", prefix, "team/thing")?
+                .1
+                .starts_with(prefix)
+        );
+        for invalid in ["team/../../admin", "other/%2f", "aaa/pass?x", "aa/b@x"] {
+            assert!(pull_endpoints("github", prefix, invalid).is_err());
+        }
+        Ok(())
+    }
+}

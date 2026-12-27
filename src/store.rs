@@ -31,7 +31,7 @@ impl Store {
             PRAGMA trusted_schema=OFF;",
         )?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version <= 5, "Database is newer than this binary");
+        ensure!(version <= 6, "Database is newer than this binary");
         if version == 0 {
             c.execute_batch(include_str!("../schema.sql"))?;
         }
@@ -46,6 +46,9 @@ impl Store {
         }
         if version < 5 {
             c.execute_batch(include_str!("../migrations/005-requests.sql"))?;
+        }
+        if version < 6 {
+            c.execute_batch(include_str!("../migrations/006-changes.sql"))?;
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(c)),
@@ -169,11 +172,29 @@ impl Store {
         subject: Option<(&str, &'static str, &'static str)>,
         message: impl Into<String>,
     ) -> Result<()> {
+        self.record_change(category, subject, message, Value::Null)
+            .await
+    }
+
+    pub(crate) async fn record_change(
+        &self,
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: impl Into<String>,
+        changes: Value,
+    ) -> Result<()> {
+        let change = (!changes.is_null())
+            .then(|| changes.to_string())
+            .filter(|s| s.len() <= 12 * 1024);
         let (target, actor, outcome) = subject.map_or((None, None, None), |(id, who, state)| {
             (Some(id.to_owned()), Some(who), Some(state))
         });
         let (kind, what) = (category.to_owned(), message.into());
-        let trace = crate::trace::Trace::current();
+        let trace = if actor == Some("observed") {
+            crate::trace::Trace::default()
+        } else {
+            crate::trace::Trace::current()
+        };
         let actor = actor.or(trace.login.as_ref().map(|_| "owner"));
         let outcome = outcome.or_else(|| {
             actor.map(|_| {
@@ -186,10 +207,10 @@ impl Store {
         });
         self.run(move |c| {
             c.execute(
-                "INSERT INTO events(ts,kind,message,target,actor,outcome,ip,login,client,method,reason)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO events(ts,kind,message,target,actor,outcome,ip,login,client,method,reason,changes)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![now(),kind,what.chars().take(640).collect::<String>(),target,actor,outcome,
-                    trace.ip.map(|ip|ip.to_string()),trace.login,trace.client,trace.method,trace.reason],
+                    trace.ip.map(|ip|ip.to_string()),trace.login,trace.client,trace.method,trace.reason,change],
             )?;
             // Event count and age both bound storage, even during an incident.
             if c.last_insert_rowid() % 64 == 0 {

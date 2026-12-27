@@ -34,6 +34,8 @@ impl Op {
     }
     pub fn per_server(&self) -> bool {
         self.scope == "node"
+            || self.name.starts_with("probe-")
+            || self.name == "diagnose"
             || matches!(
                 self.name,
                 "software"
@@ -59,6 +61,8 @@ impl Op {
                 | "app-update-start"
                 | "app-update-resume"
                 | "app-update-stop"
+                | "probe-save"
+                | "probe-delete"
                 | "backup-discard"
                 | "access-log-save"
                 | "access-log-clear"
@@ -89,6 +93,9 @@ impl Op {
                     | "projects"
                     | "templates"
                     | "installed-recipe"
+                    | "dependencies"
+                    | "dependency-attach"
+                    | "dependency-requests"
                     | "template-plan"
                     | "template-apply"
                     | "backup-status"
@@ -102,6 +109,8 @@ impl Op {
                     | "deploy"
                     | "preview"
                     | "events"
+                    | "timeline"
+                    | "diagnose"
                     | "deployment-tasks"
                     | "log-export"
                     | "service-log-export"
@@ -111,6 +120,104 @@ impl Op {
     }
 }
 pub static OPS: &[Op] = &[
+    Op::new(
+        "panel",
+        "probe-options",
+        "availability",
+        "read",
+        "Опубликованные адреса инстансов",
+    ),
+    Op::new(
+        "panel",
+        "probe-list",
+        "availability",
+        "read",
+        "Последние проверки, задержки и инциденты",
+    ),
+    Op::new(
+        "panel",
+        "probe-save",
+        "availability",
+        "change",
+        "Наблюдать за адресом с другого подключённого узла",
+    ),
+    Op::new(
+        "panel",
+        "probe-run",
+        "availability",
+        "change",
+        "Выполнить зарегистрированную проверку сейчас",
+    ),
+    Op::new(
+        "panel",
+        "probe-pause",
+        "availability",
+        "change",
+        "Остановить или возобновить наблюдение",
+    ),
+    Op::new(
+        "panel",
+        "probe-delete",
+        "availability",
+        "delete",
+        "Удалить проверку и её историю",
+    ),
+    Op::new(
+        "panel",
+        "diagnose",
+        "diagnostics",
+        "read",
+        "Проверить состояние приложения, маршрута и ресурсов без внесения изменений",
+    ),
+    Op::new(
+        "node",
+        "timeline",
+        "logs",
+        "read",
+        "История изменений, источники и промежутки без измерений",
+    ),
+    Op::new(
+        "node",
+        "advisories",
+        "advisories",
+        "read",
+        "Сведения об исправлениях и сроках поддержки",
+    ),
+    Op::new(
+        "node",
+        "advisory-check",
+        "advisories",
+        "change",
+        "Сопоставить компоненты с сообщениями поставщика и отчётами сборок",
+    ),
+    Op::new(
+        "node",
+        "advisory-defer",
+        "advisories",
+        "change",
+        "Отложить предупреждение с причиной или вернуть его в список",
+    ),
+    Op::new(
+        "node",
+        "dependencies",
+        "dependencies",
+        "read",
+        "Зависимости текущей сборки и отчёты CI",
+    ),
+    Op::new(
+        "node",
+        "dependency-attach",
+        "dependencies",
+        "change",
+        "Прикрепить отчёт к конкретному коммиту или образу",
+    ),
+    Op::new(
+        "node",
+        "dependency-requests",
+        "dependencies",
+        "change",
+        "Найти открытые PR и MR через уже подключённый Git",
+    ),
     Op::new(
         "panel",
         "app-update-options",
@@ -1216,6 +1323,8 @@ impl Policy {
 }
 pub fn resource(op: &Op, data: &Value) -> Result<String> {
     Ok(match op.name {
+        "diagnose" => crate::util::text(data, "id")?.into(),
+        "timeline" => field(data, "target").into(),
         "deploy" if data.get("update_id").is_some() => crate::util::text(data, "update_id")?.into(),
         "deploy" | "preview" => {
             let cfg = &data["config"];
@@ -1226,11 +1335,20 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
             }
             format!("{project}:{instance}")
         }
-        "template-plan" | "template-apply" | "backup-create" | "backup-verify"
-        | "backup-discard" | "installed-recipe" | "lifecycle" | "verify-instance"
-        | "remove-instance" | "project-version" | "bind-domains" => {
-            crate::util::text(data, "id")?.into()
-        }
+        "dependencies"
+        | "dependency-attach"
+        | "dependency-requests"
+        | "template-plan"
+        | "template-apply"
+        | "backup-create"
+        | "backup-verify"
+        | "backup-discard"
+        | "installed-recipe"
+        | "lifecycle"
+        | "verify-instance"
+        | "remove-instance"
+        | "project-version"
+        | "bind-domains" => crate::util::text(data, "id")?.into(),
         _ => String::new(),
     })
 }

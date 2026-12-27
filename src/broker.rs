@@ -22,6 +22,18 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
+    Diagnosis {
+        id: String,
+    },
+    MonitorSites,
+    Advisories {
+        remote: bool,
+    },
+    Dependencies {
+        id: String,
+        release: String,
+        links: bool,
+    },
     ApplicationUpdate {
         id: String,
         refresh: bool,
@@ -452,6 +464,12 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Inventory => inventory(root).await,
         Task::Observe { settings } => crate::requests::proxy::handle(root, settings).await,
         Task::ApplicationUpdate { id, refresh } => crate::versions::batch(root, &id, refresh).await,
+        Task::Diagnosis { id } => crate::diagnosis::executor(root, &id).await,
+        Task::MonitorSites => crate::observation::sites(root),
+        Task::Advisories { remote } => crate::advisories::host(remote).await,
+        Task::Dependencies { id, release, links } => {
+            crate::dependencies::executor(root, &id, &release, links).await
+        }
         Task::Packages { action, data } => crate::packages::execute(root, &action, &data).await,
         Task::RecipeUpdate { request } => crate::template_update::execute(root, *request).await,
         Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
