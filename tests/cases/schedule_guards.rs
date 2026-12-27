@@ -1,0 +1,326 @@
+//! Only in-memory SQLite and a controlled Unix socket. No host service calls.
+use super::*;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::{sleep, timeout},
+};
+
+pub(crate) async fn fixture() -> Result<(tempfile::TempDir, Web, UnixListener)> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    let addr = dir.path().join("mock.sock");
+    let listener = UnixListener::bind(&addr)?;
+    let node = crate::node::Node::new(db.clone(), dir.path().to_owned(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let listen = "127.0.0.1:0".parse()?;
+    let mut web = Web {
+        listen,
+        access: crate::access::Access::new(&node, listen, None, false, None, None).await?,
+        rollout: crate::rollout::Rollout::new(node.clone(), fleet.clone()),
+        auth: crate::auth::Auth::new(db.clone()),
+        node,
+        fleet,
+        placements: Default::default(),
+        notify: Default::default(),
+        connections: Arc::new(Semaphore::new(1)),
+        streams: Arc::new(Semaphore::new(1)),
+        transition: tokio::sync::watch::channel(None).0,
+        control: Default::default(),
+        maintenance: Default::default(),
+    };
+    web.node.broker = crate::broker::Client(Some(addr));
+    web.node
+        .metrics
+        .inventory_version
+        .store(1, std::sync::atomic::Ordering::Release);
+    for project in ["first", "second", "third"] {
+        db.save(&format!("instance:{project}:prod"),&json!({
+            "config":{"project":project,"instance":"prod","service":"web","method":"compose","source":"compose.yaml"},
+            "runtime":{"release":"a".repeat(32),"running":true,"targets":[format!("docker:{project}")],"revision":"","changed":1}
+        })).await?;
+    }
+    Ok((dir, web, listener))
+}
+async fn queue(s: &Web, project: &str, due: i64, window: u16) -> Result<Job> {
+    let job = Job {
+        id: Uuid::new_v4().to_string(),
+        title: project.into(),
+        action: "backup".into(),
+        targets: vec!["local".into()],
+        instance: format!("{project}:prod"),
+        zone: "UTC".into(),
+        cron: "0 3 * * *".into(),
+        next: vec![due],
+        window_minutes: Some(window),
+        notify: true,
+        ..Job::default()
+    };
+    validate(s, &job).await?;
+    s.node.db.save(&job.key(), &job).await?;
+    assert_eq!(
+        start(s, &job.id, now(), false, None).await?["state"],
+        "running"
+    );
+    Ok(job)
+}
+async fn complete(s: &Web, job: &Job) -> Result<Job> {
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let current = s.node.db.load::<Job>(&job.key()).await?.context("no job")?;
+            if current.running.is_none() {
+                return Ok::<_, anyhow::Error>(current);
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await?
+}
+async fn next(listener: &UnixListener, project: &str) -> Result<UnixStream> {
+    let (mut client, _) = timeout(Duration::from_secs(4), listener.accept()).await??;
+    let len = client.read_u32().await?;
+    let mut buf = vec![0; len as usize];
+    client.read_exact(&mut buf).await?;
+    let cmd: Value = serde_json::from_slice(&buf)?;
+    assert_eq!(cmd["op"], "backup");
+    assert_eq!(cmd["action"], "backup-create");
+    assert_eq!(cmd["data"]["id"], format!("{project}:prod"));
+    assert!(
+        cmd["data"]["start_before"]
+            .as_i64()
+            .is_some_and(|ts| ts >= now())
+    );
+    Ok(client)
+}
+async fn result(mut client: UnixStream, data: Value) -> Result<()> {
+    let payload = serde_json::to_vec(&data)?;
+    client.write_u32(payload.len() as u32).await?;
+    client.write_all(&payload).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_window_skips_stale_slot_and_preserves_a_future_run() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let old = queue(&s, "first", now() - 9 * 3600, 5).await?;
+    let finished = complete(&s, &old).await?;
+    assert_eq!(finished.last["state"], "skipped");
+    assert!(finished.next[0] > now() && finished.skipped == 1);
+    assert_eq!(finished.last["targets"][0]["message"], WINDOW_END);
+    let active = queue(&s, "second", now() - 75, 5).await?;
+    result(
+        next(&socket, "second").await?,
+        json!({"data":{"snapshot":"verified"}}),
+    )
+    .await?;
+    assert_eq!(complete(&s, &active).await?.last["state"], "done");
+    assert!(
+        timeout(Duration::from_millis(80), socket.accept())
+            .await
+            .is_err()
+    );
+    let mut too_long = old;
+    too_long.window_minutes = Some(61);
+    assert!(validate(&s, &too_long).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn backups_are_serial_per_node_and_a_queued_timeout_never_reaches_the_executor() -> Result<()>
+{
+    let (_dir, s, socket) = fixture().await?;
+    // The test has no delivery consumers. Inspect the queued notice in SQLite.
+    s.node
+        .db
+        .save(
+            "channels",
+            &json!({
+                "channels":{"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{"urgent":["webhook"]}}}
+            }),
+        )
+        .await?;
+    let slot = now();
+    let first = queue(&s, "first", slot, 5).await?;
+    let busy = next(&socket, "first").await?;
+    let second = queue(&s, "second", slot, 5).await?;
+    let expired = queue(&s, "third", now() - 59, 1).await?;
+    assert_eq!(complete(&s, &expired).await?.last["state"], "skipped");
+    assert!(
+        timeout(Duration::from_millis(80), socket.accept())
+            .await
+            .is_err()
+    );
+    result(busy, json!({"data":{"snapshot":"one"}})).await?;
+    let later = next(&socket, "second").await?;
+    result(later, json!({"data":{"snapshot":"two"}})).await?;
+    for j in [first, second] {
+        assert_eq!(complete(&s, &j).await?.last["state"], "done");
+    }
+    // The durable result is visible before the notification by design.
+    let notices = timeout(Duration::from_secs(3), async {
+        loop {
+            let notices = s
+                .node
+                .db
+                .run(|db| {
+                    let mut query = db.prepare(
+                        "SELECT message FROM deliveries
+                     WHERE node='local' AND channel='webhook' AND state='waiting'",
+                    )?;
+                    Ok(query
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .await?;
+            if !notices.is_empty() {
+                return Ok::<_, anyhow::Error>(notices);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("third:prod") && notices[0].contains(WINDOW_END));
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_or_final_save_failure_cannot_repeat_a_backup_or_stick_running() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let job = queue(&s, "first", now(), 5).await?;
+    let client = next(&socket, "first").await?;
+    s.node
+        .db
+        .run(|db| {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER fail_status BEFORE UPDATE ON kv WHEN OLD.k LIKE 'job:%'
+            AND NEW.v LIKE '%\"running\":null%' BEGIN SELECT RAISE(FAIL,'blocked'); END;
+            CREATE TEMP TRIGGER fail_audit BEFORE INSERT ON events WHEN NEW.kind='schedule'
+            BEGIN SELECT RAISE(FAIL,'audit'); END;",
+            )?;
+            Ok(())
+        })
+        .await?;
+    result(client, json!({"data":{"snapshot":"only"}})).await?;
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        s.node
+            .db
+            .load::<Job>(&job.key())
+            .await?
+            .unwrap()
+            .running
+            .is_some()
+    );
+    s.node
+        .db
+        .run(|db| {
+            db.execute_batch("DROP TRIGGER fail_status")?;
+            Ok(())
+        })
+        .await?;
+    assert_eq!(complete(&s, &job).await?.last["state"], "done");
+    assert!(
+        timeout(Duration::from_millis(150), socket.accept())
+            .await
+            .is_err()
+    );
+    assert!(
+        s.node
+            .db
+            .events(Some("schedule".into()), 20)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        start(&s, &job.id, now(), true, None).await?["state"],
+        "running"
+    );
+    result(
+        next(&socket, "first").await?,
+        json!({"error":"Связь с агентом потеряна"}),
+    )
+    .await?;
+    assert_eq!(complete(&s, &job).await?.last["state"], "unknown");
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_retried() -> Result<()>
+{
+    let (_dir, s, socket) = fixture().await?;
+    let first = queue(&s, "first", now(), 5).await?;
+    let busy = next(&socket, "first").await?;
+    let second = queue(&s, "second", now(), 5).await?;
+    manage(&s, "job-pause", json!({"id":second.id,"paused":true})).await?;
+    result(
+        busy,
+        json!({"error":"Уже выполняется операция над проектом"}),
+    )
+    .await?;
+    result(
+        next(&socket, "first").await?,
+        json!({"data":{"snapshot":"verified"}}),
+    )
+    .await?;
+    assert_eq!(complete(&s, &first).await?.last["state"], "done");
+    let skipped = complete(&s, &second).await?;
+    assert_eq!(skipped.last["state"], "skipped");
+    assert_eq!(skipped.last["targets"][0]["message"], PAUSED);
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    let last = queue(&s, "third", now(), 5).await?;
+    drop(next(&socket, "third").await?);
+    let unknown = complete(&s, &last).await?;
+    assert_eq!(unknown.last["state"], "unknown");
+    assert!(field(&unknown.last["targets"][0], "message").contains("сверьте последний снимок"));
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_edit() -> Result<()>
+{
+    let (_dir, s, _socket) = fixture().await?;
+    let id = Uuid::new_v4();
+    let raw = json!({"id":id,"title":"Night","action":"backup","targets":["local"],
+        "instance":"first:prod","zone":"UTC","cron":"0 3 * * *","paused":true});
+    s.node.db.save(&format!("job:{id}"), &raw).await?;
+    let mut stale = raw.clone();
+    stale["paused"] = json!(false);
+    assert!(manage(&s, "job-save", json!({"job":stale})).await.is_err());
+    stale["revision"] = json!(0);
+    let renamed = manage(&s, "job-save", json!({"job":stale})).await?;
+    assert_eq!(renamed["revision"], 1);
+    assert!(renamed["paused"] == true);
+    assert!(manage(&s, "job-save", json!({"job":stale})).await.is_err());
+    for operation in ["job-run", "job-pause", "job-delete"] {
+        assert!(
+            manage(&s, operation, json!({"id":id,"paused":false,"revision":0}))
+                .await
+                .is_err()
+        );
+    }
+    manage(
+        &s,
+        "job-pause",
+        json!({"id":id,"paused":false,"revision":1}),
+    )
+    .await?;
+    let current = s.node.db.load::<Job>(&format!("job:{id}")).await?.unwrap();
+    assert!(!current.paused && current.next[0] > now() && current.revision == 2);
+    Ok(())
+}

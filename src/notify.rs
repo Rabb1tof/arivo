@@ -1,5 +1,7 @@
 //! Hub-side channels. Configuring a sender does not create per-service timers.
 //! One bounded queue, one optional Telegram long poll and one periodic evaluation.
+#[path = "notify_incidents.rs"]
+mod incidents;
 #[path = "media.rs"]
 mod media;
 #[path = "messages.rs"]
@@ -343,7 +345,12 @@ fn enqueue(
     message: &str,
     command: bool,
 ) -> Result<()> {
-    c.execute("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state!='waiting' ORDER BY id DESC LIMIT -1 OFFSET 255)",[])?;
+    c.execute("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state NOT IN ('waiting','deferred') ORDER BY id DESC LIMIT -1 OFFSET 255)",[])?;
+    c.execute(
+        "DELETE FROM kv WHERE k GLOB 'incident:*' AND json_extract(v,'$.down')=0
+        AND NOT EXISTS(SELECT 1 FROM deliveries WHERE id=json_extract(v,'$.last'))",
+        [],
+    )?;
     if matches!(channel, "telegram" | "discord") {
         // Metadata is tiny and lives only as long as a delivery can be retried.
         c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-view:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
@@ -539,7 +546,7 @@ impl Notifications {
                 }else{
                     if ch.secret.is_empty(){ch.secret=cfg.channels.get(k).context("Укажите данные подключения")?.secret.clone()}
                     ch.validate(k)?;
-                    if let Some(old)=cfg.channels.get(k) && (old.address!=ch.address || old.secret!=ch.secret) {
+                    if let Some(old)=cfg.channels.get(k) && (old.address!=ch.address || old.secret!=ch.secret || old.server!=ch.server) {
                         reset_recipient=true;
                         reset_bot=k=="telegram" && old.secret!=ch.secret;
                     }
@@ -593,13 +600,26 @@ impl Notifications {
                 tx.execute("UPDATE kv SET v=json_remove(v,'$.hours') WHERE k='tg-choice'", [])?;
             }
             if reset_recipient {
-                tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel=? AND state IN ('waiting','failed')",[&key])?;
+                tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel=? AND state IN ('waiting','failed','deferred')",[&key])?;
+                tx.execute("DELETE FROM kv WHERE k GLOB ?1",[format!("incident:{key}:*")])?;
                 tx.execute("DELETE FROM kv WHERE k=?",[limit_key(&key)])?;
                 if key=="telegram" {
                     tx.execute("DELETE FROM kv WHERE k IN ('tg-menu','tg-photo','tg-choice') OR k GLOB 'tg-view:*' OR k GLOB 'tg-reply:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*'",[])?;
                     if reset_bot { tx.execute("DELETE FROM kv WHERE k IN ('tg-offset','tg-limited')",[])?; }
                 }
             }
+            let previous=crate::store::get::<Config>(&tx,"channels")?.unwrap_or_default();
+            for(server,rules) in &previous.rules{
+                for channel in rules.routes.get("urgent").into_iter().flatten(){
+                    if !value.rules.get(server).and_then(|r|r.routes.get("urgent")).is_some_and(|targets|targets.contains(channel)){
+                        tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel=?1 AND node=?2 AND state='deferred'",
+                            rusqlite::params![channel,server])?;
+                        tx.execute("DELETE FROM kv WHERE k GLOB ?1",[format!("incident:{channel}:{server}:*")])?;
+                    }
+                }
+            }
+            tx.execute("DELETE FROM kv WHERE k GLOB 'incident-parent:*' AND NOT EXISTS(
+                SELECT 1 FROM deliveries WHERE state='deferred' AND k='incident-parent:'||id)",[])?;
             crate::store::put(&tx,"channels",&value)?;
             tx.commit()?;Ok(())
         }).await?;
@@ -792,6 +812,9 @@ impl Notifications {
                 if crate::store::get::<i64>(c, limit_key(key))?.is_some_and(|until| until > now()) {
                     return Ok(None);
                 }
+                let tx = c.transaction()?;
+                incidents::promote(&tx, key)?;
+                tx.commit()?;
                 let next = c
                     .query_row(
                         "SELECT id,ts,message,tries FROM deliveries
@@ -900,7 +923,7 @@ impl Notifications {
         fleet: crate::fleet::Fleet,
         enabled: tokio::sync::watch::Sender<[bool; 4]>,
     ) {
-        let mut offline: BTreeMap<String, (i64, bool)> = BTreeMap::new();
+        let mut links = BTreeMap::<String, incidents::LinkState>::new();
         let mut cursors = BTreeMap::new();
         let mut thresholds: BTreeMap<String, [Threshold; 3]> = BTreeMap::new();
         let mut previous = Config::default();
@@ -923,12 +946,12 @@ impl Notifications {
                 }
             };
             thresholds.retain(|id, _| previous.same_route(&cfg, id, "load"));
-            offline.retain(|id, _| previous.same_route(&cfg, id, "urgent"));
+            links.retain(|id, _| previous.same_route(&cfg, id, "urgent"));
             previous = cfg.clone();
             enabled.send_replace(IDS.map(|id| cfg.channels.get(id).is_some_and(|c| c.enabled)));
             if cfg.channels.is_empty() {
                 thresholds.clear();
-                offline.clear();
+                links.clear();
                 self.wake.notified().await;
                 continue;
             }
@@ -978,8 +1001,16 @@ impl Notifications {
                             let Some(r) = cfg.rules.get(&id) else {
                                 continue;
                             };
-                            let messages = if let Some(s) = s.filter(|s| s.ts > now() - 60) {
-                                let mut m = evaluate_node(
+                            let live = s.filter(|s| s.ts > now() - 60);
+                            if r.has_route("urgent") {
+                                let _ = links
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .observe(self, &node.db, &id, &name, live.is_some(), now())
+                                    .await;
+                            }
+                            let messages = if let Some(s) = live {
+                                evaluate_node(
                                     &node.db,
                                     r,
                                     thresholds.entry(id.clone()).or_default(),
@@ -989,20 +1020,9 @@ impl Notifications {
                                     now(),
                                 )
                                 .await
-                                .unwrap_or_default();
-                                if offline.remove(&id).is_some_and(|(_, sent)| sent) {
-                                    m.push(("urgent", format!("{name} · Связь восстановлена")))
-                                }
-                                m
+                                .unwrap_or_default()
                             } else {
-                                let (start, sent) =
-                                    offline.entry(id.clone()).or_insert((now(), false));
-                                if !*sent && r.has_route("urgent") && now() - *start >= 120 {
-                                    *sent = true;
-                                    vec![("urgent", format!("{name} · Нет связи больше 2 минут"))]
-                                } else {
-                                    vec![]
-                                }
+                                vec![]
                             };
                             let _ = send_messages(&node.db, r, &id, messages).await;
                         }

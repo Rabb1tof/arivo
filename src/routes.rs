@@ -443,16 +443,18 @@ UMask=0077
 WantedBy=multi-user.target
 ";
 
-pub(crate) fn exact_caddy_unit() -> bool {
+fn known_caddy_unit(s: &str) -> bool {
     // Managed 0.2 installations predate the read-only certificate mount.
+    s == UNIT_TEXT
+        || s == UNIT_TEXT.replace(
+            "BindReadOnlyPaths=-/var/lib/arivo-executor/served:/run/arivo-shared-tls\n",
+            "",
+        )
+}
+
+pub(crate) fn exact_caddy_unit() -> bool {
     trusted_file(Path::new(UNIT)).unwrap_or_default()
-        && fs::read_to_string(UNIT).is_ok_and(|s| {
-            s == UNIT_TEXT
-                || s == UNIT_TEXT.replace(
-                    "BindReadOnlyPaths=-/var/lib/arivo-executor/served:/run/arivo-shared-tls\n",
-                    "",
-                )
-        })
+        && fs::read_to_string(UNIT).is_ok_and(|s| known_caddy_unit(&s))
 }
 
 pub(crate) fn file_hash(path: &Path) -> Result<String> {
@@ -738,6 +740,13 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
 }
 
 pub(crate) async fn apply(root: &Path, all: &BTreeMap<String, Route>) -> Result<()> {
+    #[cfg(test)]
+    if let Ok(result) = crate::runtime::lifecycle_tests::SANDBOX.try_with(|dir| {
+        assert_eq!(dir, root);
+        crate::runtime::lifecycle_tests::publish(root, all)
+    }) {
+        return result;
+    }
     crate::gateway::apply(root, crate::gateway::engine(root)?, all).await
 }
 
@@ -776,12 +785,7 @@ pub(crate) async fn apply_caddy(
     use std::os::unix::fs::PermissionsExt;
     if !all.values().any(|r| r.enabled && !r.external) {
         if owned_unit() {
-            output(
-                program("/usr/bin/systemctl").args(["disable", "--now", "arivo-caddy.service"]),
-                25,
-                1024,
-            )
-            .await?;
+            crate::gateway::units::stop_caddy().await?;
         }
         return Ok(());
     }
@@ -806,89 +810,133 @@ pub(crate) async fn apply_caddy(
     provision(root).await?;
     let path = Path::new(FILE);
     fs::create_dir_all(path.parent().unwrap())?;
+    trusted_file(path)?;
     fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755))?;
-    let old = fs::read(path).ok();
-    let previous_unit = fs::read_to_string(UNIT).ok();
-    let update_unit = !certs.is_empty()
-        && owned_unit()
-        && previous_unit
+    let previous = list(root)?;
+    replace_caddy(
+        path,
+        Path::new(UNIT),
+        &conf,
+        !certs.is_empty(),
+        async |restoring| crate::caddy_probe::verify(if restoring { &previous } else { all }).await,
+    )
+    .await
+}
+
+async fn replace_caddy(
+    path: &Path,
+    unit: &Path,
+    conf: &str,
+    certificates: bool,
+    verify: impl AsyncFn(bool) -> Result<()>,
+) -> Result<()> {
+    use crate::gateway::{CADDY, units};
+    let old = trusted_file(path)?.then(|| fs::read(path)).transpose()?;
+    let previous = trusted_file(unit)?
+        .then(|| fs::read_to_string(unit))
+        .transpose()?;
+    ensure!(
+        previous.as_deref().is_none_or(known_caddy_unit) && (old.is_none() || previous.is_some()),
+        "Caddyfile или служба принадлежит другой установке"
+    );
+    let before = if previous.is_some() {
+        units::caddy()
+            .await
+            .context("Проверьте текущее состояние Caddy")?
+    } else {
+        units::State::default()
+    };
+    ensure!(
+        !before.active || old.is_some(),
+        "Нет текущей конфигурации работающего Caddy"
+    );
+    let update_unit = certificates
+        && previous
             .as_ref()
             .is_some_and(|s| !s.contains("BindReadOnlyPaths="));
-    ensure!(
-        !path.is_symlink() && (!path.exists() || owned_unit()),
-        "Caddyfile принадлежит другой установке"
-    );
-    if old.as_deref() == Some(conf.as_bytes())
-        && crate::gateway::running(crate::gateway::Engine::Caddy)
-    {
-        return crate::caddy_probe::verify(all).await;
+    if old.as_deref() == Some(conf.as_bytes()) && before.ready() && !update_unit {
+        return verify(false).await;
     }
-    write_atomic(path, conf, 0o644)?;
+
     let result = async {
-        if !Path::new(UNIT).exists() || update_unit {
-            write_atomic(Path::new(UNIT), UNIT_TEXT, 0o644)?;
-            output(program("/usr/bin/systemctl").arg("daemon-reload"), 20, 4096).await?;
-        } else {
-            ensure!(
-                fs::read_to_string(UNIT)?.starts_with("[Unit]\nDescription=Arivo managed"),
-                "Уже существует другая служба прокси"
-            )
+        write_atomic(path, conf, 0o644)?;
+        if previous.is_none() || update_unit {
+            write_atomic(unit, UNIT_TEXT, 0o644)?;
         }
-        output(
-            program("/usr/bin/systemctl").args(["enable", "arivo-caddy.service"]),
-            25,
-            4096,
-        )
-        .await?;
-        output(
-            program("/usr/bin/systemctl").args([
+        if previous.is_none() || update_unit || before.stale {
+            units::control(&["daemon-reload"]).await?;
+        }
+        units::control(&["enable", CADDY]).await?;
+        units::control(&[
+            if update_unit {
+                "restart"
+            } else {
+                "reload-or-restart"
+            },
+            CADDY,
+        ])
+        .await
+        .context("Не удалось применить маршруты Caddy")?;
+        ensure!(
+            units::caddy().await?.ready(),
+            "Caddy не подтвердил запуск и автозагрузку"
+        );
+        verify(false).await
+    }
+    .await;
+    let Err(failure) = result else { return Ok(()) };
+    let rollback = async {
+        // The last unpublished site's file can still exist after disable.
+        // Never start it just because a replacement failed its probe.
+        let installed = trusted_file(unit)?;
+        if !before.active && installed {
+            ensure!(
+                known_caddy_unit(&fs::read_to_string(unit)?),
+                "Изменилась служба Caddy"
+            );
+            units::stop_caddy().await?;
+        }
+        if let Some(data) = old {
+            write_atomic(path, data, 0o644)?;
+        } else if trusted_file(path)? {
+            fs::remove_file(path)?;
+        }
+        let Some(prior) = previous else {
+            if installed {
+                fs::remove_file(unit)?;
+                units::control(&["daemon-reload"]).await?;
+            }
+            return Ok(());
+        };
+        if update_unit {
+            write_atomic(unit, prior, 0o644)?;
+            units::control(&["daemon-reload"]).await?;
+        }
+        units::control(&[if before.enabled { "enable" } else { "disable" }, CADDY]).await?;
+        if before.active {
+            units::control(&[
                 if update_unit {
                     "restart"
                 } else {
                     "reload-or-restart"
                 },
-                "arivo-caddy.service",
-            ]),
-            45,
-            4096,
-        )
-        .await
-        .context("Не удалось применить маршруты Caddy")?;
-        crate::caddy_probe::verify(all).await?;
+                CADDY,
+            ])
+            .await?;
+            verify(true).await?;
+        }
+        let restored = units::caddy().await?;
+        ensure!(
+            restored.enabled == before.enabled
+                && restored.active == before.active
+                && !restored.stale,
+            "Не подтверждено прежнее состояние Caddy"
+        );
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    if result.is_err() {
-        if let Some(old) = old {
-            write_atomic(path, old, 0o644)?;
-            if let Some(prior) = previous_unit
-                && update_unit
-            {
-                write_atomic(Path::new(UNIT), prior, 0o644)?;
-                let _ = output(program("/usr/bin/systemctl").arg("daemon-reload"), 25, 4096).await;
-            }
-            if owned_unit() {
-                let _ = output(
-                    program("/usr/bin/systemctl")
-                        .args(["reload-or-restart", "arivo-caddy.service"]),
-                    25,
-                    4096,
-                )
-                .await;
-            }
-        } else {
-            if owned_unit() {
-                let _ = output(
-                    program("/usr/bin/systemctl").args(["disable", "--now", "arivo-caddy.service"]),
-                    25,
-                    4096,
-                )
-                .await;
-            }
-            fs::remove_file(path)?;
-        }
-    }
-    result
+    rollback.with_context(|| format!("{failure}. Не удалось подтвердить восстановление Caddy, проверьте службу и конфигурацию"))?;
+    Err(failure)
 }
 // Also forget parked and temporarily unreachable bindings. A future
 // deployment with the same id must not inherit the deleted site's SNI.
@@ -1015,6 +1063,13 @@ pub async fn update(
         );
     }
     commit_table(root, &before, &all, commit, apply).await?;
+    #[cfg(test)]
+    if crate::runtime::lifecycle_tests::SANDBOX
+        .try_with(|_| ())
+        .is_ok()
+    {
+        return Ok(());
+    }
     firewall::prune(Path::new("/etc/arivo"), &all).await;
     Ok(())
 }
@@ -1054,10 +1109,19 @@ pub async fn refresh(root: &Path) -> Result<Value> {
         .map(|r| r.instance.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let mut updates = Vec::new();
+    let mut observed = BTreeMap::new();
     let mut runtimes = BTreeMap::new();
     for id in ids {
         let mut item = crate::runtime::active(root, &id)?;
-        if !item.runtime.running || item.config.method == crate::deploy::Method::Systemd {
+        observed.insert(id.clone(), item.runtime.clone());
+        if !item.runtime.running || item.runtime.publication_pending {
+            for route in all.values_mut().filter(|r| r.instance == id) {
+                route.enabled = false;
+            }
+            runtimes.insert(id, item.runtime);
+            continue;
+        }
+        if item.config.method == crate::deploy::Method::Systemd {
             continue;
         }
         let previous = item.runtime.clone();
@@ -1078,7 +1142,7 @@ pub async fn refresh(root: &Path) -> Result<Value> {
         if ready {
             runtimes.insert(id, item.runtime.clone());
             if item.runtime != previous {
-                updates.push((previous, item));
+                updates.push(item);
             }
         }
     }
@@ -1091,9 +1155,9 @@ pub async fn refresh(root: &Path) -> Result<Value> {
             list(root)? == before,
             "Маршруты изменились во время проверки"
         );
-        for (previous, item) in &updates {
+        for (id, previous) in observed {
             ensure!(
-                crate::runtime::active(root, &item.config.id())?.runtime == *previous,
+                crate::runtime::active(root, &id)?.runtime == previous,
                 "Релиз изменился во время проверки"
             );
         }
@@ -1101,7 +1165,7 @@ pub async fn refresh(root: &Path) -> Result<Value> {
             apply(root, &all).await?;
             write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
         }
-        for (_, item) in updates {
+        for item in updates {
             crate::runtime::save(root, &item)?;
         }
     }
@@ -1289,6 +1353,94 @@ fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_caddy_probe_does_not_republish_a_previous_site_or_change_boot_policy()
+    -> Result<()> {
+        use crate::gateway::{CADDY, units};
+        for (running, enabled) in [(false, false), (true, true), (true, false), (false, true)] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let path = root.join("Caddyfile");
+            let unit = root.join(CADDY);
+            fs::write(root.join("systemctl.sh"), units::SCRIPT)?;
+            units::FIXTURE
+                .scope(root.into(), async {
+                    replace_caddy(&path, &unit, "old.example.test", false, async |_| Ok(()))
+                        .await?;
+                    assert!(units::caddy().await?.ready());
+                    if !running {
+                        units::stop_caddy().await?;
+                    }
+                    units::control(&[if enabled { "enable" } else { "disable" }, CADDY]).await?;
+                    let before = units::caddy().await?;
+                    assert_eq!((before.active, before.enabled), (running, enabled));
+                    if !running {
+                        fs::write(root.join("fail-disable"), "")?;
+                    }
+                    let restored_probe = std::cell::Cell::new(false);
+                    let failure =
+                        replace_caddy(&path, &unit, "new.example.test", false, async |restore| {
+                            let live = fs::read_to_string(root.join("published"))?;
+                            if !restore {
+                                assert_eq!(live, "new.example.test");
+                                anyhow::bail!("probe failed");
+                            }
+                            assert_eq!(live, "old.example.test");
+                            restored_probe.set(true);
+                            Ok(())
+                        })
+                        .await;
+                    assert_eq!(failure.unwrap_err().to_string(), "probe failed");
+                    assert_eq!(restored_probe.get(), running);
+                    assert_eq!(units::caddy().await?, before);
+                    assert_eq!(fs::read_to_string(&path)?, "old.example.test");
+                    assert_eq!(root.join("published").exists(), running);
+                    assert_eq!(root.join("admin.sock").exists(), running);
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caddy_first_activation_failure_disables_and_removes_only_the_trial_files() -> Result<()>
+    {
+        use crate::gateway::{CADDY, units};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let config = root.join("Caddyfile");
+        let unit = root.join(CADDY);
+        fs::write(root.join("systemctl.sh"), units::SCRIPT)?;
+        fs::write(root.join("fail-start"), "")?;
+        units::FIXTURE
+            .scope(root.into(), async {
+                assert!(
+                    replace_caddy(&config, &unit, "new.example.test", false, async |_| Ok(()))
+                        .await
+                        .is_err()
+                );
+                assert!(!config.exists() && !unit.exists());
+                assert!(!root.join("published").exists());
+                assert!(!root.join("arivo-caddy.service.enabled").exists());
+                fs::write(&unit, "unmanaged")?;
+                assert!(
+                    replace_caddy(
+                        &config,
+                        &unit,
+                        "other.example.test",
+                        false,
+                        async |_| Ok(())
+                    )
+                    .await
+                    .is_err()
+                );
+                assert_eq!(fs::read_to_string(&unit)?, "unmanaged");
+                Ok(())
+            })
+            .await
+    }
+
     #[test]
     fn removal_detaches_only_exact_instance_and_all_of_its_parked_bindings() {
         let mut table: BTreeMap<String, Route> = [

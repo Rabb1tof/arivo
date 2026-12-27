@@ -376,7 +376,7 @@ pub(super) async fn describe(
     if let Some(p) = plan {
         details["Начало окна"] = json!(p.spec.start);
         details["Конец окна"] = json!(p.spec.end);
-        details["Свободное место, МиБ"] = json!(p.spec.min_free_mib);
+        details["Свободно на корневом разделе сервера (/), МиБ"] = json!(p.spec.min_free_mib);
         details["Этапы"] = json!(
             p.steps
                 .iter()
@@ -414,7 +414,7 @@ async fn free(s: &Web, node: &str) -> Result<u64> {
             && info["ts"]
                 .as_i64()
                 .is_some_and(|t| (now() - 180..=now() + 180).contains(&t)),
-        "Нет свежего замера места на диске"
+        "Нет свежего замера корневого раздела сервера (/)"
     );
     info["free"].as_u64().context("Свободное место неизвестно")
 }
@@ -530,14 +530,14 @@ async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -
     let available = free(s, node).await?;
     ensure!(
         available >= spec.min_free_mib * 1024 * 1024,
-        "Недостаточно места на диске для заданного резерва"
+        "Недостаточно места на корневом разделе сервера (/) для заданного резерва"
     );
     status_services(s, host).await?;
     steps.push(Step::new(
         index,
         "check",
         "",
-        "Проверить место, связь и службы",
+        "Проверить место на разделе / сервера, связь и службы",
     ));
     let projects = if host.backups.is_empty() && host.apps.is_empty() {
         Value::Null
@@ -694,7 +694,7 @@ async fn guard(s: &Web, plan: &Plan, index: usize) -> Result<()> {
     );
     ensure!(
         free(s, &host.node).await? >= plan.spec.min_free_mib * 1024 * 1024,
-        "Осталось меньше места, чем требуется по плану"
+        "На корневом разделе сервера (/) осталось меньше места, чем требуется по плану"
     );
     status_services(s, host).await
 }

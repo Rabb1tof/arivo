@@ -53,7 +53,13 @@ struct Step {
     message: String,
     changes: usize,
     #[serde(skip)]
+    review: Value,
+    #[serde(skip)]
+    builds: Option<String>,
+    #[serde(skip)]
     preview: Option<String>,
+    #[serde(skip)]
+    receipt: Option<String>,
     #[serde(skip)]
     release: String,
 }
@@ -81,6 +87,21 @@ struct Plan {
     migration: Option<migration::Details>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     parallel_required: bool,
+}
+
+pub(crate) fn reviewed_builds(preview: &Value) -> Result<Option<String>> {
+    if preview["build_review"].is_null() {
+        return Ok(None);
+    }
+    let hash = text(preview, "build_review")?;
+    ensure!(
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
+        "Агент не подтвердил состав сборки"
+    );
+    Ok(Some(hash.into()))
 }
 
 pub(crate) fn identity(item: &Deployment) -> Result<String> {
@@ -183,7 +204,125 @@ fn display_error(e: &anyhow::Error, cfg: &Config) -> String {
     msg.chars().take(360).collect()
 }
 
+fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
+    ensure!(
+        out["id"] == id && out["runtime"]["running"] == true,
+        "Сервер не подтвердил запуск"
+    );
+    ensure!(
+        revision.is_empty() || out["runtime"]["revision"] == revision,
+        "Сервер не подтвердил ожидаемую ревизию Git"
+    );
+    let release = text(&out["runtime"], "release")?;
+    ensure!(
+        release.len() == 32 && release.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Не подтверждён релиз инстанса"
+    );
+    Ok(release.to_owned())
+}
+
+impl Plan {
+    fn summarize(&mut self) {
+        self.state = if self.targets.iter().any(|t| t.state == "running") {
+            "running"
+        } else if self.targets.iter().any(|t| t.state == "unknown") {
+            "unknown"
+        } else if self.targets.iter().all(|t| t.state == "done") {
+            "done"
+        } else if self.targets.iter().all(|t| t.state == "failed") {
+            "failed"
+        } else {
+            "partial"
+        }
+    }
+
+    async fn confirm_target(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        step: &Step,
+    ) -> Result<Option<String>> {
+        ensure!(
+            fleet
+                .connected_version(&step.node)
+                .await
+                .is_some_and(|v| (v.major, v.minor) >= (0, 17)),
+            "Для сверки нужен агент версии 0.17 или новее"
+        );
+        let fingerprint = step.receipt.as_ref().context("Нет отпечатка запроса")?;
+        let answer = fleet.care_receipt(&step.node,&json!({
+            "action":"placement-deploy",
+            "payload":{"request_id":step.request_id,"id":self.instance,"fingerprint":fingerprint}
+        })).await?;
+        if answer["state"] == "not_started" {
+            return Ok(None);
+        }
+        ensure!(
+            answer["state"] == "done",
+            "Нет окончательного ответа агента"
+        );
+        let release = confirmed_release(&answer["result"], &self.instance, &self.revision)?;
+        let verified = command(
+            node,
+            fleet,
+            &step.node,
+            "verify-instance",
+            json!({"id":self.instance,"release":release}),
+        )
+        .await?;
+        ensure!(verified == true, "Работающий инстанс не подтвердил релиз");
+        Ok(Some(release))
+    }
+}
+
 impl Placements {
+    // Lost acknowledgements may only trigger reads. A matching instance name
+    // alone is insufficient: use the agent's exact request ID and fingerprint,
+    // the release it returned, then the live process and its health check.
+    async fn reconcile(&self, node: &Node, fleet: &Fleet, plan: &Plan) -> Result<Value> {
+        let mut checks = Vec::new();
+        for (index, step) in plan.targets.iter().enumerate() {
+            if step.state == "unknown" && step.receipt.is_some() {
+                checks.push(async move {
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        plan.confirm_target(node, fleet, step),
+                    )
+                    .await;
+                    (index, result)
+                });
+            }
+        }
+        if checks.is_empty() {
+            return Ok(serde_json::to_value(plan)?);
+        }
+        let answers = futures_util::future::join_all(checks).await;
+        let mut list = self.0.lock().unwrap();
+        let saved = list
+            .iter_mut()
+            .find(|p| p.id == plan.id)
+            .context("План недоступен")?;
+        for (index, answer) in answers {
+            let Ok(Ok(release)) = answer else { continue };
+            let target = &mut saved.targets[index];
+            if target.state != "unknown" || target.request_id != plan.targets[index].request_id {
+                continue;
+            }
+            if let Some(release) = release {
+                target.release = release;
+                target.state = "done";
+                target.message =
+                    "Агент подтвердил запуск. Текущий релиз и работа служб проверены".into();
+            } else {
+                target.state = "failed";
+                target.message = "Агент подтвердил отказ до запуска".into();
+            }
+            target.receipt = None;
+            saved.summarize();
+        }
+        Ok(serde_json::to_value(saved)?)
+    }
+
     async fn review(&self, node: &Node, fleet: &Fleet, input: Review) -> Result<Value> {
         ensure!(
             (1..=16).contains(&input.targets.len()),
@@ -225,7 +364,10 @@ impl Placements {
                 state: "ready",
                 message: String::new(),
                 changes: 0,
+                review: Value::Null,
+                builds: None,
                 preview: None,
+                receipt: None,
                 release: String::new(),
             });
         }
@@ -293,6 +435,8 @@ impl Placements {
                 }
             }
             step.changes = review["changes"].as_array().map_or(0, Vec::len);
+            step.review = review["deployment_review"].clone();
+            step.builds = reviewed_builds(&review)?;
             ready.push(step.name.as_str());
         }
         if !failures.is_empty() {
@@ -356,6 +500,41 @@ impl Placements {
             .context("План недоступен. Проверьте инстансы на серверах")
     }
 
+    pub(crate) fn launch_summary(&self, id: &str) -> Result<(Value, i64)> {
+        let plan = self.get(id)?;
+        let expires = plan.created + 600;
+        ensure!(
+            plan.migration.is_none() && plan.state == "review" && expires > now(),
+            "План размещения изменился или устарел"
+        );
+        let mut details = json!({"Инстанс":plan.instance,"Сценарий":plan.mode,"Серверы":plan.targets.iter().map(|t|t.name.as_str()).collect::<Vec<_>>().join(", ")});
+        if let Some(source) = plan.source {
+            details["Исходный сервер"] = json!(source);
+        }
+        if !plan.revision.is_empty() {
+            details["Коммит"] = json!(plan.revision);
+        }
+        for (index, target) in plan.targets.iter().enumerate() {
+            let fields = target
+                .review
+                .as_object()
+                .filter(|r| !r.is_empty())
+                .context("Обновите агент для проверки условий размещения")?;
+            for (name, value) in fields {
+                ensure!(
+                    value.is_string() && name.len() <= 256,
+                    "Уточните описание условий запуска"
+                );
+                details[format!("{} · {} · {name}", index + 1, target.name)] = value.clone();
+            }
+        }
+        ensure!(
+            serde_json::to_vec(&details)?.len() <= 128 * 1024,
+            "Разделите размещение для согласования"
+        );
+        Ok((details, expires))
+    }
+
     async fn start(
         &self,
         node: &Node,
@@ -364,7 +543,7 @@ impl Placements {
         draft: Option<Config>,
     ) -> Result<Value> {
         if plan.state != "review" {
-            return Ok(serde_json::to_value(plan)?);
+            return self.reconcile(node, fleet, &plan).await;
         }
         ensure!(
             plan.created + 600 > now(),
@@ -413,25 +592,28 @@ impl Placements {
             let revision = plan.revision.clone();
             let cfg = config.clone();
             tokio::spawn(Trace::current().scope(async move {
-                let data = json!({
+                let mut data = json!({
                     "request_id": target.request_id,
                     "config": cfg.as_ref(),
                     "preview": target.preview,
                     "placement_revision": revision,
                 });
-                let result = command(&node, &fleet, &target.node, "deploy", data)
-                    .await
-                    .and_then(|out| {
-                        ensure!(
-                            out["id"] == cfg.id() && out["runtime"]["running"] == true,
-                            "Сервер не подтвердил запуск"
-                        );
-                        ensure!(
-                            revision.is_empty() || out["runtime"]["revision"] == revision,
-                            "Сервер не подтвердил ожидаемую ревизию Git"
-                        );
-                        Ok(text(&out["runtime"], "release")?.to_owned())
-                    });
+                if let Some(builds) = target.builds {
+                    data["reviewed_builds"] = json!(builds);
+                }
+                let mut receipt = None;
+                let result = async {
+                    let fingerprint = Node::operation_hash("deploy", &data)?;
+                    let answer = command(&node, &fleet, &target.node, "deploy", data).await;
+                    if answer
+                        .as_ref()
+                        .is_err_and(|e| e.is::<crate::fleet::MissingDeployReply>())
+                    {
+                        receipt = Some(fingerprint);
+                    }
+                    confirmed_release(&answer?, &cfg.id(), &revision)
+                }
+                .await;
                 let mut list = store.0.lock().unwrap();
                 if let Some(saved) = list.iter_mut().find(|p| p.id == job) {
                     let step = &mut saved.targets[index];
@@ -442,19 +624,16 @@ impl Placements {
                             step.message = "Запуск проверен".into();
                         }
                         Err(error) => {
-                            step.state = "failed";
+                            step.state = if receipt.is_some() {
+                                "unknown"
+                            } else {
+                                "failed"
+                            };
+                            step.receipt = receipt;
                             step.message = display_error(&error, &cfg);
                         }
                     }
-                    if saved.targets.iter().all(|t| t.state != "running") {
-                        saved.state = if saved.targets.iter().all(|t| t.state == "done") {
-                            "done"
-                        } else if saved.targets.iter().all(|t| t.state == "failed") {
-                            "failed"
-                        } else {
-                            "partial"
-                        };
-                    }
+                    saved.summarize();
                 }
             }));
         }
@@ -520,6 +699,11 @@ impl Placements {
 
     pub async fn call(&self, node: &Node, fleet: &Fleet, op: &str, data: Value) -> Result<Value> {
         if op == "placement-review" {
+            let mut data = data;
+            if let Some(value) = data.as_object_mut().and_then(|v| v.remove("request_id")) {
+                Uuid::parse_str(value.as_str().context("Укажите UUID предпросмотра")?)
+                    .context("Укажите UUID предпросмотра")?;
+            }
             return self
                 .review(
                     node,
@@ -535,6 +719,12 @@ impl Placements {
             return self.history(node).await;
         }
         let id = text(&data, "id")?;
+        if op == "placements"
+            && let Ok(plan) = self.get(id)
+            && plan.migration.is_none()
+        {
+            return self.reconcile(node, fleet, &plan).await;
+        }
         if matches!(op, "placements" | "migration-status") {
             let result = self.status(node, id).await?;
             if op == "migration-status" {
@@ -553,7 +743,9 @@ impl Placements {
         match op {
             "placement-start" => {
                 ensure!(
-                    !plan.parallel_required || data["confirm_parallel"] == true,
+                    plan.state != "review"
+                        || !plan.parallel_required
+                        || data["confirm_parallel"] == true,
                     "Подтвердите второй запуск фонового процесса"
                 );
                 let draft = serde_json::from_value(data["config"].clone())

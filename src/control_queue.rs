@@ -31,13 +31,21 @@ struct Receipt {
     resolved_by: Option<String>,
     result: Option<Value>,
 }
+fn effective_state(state: &str, current: bool, expires: i64, at: i64) -> &str {
+    match state {
+        "pending" if expires <= at || !current => "expired",
+        "running" if !current => "unknown",
+        _ => state,
+    }
+}
 impl Receipt {
     fn effective(&self, s: &Web) -> &str {
-        match self.state.as_str() {
-            "pending" if self.expires <= now() || self.boot != s.control.boot.0 => "expired",
-            "running" if self.boot != s.control.boot.0 => "unknown",
-            state => state,
-        }
+        effective_state(
+            &self.state,
+            self.boot == s.control.boot.0,
+            self.expires,
+            now(),
+        )
     }
     fn public(&self, s: &Web) -> Value {
         json!({"operation_id":self.id,"actor":self.actor,"kind":self.kind,"operation":self.op,
@@ -86,6 +94,13 @@ fn summary(data: &Value) -> Value {
             "channel",
             "action",
             "enabled",
+            "window_minutes",
+            "generation",
+            "revision",
+            "intent",
+            "plan_id",
+            "server",
+            "step",
             "delete_data",
             "target",
             "domain",
@@ -133,32 +148,28 @@ fn summary(data: &Value) -> Value {
             &digest(field(&data["config"], "compose_yaml"))[..12]
         ))
     }
-    if let Some(cfg) = data.get("config") {
-        if !field(cfg, "repo").is_empty()
-            && let Ok(url) = url::Url::parse(field(cfg, "repo"))
-        {
-            result["git"] = json!(format!(
-                "{}{}",
-                url.host_str().unwrap_or_default(),
-                url.path()
-            ));
-        }
-        for key in ["start", "build"] {
-            if !field(cfg, key).is_empty() {
-                result[key] = json!("Задана пользовательская команда");
-            }
-        }
+    if let Some(cfg) = data.get("config")
+        && !field(cfg, "repo").is_empty()
+        && let Ok(url) = url::Url::parse(field(cfg, "repo"))
+    {
+        result["git"] = json!(format!(
+            "{}{}",
+            url.host_str().unwrap_or_default(),
+            url.path()
+        ));
     }
     result
 }
 
-async fn snapshot(
-    s: &Web,
-    node: &str,
-    op: &Op,
-    data: &Value,
-    resource: &str,
-) -> Result<(String, String)> {
+#[derive(Default)]
+struct Checked {
+    stamp: String,
+    revision: String,
+    review: Value,
+    builds: Option<String>,
+}
+
+async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) -> Result<Checked> {
     let mut state = json!({"version":env!("CARGO_PKG_VERSION")});
     if !resource.is_empty() {
         let apps = node_call(s, node, "projects", json!({})).await?;
@@ -177,15 +188,14 @@ async fn snapshot(
     }
     if op.name == "deploy" && data["config"].is_object() {
         let cfg = &data["config"];
-        let reply = node_call(
-            s,
-            node,
-            "preview",
-            json!({"config":cfg,"edit":data["edit"]==true,
+        let mut query = json!({"config":cfg,"edit":data["edit"]==true,
             "placement":data["edit"]!=true,"merge_env":data["merge_env"]==true,
-            "remove_env":data["remove_env"].as_array().cloned().unwrap_or_default()}),
-        )
-        .await?;
+            "external_https":data["external_https"],"keep_compose":data["keep_compose"]==true,
+            "remove_env":data["remove_env"].as_array().cloned().unwrap_or_default()});
+        if let Some(delivery) = data.get("delivery") {
+            query["delivery"] = delivery.clone();
+        }
+        let reply = node_call(s, node, "preview", query).await?;
         ensure!(
             reply["choose_service"] != true
                 && !reply["missing"].as_array().is_some_and(|v| !v.is_empty()),
@@ -197,14 +207,49 @@ async fn snapshot(
                 "Получите свежий предпросмотр Compose"
             )
         }
+        ensure!(
+            reply["deployment_review"]
+                .as_object()
+                .is_some_and(|r| !r.is_empty()),
+            "Не удалось сверить условия запуска. Обновите агент и проверьте настройки"
+        );
+        state["launch"] = reply["deployment_review"].clone();
+        state["builds"] = json!(crate::placement::reviewed_builds(&reply)?);
         state["review"] = json!([
             reply["hash"],
             reply["revision"],
             reply["bind"],
             reply["service"]
         ]);
+    } else if op.name == "deploy" {
+        let reply = node_call(s, node, "project-version", json!({"id":resource})).await?;
+        ensure!(
+            reply["available"] == true
+                && reply["check"].is_string()
+                && reply["check"] == data["check"],
+            "Изменились версия или условия запуска. Откройте настройки инстанса и проверьте изменения"
+        );
+        state["review"] = json!([reply["check"], reply["latest"]]);
+        state["launch"] =
+            json!({"Обновление":"Только проверенная версия с прежними условиями запуска"});
     }
     if op.scope == "panel" {
+        if matches!(op.name, "job-save" | "job-pause" | "job-delete" | "job-run") {
+            let id = if op.name == "job-save" {
+                field(&data["job"], "id")
+            } else {
+                field(data, "id")
+            };
+            if !id.is_empty() {
+                let job = s
+                    .node
+                    .db
+                    .load::<Value>(&format!("job:{id}"))
+                    .await?
+                    .context("Задание недоступно")?;
+                state["job"] = json!([id, job["revision"].as_u64().unwrap_or(0), job["paused"]]);
+            }
+        }
         let nodes = s.fleet.nodes(&s.node).await?;
         state["servers"] = Value::Array(
             nodes
@@ -215,10 +260,12 @@ async fn snapshot(
                 .collect(),
         );
     }
-    Ok((
-        digest(state.to_string()),
-        state["review"][1].as_str().unwrap_or_default().into(),
-    ))
+    Ok(Checked {
+        stamp: digest(state.to_string()),
+        revision: state["review"][1].as_str().unwrap_or_default().into(),
+        review: state["launch"].take(),
+        builds: state["builds"].as_str().map(str::to_owned),
+    })
 }
 
 async fn load(s: &Web, id: Uuid) -> Result<Option<Receipt>> {
@@ -347,12 +394,34 @@ async fn prepare(
     else {
         data["request_id"] = json!(Uuid::new_v4());
     }
-    let (stamp, revision) = if mode == Mode::Ask {
+    if op.name == "deploy" {
+        let object = data.as_object_mut().context("Укажите параметры запуска")?;
+        for key in [
+            "reviewed_revision",
+            "reviewed_builds",
+            "placement_revision",
+            "guard_launch",
+            "delegated",
+        ] {
+            object.remove(key);
+        }
+    }
+    let Checked {
+        stamp,
+        revision,
+        review,
+        builds,
+    } = if mode == Mode::Ask {
         snapshot(s, node, op, &data, &resource).await?
     } else {
-        (String::new(), String::new())
+        Checked::default()
     };
-    let mut details = if op.name == "migration-start" {
+    let mut client_deadline = None;
+    let mut details = if op.name == "placement-start" {
+        let (fields, deadline) = s.placements.launch_summary(text(&data, "id")?)?;
+        client_deadline = Some(deadline);
+        fields
+    } else if op.name == "migration-start" {
         s.placements.migration_summary(&data)?
     } else {
         summary(&data)
@@ -384,9 +453,26 @@ async fn prepare(
         details["Разрешённые клиенты"] = json!(dns.clients.join(", "));
     }
     if op.zone == "clients" && op.right != "read" {
+        let asked = now();
         let checked = node_call(s, node, "client-plan", data.clone()).await?;
         crate::client_access::confirm(op.name, &data, &checked)?;
-        details = json!({"Сервис":checked["provider"],"Действие":checked["title"],
+        // The agent owns the clock used to issue this plan. Subtract the
+        // round trip rather than extending a nearly expired approval.
+        let prepared = checked["prepared"]
+            .as_i64()
+            .context("Уточните время плана")?;
+        let ttl = checked["valid_for"]
+            .as_i64()
+            .unwrap_or_else(|| prepared.saturating_add(900).saturating_sub(asked));
+        ensure!(
+            (1..=900).contains(&ttl) && asked + ttl > now(),
+            "План истёк. Проверьте действие заново"
+        );
+        client_deadline = Some(asked + ttl);
+        details = json!({"Сервис":checked["provider"],"Инстанс":text(&checked,"id")?,
+            "Адрес":text(&checked,"endpoint")?,
+            "Подключение":if checked["local"].as_bool().context("Уточните режим публикации")?{"Только на сервере"}else{"Внешний адрес"},
+            "Действие":checked["title"],
             "Получатель":checked["recipient"],"Последствия":checked["impact"]});
     }
     if matches!(op.name, "package-install" | "package-upgrade") {
@@ -629,9 +715,27 @@ async fn prepare(
             details["Каталог"] = state["available"]["label"].clone();
         }
     }
-    if !revision.is_empty() && data["edit"] != true {
+    if let Some(fields) = review.as_object() {
+        for (name, value) in fields {
+            ensure!(
+                name.len() <= 256 && value.is_string(),
+                "Уточните описание условий запуска"
+            );
+            details[format!("Настройки · {name}")] = value.clone();
+        }
+    }
+    if let Some(builds) = builds {
+        data["reviewed_builds"] = json!(builds);
+    }
+    if !revision.is_empty() {
         details["revision"] = json!(revision);
-        data["placement_revision"] = json!(revision);
+        if data["config"].is_object() {
+            if data["edit"] == true {
+                data["reviewed_revision"] = json!(revision);
+            } else {
+                data["placement_revision"] = json!(revision);
+            }
+        }
     }
     let receipt = Receipt {
         id,
@@ -643,7 +747,7 @@ async fn prepare(
         title: op.title.into(),
         resource,
         created: now(),
-        expires: now() + 900,
+        expires: client_deadline.unwrap_or_else(|| now() + 900),
         boot: s.control.boot.0,
         fingerprint: hash.clone(),
         summary: details,
@@ -672,6 +776,10 @@ async fn prepare(
         // A member's access could change while a remote plan was prepared.
         a.refresh(s).await?;
         if mode == Mode::Ask {
+            ensure!(
+                receipt.expires > now(),
+                "План истёк. Проверьте действие заново"
+            );
             ensure!(pending.len() < 64, "Очередь подтверждений заполнена")
         }
         receipt.save(s).await?;
@@ -723,7 +831,8 @@ async fn run(
                         &record.resource
                     )
                     .await?
-                    .0 == request.snapshot,
+                    .stamp
+                        == request.snapshot,
                     "Параметры объекта изменились. Запросите новый план"
                 );
             }
@@ -907,6 +1016,71 @@ pub(super) async fn team(s: &Web, g: &Grant, data: Value, nodes: Value) -> Resul
     .await?
 }
 
+// Keep the durable operation history for idempotent retries. A notification
+// page needs only the most recent 120 receipts and *every* actionable approval.
+struct Notice {
+    id: String,
+    can_decide: bool,
+    record: Option<Receipt>,
+}
+async fn inbox_receipts(
+    s: &Web,
+    member: Option<Uuid>,
+    owner: bool,
+    summary: bool,
+) -> Result<Vec<Notice>> {
+    ensure!(owner || member.is_some(), Denied);
+    let viewer = member.map(|id| id.to_string());
+    let boot = s.control.boot.0.to_string();
+    let at = now();
+    s.node.db.run(move|db|{
+        let (index,filter)=if owner {
+            ("receipt_recent","")
+        }else{
+            ("receipt_by_actor","AND json_extract(v,'$.actor_id')=?1")
+        };
+        // Both components are fixed constants, never supplied by a caller.
+        let mut query=db.prepare_cached(&format!("
+            WITH recent AS MATERIALIZED (
+              SELECT k FROM kv INDEXED BY {index}
+              WHERE k GLOB 'receipt:*' {filter}
+              ORDER BY json_extract(v,'$.created') DESC,k LIMIT 120
+            ), wanted AS MATERIALIZED (
+              SELECT k FROM recent UNION
+              SELECT k FROM kv INDEXED BY receipt_pending
+              WHERE k GLOB 'receipt:*' AND json_extract(v,'$.state')='pending'
+                AND json_extract(v,'$.boot')=?2 AND json_extract(v,'$.expires')>?3 {filter}
+            )
+            SELECT wanted.k,json_extract(v,'$.actor_id'),json_extract(v,'$.state'),
+                   json_extract(v,'$.boot'),json_extract(v,'$.expires'),CASE WHEN ?4 THEN NULL ELSE v END
+              FROM wanted CROSS JOIN kv ON kv.k=wanted.k ORDER BY wanted.k"))?;
+        let rows=query.query_map(rusqlite::params![viewer,boot,at,summary],|r|{
+            Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+                r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))
+        })?;
+        rows.map(|row|{
+            let (key,actor,status,process,expires,body)=row?;
+            let state=effective_state(&status,process==boot,expires,at);
+            Ok(Notice {
+                id:format!("{}-{state}",key.trim_start_matches("receipt:")),
+                can_decide:owner && viewer.as_ref()!=Some(&actor) && state=="pending",
+                record:body.as_deref().map(serde_json::from_str).transpose()?,
+            })
+        }).collect()
+    }).await
+}
+
+async fn inbox_events(s: &Web, summary: bool) -> Result<Vec<Value>> {
+    if !summary {
+        return s.node.db.events(None, 60).await;
+    }
+    s.node.db.run(|db|{
+        let mut q=db.prepare_cached("SELECT id,kind,target FROM events ORDER BY id DESC LIMIT 60")?;
+        let rows=q.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"target":r.get::<_,Option<String>>(2)?})))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).await
+}
+
 pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Result<Value> {
     let key = format!(
         "inbox-seen:{}",
@@ -914,9 +1088,9 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
             .map(|id| id.to_string())
             .unwrap_or_else(|| "owner".into())
     );
-    let mut records = s.node.db.list::<Receipt>("receipt:").await?;
-    records.retain(|r| owner || Some(r.actor_id) == g.member);
-    records.sort_by_key(|r| std::cmp::Reverse(r.created));
+    let summary = data["summary"] == true;
+    let records = inbox_receipts(s, g.member, owner, summary).await?;
+    let mut ids = BTreeSet::new();
     let mut messages = Vec::new();
     let viewer = if g.member.is_some() {
         Some(s.auth.current_member(g).await?)
@@ -924,7 +1098,7 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
         None
     };
     {
-        for event in s.node.db.events(None, 60).await? {
+        for event in inbox_events(s, summary).await? {
             if !owner
                 && !(event["kind"] == "update"
                     && viewer.as_ref().is_some_and(|viewer| {
@@ -942,6 +1116,11 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                 field(&event, "kind"),
                 "update" | "error" | "deploy" | "security" | "alert" | "backup" | "schedule"
             ) {
+                let id = format!("event-{}", event["id"]);
+                ids.insert(id.clone());
+                if summary {
+                    continue;
+                }
                 let target = field(&event, "target");
                 let node = if event["kind"] == "update"
                     && (target == "local" || Uuid::parse_str(target).is_ok())
@@ -955,27 +1134,23 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                 } else {
                     ""
                 };
-                messages.push(json!({"id":format!("event-{}",event["id"]),"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
+                messages.push(json!({"id":id,"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
             }
         }
     }
-    let mut visible = 0;
-    for r in records {
-        if r.effective(s) != "pending" && visible >= 120 {
-            continue;
+    let mut decisions = 0;
+    for notice in records {
+        if notice.can_decide {
+            decisions += 1;
         }
-        visible += 1;
-        let mut row = r.public(s);
-        row["id"] = json!(format!("{}-{}", r.id, r.effective(s)));
-        row["can_decide"] =
-            json!(owner && Some(r.actor_id) != g.member && r.effective(s) == "pending");
-        messages.push(row);
+        if let Some(record) = notice.record {
+            let mut row = record.public(s);
+            row["id"] = json!(notice.id);
+            row["can_decide"] = json!(notice.can_decide);
+            messages.push(row);
+        }
+        ids.insert(notice.id);
     }
-    messages.sort_by_key(|v| std::cmp::Reverse(v["created"].as_i64().unwrap_or_default()));
-    let ids = messages
-        .iter()
-        .map(|m| field(m, "id").to_owned())
-        .collect::<BTreeSet<_>>();
     let mut seen = s
         .node
         .db
@@ -985,7 +1160,7 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     seen.retain(|id| ids.contains(id));
     match field(data, "action") {
         "read-all" => {
-            seen = ids;
+            seen.clone_from(&ids);
             s.node.db.save(&key, &seen).await?
         }
         "read" => {
@@ -997,20 +1172,13 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
         "" | "list" => {}
         _ => bail!("Неизвестное действие с уведомлением"),
     }
-    let mut unread = 0;
-    let mut decisions = 0;
-    for row in &mut messages {
-        let read = seen.contains(field(row, "id"));
-        if !read {
-            unread += 1;
-        }
-        if row["can_decide"] == true {
-            decisions += 1;
-        }
-        row["read"] = json!(read);
-    }
-    if data["summary"] == true {
+    let unread = ids.difference(&seen).count();
+    if summary {
         return Ok(json!({"unread":unread,"decisions":decisions}));
+    }
+    messages.sort_by_key(|v| std::cmp::Reverse(v["created"].as_i64().unwrap_or_default()));
+    for row in &mut messages {
+        row["read"] = json!(seen.contains(field(row, "id")));
     }
     Ok(json!({"unread":unread,"decisions":decisions,"items":messages}))
 }

@@ -23,6 +23,8 @@ const ROOT: &str = "/var/lib/arivo-executor";
 const BIN: &str = "/usr/local/bin/arivo";
 const HOME: &str = "/var/lib/arivo";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[path = "reinstall.rs"]
+pub(crate) mod reinstall;
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -104,6 +106,56 @@ fn official_pin(base: &str) -> Option<&str> {
 }
 fn official(base: &str) -> bool {
     base == format!("{RELEASES}/latest/download") || official_pin(base).is_some()
+}
+
+fn published_installer(release: &Value, version: &str) -> bool {
+    let uploaded = |file: &str| {
+        release["assets"].as_array().is_some_and(|assets| {
+            assets
+                .iter()
+                .any(|a| a["name"] == file && a["state"] == "uploaded")
+        })
+    };
+    release["tag_name"] == format!("v{version}")
+        && release["draft"] == false
+        && release["prerelease"] == preview(version)
+        && uploaded("install.sh")
+        && ["x86_64", "aarch64"].iter().all(|arch| {
+            ["json", "sig", "gz"]
+                .iter()
+                .all(|suffix| uploaded(&format!("arivo-linux-{arch}.{suffix}")))
+        })
+}
+
+/// Never derive an installer URL from the invitation, a mirror or the response body.
+pub(crate) async fn installer_info(status: &Value) -> Value {
+    let source = if status["official"] == true {
+        "official"
+    } else if status["configured"] == true {
+        "custom"
+    } else {
+        "unknown"
+    };
+    let mut result = json!({"version":VERSION, "prerelease":preview(VERSION), "source":source, "published":false});
+    if source != "official" {
+        return result;
+    }
+    let verify = async {
+        let client = reqwest::Client::builder()
+            .user_agent("Arivo agent installer")
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(4))
+            .build()?;
+        let address =
+            format!("https://api.github.com/repos/Rabb1tof/arivo/releases/tags/v{VERSION}");
+        let bytes =
+            crate::recipes::download(&client, &address, 1024 * 1024, "Выпуск агента").await?;
+        let info: Value = serde_json::from_slice(&bytes)?;
+        Ok::<bool, anyhow::Error>(published_installer(&info, VERSION))
+    };
+    result["published"] = json!(verify.await.unwrap_or(false));
+    result
 }
 fn supports(base: &str) -> bool {
     official(base)
@@ -407,7 +459,14 @@ fn status(root: &Path) -> Result<Value> {
         "checked_track":cached.get("track").and_then(Value::as_str).unwrap_or("installed"),
         "pinned":official_pin(base).is_some(),"pinned_version":official_pin(base),
         "official":official(base),"prerelease_supported":supports(base),
-        "rollback":root.join("previous/arivo").is_file(),"last":last,"notes":cached["notes"]});
+        "rollback":compatible(&root.join("previous"),false).is_ok(),"last":last,"notes":cached["notes"]});
+    result["emergency_copy"] = json!(root.join("update-recovery").is_dir());
+    result["legacy_emergency_copy"] = json!(
+        root.join("recovery/arivo.sqlite").is_file() || root.join("recovery/arivo").is_file()
+    );
+    if result["rollback"] != true && root.join("previous/arivo").is_file() {
+        result["rollback_reason"] = json!(INCOMPATIBLE);
+    }
     annotate(&mut result, Track::parse(&cached).unwrap_or_default());
     Ok(result)
 }
@@ -431,14 +490,69 @@ fn copy_binary(from: &Path, to: &Path) -> Result<()> {
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
+const INCOMPATIBLE: &str = "Ручной откат недоступен. Совместимость прежней сборки с правами, заданиями и форматом инстансов не подтверждена. Текущие данные сохранены.";
+
+// This marker is written only by a binary supporting a binary-only manual
+// rollback. Change the epoch for incompatible formats outside the SQL schema.
+fn data_format() -> String {
+    crate::util::digest(concat!(
+        "arivo-grants-jobs-and-instances-v1-with-dns\n",
+        include_str!("../schema.sql"),
+        include_str!("../migrations/002-deliveries.sql"),
+        include_str!("../migrations/003-project-events.sql"),
+        include_str!("../migrations/004-audit.sql"),
+        include_str!("../migrations/005-requests.sql"),
+        include_str!("../migrations/006-changes.sql")
+    ))
+}
+
+fn binary_id(dir: &Path) -> Result<String> {
+    let path = dir.join("arivo");
+    ensure!(fs::symlink_metadata(&path)?.is_file(), INCOMPATIBLE);
+    let mut sha = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut sha)?;
+    Ok(data_encoding::HEXLOWER.encode(&sha.finalize()))
+}
+
+fn mark_compatible(dir: &Path) -> Result<()> {
+    write_atomic(
+        &dir.join("compatibility.json"),
+        serde_json::to_vec(&json!({"format":data_format(),"sha256":binary_id(dir)?}))?,
+        0o600,
+    )
+}
+
+fn compatible(dir: &Path, verify: bool) -> Result<()> {
+    let record: Value = serde_json::from_slice(
+        &read_limited(&dir.join("compatibility.json"), 1024).context(INCOMPATIBLE)?,
+    )
+    .context(INCOMPATIBLE)?;
+    ensure!(
+        record["format"] == data_format()
+            && dir.join("arivo").is_file()
+            && (!verify || record["sha256"] == binary_id(dir)?),
+        INCOMPATIBLE
+    );
+    Ok(())
+}
+
+fn rollback_binary(dir: &Path, dest: &Path) -> Result<()> {
+    compatible(dir, true)?;
+    copy_binary(&dir.join("arivo"), dest)
+}
+
 fn backup(dir: &Path) -> Result<()> {
+    snapshot(dir, Path::new(BIN), Path::new(HOME))?;
+    mark_compatible(dir)
+}
+fn snapshot(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
     fs::create_dir(dir)?;
-    copy_binary(Path::new(BIN), &dir.join("arivo"))?;
+    copy_binary(binary, &dir.join("arivo"))?;
     // The service has stopped. Copy the closed database and any residual WAL
     // together, without loading user-controlled SQLite extensions as root.
     for name in ["arivo.sqlite", "arivo.sqlite-wal", "agent.json"] {
-        let src = Path::new(HOME).join(name);
-        if src.exists() {
+        let src = home.join(name);
+        if src.try_exists()? {
             ensure!(
                 fs::symlink_metadata(&src)?.is_file(),
                 "Недопустимый файл в каталоге данных"
@@ -453,23 +567,24 @@ fn backup(dir: &Path) -> Result<()> {
             dest.sync_all()?;
         }
     }
+    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
-fn restore(dir: &Path) -> Result<()> {
+fn restore(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
     ensure!(dir.join("arivo").is_file(), "Предыдущий релиз отсутствует");
-    copy_binary(&dir.join("arivo"), Path::new(BIN))?;
-    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(HOME)?);
-    let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(HOME)?);
+    copy_binary(&dir.join("arivo"), binary)?;
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(home)?);
+    let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(home)?);
     for name in [
         "arivo.sqlite",
         "arivo.sqlite-wal",
         "arivo.sqlite-shm",
         "agent.json",
     ] {
-        let dest = Path::new(HOME).join(name);
+        let dest = home.join(name);
         let source = dir.join(name);
         if source.is_file() {
-            let mut tmp = tempfile::NamedTempFile::new_in(HOME)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(home)?;
             std::io::copy(&mut fs::File::open(source)?, tmp.as_file_mut())?;
             tmp.as_file().sync_all()?;
             std::os::unix::fs::fchown(tmp.as_file(), Some(uid), Some(gid))?;
@@ -478,6 +593,7 @@ fn restore(dir: &Path) -> Result<()> {
             fs::remove_file(dest)?;
         }
     }
+    fs::File::open(home)?.sync_all()?;
     Ok(())
 }
 async fn control(op: &str, svc: &str) -> Result<()> {
@@ -542,14 +658,20 @@ async fn recover(
     stop: impl Future<Output = Result<()>>,
     restore: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let emergency = root.join("recovery");
+    // The historical 'recovery' namespace belongs to restic and its trial
+    // restores. Some older releases also left a panel DB there. Never move it.
+    let emergency = root.join("update-recovery");
     let saved = tmp.path().join("before");
     // Keep the only pre-switch snapshot even if rotation or service control fails.
     let promote = || -> std::io::Result<()> {
         if emergency.try_exists()? {
-            fs::rename(&emergency, tmp.path().join("prior-recovery"))?;
+            fs::rename(
+                &emergency,
+                root.join(format!("update-recovery-{}", Uuid::new_v4())),
+            )?;
         }
-        fs::rename(&saved, &emergency)
+        fs::rename(&saved, &emergency)?;
+        fs::File::open(root)?.sync_all()
     };
     if let Err(e) = promote() {
         let _dir = tmp.keep();
@@ -598,7 +720,19 @@ pub async fn perform(
         return status(root);
     }
     let id = request_id.unwrap_or_else(Uuid::new_v4);
-    let result = run(root, op, expected, id, track).await;
+    let result = async {
+        // A scheduled switch may outlive the original broker request.
+        if request_id.is_some() {
+            crate::local_policy::authorize(&crate::broker::Task::Update {
+                action: op,
+                track,
+                expected: expected.map(str::to_owned),
+                request_id,
+            })?;
+        }
+        run(root, op, expected, id, track).await
+    }
+    .await;
     if matches!(op, Op::Apply | Op::Rollback)
         && let Err(e) = &result
     {
@@ -621,6 +755,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     let previous = root.join("previous");
     let new = if op == Op::Rollback {
         ensure!(previous.join("arivo").is_file(), "Нет сохранённой версии");
+        compatible(&previous, true)?;
         None
     } else {
         let mut src = Channel::load()?;
@@ -674,14 +809,23 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         if let Some(bin) = new {
             copy_binary(&bin, Path::new(BIN))?
         } else {
-            restore(&previous)?
+            // Manual rollback must never restore old credentials, agents,
+            // queue entries, or previously cancelled maintenance windows.
+            rollback_binary(&previous, Path::new(BIN))?
         }
         control("start", svc).await?;
         healthy(svc).await
     }
     .await;
     if let Err(e) = switch {
-        recover(root, tmp, stop(svc, docker), restore).await?;
+        recover(root, tmp, stop(svc, docker), |emergency| {
+            if op == Op::Rollback {
+                rollback_binary(emergency, Path::new(BIN))
+            } else {
+                restore(emergency, Path::new(BIN), Path::new(HOME))
+            }
+        })
+        .await?;
         control("start", svc).await?;
         healthy(svc).await?;
         report(
@@ -701,7 +845,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
             root,
             id,
             "rolled_back",
-            "Восстановлена предыдущая версия и база данных",
+            "Возвращена предыдущая версия. Права, задания и настройки сохранены",
         )?;
     } else {
         report(root, id, "done", "Проверка службы пройдена")?;
@@ -729,6 +873,7 @@ pub async fn broker(
         "update",
     ]);
     if op == Op::Rollback {
+        compatible(&root.join("previous"), true)?;
         run.arg("rollback");
     }
     run.arg("--request-id").arg(id.to_string());

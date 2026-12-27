@@ -422,13 +422,16 @@ async fn retry_after_cancelled_git_delivery_must_not_disappear() -> Result<()> {
         },
     };
     db.save("hook:api", &h).await?;
-    let d = deployment()?;
+    let mut d = deployment()?;
+    d.config.repo = "ssh://git@code.example.org:2222/studio/mobile/api.git".into();
     db.save("instance:api:prod", &d).await?;
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("x-gitlab-event", "Push Hook".parse()?);
     headers.insert("x-gitlab-token", h.key.parse()?);
     let body = serde_json::to_vec(
-        &json!({"project":{"git_http_url":d.config.repo},"ref":"refs/heads/dev","after":"b".repeat(40)}),
+        &json!({"project":{"git_http_url":"https://code.example.org/git/studio/mobile/api.git",
+            "git_ssh_url":d.config.repo, "path_with_namespace":"studio/mobile/api"},
+            "ref":"refs/heads/dev","after":"b".repeat(40)}),
     )?;
     let receive = async {
         loop {
@@ -490,8 +493,95 @@ async fn retry_after_cancelled_git_delivery_must_not_disappear() -> Result<()> {
         assert_eq!(done["duplicate"], true);
         assert_eq!(done["queued"], false);
         assert_eq!(n.tasks.list().len(), 1);
+        let other = serde_json::to_vec(&json!({"project":{
+            "git_http_url":"https://code.example.org/git/studio/web/api.git",
+            "git_ssh_url":"ssh://git@code.example.org:2222/studio/web/api.git",
+            "path_with_namespace":"studio/web/api"},"ref":"refs/heads/dev","after":"c".repeat(40)}))?;
+        let ignored = n.webhook(&h.id, &headers, &other).await?;
+        assert_eq!(ignored["failed"], true);
+        assert_eq!(n.tasks.list().len(), 1);
         Ok::<(), anyhow::Error>(())
     };
     tokio::time::timeout(std::time::Duration::from_secs(5), finish).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn returning_to_an_old_git_revision_is_not_a_repeat_of_the_original_delivery() -> Result<()> {
+    for identified in [true, false] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = Store::open(&root.join("db"))?;
+        let socket = root.join("events.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let node = Node::new(db.clone(), root.to_owned(), Some(socket));
+        let hook = Hook {
+            project: "api".into(),
+            id: random_token(18),
+            key: random_token(32),
+            rule: Rule {
+                mode: "existing".into(),
+                watch: vec!["prod".into()],
+                ..Default::default()
+            },
+        };
+        let mut current = deployment()?;
+        db.save("hook:api", &hook).await?;
+        db.save("instance:api:prod", &current).await?;
+        let mut applications = 0;
+        for (index, sha, duplicate) in [
+            (1, "b", false),
+            (2, "c", false),
+            (3, "b", false),
+            (3, "b", true),
+        ] {
+            let revision = sha.repeat(40);
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-gitlab-event", "Push Hook".parse()?);
+            headers.insert("x-gitlab-token", hook.key.parse()?);
+            if identified {
+                headers.insert("x-gitlab-event-uuid", format!("event-{index}").parse()?);
+            }
+            let body = serde_json::to_vec(&json!({"project":{"git_http_url":current.config.repo},
+              "ref":"refs/heads/dev","after":revision}))?;
+            let payload = forward_push(&hook.id, &headers, &body);
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                let request = node.forwarded_push(&payload);
+                tokio::pin!(request);
+                loop {
+                    tokio::select! {
+                        answer = &mut request => break answer,
+                        message = packet(&listener) => {
+                            let (client, task) = message?;
+                            let result = match task {
+                                Task::DeploymentIndex => json!({}),
+                                Task::SystemUnits => json!([]),
+                                Task::Inventory => json!([{"name":"api","container":"a".repeat(64),"state":"running","image":"fixture"}]),
+                                Task::Deploy {check, automatic_from, guard_launch, ..} => {
+                                    assert!(!duplicate && guard_launch);
+                                    assert_eq!(automatic_from.as_deref(), Some("api:prod"));
+                                    assert_eq!(check, Some(crate::versions::git_check(&current, &revision)));
+                                    applications += 1;
+                                    current.runtime.revision = revision.clone();
+                                    current.runtime.release = uuid::Uuid::new_v4().simple().to_string();
+                                    json!(current)
+                                }
+                                _ => bail!("Unexpected action while replaying a delivery"),
+                            };
+                            respond(client, result).await?;
+                        }
+                    }
+                }
+            }).await??;
+            assert_eq!(reply["duplicate"] == true, duplicate);
+            assert_eq!(reply["updated"], if duplicate { 0 } else { 1 });
+            assert_eq!(
+                node.deployment("api:prod").await?.runtime.revision,
+                revision
+            );
+        }
+        assert_eq!(applications, 3);
+        assert!(node.db.list::<Value>("pending-push:").await?.is_empty());
+    }
     Ok(())
 }

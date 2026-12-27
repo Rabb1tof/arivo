@@ -13,6 +13,14 @@ use std::path::Path;
 use tokio::process::Command;
 
 fn docker() -> Command {
+    #[cfg(test)]
+    if let Ok(cmd) = crate::runtime::lifecycle_tests::SANDBOX.try_with(|dir| {
+        let mut cmd = program("/bin/sh");
+        cmd.arg(dir.join("docker.sh")).env("FIXTURE", dir);
+        cmd
+    }) {
+        return cmd;
+    }
     program("/usr/bin/docker")
 }
 async fn command(cmd: &mut Command, secs: u64) -> Result<String> {
@@ -22,14 +30,55 @@ async fn command(cmd: &mut Command, secs: u64) -> Result<String> {
             .to_owned(),
     )
 }
+fn checked_dockerfile(
+    root: &Path,
+    dir: &Path,
+    file: &str,
+    expected: &str,
+) -> Result<tempfile::TempDir> {
+    let input = crate::runtime::deploy_review::build_input(dir, file)?;
+    ensure!(
+        expected == input.stamp,
+        "Dockerfile изменился после проверки. Откройте настройки запуска"
+    );
+    // The checkout is writable by the workload account. Hand the builder
+    // the exact checked Dockerfile, outside the mutable context. Preserve a
+    // file-specific Docker ignore file, when present.
+    let safe = tempfile::Builder::new()
+        .prefix("checked-build-")
+        .tempdir_in(root)?;
+    write_atomic(&safe.path().join("Dockerfile"), input.recipe, 0o600)?;
+    write_atomic(
+        &safe.path().join("Dockerfile.dockerignore"),
+        input.ignore.unwrap_or_default(),
+        0o600,
+    )?;
+    Ok(safe)
+}
+
 async fn build(
     dir: &Path,
     file: &str,
     name: &str,
     root: &Path,
     cfg: &crate::deploy::Config,
+    expected: Option<&String>,
 ) -> Result<()> {
-    let dockerfile = inside(dir, file)?;
+    let checked = if cfg.template.is_empty() {
+        Some(checked_dockerfile(
+            root,
+            dir,
+            file,
+            expected.context("Не проверен Dockerfile")?,
+        )?)
+    } else {
+        None
+    };
+    let dockerfile = if let Some(snapshot) = &checked {
+        snapshot.path().join("Dockerfile")
+    } else {
+        inside(dir, file)?
+    };
     ensure!(dockerfile.is_file() && dir.is_dir(), "Не найден Dockerfile");
     let mut cmd = docker();
     cmd.args([
@@ -184,6 +233,7 @@ pub async fn prepare(
                     &target,
                     root,
                     cfg,
+                    item.runtime.build_inputs.get("Dockerfile"),
                 )
                 .await?;
                 target
@@ -256,7 +306,15 @@ pub async fn prepare(
                     working_dir(item)?
                 };
                 let dir = inside(&base, &context)?;
-                build(&dir, &file, &image, root, &item.config).await?;
+                let expected = item
+                    .runtime
+                    .build_inputs
+                    .iter()
+                    .find(|(service, _)| {
+                        image == format!("{name}-{}:{tag}", service.to_lowercase())
+                    })
+                    .map(|(_, hash)| hash);
+                build(&dir, &file, &image, root, &item.config, expected).await?;
                 built.insert(image);
             }
             // Pin a private local tag per service/release so a mutable tag cannot
@@ -603,16 +661,49 @@ pub async fn probe(item: &Deployment) -> Result<()> {
     }
     Ok(())
 }
+// An empty *successful* inventory is proof of absence. An inspect error
+// could be a timeout, a permissions problem or a daemon restart.
+async fn container_id(name: &str) -> Result<Option<String>> {
+    let line = command(
+        docker().args([
+            "ps",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &format!("name=^/{name}$"),
+            "--format",
+            "{{.ID}}|{{.Names}}",
+        ]),
+        10,
+    )
+    .await
+    .context("Не удалось проверить контейнер. Остановка не подтверждена")?;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let (id, actual) = line.split_once('|').context("Некорректный ответ Docker")?;
+    ensure!(
+        actual == name && id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Docker не подтвердил идентификатор контейнера"
+    );
+    Ok(Some(id.into()))
+}
+
 pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
     let name = item.config.runtime();
     if item.config.method == Method::Docker {
-        if command(docker().args(["inspect", "--format", "{{.Id}}", &name]), 5)
-            .await
-            .is_ok()
-        {
-            owner(&name, &name).await?;
-            command(docker().args(["stop", "--time", "12", &name]), 24).await?;
-            command(docker().args(["rm", &name]), 12).await?;
+        if let Some(id) = container_id(&name).await? {
+            // Pin both operations to the inspected object, even if a different
+            // container acquires the name between these commands.
+            owner(&name, &id)
+                .await
+                .context("Не удалось подтвердить владельца контейнера. Остановка отменена")?;
+            command(docker().args(["stop", "--time", "12", &id]), 24).await?;
+            command(docker().args(["rm", &id]), 12).await?;
+            ensure!(
+                container_id(&name).await?.is_none(),
+                "После остановки обнаружен другой контейнер с тем же именем"
+            );
         }
     } else {
         // Intentionally keep volumes. Only this instance owns the project name.
@@ -625,6 +716,12 @@ pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
             90,
         )
         .await?;
+        ensure!(
+            command(compose_cmd(root, item).args(["ps", "--all", "--quiet"]), 10)
+                .await?
+                .is_empty(),
+            "Не все контейнеры проекта остановлены"
+        );
     }
     Ok(())
 }
@@ -632,6 +729,30 @@ pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn docker_build_uses_an_immutable_copy_of_the_checked_recipe() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let context = root.join("context");
+        fs::create_dir(&context)?;
+        let dockerfile = context.join("Custom");
+        fs::write(&dockerfile, "FROM scratch\n")?;
+        fs::write(context.join("Custom.dockerignore"), "secrets\n")?;
+        let receipt = crate::runtime::deploy_review::build_input(&context, "Custom")?.stamp;
+        let snapshot = checked_dockerfile(root, &context, "Custom", &receipt)?;
+        fs::write(&dockerfile, "FROM different\n")?;
+        assert!(checked_dockerfile(root, &context, "Custom", &receipt).is_err());
+        assert_eq!(
+            fs::read_to_string(snapshot.path().join("Dockerfile"))?,
+            "FROM scratch\n"
+        );
+        assert_eq!(
+            fs::read_to_string(snapshot.path().join("Dockerfile.dockerignore"))?,
+            "secrets\n"
+        );
+        Ok(())
+    }
+
     #[test]
     fn rollback_tags_require_a_valid_image_receipt_and_never_include_the_original_image()
     -> Result<()> {

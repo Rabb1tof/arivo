@@ -22,6 +22,7 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
+    Permissions,
     // Internal hub/agent stream. No transfer payload ever enters Node's
     // idempotency table or a JSON response to an API client.
     Migration {
@@ -151,6 +152,14 @@ pub enum Task {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<uuid::Uuid>,
     },
+    AutoCleanup {
+        rules: crate::cleanup::Policy,
+        confirm: String,
+    },
+    AutoRestart {
+        target: String,
+    },
+    HostSpace,
     Cleanup {
         rules: crate::cleanup::Policy,
         confirm: Option<String>,
@@ -172,6 +181,12 @@ pub enum Task {
         check: Option<String>,
         #[serde(default)]
         create: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        automatic_from: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guard_launch: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_builds: Option<String>,
     },
     PortStatus {
         id: String,
@@ -202,6 +217,12 @@ pub enum Task {
         action: crate::deploy::Change,
     },
     RemoveInstance {
+        id: String,
+        expected: String,
+        delete_data: bool,
+    },
+    PendingRemovals,
+    FinishRemoval {
         id: String,
         expected: String,
         delete_data: bool,
@@ -319,6 +340,13 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     );
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
+    if let Err(e) = crate::local_policy::authorize(&task) {
+        return write_packet(
+            socket,
+            &serde_json::to_vec(&json!({"error":e.to_string()}))?,
+        )
+        .await;
+    }
     if let Task::Migration { operation, data } = task {
         let result = crate::backups::migration::serve(root, socket, &operation, data).await;
         return match result {
@@ -530,6 +558,7 @@ async fn inventory(root: &Path) -> Result<Value> {
 }
 async fn execute(task: Task, root: &Path) -> Result<Value> {
     match task {
+        Task::Permissions => Ok(crate::local_policy::public()),
         Task::RouteFirewall {
             target,
             confirmation,
@@ -579,7 +608,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         }
         Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
         Task::Software => Ok(json!(crate::software::scan(true).await?)),
-        Task::DeploymentIndex => Ok(json!(crate::runtime::deployment_index(root)?)),
+        Task::DeploymentIndex => {
+            crate::runtime::native_activation::recover(root).await?;
+            Ok(json!(crate::runtime::deployment_index(root)?))
+        }
         Task::DeployTools {
             method,
             git,
@@ -606,6 +638,24 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             confirm,
             only,
         } => crate::cleanup::selected(root, rules, confirm, Some(only)).await,
+        Task::AutoCleanup { rules, confirm } => {
+            ensure!(rules.automatic(), "Автоматическая очистка отключена");
+            crate::cleanup::execute(root, rules, Some(confirm)).await
+        }
+        Task::AutoRestart { target } => crate::services::automatic_restart(root, &target).await,
+        Task::HostSpace => {
+            let docker = output(
+                program("/usr/bin/docker").args(["info", "--format", "{{.DockerRootDir}}"]),
+                2,
+                4096,
+            )
+            .await
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+            let mut reply = crate::metrics::host_space(docker.as_deref().map(str::trim))?;
+            reply["privileges"] = crate::local_policy::public();
+            Ok(reply)
+        }
         Task::Cleanup { rules, confirm } => crate::cleanup::execute(root, rules, confirm).await,
         Task::Update {
             action,
@@ -658,6 +708,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             preview,
             check,
             create,
+            automatic_from,
+            guard_launch,
+            reviewed_builds,
             ..
         } => {
             crate::runtime::deploy(
@@ -666,6 +719,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                 preview.as_deref(),
                 check.as_deref(),
                 create.as_deref(),
+                crate::runtime::Launch {
+                    automatic_from: automatic_from.as_deref(),
+                    guard_launch,
+                    reviewed_builds: reviewed_builds.as_deref(),
+                },
             )
             .await
         }
@@ -696,6 +754,12 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             expected,
             delete_data,
         } => crate::runtime::remove_instance(root, &id, &expected, delete_data).await,
+        Task::PendingRemovals => crate::uninstall::recovery::list(root),
+        Task::FinishRemoval {
+            id,
+            expected,
+            delete_data,
+        } => crate::uninstall::recovery::finish(root, &id, &expected, delete_data).await,
         Task::SourceFiles { directory, method } => crate::sources::list(&directory, method),
         Task::SourceAccess { action, data } => {
             crate::connections::manage(root, &action, &data).await

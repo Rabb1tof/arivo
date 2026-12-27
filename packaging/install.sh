@@ -22,6 +22,8 @@ ssh_host=${11:-}
 ssh_port=${12:-22}
 proxy=${13:-caddy}
 http_ip=${14:-}
+permissions=${15:-}
+reinstall_ready=${16:-}
 case "$proxy" in caddy|traefik|none) ;; *) exit 2;; esac
 arivo_new_acme=''
 arivo_new_https=''
@@ -35,6 +37,12 @@ if [ -e /etc/arivo/role ] && [ "$(cat /etc/arivo/role)" != "$role" ]; then
 fi
 old_mode=native
 if [ -f /etc/arivo/panel-mode ]; then old_mode=$(cat /etc/arivo/panel-mode); fi
+if [ -e /etc/arivo/role ] && ! cmp -s "$source_bin" /usr/local/bin/arivo; then
+    [ "$old_mode" = "$mode" ] && [ -n "$reinstall_ready" ] || {
+        echo 'Сначала обновите Arivo в текущем режиме подписанным установщиком. Затем смените режим отдельно.' >&2
+        exit 1
+    }
+fi
 if [ "$mode" = docker ]; then
     [ -n "$launcher" ] && [ -n "$dependencies" ] || exit 1
     /bin/sh -ec "$dependencies" docker-install
@@ -84,7 +92,6 @@ finish_install() {
         if [ -n "$backup" ]; then
             systemctl stop arivo.service >/dev/null 2>&1
             cp -p "$backup/unit" "$panel_unit"
-            if [ -e "$backup/binary" ]; then install -m 0755 "$backup/binary" "$dest.restore" && mv -f "$dest.restore" "$dest"; fi
             if [ -e "$backup/runner" ]; then cp -p "$backup/runner" "$docker_runner"; fi
             printf '%s\n' "$old_mode" >/etc/arivo/panel-mode
             systemctl daemon-reload && systemctl start arivo.service
@@ -92,7 +99,7 @@ finish_install() {
         if [ -n "$created" ]; then /bin/sh -ec "$launcher" panel-container clean; fi
     fi
     if [ -n "$backup" ]; then
-        rm -f -- "$backup/unit" "$backup/binary" "$backup/runner"
+        rm -f -- "$backup/unit" "$backup/runner"
         rmdir "$backup"
     fi
     if [ "$next" != "$dest" ]; then rm -f -- "$next"; fi
@@ -110,7 +117,6 @@ if [ "$role" = panel ] && [ -f /etc/arivo/panel.env ] && [ -f "$panel_unit" ]; t
     if [ "$old_mode" != "$mode" ]; then
         saved=$(mktemp -d /etc/arivo/mode.XXXXXXXX)
         cp -p "$panel_unit" "$saved/unit"
-        if [ "$next" != "$dest" ]; then cp -p "$dest" "$saved/binary"; fi
         if [ -e "$docker_runner" ]; then cp -p "$docker_runner" "$saved/runner"; fi
         backup=$saved
         systemctl stop arivo.service
@@ -126,6 +132,15 @@ if [ "$role" = panel ] && [ -f /etc/arivo/panel.env ] && [ -f "$panel_unit" ]; t
             previous_unit=$(sha256sum "$panel_unit")
         fi
     fi
+fi
+if [ ! -e /etc/arivo/permissions.json ]; then
+    [ -n "$permissions" ] || permissions='{"schema":1,"enabled":[],"review":true}'
+    settings_tmp=$(mktemp /etc/arivo/permissions.XXXXXXXX)
+    printf '%s\n' "$permissions" >"$settings_tmp"
+    chmod 0600 "$settings_tmp"
+    # Never overwrite a simultaneous decision by the administrator.
+    ln "$settings_tmp" /etc/arivo/permissions.json || [ -f /etc/arivo/permissions.json ]
+    rm -f "$settings_tmp"
 fi
 printf '%s\n' "$role" >/etc/arivo/role
 if [ "$next" != "$dest" ]; then
@@ -326,7 +341,15 @@ if [ -n "$previous_unit" ] && [ "$previous_unit" = "$(sha256sum "$system_units/$
 else
     systemctl restart "$service.service"
 fi
-if [ "$role" = agent ]; then echo "Агент запущен."; exit 0; fi
+if [ "$role" = agent ]; then
+    if [ -n "$reinstall_ready" ]; then
+        sleep 2
+        systemctl is-active --quiet "$service.service"
+        : >"$reinstall_ready"
+    fi
+    echo "Агент запущен."
+    exit 0
+fi
 port=$(sed -n 's/^ARIVO_LISTEN=.*://p' "$config")
 panel_ready() {
     n=0
@@ -350,6 +373,7 @@ if [ -n "$ip_change" ];then
     fi
 fi
 panel_ready || { echo 'Ошибка при запуске. Проверьте journalctl -u arivo.' >&2; exit 1; }
+[ -z "$reinstall_ready" ] || : >"$reinstall_ready"
 url=$(sed -n 's/^ARIVO_ORIGIN=//p' "$config")
 if [ "$mode" = native ] && [ "$old_mode" = docker ]; then
     /bin/sh -ec "$launcher" panel-container clean

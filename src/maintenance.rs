@@ -25,11 +25,15 @@ mod availability;
 mod batches;
 #[path = "jobs.rs"]
 mod jobs;
+#[path = "offers.rs"]
+mod offers;
 
 #[derive(Clone)]
 pub(super) struct Maintenance {
     boot: Uuid,
     schedule: Arc<Mutex<()>>,
+    backup_queues: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
+    probes: Arc<Mutex<BTreeMap<String, Arc<Semaphore>>>>,
     waves: Arc<Mutex<()>>,
     profiles: Arc<Mutex<()>>,
     triggers: Arc<Mutex<()>>,
@@ -41,6 +45,8 @@ impl Default for Maintenance {
         Self {
             boot: Uuid::new_v4(),
             schedule: Default::default(),
+            backup_queues: Default::default(),
+            probes: Default::default(),
             waves: Default::default(),
             profiles: Default::default(),
             triggers: Default::default(),
@@ -177,6 +183,16 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
         }
         return;
     };
+    if data["kind"] == "settings"
+        && let Some(row) = inv
+            .rows
+            .iter_mut()
+            .find(|c| c.kind == "app" && c.project == app)
+    {
+        row.status = "review".into();
+        row.detail = "Изменились условия запуска. Откройте инстанс и проверьте настройки перед развёртыванием.".into();
+        return;
+    }
     if data["kind"] == "git"
         && let Some(row) = inv
             .rows
@@ -360,15 +376,6 @@ struct Reminder {
     version: String,
     until: i64,
 }
-fn candidate_version(row: &Component) -> &str {
-    if row.major.is_empty() && !row.next_tag.is_empty() {
-        &row.next_tag
-    } else if row.major.is_empty() {
-        &row.available
-    } else {
-        &row.major
-    }
-}
 
 fn apply_links(inv: &mut Inventory) {
     let candidates = inv
@@ -386,6 +393,8 @@ fn apply_links(inv: &mut Inventory) {
             row.status.clone_from(&other.status);
             row.available.clone_from(&other.available);
             row.major.clone_from(&other.major);
+            row.next_tag.clone_from(&other.next_tag);
+            row.checked = other.checked;
             row.detail = format!("Источник задан вручную · {}", other.name);
             row.important = other.important;
         } else {
@@ -399,10 +408,6 @@ async fn reminders(db: &Store, id: &str) -> Result<BTreeMap<String, Reminder>> {
         .load(&format!("reminders:{id}"))
         .await?
         .unwrap_or_default())
-}
-fn muted(row: &Component, map: &BTreeMap<String, Reminder>) -> bool {
-    map.get(&row.key())
-        .is_some_and(|r| r.version == candidate_version(row) && r.until > now())
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Seen {
@@ -423,22 +428,39 @@ async fn notifications(
     let mut fresh = Vec::new();
     let mut important = false;
     for row in &inv.rows {
-        let id = row.key();
-        let ver = candidate_version(row);
-        if matches!(row.status.as_str(), "error" | "unknown" | "observed") {
-            if let Some(previous) = old.versions.get(&id) {
-                next.insert(id, previous.clone());
+        let key = row.key();
+        if matches!(row.status.as_str(), "error" | "unknown" | "observed")
+            || !offers::fresh(row.checked.unwrap_or(inv.checked))
+        {
+            for id in [
+                key.clone(),
+                format!("direct|{key}"),
+                format!("tag|{key}"),
+                format!("major|{key}"),
+            ] {
+                if let Some(previous) = old.versions.get(&id) {
+                    next.insert(id, previous.clone());
+                }
             }
             continue;
         }
-        if ver.is_empty() || muted(row, &muted_items) {
-            continue;
+        for offer in offers::offers(row, &muted_items)
+            .into_iter()
+            .filter(|o| !o.snoozed)
+        {
+            let previous = old
+                .versions
+                .get(&offer.id)
+                .or_else(|| old.versions.get(&key));
+            if previous.map(String::as_str) != Some(offer.version) {
+                fresh.push(format!(
+                    "{} · {} · {} → {}",
+                    row.name, offer.label, row.version, offer.version
+                ));
+                important |= row.important;
+            }
+            next.insert(offer.id, offer.version.to_owned());
         }
-        if old.versions.get(&id).map(String::as_str) != Some(ver) {
-            fresh.push(format!("{} · {} → {}", row.name, row.version, ver));
-            important |= row.important;
-        }
-        next.insert(id, ver.to_owned());
     }
     if next == old.versions {
         return Ok(());
@@ -500,18 +522,15 @@ pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<
     let (mut inv, services, apps) = inventory(s, &node).await?;
     let db = &s.node.db;
     if source != "inventory" {
-        let saved: Option<Inventory> = db.load(&format!("versions:{id}")).await?;
         if source != "packages" {
             check_apps(s, &mut inv, &services, &apps).await?;
-        } else if let Some(previous) = saved {
-            inv.rows
-                .retain(|r| !matches!(r.kind.as_str(), "app" | "template" | "image"));
-            inv.rows.extend(
-                previous
-                    .rows
-                    .into_iter()
-                    .filter(|r| matches!(r.kind.as_str(), "app" | "template" | "image")),
-            );
+            offers::mark_apps(&mut inv, &apps)?;
+        } else {
+            let saved = db
+                .load(&format!("versions:{id}"))
+                .await?
+                .unwrap_or_default();
+            offers::reuse_apps(&mut inv, &apps, saved)?;
         }
         let mut status = s.rollout.call("release", json!({})).await?;
         if source == "all" && id == "local" && status["release"]["configured"] == true {
@@ -530,6 +549,7 @@ pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<
         }
         let latest = field(&status["release"], "available");
         if let Some(panel) = inv.rows.iter_mut().find(|c| c.kind == "panel") {
+            panel.checked = Some(status["release"]["checked"].as_i64().unwrap_or_default());
             compare(panel, latest);
             if crate::update::preview(latest) {
                 panel.detail = format!("Предрелиз · {latest}. Установка требует подтверждения.");
@@ -550,6 +570,7 @@ pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<
             if !label.is_empty() {
                 catalog.candidate(label);
             }
+            catalog.checked = Some(status["checked"].as_i64().unwrap_or_default());
             catalog.managed = true;
             inv.rows.push(catalog);
         }
@@ -593,11 +614,16 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
             .map(|r| {
                 let mut v = json!(r);
                 v["key"] = json!(r.key());
-                v["snoozed"] = json!(muted(r, &prefs));
+                let checked = r.checked.unwrap_or(inv.checked);
+                let items = offers::offers(r, &prefs);
+                v["checked"] = json!(checked);
+                v["stale"] = json!(!offers::fresh(checked));
+                v["snoozed"] = json!(!items.is_empty() && items.iter().all(|o| o.snoozed));
+                v["offers"] = json!(items);
                 v
             })
             .collect::<Vec<_>>();
-        results.push(json!({"node":id,"online":server["online"],"checked":inv.checked,"metadata":inv.metadata,
+        results.push(json!({"node":id,"online":server["online"],"checked":inv.checked,"apps_checked":inv.apps_checked,"metadata":inv.metadata,
             "warnings":inv.warnings,"reboot":inv.reboot,"rows":rows}));
     }
     Ok(json!({"servers":results}))
@@ -685,6 +711,8 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             row.status = "unknown".into();
             row.available.clear();
             row.major.clear();
+            row.next_tag.clear();
+            row.checked = None;
             row.detail.clear();
             let slot = format!("version-source:{id}");
             let mut sources: BTreeMap<String, String> = db.load(&slot).await?.unwrap_or_default();
@@ -699,6 +727,17 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             Ok(json!(true))
         }
         "version-reminder" => {
+            let guard = s
+                .maintenance
+                .scans
+                .lock()
+                .await
+                .entry(id.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                .clone();
+            let _hold = guard
+                .try_acquire()
+                .context("Дождитесь окончания проверки и обновите список")?;
             let key = text(&data, "key")?;
             let snapshot = db
                 .load::<Inventory>(&format!("versions:{id}"))
@@ -709,12 +748,11 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 .iter()
                 .find(|r| r.key() == key)
                 .context("Компонент не найден")?;
-            let version = candidate_version(item);
-            ensure!(
-                !version.is_empty() && data["version"] == version,
-                "Версия изменилась. Обновите список"
-            );
+            let offer = offers::select(item, &data)?;
             let mut prefs = reminders(db, id).await?;
+            if prefs.get(key).is_some_and(|r| r.version == offer.version) {
+                prefs.remove(key);
+            }
             let until = match text(&data, "action")? {
                 "day" => now() + 86400,
                 "skip" => i64::MAX,
@@ -722,12 +760,12 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 _ => bail!("Выберите период"),
             };
             if until == 0 {
-                prefs.remove(key);
+                prefs.remove(&offer.id);
             } else {
                 prefs.insert(
-                    key.into(),
+                    offer.id.clone(),
                     Reminder {
-                        version: version.into(),
+                        version: offer.version.into(),
                         until,
                     },
                 );
@@ -735,7 +773,10 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             db.save(&format!("reminders:{id}"), &prefs).await?;
             let slot = format!("available-versions:{id}");
             let mut last: Seen = db.load(&slot).await?.unwrap_or_default();
-            last.versions.remove(key);
+            if last.versions.get(key).is_some_and(|v| v == offer.version) {
+                last.versions.remove(key);
+            }
+            last.versions.remove(&offer.id);
             db.save(&slot, &last).await?;
             Ok(json!(true))
         }
@@ -795,6 +836,7 @@ mod tests {
         .await?;
         let mut inv = Inventory {
             node: "local".into(),
+            checked: now(),
             ..Inventory::default()
         };
         let mut row = Component::new("package", "curl", "1.0", "APT");

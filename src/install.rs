@@ -4,6 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::time::Duration;
 
+#[path = "installer_tools.rs"]
+pub(crate) mod tools;
+
 pub fn root() -> bool {
     // SAFETY: no arguments or preconditions.
     unsafe { libc::geteuid() == 0 }
@@ -117,6 +120,8 @@ fn challenge_port(ip: IpAddr) -> u16 {
 
 use crate::gateway::Engine;
 pub struct Options {
+    pub permissions: crate::local_policy::Choice,
+    pub with_tools: bool,
     pub port: u16,
     pub local: bool,
     pub public_ip: Option<IpAddr>,
@@ -206,6 +211,8 @@ fn plain_choice(explicit: Option<Ipv4Addr>, interactive: bool) -> Result<Option<
 
 pub async fn install(opts: Options) -> Result<()> {
     let Options {
+        permissions,
+        with_tools,
         port,
         local,
         public_ip,
@@ -367,7 +374,9 @@ pub async fn install(opts: Options) -> Result<()> {
                 .ok()
                 .and_then(|s| ssh_endpoint(&s))
         });
-    let status = tokio::process::Command::new("/bin/sh")
+    let rights = crate::local_policy::installation(permissions, existing)?;
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
         .args([
             "-ec",
             concat!(
@@ -383,7 +392,7 @@ pub async fn install(opts: Options) -> Result<()> {
         .arg(if agent { "agent" } else { "panel" })
         .arg(internal.to_string())
         .arg(lan)
-        .arg(mode)
+        .arg(&mode)
         .arg(include_str!("../packaging/panel-container.sh"))
         .arg(include_str!("../packaging/docker-install.sh"))
         .arg(ip.map(challenge_port).unwrap_or_default().to_string())
@@ -391,9 +400,11 @@ pub async fn install(opts: Options) -> Result<()> {
         .arg(endpoint.map(|v| v.1).unwrap_or(22).to_string())
         .arg(engine.as_str())
         .arg(cleartext.map(|ip| ip.to_string()).unwrap_or_default())
-        .status()
-        .await?;
-    ensure!(status.success(), "Не удалось завершить установку Arivo");
+        .arg(&rights);
+    crate::update::reinstall::execute(&mut command, &mode, agent, &rights, with_tools).await?;
+    crate::util::print_line(
+        "Разрешения сервера · sudo arivo settings --show. Для изменения выполните sudo arivo settings.",
+    )?;
     if retained.is_some() {
         crate::uninstall::finish_reinstall().await?;
     }

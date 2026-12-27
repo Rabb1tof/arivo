@@ -61,6 +61,10 @@ impl Step {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Plan {
+    #[serde(default)]
+    id: Uuid,
+    #[serde(default)]
+    generation: u64,
     version: String,
     #[serde(default)]
     track: Track,
@@ -173,6 +177,8 @@ fn order(nodes: &[Value], ids: &[String], version: &str) -> Result<Plan> {
     ensure!(!steps.is_empty(), "Нет доступных обновлений");
     steps.sort_by_key(|s| s.id != "local");
     Ok(Plan {
+        id: Uuid::new_v4(),
+        generation: 1,
         version: version.into(),
         track: Track::Installed,
         steps,
@@ -187,7 +193,7 @@ impl Rollout {
             wake: Default::default(),
         }
     }
-    async fn status(&self) -> Result<Value> {
+    pub(crate) async fn status(&self) -> Result<Value> {
         if self.node.broker.enabled() {
             self.node
                 .broker
@@ -209,6 +215,14 @@ impl Rollout {
         pinned: bool,
         version: &str,
     ) -> Option<&'static str> {
+        let limits = &node["snapshot"]["privileges"];
+        if limits["enabled"].is_array()
+            && !crate::local_policy::allowed(limits, crate::local_policy::Feature::Updates)
+        {
+            return Some(
+                "Установка на сервере выключена. Выполните sudo arivo settings --enable updates на этом узле.",
+            );
+        }
         if node["local"] == true
             || node["online"] != true
             || node["control"] != true
@@ -241,6 +255,12 @@ impl Rollout {
         let _guard = self.gate.lock().await;
         let db = &self.node.db;
         let mut plan: Option<Plan> = db.load("rollout").await?;
+        if let Some(old) = &mut plan
+            && old.id.is_nil()
+        {
+            old.id = Uuid::new_v4();
+            db.save("rollout", old).await?;
+        }
         let mut track: Track = db.load("release-track").await?.unwrap_or_default();
         if op == "release-track" {
             ensure!(
@@ -286,10 +306,22 @@ impl Rollout {
         crate::update::annotate(&mut status, track);
         status["history"] = json!(crate::update::history(include_str!("../CHANGELOG.md")));
         let mut nodes = self.fleet.nodes(&self.node).await?;
+        let rows = nodes.as_array_mut().context("Нет списка узлов")?;
+        if let Some(local) = rows.iter().find(|r| r["local"] == true) {
+            let limits = &local["snapshot"]["privileges"];
+            if status["rollback"] == true
+                && limits["enabled"].is_array()
+                && !crate::local_policy::allowed(limits, crate::local_policy::Feature::Rollback)
+            {
+                status["rollback"] = json!(false);
+                status["rollback_reason"] = json!(
+                    "Ручной возврат версии выключен на сервере панели. Для изменения выполните sudo arivo settings --enable rollback."
+                );
+            }
+        }
         let available = field(&status, "available");
         let target = semver::Version::parse(available).ok();
         let pinned = pinned_preview(&status, track, available);
-        let rows = nodes.as_array_mut().context("Нет списка узлов")?;
         for row in rows.iter_mut() {
             row["update_available"] = json!(
                 target
@@ -312,6 +344,16 @@ impl Rollout {
                 rows[index]["track_unsupported"] = json!(true);
                 rows[index]["track_reason"] = json!(reason);
                 rows[index]["update_available"] = json!(false);
+            }
+        }
+        if rows
+            .iter()
+            .any(|r| r["local"] == true && r["track_unsupported"] == true)
+        {
+            for row in rows.iter_mut().filter(|r| r["update_available"] == true) {
+                row["track_unsupported"] = json!(true);
+                row["track_reason"] = json!("Сначала разрешите обновление панели.");
+                row["update_available"] = json!(false);
             }
         }
         if op == "start-release" {
@@ -353,11 +395,21 @@ impl Rollout {
                 !preview(&p.version) || data["accept_prerelease"] == true,
                 "Подтвердите повтор установки предрелиза"
             );
-            let step = p
+            let (index, step) = p
                 .steps
                 .iter_mut()
-                .find(|s| matches!(s.state.as_str(), "failed" | "reverted" | "unknown"))
+                .enumerate()
+                .find(|(_, s)| matches!(s.state.as_str(), "failed" | "reverted" | "unknown"))
                 .context("Нечего повторять")?;
+            ensure!(
+                data["plan_id"] == json!(p.id)
+                    && data["generation"].as_u64() == Some(p.generation)
+                    && data["step"].as_u64() == Some(index as u64)
+                    && data["server"] == step.id
+                    && data["version"] == p.version
+                    && data["track"] == json!(p.track),
+                "Очередь или шаг изменились. Проверьте узел и версию заново"
+            );
             let device = nodes
                 .as_array()
                 .unwrap()
@@ -378,6 +430,7 @@ impl Rollout {
             step.request_id = None;
             step.legacy_queued = false;
             step.legacy_pending = false;
+            p.generation = p.generation.checked_add(1).context("Создайте новый план")?;
             db.save("rollout", &plan).await?;
             self.wake.notify_one();
         }

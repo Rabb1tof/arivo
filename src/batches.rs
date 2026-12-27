@@ -46,6 +46,8 @@ impl Step {
 #[derive(Serialize, Deserialize, Clone)]
 struct Plan {
     id: String,
+    #[serde(default)]
+    generation: u64,
     created: i64,
     start: i64,
     end: i64,
@@ -299,6 +301,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
     let id = digest(serde_json::to_vec(&(created, start, end, &steps))?);
     Ok(Plan {
         id,
+        generation: 0,
         created,
         start,
         end,
@@ -378,6 +381,10 @@ async fn advance(s: &Web) -> Result<bool> {
         let before = plan.state.clone();
         let claimed = plan.reserve(s.maintenance.boot, now());
         if claimed.is_some() || before != plan.state {
+            plan.generation = plan
+                .generation
+                .checked_add(1)
+                .context("Устаревший номер очереди")?;
             db.save(KEY, &plan).await?;
         }
         let Some(index) = claimed else {
@@ -390,6 +397,10 @@ async fn advance(s: &Web) -> Result<bool> {
     let mut latest = db.load::<Plan>(KEY).await?.context("Нет задания")?;
     ensure!(latest.id == plan.id, "План изменился");
     latest.finish(index, result);
+    latest.generation = latest
+        .generation
+        .checked_add(1)
+        .context("Устаревший номер очереди")?;
     db.save(KEY, &latest).await?;
     let item = &latest.steps[index];
     db.record(
@@ -473,7 +484,8 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     };
     let _hold = s.maintenance.waves.lock().await;
     let current = db.load::<Plan>(KEY).await?;
-    let plan = if let Some(new) = prepared {
+    let generation = current.as_ref().map_or(0, |p| p.generation);
+    let mut plan = if let Some(new) = prepared {
         ensure!(
             !current.as_ref().is_some_and(Plan::pending),
             "Сначала завершите или отмените текущее обновление"
@@ -483,13 +495,18 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
         let mut current = current
             .filter(|p| p.id == id)
             .context("План больше не действует")?;
+        ensure!(
+            data["generation"].as_u64() == Some(generation),
+            "Очередь изменилась. Проверьте текущий шаг и повторите решение"
+        );
         match action {
             "app-update-stop" => {
-                current.state = match current.state.as_str() {
-                    "running" => "stopping",
-                    "waiting" => "paused",
-                    "paused" => "cancelled",
-                    _ => bail!("Эта очередь уже завершена или останавливается"),
+                current.state = match (text(data, "intent")?, current.state.as_str()) {
+                    ("pause", "running") => "stopping",
+                    ("pause", "waiting") => "paused",
+                    ("pause", "paused" | "stopping") => return Ok(json!(current)),
+                    ("cancel", "paused") => "cancelled",
+                    _ => bail!("Проверьте состояние очереди. Отмена доступна только после паузы"),
                 }
                 .into();
             }
@@ -501,6 +518,9 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
         }
         current
     };
+    plan.generation = generation
+        .checked_add(1)
+        .context("Устаревший номер очереди")?;
     db.save(KEY, &plan).await?;
     if plan.state == "waiting" {
         kick(s);
@@ -514,6 +534,7 @@ mod tests {
     fn queue() -> Plan {
         Plan {
             id: "test".into(),
+            generation: 1,
             created: 1000,
             start: 1200,
             end: 1600,

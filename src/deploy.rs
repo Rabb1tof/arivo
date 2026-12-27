@@ -466,6 +466,26 @@ impl Config {
         }
         Ok(())
     }
+    pub(crate) fn check_domain_change(&self, domains: &[String]) -> Result<()> {
+        ensure!(
+            !matches!(self.template.as_str(), "adminer" | "adguard-home") || domains.is_empty(),
+            "Для этой панели разрешён только локальный доступ"
+        );
+        ensure!(
+            self.template != "headscale" || domains.len() == 1,
+            "Для Headscale нужен один домен HTTPS"
+        );
+        if !self.template.is_empty()
+            && (crate::recipes::meta(self)?.domain || self.template == "wg-easy")
+        {
+            ensure!(
+                domains.first() == self.domains.first(),
+                "Для смены основного домена обновите инстанс через настройки запуска"
+            );
+        }
+        Ok(())
+    }
+
     pub fn env_text(&self) -> String {
         let mut vars = self.env.clone();
         if !self.template.is_empty() {
@@ -494,6 +514,9 @@ pub struct Runtime {
     /// Registry manifests selected explicitly without rewriting shared local tags.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub registry_manifests: BTreeMap<String, String>,
+    /// Private receipts for the Dockerfiles reviewed with a Git release.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub build_inputs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub outline_fingerprint: String,
     pub release: String,
@@ -508,6 +531,10 @@ pub struct Runtime {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tcp_targets: BTreeMap<u16, String>,
     pub running: bool,
+    /// Running was confirmed but publication failed and cleanup was refused.
+    /// Automatic discovery must not expose this service after a reboot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publication_pending: bool,
     pub changed: i64,
     pub revision: String,
 }
@@ -548,6 +575,7 @@ impl Deployment {
         v["variables"] = json!(self.config.env.keys().collect::<Vec<_>>());
         v["id"] = Value::String(self.config.id());
         v["runtime"] = json!(self.runtime);
+        v["runtime"].as_object_mut().unwrap().remove("build_inputs");
         if self.config.direct {
             v["local_port"] = json!(self.config.host_port());
         }
@@ -620,6 +648,12 @@ pub enum Change {
     Restart,
     Rollback,
     Remove,
+}
+
+enum DeployOrigin<'a> {
+    Manual(Option<&'a str>),
+    Guarded,
+    Push(&'a str),
 }
 
 fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
@@ -742,9 +776,14 @@ impl Node {
         preview: Option<String>,
         check: Option<String>,
         create: Option<String>,
-        actor: &'static str,
+        origin: DeployOrigin<'_>,
         request: Option<&str>,
     ) -> Result<Value> {
+        let (actor, automatic_from, guard_launch, reviewed_builds) = match origin {
+            DeployOrigin::Manual(proof) => ("owner", None, false, proof.map(str::to_owned)),
+            DeployOrigin::Guarded => ("owner", None, true, None),
+            DeployOrigin::Push(id) => ("git", Some(id.to_owned()), true, None),
+        };
         config.validate()?;
         let all = self.deployments().await?;
         check_conflicts(&config, &all)?;
@@ -775,6 +814,9 @@ impl Node {
                 preview,
                 check,
                 create,
+                automatic_from,
+                guard_launch,
+                reviewed_builds,
             })
             .await
         {
@@ -823,13 +865,29 @@ impl Node {
                 self.refresh_services().await?;
             }
             let services = self.services.all.read().await;
+            let warning = self.services.warning.read().await;
+            let mut unknown = std::collections::BTreeSet::new();
             for item in &mut list {
+                if item.runtime.targets.iter().any(|id| {
+                    crate::services::unknown(id, services.iter().find(|s| &s.id == id), &warning)
+                }) {
+                    unknown.insert(item.config.id());
+                }
                 item.runtime.running = item.targets_running(&services);
             }
+            drop(warning);
             drop(services);
             let address = std::cell::OnceCell::new();
             return Ok(Value::Array(
-                list.iter().map(|d| d.public_config(&address)).collect(),
+                list.iter()
+                    .map(|d| {
+                        let mut data = d.public_config(&address);
+                        if unknown.contains(&d.config.id()) {
+                            data["runtime"]["unknown"] = json!(true);
+                        }
+                        data
+                    })
+                    .collect(),
             ));
         }
         if op == "git-rule" {
@@ -989,7 +1047,9 @@ impl Node {
                     );
                 }
                 if let Some(domains) = data.get("domains") {
-                    config.domains = serde_json::from_value(domains.clone())?;
+                    let next: Vec<String> = serde_json::from_value(domains.clone())?;
+                    config.check_domain_change(&next)?;
+                    config.domains = next;
                     if config.domains.len() < 2 {
                         config.redirect_aliases = false;
                     }
@@ -1132,6 +1192,11 @@ impl Node {
                     !item.config.repo.is_empty() || check.is_some(),
                     "Сначала проверьте версии образов"
                 );
+                let guarded = data["guard_launch"] == true || check.is_some();
+                ensure!(
+                    !guarded || check.is_some(),
+                    "Сначала проверьте версии проекта и передайте полученное поле check"
+                );
                 let mut config = item.update_config();
                 if config.repo.is_empty() {
                     config.version.clear();
@@ -1141,7 +1206,11 @@ impl Node {
                     None,
                     check,
                     None,
-                    "owner",
+                    if guarded {
+                        DeployOrigin::Guarded
+                    } else {
+                        DeployOrigin::Manual(None)
+                    },
                     data["request_id"].as_str(),
                 )
                 .await
@@ -1195,12 +1264,24 @@ impl Node {
                         })
                         .await;
                 }
+                let checked = if let Some(revision) = data["reviewed_revision"].as_str() {
+                    ensure!(
+                        data["edit"] == true && !config.repo.is_empty(),
+                        "Проверьте Git-ревизию инстанса"
+                    );
+                    Some(crate::versions::git_check(
+                        &self.deployment(&config.id()).await?,
+                        revision,
+                    ))
+                } else {
+                    None
+                };
                 self.deploy_locked(
                     config,
                     data["preview"].as_str().map(str::to_owned),
-                    None,
+                    checked,
                     data["placement_revision"].as_str().map(str::to_owned),
-                    "owner",
+                    DeployOrigin::Manual(data["reviewed_builds"].as_str()),
                     data["request_id"].as_str(),
                 )
                 .await
@@ -1398,6 +1479,7 @@ impl Node {
         hook: &Hook,
         git_branch: &str,
         source: &str,
+        ssh_source: Option<&str>,
         revision: &str,
     ) -> Result<Value> {
         let r = &hook.rule;
@@ -1413,7 +1495,8 @@ impl Node {
             .clone()
             .filter(|d| {
                 !d.config.repo.is_empty()
-                    && digest(d.config.repo.trim_end_matches(".git")) == source
+                    && git_queue::fingerprint(&d.config.repo)
+                        .is_ok_and(|hash| hash == source || ssh_source == Some(&hash))
             })
             .collect::<Vec<_>>();
         ensure!(!sources.is_empty(), "Репозиторий не совпадает с проектом");
@@ -1440,8 +1523,15 @@ impl Node {
                     continue;
                 }
                 let check = crate::versions::git_check(d, revision);
-                self.deploy_locked(d.update_config(), None, Some(check), None, "git", None)
-                    .await?;
+                self.deploy_locked(
+                    d.update_config(),
+                    None,
+                    Some(check),
+                    None,
+                    DeployOrigin::Push(&d.config.id()),
+                    None,
+                )
+                .await?;
                 updated += 1;
             }
         } else if r.mode != "existing"
@@ -1496,15 +1586,27 @@ impl Node {
                         .replace("{instance}", &config.instance),
                 );
             }
-            self.deploy_locked(config, None, None, Some(revision.into()), "git", None)
-                .await?;
+            self.deploy_locked(
+                config,
+                None,
+                None,
+                Some(revision.into()),
+                DeployOrigin::Push(&base.config.id()),
+                None,
+            )
+            .await?;
             updated = 1;
         }
         Ok(json!({"updated":updated}))
     }
 }
 
-const SIGNATURE_HEADERS: [&str; 4] = [
+const SIGNATURE_HEADERS: [&str; 9] = [
+    "x-github-delivery",
+    "x-gitlab-event-uuid",
+    "x-gitlab-webhook-uuid",
+    "x-gitea-delivery",
+    "x-forgejo-delivery",
     "x-github-event",
     "x-hub-signature-256",
     "x-gitlab-event",
@@ -1536,11 +1638,11 @@ impl Node {
 }
 /// A Git push is an authenticated hint. Deploy only the branch and repository
 /// already configured by the owner; never run commands taken from the payload.
-pub fn verify_push(
+fn verify_push(
     hook: &Hook,
     headers: &axum::http::HeaderMap,
     body: &[u8],
-) -> Result<(String, String, String)> {
+) -> Result<(String, String, String, Option<String>)> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     let header = |k: &str| {
@@ -1565,10 +1667,20 @@ pub fn verify_push(
         );
     }
     let payload: Value = serde_json::from_slice(body)?;
-    let repo = if github {
-        text(&payload["repository"], "clone_url")?
+    let (repo, ssh, project) = if github {
+        let r = &payload["repository"];
+        (
+            text(r, "clone_url")?,
+            r["ssh_url"].as_str(),
+            r["full_name"].as_str(),
+        )
     } else {
-        text(&payload["project"], "git_http_url")?
+        let r = &payload["project"];
+        (
+            text(r, "git_http_url")?,
+            r["git_ssh_url"].as_str(),
+            r["path_with_namespace"].as_str(),
+        )
     };
     let name = text(&payload, "ref")?
         .strip_prefix("refs/heads/")
@@ -1581,7 +1693,12 @@ pub fn verify_push(
             && branch(name),
         "Нужна ветка с коммитом"
     );
-    Ok((name.into(), repo.into(), revision.into()))
+    Ok((
+        name.into(),
+        repo.into(),
+        revision.into(),
+        git_queue::ssh_alias(repo, ssh, project),
+    ))
 }
 
 #[path = "git_queue.rs"]

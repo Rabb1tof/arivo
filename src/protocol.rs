@@ -84,7 +84,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
                     "confirm":{"const":true}}});
             fields["config"]["properties"]["template"] = json!({"type":"string","description":"headscale требует один домен HTTPS и порт 8080. adguard-home требует bind, dns, порт 3000 и ADMIN_PASSWORD для первой установки"});
             fields["edit"] = json!({"type":"boolean"});
-            fields["update_id"] = json!({"type":"string","description":"Вместо config для обновления ранее проверенной версии"});
+            fields["update_id"] = json!({"type":"string","description":"Вместо config для обновления ранее проверенной версии. Передайте check из project-version. Для новых настроек нужен config и подтверждение владельца."});
+            fields["check"] = json!({"type":"string","description":"Обязателен с update_id. Используйте точный результат project-version, если условия запуска не изменились."});
             fields["preview"] = json!({"type":"string","description":"Хеш из ответа preview обязателен для Compose"});
             if op.name == "preview" {
                 required.push("config")
@@ -337,6 +338,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("source", "string", true),
         ],
         "version-reminder" => &[
+            ("offer", "string", false),
             ("node", "string", true),
             ("key", "string", true),
             ("action", "string", true),
@@ -377,17 +379,26 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("confirm", "boolean", true),
             ("reviewed", "boolean", false),
         ],
-        "app-update-resume" | "app-update-stop" => &[
+        "app-update-stop" => &[
             ("id", "string", true),
+            ("generation", "integer", true),
+            ("intent", "string", true),
+            ("confirm", "boolean", true),
+        ],
+        "app-update-resume" => &[
+            ("id", "string", true),
+            ("generation", "integer", true),
             ("confirm", "boolean", true),
             ("start", "integer", false),
             ("end", "integer", false),
         ],
         "job-preview" => &[("cron", "string", true), ("zone", "string", true)],
         "job-save" => &[("job", "object", true)],
-        "job-pause" | "job-delete" | "job-run" => {
-            &[("id", "string", true), ("paused", "boolean", false)]
-        }
+        "job-pause" | "job-delete" | "job-run" => &[
+            ("id", "string", true),
+            ("paused", "boolean", false),
+            ("revision", "integer", false),
+        ],
         "access-log" | "access-log-full" => &[
             ("from", "integer", false),
             ("to", "integer", false),
@@ -404,6 +415,12 @@ fn parameters(op: &Op, tool: bool) -> Value {
         ],
         "access-log-save" => &[("settings", "object", true), ("confirm", "boolean", true)],
         "access-log-clear" => &[("confirm", "boolean", true)],
+        "backup-status" => &[
+            ("id", "string", false),
+            ("offset", "integer", false),
+            ("instances_offset", "integer", false),
+            ("limit", "integer", false),
+        ],
         "backup-save" => &[
             ("settings", "object", true),
             ("stored", "boolean", true),
@@ -452,7 +469,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         ],
         "dns-options" => &[("id", "string", false)],
         "dependency-requests" => &[("id", "string", true)],
-        "client-list" => &[("id", "string", true)],
+        "client-list" => &[("id", "string", true), ("offset", "integer", false)],
         "client-plan" | "client-user" | "client-issue" | "client-revoke" => &[
             ("id", "string", true),
             ("action", "string", true),
@@ -546,7 +563,15 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("track", "string", false),
             ("accept_prerelease", "boolean", false),
         ],
-        "retry-release" => &[("accept_prerelease", "boolean", false)],
+        "retry-release" => &[
+            ("plan_id", "string", true),
+            ("generation", "integer", true),
+            ("step", "integer", true),
+            ("server", "string", true),
+            ("version", "string", true),
+            ("track", "string", true),
+            ("accept_prerelease", "boolean", false),
+        ],
         "system-update" => &[
             ("action", "string", true),
             ("version", "string", false),
@@ -742,8 +767,13 @@ fn parameters(op: &Op, tool: bool) -> Value {
             }
         }
         "release-track" | "start-release" | "retry-release" | "system-update" => {
-            if op.name != "retry-release" {
-                fields["track"] = json!({"enum":["installed","stable","prerelease"],"description":"Канал установщика, стабильные версии или предрелизы"});
+            fields["track"] = json!({"enum":["installed","stable","prerelease"],"description":"Канал установщика, стабильные версии или предрелизы"});
+            if op.name == "retry-release" {
+                fields["plan_id"] = json!({"type":"string","format":"uuid","description":"Идентификатор plan.id из panel.release"});
+                fields["generation"] = json!({"type":"integer","minimum":0,"description":"Текущая версия очереди plan.generation"});
+                fields["step"] = json!({"type":"integer","minimum":0,"description":"Индекс прерванного шага с нуля"});
+                fields["server"] =
+                    json!({"type":"string","description":"Идентификатор сервера этого шага"});
             }
             if op.name != "release-track" {
                 fields["accept_prerelease"] = json!({"type":"boolean","description":"Для установки предварительной версии явно передайте true"});
@@ -830,6 +860,15 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "package-install-plan" | "package-install" => {
             fields["component"] = json!({"type":"string","enum":crate::packages::COMPONENTS});
         }
+        "app-update-stop" => {
+            fields["intent"] = json!({"type":"string","enum":["pause","cancel"],"description":"Приостановить или явно завершить очередь после паузы. Используйте generation из app-update-status."});
+        }
+        "backup-status" => {
+            fields["instances_offset"] = json!({"type":"integer","minimum":0,"description":"Список instances с id, count, latest, checked, protected. Перейдите к next_instances_offset, пока значение не равно null."});
+            fields["id"] = json!({"type":"string","description":"Инстанс для списка копий в формате проект:инстанс. В instances перечислены доступные инстансы с архивами, в том числе удалённые."});
+            fields["offset"] = json!({"type":"integer","minimum":0,"description":"Ответ содержит items, offset, total и next_offset. Последняя страница возвращает null в next_offset."});
+            fields["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
+        }
         "backup-save" => {
             fields["settings"] = json!({"type":"object","required":["kind","namespace","keep","password"],
                 "properties":{"kind":{"enum":["local","s3","sftp"]},"namespace":{"type":"string","maxLength":40},"keep":{"type":"integer","minimum":1,"maximum":90},
@@ -839,7 +878,9 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "client-list" | "client-plan" | "client-user" | "client-issue" | "client-revoke" => {
             fields["id"] = json!({"type":"string","description":"Установленный инстанс шаблона Outline или Headscale в формате проект:инстанс"});
-            if op.name != "client-list" {
+            if op.name == "client-list" {
+                fields["offset"] = json!({"type":"integer","minimum":0,"description":"Начало страницы. Используйте next_offset для продолжения, null означает конец списка."});
+            } else {
                 let actions: &[&str] = match op.name {
                     "client-user" => &["add-user"],
                     "client-issue" => &["issue-key", "invite"],
@@ -871,8 +912,14 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "catalog-check" => {
             fields["package"] = json!({"type":"object","required":["payload","signature"],"properties":{"payload":{"type":"string"},"signature":{"type":"string"}}});
         }
+        "job-pause" | "job-delete" | "job-run" => {
+            fields["revision"] = json!({"type":"integer","minimum":0,"description":"Версия задания из jobs для проверки перед действием."});
+        }
         "job-save" => {
             fields["job"] = json!({"type":"object","required":["action","targets","cron","zone","title"],"properties":{
+                "id":{"type":"string","description":"Идентификатор существующего задания. Для создания пропустите."},
+                "revision":{"type":"integer","minimum":0,"description":"При редактировании обязательна текущая версия из jobs. Для старого задания 0. Паузу меняет только job-pause."},
+                "window_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"Допустимое опоздание начала резервного копирования относительно слота. По умолчанию пять минут."},
                 "action":{"enum":["updates","inventory","catalog","disks","cleanup","summary","backup"]},"instance":{"type":"string"},
                 "verify":{"type":"boolean"},"targets":{"type":"array","items":{"type":"string"}},"zone":{"type":"string"},"cron":{"type":"string"},"title":{"type":"string"}}});
         }

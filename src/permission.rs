@@ -124,6 +124,8 @@ impl Op {
                 | "revoke"
                 | "disable-fleet"
                 | "migration-start"
+                | "placement-start"
+                | "bind-domains"
                 | "placement-stop"
                 | "dependency-branch"
         ) || (self.name.starts_with("access") && self.right != "read")
@@ -1663,6 +1665,14 @@ impl Policy {
         ensure!(self.rules.len() <= 128, "Слишком много исключений");
         for (i, r) in self.rules.iter().enumerate() {
             ensure!(
+                r.mode != Mode::Ask
+                    || !matches!(
+                        r.operation.as_str(),
+                        "node.client-list" | "node.client-plan"
+                    ),
+                "Для чтения списка и плана клиентов выберите «Разрешить» или «Запретить». Выдачу и отзыв подтверждает владелец"
+            );
+            ensure!(
                 self.operations.contains(&r.operation)
                     && self.targets.iter().any(|t| t.node == r.node),
                 "Правило за пределами выбранного доступа"
@@ -1732,7 +1742,10 @@ impl Policy {
             } else {
                 self.mode
             });
-        if mode == Mode::Allow && op.needs_human() {
+        if mode == Mode::Ask && matches!(op.name, "client-list" | "client-plan") {
+            // Legacy approval-only reads never conferred direct access.
+            Mode::Deny
+        } else if mode == Mode::Allow && op.needs_human() {
             Mode::Ask
         } else {
             mode
@@ -1812,6 +1825,7 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
     Ok(match op.name {
         "personal-preview" | "personal-save" | "diagnose" => crate::util::text(data, "id")?.into(),
         "timeline" => field(data, "target").into(),
+        "backup-status" => field(data, "id").into(),
         "deploy" if data.get("update_id").is_some() => crate::util::text(data, "update_id")?.into(),
         "deploy" | "preview" => {
             let cfg = &data["config"];
@@ -1852,6 +1866,31 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_read_rules_deny_legacy_ask_and_reject_new_ask() -> Result<()> {
+        let nodes = serde_json::json!([{"id":"local"}]);
+        let mut grant: Policy = serde_json::from_value(serde_json::json!({
+            "targets":[{"node":"local"}],"rights":["read"],"zones":["clients"],"mode":"allow"
+        }))?;
+        grant.prepare(&nodes)?;
+        for name in ["client-list", "client-plan"] {
+            let op = lookup("node", name).unwrap();
+            grant.rules = vec![Rule {
+                node: "local".into(),
+                operation: op.id(),
+                mode: Mode::Ask,
+                ..Default::default()
+            }];
+            assert_eq!(grant.mode_for(op, "local", ""), Mode::Deny);
+            assert!(grant.prepare(&nodes).is_err());
+            for mode in [Mode::Allow, Mode::Deny] {
+                grant.rules[0].mode = mode;
+                grant.prepare(&nodes)?;
+                assert_eq!(grant.mode_for(op, "local", ""), mode);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn registry_is_unique_and_all_operations_opt_in() {
         let mut ids = std::collections::BTreeSet::new();

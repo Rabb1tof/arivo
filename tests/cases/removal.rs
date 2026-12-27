@@ -9,7 +9,7 @@ use serde_json::json;
 use std::os::unix::fs::symlink;
 
 const RELEASE: &str = "0123456789abcdef0123456789abcdef";
-fn deployment(method: Method, instance: &str) -> Result<Deployment> {
+pub(super) fn deployment(method: Method, instance: &str) -> Result<Deployment> {
     Ok(Deployment {
         config: serde_json::from_value(json!({
             "project":"site","instance":instance,"method":method,"source":"app",
@@ -22,7 +22,7 @@ fn deployment(method: Method, instance: &str) -> Result<Deployment> {
     })
 }
 
-fn local_plan(root: &Path, item: &Deployment, purge: bool) -> Result<Removal> {
+pub(super) fn local_plan(root: &Path, item: &Deployment, purge: bool) -> Result<Removal> {
     let id = item.config.id();
     let key = item.config.runtime();
     let dir = runtime::state_dir(root, &id);
@@ -54,6 +54,7 @@ fn local_plan(root: &Path, item: &Deployment, purge: bool) -> Result<Removal> {
         work: BTreeSet::new(),
         volumes: BTreeMap::new(),
         pending: true,
+        removal: None,
     };
     Ok(Removal {
         key,
@@ -416,6 +417,7 @@ fn unchanged_project_name_does_not_authorize_another_instance_or_modified_compos
         work: BTreeSet::new(),
         volumes: BTreeMap::new(),
         pending: false,
+        removal: None,
     };
     assert!(kept.compatible(&sibling.config, false).is_err());
     let mut other_project = own.config.clone();

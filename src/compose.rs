@@ -98,6 +98,28 @@ fn is_web(name: &str) -> bool {
     )
 }
 
+// A completed init container is not a long-running health target. Until
+// releases can preserve migration outcomes independently, refuse these
+// stacks before any build, shutdown or invocation of compose up.
+pub(crate) fn check_dependencies(services: &serde_json::Map<String, Value>) -> Result<()> {
+    for (name, service) in services {
+        if let Some(dependencies) = service["depends_on"].as_object() {
+            for dependency in dependencies.values() {
+                if let Some(condition) = dependency.get("condition") {
+                    ensure!(
+                        matches!(
+                            condition.as_str(),
+                            Some("service_started" | "service_healthy")
+                        ),
+                        "Сервис {name} требует завершения одноразовой задачи или использует неизвестное условие depends_on. Arivo поддерживает service_started и service_healthy. Выполните миграцию отдельно и проверьте Compose заново"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Hints {
     fn record_requirements(&mut self, value: &str) -> Result<()> {
         let mut rest = value;
@@ -144,6 +166,7 @@ impl Hints {
             !services.is_empty() && services.len() <= 32,
             "Нужно от 1 до 32 сервисов Compose"
         );
+        check_dependencies(services)?;
         let mut hints = Self::default();
         let mut tags = BTreeMap::new();
         for (name, service) in services {

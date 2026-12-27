@@ -102,7 +102,11 @@ pub(super) fn server_summary(s: &Snapshot, name: &str) -> String {
         "{}\n\nПроцессор · {cpu}\n{} vCPU\n\nПамять · {ram}\n{memory}\n\nДиск · {disk}\nСвободно  {}\n\nАптайм  {}",
         server_heading(s, title, name),
         s.host.cores,
-        size(s.free),
+        if s.host.capacity > 0 {
+            size(s.free)
+        } else {
+            "нет данных".to_owned()
+        },
         uptime(s.uptime)
     )
 }

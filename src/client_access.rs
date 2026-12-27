@@ -22,6 +22,9 @@ mod outline;
 
 const UNKNOWN: &str = "Сервис не подтвердил результат. Обновите список. Если доступ появился, отзовите его перед повторной выдачей.";
 const STALE: &str = "Состояние сервиса или клиента изменилось. Проверьте действие заново.";
+const CAPACITY: usize = 1024;
+const CLIENT_PAGE: usize = 256;
+const FULL: &str = "Достигнут предел 1 024 записей. Новая выдача приостановлена. Отзыв доступен в списке. Для очистки старых записей используйте штатные средства сервиса.";
 const INVALID: &str = "Проверьте параметры управления клиентами";
 const FORMAT: &str = "Сервис вернул неподдерживаемый ответ. Проверьте совместимость версии.";
 const OFFLINE: &str = "Сервис недоступен. Проверьте, что инстанс работает, и обновите список.";
@@ -45,6 +48,8 @@ pub(crate) struct Request {
     confirm: bool,
     #[serde(default)]
     request_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 impl Request {
@@ -65,6 +70,7 @@ impl Request {
             );
             return Ok(r);
         }
+        ensure!(r.offset.is_none(), INVALID);
         let name = matches!(r.action.as_str(), "issue-key" | "add-user");
         ensure!(
             name != r.name.is_empty() && name == r.target.is_empty(),
@@ -176,15 +182,25 @@ impl Inventory {
     fn validate(&self) -> Result<()> {
         let mut unique = BTreeSet::new();
         ensure!(
-            self.entries.len() <= 1024,
-            "В сервисе более 1024 записей. Используйте штатный интерфейс"
-        );
-        ensure!(
             self.entries.iter().all(|r| unique.insert(&r.target)),
             FORMAT
         );
         Ok(())
     }
+    // Provider replies are already byte-bounded. Capacity is an admission
+    // limit, never a reason to block inspection or revocation.
+    fn page(&self, id: &str, service: &instance::Service, offset: usize) -> Result<Value> {
+        let total = self.entries.len();
+        ensure!(offset <= total, "Список изменился. Обновите клиентов");
+        let end = offset.saturating_add(CLIENT_PAGE).min(total);
+        Ok(
+            json!({"id":id,"provider":service.provider,"endpoint":service.endpoint,"local":service.local,
+            "entries":&self.entries[offset..end],"total":total,"offset":offset,"next_offset":(end < total).then_some(end),
+            "capacity_reached":total>=CAPACITY,
+            "issue_blocked":if total >= CAPACITY { FULL } else { &self.issue_blocked }}),
+        )
+    }
+
     fn selected(&self, request: &Request) -> Result<&Entry> {
         self.entries.iter().find(|e|e.target==request.target && e.action==request.action && !e.action.is_empty())
             .context("Выберите действующую запись. Для уже привязанного устройства используйте отключение узла")
@@ -223,6 +239,9 @@ impl Inventory {
             ),
             _ => bail!("Этот сервис не поддерживает выбранное действие"),
         };
+        if matches!(r.action.as_str(), "issue-key" | "add-user" | "invite") {
+            ensure!(self.entries.len() < CAPACITY, FULL);
+        }
         if r.operation()? == "client-issue" {
             ensure!(self.issue_blocked.is_empty(), "{}", self.issue_blocked);
         }
@@ -267,7 +286,8 @@ impl Inventory {
         ))?);
         Ok(
             json!({"id":r.id,"provider":service.provider,"operation":r.operation()?,"action":r.action,"prepared":prepared,"plan":plan,
-            "title":title,"impact":impact,"recipient":recipient,"endpoint":service.endpoint,"local":service.local}),
+            "title":title,"impact":impact,"recipient":recipient,"endpoint":service.endpoint,"local":service.local,
+            "valid_for":prepared + 900 - current}),
         )
     }
 }
@@ -309,10 +329,7 @@ pub async fn executor(root: &Path, op: &str, release: &str, data: &Value) -> Res
     };
     inventory.validate()?;
     if op == "client-list" {
-        return Ok(
-            json!({"id":request.id,"provider":service.provider,"endpoint":service.endpoint,"local":service.local,
-            "entries":inventory.entries,"issue_blocked":inventory.issue_blocked}),
-        );
+        return inventory.page(&request.id, &service, request.offset.unwrap_or_default());
     }
     let review = inventory.review(&service, &request)?;
     if op == "client-plan" {
@@ -377,7 +394,8 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
                 Some((&request.id, "owner", "done")),
                 message,
             )
-            .await?;
+            .await
+            .context("Сервис подтвердил изменение, но запись в журнал не удалась. Сверьте список клиентов. Отзовите доступ, если ключ не был получен")?;
     }
     Ok(reply)
 }

@@ -72,7 +72,7 @@ if ! docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
     systemctl enable --now docker.service
 fi
 docker info --format 'Docker Engine {{.ServerVersion}}' || fail 'Не удалось подключиться к локальному Docker.'
-if [ ! -e /etc/arivo/container-id ] && docker container inspect arivo-panel >/dev/null 2>&1; then
+if [ "${1:-}" != tools ] && [ ! -e /etc/arivo/container-id ] && docker container inspect arivo-panel >/dev/null 2>&1; then
     fail 'Имя arivo-panel занято. Переименуйте свой контейнер или выберите нативный запуск.'
 fi
 docker compose version

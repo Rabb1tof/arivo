@@ -96,17 +96,12 @@ async fn projects_for(
     fleet: &crate::fleet::Fleet,
     server: &str,
 ) -> Result<Vec<Value>> {
-    if server == "local" {
-        return Ok(node
-            .deployments()
-            .await?
-            .iter()
-            .map(|d| d.exposed())
-            .collect());
-    }
-    Ok(serde_json::from_value(
-        fleet.call(server, "projects", &json!({})).await?,
-    )?)
+    let value = if server == "local" {
+        node.call("projects", json!({})).await?
+    } else {
+        fleet.call(server, "projects", &json!({})).await?
+    };
+    Ok(serde_json::from_value(value)?)
 }
 
 async fn answer_for(
@@ -181,6 +176,10 @@ async fn answer_for(
                 size(s.host.total)
             )
         }
+        "/disk" if s.host.capacity == 0 => format!(
+            "{}\n\nНет данных корневого раздела сервера. Проверьте соединение с исполнителем.",
+            header(&s, "💾 Системный диск")
+        ),
         "/disk" => format!(
             "{}\n\nЗаполнено  {}\nЗанято  {}\nСвободно  {}\nВсего  {}\n\nСвободных inode  {}",
             header(&s, "💾 Системный диск"),
@@ -194,14 +193,16 @@ async fn answer_for(
             let deployments = projects_for(node, fleet, server).await?;
             let active = deployments
                 .iter()
-                .filter(|d| d["runtime"]["running"] == true)
+                .filter(|d| d["runtime"]["running"] == true && d["runtime"]["unknown"] != true)
                 .count();
             let title = format!(
                 "📦 Инстансы · {host}\nРаботают {active} из {}",
                 deployments.len()
             );
             let rows = deployments.iter().map(|d| {
-                let (mark, state) = if d["runtime"]["running"] == true {
+                let (mark, state) = if d["runtime"]["unknown"] == true {
+                    ("❔", "Нет свежих данных")
+                } else if d["runtime"]["running"] == true {
                     ("🟢", "Работает")
                 } else {
                     ("⚪", "Остановлен")

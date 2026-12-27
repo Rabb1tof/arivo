@@ -50,6 +50,18 @@ impl Store {
         if version < 6 {
             c.execute_batch(include_str!("../migrations/006-changes.sql"))?;
         }
+        // Partial indexes do not bloat unrelated settings. Receipt bodies and
+        // keys remain unchanged so a past request cannot be executed twice.
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS receipt_recent
+                ON kv(json_extract(v,'$.created') DESC,k) WHERE k GLOB 'receipt:*';
+           CREATE INDEX IF NOT EXISTS receipt_by_actor
+                ON kv(json_extract(v,'$.actor_id'),json_extract(v,'$.created') DESC,k)
+                WHERE k GLOB 'receipt:*';
+           CREATE INDEX IF NOT EXISTS receipt_pending
+                ON kv(json_extract(v,'$.boot'),json_extract(v,'$.expires'))
+                WHERE k GLOB 'receipt:*' AND json_extract(v,'$.state')='pending';",
+        )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(c)),
             pending: Arc::new(Semaphore::new(32)),
@@ -70,14 +82,21 @@ impl Store {
 
     // The operation has already run. Wait for a normal slot rather than
     // dropping its result if unrelated reads have filled the queue.
+    pub(crate) async fn finish_write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self.pending.clone().acquire_owned().await?;
+        self.with_permit(permit, f).await
+    }
+
     pub(crate) async fn finish_operation(
         &self,
         id: String,
         fingerprint: String,
         record: Value,
     ) -> Result<()> {
-        let permit = self.pending.clone().acquire_owned().await?;
-        self.with_permit(permit, move |c| {
+        self.finish_write(move |c| {
             ensure!(
                 c.execute(
                     "UPDATE operations SET result=? WHERE id=? AND fingerprint=? AND result IS NULL",

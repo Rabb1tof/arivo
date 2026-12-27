@@ -107,6 +107,52 @@ async fn provider_must_be_the_actual_template_primary_image_and_private_listener
 }
 
 #[test]
+fn saturated_catalog_keeps_read_and_revoke_but_refuses_new_entries() -> Result<()> {
+    let mut list = Inventory::default();
+    let provider = instance::Service {
+        provider: "outline".into(),
+        container: "a".repeat(64),
+        endpoint: "vpn.example:18388".into(),
+        local: false,
+        release: "c".repeat(32),
+    };
+    let create = Request::parse(
+        "client-plan",
+        &json!({"id":"office:prod","action":"issue-key","name":"Office"}),
+    )?;
+    for i in 0..1025 {
+        list.entries
+            .push(Entry::new("key", &i.to_string(), "Viewer", "revoke-key"));
+        if i >= 1022 {
+            list.validate()?;
+            assert_eq!(list.review(&provider, &create).is_ok(), i == 1022);
+            let page = list.page("office:prod", &provider, 0)?;
+            assert_eq!(page["capacity_reached"], i >= 1023);
+            assert_eq!(page["next_offset"], CLIENT_PAGE);
+        }
+    }
+    let tail = list.page("office:prod", &provider, 1024)?;
+    assert_eq!(tail["entries"].as_array().unwrap().len(), 1);
+    assert!(tail["next_offset"].is_null());
+    let revoke = Request::parse(
+        "client-plan",
+        &json!({"id":"office:prod","action":"revoke-key","target":tail["entries"][0]["target"]}),
+    )?;
+    assert!(list.review(&provider, &revoke).is_ok());
+    let mut aged = create;
+    aged.prepared = Some(now() - 840);
+    let fresh = Inventory::default().review(&provider, &aged)?;
+    assert!(
+        fresh["valid_for"]
+            .as_i64()
+            .is_some_and(|n| (1..=60).contains(&n))
+    );
+    aged.prepared = Some(now() - 900);
+    assert!(Inventory::default().review(&provider, &aged).is_err());
+    Ok(())
+}
+
+#[test]
 fn plans_bind_service_client_and_revision_without_credentials() -> Result<()> {
     let mut list = Inventory::default();
     let mut service = instance::Service {

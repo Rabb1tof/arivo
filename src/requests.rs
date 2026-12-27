@@ -416,6 +416,36 @@ impl Journal {
                 tick = tick.wrapping_add(1);
                 let options = log.active.read().unwrap().clone();
                 if options.enabled
+                    && broker.enabled()
+                    && tick % 15 == 1
+                    && let Ok(access) = broker.run(Task::Permissions).await
+                    && access["schema"] == 1
+                    && (access["review"] == false || access["previous"].is_string())
+                    && !crate::local_policy::allowed(
+                        &access,
+                        crate::local_policy::Feature::Requests,
+                    )
+                {
+                    // Stop the underlying capture as well as future reads when
+                    // a local administrator withdraws permission. An unavailable
+                    // broker or an upgrade in progress must not erase the policy.
+                    let mut disabled = options.clone();
+                    disabled.enabled = false;
+                    let result = log
+                        .call(
+                            &db,
+                            &broker,
+                            "access-log-save",
+                            json!({"settings":disabled,"confirm":true}),
+                        )
+                        .await;
+                    *log.warning.lock().unwrap()=match result{
+                        Ok(_)=>"Сбор отключён в разрешениях сервера. Для включения требуется sudo arivo settings --enable requests.".to_owned(),
+                        Err(error)=>format!("Проверьте отключение сбора обращений · {error}"),
+                    };
+                    continue;
+                }
+                if options.enabled
                     && options.proxy
                     && tick.is_multiple_of(3)
                     && let Err(e) = log.consume(&broker).await
@@ -546,6 +576,7 @@ impl Journal {
                     || (prev.network && !next.network)
                     || (prev.user_agent && !next.user_agent);
                 *self.active.write().unwrap() = next.clone();
+                self.warning.lock().unwrap().clear();
                 if reset {
                     self.buffer.lock().unwrap().clear();
                     db.run(|c| Ok(c.execute("DELETE FROM requests", [])?))

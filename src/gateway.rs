@@ -21,8 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "gateway_units.rs"]
+pub(crate) mod units;
+
 pub const ROOT: &str = "/var/lib/arivo-executor";
-const CADDY: &str = "arivo-caddy.service";
+pub(crate) const CADDY: &str = "arivo-caddy.service";
 type Table = BTreeMap<String, Route>;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -133,13 +136,9 @@ async fn stop(mode: Engine, handover: Option<&Path>) -> Result<()> {
                 ensure!(routes::exact_caddy_unit(), "Изменился владелец Caddy");
                 crate::caddy_probe::handover_grace(folder, false).await;
             }
-            output(
-                program("/usr/bin/systemctl").args(["disable", "--now", CADDY]),
-                30,
-                8192,
-            )
-            .await
-            .context("Не удалось остановить Caddy")?;
+            units::stop_caddy()
+                .await
+                .context("Не удалось остановить Caddy")?;
         }
         _ => (),
     }

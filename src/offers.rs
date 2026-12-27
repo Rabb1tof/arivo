@@ -1,0 +1,240 @@
+//! Match update offers to the checked deployment and to one exact stream of versions.
+use super::{BTreeMap, Component, Inventory, Reminder, Result, Value, digest, field, now};
+use anyhow::{Context, ensure};
+use serde::Serialize;
+
+pub(super) fn fresh(checked: i64) -> bool {
+    (now() - 172800..=now() + 120).contains(&checked)
+}
+
+fn app_row(row: &Component) -> bool {
+    matches!(row.kind.as_str(), "app" | "image" | "template")
+}
+
+fn deployments(apps: &Value) -> Result<BTreeMap<&str, String>> {
+    apps.as_array()
+        .context("Нет списка приложений")?
+        .iter()
+        .map(|app| {
+            let id = field(app, "id");
+            // Include the immutable release plus inputs that can change without a new release.
+            let key = digest(serde_json::to_vec(&(
+                id,
+                &app["runtime"]["release"],
+                &app["runtime"]["revision"],
+                &app["version"],
+                &app["repo"],
+                &app["branch"],
+                &app["template"],
+                &app["template_hash"],
+                &app["connections"],
+                &app["method"],
+                &app["image"],
+            ))?);
+            Ok((id, key))
+        })
+        .collect()
+}
+
+pub(super) fn mark_apps(inv: &mut Inventory, apps: &Value) -> Result<()> {
+    let identities = deployments(apps)?;
+    inv.apps_checked = now();
+    for row in inv.rows.iter_mut().filter(|r| app_row(r)) {
+        row.checked = Some(inv.apps_checked);
+        if let Some(key) = identities.get(row.project.as_str()) {
+            row.deployment.clone_from(key);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn reuse_apps(inv: &mut Inventory, apps: &Value, previous: Inventory) -> Result<()> {
+    let identities = deployments(apps)?;
+    inv.apps_checked = previous.apps_checked;
+    // Without a release identity (legacy snapshot, external container) a partial scan
+    // cannot establish that the previously checked image is still installed.
+    let mut matched = previous
+        .rows
+        .into_iter()
+        .filter(|r| {
+            app_row(r)
+                && !r.project.is_empty()
+                && r.arch == inv.arch
+                && identities.get(r.project.as_str()) == Some(&r.deployment)
+                && r.checked.is_some_and(fresh)
+        })
+        .map(|r| (r.key(), r))
+        .collect::<BTreeMap<_, _>>();
+    for row in inv.rows.iter_mut().filter(|r| app_row(r)) {
+        if let Some(saved) = matched.remove(&row.key()) {
+            *row = saved;
+        } else {
+            row.checked = Some(0);
+            row.detail = "Версии приложения не проверялись. Нажмите «Проверить версии».".into();
+        }
+    }
+    inv.rows
+        .extend(matched.into_values().filter(|r| r.kind == "image"));
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(super) struct Offer<'a> {
+    pub kind: &'static str,
+    pub version: &'a str,
+    pub label: &'static str,
+    pub snoozed: bool,
+    #[serde(skip)]
+    pub id: String,
+}
+
+pub(super) fn offers<'a>(row: &'a Component, prefs: &BTreeMap<String, Reminder>) -> Vec<Offer<'a>> {
+    let key = row.key();
+    let direct = if row.kind == "image" {
+        "Содержимое тега"
+    } else {
+        "Версия"
+    };
+    [
+        ("direct", row.available.as_str(), direct),
+        ("tag", row.next_tag.as_str(), "Совместимый тег"),
+        ("major", row.major.as_str(), "Новая основная версия"),
+    ]
+    .into_iter()
+    .filter(|(_, version, _)| !version.is_empty())
+    .map(|(kind, version, label)| {
+        let id = format!("{kind}|{key}");
+        let snoozed = prefs
+            .get(&id)
+            .or_else(|| prefs.get(&key))
+            .is_some_and(|r| r.version == version && r.until > now());
+        Offer {
+            kind,
+            version,
+            label,
+            snoozed,
+            id,
+        }
+    })
+    .collect()
+}
+
+pub(super) fn select<'a>(row: &'a Component, data: &Value) -> Result<Offer<'a>> {
+    let which = field(data, "offer");
+    let list = offers(row, &BTreeMap::new());
+    let mut choices = list
+        .into_iter()
+        .filter(|o| data["version"] == o.version && (which.is_empty() || which == o.kind));
+    let choice = choices
+        .next()
+        .context("Версия изменилась. Обновите список")?;
+    ensure!(choices.next().is_none(), "Выберите конкретное обновление");
+    Ok(choice)
+}
+
+pub(super) fn actionable<'a>(
+    inv: &'a Inventory,
+    prefs: &BTreeMap<String, Reminder>,
+) -> BTreeMap<String, &'a str> {
+    inv.rows
+        .iter()
+        .filter(|r| {
+            fresh(r.checked.unwrap_or(inv.checked))
+                && !matches!(r.status.as_str(), "unknown" | "error" | "observed")
+        })
+        .flat_map(|r| offers(r, prefs))
+        .filter(|o| !o.snoozed)
+        .map(|o| (o.id, o.version))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Store, notifications};
+    use super::*;
+    use serde_json::json;
+
+    fn application(name: &str) -> Component {
+        let mut row = Component::new("app", name, "1.2.3", "Git");
+        row.project = name.into();
+        row
+    }
+
+    #[test]
+    fn package_scan_only_keeps_unmodified_verified_deployments_with_original_time() -> Result<()> {
+        let apps =
+            json!([{"id":"gone"},{"id":"new","runtime":{"release":"1"}},{"id":"ok"},{"id":"old"}]);
+        let mut saved = Inventory {
+            rows: ["gone", "new", "ok", "old"]
+                .into_iter()
+                .map(application)
+                .collect(),
+            ..Default::default()
+        };
+        mark_apps(&mut saved, &apps)?;
+        for row in &mut saved.rows {
+            row.candidate("2.0.0");
+            row.checked = Some(now() - if row.name == "old" { 49 * 3600 } else { 3600 });
+        }
+        let original = saved.rows[2].checked;
+        let mut current = Inventory {
+            checked: now(),
+            rows: ["new", "ok", "old"].into_iter().map(application).collect(),
+            ..Default::default()
+        };
+        reuse_apps(
+            &mut current,
+            &json!([{"id":"new","runtime":{"release":"2"}},{"id":"ok"},{"id":"old"}]),
+            saved,
+        )?;
+        assert_eq!(current.rows.len(), 3);
+        assert!(current.rows[0].available.is_empty());
+        assert_eq!(current.rows[1].checked, original);
+        assert!(current.rows[2].available.is_empty());
+        assert_eq!(actionable(&current, &BTreeMap::new()).len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignoring_major_still_reports_digest_and_compatible_tag_once() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = crate::notify::Notifications::default();
+        let mut row = Component::new("image", "app", "sha256:1", "example:1.2.3");
+        row.major = "2.0.0".into();
+        row.status = "major".into();
+        let choice = select(&row, &json!({"offer":"major","version":"2.0.0"}))?;
+        let prefs = BTreeMap::from([(
+            choice.id,
+            Reminder {
+                version: "2.0.0".into(),
+                until: i64::MAX,
+            },
+        )]);
+        db.save("reminders:local", &prefs).await?;
+        let mut inv = Inventory {
+            checked: now(),
+            node: "local".into(),
+            rows: vec![row],
+            ..Default::default()
+        };
+        notifications(&db, &notify, &inv, "local").await?;
+        assert!(db.events(Some("update".into()), 12).await?.is_empty());
+        inv.rows[0].next_tag = "1.2.4".into();
+        notifications(&db, &notify, &inv, "local").await?;
+        inv.rows[0].candidate("sha256:2");
+        assert_eq!(actionable(&inv, &prefs).len(), 2);
+        for _ in 0..2 {
+            notifications(&db, &notify, &inv, "local").await?;
+        }
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 2);
+        let seen: super::super::Seen = db.load("available-versions:local").await?.unwrap();
+        assert_eq!(seen.versions.len(), 2);
+        assert!(select(&inv.rows[0], &json!({"version":"2.0.0","offer":"tag"})).is_err());
+        inv.rows[0].checked = Some(now() - 49 * 3600);
+        inv.rows[0].next_tag = "1.2.5".into();
+        notifications(&db, &notify, &inv, "local").await?;
+        assert!(actionable(&inv, &prefs).is_empty());
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 2);
+        Ok(())
+    }
+}
