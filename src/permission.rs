@@ -279,7 +279,7 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "node",
-        "dependency-plan",
+        "dependency-branch-plan",
         "dependencies",
         "read",
         "Проверить исходный коммит и сравнить точные изменения зависимостей Git",
@@ -1418,7 +1418,7 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
         "dependencies"
         | "dependency-attach"
         | "dependency-requests"
-        | "dependency-plan"
+        | "dependency-branch-plan"
         | "dependency-branch"
         | "template-plan"
         | "template-apply"

@@ -345,7 +345,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("confirm", "boolean", true),
         ],
         "dependency-requests" => &[("id", "string", true)],
-        "dependency-plan" | "dependency-branch" => &[
+        "dependency-branch-plan" | "dependency-branch" => &[
             ("id", "string", true),
             ("release", "string", true),
             ("artifact", "string", true),
@@ -479,7 +479,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
     }
     match op.name {
-        "dependency-plan" | "dependency-branch" => {
+        "dependency-branch-plan" | "dependency-branch" => {
             fields["base"] = json!({"type":"string","description":"Ветка, указывающая на установленный коммит Git"});
             fields["artifact"] =
                 json!({"type":"string","description":"Полный SHA из dependencies"});
@@ -494,7 +494,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             if op.name == "dependency-branch" {
                 required.extend(["confirm", "approval"]);
                 fields.insert("confirm".into(),json!({"const":true,"description":"Явное согласие на отдельную ветку. Токен вводит владелец при подтверждении в панели"}));
-                fields.insert("approval".into(),json!({"type":"object","description":"Объект approval из dependency-plan без изменений",
+                fields.insert("approval".into(),json!({"type":"object","description":"Объект approval из dependency-branch-plan без изменений",
                     "required":["repo","branch","files","plan"],"additionalProperties":false,
                     "properties":{"repo":{"type":"string"},"branch":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"plan":{"type":"string"}}}));
             }
@@ -537,7 +537,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         fields.insert("minutes".into(), json!({"type":"integer","enum":[1,5]}));
         required.push("minutes");
     }
-    let extensible = !matches!(op.name, "dependency-plan" | "dependency-branch");
+    let extensible = !matches!(op.name, "dependency-branch-plan" | "dependency-branch");
     json!({"type":"object","properties":fields,"required":required,"additionalProperties":extensible})
 }
 

@@ -216,7 +216,7 @@ impl Node {
                 .context("Уже выполняется проверка на этом узле")?;
             return crate::software::collect(self).await;
         }
-        if action == "dependency-plan" {
+        if action == "dependency-branch-plan" {
             let _slot = self
                 .checks
                 .try_acquire()

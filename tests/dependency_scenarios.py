@@ -74,7 +74,7 @@ def check_delegation(case, agent, join):
         zones = ["integrations", "dependencies", "git-write"]
         reader = key(zones[:2])
         writer = key(zones)
-        denied = key(zones, rules=[dict(operation="node.dependency-plan", node=node, resource="shop:prod", mode="deny")])
+        denied = key(zones, rules=[dict(operation="node.dependency-branch-plan", node=node, resource="shop:prod", mode="deny")])
         scoped = key(zones, targets=[dict(node=node, project="shop", instance="prod")])
         body = operation(**query, confirm=True, approval=approval)
         contract = machine(owner, writer, "openapi.json")["paths"]
@@ -84,14 +84,14 @@ def check_delegation(case, agent, join):
         assert not schema["additionalProperties"] and "write" not in schema["properties"]
         assert set(schema["required"]) >= {"approval", "confirm", "changes", "request_id"}
         for token in [denied, scoped, key(["dependencies", "git-write"])]:
-            api(token, "plan", query, 403)
+            api(token, "branch-plan", query, 403)
             api(token, "branch", body, 403)
-            assert mcp(token, "plan", query)["isError"]
+            assert mcp(token, "branch_plan", query)["isError"]
         api(reader, "branch", body, 403)
         assert mcp(reader, "branch", body)["isError"]
         assert not sent
-        assert api(reader, "plan", query) == review
-        assert json.loads(mcp(writer, "plan", query)["content"][0]["text"]) == review
+        assert api(reader, "branch-plan", query) == review
+        assert json.loads(mcp(writer, "branch_plan", query)["content"][0]["text"]) == review
         api(writer, "branch", body | {"write":identity}, 400)
         api(writer, "branch", body | {"approval":approval | dict(branch="main")}, 400)
         assert not any(packet["publish"] for packet in sent)

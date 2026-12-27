@@ -141,7 +141,7 @@ function versions(ctx, previous) {
   present(
     'Новые версии',
     form(
-      'dependency-plan',
+      'dependency-branch-plan',
       html`
         <small class="break">${p.id} · ${p.repo}</small>
         ${sha(p.branch) ? field('base', 'Ветка с установленным коммитом', previous?.base || '', { required: true, placeholder: 'main', maxLength: 128 }) : html`<small class="break">Ветка · ${p.branch}</small>`}
@@ -165,14 +165,14 @@ function versions(ctx, previous) {
       'Показать изменения',
     ),
   );
-  plans.set($('[data-form=dependency-plan]'), { ctx, selected, npm });
+  plans.set($('[data-form=dependency-branch-plan]'), { ctx, selected, npm });
 }
 on('dependency-versions', () => versions(current()));
 on('dependency-revise', (_, el) => {
   const { ctx, query } = plans.get(el.form);
   versions(ctx, query);
 });
-onForm('dependency-plan', async (d, f) => {
+onForm('dependency-branch-plan', async (d, f) => {
   const { ctx, selected, npm } = plans.get(f);
   if (ctx !== current() || state.node !== ctx.node) throw Error('Выберите зависимости заново.');
   if (npm && !d.public_npm) throw Error('Для npm разрешите проверку выбранных версий в реестре.');
@@ -193,7 +193,7 @@ onForm('dependency-plan', async (d, f) => {
   status.textContent = 'Сверяем коммит и готовим сравнение…';
   let review;
   try {
-    review = await call('dependency-plan', query, undefined, ctx.node);
+    review = await call('dependency-branch-plan', query, undefined, ctx.node);
   } finally {
     status.textContent = '';
   }

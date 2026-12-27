@@ -138,7 +138,7 @@ class AgentTests(unittest.TestCase):
             prefix = "nodes/" + current["id"] + "/"
             self.assertTrue(self.panel.send(prefix + "overview")["host"]["boot_id"])
             self.panel.send(prefix + "save-storage", operation(minutes=5), 400)
-            for action, args in [("dependency-plan", {}), ("dependency-branch", {}),
+            for action, args in [("dependency-branch-plan", {}), ("dependency-branch", {}),
                                  ("remove-instance", {"delete_data": True}),
                                  ("bind-domains", {"domains": []}),
                                  ("lifecycle", {"action": "stop"})]:

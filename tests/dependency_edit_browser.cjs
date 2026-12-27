@@ -122,7 +122,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     writes = [],
     decisions = [];
   const routes =
-    /\/(?:nodes\/local\/(?:projects|dependencies|dependency-plan|dependency-branch)|panel\/(?:inbox|decision))$/;
+    /\/(?:nodes\/local\/(?:projects|dependencies|dependency-branch-plan|dependency-branch)|panel\/(?:inbox|decision))$/;
   await page.route(routes, async (route) => {
     const op = route.request().url().split('/').pop();
     const d = route.request().postDataJSON();
@@ -132,7 +132,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
       const chosen = items.filter((c) => c.name.includes(d.query || ''));
       return send({ ...info, items: chosen, total: chosen.length });
     }
-    if (op === 'dependency-plan') {
+    if (op === 'dependency-branch-plan') {
       plans.push(d);
       return send(review);
     }
@@ -172,13 +172,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await act('dependency-versions').click();
     await by('[name=target0]').fill('1.2.1');
     await by('[name=target1]').fill('2.1.0');
-    await submit('dependency-plan');
+    await submit('dependency-branch-plan');
     await by('dialog [role=alert]')
       .getByText(/разрешите проверку/)
       .waitFor();
     assert.equal(plans.length, 0);
     await by('[name=public_npm]').check();
-    await submit('dependency-plan');
+    await submit('dependency-branch-plan');
     await by('[data-form=dependency-publish]').waitFor();
     assert.equal(plans[0].changes.length, 2);
     assert(plans[0].public_npm && !plans[0].write && !writes.length);
@@ -194,7 +194,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await check();
     await shot('dependency-versions-mobile');
     await by('[name=public_npm]').check();
-    await submit('dependency-plan');
+    await submit('dependency-branch-plan');
     await by('[data-form=dependency-publish]').waitFor();
     await by('dialog summary').click();
     await check();

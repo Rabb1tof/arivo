@@ -456,10 +456,10 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нужно право просмотра обращений"
         );
     }
-    if matches!(op.name, "dependency-plan" | "dependency-branch") {
+    if matches!(op.name, "dependency-branch-plan" | "dependency-branch") {
         // These reuse the installation's read grant on the selected server.
         // A per-resource deny or a lack of Git/plan access also blocks writes.
-        for action in ["source-access", "dependencies", "dependency-plan"] {
+        for action in ["source-access", "dependencies", "dependency-branch-plan"] {
             let needed = permission::lookup("node", action).context("Неизвестная операция")?;
             ensure!(
                 p.mode_for(needed, node, &resource) == Mode::Allow,

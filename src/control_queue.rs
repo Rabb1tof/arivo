@@ -277,7 +277,7 @@ pub(super) async fn submit(
     let mut details = summary(&data);
     if op.name == "dependency-branch" {
         let query = crate::dependency_edit::review_query(&data)?;
-        let review = node_call(s, node, "dependency-plan", query).await?;
+        let review = node_call(s, node, "dependency-branch-plan", query).await?;
         ensure!(
             mode == Mode::Ask
                 && review["approval"] == data["approval"]

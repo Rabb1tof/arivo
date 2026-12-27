@@ -272,7 +272,7 @@ def dependency_branch(panel, server, item, found):
     path = Path(server.base) / "team" / "sample.git"
     query = dict(id=item["id"], artifact=source, base="main", release=found["release"],
                  changes=[dict(source="requirements.txt", name="sample", version="1.0.1", target="1.0.2")])
-    checked = panel.node("dependency-plan", query)
+    checked = panel.node("dependency-branch-plan", query)
     approval = checked["approval"]
     branch = approval["branch"]
     assert approval["repo"] == server.repo and approval["files"] == ["manual/requirements.txt"]

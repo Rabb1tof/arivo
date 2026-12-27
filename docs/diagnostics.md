@@ -92,7 +92,7 @@ Arivo не выполняет слияние, не развёртывает но
 | Зона | Методы |
 | --- | --- |
 | `advisories` | `node.advisories`, `node.advisory-check`, `node.advisory-defer` |
-| `dependencies` | `node.dependencies`, `node.dependency-attach`, `node.dependency-requests`, `node.dependency-plan`. Для работы с Git нужно также право на подключение. |
+| `dependencies` | `node.dependencies`, `node.dependency-attach`, `node.dependency-requests`, `node.dependency-branch-plan`. Для работы с Git нужно также право на подключение. |
 | `git-write` | `node.dependency-branch`. Нужны чтение зависимостей и подключений на сервере и подтверждение владельца. [Порядок вызовов](automation.md#предложение-изменений-зависимостей). |
 | `logs` | `node.timeline`. При ограничении на инстанс укажите его полный `target`. |
 | `availability` | `panel.probe-options`, `panel.probe-list`, `panel.probe-save`, `panel.probe-run`, `panel.probe-pause`, `panel.probe-delete`. Передавайте адрес из ответа `probe-options`. Учитываются права на цель и наблюдателя. |
