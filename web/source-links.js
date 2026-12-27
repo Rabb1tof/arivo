@@ -169,3 +169,13 @@ export function grantLink({ kind, target, provider, base = '', repo = '' }) {
       : 'Выберите тип Git-сервера для точной ссылки. В настройках проекта найдите ключи развёртывания или токен с правом чтения.',
   };
 }
+
+export function sshRepository(value) {
+  const url = new URL(gitURL(value));
+  const path = url.pathname.replace(/\/$/, '');
+  if (!path || path === '/' || (url.hostname === 'github.com' && !/^\/[^/]+\/[^/]+$/.test(path)))
+    throw Error('Укажите ссылку на репозиторий, включая его владельца и имя.');
+  if (url.protocol === 'ssh:') return gitURL(value);
+  const repo = path.endsWith('.git') || url.hostname !== 'github.com' ? path : path + '.git';
+  return gitURL('ssh://git@' + url.hostname + repo);
+}
