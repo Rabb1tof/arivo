@@ -124,6 +124,9 @@ impl Node {
         }
         Ok(())
     }
+    pub(crate) fn operation_active(&self, id: &str) -> bool {
+        self.operations.lock().unwrap().contains_key(id)
+    }
     pub fn read_only(op: &str) -> bool {
         matches!(
             op,
@@ -463,6 +466,9 @@ impl Node {
                         "project-version" => "Проверка версии инстанса",
                         "detect" => "Определение способа запуска",
                         "cleanup-run" => "Очистка диска",
+                        "package-refresh" => "Обновление списков репозиториев",
+                        "package-install" => "Установка компонента",
+                        "package-upgrade" => "Обновление системных пакетов",
                         "unit-plan" | "unit-apply" => "Настройки службы systemd",
                         "disk-mount" | "disk-mount-plan" => "Подключение диска",
                         "disk-scan" | "disk-devices" => "Проверка дисков",
@@ -555,6 +561,7 @@ impl Node {
                 self.broker
                     .run(crate::broker::Task::Update {
                         action: crate::update::Op::Status,
+                        track: crate::update::Track::Installed,
                         expected: None,
                         request_id: None,
                     })
@@ -562,10 +569,19 @@ impl Node {
             }
             "system-update" => {
                 let action = serde_json::from_value(data["action"].clone())?;
+                let track = crate::update::Track::parse(&data)?;
+                if action == crate::update::Op::Apply {
+                    let requested = text(&data, "version")?;
+                    ensure!(
+                        !crate::update::preview(requested) || data["accept_prerelease"] == true,
+                        "Подтвердите установку предрелиза"
+                    );
+                }
                 let result = self
                     .broker
                     .run(crate::broker::Task::Update {
                         action,
+                        track,
                         expected: data["version"].as_str().map(str::to_owned),
                         request_id: Some(text(&data, "request_id")?.parse()?),
                     })

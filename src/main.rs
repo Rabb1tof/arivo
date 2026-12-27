@@ -153,6 +153,9 @@ enum Command {
     Update {
         #[arg(value_enum,default_value_t=update::Op::Apply)]
         action: update::Op,
+        /// Choose a signed release source without rewriting the installation channel.
+        #[arg(long,value_enum,default_value_t=update::Track::Installed)]
+        track: update::Track,
         #[arg(long)]
         expected: Option<String>,
         #[arg(long, hide = true)]
@@ -266,14 +269,15 @@ async fn start(args: Cli) -> Result<()> {
         }
         Command::Update {
             action,
+            track,
             expected,
             request_id,
         } => {
-            let out = update::perform(action, expected.as_deref(), request_id).await?;
+            let out = update::perform(action, expected.as_deref(), request_id, track).await?;
             util::print_line(serde_json::to_string_pretty(&out)?)?;
         }
         Command::Rollback => {
-            update::perform(update::Op::Rollback, None, None).await?;
+            update::perform(update::Op::Rollback, None, None, update::Track::Installed).await?;
         }
         Command::Join {
             control,

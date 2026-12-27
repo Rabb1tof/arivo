@@ -159,6 +159,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
         ],
         "source-files" => &[("directory", "string", false), ("method", "string", true)],
         "source-access" => &[
+            ("page", "integer", false),
+            ("private", "boolean", false),
             ("image", "string", false),
             ("query", "string", false),
             ("git_access", "string", false),
@@ -294,6 +296,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("status", "integer", false),
             ("instance", "string", false),
             ("origin", "string", false),
+            ("agent", "string", false),
+            ("denied", "boolean", false),
             ("limit", "integer", false),
         ],
         "access-log-save" => &[("settings", "object", true), ("confirm", "boolean", true)],
@@ -379,7 +383,18 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "save-cleanup" => &[("policy", "object", true)],
         "cleanup-preview" => &[("only", "strings", false)],
         "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
-        "system-update" => &[("action", "string", true), ("version", "string", false)],
+        "release-track" => &[("track", "string", true)],
+        "start-release" => &[
+            ("track", "string", false),
+            ("accept_prerelease", "boolean", false),
+        ],
+        "retry-release" => &[("accept_prerelease", "boolean", false)],
+        "system-update" => &[
+            ("action", "string", true),
+            ("version", "string", false),
+            ("track", "string", false),
+            ("accept_prerelease", "boolean", false),
+        ],
         "access-stage" | "access-check" | "domain-check" => &[("domain", "string", true)],
         "access-ip" => &[("enabled", "boolean", true)],
         "access-lan" => &[("enabled", "boolean", true), ("host", "string", false)],
@@ -471,6 +486,17 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
     }
     match op.name {
+        "release-track" | "start-release" | "retry-release" | "system-update" => {
+            if op.name != "retry-release" {
+                fields["track"] = json!({"enum":["installed","stable","prerelease"],"description":"Канал установщика, стабильные версии или предрелизы"});
+            }
+            if op.name != "release-track" {
+                fields["accept_prerelease"] = json!({"type":"boolean","description":"Для установки предварительной версии явно передайте true"});
+            }
+            if op.name == "system-update" {
+                fields["action"] = json!({"enum":["status","check","apply","rollback"]});
+            }
+        }
         "unit-plan" | "unit-apply" => {
             fields["action"] = json!({"enum":["enable","disable","limits"]});
             fields["limits"] = json!({"type":"object","additionalProperties":false,"properties":{

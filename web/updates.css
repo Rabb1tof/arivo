@@ -296,3 +296,24 @@ input.rel-pick {
   height: 18px;
   accent-color: var(--accent);
 }
+
+.os-busy {
+  align-items: center;
+  gap: 12px;
+}
+.os-busy .task-ring {
+  flex: 0 0 auto;
+}
+.os-result {
+  padding: 14px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.os-result b {
+  color: var(--green);
+}
+[data-package-outcome]:empty {
+  display: none;
+}

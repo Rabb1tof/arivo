@@ -325,6 +325,26 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        // Old agents accept optional fields they cannot enforce. Never report
+        // a verified connection or a private-only result from such an agent.
+        if op == "source-access" && Self::needs_git_verification(data) {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 0)),
+                "Обновите агент до 0.11.0 для проверки аккаунта и ключей Git"
+            );
+        }
+        if op == "access-log-save" && data["settings"]["user_agent"] == true {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 0)),
+                "Обновите агент до 0.11.0 для распознавания User-Agent"
+            );
+        }
+        if op == "system-update" && !crate::update::Track::parse(data)?.initial() {
+            ensure!(
+                Self::at_least(&link.version, (0, 11, 0)),
+                "Выбор канала требует агента 0.11.0 или новее"
+            );
+        }
         // Older agents ignore unrecognized JSON fields on cleanup-run.
         // Never allow a subset to turn into a full cleanup on that wire.
         if op.starts_with("disk-")
@@ -387,6 +407,20 @@ impl Fleet {
             );
         }
         link.request(op, &payload).await
+    }
+    fn needs_git_verification(data: &Value) -> bool {
+        match data["action"].as_str() {
+            Some("save") => data["verify_account"] == true || data["defer_host"] == true,
+            Some("confirm-host") => true,
+            Some("repositories") => {
+                data["private"] == true || data["page"].as_u64().unwrap_or(1) > 1
+            }
+            _ => false,
+        }
+    }
+    // Prereleases of a feature version already implement its wire format.
+    pub(crate) fn at_least(version: &str, required: (u64, u64, u64)) -> bool {
+        semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor, v.patch) >= required)
     }
     fn supports_storage(version: &str) -> bool {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))

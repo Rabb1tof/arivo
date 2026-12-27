@@ -409,9 +409,13 @@ async function run() {
     await by('[data-action=storage][data-id="5"]').click();
     await by('[data-action=storage][data-id="5"][aria-pressed=true]').waitFor();
     await nav('updates');
+    await by('[data-action=arivo-versions]').click();
     await by('[data-action=check-release]').waitFor();
     await shot('updates');
     console.log('ok  browser_all_sections_and_storage_policy');
+    await require('./release_tracks.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./feedback_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./account_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./maintenance_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
