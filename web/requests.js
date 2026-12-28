@@ -25,7 +25,12 @@ import { allowed, assignments, matches } from './member-access.js';
 import { nodeName } from './targets.js';
 const selectedServer = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const settingsDrafts = new WeakMap();
-let settingsRevision;
+const ownsDialog = (source, node, control) =>
+  node === state.node &&
+  source?.isConnected &&
+  !source.closest('[inert]') &&
+  control?.isConnected &&
+  !!control.closest('dialog[open]');
 const resetOptions = {
   identify: 'учётная запись',
   full_ip: 'полные IP',
@@ -118,7 +123,6 @@ export async function requests(signal) {
     : await call('access-log-settings', {}, signal);
   if (signal.aborted) return;
   policy = result.settings;
-  settingsRevision = result.revision;
   const diagnostic = state.id === 'diagnosis' ? state.tab.split('@') : [];
   const { domain, port, project = diagnostic[0] } = { [state.id]: state.tab };
   const time = (delta) => {
@@ -242,8 +246,21 @@ on('request-detail', (idx) => {
     </div>`,
   );
 });
-on('request-settings', (_, source) => {
+on('request-settings', async (_, source) => {
   const node = state.node;
+  // An earlier save may have completed after its dialog closed. Always
+  // review the server's current policy and revision together when reopening.
+  dialog('Журнал обращений', html`<p data-request-loading role="status">Получаем настройки…</p>`);
+  const marker = $('#modal [data-request-loading]');
+  let latest;
+  try {
+    latest = await call('access-log-settings', {}, undefined, node);
+  } catch (error) {
+    if (ownsDialog(source, node, marker)) marker.textContent = error.message;
+    return;
+  }
+  if (!ownsDialog(source, node, marker)) return;
+  const policy = latest.settings;
   dialog(
     'Журнал обращений',
     form(
@@ -299,7 +316,7 @@ on('request-settings', (_, source) => {
   const note = el.querySelector('[data-clear-note]');
   const check = el.elements.clear_history;
   const previous = policy;
-  settingsDrafts.set(el, { node, source, previous, revision: settingsRevision });
+  settingsDrafts.set(el, { node, source, previous, revision: latest.revision });
   el.addEventListener('change', (e) => {
     if (e.target === check) return;
     const lost = Object.keys(resetOptions).filter((k) => previous[k] && !el.elements[k]?.checked);
@@ -316,7 +333,7 @@ on('request-settings', (_, source) => {
 });
 onForm('request-settings', async (d, el) => {
   const draft = settingsDrafts.get(el);
-  if (!draft?.source.isConnected || draft.node !== state.node || policy !== draft.previous)
+  if (!draft || !ownsDialog(draft.source, draft.node, el))
     throw Error('Сервер или настройки изменились. Откройте форму заново.');
   const settings = {
     days: Number(d.days),
@@ -326,7 +343,7 @@ onForm('request-settings', async (d, el) => {
   };
   for (const k of ['enabled', 'panel', 'proxy', 'identify', 'full_ip', 'network'])
     settings[k] = !!d[k];
-  if (Object.hasOwn(policy, 'user_agent')) settings.user_agent = !!d.user_agent;
+  if (Object.hasOwn(draft.previous, 'user_agent')) settings.user_agent = !!d.user_agent;
   const reset = Object.keys(resetOptions).some((k) => draft.previous[k] && !settings[k]);
   if (reset && !d.clear_history) throw Error('Подтвердите удаление истории обращений.');
   await mutate(
@@ -338,7 +355,7 @@ onForm('request-settings', async (d, el) => {
     },
     draft.node,
   );
-  if (!el.isConnected || state.node !== draft.node) return;
+  if (!ownsDialog(draft.source, draft.node, el)) return;
   close();
   toast('Настройки журнала сохранены');
   refresh();
@@ -353,10 +370,11 @@ on('request-clear', (_, source) => {
     </p>`,
     'Удалить всю историю',
     async () => {
-      if (!source.isConnected || state.node !== node)
+      const approval = $('#modal [data-action=confirm]');
+      if (!ownsDialog(source, node, approval))
         throw Error('Сервер изменился. Откройте журнал заново.');
       await mutate('access-log-clear', { confirm: true }, node);
-      if (state.node === node) refresh();
+      if (ownsDialog(source, node, approval)) refresh();
     },
   );
 });

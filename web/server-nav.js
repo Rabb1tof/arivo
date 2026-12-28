@@ -34,13 +34,17 @@ export function serverSelector() {
   </div>`;
 }
 
-export function updateConnection(online) {
+// A slow metrics stream is not evidence that the agent disconnected.
+// Only panel/nodes reports whether the server accepts control requests.
+export function updateConnection(fresh) {
   const box = $('#side .server-switch');
   const current = state.nodes.find((n) => n.id === state.node);
-  if (!box || !current || box.dataset.online === String(online)) return;
-  current.online = online;
-  const text = connection(current);
-  box.dataset.online = String(online);
+  if (!box || !current) return;
+  const stale = current.online && !fresh;
+  const text = stale ? 'Нет свежих метрик' : connection(current);
+  if (box.querySelector('.server-switch-status span').textContent === text) return;
+  box.dataset.online = String(!!current.online);
+  box.toggleAttribute('data-stale', stale);
   box.dataset.rail = label(current) + ' · ' + text;
   box.querySelector('.server-switch-status span').textContent = text;
   box.querySelector('option:checked').dataset.connection = text;

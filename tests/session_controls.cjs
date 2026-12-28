@@ -184,6 +184,20 @@ module.exports = async function sessionControls(browser) {
     await by('#connection').waitFor({ state: 'hidden' });
     await page.clock.fastForward(3500);
     await stale.waitFor();
+    await by('.server-switch[data-stale]').filter({ hasText: 'Нет свежих метрик' }).waitFor();
+    const beforeRefresh = api.commands('deploy').length;
+    // Open a running project while no fresh metric is available. The project
+    // request still succeeds. The next SSE must leave the controls usable.
+    await go(project);
+    await by('#view:not([aria-busy]) .projectHeader').waitFor();
+    await page.waitForFunction(() => window.subscriptions === 1);
+    await by('.server-switch[data-online=true]:not([data-stale])').waitFor();
+    await action('update-git').waitFor();
+    assert.equal(api.commands('deploy').length, beforeRefresh);
+    await go('monitor');
+    await by('#view:not([aria-busy]) #metric-grid').waitFor();
+    await page.waitForFunction(() => window.subscriptions === 1);
+    console.log('ok  a late metric never disables a responsive project');
     await page.evaluate(() => window.emitSample(0));
     await by('#connection').waitFor({ state: 'hidden' });
     await account();

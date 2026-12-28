@@ -31,6 +31,9 @@
 .server-switch[data-online='false'] i {
   background: var(--red);
 }
+.server-switch[data-stale] i {
+  background: var(--gold);
+}
 .server-switch-icon {
   display: none;
 }

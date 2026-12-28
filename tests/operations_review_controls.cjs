@@ -310,6 +310,78 @@ module.exports = async function operationsReview(browser) {
     await page.setViewportSize(previousSize);
     console.log('ok  proxy log approval shows the full list and unrestricted projects on mobile');
 
+    // Both operations can finish after their dialog was closed. A late
+    // reply must not dismiss a new draft or submit the old action again.
+    {
+      const path = 'nodes/local/access-log';
+      let policy = {
+        revision: 'original',
+        settings: {
+          enabled: true,
+          panel: true,
+          proxy: false,
+          identify: true,
+          user_agent: false,
+          network: false,
+          full_ip: false,
+          days: 7,
+          mib: 100,
+          projects: [],
+          domains: [],
+        },
+      };
+      const sent = [];
+      await intercept(path, () => ({ items: [] }));
+      await intercept(path + '-settings', () => policy);
+      await go('requests');
+      const days = by('dialog[open] [name=days]');
+      for (const op of ['clear', 'save']) {
+        let resume;
+        const delay = new Promise((resolve) => (resume = resolve));
+        const endpoint = root + path + '-' + op;
+        await page.route(endpoint, async (r) => {
+          const data = r.request().postDataJSON();
+          sent.push(op);
+          assert(data.confirm && data.request_id);
+          await delay;
+          if (op === 'save') {
+            assert.equal(data.revision, policy.revision);
+            assert.equal(data.settings.days, 37);
+            policy = { revision: 'updated', settings: data.settings };
+          }
+          await r.fulfill({ json: true });
+        });
+        if (op === 'clear') {
+          await act('request-clear').click();
+          assert.match(await by('dialog').innerText(), /фильтры не ограничивают удаление/);
+        }
+        const source = await (
+          op === 'clear' ? act('confirm') : by('[data-form=request-settings]')
+        ).elementHandle();
+        const submit = op === 'clear' ? act('confirm') : by('dialog [type=submit]');
+        try {
+          await Promise.all([page.waitForRequest(endpoint), submit.click()]);
+          await close();
+          await act('request-settings').click();
+          await days.fill(op === 'clear' ? '37' : '44');
+        } finally {
+          resume();
+        }
+        await page.waitForFunction((el) => !el.dataset.pending, source);
+        assert.equal(await days.inputValue(), op === 'clear' ? '37' : '44');
+      }
+      await close();
+      await act('request-settings').click();
+      assert.equal(await days.inputValue(), '37');
+      await by('dialog [name=identify]').uncheck();
+      assert(await by('dialog [name=clear_history]').evaluate((el) => el.required));
+      await close();
+      assert.deepEqual(sent, ['clear', 'save']);
+      console.log(
+        'ok  late journal replies preserve a replacement draft and reopening reads the saved policy',
+      );
+    }
+
     await go('jobs');
     await by('[data-action=job-detail][data-id=retired]').click();
     await by('[data-probe-history]').filter({ hasText: 'Last confirmed probe' }).waitFor();

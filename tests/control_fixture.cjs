@@ -332,13 +332,11 @@ async function fixture(page) {
     }),
     'auth/handoff': () => ({ owner: 'qa', token: 's'.repeat(43) }),
     'panel/nodes': () =>
-      newBuild
-        ? nodes.map((n) => ({
-            ...n,
-            version: '0.2.0',
-            snapshot: { ...n.snapshot, ts: Math.floor(Date.now() / 1000) },
-          }))
-        : nodes,
+      nodes.map((n) => ({
+        ...n,
+        ...(newBuild ? { version: '0.2.0' } : {}),
+        snapshot: { ...n.snapshot, ts: Math.floor(Date.now() / 1000) },
+      })),
     'panel/settings': () => ({ zone: 'example.test' }),
     'retry-https': () => ({ ready: false }),
     'panel/access-check': () => ({ addresses: ['192.0.2.2'], connected: '192.0.2.2', panel: true }),
@@ -473,7 +471,10 @@ async function fixture(page) {
     storage: () => ({ minutes: 1 }),
     overview: (_, node) => {
       const current = nodes.find((n) => n.id === node).snapshot;
-      return chartRecovery ? { ...current, ts: chartRecovery.before } : current;
+      return {
+        ...current,
+        ts: chartRecovery ? chartRecovery.before : Math.floor(Date.now() / 1000),
+      };
     },
     projects: (_, node) => {
       if (!newBuild)
