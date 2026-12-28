@@ -439,6 +439,28 @@ pub(in crate::backups) fn uncovered(
             }
         }
     }
+    if data::database(field(service, "image")) == Some("postgres") {
+        // A declared named volume can be unused if PGDATA points to a
+        // sibling directory. Check literal declarations even for a stopped
+        // service or a legacy archive. Interpolation and command overrides
+        // are checked against the actual data_directory of a running DB.
+        let env = &service["environment"];
+        let path = env["PGDATA"].as_str().or_else(|| {
+            env.as_array()?.iter().rev().find_map(|value| {
+                value
+                    .as_str()?
+                    .split_once('=')
+                    .filter(|(k, _)| *k == "PGDATA")
+                    .map(|v| v.1)
+            })
+        });
+        if let Some(path) = path
+            && !path.contains('$')
+            && data::database_volume(service, path).is_err()
+        {
+            missing.insert("PGDATA вне именованного тома".into());
+        }
+    }
     Ok(missing)
 }
 
@@ -734,6 +756,45 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_named_volume_does_not_cover_a_sibling_pgdata_directory() -> Result<()> {
+        let image = json!({"Config":{"Volumes":{"/var/lib/postgresql/data":{}}}});
+        let mounted = json!([{"Type":"volume","Name":"project_pages","Driver":"local",
+            "Destination":"/var/lib/postgresql/data"}]);
+        for spelling in [
+            "postgres:17",
+            "docker.io/postgres:17",
+            "library/postgres:17",
+        ] {
+            for array in [true, false] {
+                for (path, accepted) in [
+                    ("/var/lib/postgresql/data", true),
+                    ("/var/lib/postgresql/data/cluster", true),
+                    ("/var/lib/postgresql/data-other", false),
+                    ("/var/lib/postgresql/data/../elsewhere", false),
+                    ("/opt/untracked", false),
+                ] {
+                    let env = if array {
+                        json!([format!("PGDATA={path}")])
+                    } else {
+                        json!({"PGDATA":path})
+                    };
+                    let service = json!({"image":spelling,"environment":env,
+                        "volumes":["pages:/var/lib/postgresql/data:rw"]});
+                    for live in [None, Some(&mounted)] {
+                        assert_eq!(
+                            uncovered("project", &service, &image, live)?.is_empty(),
+                            accepted,
+                            "image={spelling}, array={array}, path={path}, running={}",
+                            live.is_some()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn every_service_must_cover_both_live_mounts_and_dockerfile_volumes() -> Result<()> {
         let pg = json!({"Config":{"Volumes":{"/var/lib/postgresql/data":{}}}});

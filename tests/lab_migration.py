@@ -110,8 +110,8 @@ def peer(panel, home):
     root("rm", "-rf", "--one-file-system", "--", directory)
 
 
-def reject_anonymous_sql(panel, node):
-    """A named web upload must never hide an anonymous database volume."""
+def reject_incomplete_sql(panel, node, sibling=False):
+    """A named web upload or unused, named PG volume is not database coverage."""
     yaml = """services:
   web:
     image: arivo-test:local
@@ -131,6 +131,15 @@ def reject_anonymous_sql(panel, node):
 volumes:
   uploads: {}
 """
+    error = "/var/lib/postgresql/data"
+    if sibling:
+        # A genuine Hub alias and an empty volume at the image's VOLUME
+        # location. The live cluster actually lives beside that volume.
+        yaml = yaml.replace("image: postgres:17-alpine", "image: library/postgres:17-alpine")
+        yaml = yaml.replace("    healthcheck:", """      PGDATA: /var/lib/postgresql/data-other
+    volumes: [pages:/var/lib/postgresql/data]
+    healthcheck:""") + "  pages: {}\n"
+        error = "PGDATA"
     config = dict(project="mixed"+uuid.uuid4().hex[:6], instance="prod", method="compose",
                   source="compose.yaml", compose_yaml=yaml, service="web",
                   env={"APP_PASSWORD":secrets.token_urlsafe(24)})
@@ -141,41 +150,51 @@ volumes:
         pg = next(t.split(":",1)[1] for t in app["runtime"]["targets"] if "-pg-" in t)
         mounts = json.loads(root("docker","inspect","--format","{{json .Mounts}}",pg))
         candidate = next(v for v in mounts if v["Destination"] == "/var/lib/postgresql/data")
-        assert candidate["Type"] == "volume" and len(candidate["Name"]) == 64
-        assert all(c in "0123456789abcdef" for c in candidate["Name"])
-        volume = candidate["Name"]
+        assert candidate["Type"] == "volume"
+        if sibling:
+            assert candidate["Name"].endswith("_pages")
+        else:
+            assert len(candidate["Name"]) == 64
+            assert all(c in "0123456789abcdef" for c in candidate["Name"])
+            volume = candidate["Name"]
         sql = ["docker","exec",pg,"psql","-U","postgres","-Atc"]
+        if sibling:
+            assert root(*sql, "SHOW data_directory") == "/var/lib/postgresql/data-other"
         root(*sql, "CREATE TABLE proof AS SELECT 42 AS answer")
-        start = root("docker","inspect","--format","{{.Id}}|{{.State.StartedAt}}",pg)
+        def starts():
+            return [root("docker","inspect","--format","{{.Id}}|{{.State.StartedAt}}",target.split(":",1)[1])
+                    for target in app["runtime"]["targets"]]
+        start = starts()
         refusal = panel.send("panel/migration-review",dict(node=node,source="local",mode="move",
             instance=app["id"],as_instance="received"),400)
-        assert "/var/lib/postgresql/data" in refusal["error"]
+        assert error in refusal["error"]
         def verify_refused(running):
             status = panel.node("backup-status", {"id": app["id"]})
             refused = mutate(panel, "backup-create", id=app["id"], release=app["runtime"]["release"],
                              destination=status["destination"], running=running, confirm=True, expected=400)
-            assert "/var/lib/postgresql/data" in refused["error"]
+            assert error in refused["error"]
             assert panel.node("backup-status", {"id": app["id"]})["total"] == 0
         verify_refused(True)
-        assert root("docker","inspect","--format","{{.Id}}|{{.State.StartedAt}}",pg)==start
+        assert starts() == start
         assert root(*sql, "SELECT answer FROM proof")=="42"
         mutate(panel, "lifecycle", id=app["id"], action="stop")
         app = next(row for row in panel.node("projects") if row["id"] == app["id"])
         assert not app["runtime"]["running"]
         verify_refused(False)
-        assert volume in root("docker","volume","ls","-q").splitlines()
+        assert candidate["Name"] in root("docker","volume","ls","-q").splitlines()
     finally:
         remove(panel,app,True)
         if volume and volume in root("docker","volume","ls","-q").splitlines():
             root("docker","volume","rm",volume)
-    print("ok  mixed named and anonymous volumes stop migration before pausing PostgreSQL")
+    print("ok  backup and migration stop before downtime for", "PGDATA outside named volume" if sibling else "anonymous volume")
 
 
 def copy_sql(panel, original):
     """Reuse the installed database images and marker rows from lab_backup."""
     with tempfile.TemporaryDirectory(prefix="arivo-sql-peer-") as home:
         with peer(panel, Path(home)) as (node, _):
-            reject_anonymous_sql(panel, node)
+            reject_incomplete_sql(panel, node)
+            reject_incomplete_sql(panel, node, sibling=True)
             dest = original["project"] + ":snapshot"
             args = dict(node=node, source="local")
             prefix = "nodes/" + node + "/"

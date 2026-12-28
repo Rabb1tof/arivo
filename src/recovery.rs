@@ -31,26 +31,8 @@ struct Database<'a> {
 
 impl Database<'_> {
     fn directory(&self, path: &str) -> Result<PathBuf> {
-        let path = Path::new(path);
-        ensure!(
-            path.is_absolute()
-                && !path
-                    .components()
-                    .any(|p| matches!(p, std::path::Component::ParentDir)),
-            "Неизвестный каталог базы"
-        );
-        let (volume, _, relative) = self.service["volumes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| {
-                let (name, spec) = m.as_str()?.split_once(':')?;
-                let mount = Path::new(spec.split(':').next()?);
-                Some((name, mount, path.strip_prefix(mount).ok()?))
-            })
-            .max_by_key(|(_, mount, _)| mount.components().count())
-            .context("Каталог работающей базы отсутствует в именованных томах")?;
-        let dir = self.volumes.join(ident(volume)?).join(relative);
+        let (volume, relative) = data::database_volume(self.service, path)?;
+        let dir = self.volumes.join(volume).join(relative);
         ensure!(
             dir.canonicalize()? == dir && fs::symlink_metadata(&dir)?.is_dir(),
             "Каталог базы не найден среди файлов снимка"
@@ -60,9 +42,7 @@ impl Database<'_> {
 
     fn verify(&self, answer: &str) -> Result<()> {
         if self.engine == "postgres" {
-            let (path, id) = answer
-                .split_once('|')
-                .context("PostgreSQL не подтвердил каталог и номер кластера")?;
+            let (path, actual) = data::postgres_location(answer)?;
             let dir = self.directory(path)?;
             let info = regular(&dir, "global/pg_control", 1024 * 1024)?;
             // The first field of PostgreSQL ControlFileData is the native
@@ -72,12 +52,8 @@ impl Database<'_> {
                     .context("Нет номера кластера PostgreSQL")?
                     .try_into()?,
             );
-            let actual = id
-                .parse::<i64>()
-                .context("Не удалось получить номер кластера PostgreSQL")?
-                as u64;
             ensure!(
-                actual != 0 && actual == expected && !regular(&dir, "PG_VERSION", 128)?.is_empty(),
+                actual == expected && !regular(&dir, "PG_VERSION", 128)?.is_empty(),
                 "Запущенный кластер PostgreSQL не совпал с данными снимка"
             );
         } else {
@@ -109,14 +85,7 @@ async fn probe(
     let id = std::str::from_utf8(&result)?.trim();
     ensure!(valid_hash(id), "Восстановленная служба не запустилась");
     if let Some(db) = db {
-        let script = if db.engine == "postgres" {
-            r#"unset PGHOST PGHOSTADDR PGSERVICE PGSERVICEFILE; export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -w -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" -Atc "SELECT current_setting('data_directory'),system_identifier FROM pg_control_system()""#
-        } else {
-            r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; exec mariadb --protocol=socket -uroot -Nse 'SELECT @@datadir'"#
-        };
-        let observed = docker(&["exec", id, "sh", "-ec", script])
-            .await
-            .context("Нет ответа на контрольный запрос к базе")?;
+        let observed = data::database_check(db.engine, db.service, id, &docker).await?;
         db.verify(observed.trim())?;
     }
     if port > 0 {
@@ -570,6 +539,8 @@ mod health_tests {
         postgres.verify("/var/lib/postgresql/17/main|17345")?;
         for reply in [
             "1",
+            "/var/lib/postgresql/17/main|0",
+            "/var/lib/postgresql/17/main|unavailable",
             "/var/lib/postgresql/17/main|54321",
             "/elsewhere|17345",
             "/var/lib/postgresql/../pg/17/main|17345",

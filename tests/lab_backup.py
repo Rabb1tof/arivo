@@ -127,6 +127,22 @@ def file_backup(panel, web, app):
         db.commit()
         db.close()
         root("docker", "cp", str(source), web + ":/data/proof.db")
+    # A writer outside the approved Compose project must block the copy
+    # before even a brief interruption. It must not be stopped by Arivo.
+    mounts = json.loads(root("docker", "inspect", "-f", "{{json .Mounts}}", web))
+    volume = next(row["Name"] for row in mounts if row["Destination"] == "/data")
+    foreign = root("docker", "run", "-d", "--network", "none", "-v", volume + ":/shared",
+                   "arivo-test:local", "/bin/busybox", "sleep", "180")
+    try:
+        refusal = mutate(panel, "backup-create", expected=400, id=app["id"], release=app["runtime"]["release"],
+                         running=True, destination=restored["destination"], confirm=True)
+        assert "сторонним контейнером" in refusal["error"]
+        assert root("docker", "inspect", "-f", "{{.State.Running}}", foreign) == "true"
+        assert root("docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", web) == original
+        assert panel.node("backup-status")["total"] == 0
+    finally:
+        root("docker", "rm", "-f", foreign)
+    print("ok  external volume writer blocks backup before downtime")
     rehearse(panel, app)
     assert root("docker", "exec", web, "/bin/busybox", "cat", "/data/proof") == "persisted"
     assert password not in json.dumps(panel.node("backup-status"))
@@ -138,9 +154,10 @@ def real_sql(panel):
         return
     yaml = """services:
   pg:
-    image: postgres:17-alpine
+    image: docker.io/postgres:17-alpine
     environment:
       POSTGRES_PASSWORD: ${APP_PASSWORD:?}
+      PGDATA: /var/lib/postgresql/data/cluster
     volumes: [pages:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
@@ -148,7 +165,7 @@ def real_sql(panel):
       timeout: 3s
       retries: 30
   db:
-    image: mariadb:11.8
+    image: library/mariadb:11.8
     environment:
       MARIADB_ROOT_PASSWORD: ${APP_PASSWORD:?}
     volumes: [records:/var/lib/mysql]
@@ -170,6 +187,7 @@ volumes:
         targets = app["runtime"]["targets"]
         pg = next(t.split(":",1)[1] for t in targets if "-pg-" in t)
         db = next(t.split(":",1)[1] for t in targets if "-db-" in t)
+        assert root("docker","exec",pg,"psql","-U","postgres","-Atc","SHOW data_directory") == "/var/lib/postgresql/data/cluster"
         root("docker","exec",pg,"psql","-U","postgres","-c","CREATE TABLE proof AS SELECT 42 AS answer")
         root("docker","exec",db,"sh","-ec",
              'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -e "CREATE DATABASE demo; CREATE TABLE demo.proof AS SELECT 42 AS answer"')
