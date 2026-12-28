@@ -9,12 +9,31 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from lab_proxy_wire import Gateway, PANEL
 from lab_services import login_again, stoppable
 from lab_deploy import build_command, hold_build
 
 
 @unittest.skipUnless(sys.platform == "linux", "the fixtures run on Linux")
 class Workers(unittest.TestCase):
+    def test_synchronous_panel_route_writes_wait_for_one_ack_only(self):
+        gateway = Gateway.__new__(Gateway)
+        gateway.tls = object()
+        for action, waits in (("panel/access-confirm", True), ("panel/access-domain", True),
+                              ("nodes/local/overview", False), ("nodes/local/proxy-apply", False)):
+            with self.subTest(action=action), patch("lab_proxy_wire.LocalHTTPS") as connection:
+                conn = connection.return_value
+                conn.getresponse.return_value.status = 200
+                conn.getresponse.return_value.read.return_value = b'{}'
+                gateway.api(PANEL, action)
+                conn.request.assert_called_once()
+                if waits:
+                    conn.sock.settimeout.assert_called_once_with(15)
+                else:
+                    conn.sock.settimeout.assert_not_called()
+                conn.getresponse.assert_called_once()
+                conn.close.assert_called_once()
+
     def test_only_wait_for_the_remaining_part_of_an_already_used_step(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp, "owner")
