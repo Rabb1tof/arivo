@@ -62,11 +62,12 @@ impl Scope {
 }
 
 #[derive(Default)]
-struct Summary<'a> {
+struct Summary {
     count: usize,
     latest: i64,
     checked: i64,
-    protected: Option<&'a str>,
+    protected: Option<String>,
+    previous: bool,
 }
 
 pub(crate) struct Query {
@@ -125,37 +126,65 @@ impl Query {
     }
 
     pub(super) fn page(&self, result: &mut Value, rows: &[Snapshot], keep: usize) -> Result<()> {
+        self.page_from(result, rows, keep, None)
+    }
+
+    pub(super) fn page_from(
+        &self,
+        result: &mut Value,
+        rows: &[Snapshot],
+        keep: usize,
+        repo: Option<&store::Repository>,
+    ) -> Result<()> {
         ensure!(self.allowed(), "Нет доступа к выбранному инстансу");
         if let Some(trials) = result["trials"].as_array_mut() {
             trials.retain(|t| self.visible(field(t, "id")));
         }
-        let mut groups = BTreeMap::<&str, Summary<'_>>::new();
+        let mut groups = BTreeMap::<String, Summary>::new();
         let mut total = 0usize;
         let mut items = Vec::new();
         let mut bytes = 0usize;
-        for row in rows.iter().filter(|r| self.visible(&r.id)) {
-            let group = groups.entry(&row.id).or_default();
+        let mut add = |row: &Snapshot| -> Result<()> {
+            if !self.visible(&row.id) {
+                return Ok(());
+            }
+            let group = groups.entry(row.id.clone()).or_default();
             group.count += 1;
             group.latest = group.latest.max(row.created);
             if row.verified() {
-                if group.checked == 0 && group.count > keep {
-                    group.protected = Some(&row.snapshot);
+                if group.checked == 0 {
+                    group.protected = (group.count > keep).then(|| row.snapshot.clone());
                 }
                 group.checked = group.checked.max(row.checked);
+            } else if row.checked_before() && group.checked == 0 && !group.previous {
+                group.previous = true;
+                group.protected = (group.count > keep).then(|| row.snapshot.clone());
             }
             if self.id.as_ref().is_some_and(|wanted| wanted != &row.id) {
-                continue;
+                return Ok(());
             }
             total += 1;
             if total <= self.offset || items.len() == self.limit || bytes >= ITEM_BYTES {
-                continue;
+                return Ok(());
             }
-            let mut item = row.public();
-            item["protected"] = json!(group.protected == Some(row.snapshot.as_str()));
-            bytes += serde_json::to_vec(&item)?.len();
+            let item = row.public();
+            bytes += serde_json::to_vec(&item)?.len() + 20;
             if bytes <= ITEM_BYTES {
-                items.push(item);
+                items.push(item)
             }
+            Ok(())
+        };
+        if let Some(repo) = repo {
+            repo.scan(|row| add(&row))?;
+        } else {
+            rows.iter().try_for_each(add)?;
+        }
+        for item in &mut items {
+            item["protected"] = json!(
+                groups
+                    .get(field(item, "id"))
+                    .is_some_and(|g| g.protected.as_deref() == item["snapshot"].as_str())
+            );
         }
         let count = groups.len();
         let summaries:Vec<_> = groups.into_iter().skip(self.instances_offset).take(SUMMARY_PAGE)
@@ -206,6 +235,7 @@ impl Query {
                 row["fingerprint"] = json!("");
                 if let Some(obj) = row.as_object_mut() {
                     obj.remove("protected");
+                    obj.remove("recheck");
                 }
                 rows.push(serde_json::from_value(row)?);
             }

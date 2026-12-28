@@ -9,6 +9,7 @@ import uuid
 from control_scenarios import machine, policy
 from http_scenarios import serve, raw, operation
 from automation_scenarios import Controlled, Workflow
+from ssh_identity_scenarios import SshIdentity
 
 
 class Maintenance(unittest.TestCase):
@@ -93,6 +94,41 @@ class Maintenance(unittest.TestCase):
         machine(self.owner,token,"control/panel/job-save",operation(job=spec),403)
         machine(self.owner,token,"control/panel/software",{"node":"local"},403)
 
+    def test_failed_privacy_reset_keeps_settings_and_history_consistent(self):
+        node = self.owner.node
+        node("access-log-save", operation(settings=dict(enabled=True, full_ip=True, identify=True), confirm=True))
+        node("overview")
+        before = node("access-log-settings")
+        prior = node("access-log-full")["items"]
+        self.assertTrue(any(row["actor"] == "owner" and row["client"] == "127.0.0.1" for row in prior))
+        reset = operation(settings=dict(enabled=True), confirm=True,
+                          revision=before["revision"], clear_history=True)
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TRIGGER deny_reset BEFORE DELETE ON requests "
+                       "BEGIN SELECT RAISE(FAIL,'controlled'); END")
+        try:
+            node("access-log-save", reset, 400)
+            current = node("access-log-settings")
+            self.assertEqual(current["revision"], before["revision"])
+            self.assertEqual(current["settings"], before["settings"])
+            self.assertEqual(node("access-log-full")["items"], prior)
+            with sqlite3.connect(self.db) as db:
+                saved, = db.execute("SELECT v FROM kv WHERE k='request-policy'").fetchone()
+                self.assertEqual(json.loads(saved), before["settings"])
+        finally:
+            with sqlite3.connect(self.db) as db:
+                db.execute("DROP TRIGGER deny_reset")
+        node("access-log-save", reset)
+        node("access-log-save", reset, 400)
+        self.assertEqual(node("access-log")["items"], [])
+        node("overview")
+        revision = node("access-log-settings")["revision"]
+        node("access-log-save", operation(settings=before["settings"], revision=revision, confirm=True))
+        after = node("access-log-full")["items"]
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0]["client"], "127.0.0.×")
+        self.assertEqual(after[0]["actor"], "")
+
     def test_clients_are_claims_and_denied_requests_have_a_verified_stage(self):
         node = self.owner.node
         settings = dict(enabled=True, panel=True, user_agent=True, identify=True)
@@ -120,7 +156,12 @@ class Maintenance(unittest.TestCase):
             data=json.dumps(db.execute("SELECT body FROM requests").fetchall())
         for marker in ["never-log-agent-data","203.0.113.222","unrelated.invalid","Mozilla/5.0"]:
             self.assertNotIn(marker,data)
-        node("access-log-save",operation(settings=settings|{"user_agent":False},confirm=True))
+        before = node("access-log-settings")
+        less = settings | {"user_agent":False}
+        node("access-log-save",operation(settings=less,confirm=True,revision=before["revision"]),400)
+        node("access-log-save",operation(settings=less,confirm=True,revision="stale",clear_history=True),400)
+        self.assertTrue(node("access-log")["items"])
+        node("access-log-save",operation(settings=less,confirm=True,revision=before["revision"],clear_history=True))
         self.assertEqual(node("access-log")["items"],[])
         with raw(self.owner, "/api/v1/nodes/local/overview", b"{}", {"User-Agent":"Googlebot/2.0"}) as r:
             self.assertEqual(r.status,200)
@@ -156,7 +197,10 @@ class Maintenance(unittest.TestCase):
         self.assertTrue(all("×" in row["client"] for row in masked["items"]))
         limited=self.panel("api-keys",action="create",name="one-app",policy=policy(zones=["requests"],targets=[{"node":"local","project":"app"}]))["token"]
         self.assertEqual(machine(self.owner,limited,"control/nodes/local/access-log",{})["items"],[])
-        set_policy(enabled=False)
+        revision=self.owner.node("access-log-settings")["revision"]
+        self.owner.node("access-log-save",operation(settings=dict(enabled=False),confirm=True),400)
+        self.owner.node("access-log-save",operation(settings=dict(enabled=False),confirm=True,
+                                                   revision=revision,clear_history=True))
         self.owner.node("overview")
         self.assertEqual(self.owner.node("access-log")["items"],[])
         self.owner.node("access-log-clear",operation(confirm=True))

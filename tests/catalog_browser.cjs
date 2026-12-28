@@ -47,6 +47,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   const status = {
     executor: true,
     installed: true,
+    destination: 'd'.repeat(64),
+    data_verification: true,
     local: '/var/backups/arivo',
     settings: null,
     items: [],
@@ -165,6 +167,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     }
     if (op === 'backup-create') {
       assert.equal(body.release, app.runtime.release);
+      assert.equal(body.destination, status.destination);
+      assert.equal(body.running, app.runtime.running);
       const saved = {
         id,
         snapshot: 'b'.repeat(64),
@@ -179,9 +183,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     }
     if (op === 'backup-verify') {
       assert.equal(body.snapshot, status.items[0].snapshot);
+      assert.equal(body.destination, status.destination);
       if (app.template === 'headscale') assert.equal(body.keep, false);
       status.items[0].checked = 1770000040;
-      return send({ result: { services: 3, volumes: 1, databases: 1, port: 5678 } });
+      return send({
+        result: { data_verified: true, services: 3, volumes: 1, databases: 1, port: 5678 },
+      });
     }
     if (op === 'backup-discard') {
       assert.equal(body.id, archived);

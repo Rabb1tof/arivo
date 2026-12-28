@@ -16,6 +16,7 @@ mod placement;
 #[derive(Default)]
 struct DeploymentGate {
     armed: std::sync::atomic::AtomicBool,
+    publication: std::sync::Mutex<Option<Value>>,
     started: tokio::sync::Notify,
     resume: tokio::sync::Notify,
     calls: AtomicUsize,
@@ -151,15 +152,25 @@ impl Machine {
                         assert!(active.insert(k, result.clone()).is_none());
                         json!(result)
                     }
-                    Task::Inventory if deployment.is_some() => {
+                    Task::Inventory { .. } if deployment.is_some() => {
                         let running = deployment.unwrap().runtime.running;
                         json!([{"name":"shop-web","container":"0".repeat(64),"image":"sample:1",
                             "state":if running{"running"}else{"exited"}}])
                     }
-                    Task::Inventory | Task::SystemUnits => json!([]),
-                    Task::CheckInstance { id, release } => {
+                    Task::Inventory { .. } | Task::SystemUnits => json!([]),
+                    Task::CheckInstance {
+                        id,
+                        release,
+                        expected_config,
+                    } => {
                         assert_eq!(active[&id].runtime.release, release);
-                        json!(active[&id].runtime.running)
+                        assert_eq!(active[&id].config_version(), expected_config);
+                        deployment_gate
+                            .publication
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| json!(active[&id].runtime.running))
                     }
                     Task::Lifecycle {
                         id,

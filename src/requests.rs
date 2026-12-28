@@ -55,6 +55,34 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    fn revision(&self) -> Result<String> {
+        Ok(crate::util::digest(serde_json::to_vec(self)?))
+    }
+    pub(crate) fn check_save(&self, data: &Value, delegated: bool) -> Result<(Self, bool)> {
+        let next: Self = serde_json::from_value(data["settings"].clone())
+            .context("Проверьте параметры журнала")?;
+        next.validate()?;
+        ensure!(
+            data["confirm"] == true,
+            "Подтвердите выбранные источники и срок хранения"
+        );
+        let reset = (self.full_ip && !next.full_ip)
+            || (self.identify && !next.identify)
+            || (self.network && !next.network)
+            || (self.user_agent && !next.user_agent);
+        if reset || delegated || data.get("revision").is_some() {
+            ensure!(
+                data["revision"] == self.revision()?,
+                "Обновите параметры сбора и подтвердите изменения на этом сервере заново"
+            );
+        }
+        ensure!(
+            !reset || data["clear_history"] == true,
+            "Подтвердите удаление всей истории обращений на выбранном сервере"
+        );
+        Ok((next, reset))
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             (1..=90).contains(&self.days) && (1..=1024).contains(&self.mib),
@@ -270,6 +298,9 @@ impl Event {
             }
             .into();
         }
+        if !options.network {
+            self.network.clear();
+        }
         if !options.full_ip {
             self.peer = mask(&self.peer);
             self.client = mask(&self.client);
@@ -289,6 +320,9 @@ pub async fn capture<F: Future<Output = axum::response::Response>>(
     mut event: Event,
     f: F,
 ) -> axum::response::Response {
+    // A long-running request carries metadata for the policy in force at
+    // admission. Do not revive it after a purge or a change in permissions.
+    let generation = log.active.read().unwrap().generation;
     let begin = std::time::Instant::now();
     ATTRIBUTION
         .scope(RefCell::new((String::new(), None)), async move {
@@ -311,7 +345,7 @@ pub async fn capture<F: Future<Output = axum::response::Response>>(
                 }
                 event.client = ip.to_string();
             }
-            log.accept(event);
+            log.accept_since(event, Some(generation));
             result
         })
         .await
@@ -381,8 +415,15 @@ pub fn panel_event(
 }
 
 #[derive(Clone, Default)]
+struct Active {
+    settings: Settings,
+    generation: u64,
+    proxy_through: i64,
+}
+
+#[derive(Clone, Default)]
 pub struct Journal {
-    active: Arc<RwLock<Settings>>,
+    active: Arc<RwLock<Active>>,
     buffer: Arc<Mutex<Vec<Event>>>,
     missing: Arc<AtomicU64>,
     write: Arc<tokio::sync::Mutex<()>>,
@@ -391,14 +432,20 @@ pub struct Journal {
 impl Journal {
     pub fn panel(&self) -> bool {
         let s = self.active.read().unwrap();
-        s.enabled && s.panel
+        s.settings.enabled && s.settings.panel
     }
-    fn accept(&self, mut event: Event) {
-        let s = self.active.read().unwrap();
-        if !s.accepts(&event) {
+    fn accept(&self, event: Event) {
+        self.accept_since(event, None)
+    }
+    fn accept_since(&self, mut event: Event, generation: Option<u64>) {
+        let active = self.active.read().unwrap();
+        if generation.is_some_and(|g| g != active.generation)
+            || !active.settings.accepts(&event)
+            || (event.origin != "panel" && event.ts <= active.proxy_through)
+        {
             return;
         }
-        event.clean(&s);
+        event.clean(&active.settings);
         let mut buffer = self.buffer.lock().unwrap();
         if buffer.len() >= 1024 {
             self.missing.fetch_add(1, Ordering::Relaxed);
@@ -407,19 +454,25 @@ impl Journal {
         buffer.push(event)
     }
     pub async fn start(&self, db: Store, broker: Client) -> Result<()> {
-        *self.active.write().unwrap() = db.load("request-policy").await?.unwrap_or_default();
+        let settings = db.load("request-policy").await?.unwrap_or_default();
+        let proxy_through = db.load("request-proxy-through").await?.unwrap_or_default();
+        *self.active.write().unwrap() = Active {
+            settings,
+            proxy_through,
+            ..Default::default()
+        };
         let log = self.clone();
         tokio::spawn(async move {
             let mut tick = 0u32;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 tick = tick.wrapping_add(1);
-                let options = log.active.read().unwrap().clone();
+                let options = log.active.read().unwrap().settings.clone();
                 if options.enabled
                     && broker.enabled()
                     && tick % 15 == 1
                     && let Ok(access) = broker.run(Task::Permissions).await
-                    && access["schema"] == 1
+                    && matches!(access["schema"].as_u64(), Some(1 | 2))
                     && (access["review"] == false || access["previous"].is_string())
                     && !crate::local_policy::allowed(
                         &access,
@@ -436,7 +489,7 @@ impl Journal {
                             &db,
                             &broker,
                             "access-log-save",
-                            json!({"settings":disabled,"confirm":true}),
+                            json!({"settings":disabled,"confirm":true,"revision":options.revision().ok()}),
                         )
                         .await;
                     *log.warning.lock().unwrap()=match result{
@@ -463,6 +516,9 @@ impl Journal {
     }
     async fn consume(&self, broker: &Client) -> Result<()> {
         let _hold = self.write.lock().await;
+        self.consume_locked(broker).await
+    }
+    async fn consume_locked(&self, broker: &Client) -> Result<()> {
         let data = broker
             .run(Task::Observe {
                 settings: None,
@@ -480,45 +536,188 @@ impl Journal {
         }
         Ok(())
     }
-    async fn flush(&self, db: &Store) -> Result<()> {
-        let _hold = self.write.lock().await;
-        let entries = std::mem::take(&mut *self.buffer.lock().unwrap());
-        let count = entries.len();
-        let policy = self.active.read().unwrap().clone();
-        if let Err(e) = db
-            .run(move |c| {
-                let tx = c.transaction()?;
-                let mut offset = tx.query_row(
-                    "SELECT COALESCE((SELECT id+size FROM requests ORDER BY id DESC LIMIT 1),1)",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )?;
-                for row in entries {
-                    let data = serde_json::to_string(&row)?;
-                    let size = (data.len() + 128) as i64;
-                    tx.execute(
-                        "INSERT INTO requests(id,ts,size,body) VALUES(?1,?2,?3,?4)",
-                        rusqlite::params![offset, row.ts, size, data],
-                    )?;
-                    offset += size;
-                }
+    // Called with the journal write permit. No request waits behind SQLite
+    // while holding the synchronous policy or buffer locks.
+    fn persist(
+        &self,
+        c: &mut rusqlite::Connection,
+        change: Option<&Settings>,
+        reset: bool,
+    ) -> Result<()> {
+        let previous = self.active.read().unwrap().settings.clone();
+        let next = change.unwrap_or(&previous);
+        let tx = c.transaction()?;
+        if change.is_some() || reset {
+            ensure!(
+                crate::store::get::<Settings>(&tx, "request-policy")?.unwrap_or_default()
+                    == previous,
+                "Настройки уже изменились. Откройте их заново"
+            );
+        }
+        if change.is_some() {
+            crate::store::put(&tx, "request-policy", next)?;
+        }
+        if reset {
+            // Leave all in-memory data intact until the whole change is
+            // durable. A delayed proxy batch must also respect this boundary,
+            // including after the next process start. Proxy times are seconds.
+            tx.execute("DELETE FROM requests", [])?;
+            let through = now();
+            crate::store::put(&tx, "request-proxy-through", &through)?;
+            tx.commit()?;
+            let mut active = self.active.write().unwrap();
+            active.settings = next.clone();
+            active.generation = active.generation.wrapping_add(1);
+            active.proxy_through = through;
+            self.buffer.lock().unwrap().clear();
+            self.missing.store(0, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut entries = std::mem::take(&mut *self.buffer.lock().unwrap());
+        let result = (|| -> Result<()> {
+            let mut offset = tx.query_row(
+                "SELECT COALESCE((SELECT id+size FROM requests ORDER BY id DESC LIMIT 1),1)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            for row in &entries {
+                let data = serde_json::to_string(row)?;
+                let size = (data.len() + 128) as i64;
                 tx.execute(
-                    "DELETE FROM requests WHERE id<?1",
-                    [offset - policy.mib * 1024 * 1024],
+                    "INSERT INTO requests(id,ts,size,body) VALUES(?1,?2,?3,?4)",
+                    rusqlite::params![offset, row.ts, size, data],
                 )?;
-                tx.execute(
-                    "DELETE FROM requests WHERE ts<?1",
-                    [now() - policy.days * 86400],
-                )?;
-                tx.commit()?;
-                Ok(())
-            })
-            .await
-        {
-            self.missing.fetch_add(count as u64, Ordering::Relaxed);
-            return Err(e);
+                offset += size;
+            }
+            tx.execute(
+                "DELETE FROM requests WHERE id<?1",
+                [offset - next.mib * 1024 * 1024],
+            )?;
+            tx.execute(
+                "DELETE FROM requests WHERE ts<?1",
+                [now() - next.days * 86400],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // Preserve chronological order if other requests finished during
+            // a failed flush. Only events beyond the normal bound are lost.
+            let mut pending = self.buffer.lock().unwrap();
+            entries.append(&mut pending);
+            self.missing
+                .fetch_add(entries.len().saturating_sub(1024) as u64, Ordering::Relaxed);
+            entries.truncate(1024);
+            *pending = entries;
+            return Err(error);
+        }
+        if *next != previous {
+            let mut active = self.active.write().unwrap();
+            active.settings = next.clone();
+            active.generation = active.generation.wrapping_add(1);
         }
         Ok(())
+    }
+
+    async fn flush(&self, db: &Store) -> Result<()> {
+        let hold = self.write.clone().lock_owned().await;
+        let journal = self.clone();
+        // A cancelled reader can leave its SQLite closure queued. Keep its
+        // permit until the closure finishes so deletion always comes last.
+        db.finish_write(move |c| {
+            let _hold = hold;
+            journal.persist(c, None, false)
+        })
+        .await
+    }
+
+    async fn set_proxy(broker: &Client, policy: &Settings) -> Result<()> {
+        let reply = broker
+            .run(Task::Observe {
+                settings: Some(policy.enabled && policy.proxy),
+                user_agent: policy.user_agent,
+            })
+            .await?;
+        ensure!(reply == true, "Прокси не подтвердил режим сбора обращений");
+        Ok(())
+    }
+
+    async fn change(
+        &self,
+        db: &Store,
+        broker: &Client,
+        previous: Settings,
+        change: Option<Settings>,
+        reset: bool,
+    ) -> Result<Value> {
+        let hold = self.write.clone().lock_owned().await;
+        ensure!(
+            self.active.read().unwrap().settings == previous,
+            "Настройки уже изменились. Откройте их заново"
+        );
+        let (log, db, broker) = (self.clone(), db.clone(), broker.clone());
+        // Before acquiring the permit a cancelled client makes no changes.
+        // After dispatch, finish the commit or compensation even without it.
+        let worker = async move {
+            let _hold = hold;
+            let next = change.as_ref().unwrap_or(&previous);
+            let proxy_change = (previous.enabled && previous.proxy) != (next.enabled && next.proxy)
+                || next.enabled && next.proxy && previous.user_agent != next.user_agent;
+            if proxy_change {
+                ensure!(
+                    broker.enabled(),
+                    "Для журналов прокси нужен установленный исполнитель"
+                );
+            }
+            if reset
+                && previous.enabled
+                && previous.proxy
+                && (change.is_none() || next.enabled && next.proxy)
+            {
+                // Record the old batch in the old buffer. A failed reset
+                // must not discard the events consumed from the proxy.
+                log.consume_locked(&broker).await?;
+            }
+            let write = async {
+                if proxy_change {
+                    Self::set_proxy(&broker, next).await?;
+                }
+                let saved = change.clone();
+                let journal = log.clone();
+                db.finish_write(move |c| journal.persist(c, saved.as_ref(), reset))
+                    .await
+            }
+            .await;
+            if let Err(error) = write {
+                if proxy_change && Self::set_proxy(&broker, &previous).await.is_err() {
+                    let message = "Настройки журнала не сохранены. Возврат режима прокси не подтверждён. Проверьте сбор обращений на сервере";
+                    *log.warning.lock().unwrap() = message.into();
+                    bail!(message);
+                }
+                return Err(error);
+            }
+            let message = if change.is_none() {
+                "Очищен журнал обращений"
+            } else if next.enabled {
+                "Включён журнал обращений"
+            } else {
+                "Журнал обращений отключён"
+            };
+            // Once committed, an audit failure cannot undo the decision or
+            // turn it into a retry of the proxy operation.
+            let audit = db.audit("security", message).await;
+            *log.warning.lock().unwrap() = if audit.is_ok() {
+                String::new()
+            } else {
+                "Изменения применены. Не удалось записать событие в журнал безопасности".into()
+            };
+            Ok(if change.is_some() {
+                json!({"enabled":next.enabled})
+            } else {
+                json!(true)
+            })
+        };
+        tokio::spawn(crate::trace::Trace::current().scope(worker)).await?
     }
 
     pub async fn call(
@@ -528,97 +727,25 @@ impl Journal {
         action: &str,
         data: Value,
     ) -> Result<Value> {
-        let prev = self.active.read().unwrap().clone();
+        let prev = self.active.read().unwrap().settings.clone();
         match action {
             "access-log-settings" => Ok(
-                json!({"settings":prev,"missing":self.missing.load(Ordering::Relaxed),"warning":self.warning.lock().unwrap().clone()}),
+                json!({"settings":prev,"revision":prev.revision()?,"missing":self.missing.load(Ordering::Relaxed),"warning":self.warning.lock().unwrap().clone()}),
             ),
             "access-log-save" => {
-                let next: Settings = serde_json::from_value(data["settings"].clone())
-                    .context("Проверьте параметры журнала")?;
-                next.validate()?;
-                ensure!(
-                    data["confirm"] == true,
-                    "Подтвердите выбранные источники и срок хранения"
-                );
-                let _hold = self.write.lock().await;
-                ensure!(
-                    *self.active.read().unwrap() == prev,
-                    "Настройки уже изменились. Откройте их заново"
-                );
-                if (prev.enabled && prev.proxy) != (next.enabled && next.proxy)
-                    || (next.enabled && next.proxy && prev.user_agent != next.user_agent)
-                {
-                    ensure!(
-                        broker.enabled(),
-                        "Для журналов прокси нужен установленный исполнитель"
-                    );
-                    broker
-                        .run(Task::Observe {
-                            settings: Some(next.enabled && next.proxy),
-                            user_agent: next.user_agent,
-                        })
-                        .await?;
-                }
-                if let Err(e) = db.save("request-policy", &next).await {
-                    if prev.proxy || next.proxy {
-                        let _ = broker
-                            .run(Task::Observe {
-                                settings: Some(prev.enabled && prev.proxy),
-                                user_agent: prev.user_agent,
-                            })
-                            .await;
-                    }
-                    return Err(e);
-                }
-                let reset = (prev.full_ip && !next.full_ip)
-                    || (prev.identify && !next.identify)
-                    || (prev.network && !next.network)
-                    || (prev.user_agent && !next.user_agent);
-                *self.active.write().unwrap() = next.clone();
-                self.warning.lock().unwrap().clear();
-                if reset {
-                    self.buffer.lock().unwrap().clear();
-                    db.run(|c| Ok(c.execute("DELETE FROM requests", [])?))
-                        .await?;
-                }
-                drop(_hold);
-                self.flush(db).await?;
-                db.audit(
-                    "security",
-                    if next.enabled {
-                        "Включён журнал обращений"
-                    } else {
-                        "Журнал обращений отключён"
-                    },
-                )
-                .await?;
-                Ok(json!({"enabled":next.enabled}))
+                let (next, reset) = prev.check_save(&data, false)?;
+                self.change(db, broker, prev, Some(next), reset).await
             }
             "access-log-clear" => {
                 ensure!(data["confirm"] == true, "Подтвердите очистку журнала");
-                let _hold = self.write.lock().await;
-                if prev.enabled && prev.proxy {
-                    broker
-                        .run(Task::Observe {
-                            settings: None,
-                            user_agent: false,
-                        })
-                        .await?;
-                }
-                self.buffer.lock().unwrap().clear();
-                self.missing.store(0, Ordering::Relaxed);
-                db.run(|c| Ok(c.execute("DELETE FROM requests", [])?))
-                    .await?;
-                db.audit("security", "Очищен журнал обращений").await?;
-                Ok(json!(true))
+                self.change(db, broker, prev, None, true).await
             }
             "access-log" | "access-log-full" => {
                 let full = action == "access-log-full";
                 ensure!(!full || prev.full_ip, "Сбор полного IP отключён");
                 self.flush(db).await?;
                 let _hold = self.write.lock().await;
-                let active = self.active.read().unwrap().clone();
+                let active = self.active.read().unwrap().settings.clone();
                 let result = query(db, data, full && active.full_ip, &active).await?;
                 Ok(result)
             }
@@ -677,6 +804,9 @@ async fn query(db: &Store, data: Value, full: bool, settings: &Settings) -> Resu
     }).await
 }
 
+#[cfg(test)]
+#[path = "../tests/cases/request_journal.rs"]
+mod transactions;
 #[cfg(test)]
 mod tests {
     use super::*;

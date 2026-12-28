@@ -67,8 +67,13 @@ import {
   serverTitle,
 } from './sources.js';
 import { destinations, syncDestinations, selected, reviewPlacement } from './placements.js';
+import { instanceState } from './instance-state.js';
 import {
   suggestedPort,
+  editRevision,
+  expectedBinding,
+  verifyDirectBinding,
+  directLegacyHint,
   publicationHint,
   directHint,
   directRisk,
@@ -105,12 +110,14 @@ function sourceKey(f) {
     ...['repo', 'branch', 'directory'].map((k) => f.elements[k].value.trim()),
   ]);
 }
+
 function payloadFor(f, config) {
   const remove = removedKeys(f);
   // Older agents reject unknown fields on preview and deployment.
   const { redirect_aliases, ...base } = config;
   return {
     config: redirect_aliases ? config : base,
+    ...(f.editVersion ? { expected_config: f.editVersion } : {}),
     ...profileRequest(f),
     ...(keepYaml(f) ? { keep_compose: true } : {}),
     edit: f.existing,
@@ -148,7 +155,9 @@ function model(f) {
     env: recipe ? templateEnv(f, env) : method === 'compose' ? composeEnv(f, env) : env,
     ...(!f.direct && method === 'compose' && data.paths.trim()
       ? { paths: readPaths(data.paths) }
-      : {}),
+      : f.editVersion && f.hadPaths
+        ? { paths: [] }
+        : {}),
     port: background(f) ? 0 : Number(data.port),
     publish: data.expose ? Number(data.publish) : 0,
     ...(f.direct && data.expose ? { direct_public: true } : {}),
@@ -749,11 +758,21 @@ export async function editor(signal) {
       const f = $('#deploy-form');
       f.direct = gateway?.engine === 'none' && gateway.managed !== false;
       f.recipe = recipe;
+      if (edit) {
+        f.originalBinding = p;
+        if (!p.config_version) $('#direct-restart').textContent = directLegacyHint;
+        else if (instanceState(p) === 'stopped')
+          $('#direct-restart').textContent =
+            'При изменении только прямого порта инстанс останется остановленным. Новое развёртывание запустит приложение.';
+      }
       f.savedYaml = edit && !!p.inline_compose;
       f.elements.method.disabled = edit || !!recipe;
       if (mine) setupPersonal(f, mine);
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
+      f.editVersion = edit ? p.config_version : '';
+      f.openedRevision = edit ? editRevision(p) : '';
+      f.hadPaths = edit && !!p.paths?.length;
       f.hadPorts = edit && !!p.ports?.length;
       syncDestinations(f);
       f.projectId = edit ? p.id : '';
@@ -1013,13 +1032,32 @@ onForm('deploy', async (data, f) => {
       JSON.stringify(targets) === JSON.stringify(selected(f));
     await validatePort(f);
     if (!current()) return;
+    if (f.existing) {
+      const latest = (await call('projects', {}, undefined, node)).find(
+        (p) => p.id === f.projectId,
+      );
+      if (!current()) return;
+      if (!latest || editRevision(latest) !== f.openedRevision) {
+        invalidatePreview(f);
+        throw Error(
+          'Настройки инстанса изменились. Черновик остался на этой странице. Сверьте домены и порты в актуальных настройках перед повторным запуском.',
+        );
+      }
+      if (f.direct && addressesOnly(f, draft)) {
+        await verifyDirectBinding(latest, instanceState(f.originalBinding), node);
+        if (!current()) return;
+      }
+    }
     if (JSON.stringify(draft) !== JSON.stringify(model(f)))
       throw Error('Настройки изменились. Проверьте запуск заново.');
     if (addressesOnly(f, draft)) {
       checkDomains(f.initial, draft.domains);
       note.textContent = 'Сохраняем адреса без пересборки приложения…';
       submit.textContent = 'Сохраняем…';
-      const changes = { id: f.projectId };
+      const changes = {
+        id: f.projectId,
+        ...expectedBinding(f.originalBinding, f.direct),
+      };
       if (draft.redirect_aliases !== f.initial.redirect_aliases)
         changes.redirect_aliases = draft.redirect_aliases;
       if (draft.publish !== f.initial.publish) {

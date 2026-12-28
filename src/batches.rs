@@ -31,6 +31,8 @@ struct Step {
     warning: String,
     state: String,
     after: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unconfirmed: bool,
     message: String,
     at: i64,
 }
@@ -71,8 +73,19 @@ impl Plan {
         if self.state == "running" || self.state == "stopping" {
             if self.boot != boot {
                 if let Some(i) = self.next() {
-                    self.steps[i].state = "unknown".into();
-                    self.steps[i].message="Панель перезапустилась во время операции. Проверьте релиз перед продолжением.".into();
+                    let step = &mut self.steps[i];
+                    if step.state == "preparing" && !step.unconfirmed {
+                        step.state = "failed".into();
+                        step.message = "Панель перезапустилась до отправки команды. Можно продолжить проверку.".into();
+                    } else {
+                        // Releases before 0.18 didn't persist the dispatch marker.
+                        // A missing receipt is ambiguous on an interrupted apply.
+                        step.unconfirmed = step.after.is_empty();
+                        step.state = "unknown".into();
+                        step.message =
+                            "Панель перезапустилась во время операции. Сверьте активный релиз."
+                                .into();
+                    }
                 }
                 self.state = "paused".into();
                 self.boot = boot;
@@ -94,7 +107,7 @@ impl Plan {
             return None;
         }
         step.state = if step.after.is_empty() {
-            "applying"
+            "preparing"
         } else {
             "verifying"
         }
@@ -122,8 +135,16 @@ impl Plan {
                 .into();
             }
             Err(e) => {
-                step.state = "failed".into();
-                step.message = e.to_string().chars().take(360).collect();
+                let reason = e.to_string().chars().take(240).collect::<String>();
+                if step.unconfirmed {
+                    step.state = "unknown".into();
+                    step.message = format!(
+                        "Установка не подтверждена. Сверьте активный релиз и журнал перед новым планом. {reason}"
+                    );
+                } else {
+                    step.state = "failed".into();
+                    step.message = reason;
+                }
                 self.state = "paused".into();
             }
         }
@@ -131,6 +152,11 @@ impl Plan {
     fn resume(&mut self, start: i64, end: i64) -> Result<()> {
         ensure!(self.state == "paused", "Задание не приостановлено");
         let i = self.next().context("Все шаги завершены")?;
+        ensure!(
+            !self.steps[i].unconfirmed
+                && !(self.steps[i].state == "unknown" && self.steps[i].after.is_empty()),
+            "Установка могла завершиться. Проверьте релиз, завершите очередь и подготовьте новый план"
+        );
         self.steps[i].state = "waiting".into();
         self.start = start;
         self.end = end;
@@ -294,6 +320,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
             warning: field(&reply, "warning").into(),
             state: if changed { "waiting" } else { "unchanged" }.into(),
             after: String::new(),
+            unconfirmed: false,
             message: String::new(),
             at: 0,
         });
@@ -311,21 +338,46 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
     })
 }
 
-async fn checkpoint(s: &Web, id: &str, index: usize, release: &str) -> Result<()> {
-    let _hold = s.maintenance.waves.lock().await;
-    let mut latest = s
-        .node
-        .db
-        .load::<Plan>(KEY)
-        .await?
-        .context("Нет текущего плана")?;
-    ensure!(
-        latest.id == id && latest.next() == Some(index),
-        "Очередь уже изменилась"
-    );
-    latest.steps[index].after = release.to_owned();
-    latest.steps[index].state = "verifying".into();
-    s.node.db.save(KEY, &latest).await
+async fn progress(
+    s: &Web,
+    plan: &Plan,
+    index: usize,
+    apply: impl Fn(&mut Plan) -> Result<()> + Clone + Send + 'static,
+) -> Result<Plan> {
+    let id = plan.id.clone();
+    let boot = plan.boot;
+    let generation = plan.generation;
+    super::commit_progress(
+        &s.node.db,
+        &s.maintenance.waves,
+        KEY,
+        move |latest: &mut Plan| {
+            // A pause during the current step is the only allowed generation change.
+            ensure!(
+                latest.id == id
+                    && latest.boot == boot
+                    && latest.next() == Some(index)
+                    && ((latest.state == "running" && latest.generation == generation)
+                        || (latest.state == "stopping"
+                            && Some(latest.generation) == generation.checked_add(1))),
+                "Очередь уже изменилась"
+            );
+            apply(latest)
+        },
+    )
+    .await
+}
+
+async fn checkpoint(s: &Web, plan: &Plan, index: usize, release: &str) -> Result<()> {
+    let release = release.to_owned();
+    progress(s, plan, index, move |latest| {
+        latest.steps[index].after = release.clone();
+        latest.steps[index].unconfirmed = false;
+        latest.steps[index].state = "verifying".into();
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 
 async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
@@ -340,7 +392,22 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
     if release.is_empty() {
         let review = inspect(s, &t.node, &t.id, work.template, true, false).await?;
         work.approved(&review)?;
-        ensure!(now() < plan.end, "Время начала следующего шага истекло");
+        // Reserve the mutation before sending it. If no receipt arrives,
+        // never dispatch it a second time from the same plan.
+        progress(s, plan, index, move |latest| {
+            ensure!(
+                latest.state == "running" && now() < latest.end,
+                "Остановлено до отправки команды"
+            );
+            ensure!(
+                !latest.steps[index].unconfirmed,
+                "Сначала сверьте состояние инстанса"
+            );
+            latest.steps[index].state = "applying".into();
+            latest.steps[index].unconfirmed = true;
+            Ok(())
+        })
+        .await?;
         let applied = if work.template {
             command(s,&t.node,"template-apply",json!({"id":t.id,"approval":{"plan":review["plan"],"expires":review["expires"],"confirm":true}})).await?
         } else {
@@ -359,7 +426,7 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
         }
         .to_owned();
         ensure!(release != work.release, "Не подтверждён новый релиз");
-        checkpoint(s, &plan.id, index, &release).await?;
+        checkpoint(s, plan, index, &release).await?;
     }
     command(
         s,
@@ -392,31 +459,37 @@ async fn advance(s: &Web) -> Result<bool> {
         };
         (plan, index)
     };
-    let result = step(s, &plan, index).await;
-    let _hold = s.maintenance.waves.lock().await;
-    let mut latest = db.load::<Plan>(KEY).await?.context("Нет задания")?;
-    ensure!(latest.id == plan.id, "План изменился");
-    latest.finish(index, result);
-    latest.generation = latest
-        .generation
-        .checked_add(1)
-        .context("Устаревший номер очереди")?;
-    db.save(KEY, &latest).await?;
-    let item = &latest.steps[index];
-    db.record(
-        "update",
-        Some((
-            &item.target.node,
-            "batch",
-            if item.state == "done" {
-                "done"
-            } else {
-                "failed"
-            },
-        )),
-        format!("{} · {} · {}", item.server, item.target.id, item.message),
-    )
+    let error = step(s, &plan, index).await.err().map(|e| e.to_string());
+    let latest = progress(s, &plan, index, move |latest| {
+        latest.finish(
+            index,
+            error
+                .as_ref()
+                .map_or(Ok(()), |msg| Err(anyhow::anyhow!("{msg}"))),
+        );
+        latest.generation = latest
+            .generation
+            .checked_add(1)
+            .context("Устаревший номер очереди")?;
+        Ok(())
+    })
     .await?;
+    let item = &latest.steps[index];
+    let _ = db
+        .record(
+            "update",
+            Some((
+                &item.target.node,
+                "batch",
+                if item.state == "done" {
+                    "done"
+                } else {
+                    "failed"
+                },
+            )),
+            format!("{} · {} · {}", item.server, item.target.id, item.message),
+        )
+        .await;
     Ok(latest.state == "waiting")
 }
 
@@ -556,6 +629,7 @@ mod tests {
                     warning: String::new(),
                     state: "waiting".into(),
                     after: String::new(),
+                    unconfirmed: false,
                     message: String::new(),
                     at: 0,
                 })
@@ -613,6 +687,35 @@ mod tests {
         assert_eq!(restored.reserve(b, 1204), Some(2));
         restored.finish(2, Ok(()));
         assert_eq!(restored.state, "done");
+    }
+    #[test]
+    fn only_a_verified_receipt_allows_resuming_an_interrupted_application() {
+        for confirmed in [false, true] {
+            let mut q = queue();
+            q.state = "stopping".into();
+            q.steps[0].state = "applying".into();
+            if confirmed {
+                q.steps[0].after = "applied".into();
+            }
+            // Legacy rows lack the dispatch marker entirely.
+            let mut legacy = json!(q);
+            legacy["steps"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("unconfirmed");
+            let mut restored: Plan = serde_json::from_value(legacy).unwrap();
+            let boot = Uuid::new_v4();
+            assert_eq!(restored.reserve(boot, 1300), None);
+            assert_eq!(restored.state, "paused");
+            assert_eq!(restored.resume(1301, 1500).is_ok(), confirmed);
+            if confirmed {
+                assert_eq!(restored.reserve(boot, 1302), Some(0));
+                assert_eq!(restored.steps[0].state, "verifying");
+            } else {
+                restored.steps[0].unconfirmed = false; // already paused by a previous version
+                assert!(restored.resume(1301, 1500).is_err());
+            }
+        }
     }
     #[test]
     fn stale_boot_expired_period_duplicate_or_changed_target_stop_the_queue() {

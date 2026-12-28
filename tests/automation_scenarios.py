@@ -300,6 +300,7 @@ class FakeExecutor:
         self.stop_after_upgrade = False
         self.installed = False
         self.backup = ""
+        self.destination = "d"*64
         self.release = "a"*32
         self.verified = False
         self.version = "1"
@@ -346,9 +347,12 @@ class FakeExecutor:
         if op == "backup":
             action=msg["action"]
             if action=="backup-status":
-                return dict(installed=True,settings=dict(kind="local",namespace="private-value"))
+                return dict(installed=True, data_verification=True, destination=self.destination,
+                            settings=dict(kind="local",namespace="private-value"))
             self.actions.append(action)
             if action=="backup-create":
+                assert msg["data"]["running"] and msg["data"]["destination"] == self.destination
+                assert msg["data"]["release"] == self.release
                 self.backup = "b"*64
                 return dict(id=msg["data"]["id"],release=self.release,snapshot=self.backup)
             self.verified = (msg["data"]["snapshot"]==self.backup)
@@ -413,6 +417,291 @@ class Controlled(PanelCase):
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+
+    def test_direct_port_restarts_discard_inventory_taken_while_container_was_down(self):
+        self.engine.features.extend(["apps","network"])
+        with sqlite3.connect(self.db) as db:
+            item=json.loads(db.execute("SELECT v FROM kv WHERE k='instance:shop:prod'").fetchone()[0])
+            item["config"].update(port=8080, direct=True)
+            db.execute("UPDATE kv SET v=? WHERE k='instance:shop:prod'",(json.dumps(item),))
+        observed = "running"
+        sent = []
+        respond = self.engine.response
+        def switch(msg):
+            nonlocal observed
+            if msg["op"] == "bind":
+                # The discovery loop sees exit between the old and new process.
+                # This transient sample must not represent a completed restart.
+                observed = "exited"
+                self.owner.node("services", {"refresh":True})
+                observed = "running"
+                sent.append(msg["publish"])
+                item["config"].update(publish=msg["publish"], direct_public=msg["direct_public"])
+                return item
+            rows = respond(msg)
+            if msg["op"] == "inventory":
+                next(row for row in rows if row["name"]=="shop")["state"]=observed
+            return rows
+
+        self.engine.response=switch
+        current=self.owner.node("projects")[0]
+        for port in (18083,18084,0):
+            changed=self.owner.node("bind-domains", operation(id=current["id"],publish=port,
+                     direct_public=bool(port),direct_running=True,expected_config=current["config_version"]))
+            current=self.owner.node("projects")[0]
+            self.assertTrue(changed["runtime"]["running"])
+            self.assertTrue(current["runtime"]["running"])
+            self.assertEqual(current["publish"],port)
+            self.assertEqual(current["config_version"],changed["config_version"])
+        self.assertEqual(sent,[18083,18084,0])
+
+    def test_direct_publication_binds_confirmed_downtime_through_api_and_mcp(self):
+        access = policy(zones=["applications", "network"], rights=["read", "change"], mode="ask")
+        self.engine.features.extend(["apps", "network"])
+        token = self.panel("api-keys", action="create", name="direct-port", policy=access)["token"]
+        http = machine(self.owner, token, "openapi.json")["paths"]["/nodes/{node}/bind-domains"]
+        schema = http["post"]["requestBody"]["content"]["application/json"]["schema"]
+        tools = machine(self.owner, token, "mcp",
+                        dict(jsonrpc="2.0", id=3, method="tools/list", params={}))["result"]["tools"]
+        mcp = next(v for v in tools if v["name"] == "node_bind_domains")["inputSchema"]
+        for contract in (schema, mcp):
+            self.assertIn("expected_config", contract["required"])
+            field = contract["properties"]["direct_running"]
+            self.assertEqual(field["type"], "boolean")
+            self.assertIn("перезапуск", field["description"])
+
+        observed = "running"
+        sent = []
+        respond = self.engine.response
+        with sqlite3.connect(self.db) as db:
+            item = json.loads(db.execute("SELECT v FROM kv WHERE k='instance:shop:prod'").fetchone()[0])
+        item["config"].update(port=8080, direct=True)
+
+        def save():
+            with sqlite3.connect(self.db) as db:
+                db.execute("UPDATE kv SET v=? WHERE k='instance:shop:prod'", (json.dumps(item),))
+            self.owner.node("services", {"refresh": True})
+
+        def observe(msg):
+            if msg["op"]=="network" and msg.get("action")=="proxy":
+                return {"engine":"none","pending":None,"trial":None}
+            if msg["op"] == "bind":
+                sent.append((msg["publish"], msg.get("direct_running")))
+                item["config"].update(publish=msg["publish"], direct_public=msg["direct_public"])
+                return item
+            rows = respond(msg)
+            if msg["op"] == "inventory":
+                next(row for row in rows if row["name"] == "shop")["state"] = observed
+            return rows
+
+        self.engine.response = observe
+        save()
+        project = self.owner.node("projects")[0]
+        body = dict(id=project["id"], publish=18083, direct_public=True,
+                    expected_config=project["config_version"])
+        for missing in ({}, {"direct_running":None}, {"direct_running":"false"}, {"direct_running":False}):
+            self.owner.node("bind-domains", operation(**(body | missing)), 400)
+        path = "control/nodes/local/bind-domains"
+        pending = machine(self.owner, token, path, operation(**body, direct_running=True), 202)
+        self.assertIn("перезапуститься", pending["summary"]["Простой"])
+        observed = "unknown"
+        save()
+        self.assertTrue(self.owner.node("projects")[0]["runtime"]["unknown"])
+        self.owner.node("bind-domains", operation(**body, direct_running=True), 400)
+        self.panel("decision", 400, id=pending["operation_id"], approve=True)
+        self.assertEqual(sent, [])
+        observed = "running"
+        save()
+        pending = machine(self.owner, token, path, operation(**body, direct_running=True), 202)
+        self.panel("decision", id=pending["operation_id"], approve=True)
+        self.assertEqual(sent, [(18083, True)])
+        observed = "exited"
+        item["runtime"]["running"] = False
+        save()
+        stopped = self.owner.node("projects")[0]
+        query = operation(node="local", id=project["id"], publish=0, direct_running=False,
+                          expected_config=stopped["config_version"])
+        rpc = dict(jsonrpc="2.0", id=7, method="tools/call",
+                   params=dict(name="node_bind_domains", arguments=query))
+        result = machine(self.owner, token, "mcp", rpc)["result"]
+        self.assertFalse(result["isError"])
+        removal = json.loads(result["content"][0]["text"])
+        self.assertIn("остановленного", removal["summary"]["Простой"])
+        self.panel("decision", id=removal["operation_id"], approve=True)
+        self.assertEqual(sent, [(18083, True), (0, False)])
+
+    def test_delegated_binding_requires_a_live_mode_and_exact_revision_before_approval(self):
+        access = policy(zones=["applications", "network"], rights=["read", "change"], mode="allow")
+        self.engine.features.extend(["apps", "network"])
+        token = self.panel("api-keys", action="create", name="check-bindings", policy=access)["token"]
+        path="control/nodes/local/bind-domains"
+        proxy={"engine":"none","pending":None,"trial":None}
+        sent=[]
+        observed="running"
+        respond=self.engine.response
+        def fake(msg):
+            if msg["op"]=="network" and msg.get("action")=="proxy":
+                return dict(proxy)
+            if msg["op"]=="bind":
+                sent.append(msg)
+                return item
+            result=respond(msg)
+            if msg["op"]=="inventory":
+                next(row for row in result if row["name"]=="shop")["state"]=observed
+            return result
+        self.engine.response=fake
+        with sqlite3.connect(self.db) as db:
+            item=json.loads(db.execute("SELECT v FROM kv WHERE k='instance:shop:prod'").fetchone()[0])
+        item["config"].update(port=8080, direct=True)
+        def save():
+            with sqlite3.connect(self.db) as db:
+                db.execute("UPDATE kv SET v=? WHERE k='instance:shop:prod'",(json.dumps(item),))
+            self.owner.node("services",{"refresh":True})
+            return self.owner.node("projects")[0]
+        project=save()
+        self.assertTrue(project["runtime"]["running"])
+        valid=dict(id=project["id"],publish=18082,direct_public=True,direct_running=True,
+                   expected_config=project["config_version"])
+        def rejected(query):
+            machine(self.owner,token,path,operation(**query),400)
+            rpc=dict(jsonrpc="2.0",id=4,method="tools/call",
+                     params=dict(name="node_bind_domains",arguments=operation(node="local",**query)))
+            reply=machine(self.owner,token,"mcp",rpc)["result"]
+            self.assertTrue(reply["isError"])
+            self.assertEqual(sent,[])
+        for field in ("expected_config","direct_running"):
+            missing=valid.copy()
+            del missing[field]
+            rejected(missing)
+        for value in (None,"",0,"1"*63,"x"*64,"0"*64):
+            rejected(valid|dict(expected_config=value))
+        for value in (None,"",0,"false",False):
+            rejected(valid|dict(direct_running=value))
+        rejected(valid|dict(direct_public=False))
+        for observation in ("exited","unknown"):
+            observed=observation
+            latest=save()
+            self.assertFalse(latest["runtime"]["running"])
+            rejected(valid)
+            if observation=="unknown":
+                self.assertTrue(latest["runtime"]["unknown"])
+                rejected(valid|dict(direct_running=False))
+        observed="running"
+        for field,value in (("publication_pending",True),("recovery","stop")):
+            item["runtime"][field]=value
+            save()
+            rejected(valid)
+            del item["runtime"][field]
+        save()
+        for state in ({"engine":"caddy"},{"engine":"traefik"},{"engine":"unsupported"},
+                      {"engine":"none","pending":{"ticket":"trial"}},{"engine":"none","managed":False}):
+            proxy.clear()
+            proxy.update(state)
+            rejected(valid)
+        self.assertEqual(self.panel("inbox",action="list")["decisions"],0)
+        proxy.clear()
+        proxy["engine"]="none"
+        changed=machine(self.owner,token,path,operation(**valid),202)
+        observed="exited"
+        save()
+        self.panel("decision",400,id=changed["operation_id"],approve=True)
+        self.assertEqual(sent,[])
+        observed="running"
+        save()
+        proposal=machine(self.owner,token,path,operation(**valid),202)
+        proxy["engine"]="caddy"
+        self.panel("decision",400,id=proposal["operation_id"],approve=True)
+        self.assertEqual(sent,[])
+        # A proxied edit does not request a restart and does not send the
+        # direct-only flag. Switching engines still invalidates its approval.
+        item["config"]["direct"]=False
+        project=save()
+        normal=dict(id=project["id"],publish=18082,expected_config=project["config_version"])
+        rejected(normal|dict(direct_running=True))
+        rejected(normal|dict(direct_public=True))
+        rejected(normal|dict(previous_domains=["stale.example.test"]))
+        rejected(normal|dict(domains=["current.example.test"],redirect_aliases=True))
+        rejected(normal|dict(domains=["current.example.test","current.example.test"]))
+        proposal=machine(self.owner,token,path,operation(**normal),202)
+        proxy["engine"]="traefik"
+        self.panel("decision",400,id=proposal["operation_id"],approve=True)
+        self.assertEqual(sent,[])
+        domains=[f"site{i}.example.test" for i in range(34)]
+        proposal=machine(self.owner,token,path,operation(**normal,domains=domains,redirect_aliases=True),202)
+        self.assertEqual(proposal["summary"]["domains"],domains)
+        self.assertEqual(proposal["summary"]["Переход на основной домен"],"Включить")
+        self.panel("decision",id=proposal["operation_id"],approve=True)
+        self.assertEqual(len(sent),1)
+        self.assertEqual(sent[0]["expected_config"],normal["expected_config"])
+        self.assertNotIn("direct_running",sent[0])
+        self.assertEqual(sent[0]["domains"],domains)
+        self.assertTrue(sent[0]["redirect_aliases"])
+
+    def test_backup_create_asks_owner_and_rechecks_the_exact_destination(self):
+        access = policy(zones=["applications", "backups"], rights=["read", "change"], mode="ask")
+        token = self.panel("api-keys", action="create", name="approve-backup", policy=access)["token"]
+        path = "control/nodes/local/backup-create"
+        project = self.owner.node("projects")[0]
+        self.assertEqual(project["publish"], 0)
+        self.assertTrue(project["runtime"]["running"])
+        body = dict(id=project["id"], release=project["runtime"]["release"],
+                    destination=self.engine.destination, running=True, confirm=True)
+        for override in ({"release": "9"*32}, {"destination": "f"*64}, {"running": False}):
+            machine(self.owner, token, path, operation(**(body | override)), 400)
+        pending = machine(self.owner, token, path, operation(**body), 202)
+        self.assertEqual(pending["state"], "pending")
+        self.assertIn(body["destination"][:12], pending["summary"].values())
+        self.assertTrue(any("Остановка" in str(v) for v in pending["summary"].values()))
+        self.assertEqual(self.engine.actions, [])
+        self.engine.destination = "e"*64
+        self.panel("decision", 400, id=pending["operation_id"], approve=True)
+        self.assertEqual(self.engine.actions, [])
+        query = operation(**(body | dict(destination=self.engine.destination)))
+        fresh = machine(self.owner, token, path, query, 202)
+        self.assertEqual(fresh["state"], "pending")
+        self.assertEqual(self.engine.actions, [])
+        self.panel("decision", id=fresh["operation_id"], approve=True)
+        self.assertEqual(self.engine.actions, ["backup-create"])
+        self.assertEqual(machine(self.owner, token, path, query)["state"], "done")
+        self.assertEqual(self.engine.actions, ["backup-create"])
+
+    def test_backup_create_cannot_be_reviewed_when_runtime_is_unknown(self):
+        access = policy(zones=["applications", "backups"], rights=["read", "change"], mode="ask")
+        token = self.panel("api-keys", action="create", name="unknown-backup", policy=access)["token"]
+        respond = self.engine.response
+
+        def missing_shop(msg):
+            result = respond(msg)
+            if msg["op"] == "inventory":
+                return dict(partial=True, items=[item for item in result if item["name"] != "shop"])
+            return result
+
+        self.engine.response = missing_shop
+        self.owner.node("services", {"refresh": True})
+        project = self.owner.node("projects")[0]
+        self.assertTrue(project["runtime"]["unknown"])
+        self.assertFalse(project["runtime"]["running"])
+        args = operation(id=project["id"], release=project["runtime"]["release"],
+                         destination=self.engine.destination, running=False, confirm=True)
+        reply = machine(self.owner, token, "control/nodes/local/backup-create", args, 400)
+        self.assertIn("не подтверждено", reply["error"])
+        self.assertEqual(self.panel("inbox")["decisions"], 0)
+        self.assertEqual(self.engine.actions, [])
+
+    def test_blocked_connection_stays_blocked_for_repository_detection(self):
+        self.engine.features.extend(["apps","connections"])
+        calls=[]
+        saved=self.engine.response
+        def track(msg):
+            if msg["op"]=="detect":calls.append("detect")
+            return saved(msg)
+        self.engine.response=track
+        for mode in ["deny","ask"]:
+            _,token=self.issue(["applications","integrations"],["read","install"],rules=[
+                dict(node="local",resource="",operation="node.source-access",mode=mode)])
+            machine(self.owner,token,"control/nodes/local/detect",dict(repo="https://fixture.invalid/review.git",
+                project="shop",branch="main",git_access="test-connection"),403)
+        self.assertEqual(calls,[])
 
     def test_workflow_options_and_nested_actions_exclude_explicitly_hidden_instances(self):
         zones=["profiles","maintenance","servers","applications","backups","automation","app-updates"]
@@ -502,6 +791,10 @@ class Controlled(PanelCase):
     def test_explicit_pause_survives_a_stale_edit_and_duplicate_requests(self):
         spec=dict(title="Nightly",action="backup",instance="shop:prod",targets=["local"],
                   cron="0 3 * * *",zone="UTC",notify=True,window_minutes=7)
+        self.panel("job-save",400,job=spec)
+        spec["backup"] = dict(destination=self.engine.destination, running=True, release=self.engine.release)
+        for stale in [dict(running=False),dict(destination="e"*64),dict(release="c"*32)]:
+            self.panel("job-save",400,job=spec | {"backup": spec["backup"] | stale})
         saved=self.panel("job-save",job=spec)
         self.assertEqual(saved["revision"],1)
         old={"id":saved["id"],"revision":saved["revision"]}
@@ -634,6 +927,111 @@ class Controlled(PanelCase):
         run=self.check_rule(self.restart())
         self.assertEqual(run["last"]["status"],"done")
         self.assertEqual(self.engine.restarts,1)
+
+    def block_final_write(self,key):
+        self.assertIn(key,("application-wave","care-plan"))
+        with sqlite3.connect(self.db) as con:
+            con.execute(f"""CREATE TRIGGER paused_write BEFORE UPDATE ON kv WHEN OLD.k='{key}'
+                AND json_extract(OLD.v,'$.state') IN ('running','stopping')
+                AND json_extract(NEW.v,'$.state') NOT IN ('running','stopping')
+                BEGIN SELECT RAISE(FAIL,'temporarily unavailable'); END""")
+
+    def allow_final_write(self):
+        with sqlite3.connect(self.db) as con:
+            con.execute("DROP TRIGGER IF EXISTS paused_write")
+
+    def test_completed_work_survives_failed_final_write_without_replaying_the_package_operation(self):
+        applied=threading.Event()
+        respond=self.engine.response
+        def fail_final(msg):
+            result=respond(msg)
+            if msg.get("action")=="package-upgrade":
+                self.block_final_write("care-plan")
+                applied.set()
+            return result
+        self.engine.response=fail_final
+        self.engine.verified=True
+        server=dict(node="local",packages=["tree:amd64"],apps=["shop:prod"])
+        draft=self.panel("care-plan",servers=[server],min_free_mib=1)
+        self.panel("care-start",id=draft["id"],confirm=True,impact=True,**draft["spec"])
+        try:
+            self.assertTrue(applied.wait(20))
+            time.sleep(.35)
+            current=self.panel("care-status")["plan"]
+            self.assertEqual(current["state"],"running")
+            self.panel("care-stop",id=current["id"],cycle=current["cycle"],confirm=True)
+            self.assertEqual(self.panel("care-status")["plan"]["state"],"stopping")
+        finally:
+            self.allow_final_write()
+        settled=self.wait_plan("paused")
+        self.assertEqual(settled["steps"][1]["state"],"done")
+        self.assertEqual(self.engine.actions,["package-upgrade"])
+        self.panel("care-resume",id=draft["id"],cycle=settled["cycle"],confirm=True,impact=True)
+        self.wait_plan("done")
+        self.assertEqual(self.engine.actions,["package-upgrade","deploy","check_instance"])
+
+    def test_wave_retries_failed_status_across_a_pause_then_verifies_the_same_release(self):
+        self.engine.verified=True
+        checked=threading.Event()
+        respond=self.engine.response
+        def fail_check(msg):
+            result=respond(msg)
+            if msg.get("op")=="check_instance" and not checked.is_set():
+                self.block_final_write("application-wave")
+                checked.set()
+                raise ValueError("controlled health check failure")
+            return result
+        self.engine.response=fail_check
+        targets=[dict(node="local",id="shop:prod")]
+        review=self.panel("app-update-plan",targets=targets)
+        self.panel("app-update-start",id=review["id"],targets=targets,created=review["created"],
+                   start=review["start"],end=review["end"],confirm=True,reviewed=True)
+        def until(state):
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                current=self.panel("app-update-status")["plan"]
+                if current["state"]==state:return current
+                time.sleep(.08)
+            self.fail((state,current["state"]))
+        try:
+            self.assertTrue(checked.wait(20))
+            time.sleep(.35)
+            current=until("running")
+            self.panel("app-update-stop",id=current["id"],intent="pause",generation=current["generation"],confirm=True)
+            until("stopping")
+        finally:
+            self.allow_final_write()
+        settled=until("paused")
+        self.assertEqual(settled["steps"][0]["state"],"failed")
+        self.assertEqual(settled["steps"][0]["after"],self.engine.release)
+        self.panel("app-update-resume",id=review["id"],generation=settled["generation"],confirm=True)
+        until("done")
+        self.assertEqual(self.engine.actions,["deploy","check_instance","check_instance"])
+
+    def test_wave_lost_deploy_result_requires_reconciliation_before_a_new_plan(self):
+        self.engine.verified=True
+        respond=self.engine.response
+        def lose_reply(msg):
+            result=respond(msg)
+            if msg.get("op")=="deploy":
+                raise ValueError("controlled unconfirmed result")
+            return result
+        self.engine.response=lose_reply
+        targets=[dict(node="local",id="shop:prod")]
+        review=self.panel("app-update-plan",targets=targets)
+        self.panel("app-update-start",id=review["id"],targets=targets,created=review["created"],
+                   start=review["start"],end=review["end"],confirm=True,reviewed=True)
+        for _ in range(150):
+            state=self.panel("app-update-status")["plan"]
+            if state["state"]=="paused":break
+            time.sleep(.1)
+        self.assertEqual(state["state"],"paused")
+        self.assertTrue(state["steps"][0]["unconfirmed"])
+        self.assertEqual(state["steps"][0]["state"],"unknown")
+        self.panel("app-update-resume",400,id=state["id"],generation=state["generation"],confirm=True)
+        cancelled=self.panel("app-update-stop",id=state["id"],generation=state["generation"],intent="cancel",confirm=True)
+        self.assertEqual(cancelled["state"],"cancelled")
+        self.assertEqual(self.engine.actions,["deploy"])
 
     def test_ordered_copies_verification_packages_and_application(self):
         server=dict(node="local",services=["docker:fixture"],backups=["shop:prod"],

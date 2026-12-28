@@ -321,6 +321,29 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
             .is_err()
     );
     assert!(first.deployment(key).await?.runtime.running);
+    // Same release and a live process are insufficient after a failed
+    // publication. The mTLS destination must refuse before calling Stop.
+    let mut pending = dest.clone();
+    pending.runtime.publication_pending = true;
+    second.db.save("instance:site:prod", &pending).await?;
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    assert!(first.deployment(key).await?.runtime.running);
+    pending.runtime.publication_pending = false;
+    pending
+        .config
+        .domains
+        .push("changed.example.test".to_owned());
+    second.db.save("instance:site:prod", &pending).await?;
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    assert!(first.deployment(key).await?.runtime.running);
     second.db.save("instance:site:prod", &dest).await?;
     first.db.save("instance:site:prod", &changed).await?;
     assert!(
@@ -556,5 +579,110 @@ async fn lost_deploy_ack_requires_both_receipt_and_live_release_before_stopping_
         "stopped"
     );
     assert!(!c.hub.node.deployment("site:prod").await?.runtime.running);
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_route_handover_requires_explicit_owner_attestation_for_exact_fresh_destination()
+-> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let mut cfg = draft();
+    cfg["domains"] = json!(["app.example.test", "alias.example.test"]);
+    let create = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"deploy","targets":[c.first.id],"config":cfg}),
+    )
+    .await?;
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":create["id"],"config":cfg}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &create["id"]).await?["state"], "done");
+    let plan = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"move","source":c.first.id,
+        "targets":[c.second.id],"instance":"site:prod","data_ready":true}),
+    )
+    .await?;
+    let id = &plan["id"];
+    invoke(&c, &store, "placement-start", json!({"id":id})).await?;
+    assert_eq!(done(&c, &store, id).await?["state"], "done");
+    let primary = &c.first.machine.node;
+    let check = json!({"id":id,"review_stop":true});
+    let stop = json!({"id":id,"confirm_stop":true});
+    // A prior agent acknowledged only process health, not the route type.
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    let response = &c.second.machine.gate.publication;
+    *response.lock().unwrap() =
+        Some(json!({"verified":true,"external":["app.example.test"],"publication":"a".repeat(64)}));
+    let refused = store
+        .delegated_stop(&c.hub.node, &c.fleet, id.as_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("Владельцу") && !refused.to_string().contains("example.test")
+    );
+    let first = invoke(&c, &store, "placements", check.clone()).await?;
+    assert_eq!(first["stop_check"]["external"], json!(["app.example.test"]));
+    assert!(first["stop_check"]["expires"].as_i64().unwrap() > now());
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    let mut confirm = stop.clone();
+    confirm["external_ticket"] = first["stop_check"]["ticket"].clone();
+    assert!(
+        invoke(&c, &store, "placement-stop", confirm.clone())
+            .await
+            .is_err()
+    );
+    confirm["confirm_external"] = json!(true);
+    let next = invoke(&c, &store, "placements", check.clone()).await?;
+    assert_ne!(first["stop_check"]["ticket"], next["stop_check"]["ticket"]);
+    assert!(
+        invoke(&c, &store, "placement-stop", confirm.clone())
+            .await
+            .is_err()
+    );
+    confirm["external_ticket"] = next["stop_check"]["ticket"].clone();
+    let ordinary = invoke(&c, &store, "placements", json!({"id":id})).await?;
+    assert!(ordinary["stop_check"].is_null());
+    *response.lock().unwrap() =
+        Some(json!({"verified":true,"external":["app.example.test"],"publication":"b".repeat(64)}));
+    assert!(
+        invoke(&c, &store, "placement-stop", confirm.clone())
+            .await
+            .is_err()
+    );
+    *response.lock().unwrap() = Some(
+        json!({"verified":true,"external":["alias.example.test"],"publication":"a".repeat(64)}),
+    );
+    assert!(
+        invoke(&c, &store, "placement-stop", confirm.clone())
+            .await
+            .is_err()
+    );
+    assert!(primary.deployment("site:prod").await?.runtime.running);
+    let reviewed = invoke(&c, &store, "placements", check).await?;
+    confirm["external_ticket"] = reviewed["stop_check"]["ticket"].clone();
+    assert_eq!(
+        invoke(&c, &store, "placement-stop", confirm.clone()).await?["state"],
+        "stopped"
+    );
+    assert!(!primary.deployment("site:prod").await?.runtime.running);
+    assert!(invoke(&c, &store, "placement-stop", confirm).await.is_err());
     Ok(())
 }

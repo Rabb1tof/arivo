@@ -322,12 +322,13 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
         ));
     }
     let projects = command(s, node, "projects", json!({})).await?;
-    ensure!(
-        projects.as_array().is_some_and(|rows| rows
-            .iter()
-            .any(|p| p["id"] == id && p["method"] == "compose")),
-        "Выберите инстанс Compose на целевом сервере"
-    );
+    let selected = projects
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|p| p["id"] == id && p["method"] == "compose")
+        })
+        .context("Выберите инстанс Compose на целевом сервере")?;
     let status = command(s, node, "backup-status", json!({})).await?;
     if status["installed"] != true || !status["settings"].is_object() {
         return Ok(row.manual(
@@ -335,6 +336,7 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
             "Сначала настройте хранилище и пароль для этого сервера",
         ));
     }
+    let target = crate::backups::Approval::from_status(&status, &selected["runtime"])?;
     let current = s
         .node
         .db
@@ -347,6 +349,8 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
             && job["zone"] == goal.zone
             && job["paused"] == false
             && job["verify"] == goal.verify
+            && job["backup"]["destination"] == target.destination
+            && job["backup"]["running"] == target.running
         {
             row.state = "matched";
             row.before.clone_from(&row.desired);
@@ -356,8 +360,16 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
         }
     } else {
         row.impact = true;
-        row.reason = "При создании копии приложение ненадолго останавливается.".into();
-        row.request = json!({"job":{"title":format!("Резервная копия · {id}"),"targets":[node],"action":"backup","instance":id,"verify":goal.verify,
+        row.reason = format!(
+            "Хранилище · {}. {}",
+            &target.destination[..12],
+            if target.running {
+                "При создании копии приложение временно останавливается."
+            } else {
+                "Инстанс останется остановленным."
+            }
+        );
+        row.request = json!({"job":{"title":format!("Резервная копия · {id}"),"targets":[node],"action":"backup","instance":id,"verify":goal.verify,"backup":target,
             "cron":goal.cron,"zone":goal.zone,"paused":false,"notify":true}});
     }
     Ok(row)

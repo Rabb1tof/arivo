@@ -43,6 +43,11 @@ features! {
     Network, "network", "Сеть, домены, прокси и публикация портов", (0,1,0);
     Firewall, "firewall", "Изменение правил межсетевого экрана UFW", (0,1,0);
     Ssh, "ssh", "Временный доступ по SSH", (0,12,0);
+    SshAdmin, "ssh-admin", "Настройки SSH, ключи без ограничения срока и завершение сеансов", (0,18,0);
+    SshPassword, "ssh-password", "Смена паролей управляемых пользователей Linux", (0,18,0);
+    SshMfa, "ssh-mfa", "Двухфакторный вход SSH (также нужны настройки SSH)", (0,18,0);
+    SshProtection, "ssh-protection", "Защита SSH и блокировки Fail2ban", (0,18,0);
+    SshTerminal, "ssh-terminal", "Веб-терминал SSH для обычных пользователей Linux", (0,18,0);
     LinuxUsers, "linux-users", "Управление пользователями и группами Linux", (0,12,1);
     Clients, "clients", "Доступ клиентов VPN и прокси", (0,17,0);
     Mount, "mount", "Монтирование подготовленных разделов", (0,10,0);
@@ -140,7 +145,7 @@ impl Choice {
 impl Limits {
     fn observe() -> Self {
         Self {
-            schema: 1,
+            schema: 2,
             enabled: BTreeSet::new(),
             review: false,
             previous: None,
@@ -256,7 +261,28 @@ impl Limits {
             Task::PrivateAccess { .. } | Task::PanelDomain { .. } | Task::RetryHttps { .. } => {
                 self.require(Network)
             }
-            Task::SshAccess { action, .. } if action == "ssh-apply" => self.require(Ssh),
+            Task::SshTerminal(_) => self.require(SshTerminal),
+            Task::SshAccess { action, .. } => match action.as_str() {
+                "ssh-users" | "ssh-access" | "ssh-plan" | "ssh-config-revert"
+                | "ssh-mfa-revert" => Ok(()),
+                "ssh-apply" => self.require(Ssh),
+                "ssh-protection"
+                | "ssh-protection-sample"
+                | "ssh-protection-plan"
+                | "ssh-protection-apply" => self.require(SshProtection),
+                "ssh-password-plan" | "ssh-password-apply" => {
+                    self.require(LinuxUsers)?;
+                    self.require(SshPassword)
+                }
+                "ssh-admin-access" | "ssh-key-plan" | "ssh-key-apply" | "ssh-session-plan"
+                | "ssh-session-apply" | "ssh-config" | "ssh-config-plan" | "ssh-config-apply"
+                | "ssh-config-confirm" | "ssh-diagnose" => self.require(SshAdmin),
+                "ssh-mfa-plan" | "ssh-mfa-apply" | "ssh-mfa-confirm" => {
+                    self.require(SshAdmin)?;
+                    self.require(SshMfa)
+                }
+                _ => anyhow::bail!("Неизвестное действие SSH"),
+            },
             Task::LinuxAccounts { action, .. }
                 if action == "linux-account-apply" || action == "linux-account-delete" =>
             {
@@ -294,7 +320,6 @@ impl Limits {
             | Task::MonitorSites
             | Task::Infrastructure
             | Task::LinuxAccounts { .. }
-            | Task::SshAccess { .. }
             | Task::Advisories { .. }
             | Task::PersonalPreview { .. }
             | Task::DependencyEdit { publish: false, .. }
@@ -303,7 +328,7 @@ impl Limits {
             | Task::Backup { .. }
             | Task::Observe { .. }
             | Task::Software
-            | Task::Inventory
+            | Task::Inventory { .. }
             | Task::DeploymentIndex
             | Task::PendingRemovals
             | Task::DeployTools { .. }
@@ -371,6 +396,8 @@ pub fn advertised(node: &Value, op: &crate::permission::Op) -> bool {
 
 pub fn check(public: &Value, feature: Feature) -> Result<()> {
     let other = match feature {
+        Feature::SshPassword => Some(Feature::LinuxUsers),
+        Feature::SshMfa => Some(Feature::SshAdmin),
         Feature::AutoDeploy => Some(Feature::Apps),
         Feature::AutoCleanup => Some(Feature::Cleanup),
         Feature::AutoRestart => Some(Feature::Services),
@@ -412,11 +439,25 @@ fn read(dir: &Path) -> Result<Option<Limits>> {
     );
     let policy: Limits =
         serde_json::from_slice(&fs::read(path)?).context("Проверьте локальный файл разрешений")?;
-    ensure!(
-        policy.schema == 1,
-        "Неподдерживаемый формат локальных разрешений"
-    );
-    Ok(Some(policy))
+    Ok(Some(upgrade_schema(policy)?))
+}
+
+// Keep the original file byte-for-byte until a local administrator saves
+// settings. Even a hand-edited v1 list cannot implicitly opt into v2 rights.
+fn upgrade_schema(mut policy: Limits) -> Result<Limits> {
+    match policy.schema {
+        1 => {
+            policy.enabled.retain(|f| f.since() < (0, 18, 0));
+            if !policy.review {
+                policy.previous = Some("0.17.x".into());
+            }
+            policy.review = true;
+            policy.schema = 2;
+        }
+        2 => {}
+        _ => anyhow::bail!("Неподдерживаемый формат локальных разрешений"),
+    }
+    Ok(policy)
 }
 
 fn installed_version(bin: &Path) -> Option<String> {
@@ -509,7 +550,7 @@ fn list(out: &mut impl Write, policy: &Limits) -> Result<()> {
         } else {
             writeln!(
                 out,
-                "Сверьте разрешения. Исходная версия пока не определена."
+                "Сверьте разрешения. Новые возможности отключены до явного выбора."
             )?;
         }
     }
@@ -545,6 +586,12 @@ fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -
             limits.enabled.len(),
             Feature::value_variants().len()
         )?;
+        if limits.enabled.contains(&Feature::SshTerminal) {
+            writeln!(
+                out,
+                "Владелец сможет открыть терминал SSH через HTTPS после входа в Linux. Управление SSH может изменить способы входа."
+            )?;
+        }
         if limits.enabled.contains(&Feature::UnlimitedWrites) {
             writeln!(
                 out,
@@ -773,6 +820,46 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_permissions_never_promotes_a_short_ssh_grant() -> Result<()> {
+        let mut old = Limits::observe();
+        old.schema = 1;
+        old.enabled = Profile::All.selected();
+        let upgraded = upgrade_schema(old)?;
+        assert!(upgraded.review);
+        assert!(upgraded.enabled.contains(&Ssh));
+        let ssh = |name: &str| Task::SshAccess {
+            action: name.into(),
+            data: json!({}),
+        };
+        upgraded.gate(&ssh("ssh-apply"))?;
+        for flag in [SshAdmin, SshPassword, SshProtection, SshMfa, SshTerminal] {
+            assert!(upgraded.require(flag).is_err());
+        }
+        let all = Choice {
+            profile: Some(Profile::All),
+            ..Choice::default()
+        }
+        .apply(upgraded.clone())?;
+        for op in [
+            "ssh-admin-access",
+            "ssh-key-plan",
+            "ssh-key-apply",
+            "ssh-config-apply",
+            "ssh-session-apply",
+            "ssh-password-apply",
+            "ssh-mfa-apply",
+            "ssh-diagnose",
+        ] {
+            assert!(upgraded.gate(&ssh(op)).is_err(), "{op}");
+            all.gate(&ssh(op))?;
+        }
+        assert!(!all.review);
+        assert!(all.gate(&ssh("ssh-unknown")).is_err());
+        assert!(upgrade_schema(all)?.enabled.contains(&SshAdmin));
+        Ok(())
+    }
+
+    #[test]
     fn executor_adds_a_local_limit_even_for_the_owner_and_automation() -> Result<()> {
         let observe = Limits::observe();
         let manual = Choice {
@@ -789,7 +876,9 @@ mod tests {
             Task::PendingRemovals,
             Task::HostSpace,
             Task::Permissions,
-            Task::Inventory,
+            Task::Inventory {
+                priority: Vec::new(),
+            },
             Task::Packages {
                 action: "package-list".into(),
                 data: Value::Null,

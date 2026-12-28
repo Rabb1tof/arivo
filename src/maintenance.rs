@@ -75,6 +75,48 @@ async fn command(s: &Web, id: &str, action: &str, mut data: Value) -> Result<Val
     }
 }
 
+// Repeat only the local state transition. A stop request can still change
+// the plan during backoff, so re-read it and validate its claim each time.
+// No remote call, notification, or external mutation belongs in 'patch'.
+async fn commit_progress<T, F>(
+    db: &Store,
+    gate: &Mutex<()>,
+    key: &'static str,
+    patch: F,
+) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Serialize + Send + 'static,
+    F: Fn(&mut T) -> Result<()> + Send + 'static + Clone,
+{
+    let mut pause = Duration::from_millis(100);
+    loop {
+        let update = patch.clone();
+        let result = {
+            let _guard = gate.lock().await;
+            db.finish_write(move |db| {
+                let tx = db.transaction()?;
+                let mut current =
+                    crate::store::get::<T>(&tx, key)?.context("План больше не действует")?;
+                update(&mut current)?;
+                crate::store::put(&tx, key, &current)?;
+                tx.commit()?;
+                Ok(current)
+            })
+            .await
+        };
+        match result {
+            Err(e) if e.is::<rusqlite::Error>() => {
+                if pause == Duration::from_millis(100) {
+                    eprintln!("Arivo: повтор записи результата {key}");
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(15));
+            }
+            done => return done,
+        }
+    }
+}
+
 async fn inventory(s: &Web, node: &Value) -> Result<(Inventory, Value, Value)> {
     ensure!(
         node["online"] == true,

@@ -196,6 +196,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snooze_and_notification_belong_to_the_checked_repository_and_service() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = crate::notify::Notifications::default();
+        let mut row = Component::new("image", "app", "sha256:1", "acme/project:1.0");
+        row.project = "shop:prod".into();
+        row.service = "web".into();
+        row.major = "2.0.0".into();
+        row.status = "major".into();
+        let id = select(&row, &json!({"version":"2.0.0","offer":"major"}))?.id;
+        let prefs = BTreeMap::from([
+            (
+                id,
+                Reminder {
+                    version: "2.0.0".into(),
+                    until: i64::MAX,
+                },
+            ),
+            (
+                "major|image:app::shop:prod".into(),
+                Reminder {
+                    version: "2.0.0".into(),
+                    until: i64::MAX,
+                },
+            ),
+        ]);
+        db.save("reminders:local", &prefs).await?;
+        let mut inv = Inventory {
+            checked: now(),
+            node: "local".into(),
+            rows: vec![row],
+            ..Default::default()
+        };
+        inv.rows[0].source = "docker.io/acme/project:1.1".into();
+        inv.rows[0].deployment = "new-launch".into();
+        assert!(actionable(&inv, &prefs).is_empty());
+        notifications(&db, &notify, &inv, "local").await?;
+        inv.rows[0].service = "other".into();
+        assert_eq!(actionable(&inv, &prefs).len(), 1);
+        inv.rows[0].service = "web".into();
+        inv.rows[0].source = "registry.example:5000/acme/project:1.1".into();
+        assert_eq!(actionable(&inv, &prefs).len(), 1);
+        for _ in 0..2 {
+            notifications(&db, &notify, &inv, "local").await?;
+        }
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 1);
+        inv.rows[0].source = "index.docker.io/acme/project@sha256:123".into();
+        assert!(actionable(&inv, &prefs).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ignoring_major_still_reports_digest_and_compatible_tag_once() -> Result<()> {
         let db = Store::open(std::path::Path::new(":memory:"))?;
         let notify = crate::notify::Notifications::default();

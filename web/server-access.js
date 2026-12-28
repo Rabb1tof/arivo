@@ -13,7 +13,12 @@ const labels = {
   services: 'Службы',
   network: 'Сеть и домены',
   firewall: 'UFW',
-  ssh: 'SSH',
+  ssh: 'Временные ключи SSH',
+  'ssh-admin': 'Настройки SSH, ключи и сеансы',
+  'ssh-password': 'Пароли Linux',
+  'ssh-mfa': 'Второй фактор SSH',
+  'ssh-protection': 'Защита SSH',
+  'ssh-terminal': 'Терминал SSH',
   'linux-users': 'Пользователи Linux',
   clients: 'Клиенты VPN и прокси',
   mount: 'Монтирование',
@@ -43,17 +48,21 @@ export function serverAccess(node) {
       : !enabled.size
         ? 'Только наблюдение'
         : Object.keys(labels).every((key) => enabled.has(key))
-          ? 'Разрешены все действия'
+          ? 'Все функции сервера разрешены'
           : 'Разрешения сервера · ' + enabled.size;
   return html`<details class="server-rights">
     <summary class="break ${access.review ? 'warn' : ''}">${icon('lock', 15)} ${summary}</summary>
     <div class="col">
-      ${access.review && access.previous ? html`<small>Сохранены разрешения версии ${access.previous}. Новые возможности выключены.</small>` : ''}
+      ${access.review && !access.error ? html`<small>Сохранены прежние разрешения${access.previous ? ' версии ' + access.previous : ''}. Новые функции выключены до решения администратора сервера.</small>` : ''}
+      <small
+        >Это предел возможностей панели на сервере. Доступ конкретного человека зависит также от его
+        роли и правил Linux.</small
+      >
       ${titles(true) ? html`<small class="break"><b>Разрешено</b> · ${titles(true)}</small>` : ''}
       ${titles(false) ? html`<small class="break"><b>Отключено</b> · ${titles(false)}</small>` : ''}
       <small class="break"
-        >Для изменения подключитесь к ${nodeName(node)} по SSH или откройте его терминал. Введите
-        команду и сохраните выбор. Права участников и ключей задаются отдельно.</small
+        >Изменить разрешения может локальный администратор на ${nodeName(node)}. Выполните в
+        терминале и сохраните выбор.</small
       >
       <code class="break">sudo arivo settings</code>
     </div>

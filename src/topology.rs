@@ -443,9 +443,10 @@ fn add_app(
 }
 pub(crate) fn executor(root: &Path, docker: &Value) -> Result<Value> {
     let mut g = Map {
-        partial: docker.is_null(),
+        partial: docker.is_null() || docker["partial"] == true,
         ..Default::default()
     };
+    let docker = docker.get("items").unwrap_or(docker);
     let paths = crate::routes::list(root)?.into_values().collect::<Vec<_>>();
     let engine = crate::gateway::engine(root)?.as_str();
     let active = runtime::deployment_index(root)?;

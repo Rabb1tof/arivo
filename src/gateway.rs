@@ -370,7 +370,7 @@ pub async fn confirm(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn verify(root: &Path, engine: Engine, table: &Table, online: bool) -> Result<()> {
+pub(crate) async fn verify(root: &Path, engine: Engine, table: &Table, online: bool) -> Result<()> {
     if !active(table) {
         return Ok(());
     }

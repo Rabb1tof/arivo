@@ -28,8 +28,11 @@ def docker(*args, timeout=220, stdin=None):
 
 
 def deploy(panel, cfg, edit=False):
-    preview = mutate(panel, "preview", config=cfg, edit=edit)
-    return mutate(panel, "deploy", config=cfg, edit=edit, preview=preview["hash"])
+    revision = {}
+    if edit:
+        revision["expected_config"] = projects(panel)[cfg["project"]+":"+cfg["instance"]]["config_version"]
+    preview = mutate(panel, "preview", config=cfg, edit=edit, **revision)
+    return mutate(panel, "deploy", config=cfg, edit=edit, preview=preview["hash"], **revision)
 
 
 def verified_snapshot(panel, app):
@@ -41,14 +44,16 @@ def verified_snapshot(panel, app):
     if not info.get("settings"):
         settings = dict(kind="local", namespace="net-" + uuid.uuid4().hex[:8],
                         password=secrets.token_urlsafe(27), keep=2)
-        mutate(panel, "backup-save", initialize=True, settings=settings, stored=True)
-    saved = mutate(panel, "backup-create", id=target, release=release, confirm=True)
+        info = mutate(panel, "backup-save", initialize=True, settings=settings, stored=True)
+    saved = mutate(panel, "backup-create", id=target, release=release, confirm=True,
+                   destination=info["destination"], running=app["runtime"]["running"])
     volumes = {"headscale":{"data"}, "adguard-home":{"settings","work"}, "outline":{"state"}}
     assert set(saved["volumes"]) == volumes[app["template"]] and not saved["checked"]
     if app["template"] == "headscale":
         assert any(name.endswith(".db") for name in saved["exports"])
     verified = mutate(panel, "backup-verify", id=target, snapshot=saved["snapshot"], confirm=True)
     assert verified["item"]["checked"] >= saved["created"]
+    assert verified["result"]["data_verified"]
     proof = verified["result"]
     assert proof["isolated"] and proof["services"] == 1 and proof.get("trial") is None
     assert proof["volumes"] == len(saved["volumes"])

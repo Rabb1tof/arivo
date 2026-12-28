@@ -150,6 +150,70 @@ async fn wait(c: &Cluster, store: &Placements, data: Value) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn migration_checks_both_peer_versions_before_review_start_and_each_transfer() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let review = json!({"source":c.first.id,"node":c.second.id,"instance":"shop:prod","as_instance":"new","mode":"move"});
+    let plan = invoke(&c, &store, "migration-review", review.clone()).await?;
+    let start = json!({"source":c.first.id,"node":c.second.id,"id":plan["id"],"confirm_data":true,"confirm_stop":true,"confirm_pause":true});
+    for server in [&c.first.id, &c.second.id] {
+        // Simulate a reconnect with an older binary after the owner has
+        // reviewed the plan. No frame may reach this connection.
+        let (tx, mut rx) = mpsc::channel(1);
+        let old = Arc::new(Link {
+            tx,
+            id: AtomicU64::new(1),
+            replies: Default::default(),
+            last: watch::channel(Arc::new(Snapshot::default())).0,
+            services: watch::channel(()).0,
+            stop: watch::channel(false).0,
+            logs: Default::default(),
+            version: "0.17.0-rc.1".into(),
+        });
+        let saved = c
+            .fleet
+            .links
+            .write()
+            .await
+            .insert(server.clone(), old)
+            .unwrap();
+        for (op, data) in [("migration-review", &review), ("migration-start", &start)] {
+            let error =
+                tokio::time::timeout(Duration::from_secs(2), invoke(&c, &store, op, data.clone()))
+                    .await?
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("0.18"), "{error}");
+        }
+        let link = Tunnel::default();
+        for op in ["ping", "warm", "export", "import", "commit"] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                link.request(
+                    &c.hub.node,
+                    &c.fleet,
+                    server,
+                    plan["id"].as_str().unwrap(),
+                    op,
+                    json!({}),
+                ),
+            )
+            .await?;
+            assert!(result.unwrap_err().to_string().contains("0.18"));
+        }
+        assert!(rx.try_recv().is_err());
+        c.fleet.links.write().await.insert(server.clone(), saved);
+    }
+    assert_eq!(c.first.machine.migrations.started.load(O::SeqCst), 0);
+    assert_eq!(c.second.machine.migrations.committed.load(O::SeqCst), 0);
+    assert_eq!(
+        invoke(&c, &store, "migration-status", start).await?["state"],
+        "review"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn relay_binds_the_two_nodes_never_returns_keys_and_deduplicates_an_approved_move()
 -> Result<()> {
     let c = Cluster::new(false, false).await?;

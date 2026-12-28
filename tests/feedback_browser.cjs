@@ -115,7 +115,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await by('#notice-list').waitFor();
     assert(!(await by('#notice-list').innerText()).includes(one));
     const bounds = await by('dialog').boundingBox();
-    assert(bounds.width >= 650 && bounds.x > 1280 && bounds.height <= 1050);
+    assert(bounds.width >= 430 && bounds.width <= 560 && bounds.x > 1900 && bounds.height <= 900);
+    assert(await by('#inbox [aria-pressed=true]').evaluate((el) => el === document.activeElement));
+    await assertNoOverflow(page);
     await shot('notifications-wide');
     await by('#notice-list details summary').first().click();
     assert((await by('#notice-list').innerText()).includes(one));

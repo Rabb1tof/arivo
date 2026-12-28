@@ -113,7 +113,7 @@ async function run(browser) {
     assert.equal(await by('.metric').count(), 4);
     const otpStep = Math.floor(Date.now() / 30000);
     await page.setViewportSize({ width: 2560, height: 1280 });
-    for (const expanded of [false, true]) {
+    for (const expanded of [true, false]) {
       const rail = by('#side [data-action=rail]');
       assert.equal(await rail.getAttribute('aria-expanded'), String(expanded));
       const layout = await page.evaluate(() => {
@@ -201,6 +201,28 @@ async function run(browser) {
     await by('[data-action=choose-image]').click();
     await by('[data-action=picture][data-id="5"]').click();
     await by('#scene.selectedArt').waitFor();
+    const beforeWide = page.viewportSize();
+    await page.setViewportSize({ width: 2560, height: 1440 });
+    for (const width of [2560, 390, 1920]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 1440 });
+      const art = await by('img#scene.selectedArt').evaluate((img) => ({
+        natural: img.naturalWidth,
+        displayed: img.clientWidth,
+        card: img.parentElement.clientWidth,
+        align: Math.abs(
+          img.getBoundingClientRect().right - img.parentElement.getBoundingClientRect().right,
+        ),
+        fit: getComputedStyle(img).objectFit,
+      }));
+      assert.equal(art.fit, 'cover');
+      assert.ok(
+        art.displayed > 0 && art.displayed === Math.min(art.natural, art.card),
+        JSON.stringify({ width, art }),
+      );
+      assert.ok(art.align < 2);
+    }
+    await page.setViewportSize(beforeWide);
+    console.log('ok  browser_native_landscape_size_after_resize');
     await by('[data-action=rail]').click();
     await by('[data-action=mode][data-id=compact]').click();
     await by('.summary').waitFor();
@@ -308,7 +330,9 @@ async function run(browser) {
     assert.ok(!(await by('dialog pre').innerText()).includes('curl'));
     assert.match(await by('dialog').innerText(), /Установите агент/);
     await page.keyboard.press('Escape');
+    await by('#agent-connection summary').click();
     await by('[data-action=stop-fleet]').click();
+    await by('dialog').filter({ hasText: 'приглашения' }).waitFor();
     await by('dialog [data-action=confirm]').click();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     console.log('ok  browser_invite_defaults_to_observation_and_explicitly_closes_listener');
@@ -503,7 +527,18 @@ async function run(browser) {
       path.join(__dirname, '..', 'web', 'landscapes', '3.webp'),
     );
     await by('dialog[open]').waitFor({ state: 'hidden' });
-    await by('#scene.selectedArt').waitFor();
+    await page.waitForFunction(() => {
+      const current = document.querySelector(
+        '#view:not([aria-busy]) img#scene.selectedArt.stretched',
+      );
+      return (
+        current?.isConnected &&
+        current.src.startsWith('blob:') &&
+        current.complete &&
+        current.naturalWidth > 0 &&
+        getComputedStyle(current).objectFit === 'fill'
+      );
+    });
     // Cross a real TOTP boundary. Refresh must not consume a second code.
     if (Math.floor(Date.now() / 30000) === otpStep)
       await new Promise((resolve) => setTimeout(resolve, 30050 - (Date.now() % 30000)));
@@ -523,7 +558,7 @@ async function run(browser) {
     await by('[data-form=login] [name=otp]').fill(totp(secret, 1));
     await by('[data-form=login] button[type=submit]').click();
     await by('#scene.selectedArt').waitFor();
-    assert.equal(await by('.hero + section .metric').count(), 4);
+    assert.equal(await by('.hero + .overview-actions + section .metric').count(), 4);
     await saveCoverage(true);
     await page.reload();
     await by('#scene.selectedArt').waitFor();

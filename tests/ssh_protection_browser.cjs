@@ -1,0 +1,204 @@
+// HTTPS owner; every network request is intercepted by control_fixture.
+const assert = require('node:assert/strict');
+const { fixture, origin } = require('./control_fixture.cjs');
+const { startCoverage } = require('./ui_coverage.cjs');
+module.exports = async function sshProtectionControls(browser) {
+  const page = await browser.newPage({ viewport: { width: 375, height: 815 }, locale: 'ru-RU' });
+  const api = await fixture(page);
+  const hits = await startCoverage(page, 'ssh-protection-controls');
+  page.setDefaultTimeout(7500);
+  const by = (s) => page.locator(s);
+  const act = (action) => by('[data-action="' + action + '"]:visible').first();
+  const field = (key) => by('dialog [name="' + key + '"]');
+  const submit = () => by('dialog [type=submit]').click();
+  const send = (route, json) => route.fulfill({ json });
+  const now = Math.floor(Date.now() / 1000);
+  const server = {
+    id: 'local',
+    name: 'Lab',
+    online: true,
+    control: true,
+    local: true,
+    version: '0.18.0-rc.1',
+    snapshot: {
+      ts: now,
+      host: {
+        name: 'lab.test',
+        os: 'Linux',
+        cores: 2,
+        total: 2 * 1024 ** 3,
+        capacity: 16 * 1024 ** 3,
+      },
+      cpu: 10,
+      ram: 512 * 1024 ** 2,
+      disk: 4 * 1024 ** 3,
+      free: 12 * 1024 ** 3,
+      services: {},
+      privileges: {
+        enabled: ['ssh', 'ssh-admin', 'ssh-protection', 'packages'],
+        review: false,
+      },
+    },
+  };
+  const settings = {
+    enabled: false,
+    new_ip: true,
+    root: true,
+    failures: true,
+    expiry: true,
+    external: false,
+  };
+  const prefs = { revision: 'before', settings, routes: 1, checked: 0 };
+  const state = {
+    installed: false,
+    running: false,
+    jails: [],
+    journal: false,
+    writable: false,
+    blocked: [],
+    reason: 'Fail2ban не установлен',
+  };
+  const changes = [];
+  let opened = 0;
+  let plan;
+  try {
+    await page.route(origin + '/api/v1/auth/status', (r) =>
+      send(r, {
+        registered: true,
+        password: true,
+        handoff: true,
+        session: { owner: 'qa', server_tools: true, access_version: 8 },
+      }),
+    );
+    await page.route(origin + '/api/v1/auth/handoff', (r) =>
+      send(r, { owner: 'qa', token: 's'.repeat(43), server_tools: true, access_version: 8 }),
+    );
+    await page.route(origin + '/api/v1/panel/nodes', (r) => send(r, [server]));
+    await page.route(origin + '/api/v1/nodes/local/ssh-users', (r) =>
+      send(r, {
+        managed: true,
+        sessions: [],
+        users: [{ user: 'operator', uid: 1005, login: true, shell: '/bin/bash', managed: true }],
+      }),
+    );
+    await page.route(origin + '/api/v1/nodes/local/ssh-config', (r) =>
+      send(r, {
+        users: [],
+        editable: false,
+        settings: { port: 22, password: false, root: 'no', managed_keys: true, mfa: false },
+      }),
+    );
+    await page.route(origin + '/api/v1/panel/ssh-alerts', (r) => send(r, prefs));
+    await page.route(origin + '/api/v1/panel/ssh-alerts-save', (r) => {
+      const body = r.request().postDataJSON();
+      assert.equal(body.node, 'local');
+      assert.equal(body.revision, prefs.revision);
+      assert(body.confirm && body.settings.enabled && body.settings.external);
+      Object.assign(prefs, { settings: body.settings, revision: 'after', checked: now });
+      return send(r, prefs);
+    });
+    await page.route(origin + '/api/v1/nodes/local/ssh-protection', (r) => {
+      opened++;
+      return send(r, state);
+    });
+    await page.route(origin + '/api/v1/nodes/local/ssh-protection-plan', (r) => {
+      const body = r.request().postDataJSON();
+      assert(!body.caller_ip && !body.confirm);
+      plan = {
+        ...body,
+        plan: 'checked-' + body.action,
+        port: 22,
+        prepared: now,
+        before: 5,
+        impact: 'Проверьте независимый доступ к TCP-порту 22.',
+      };
+      return send(r, plan);
+    });
+    await page.route(origin + '/api/v1/nodes/local/ssh-protection-apply', (r) => {
+      const body = r.request().postDataJSON();
+      assert(body.confirm && body.verified_access && body.request_id);
+      assert.equal(body.plan, plan.plan);
+      assert.equal(body.action, plan.action);
+      assert.equal(body.ip, plan.ip);
+      if (body.action === 'rule') {
+        assert.equal(body.field, 'maxretry');
+        assert.equal(body.value, 4);
+      }
+      changes.push(body.action);
+      return send(r, { applied: true });
+    });
+    await page.goto(origin + '/#overview');
+    await by('[data-form=handoff] [name=code]').fill('transition');
+    await by('[data-form=handoff] [type=submit]').click();
+    await by('.hero').waitFor();
+    await page.goto(origin + '/#ssh-users');
+    await act('ssh-protection-open').waitFor();
+    assert.equal(opened, 0);
+    await act('ssh-protection-open').click();
+    await act('ssh-install-component').waitFor();
+    assert.equal(await act('ssh-install-component').getAttribute('data-id'), 'fail2ban');
+    assert.equal(await act('ssh-ban-edit').count(), 0);
+    await act('ssh-alert-edit').click();
+    await field('enabled').check();
+    await field('external').check();
+    await submit();
+    await by('dialog').getByText('В панели и интеграциях').waitFor();
+    Object.assign(state, {
+      installed: true,
+      running: true,
+      journal: true,
+      jails: ['sshd'],
+      reason: 'Неизвестный формат. Доступна только диагностика.',
+      blocked: [
+        { ip: '192.0.2.19', until: '2026-12-28 11:10:00', seconds: 600, recent_failures: 6 },
+      ],
+      rules: {
+        port: 22,
+        maxretry: 5,
+        findtime: 600,
+        bantime: 600,
+        action: 'iptables-multiport',
+        ignored: ['127.0.0.0/8'],
+      },
+    });
+    await act('ssh-protection-reload').click();
+    await by('dialog')
+      .getByText(/только диагностика/)
+      .waitFor();
+    assert.equal(await act('ssh-unban-edit').count(), 0);
+    state.writable = true;
+    state.reason = '';
+    await act('ssh-protection-reload').click();
+    await act('ssh-unban-edit').click();
+    await by('dialog').getByText('192.0.2.19', { exact: true }).waitFor();
+    assert.equal(changes.length, 0);
+    await field('verified').check();
+    await submit();
+    await act('ssh-ban-edit').click();
+    await field('ip').fill('192.0.2.42');
+    await submit();
+    await field('verified').check();
+    assert.deepEqual(changes, ['unban']);
+    await submit();
+    await by('dialog summary').filter({ hasText: 'Параметры правила' }).first().click();
+    await act('ssh-rule-edit').click();
+    await field('value').fill('4');
+    await submit();
+    await field('verified').check();
+    await submit();
+    await act('ssh-ban-edit').waitFor();
+    assert.deepEqual(changes, ['unban', 'ban', 'rule']);
+    await page.setViewportSize({ width: 320, height: 710 });
+    assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 1380, height: 910 });
+    await act('ssh-protection-open').click();
+    await act('ssh-ban-edit').waitFor();
+    assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    api.check();
+    await hits();
+    console.log('ok  optional SSH alerts and owner-only Fail2ban previews on desktop and mobile');
+  } finally {
+    await page.close();
+  }
+};

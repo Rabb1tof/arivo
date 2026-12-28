@@ -231,11 +231,25 @@ fn parameter_changes_preserve_installed_docker_and_compose_image_receipts() -> R
     )?;
     let mut next = stack.config.clone();
     next.env.insert("MARK".into(), "edit".into());
-    let pins = crate::versions::preserve_images(root, &stack, &next)?.unwrap();
-    assert_eq!(pins.images["web"], id);
-    assert_eq!(pins.hash, digest(yaml));
+    let plan = crate::compose::plan(yaml.as_bytes(), &next, "test")?;
+    let target = Deployment {
+        config: next.clone(),
+        runtime: Default::default(),
+    };
+    let pins = crate::versions::retained_compose(root, &stack, &target, yaml.as_bytes(), &plan)?;
+    assert_eq!(pins["web"], id);
     next.compose_yaml = yaml.replace("latest", "new");
-    assert!(crate::versions::preserve_images(root, &stack, &next)?.is_none());
+    let changed = crate::compose::plan(next.compose_yaml.as_bytes(), &next, "test")?;
+    assert!(
+        crate::versions::retained_compose(
+            root,
+            &stack,
+            &target,
+            next.compose_yaml.as_bytes(),
+            &changed
+        )?
+        .is_empty()
+    );
     Ok(())
 }
 

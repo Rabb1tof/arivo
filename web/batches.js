@@ -18,12 +18,15 @@ import {
   close,
   confirmAction,
   toast,
+  reference,
+  shortReference,
 } from './components.js';
 import { panel, refresh, go } from './client.js';
 
 const labels = {
   waiting: 'Ожидает',
   running: 'Выполняется',
+  preparing: 'Проверяем обновление',
   applying: 'Идёт установка',
   verifying: 'Проверяем запуск',
   unchanged: 'Изменений нет',
@@ -47,7 +50,9 @@ function lines(plan) {
               >${labels[s.state]}</small
             >
           </div>
-          <span class="break">${s.from || 'Установлено'}${s.to ? ' → ' + s.to : ''}</span>
+          <div class="break">
+            ${reference((s.from || 'Установлено') + (s.to ? ' → ' + s.to : ''))}
+          </div>
           <small
             >${s.backup ? 'Проверена копия · ' + s.backup.slice(0, 12) : 'Нет управляемых томов'}</small
           >
@@ -73,7 +78,21 @@ function result(plan) {
                 данных, завершите очередь и подготовьте новую.</small
               >
               <div class="actions">
-                ${primary('wave-resume', 'Продолжить с шага ' + (plan.steps.findIndex((s) => !['unchanged', 'done'].includes(s.state)) + 1), 'play', plan.id)}
+                ${
+                  plan.steps.some((s) => s.unconfirmed || (s.state === 'unknown' && !s.after))
+                    ? html`<small class="warn"
+                        >Повторная установка заблокирована. Сверьте активный релиз в карточке
+                        инстанса, затем завершите очередь и подготовьте новый план.</small
+                      >`
+                    : primary(
+                        'wave-resume',
+                        'Продолжить с шага ' +
+                          (plan.steps.findIndex((s) => !['unchanged', 'done'].includes(s.state)) +
+                            1),
+                        'play',
+                        plan.id,
+                      )
+                }
                 ${button('wave-cancel', 'Завершить очередь', { id: plan.id, kind: 'danger' })}
               </div>`
           : ''
@@ -87,7 +106,7 @@ function editor(servers) {
     s.items.map((item) => ({
       node: s.node,
       id: item.id,
-      label: s.name + ' · ' + item.id + ' · ' + (item.version || item.method),
+      label: s.name + ' · ' + item.id + ' · ' + (shortReference(item.version) || item.method),
     })),
   );
   return card(

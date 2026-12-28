@@ -47,6 +47,10 @@ fn local(root: &Path) -> PathBuf {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Settings {
+    // Opaque revision of this exact atomic publication. It is not a
+    // password digest or a user-supplied setting.
+    #[serde(skip)]
+    pub destination: String,
     pub kind: String,
     pub namespace: String,
     endpoint: String,
@@ -146,13 +150,32 @@ impl Settings {
     fn public(&self, root: &Path) -> Value {
         json!({"kind":self.kind,"namespace":self.namespace,"location":self.location(root),"keep":self.keep,"region":self.region,"bucket":self.bucket,"endpoint":self.endpoint,"login":self.login})
     }
-    fn load(root: &Path) -> Result<Self> {
+    pub(super) fn load(root: &Path) -> Result<Self> {
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
         let file = work(root)?.join(SETTINGS);
-        let s: Self = serde_json::from_slice(
-            &crate::runtime::read_limited(&file, 16384)
-                .context("Сначала подключите хранилище в «Резервных копиях»")?,
-        )?;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&file)
+            .context("Сначала подключите хранилище в «Резервных копиях»")?;
+        let meta = reader.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.mode() & 0o077 == 0
+                && meta.uid() == fs::metadata(work(root)?)?.uid()
+                && meta.len() <= 16384,
+            "Проверьте файл настроек копий"
+        );
+        let mut s: Self = serde_json::from_reader(reader.take(16384))?;
         s.validate()?;
+        s.destination = digest(serde_json::to_vec(&(
+            "backup-destination-v1",
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            s.public(root),
+        ))?);
         Ok(s)
     }
 }
@@ -167,7 +190,11 @@ pub(super) struct Repository {
 // when it falls outside the configured limit. Never prune by tag alone.
 fn expired<'a>(rows: &'a [Snapshot], id: &str, keep: usize) -> BTreeSet<&'a str> {
     let own = rows.iter().filter(|r| r.id == id);
-    let protected = own.clone().find(|r| r.verified()).map(|r| &r.snapshot);
+    let protected = own
+        .clone()
+        .find(|r| r.verified())
+        .or_else(|| own.clone().find(|r| r.checked_before()))
+        .map(|r| &r.snapshot);
     own.skip(keep)
         .filter(|r| Some(&r.snapshot) != protected)
         .map(|r| r.snapshot.as_str())
@@ -213,7 +240,7 @@ impl Repository {
     pub fn open(root: &Path) -> Result<Self> {
         Self::new(root, Settings::load(root)?)
     }
-    fn new(root: &Path, settings: Settings) -> Result<Self> {
+    pub(super) fn new(root: &Path, settings: Settings) -> Result<Self> {
         use std::io::Write;
         settings.validate()?;
         ensure!(
@@ -261,28 +288,99 @@ impl Repository {
     fn cache(&self) -> PathBuf {
         self.dir.join(format!("{}-{INDEX}", digest(&self.location)))
     }
-    pub fn entries(&self) -> Result<Vec<Snapshot>> {
-        let file = self.cache();
-        if !file.try_exists()? {
-            return Ok(Vec::new());
+    // Decode the array incrementally so existing indexes (including those
+    // above the former 16 MiB ceiling) keep their trusted verification rows.
+    pub(super) fn scan(&self, visit: impl FnMut(Snapshot) -> Result<()>) -> Result<()> {
+        use serde::de::{Error as _, SeqAccess, Visitor};
+        use std::{io::BufReader, os::unix::fs::OpenOptionsExt};
+        struct Rows<F>(F);
+        impl<'de, F: FnMut(Snapshot) -> Result<()>> Visitor<'de> for Rows<F> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("список снимков Arivo")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                mut self,
+                mut seq: A,
+            ) -> std::result::Result<(), A::Error> {
+                let mut ids = BTreeSet::new();
+                while let Some(row) = seq.next_element::<Snapshot>()? {
+                    row.validate().map_err(A::Error::custom)?;
+                    if !valid_hash(&row.snapshot) || !ids.insert(row.snapshot.clone()) {
+                        return Err(A::Error::custom("Проверьте номера копий"));
+                    }
+                    (self.0)(row).map_err(A::Error::custom)?;
+                }
+                Ok(())
+            }
         }
-        Ok(serde_json::from_slice(&crate::runtime::read_limited(
-            &file,
-            16 * 1024 * 1024,
-        )?)?)
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.cache())
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.uid() == fs::metadata(&self.dir)?.uid()
+                && meta.mode() & 0o077 == 0,
+            "Проверьте тип, владельца и права индекса резервных копий"
+        );
+        let mut reader = serde_json::Deserializer::from_reader(BufReader::new(file));
+        serde::Deserializer::deserialize_seq(&mut reader, Rows(visit))?;
+        reader.end()?;
+        Ok(())
+    }
+    pub fn entries(&self) -> Result<Vec<Snapshot>> {
+        let mut rows = Vec::new();
+        self.scan(|row| {
+            rows.push(row);
+            Ok(())
+        })?;
+        Ok(rows)
     }
     fn save(&self, entries: &[Snapshot]) -> Result<()> {
-        write_atomic(&self.cache(), serde_json::to_vec(entries)?, 0o600)
+        use std::io::{BufWriter, Write};
+        let mut ids = BTreeSet::new();
+        for row in entries {
+            row.validate()?;
+            ensure!(
+                valid_hash(&row.snapshot) && ids.insert(&row.snapshot),
+                "Проверьте номера копий"
+            );
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        {
+            let mut file = BufWriter::new(temp.as_file_mut());
+            serde_json::to_writer(&mut file, entries)?;
+            file.flush()?;
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(self.cache())?;
+        fs::File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
     pub fn select(&self, id: &str, hash: &str) -> Result<Snapshot> {
         valid_id(id)?;
         ensure!(valid_hash(hash), "Выберите копию из списка");
-        self.entries()?
-            .into_iter()
-            .find(|row| row.id == id && row.snapshot == hash)
-            .context("Нет такой копии в текущем хранилище. Обновите список")
+        let mut found = None;
+        self.scan(|row| {
+            if row.id == id && row.snapshot == hash {
+                found = Some(row)
+            }
+            Ok(())
+        })?;
+        found.context("Нет такой копии в текущем хранилище. Обновите список")
     }
     pub async fn sync(&self) -> Result<Vec<Snapshot>> {
+        self.sync_index(true).await
+    }
+    async fn sync_index(&self, rebuild: bool) -> Result<Vec<Snapshot>> {
         let raw = output(
             self.command().args([
                 "snapshots",
@@ -297,31 +395,45 @@ impl Repository {
         )
         .await
         .context("Не удалось открыть хранилище. Проверьте адрес, права и пароль")?;
-        let mut current = self
-            .entries()?
-            .into_iter()
-            .enumerate()
-            .map(|(index, r)| (r.snapshot.clone(), (index, r)))
-            .collect::<BTreeMap<_, _>>();
+        let mut current = BTreeMap::new();
+        let result = self.scan(|row| {
+            current.insert(row.snapshot.clone(), (current.len(), row));
+            Ok(())
+        });
+        let partial = match result {
+            Ok(()) => false,
+            Err(error) if rebuild && invalid_index(&error) => true,
+            Err(error) => return Err(error),
+        };
         let mut rows = Vec::new();
         for entry in serde_json::from_slice::<Vec<Value>>(&raw)? {
             let hash = text(&entry, "id")?;
             ensure!(valid_hash(hash), "Некорректный номер копии");
-            let (order, row) = if let Some(known) = current.remove(hash) {
-                known
-            } else {
-                let raw = output(
-                    self.command().args(["dump", hash, "/arivo-info.json"]),
-                    90,
-                    64 * 1024,
-                )
-                .await
-                .context("Не удалось прочитать состав копии")?;
-                let mut row: Snapshot = serde_json::from_slice(&raw)?;
-                row.validate()?;
-                row.snapshot = hash.to_owned();
-                row.checked = 0;
-                (usize::MAX, row)
+            let (order, row) = match current.remove(hash) {
+                Some(known) if !partial => known,
+                previous => {
+                    let raw = output(
+                        self.command().args(["dump", hash, "/arivo-info.json"]),
+                        90,
+                        64 * 1024,
+                    )
+                    .await
+                    .context("Не удалось прочитать состав копии")?;
+                    let mut row: Snapshot = serde_json::from_slice(&raw)?;
+                    row.validate()?;
+                    row.snapshot = hash.to_owned();
+                    row.checked = 0;
+                    row.verification = None;
+                    if let Some((index, known)) =
+                        previous.filter(|(_, known)| known.same_archive(&row))
+                    {
+                        row.checked = known.checked;
+                        row.verification = known.verification;
+                        (index, row)
+                    } else {
+                        (usize::MAX, row)
+                    }
+                }
             };
             ensure!(
                 entry["hostname"] == self.settings.namespace
@@ -385,7 +497,9 @@ impl Repository {
         if old.is_empty() {
             return Ok(());
         }
-        let current = self.sync().await?;
+        // A healthy index is mandatory for destructive retention. Only
+        // an explicit full refresh may repair a malformed local cache.
+        let current = self.sync_index(false).await?;
         ensure!(
             current
                 .iter()
@@ -455,42 +569,59 @@ impl Repository {
         .await
         .context("Не удалось восстановить и проверить содержимое копии")?;
         let saved: Snapshot = serde_json::from_slice(&regular(dir, "arivo-info.json", 64 * 1024)?)?;
-        ensure!(
-            saved.id == row.id
-                && saved.fingerprint == row.fingerprint
-                && saved.created == row.created
-                && saved.volumes == row.volumes
-                && saved.exports == row.exports,
-            "Набор данных изменился"
-        );
+        ensure!(saved.same_archive(row), "Набор данных изменился");
         Ok(())
     }
-    pub async fn verified(&self, row: &mut Snapshot) -> Result<()> {
+    pub fn record(&self, row: &Snapshot) -> Result<Vec<Snapshot>> {
         let mut all = self.entries()?;
-        row.checked = now();
         *all.iter_mut()
             .find(|i| i.snapshot == row.snapshot)
             .context("Копия больше недоступна")? = row.clone();
         self.save(&all)?;
+        Ok(all)
+    }
+    pub async fn verified(&self, row: &mut Snapshot) -> Result<()> {
+        row.checked = now();
+        row.verification
+            .as_mut()
+            .context("Нет подтверждения восстановления данных")?
+            .data = row.checked;
+        ensure!(
+            row.verified(),
+            "Проверьте время сервера и повторите восстановление"
+        );
+        let all = self.record(row)?;
         self.trim(&all, row).await
     }
 }
+fn invalid_index(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<serde_json::Error>()
+        .is_some_and(|e| !e.is_io())
+}
 pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
     let query = listing::Query::parse(data)?;
-    let mut rows = Vec::new();
+    let mut repo = None;
     let mut keep = 0;
     let s = work(root)?.join(SETTINGS);
-    let mut result = json!({"executor":true,"backup_window":true,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
+    let mut result = json!({"executor":true,"backup_window":true,"data_verification":true,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
     result["trials"] = json!(recovery::trials(&work(root)?)?);
     if s.try_exists()? {
         let settings = Settings::load(root)?;
+        result["destination"] = json!(settings.destination);
         result["settings"] = settings.public(root);
         keep = settings.keep as usize;
         if restic().is_file() {
-            rows = Repository::new(root, settings)?.entries()?;
+            repo = Some(Repository::new(root, settings)?);
         }
     }
-    query.page(&mut result, &rows, keep)?;
+    if let Err(error) = query.page_from(&mut result, &[], keep, repo.as_ref()) {
+        if !invalid_index(&error) {
+            return Err(error);
+        }
+        query.page(&mut result, &[], keep)?;
+        result["index_error"] = json!(true);
+    }
     Ok(result)
 }
 pub(super) async fn configure(root: &Path, data: &Value) -> Result<Value> {
@@ -523,6 +654,67 @@ mod tests {
     }
 
     #[test]
+    fn streamed_index_stays_readable_above_the_old_limit_and_rejects_bad_replacements() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().to_owned();
+        let repo = Repository {
+            settings: Settings {
+                keep: 90,
+                ..Default::default()
+            },
+            pass: tempfile::NamedTempFile::new_in(&dir)?,
+            location: "index-fixture".into(),
+            dir,
+        };
+        let exports = (1..=480)
+            .map(|id| format!("sqlite-{id:04}.db"))
+            .collect::<Vec<_>>();
+        let rows = (0..2700)
+            .map(|i| Snapshot {
+                id: format!("group{}:prod", i / 90),
+                snapshot: digest(format!("entry-{i}")),
+                release: "a".repeat(32),
+                fingerprint: digest(format!("deployment-{i}")),
+                created: 5000 - i,
+                checked: if i == 2699 { 8000 } else { 0 },
+                verification: (i == 2699).then_some(Verification {
+                    archive: 7000,
+                    services: 7100,
+                    data: 8000,
+                }),
+                exports: exports.clone(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        repo.save(&rows)?;
+        assert!(repo.cache().metadata()?.len() > 16 * 1024 * 1024);
+        let expected = rows.last().unwrap().clone();
+        drop(rows);
+        let last = repo.select(&expected.id, &expected.snapshot)?;
+        assert!(last.verified() && last.same_archive(&expected));
+        let mut page = json!({});
+        listing::Query::parse(&json!({"id":expected.id,"limit":1,"offset":89}))?.page_from(
+            &mut page,
+            &[],
+            90,
+            Some(&repo),
+        )?;
+        assert_eq!(page["total"], 90);
+        assert_eq!(page["items"][0]["snapshot"], expected.snapshot);
+        assert_eq!(page["items"][0]["checked"], 8000);
+        assert_eq!(page["instances"].as_array().unwrap().len(), 30);
+        assert!(repo.save(&[Snapshot::default()]).is_err());
+        assert!(repo.save(&[expected.clone(), expected.clone()]).is_err());
+        assert!(repo.select(&expected.id, &expected.snapshot)?.verified());
+        fs::write(repo.cache(), "{}")?;
+        assert!(invalid_index(
+            &repo.entries().err().context("invalid cache accepted")?
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn keep_one_retains_the_last_verified_copy_until_a_new_check_succeeds() {
         let mut rows: Vec<_> = (1..=4)
             .rev()
@@ -544,6 +736,11 @@ mod tests {
         );
         assert!(expired(&rows, "one:dev", 2).is_empty());
         rows[0].checked = 5;
+        rows[0].verification = Some(Verification {
+            archive: 4,
+            services: 5,
+            data: 5,
+        });
         assert_eq!(
             expired(&rows, "one:dev", 1),
             BTreeSet::from([old.as_str(), failed.as_str()])
@@ -655,6 +852,13 @@ mod tests {
         let root = dir.path();
         let reply = configure(root, &local_settings()).await?;
         assert!(reply["installed"] == true && !reply.to_string().contains("testing-secret"));
+        let revision = reply["destination"].clone();
+        assert_eq!(status(root, &json!({}))?["destination"], revision);
+        let mut reconnect = local_settings();
+        reconnect["initialize"] = json!(false);
+        let new = configure(root, &reconnect).await?;
+        assert_ne!(new["destination"], revision);
+        assert_eq!(new["settings"], reply["settings"]);
         assert_eq!(
             fs::metadata(work(root)?.join(SETTINGS))?
                 .permissions()
@@ -690,6 +894,12 @@ mod tests {
         repo.unpack(&restored, dest.path()).await?;
         assert_eq!(regular(dest.path(), "proof", 256)?, b"data-2");
         assert_eq!(restored.checked, 0);
+        assert!(repo.verified(&mut restored).await.is_err());
+        restored.verification = Some(Verification {
+            archive: now(),
+            services: now(),
+            data: 0,
+        });
         repo.verified(&mut restored).await?;
         assert!(repo.select("one:dev", &latest.snapshot)?.checked > 0);
         // A failed check never enters verified(). Both the failed snapshot
@@ -715,6 +925,11 @@ mod tests {
                 let check = super::super::stage(root)?;
                 repo.unpack(&next, check.path()).await?;
                 assert_eq!(regular(check.path(), "proof", 256)?, b"data-4");
+                next.verification = Some(Verification {
+                    archive: now(),
+                    services: now(),
+                    data: 0,
+                });
                 repo.verified(&mut next).await?;
                 assert!(repo.select("one:dev", &next.snapshot)?.verified());
                 assert!(repo.select("one:dev", &latest.snapshot).is_err());
@@ -722,6 +937,22 @@ mod tests {
             }
         }
         assert!(repo.select("two:prod", &saved[1].snapshot).is_ok());
+        use std::io::Write;
+        let known = repo
+            .entries()?
+            .into_iter()
+            .find(Snapshot::verified)
+            .context("no verified snapshot")?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(repo.cache())?
+            .write_all(b"truncated")?;
+        assert_eq!(status(root, &json!({}))?["index_error"], true);
+        assert!(repo.sync_index(false).await.is_err());
+        assert!(repo.entries().is_err());
+        assert_eq!(repo.sync().await?.len(), 2);
+        assert!(repo.select(&known.id, &known.snapshot)?.verified());
+        assert_eq!(repo.entries()?.len(), 2);
         Ok(())
     }
 }

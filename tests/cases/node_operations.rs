@@ -246,7 +246,9 @@ async fn ui_project_receipt_precedes_broker_reply_and_survives_replay() -> Resul
     let submit = |op: &str, data: &Value| call(op, data).header("X-Arivo-Task", "1");
     let id = uuid::Uuid::new_v4();
     let query = json!({"id":id});
-    let bind = json!({"request_id":id,"id":"demo:prod","domains":["demo.test"]});
+    let revision =
+        serde_json::from_value::<crate::deploy::Deployment>(item.clone())?.config_version();
+    let bind = json!({"request_id":id,"id":"demo:prod","domains":["demo.test"],"expected_config":revision});
     assert_eq!(
         timeout(LIMIT, response(submit("bind-domains", &bind))).await??,
         json!({"accepted":true,"request_id":id})

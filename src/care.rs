@@ -557,9 +557,18 @@ async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -
                 "Для копии нужен инстанс Compose"
             );
             let mut save = Step::new(index, "backup", id, &format!("Создать копию · {id}"));
+            let target = crate::backups::Approval::from_status(&storage, &selected["runtime"])?;
             save.proof = text(&selected["runtime"], "release")?.into();
-            save.warning =
-                "Пауза на время копирования данных. Длительность зависит от объёма.".into();
+            save.warning = format!(
+                "Хранилище · {}. {}",
+                &target.destination[..12],
+                if target.running {
+                    "Пауза на время копирования данных. Длительность зависит от объёма."
+                } else {
+                    "Инстанс останется остановленным."
+                }
+            );
+            save.planned = json!({"backup":target});
             steps.push(save);
             steps.push(Step::new(
                 index,
@@ -703,12 +712,19 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
     let host = &plan.spec.servers[step.index];
     let id = &step.object;
     let (operation, mut data) = match step.kind.as_str() {
-        "backup" => (
-            "backup-create",
-            json!({"id":id,"release":step.proof,"confirm":true}),
-        ),
+        "backup" => {
+            let target: crate::backups::Approval = serde_json::from_value(
+                step.planned["backup"].clone(),
+            )
+            .context("План без подтверждённого хранилища. Создайте новый план обслуживания")?;
+            ensure!(step.proof == target.release, crate::backups::RECONFIRM);
+            (
+                "backup-create",
+                json!({"id":id,"release":target.release,"destination":target.destination,"running":target.running,"confirm":true}),
+            )
+        }
         "verify" => {
-            let receipt = plan
+            let created = plan
                 .steps
                 .iter()
                 .find(|r| {
@@ -717,11 +733,15 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
                         && r.object == *id
                         && r.state == "done"
                 })
-                .and_then(|r| r.receipt.as_ref())
                 .context("Создание копии не подтверждено")?;
+            let receipt = created
+                .receipt
+                .as_ref()
+                .context("Создание копии не подтверждено")?;
+            let destination = text(&created.planned["backup"], "destination")?;
             (
                 "backup-verify",
-                json!({"id":id,"snapshot":receipt.reference,"confirm":true,"keep":false}),
+                json!({"id":id,"snapshot":receipt.reference,"confirm":true,"keep":false,"destination":destination}),
             )
         }
         "packages" => {
@@ -892,18 +912,31 @@ async fn current(s: &Web) -> Result<Plan> {
 }
 
 async fn checkpoint(s: &Web, plan: &Plan, index: usize, step: &Step, dispatch: bool) -> Result<()> {
-    let _hold = s.maintenance.care.lock().await;
-    let mut live = current(s).await?;
-    ensure!(
-        live.id == plan.id && live.next() == Some(index) && live.cycle == plan.cycle,
-        "Ход работ изменился"
-    );
-    ensure!(
-        !dispatch || (live.state == "running" && now() < plan.spec.end),
-        "Остановлено до отправки команды"
-    );
-    live.steps[index] = step.clone();
-    s.node.db.save(SLOT, &live).await
+    let (id, cycle, boot, end) = (plan.id.clone(), plan.cycle, plan.boot, plan.spec.end);
+    let step = step.clone();
+    super::super::commit_progress(
+        &s.node.db,
+        &s.maintenance.care,
+        SLOT,
+        move |live: &mut Plan| {
+            ensure!(
+                live.id == id
+                    && live.next() == Some(index)
+                    && live.cycle == cycle
+                    && live.boot == boot
+                    && matches!(live.state.as_str(), "running" | "stopping"),
+                "Ход работ изменился"
+            );
+            ensure!(
+                !dispatch || (live.state == "running" && now() < end),
+                "Остановлено до отправки команды"
+            );
+            live.steps[index] = step.clone();
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn run_step(s: &Web, plan: &Plan, index: usize) -> Result<String> {
@@ -1078,42 +1111,45 @@ async fn advance(s: &Web) -> Result<bool> {
         (live, index)
     };
     let result = run_step(s, &plan, index).await;
-    let _hold = s.maintenance.care.lock().await;
-    let mut latest = current(s).await?;
-    ensure!(
-        latest.id == plan.id && latest.next() == Some(index) && latest.cycle == plan.cycle,
-        "Нет текущего этапа"
-    );
     let success = result.is_ok();
     let details = result.unwrap_or_else(|e| short(&e));
-    let step = &mut latest.steps[index];
-    step.at = now();
-    step.state = if success { "done" } else { "failed" }.into();
-    step.message = details.clone();
-    let host = step.index;
-    latest.message = format!(
-        "{} · {} · {details}",
-        latest.title[step.index].name, step.label
-    );
-    if !success || (latest.state == "stopping" && latest.next().is_some()) {
-        latest.pause();
-    } else if latest.next().is_none() {
-        latest.state = "done".into();
-    } else {
-        latest.state = "waiting".into();
-    }
-    db.save(SLOT, &latest).await?;
-    drop(_hold);
-    db.record(
-        "schedule",
-        Some((
-            &latest.spec.servers[host].node,
-            "scheduler",
-            if success { "done" } else { "failed" },
-        )),
-        &latest.message,
-    )
-    .await?;
+    let host = plan.steps[index].index;
+    let latest =
+        super::super::commit_progress(db, &s.maintenance.care, SLOT, move |latest: &mut Plan| {
+            ensure!(
+                latest.id == plan.id
+                    && latest.next() == Some(index)
+                    && latest.cycle == plan.cycle
+                    && latest.boot == plan.boot
+                    && matches!(latest.state.as_str(), "running" | "stopping"),
+                "Нет текущего этапа"
+            );
+            let step = &mut latest.steps[index];
+            step.at = now();
+            step.state = if success { "done" } else { "failed" }.into();
+            step.message = details.clone();
+            latest.message = format!("{} · {} · {details}", latest.title[host].name, step.label);
+            if !success || (latest.state == "stopping" && latest.next().is_some()) {
+                latest.pause();
+            } else if latest.next().is_none() {
+                latest.state = "done".into();
+            } else {
+                latest.state = "waiting".into();
+            }
+            Ok(())
+        })
+        .await?;
+    let _ = db
+        .record(
+            "schedule",
+            Some((
+                &latest.spec.servers[host].node,
+                "scheduler",
+                if success { "done" } else { "failed" },
+            )),
+            &latest.message,
+        )
+        .await;
     if latest.state != "waiting" {
         notify(s, &latest).await?;
     }

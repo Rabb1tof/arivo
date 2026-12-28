@@ -215,9 +215,12 @@ export async function backups(signal) {
     : offset + rows.length < total
       ? offset + rows.length
       : null;
-  const checked = summary?.checked || Math.max(0, ...all.map((r) => r.checked));
+  const checked = info.data_verification
+    ? summary?.checked || Math.max(0, ...all.map((r) => r.checked))
+    : 0;
+  const ready = info.data_verification && !info.index_error;
   const controls =
-    current && !readOnly && info.settings && info.installed
+    current && !readOnly && info.settings && info.installed && ready
       ? html`<div class="actions">
           ${primary('backup-start', 'Создать копию', 'plus', id)}${button('backup-schedule', 'По расписанию', { id })}
         </div>`
@@ -233,11 +236,11 @@ export async function backups(signal) {
         <b>${stamp(r.created)} · ${bytes(r.bytes)}</b>
         <small
           >Тома · ${r.volumes.length} · Дампы · ${r.exports.length} ·
-          ${r.checked ? 'Проверено ' + stamp(r.checked) : 'Восстановление не проверено'}</small
+          ${!info.data_verification || r.recheck ? 'Повторно проверьте восстановление данных' : r.checked ? 'Данные проверены ' + stamp(r.checked) : r.verification?.services ? 'Службы запустились, данные не подтверждены' : r.verification?.archive ? 'Архив доступен, запуск не подтверждён' : 'Восстановление не проверено'}</small
         >
         ${r.protected ? html`<small>Сохранена сверх лимита до проверки более новой копии.</small>` : ''}
       </div>
-      ${readOnly ? '' : button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, title: 'Восстановить для проверки от ' + stamp(r.created) })}
+      ${readOnly || !ready ? '' : button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, title: 'Восстановить для проверки от ' + stamp(r.created) })}
     </div>`;
   const older = next != null && next > offset && next < total;
   const navigation =
@@ -251,6 +254,8 @@ export async function backups(signal) {
     view: html`<div class="col">
       ${readOnly ? html`<small>Доступен просмотр резервных копий. Для проверки восстановления обратитесь к владельцу сервера.</small>` : ''}
       ${info.installed && !modern(info) ? html`<p class="gold">Обновите агент Arivo на сервере. Старая версия может показывать неполный список и удалять последнюю проверенную копию при достижении лимита.</p>` : ''}
+      ${info.installed && !info.data_verification ? html`<p class="gold">Обновите агент на этом сервере до Arivo 0.18 или новее, чтобы создавать копии и подтверждать восстановление данных.</p>` : ''}
+      ${info.index_error ? html`<p class="gold">Список копий повреждён. Архивы сохранены. ${readOnly ? 'Попросите владельца обновить список.' : 'Нажмите «Обновить список», чтобы восстановить индекс.'}</p>` : ''}
       <div class="${readOnly ? 'col' : 'split setup'}">
         ${!info.settings && !readOnly ? setup(info) : ''}
         ${card(
@@ -273,7 +278,7 @@ export async function backups(signal) {
                   ['Последняя копия', copyDate(summary?.latest || all[0]?.created)],
                   ['Успешное восстановление', copyDate(checked)],
                 ])}
-                ${summary?.protected ? html`<small>Последняя проверенная копия занимает дополнительное место сверх лимита. Arivo сохранит её до успешной проверки более новой.</small>` : ''}
+                ${summary?.protected ? html`<small>Ранее проверенная копия занимает дополнительное место сверх лимита. Arivo сохранит её до успешной проверки более новой.</small>` : ''}
                 ${controls}
                 ${!current && !readOnly ? html`<small>Остались только копии. Для тестового запуска нужны исходные образы Docker на этом сервере.</small>` : ''}
               </div>`,
@@ -282,7 +287,7 @@ export async function backups(signal) {
       </div>
       ${trialCards(info, readOnly)}
       ${
-        configured && id
+        configured && id && !info.index_error
           ? card(
               'Копии · ' + name(id),
               rows.length
@@ -496,55 +501,109 @@ onForm('backup-storage', async (d, f) => {
   toast('Хранилище подключено');
 });
 
-on('backup-start', async (id, action) => {
-  const origin = originOf(action);
+export async function inspectBackup(node, id) {
   const [info, apps] = await Promise.all([
-    call('backup-status', { id, limit: 1 }, undefined, origin.node),
-    call('projects', {}, undefined, origin.node),
+    call('backup-status', { id, limit: 1 }, undefined, node),
+    call('projects', {}, undefined, node),
   ]);
-  if (!origin.ready()) return;
-  const app = apps.find((p) => p.id === id);
-  if (!app) throw Error('Инстанс не найден. Обновите список.');
-  if (!info.settings || !info.installed) {
+  if (!info.settings || !info.installed) return null;
+  if (info.data_verification !== true || !/^[0-9a-f]{64}$/.test(info.destination || ''))
+    throw Error('Обновите агент Arivo до 0.18 или новее. Нужна проверка назначения и простоя.');
+  if (info.index_error)
+    throw Error('Обновите список в резервных копиях, чтобы восстановить индекс.');
+  const app = apps.find((p) => p.id === id && p.method === 'compose');
+  if (
+    !app ||
+    app.runtime?.unknown ||
+    typeof app.runtime?.running !== 'boolean' ||
+    !app.runtime?.release
+  )
+    throw Error('Не удалось подтвердить состояние инстанса. Проверьте проект и обновите список.');
+  const { release, running } = app.runtime;
+  return {
+    location: info.settings.location,
+    approval: { destination: info.destination, release, running },
+  };
+}
+
+export const sameBackupTarget = (reviewed, current) =>
+  reviewed &&
+  current &&
+  reviewed.destination === current.destination &&
+  reviewed.running === current.running;
+
+function prepareCopy(origin, id, target, changed = false) {
+  if (!target) {
+    close();
     go('backups', id);
     toast('Сначала подключите хранилище для этого сервера.');
     return;
   }
+  const { approval, location } = target;
+  origin.backup = approval;
   openBackup(
     origin,
     'Копия · ' + name(id),
     form(
       'backup-create',
-      html` <p class="break">${info.settings.location}</p>
+      html` ${changed ? html`<p class="gold" role="status">Назначение или состояние приложения изменилось. Ничего не скопировано. Проверьте новые условия.</p>` : ''}
+        <p class="break">Хранилище · ${location}</p>
+        <small>Релиз · ${approval.release.slice(0, 12)}</small>
         <p>
-          ${app.runtime.running ? 'На время создания дампов и снимка томов приложение будет недоступно. После копирования файлов Arivo возобновит работу и отправит данные в хранилище.' : 'Инстанс останется остановленным. Сохраним тома и настройки без запуска серверов баз данных.'}
+          ${approval.running ? 'На время создания дампов и снимка томов приложение будет недоступно. После копирования файлов Arivo возобновит работу и отправит данные в хранилище.' : 'Инстанс останется остановленным. Сохраним тома и настройки без запуска серверов баз данных.'}
         </p>
         ${toggle('verify', 'Сразу проверить восстановление', true)}
         <small
           >Для проверки понадобится место под временную копию. После теста Arivo удалит её.</small
         >
-        <input type="hidden" name="release" value="${app.runtime.release}" />
-        <span role="status"></span>`,
-      'Создать копию',
+        <span role="status" data-progress></span>`,
+      changed ? 'Подтвердить новые условия и создать' : 'Создать копию',
       id,
     ),
   );
+}
+on('backup-start', async (id, action) => {
+  const origin = originOf(action);
+  const target = await inspectBackup(origin.node, id);
+  if (origin.ready()) prepareCopy(origin, id, target);
 });
+
 onForm('backup-create', async (d, f, id) => {
   const origin = submitted(f);
-  const progress = f.querySelector('[role=status]');
-  progress.textContent = 'Создаём копию. Дождитесь завершения…';
+  const expected = origin.backup;
+  const progress = f.querySelector('[data-progress]');
+  progress.textContent = 'Сверяем хранилище и запущенный релиз…';
   let saved;
   try {
-    saved = await mutate('backup-create', { id, release: d.release, confirm: true }, origin.node);
+    const current = await inspectBackup(origin.node, id);
+    if (!origin.current(f)) return;
+    if (
+      !sameBackupTarget(expected, current?.approval) ||
+      expected.release !== current.approval.release
+    )
+      return prepareCopy(origin, id, current, true);
+    progress.textContent = 'Создаём копию. Дождитесь завершения…';
+    saved = await mutate('backup-create', { id, ...expected, confirm: true }, origin.node);
     if (!origin.current(f)) return;
     if (d.verify) {
-      progress.textContent = 'Копия сохранена. Проверяем восстановление…';
-      await mutate('backup-verify', { id, snapshot: saved.snapshot, confirm: true }, origin.node);
+      progress.textContent = 'Копия сохранена. Проверяем восстановление данных…';
+      const verified = await mutate(
+        'backup-verify',
+        { id, snapshot: saved.snapshot, destination: expected.destination, confirm: true },
+        origin.node,
+      );
+      if (!verified.result?.data_verified)
+        throw Error('Сервер не подтвердил восстановление данных.');
     }
   } catch (e) {
     progress.textContent = '';
+    if (!origin.current(f)) return;
     if (saved) throw Error('Копия сохранена, но восстановление не подтверждено. ' + e.message);
+    if (e.apiError && e.message.includes('Заново проверьте назначение')) {
+      const latest = await inspectBackup(origin.node, id);
+      if (origin.current(f)) prepareCopy(origin, id, latest, true);
+      return;
+    }
     throw e;
   }
   if (!origin.current(f)) return;
@@ -564,6 +623,9 @@ on('backup-restore', async (snapshot, action) => {
     origin.node,
   );
   if (!origin.ready()) return;
+  if (!info.data_verification || !info.destination)
+    throw Error('Обновите агент и проверьте список копий.');
+  origin.destination = info.destination;
   const r = info.items.find((item) => item.id === row.instance && item.snapshot === snapshot);
   if (!r) throw Error('Список копий изменился. Обновите страницу и выберите нужную дату заново.');
   openBackup(
@@ -612,6 +674,7 @@ onForm('backup-recover', async (d, f, snapshot) => {
       {
         snapshot,
         id: d.instance,
+        destination: origin.destination,
         confirm: true,
         keep: !!d.keep,
       },
@@ -621,6 +684,7 @@ onForm('backup-recover', async (d, f, snapshot) => {
     progress.textContent = '';
   }
   if (!origin.current(f)) return;
+  if (!result?.data_verified) throw Error('Сервер не подтвердил восстановление данных.');
   dialog(
     origin.title('Восстановление проверено'),
     html`<div class="col">

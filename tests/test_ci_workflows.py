@@ -86,12 +86,47 @@ class Workflows(unittest.TestCase):
             "apps": "services ports monitoring stream deploy domains remove_instance access examples",
             "server": "catalog maintenance systemd control git ssh_git cleanup external registry",
             "data": "clients migration backup network_templates",
-            "ssh": "os_access linux_accounts",
-            "": "bootstrap lan uninstall panel_container",
+            "ssh": "os_access ssh_keys ssh_terminal linux_accounts",
+            "": "bootstrap lan ssh_config uninstall panel_container",
         }
         self.assertEqual({group for group, _ in calls}, set(expected))
         for group, scripts in expected.items():
             self.assertEqual([name for key, name in calls if key == group], scripts.split())
+
+    def test_new_ssh_controls_and_isolated_coverage_remain_in_the_gate(self):
+        tests = Path(__file__).parent
+        install=(tests/"ci_install.sh").read_text(encoding="utf-8")
+        self.assertRegex(install, r'if \[\[ [^\n]*ARIVO_LAB_VM[^\n]*arivo-lab-\*[^\n]*\n +python3 -u tests/lab_ssh_config\.py\nfi')
+        self.assertIn("tests/check_ssh_protection.sh",str(CI["jobs"]["quality"]))
+        controls=(tests/"controls.cjs").read_text(encoding="utf-8")
+        coverage=(tests/"ui_coverage.cjs").read_text(encoding="utf-8")
+        for group, suite in [
+            ("navigation_controls", "navigation-controls"),
+            ("operations_review_controls", "operations-review-controls"),
+            ("ssh_identity_controls", "ssh-identity-controls"),
+            ("ssh_admin_browser", "ssh-admin-controls"),
+            ("ssh_protection_browser", "ssh-protection-controls"),
+        ]:
+            self.assertEqual(controls.count(f"require('./{group}.cjs')"), 1)
+            self.assertIn(f"'{suite}'",coverage)
+            self.assertIn(f"'{suite}'",(tests/f"{group}.cjs").read_text(encoding="utf-8"))
+
+    def test_instrumented_install_keeps_runtime_profiles_and_the_release_size_limit(self):
+        tests = Path(__file__).parent
+        build = (tests/"coverage.sh").read_text(encoding="utf-8")
+        installed = (tests/"coverage_services.sh").read_text(encoding="utf-8")
+        copy = (tests/"coverage_copy.sh").read_text(encoding="utf-8")
+        for script in [build, installed]:
+            self.assertIn("bash tests/coverage_copy.sh", script)
+        self.assertIn('if (( bytes > 67108864 ))', copy)
+        self.assertIn('[[ $before == "$after" ]]', copy)
+        for part in ["cnts", "names", "data"]:
+            self.assertIn("-x __llvm_prf_" + part, copy)
+            self.assertNotIn("--remove-section=__llvm_prf_" + part, copy)
+        self.assertIn('llvm-cov" export', build)
+        self.assertIn('-object "$app"', build)
+        self.assertIn("arguments+=(--require-all)", build)
+        self.assertNotIn("pack-relative-relocs", str(CI))
 
     def test_no_browser_or_cargo_cache_on_release_tags(self):
         for name, spec in CI["jobs"].items():

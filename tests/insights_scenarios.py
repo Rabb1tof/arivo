@@ -399,12 +399,17 @@ class Insights(unittest.TestCase):
 
     def test_unavailable_observer_keeps_history_separate_from_failures(self):
         check=str(uuid.uuid4())
-        target=dict(id=check,node="local",observer="unavailable")
+        observer = uuid.uuid4().hex
+        target=dict(id=check,node="local",observer=observer)
         site=dict(instance=self.app,kind="https",host="shop.invalid",port=443,expected=None,code=200)
         row=target|dict(site=site,interval=10,threshold=2,paused=True,next=self.now+600,
             last_verified=self.now,failures=0,down_since=None,last_restored=None,last_duration=0,history=[],
             last_run=0,worker=None,boot=str(uuid.uuid4()))
         with sqlite3.connect(self.db) as con:
+            # An offline observer is still a registered device. A revoked
+            # observer has different lifecycle rules and must remain paused.
+            device=dict(id=observer,name="Offline",control=False,updates=False,fingerprint="fixture",created=1)
+            con.execute("INSERT INTO kv VALUES(?,?)",("device:"+observer,json.dumps(device)))
             con.execute("INSERT INTO kv VALUES(?,?)",("availability:"+check,json.dumps(row)))
         send=lambda op,data,status=200:self.owner.send("panel/"+op,data,status)
         self.owner.node("monitor-observe",dict(site=site),403)
@@ -421,6 +426,12 @@ class Insights(unittest.TestCase):
         partial=self.token(["availability"])
         self.assertEqual(machine(self.owner,partial,"control/panel/probe-list",{"node":"local"})["items"],[])
         self.assertTrue(any(v["id"]==check for v in send("jobs",{})["builtin"]))
+        send("revoke",dict(id=observer))
+        disconnected=send("probe-list",dict(node="local",id=check))["items"][0]
+        self.assertTrue(disconnected["paused"] and disconnected["detached"])
+        self.assertEqual(len(disconnected["history"]),1)
+        send("probe-run",target,400)
+        send("probe-pause",target|dict(paused=False),400)
         send("probe-delete",target|dict(confirm=True))
         self.assertFalse(send("probe-list",dict(node="local"))["items"])
 

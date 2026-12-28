@@ -48,6 +48,10 @@ export function sourceManager() {
     <div>
       <h2>Git и реестры</h2>
       <small>Доступ к репозиториям и образам · ${serverTitle(state.node)}</small>
+      <small
+        >Подключение аккаунта подходит для нескольких репозиториев. Для одного проекта создайте
+        отдельный SSH-ключ и добавьте его в Deploy keys репозитория.</small
+      >
     </div>
     <div class="actions">
       ${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'SSH-ключ проекта')}${button('source-profiles', 'Все подключения')}
@@ -60,7 +64,7 @@ export function linkFields(kind) {
     ? html`<div class="col" id="git-grants">
         <div class="actions">
           ${button('git-connect', 'Добавить доступ', { symbol: 'plus' })}
-          ${button('deploy-key', 'Создать SSH-ключ', { symbol: 'lock' })}
+          ${button('deploy-key', 'SSH-ключ проекта', { symbol: 'lock' })}
           ${button('git-saved', 'Подключения')} ${button('git-refs', 'Ветки и теги')}
         </div>
         <small data-git-status class="break"></small>
@@ -174,7 +178,7 @@ export function syncConnections(f) {
       ? html`${gitGrant.temporary ? 'Только для этого запуска' : gitGrant.label}
         ${gitGrant.public_key ? button('public-git-key', 'Публичный ключ') : ''}
         ${button('unlink-source', 'Отключить', { id: 'git' })}`
-      : html`${repo ? 'Для открытого проекта доступ не нужен. Для приватного выберите токен или создайте SSH-ключ только для этого репозитория.' : 'Можно вставить ссылку или выбрать приватный проект из подключения GitHub, GitLab, Gitea или Forgejo.'}`,
+      : html`${repo ? 'Открытый репозиторий доступен без ключа. Для приватного подключите токен или добавьте SSH-ключ только этого проекта в Deploy keys.' : 'Вставьте ссылку или выберите репозиторий из GitHub, GitLab, Gitea или Forgejo. Подключение аккаунта подходит для нескольких проектов.'}`,
   );
   const container = $('#registry-grants');
   container.hidden = method === 'systemd';
@@ -359,7 +363,8 @@ function keySetup(f, initial = '', previous = null) {
       html`
         <p>
           Ключ будет создан на сервере ${nodes.map(serverTitle).join(', ')}. В Git понадобится
-          только публичная часть. Доступ к аккаунту не требуется.
+          только публичная часть. Доступ к аккаунту не требуется. Один ключ подходит только для
+          указанного репозитория, включая частный Git-сервер.
         </p>
         ${field('url', 'Репозиторий по HTTPS или SSH', original, { required: true, placeholder: 'https://github.com/team/app' })}
         <div data-ssh-result class="col" role="status"></div>
@@ -597,7 +602,7 @@ function publicKeys(f, keys, original = '') {
       }
       <div role="status" data-key-result></div>
       <div class="actions end">
-        ${button('close', 'Закрыть')}${button('verify-git-key', 'Проверить доступ', { kind: 'primary' })}
+        ${button('close', f ? 'Вернуться к проекту' : 'Закрыть')}${button('verify-git-key', 'Проверить доступ', { kind: 'primary' })}
       </div>
     </div>`,
   );
@@ -943,6 +948,7 @@ async function profiles(f, kind = '') {
     f ? 'Выберите подключение' : 'Git и реестры',
     html`<div class="col" id="source-profiles">
       <small>${nodes.map(serverTitle).join(', ')}</small>
+      ${kind === 'registry' ? '' : html`<small>Выберите общее подключение для нескольких репозиториев или создайте SSH-ключ одного проекта. У каждого сервера собственные подключения.</small>`}
       ${
         rows.length
           ? rows.map(
@@ -959,7 +965,7 @@ async function profiles(f, kind = '') {
                     ${
                       f
                         ? html`${button('use-profile', 'Выбрать', { id: i })}${c.kind === 'git' && !c.project && !c.target.startsWith('ssh:') && c.provider !== 'other' ? button('browse-repos', 'Репозитории', { id: i }) : ''}`
-                        : html`${button('rotate-profile', 'Заменить доступ', { id: i })}${button('revoke-profile', 'Отозвать', { id: i })}`
+                        : html`${button('rotate-profile', 'Заменить доступ', { id: i })}${button('revoke-profile', 'Удалить подключение', { id: i, kind: 'danger' })}`
                     }
                   </div>
                 </div>`,
@@ -968,8 +974,14 @@ async function profiles(f, kind = '') {
               ${f ? 'Нет подходящих подключений на выбранных серверах. Добавьте доступ в мастере.' : 'Сохранённых подключений пока нет.'}
             </p>`
       }
-      ${kind !== 'registry' ? html`<div class="actions">${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'Создать SSH-ключ')}</div>` : ''}
-      ${!f ? html`<div class="actions">${button('add-server-git', 'Другой Git-сервер')}${button('add-server-registry', 'Добавить реестр', { symbol: 'plus' })}</div>` : ''}
+      ${kind !== 'registry' ? html`<div class="actions">${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'SSH-ключ проекта')}</div>` : ''}
+      ${
+        !f
+          ? html`<div class="actions">
+              ${button('add-server-git', 'GitLab, Gitea или другой Git')}${button('add-server-registry', 'Добавить реестр', { symbol: 'plus' })}
+            </div>`
+          : button('close', 'Вернуться к проекту')
+      }
     </div>`,
   );
   profileViews.set($('#source-profiles'), {
@@ -990,15 +1002,27 @@ on('rotate-profile', (id) => {
 on('revoke-profile', (id) => {
   const { rows, nodes } = profilesView();
   const c = rows[id];
+  const node = nodes[0];
+  const scope = c.project
+    ? 'Проект · ' + c.project
+    : c.target.startsWith('ssh:')
+      ? 'Один репозиторий'
+      : 'Все проекты этого сервера';
   confirmAction(
-    'Отозвать доступ?',
-    html`<p class="break">
-      ${c.label}. Следующее обновление может потребовать новое подключение. Запущенные сервисы
+    'Удалить подключение из Arivo?',
+    html`<span class="break"
+        ><b>${c.label} · ${serverTitle(node)}</b><br />${scope} · ${c.target}</span
+      >
+      <br />Следующая сборка или обновление может потребовать новое подключение. Запущенные сервисы
       продолжат работу.
-    </p>`,
-    'Отозвать',
+      ${c.kind === 'registry' ? 'Для полного отзыва удалите токен или смените пароль в реестре.' : c.target.startsWith('ssh:') || c.public_key ? 'Открытый ключ останется у Git-провайдера. Удалите его отдельно в Deploy keys репозитория.' : 'Токен Git останется действующим. Для полного отзыва отключите его у Git-провайдера.'}`,
+    'Удалить из Arivo',
     async () => {
-      await request(nodes[0], 'revoke', { id: c.id });
+      if (node !== state.node) throw Error('Выбран другой сервер. Проверьте подключения заново.');
+      const anchor = $('#modal [data-action=confirm]');
+      await request(node, 'revoke', { id: c.id });
+      if (!anchor.isConnected || !anchor.closest('dialog[open]') || node !== state.node) return;
+      toast('Подключение удалено с сервера ' + serverTitle(node));
       await profiles(null);
     },
   );

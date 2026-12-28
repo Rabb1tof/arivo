@@ -12,12 +12,8 @@ chmod 1733 "$cli"
 trap 'sudo rm -rf -- "$cli"' EXIT
 export ARIVO_CLI_PROFILE="$cli/cli-%m-%p.profraw"
 dest=$(realpath "$2")
-# Keep all LLVM counters and use the original ELF for the source map. The
-# unstripped debug symbol table alone exceeds the normal installer budget.
 app="$dest/coverage-app"
-strip --strip-unneeded -o "$app" "$(realpath "$1")"
-test "$(stat -c %s "$app")" -le 67108864
-chmod 0755 "$app"
+bash tests/coverage_copy.sh "$1" "$app"
 for unit in arivo-broker@.service arivo.service; do
     dropin="/run/systemd/system/$unit.d"
     sudo install -d "$dropin"

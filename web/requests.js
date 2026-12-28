@@ -22,6 +22,21 @@ import {
 import { state, call, mutate, refresh, go } from './client.js';
 
 import { allowed, assignments, matches } from './member-access.js';
+import { nodeName } from './targets.js';
+const selectedServer = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
+const settingsDrafts = new WeakMap();
+const ownsDialog = (source, node, control) =>
+  node === state.node &&
+  source?.isConnected &&
+  !source.closest('[inert]') &&
+  control?.isConnected &&
+  !!control.closest('dialog[open]');
+const resetOptions = {
+  identify: 'учётная запись',
+  full_ip: 'полные IP',
+  network: 'тип сети',
+  user_agent: 'название клиента',
+};
 const clients = { panel: 'Панель', caddy: 'Caddy', traefik: 'Traefik' };
 const split = (value) => value.split(/[,\s]+/).filter(Boolean);
 const address = (host, port) =>
@@ -231,12 +246,27 @@ on('request-detail', (idx) => {
     </div>`,
   );
 });
-on('request-settings', () => {
+on('request-settings', async (_, source) => {
+  const node = state.node;
+  // An earlier save may have completed after its dialog closed. Always
+  // review the server's current policy and revision together when reopening.
+  dialog('Журнал обращений', html`<p data-request-loading role="status">Получаем настройки…</p>`);
+  const marker = $('#modal [data-request-loading]');
+  let latest;
+  try {
+    latest = await call('access-log-settings', {}, undefined, node);
+  } catch (error) {
+    if (ownsDialog(source, node, marker)) marker.textContent = error.message;
+    return;
+  }
+  if (!ownsDialog(source, node, marker)) return;
+  const policy = latest.settings;
   dialog(
     'Журнал обращений',
     form(
       'request-settings',
       html`
+        <b class="break">${selectedServer(node)}</b>
         ${toggle('enabled', 'Собирать обращения на выбранном сервере', policy.enabled)}
         ${toggle('panel', 'Запросы к панели Arivo', policy.panel)}
         ${toggle('proxy', 'Запросы к приложениям за Caddy или Traefik', policy.proxy)}
@@ -270,12 +300,41 @@ on('request-settings', () => {
           ${field('days', 'Хранение, дней', policy.days, { type: 'number', min: 1, max: 90, required: true })}
           ${field('mib', 'Лимит, МиБ', policy.mib, { type: 'number', min: 1, max: 1024, required: true })}
         </div>
+        <div class="warn col" hidden data-clear-note>
+          <b>При сохранении удалится вся история обращений на ${selectedServer(node)}</b>
+          <span data-clear-options></span>
+          <label class="row"
+            ><input type="checkbox" name="clear_history" disabled />Удалить историю всех приложений
+            на этом сервере без возможности восстановления</label
+          >
+        </div>
       `,
       'Сохранить',
     ),
   );
+  const el = $('[data-form=request-settings]');
+  const note = el.querySelector('[data-clear-note]');
+  const check = el.elements.clear_history;
+  const previous = policy;
+  settingsDrafts.set(el, { node, source, previous, revision: latest.revision });
+  el.addEventListener('change', (e) => {
+    if (e.target === check) return;
+    const lost = Object.keys(resetOptions).filter((k) => previous[k] && !el.elements[k]?.checked);
+    check.checked = false;
+    note.hidden = !lost.length;
+    check.disabled = !lost.length;
+    check.required = !!lost.length;
+    note.querySelector('[data-clear-options]').textContent =
+      'Перестанем сохранять эти сведения · ' + lost.map((k) => resetOptions[k]).join(', ');
+    el.querySelector('[type=submit]').textContent = lost.length
+      ? 'Сохранить и очистить историю'
+      : 'Сохранить';
+  });
 });
-onForm('request-settings', async (d) => {
+onForm('request-settings', async (d, el) => {
+  const draft = settingsDrafts.get(el);
+  if (!draft || !ownsDialog(draft.source, draft.node, el))
+    throw Error('Сервер или настройки изменились. Откройте форму заново.');
   const settings = {
     days: Number(d.days),
     mib: Number(d.mib),
@@ -284,20 +343,38 @@ onForm('request-settings', async (d) => {
   };
   for (const k of ['enabled', 'panel', 'proxy', 'identify', 'full_ip', 'network'])
     settings[k] = !!d[k];
-  if (Object.hasOwn(policy, 'user_agent')) settings.user_agent = !!d.user_agent;
-  await mutate('access-log-save', { settings, confirm: true });
+  if (Object.hasOwn(draft.previous, 'user_agent')) settings.user_agent = !!d.user_agent;
+  const reset = Object.keys(resetOptions).some((k) => draft.previous[k] && !settings[k]);
+  if (reset && !d.clear_history) throw Error('Подтвердите удаление истории обращений.');
+  await mutate(
+    'access-log-save',
+    {
+      settings,
+      confirm: true,
+      ...(draft.revision ? { revision: draft.revision, clear_history: reset } : {}),
+    },
+    draft.node,
+  );
+  if (!ownsDialog(draft.source, draft.node, el)) return;
   close();
   toast('Настройки журнала сохранены');
   refresh();
 });
-on('request-clear', () =>
-  confirmAction(
-    'Очистить историю обращений?',
-    html`<p>Записи на этом сервере будут удалены. События безопасности сохранятся.</p>`,
-    'Очистить',
+on('request-clear', (_, source) => {
+  const node = state.node;
+  return confirmAction(
+    'Очистить все обращения на ' + selectedServer(node) + '?',
+    html`<p>
+      История всех приложений на этом сервере будет удалена без возможности восстановления. Текущие
+      фильтры не ограничивают удаление. События безопасности сохранятся.
+    </p>`,
+    'Удалить всю историю',
     async () => {
-      await mutate('access-log-clear', { confirm: true });
-      refresh();
+      const approval = $('#modal [data-action=confirm]');
+      if (!ownsDialog(source, node, approval))
+        throw Error('Сервер изменился. Откройте журнал заново.');
+      await mutate('access-log-clear', { confirm: true }, node);
+      if (ownsDialog(source, node, approval)) refresh();
     },
-  ),
-);
+  );
+});

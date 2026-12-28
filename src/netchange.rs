@@ -566,6 +566,7 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
     }
     if write {
         guard(root)?;
+        crate::ssh_config::guard(root)?;
     }
     let result = if ports {
         crate::ports::dispatch(root, op, data).await

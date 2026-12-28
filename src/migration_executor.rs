@@ -14,6 +14,8 @@ mod files;
 mod install;
 #[path = "migration_model.rs"]
 mod model;
+pub(super) use install::tree;
+pub(super) use model::uncovered;
 pub(crate) use model::{Request, Source, Target, check_target};
 pub(crate) const PENDING: &str = "migration-pending.json";
 

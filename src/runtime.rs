@@ -29,6 +29,12 @@ pub fn state_dir(root: &Path, id: &str) -> PathBuf {
     root.join("instances").join(workload_id(id))
 }
 pub fn release_dir(item: &Deployment) -> PathBuf {
+    #[cfg(test)]
+    if let Ok(path) =
+        lifecycle_tests::SANDBOX.try_with(|dir| dir.join("work").join(&item.runtime.release))
+    {
+        return path;
+    }
     Path::new(APPS)
         .join(item.config.runtime())
         .join(&item.runtime.release)
@@ -39,6 +45,7 @@ pub fn control_dir(root: &Path, item: &Deployment) -> PathBuf {
 pub(crate) fn lock(root: &Path) -> Result<fs::File> {
     let fp = lock_raw(root)?;
     crate::netchange::guard(root)?;
+    crate::ssh_config::guard(root)?;
     Ok(fp)
 }
 pub(crate) fn lock_raw(root: &Path) -> Result<fs::File> {
@@ -809,6 +816,9 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
         (base, bytes)
     };
     let mut result = crate::compose::preview(&bytes, cfg)?;
+    if let Some(commit) = revision {
+        result["revision"] = json!(commit);
+    }
     if result["choose_service"] != true {
         let plan = crate::compose::plan(&bytes, cfg, "preview")?;
         let folder = inside(&base, &cfg.source)?;
@@ -830,9 +840,6 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
         result["base_images"] = json!(bases);
         deploy_review::attach(&mut result, root, cfg, Some(&bytes), Some(&base))?;
     }
-    if let Some(commit) = revision {
-        result["revision"] = json!(commit);
-    }
     Ok(result)
 }
 #[derive(Default)]
@@ -840,6 +847,7 @@ struct GitReview<'a> {
     checked: Option<(&'a Deployment, &'a str)>,
     expected_revision: Option<&'a str>,
     baseline: Option<&'a Deployment>,
+    previous: Option<&'a Deployment>,
     reviewed_builds: Option<&'a str>,
     local: Option<deploy_review::Files>,
 }
@@ -969,8 +977,14 @@ async fn stage(
         };
         write_atomic(&meta.join("command"), start, 0o600)?;
     } else {
-        crate::containers::prepare(root, &mut item, preview.or(confirmed.as_deref()), images)
-            .await?;
+        crate::containers::prepare(
+            root,
+            &mut item,
+            preview.or(confirmed.as_deref()),
+            images,
+            git.previous,
+        )
+        .await?;
     }
     item.config.connections.forget_once();
     if item.config.version.is_empty() {
@@ -986,7 +1000,22 @@ fn native_unit(item: &Deployment) -> String {
     item.config.runtime() + ".service"
 }
 fn unit_file(item: &Deployment) -> PathBuf {
+    #[cfg(test)]
+    if let Ok(path) = lifecycle_tests::SANDBOX.try_with(|dir| dir.join(native_unit(item))) {
+        return path;
+    }
     Path::new("/etc/systemd/system").join(native_unit(item))
+}
+fn systemctl() -> tokio::process::Command {
+    #[cfg(test)]
+    if let Ok(cmd) = lifecycle_tests::SANDBOX.try_with(|dir| {
+        let mut cmd = program("/bin/sh");
+        cmd.arg(dir.join("systemctl.sh")).env("FIXTURE", dir);
+        cmd
+    }) {
+        return cmd;
+    }
+    program("/usr/bin/systemctl")
 }
 const HEADER: &str = "# Managed by Arivo\n";
 fn check_unit(path: &Path) -> Result<()> {
@@ -1118,7 +1147,7 @@ async fn stop(root: &Path, item: &Deployment, disable: bool) -> Result<()> {
     if item.config.method == Method::Systemd {
         check_unit(&unit_file(item))?;
         let unit = native_unit(item);
-        let mut cmd = program("/usr/bin/systemctl");
+        let mut cmd = systemctl();
         if disable {
             cmd.args(["disable", "--now", &unit]);
         } else {
@@ -1201,10 +1230,104 @@ async fn verify_native_port(config: &Config) -> Result<()> {
     }
 }
 
+/// The executor owns the live manifests and the route table. Compare both
+/// under deployment.lock, including same-release address edits.
+pub(crate) async fn verify_release(
+    root: &Path,
+    id: &str,
+    release: &str,
+    expected: &str,
+) -> Result<Value> {
+    let _hold = lock(root)?;
+    let item = active(root, id)?;
+    ensure!(
+        item.runtime.running
+            && item.runtime.release == release
+            && item.config_version() == expected,
+        "Инстанс уже изменён или остановлен"
+    );
+    ensure!(
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+        "Публикация не подтверждена. Сначала сверьте инстанс"
+    );
+    let cfg = &item.config;
+    ensure!(
+        cfg.method == Method::Systemd || !item.runtime.targets.is_empty(),
+        "Нет подтверждённых контейнеров инстанса"
+    );
+    verify_running(&item).await?;
+    let mut external = Vec::new();
+    let listener = (cfg.publish != 0 && !cfg.direct_public).then(|| format!(":{}", cfg.publish));
+    if !cfg.domains.is_empty() || cfg.publish != 0 || cfg.ports.iter().any(|p| p.public) {
+        if cfg.method == Method::Systemd {
+            ensure!(native_state(root, &item).await?, "Служба не работает");
+        } else {
+            let mut observed = item.clone();
+            let state = crate::containers::recovery::inspect(root, &mut observed).await?;
+            ensure!(state.complete, "Не все контейнеры инстанса работают");
+            state.verify_ports(&observed).await?;
+            crate::containers::resolve_endpoints(&mut observed).await?;
+            ensure!(
+                observed.runtime.endpoint == item.runtime.endpoint
+                    && observed.runtime.path_targets == item.runtime.path_targets,
+                "Адреса приложения изменились. Сверьте публикацию"
+            );
+        }
+    }
+    if !cfg.domains.is_empty() || listener.is_some() {
+        let endpoint = item
+            .runtime
+            .endpoint
+            .as_ref()
+            .context("Нет адреса приложения")?;
+        let table = crate::routes::list(root)?;
+        let mut managed = false;
+        for key in cfg.domains.iter().chain(listener.iter()) {
+            let route = table
+                .get(key)
+                .context("Публикация назначения отсутствует")?;
+            let redirect = cfg
+                .domains
+                .first()
+                .filter(|first| cfg.redirect_aliases && *first != key && !key.starts_with(':'));
+            ensure!(
+                route.enabled
+                    && !route.tcp
+                    && route.host == *key
+                    && route.instance == id
+                    && route.target == *endpoint
+                    && route.paths == item.runtime.path_targets
+                    && route.redirect_to.as_ref() == redirect
+                    && (!key.starts_with(':') || !route.external),
+                "Маршрут назначения отключён или не соответствует приложению"
+            );
+            if route.external {
+                external.push(key.as_str());
+            } else {
+                managed = true;
+            }
+        }
+        if managed {
+            crate::gateway::verify(root, crate::gateway::engine(root)?, &table, false).await?;
+        }
+    }
+    if cfg.template == "headscale" {
+        crate::network_templates::https(root, cfg).await?;
+    }
+    let stamp = digest(serde_json::to_vec(&(
+        expected,
+        item.runtime.changed,
+        &item.runtime.endpoint,
+        &item.runtime.path_targets,
+        &external,
+    ))?);
+    Ok(json!({"verified":true,"external":external,"publication":stamp}))
+}
+
 pub async fn verify_running(item: &Deployment) -> Result<()> {
     if item.config.method == Method::Systemd {
         output(
-            program("/usr/bin/systemctl").args(["is-active", "--quiet", &native_unit(item)]),
+            systemctl().args(["is-active", "--quiet", &native_unit(item)]),
             6,
             128,
         )
@@ -1222,27 +1345,32 @@ pub async fn verify_running(item: &Deployment) -> Result<()> {
             .endpoint
             .as_ref()
             .context("Цель HTTP недоступна")?;
-        let url = format!("http://{endpoint}{}", item.config.health);
-        let c = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let mut ready = false;
-        for _ in 0..12 {
-            if c.get(&url)
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                ready = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(650)).await;
-        }
-        ensure!(ready, "Приложение не прошло проверку HTTP");
+        application_http(endpoint, &item.config.health).await?;
     }
     Ok(())
+}
+
+// The live release and a trial recovery must agree on both status codes
+// and cold-start retries. A redirect to a sign-in page does not prove health.
+pub(crate) async fn application_http(endpoint: &str, health: &str) -> Result<()> {
+    let url = format!("http://{endpoint}{health}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    for _ in 0..12 {
+        if client
+            .get(&url)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(650)).await;
+    }
+    bail!("Приложение не прошло проверку HTTP. Нужен ответ 2xx без перенаправления")
 }
 fn check_launch(root: &Path, item: &Deployment) -> Result<()> {
     ensure!(
@@ -1277,7 +1405,7 @@ async fn process_running(item: &Deployment) -> Result<bool> {
             );
         }
         let state = output(
-            program("/usr/bin/systemctl").args([
+            systemctl().args([
                 "show",
                 "--property=ActiveState",
                 "--value",
@@ -1292,13 +1420,129 @@ async fn process_running(item: &Deployment) -> Result<bool> {
     crate::containers::running(item).await
 }
 
+fn record_first_launch(root: &Path, item: &Deployment) -> Result<()> {
+    let path = state_dir(root, &item.config.id()).join("active.json");
+    ensure!(!path.try_exists()?, "Инстанс уже существует");
+    let mut pending = item.clone();
+    pending.runtime.running = false;
+    pending.runtime.publication_pending = true;
+    pending.runtime.recovery = "start".into();
+    pending.runtime.targets.clear();
+    pending.runtime.primary = None;
+    pending.runtime.endpoint = None;
+    pending.runtime.path_targets.clear();
+    pending.runtime.tcp_targets.clear();
+    pending.runtime.changed = now();
+    // Both the deployment index and cleanup already honour this private,
+    // durable receipt. Do not remove any earlier tombstone until commit.
+    write_atomic(&path, serde_json::to_vec(&pending)?, 0o600)
+}
+
+async fn native_state(root: &Path, item: &Deployment) -> Result<bool> {
+    let unit = unit_file(item);
+    let key = item.config.runtime();
+    let contents = String::from_utf8(read_limited(&unit, 128 * 1024)?)?;
+    let selected = native_activation::selected(&contents, &key)?;
+    ensure!(
+        selected == item.runtime.release
+            && read_limited(&release_dir(item).with_extension("sh"), 8192)?
+                == read_limited(&control_dir(root, item).join("command"), 8192)?,
+        "Файл службы или команда запуска не соответствуют релизу"
+    );
+    let report=output(systemctl().args([
+        "show","--no-pager","--property=FragmentPath,LoadState,NeedDaemonReload,ActiveState,MainPID,UnitFileState,DropInPaths,ExecStart",
+        "--",&native_unit(item)
+    ]),10,32768).await?;
+    native_activation::observed(&String::from_utf8(report)?, &unit, &key, &selected)
+}
+
+async fn reconcile(root: &Path, mut item: Deployment) -> Result<Value> {
+    ensure!(
+        item.runtime.publication_pending,
+        "Инстанс уже не требует сверки. Обновите данные"
+    );
+    let id = item.config.id();
+    crate::routes::suspend_for_removal(root, &id, crate::routes::apply).await?;
+    let observed = if item.config.method == Method::Systemd {
+        item.runtime.running = native_state(root, &item).await?;
+        None
+    } else {
+        let state = crate::containers::recovery::inspect(root, &mut item).await?;
+        if !state.complete && !state.ids.is_empty() {
+            save(root, &item)?;
+            bail!(
+                "Запущены не все контейнеры. Маршруты отключены. Выполните «Остановить» перед новым запуском"
+            );
+        }
+        Some(state.ids)
+    };
+    if item.runtime.running {
+        check_launch(root, &item)?;
+        if observed.is_some() {
+            crate::containers::resolve_endpoints(&mut item).await?;
+        }
+        verify_running(&item).await?;
+        if let Some(ids) = observed {
+            let mut actual = item.clone();
+            let state = crate::containers::recovery::inspect(root, &mut actual).await?;
+            ensure!(
+                state.complete && state.ids == ids,
+                "Контейнеры изменились. Повторите сверку"
+            );
+            state.verify_ports(&actual).await?;
+            crate::containers::resolve_endpoints(&mut actual).await?;
+            ensure!(
+                actual.runtime == item.runtime,
+                "Адреса изменились. Повторите сверку"
+            );
+        } else {
+            ensure!(
+                native_state(root, &item).await?,
+                "Служба остановлена во время проверки"
+            );
+        }
+    }
+    item.runtime.publication_pending = false;
+    item.runtime.recovery.clear();
+    item.runtime.changed = now();
+    if item.runtime.running {
+        crate::routes::update(root, &item, || save(root, &item)).await?;
+    } else {
+        save(root, &item)?;
+    }
+    Ok(json!(item))
+}
+
 async fn quiesce(root: &Path, item: &mut Deployment, disable: bool) -> Result<()> {
     // Withdraw the address while it still belongs to this process. A failed
     // restart must never route to the next tenant of a recycled container IP.
-    crate::routes::suspend_for_removal(root, &item.config.id(), crate::routes::apply).await?;
-    stop(root, item, disable).await?;
+    let id = item.config.id();
+    let withdraw = crate::routes::list(root)?
+        .values()
+        .any(|r| crate::bindings::belongs_to(r, &id))
+        && item.runtime.recovery != "start";
+    if withdraw && !item.runtime.publication_pending {
+        // A crash between proxy reload and Stop cannot be mistaken for a
+        // complete publication by the next background inventory.
+        item.runtime.publication_pending = true;
+        item.runtime.recovery = "publication".into();
+        item.runtime.changed = now();
+        save(root, item)?;
+    }
+    crate::routes::suspend_for_removal(root, &id, crate::routes::apply).await?;
+    if withdraw {
+        item.runtime.recovery = "stop".into();
+        save(root, item)?;
+    }
+    if let Err(failure) = stop(root, item, disable).await {
+        if withdraw {
+            return Err(failure.context("Публикация снята, остановка не подтверждена. Сверьте инстанс или повторите остановку"));
+        }
+        return Err(failure);
+    }
     item.runtime.running = false;
     item.runtime.publication_pending = false;
+    item.runtime.recovery.clear();
     item.runtime.changed = now();
     save(root, item)
 }
@@ -1306,6 +1550,7 @@ async fn quiesce(root: &Path, item: &mut Deployment, disable: bool) -> Result<()
 async fn activate(root: &Path, item: &mut Deployment) -> Result<()> {
     item.runtime.running = false;
     item.runtime.publication_pending = false;
+    item.runtime.recovery.clear();
     start(root, item).await?;
     crate::routes::update(root, item, || save(root, item)).await?;
     if let Err(error) = native_activation::committed(root, item) {
@@ -1321,13 +1566,34 @@ async fn compensate(
     item: &mut Deployment,
     stopped: Option<&Deployment>,
 ) -> Result<()> {
+    let first = stopped.is_none() && item.config.method != Method::Systemd;
+    if first {
+        item.runtime.recovery = "start".into();
+    }
     if let Err(failure) = stop(root, item, true).await {
+        if first {
+            // A failed command can still have created part of a stack.
+            // Retain a discoverable receipt even when Docker itself is down.
+            item.runtime.publication_pending = true;
+            item.runtime.running = false;
+            item.runtime.targets.clear();
+            item.runtime.primary = None;
+            item.runtime.endpoint = None;
+            item.runtime.path_targets.clear();
+            item.runtime.tcp_targets.clear();
+            item.runtime.changed = now();
+            let _ = crate::containers::recovery::inspect(root, item).await;
+            save(root, item)
+                .context("Не удалось обновить запись прерванного запуска. Проверьте инстанс")?;
+            return Err(failure.context("Первый запуск прерван, остановка не подтверждена. Сверьте инстанс или выполните «Остановить»"));
+        }
         // Never start a second release if the first might still be running.
         // Leave an independently verified process addressable by Stop, while
         // keeping its routes offline until an explicit, successful activation.
         if process_running(item).await.unwrap_or(false) {
             item.runtime.running = true;
             item.runtime.publication_pending = true;
+            item.runtime.recovery = "publication".into();
             item.runtime.changed = now();
             save(root, item).context("Процесс работает. Запись состояния не удалась, проверьте инстанс и выполните «Остановить»")?;
             bail!(
@@ -1340,6 +1606,14 @@ async fn compensate(
     // A final directory sync may fail after active.json was renamed.
     if let Some(old) = stopped {
         save(root, old)?;
+    } else if first {
+        let dir = state_dir(root, &item.config.id());
+        ensure!(
+            active(root, &item.config.id())?.runtime.release == item.runtime.release,
+            "Изменился релиз прерванного запуска"
+        );
+        fs::remove_file(dir.join("active.json"))?;
+        fs::File::open(dir)?.sync_all()?;
     } else if state_dir(root, &item.config.id())
         .join("active.json")
         .try_exists()?
@@ -1360,6 +1634,12 @@ async fn transition(
     mut previous: Option<Deployment>,
     restore_previous: bool,
 ) -> Result<Deployment> {
+    ensure!(
+        !previous
+            .as_ref()
+            .is_some_and(|p| p.runtime.publication_pending),
+        "Сначала сверьте инстанс или остановите его после прерванной операции"
+    );
     check_launch(root, &item)?;
     let restore = restore_previous
         && previous
@@ -1369,6 +1649,8 @@ async fn transition(
         quiesce(root, old, false)
             .await
             .context("Не удалось остановить старую версию")?;
+    } else if item.config.method != Method::Systemd {
+        record_first_launch(root, &item)?;
     }
     if let Err(error) = activate(root, &mut item).await {
         compensate(root, &mut item, previous.as_ref()).await?;
@@ -1413,6 +1695,7 @@ pub(crate) struct Launch<'a> {
     pub automatic_from: Option<&'a str>,
     pub guard_launch: bool,
     pub reviewed_builds: Option<&'a str>,
+    pub expected_config: Option<&'a str>,
 }
 
 pub async fn deploy(
@@ -1429,7 +1712,27 @@ pub async fn deploy(
         automatic_from,
         guard_launch,
         reviewed_builds,
+        expected_config,
     } = launch;
+    // The executor lock is the final authority. Check before consuming
+    // credentials, preparing mutable images or stopping any release.
+    let old = if state_dir(root, &cfg.id())
+        .join("active.json")
+        .try_exists()?
+    {
+        Some(active(root, &cfg.id())?)
+    } else {
+        None
+    };
+    ensure!(
+        old.as_ref().map(Deployment::config_version).as_deref() == expected_config,
+        crate::deploy::STALE_CONFIG
+    );
+    ensure!(
+        !old.as_ref()
+            .is_some_and(|item| item.runtime.publication_pending),
+        "Сначала сверьте незавершённый запуск или остановку инстанса"
+    );
     let local = if cfg.method == Method::Compose
         && cfg.template.is_empty()
         && cfg.repo.is_empty()
@@ -1459,11 +1762,6 @@ pub async fn deploy(
         );
         cfg.version = crate::recipes::meta(&cfg)?.version;
     }
-    let old = if state_dir(root, &cfg.id()).join("active.json").is_file() {
-        Some(active(root, &cfg.id())?)
-    } else {
-        None
-    };
     if create.is_some() {
         ensure!(old.is_none(), "Инстанс уже существует");
     }
@@ -1533,6 +1831,7 @@ pub async fn deploy(
         GitReview {
             checked: reviewed,
             expected_revision: create,
+            previous: old.as_ref(),
             baseline,
             reviewed_builds,
             local,
@@ -1729,6 +2028,10 @@ pub(crate) async fn remove_instance(
     let _lock = lock(root)?;
     let item = active(root, id)?;
     ensure!(
+        !item.runtime.publication_pending,
+        "Сначала сверьте инстанс или остановите его после прерванной операции"
+    );
+    ensure!(
         item.fingerprint()? == expected,
         "Инстанс изменился. Откройте удаление заново"
     );
@@ -1752,7 +2055,12 @@ pub async fn lifecycle(root: &Path, id: &str, action: Change) -> Result<Value> {
 pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> Result<Value> {
     native_activation::reconcile_one(root, &state_dir(root, id)).await?;
     let mut item = active(root, id)?;
+    ensure!(
+        !item.runtime.publication_pending || matches!(action, Change::Stop | Change::Reconcile),
+        "Сначала сверьте инстанс или остановите его после прерванной операции"
+    );
     match action {
+        Change::Reconcile => reconcile(root, item).await,
         Change::Stop => {
             quiesce(root, &mut item, true).await?;
             Ok(json!(item))
@@ -1809,9 +2117,43 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
         }
     }
 }
+pub(crate) const BIND_MODE: &str = "Режим публикации изменился или не подтверждён. Обновите страницу. Для API передайте direct_running только при работе без прокси";
+pub(crate) const BIND_STATE: &str = "Состояние инстанса изменилось или не подтверждено. Обновите страницу и заново проверьте условия перезапуска";
+
+pub(crate) struct BindingReview<'a> {
+    pub config: &'a str,
+    /// None selects proxy-only changes. Direct ports can restart the process.
+    pub direct_running: Option<bool>,
+}
+
+async fn check_direct_state(root: &Path, item: &Deployment, expected: bool) -> Result<()> {
+    ensure!(item.runtime.running == expected, BIND_STATE);
+    if item.config.method == Method::Systemd {
+        ensure!(
+            native_state(root, item).await.context(BIND_STATE)? == expected,
+            BIND_STATE
+        );
+    } else {
+        let mut observed = item.clone();
+        let state = crate::containers::recovery::inspect(root, &mut observed)
+            .await
+            .context(BIND_STATE)?;
+        if expected {
+            ensure!(state.complete, BIND_STATE);
+            state.verify_ports(&observed).await.context(BIND_STATE)?;
+        } else {
+            // A partial stack or an exited process with a restart policy
+            // cannot be treated as a confirmed stopped deployment.
+            ensure!(state.ids.is_empty(), BIND_STATE);
+        }
+    }
+    Ok(())
+}
+
 pub async fn bind_addresses(
     root: &Path,
     id: &str,
+    review: BindingReview<'_>,
     domains: Vec<String>,
     publish: u16,
     redirect_aliases: bool,
@@ -1820,9 +2162,23 @@ pub async fn bind_addresses(
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
     ensure!(
-        !item.runtime.publication_pending,
+        item.config_version() == review.config,
+        crate::deploy::STALE_CONFIG
+    );
+    ensure!(
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
         "Сначала повторите запуск или остановите инстанс после ошибки публикации"
     );
+    // The engine, revision and live process are all checked under the same
+    // deployment lock, before changing the port file or withdrawing a route.
+    ensure!(
+        (crate::gateway::engine(root)? == crate::gateway::Engine::None)
+            == review.direct_running.is_some(),
+        BIND_MODE
+    );
+    if let Some(expected) = review.direct_running {
+        check_direct_state(root, &item, expected).await?;
+    }
     let previous = item.clone();
     item.config.check_domain_change(&domains)?;
     item.config.domains = domains;

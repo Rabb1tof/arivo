@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -22,7 +22,27 @@ use uuid::Uuid;
 mod migration;
 
 #[derive(Default, Clone)]
-pub struct Placements(Arc<Mutex<VecDeque<Plan>>>);
+pub struct Placements(
+    Arc<Mutex<VecDeque<Plan>>>,
+    Arc<Mutex<BTreeMap<String, ExternalReview>>>,
+);
+
+struct ExternalReview {
+    ticket: Uuid,
+    checked: std::time::Instant,
+    stamp: String,
+}
+
+impl ExternalReview {
+    fn allows(&self, stamp: &str, data: &Value) -> bool {
+        data["confirm_external"] == true
+            && data["external_ticket"] == json!(self.ticket)
+            && self.checked.elapsed().as_secs() < 180
+            && self.stamp == stamp
+    }
+}
+
+const VERIFY_EXTERNAL: &str = "Внешний прокси требует ручной проверки. Владельцу нужно открыть размещение в панели, проверить адреса назначения и отдельно подтвердить остановку. Источник продолжает работать";
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -206,7 +226,11 @@ fn display_error(e: &anyhow::Error, cfg: &Config) -> String {
 
 fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
     ensure!(
-        out["id"] == id && out["runtime"]["running"] == true,
+        out["id"] == id
+            && out["runtime"]["running"] == true
+            && out["runtime"]["publication_pending"] != true
+            && out["runtime"]["unknown"] != true
+            && field(&out["runtime"], "recovery").is_empty(),
         "Сервер не подтвердил запуск"
     );
     ensure!(
@@ -222,6 +246,64 @@ fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
 }
 
 impl Plan {
+    async fn verify_destination(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        step: &Step,
+        release: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let public =
+            !self.domains.is_empty() || self.publish != 0 || self.ports.iter().any(|p| p.public);
+        let current = step.node == "local"
+            || fleet
+                .connected_version(&step.node)
+                .await
+                .is_some_and(|v| (v.major, v.minor) >= (0, 18));
+        ensure!(
+            current || !public,
+            "Для проверки публикации обновите агент назначения до версии 0.18 или новее. Источник продолжает работать"
+        );
+        let mut query = json!({"id":self.instance,"release":release});
+        if current {
+            query["expected_publication"] = json!([self.domains, self.publish, self.ports]);
+            if !self.domains.is_empty() {
+                query["review_external"] = json!(true);
+            }
+        }
+        let verified = command(node, fleet, &step.node, "verify-instance", query).await?;
+        if self.domains.is_empty() {
+            ensure!(
+                verified == true,
+                "Новый инстанс не подтвердил готовность. Источник продолжает работать"
+            );
+            return Ok(None);
+        }
+        let proof = field(&verified, "publication");
+        ensure!(
+            verified["verified"] == true
+                && proof.len() == 64
+                && proof.bytes().all(|v| v.is_ascii_hexdigit()),
+            "Агент не подтвердил тип публикации. Обновите агент назначения и повторите проверку. Источник продолжает работать"
+        );
+        let external: Vec<String> = serde_json::from_value(verified["external"].clone())
+            .context("Не удалось проверить маршруты назначения")?;
+        ensure!(
+            external.iter().all(|name| self.domains.contains(name))
+                && external.iter().collect::<BTreeSet<_>>().len() == external.len(),
+            "Состав внешних адресов изменился. Источник продолжает работать"
+        );
+        let stamp = digest(serde_json::to_vec(&(
+            &self.id,
+            &self.instance,
+            &step.node,
+            release,
+            proof,
+            &external,
+        ))?);
+        Ok((!external.is_empty()).then_some((stamp, external)))
+    }
+
     fn summarize(&mut self) {
         self.state = if self.targets.iter().any(|t| t.state == "running") {
             "running"
@@ -262,15 +344,7 @@ impl Plan {
             "Нет окончательного ответа агента"
         );
         let release = confirmed_release(&answer["result"], &self.instance, &self.revision)?;
-        let verified = command(
-            node,
-            fleet,
-            &step.node,
-            "verify-instance",
-            json!({"id":self.instance,"release":release}),
-        )
-        .await?;
-        ensure!(verified == true, "Работающий инстанс не подтвердил релиз");
+        self.verify_destination(node, fleet, step, &release).await?;
         Ok(Some(release))
     }
 }
@@ -640,7 +714,34 @@ impl Placements {
         Ok(serde_json::to_value(plan)?)
     }
 
-    async fn stop(&self, node: &Node, fleet: &Fleet, plan: Plan) -> Result<Value> {
+    /// Do not queue an ordinary approval for a step that actually requires
+    /// a human to check an independently managed proxy. Do not return hosts.
+    pub(crate) async fn delegated_stop(&self, node: &Node, fleet: &Fleet, id: &str) -> Result<()> {
+        if let Ok(plan) = self.get(id)
+            && plan.mode == Mode::Move
+            && plan.state == "done"
+            && plan.migration.is_none()
+            && !plan.domains.is_empty()
+            && let [target] = plan.targets.as_slice()
+        {
+            ensure!(
+                plan.verify_destination(node, fleet, target, &target.release)
+                    .await?
+                    .is_none(),
+                VERIFY_EXTERNAL
+            );
+        }
+        Ok(())
+    }
+
+    async fn stop(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        plan: Plan,
+        data: &Value,
+        review: bool,
+    ) -> Result<Value> {
         ensure!(
             plan.mode == Mode::Move && plan.state == "done" && plan.targets.len() == 1,
             "Сначала дождитесь успешного переноса"
@@ -653,15 +754,34 @@ impl Placements {
         // Re-check the actual processes, optional HTTP health check and the exact
         // new release, not a stale snapshot. The source also checks its identity
         // inside its job lock before stopping.
-        let ok = command(
-            node,
-            fleet,
-            &dst.node,
-            "verify-instance",
-            json!({"id":plan.instance,"release":dst.release}),
-        )
-        .await?;
-        ensure!(ok == true, "Новый инстанс не подтвердил готовность");
+        let external = plan
+            .verify_destination(node, fleet, dst, &dst.release)
+            .await?;
+        if review {
+            let mut view = serde_json::to_value(&plan)?;
+            let mut checks = self.1.lock().unwrap();
+            checks.retain(|_, check| check.checked.elapsed().as_secs() < 180);
+            checks.remove(&plan.id);
+            view["stop_check"] = if let Some((stamp, domains)) = external {
+                ensure!(
+                    checks.len() < 64,
+                    "Слишком много проверок. Повторите через 3 минуты"
+                );
+                let ticket = Uuid::new_v4();
+                checks.insert(
+                    plan.id.clone(),
+                    ExternalReview {
+                        ticket,
+                        checked: std::time::Instant::now(),
+                        stamp,
+                    },
+                );
+                json!({"external":domains,"ticket":ticket,"expires":now()+180})
+            } else {
+                json!({"external":[]})
+            };
+            return Ok(view);
+        }
         {
             let mut list = self.0.lock().unwrap();
             let saved = list
@@ -672,6 +792,17 @@ impl Placements {
                 saved.state == "done",
                 "Проверьте состояние исходного инстанса"
             );
+            let mut checks = self.1.lock().unwrap();
+            if let Some((stamp, _)) = external {
+                let checked = checks.get(&plan.id).context(VERIFY_EXTERNAL)?;
+                ensure!(checked.allows(&stamp, data), VERIFY_EXTERNAL);
+            } else {
+                ensure!(
+                    data.get("external_ticket").is_none() && data.get("confirm_external").is_none(),
+                    "Публикация изменилась. Повторите проверку перед остановкой"
+                );
+            }
+            checks.remove(&plan.id);
             saved.state = "stopping";
         }
         let src = src.to_owned();
@@ -723,6 +854,9 @@ impl Placements {
             && let Ok(plan) = self.get(id)
             && plan.migration.is_none()
         {
+            if data["review_stop"] == true {
+                return self.stop(node, fleet, plan, &data, true).await;
+            }
             return self.reconcile(node, fleet, &plan).await;
         }
         if matches!(op, "placements" | "migration-status") {
@@ -757,9 +891,23 @@ impl Placements {
                     data["confirm_stop"] == true,
                     "Подтвердите остановку исходного инстанса"
                 );
-                self.stop(node, fleet, plan).await
+                self.stop(node, fleet, plan, &data, false).await
             }
             _ => bail!("Неизвестная операция"),
         }
     }
+}
+
+#[test]
+fn external_check_cannot_be_extended_by_an_old_client_clock() {
+    let mut review = ExternalReview {
+        ticket: Uuid::new_v4(),
+        checked: std::time::Instant::now(),
+        stamp: "route".into(),
+    };
+    let data =
+        json!({"confirm_external":true,"external_ticket":review.ticket,"expires":now()+86400});
+    assert!(review.allows("route", &data));
+    review.checked -= std::time::Duration::from_secs(181);
+    assert!(!review.allows("route", &data));
 }

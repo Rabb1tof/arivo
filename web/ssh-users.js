@@ -20,7 +20,13 @@ import {
 } from './components.js';
 import { state, go, call, mutate, refresh } from './client.js';
 import { nodeName } from './targets.js';
-import { linuxAccounts, canListLinux } from './linux-accounts.js';
+import { canListLinux } from './linux-accounts.js';
+import { attach, inspect, permitted, recoveryUsers, secure } from './ssh-screen.js';
+import { credentials, connections } from './ssh-credentials.js';
+import { policyCard, watchPolicy } from './ssh-policy.js';
+import { protection } from './ssh-protection.js';
+import './ssh-bulk.js';
+import './ssh-terminal.js';
 
 const screens = new WeakMap();
 const plans = new WeakMap();
@@ -45,7 +51,18 @@ const time = (ts) =>
   });
 const userTitle = (u) => u.user + ' · UID ' + u.uid;
 
-function listUsers(list) {
+function listUsers(list, ctx) {
+  const hints = new Map((ctx.config?.users || []).map((u) => [u.name, u]));
+  const summary = (u) => {
+    const v = hints.get(u.user);
+    if (!v) return '';
+    const words = [
+      v.key ? 'Постоянный ключ' : '',
+      v.mfa ? 'Второй фактор' : v.password ? 'Пароль разрешён' : '',
+      !v.allowed ? 'Вход ограничен' : '',
+    ].filter(Boolean);
+    return words.length ? html`<small class="ssh-methods">${words.join(' · ')}</small>` : '';
+  };
   return list.length
     ? html`<div>
         ${list.map(
@@ -53,6 +70,7 @@ function listUsers(list) {
             html`<div class="list-row">
               <div class="grow break">
                 <b>${userTitle(u)}</b><small>${u.shell || 'Оболочка не задана'}</small>
+                ${summary(u)}
               </div>
               ${button('ssh-user', 'Открыть', { id: u.user, title: 'Открыть профиль Linux · ' + u.user })}
             </div>`,
@@ -129,35 +147,47 @@ on('ssh-copy-source', async () => {
   await navigator.clipboard.writeText(source.textContent);
   toast('Строка для sshd скопирована');
 });
-function access(info) {
+function access(info, ctx) {
+  const legacy = !ctx.limitsKnown || permitted(ctx, 'ssh') || !ctx.owner;
+  const extended = secure() && info.key_management;
+  const showTemporary = info.grants?.length || !extended;
   return html`<div class="col" id="ssh-access">
-    ${card(
-      'Временные ключи',
-      html`<div class="col">
-        ${info.reason ? html`<p>${info.reason}</p>` : ''} ${setup(info)}
-        ${
-          info.grants == null
-            ? empty('Управляемый файл недоступен.')
-            : info.grants.length
-              ? info.grants.map(
-                  (g) =>
-                    html`<div class="list-row">
-                      <div class="grow break">
-                        <code>${g.fingerprint}</code
-                        ><small>${g.expired ? 'Истёк' : 'Действует до'} · ${time(g.expires)}</small>
-                      </div>
-                      ${info.managed && writeAllowed() ? button('ssh-revoke', g.expired ? 'Убрать запись' : 'Отозвать', { id: g.id, kind: 'danger' }) : ''}
-                    </div>`,
-                )
-              : html`<small>Выданных ключей нет.</small>`
-        }
-        ${info.managed && writeAllowed() ? html`<div class="actions">${primary('ssh-grant', 'Выдать временный доступ', 'plus')}</div>` : ''}
-        <small
-          >По истечении срока OpenSSH отклонит новые входы по этому ключу даже при выключенной
-          панели. Уже открытые сеансы останутся активными.</small
-        >
-      </div>`,
-    )}
+    ${credentials(ctx)}
+    ${
+      showTemporary
+        ? card(
+            'Временные ключи',
+            html`<div class="col">
+              ${!legacy && ctx.owner ? html`<small>Выдача временных ключей отключена в разрешениях сервера.</small>` : ''}
+              ${info.reason ? html`<p>${info.reason}</p>` : ''} ${setup(info)}
+              ${
+                info.grants == null
+                  ? empty('Управляемый файл недоступен.')
+                  : info.grants.length
+                    ? info.grants.map(
+                        (g) =>
+                          html`<div class="list-row">
+                            <div class="grow break">
+                              <code>${g.fingerprint}</code
+                              ><small
+                                >${g.expired ? 'Истёк' : 'Действует до'} · ${time(g.expires)}</small
+                              >
+                            </div>
+                            ${legacy && !ctx.config?.pending && (info.revocable ?? info.managed) && writeAllowed() ? button('ssh-revoke', g.expired ? 'Убрать запись' : 'Отозвать', { id: g.id, kind: 'danger' }) : ''}
+                          </div>`,
+                      )
+                    : html`<small>Выданных ключей нет.</small>`
+              }
+              ${legacy && !ctx.config?.pending && info.managed && writeAllowed() ? html`<div class="actions">${primary('ssh-grant', 'Выдать временный доступ', 'plus')}</div>` : ''}
+              <small
+                >По истечении срока OpenSSH отклонит новые входы по этому ключу даже при выключенной
+                панели. Уже открытые сеансы останутся активными.</small
+              >
+            </div>`,
+          )
+        : ''
+    }
+    ${connections(ctx)}
     ${card(
       'Другие ключи пользователя',
       html`<div>
@@ -227,19 +257,25 @@ function access(info) {
   </div>`;
 }
 export async function sshUsers(signal) {
-  if (state.id === '@linux') return linuxAccounts(signal, sessions);
   const node = state.node,
     user = state.id;
-  // Both operations share the server's bounded inspection slot.
   const directory = await call('ssh-users', {}, signal, node);
-  const info = user ? await call('ssh-access', { user }, signal, node) : null;
-  const ctx = { node, directory, info };
+  const ctx = await inspect(node, user, signal, directory);
+  const { info } = ctx;
+  let stop;
+  const mount = () => {
+    attach(ctx);
+    stop = watchPolicy(ctx);
+  };
+  const dispose = () => stop?.();
   const top = heading(
     info ? userTitle(info) + ' · ' + server(node) : server(node),
     html`<div class="actions">
-      ${canListLinux() ? button('linux-open', 'Пользователи и группы Linux') : ''}
-      ${button('go', info ? 'Все пользователи' : 'К обзору', { id: info ? 'ssh-users' : 'overview' })}
-      ${button('retry', 'Обновить', { symbol: 'rotate' })}
+      ${!user && !ctx.config?.pending && writeAllowed() && (permitted(ctx, 'ssh-admin') || permitted(ctx, 'ssh') || !ctx.limitsKnown || !ctx.owner) ? primary('ssh-access-start', 'Выдать доступ', 'plus') : ''}
+      ${!user && ctx.owner && secure() ? button('ssh-assignments', 'Выданные ключи') : ''}
+      ${canListLinux() ? button('go', 'Пользователи и группы Linux', { id: 'linux-users' }) : ''}
+      ${info ? button('go', 'Все пользователи SSH', { id: 'ssh-users' }) : ''}
+      ${info || !ctx.config?.settings ? button('retry', 'Обновить', { symbol: 'rotate' }) : ''}
     </div>`,
   );
   const notice = html`<p class="small break">
@@ -248,10 +284,12 @@ export async function sshUsers(signal) {
   </p>`;
   if (info)
     return {
-      view: html`<div class="col">${top}${notice}${access(info)}</div>`,
+      view: html`<div class="col" id="ssh-page">${top}${policyCard(ctx)}${access(info, ctx)}</div>`,
       mount() {
+        mount();
         screens.set($('#ssh-access'), ctx);
       },
+      dispose,
     };
   const render = (q) => {
     const users = directory.users.filter((u) =>
@@ -260,20 +298,20 @@ export async function sshUsers(signal) {
     const login = users.filter((u) => u.login),
       others = users.filter((u) => !u.login);
     return html`<div class="col">
-      ${login.length ? listUsers(login) : !others.length ? empty('Уточните имя, UID или оболочку.') : ''}
+      ${login.length ? listUsers(login, ctx) : !others.length ? empty('Уточните имя, UID или оболочку.') : ''}
       ${
         others.length
           ? html`<details ${q ? 'open' : ''}>
               <summary>Системные записи и пользователи без входа · ${others.length}</summary>
-              ${listUsers(others)}
+              ${listUsers(others, ctx)}
             </details>`
           : ''
       }
     </div>`;
   };
   return {
-    view: html`<div class="col">
-      ${top}${notice}
+    view: html`<div class="col" id="ssh-page">
+      ${top}${notice}${policyCard(ctx)}
       ${card(
         'Пользователи Linux',
         html`<div class="col">
@@ -283,8 +321,11 @@ export async function sshUsers(signal) {
         </div>`,
       )}
       ${card('Активные сеансы', sessions(directory.sessions), '', 'Сеансы с терминалом по данным who. Фоновые подключения и некоторые сеансы без терминала могут быть не видны.')}
+      ${protection(ctx)}
     </div>`,
+    dispose,
     mount() {
+      mount();
       const search = $('[name=ssh-filter]');
       search.oninput = () =>
         paint('#ssh-directory', render(search.value.trim().toLocaleLowerCase('ru')));
@@ -300,8 +341,10 @@ on('ssh-open', (node) => {
 on('ssh-user', (id) => go('ssh-users', id));
 function editor(ctx, grant) {
   const { node, info, directory } = ctx;
-  const accounts = directory.users.filter((u) => u.login).map((u) => [u.user, userTitle(u)]);
-  const own = info.original?.some((k) => k.plain);
+  const accounts = recoveryUsers(directory.users, ctx.config).map((u) => [u.user, userTitle(u)]);
+  if (!accounts.length)
+    throw Error('Нет подходящей резервной записи. Проверьте правила входа OpenSSH.');
+  const own = accounts.some(([name]) => name === info.user) && info.original?.some((k) => k.plain);
   dialog(
     grant ? 'Отозвать ключ' : 'Временный доступ SSH',
     form(

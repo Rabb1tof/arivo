@@ -12,6 +12,14 @@ module.exports = async function backupAndPlacement(browser) {
   const go = (route) => page.goto(origin + '/#' + route);
   const writes = [];
   const id = 'site:prod';
+  const runtime = { running: false, release: 'a'.repeat(32) };
+  let destination = 'd'.repeat(64),
+    location = '/fixture/local';
+  await page.route(origin + '/api/v1/nodes/local/projects', (route) =>
+    new URL(page.url()).hash.startsWith('#backups')
+      ? route.fulfill({ json: [{ id, method: 'compose', runtime }] })
+      : route.fallback(),
+  );
   let hold;
   const snapshot = {
     id,
@@ -44,13 +52,20 @@ module.exports = async function backupAndPlacement(browser) {
   await page.route(/\/nodes\/(local|edge)\/backup-[a-z]+$/, async (route) => {
     const [node, op] = route.request().url().split('/').slice(-2);
     if (op === 'backup-status') {
-      if (hold) await hold;
+      if (hold && node === 'local') await hold;
       return route.fulfill({
         json: {
           installed: true,
           executor: true,
+          data_verification: true,
+          destination,
           local: '/fixture/' + node,
-          settings: { kind: 'local', keep: 3, location: '/fixture/' + node, namespace: 'ci' },
+          settings: {
+            kind: 'local',
+            keep: 3,
+            location: node === 'local' ? location : '/fixture/' + node,
+            namespace: 'ci',
+          },
           trials: [
             {
               id,
@@ -67,6 +82,13 @@ module.exports = async function backupAndPlacement(browser) {
           next_instances_offset: null,
         },
       });
+    }
+    if (op === 'backup-create') {
+      const body = route.request().postDataJSON();
+      assert.equal(body.release, runtime.release);
+      assert.equal(body.destination, destination);
+      assert.equal(body.running, runtime.running);
+      assert(body.confirm);
     }
     writes.push({ node, op });
     return route.fulfill({ json: {} });
@@ -94,14 +116,16 @@ module.exports = async function backupAndPlacement(browser) {
       await sent;
       // Use the ordinary server picker while the old read is outstanding.
       await by('.nodeSelect').selectOption('edge', { force: true });
-      await by('.hero h2').filter({ hasText: 'edge-fixture' }).waitFor();
+      await by('#view').getByText('/fixture/edge', { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).hash, '#backups');
       release();
       hold = null;
       await page.waitForFunction((button) => !button.dataset.pending, opened);
       assert.equal(await by('dialog[open]').count(), 0, action);
       assert.deepEqual(writes, []);
       await by('.nodeSelect').selectOption('local', { force: true });
-      await by('.hero h2').filter({ hasText: 'panel-fixture' }).waitFor();
+      await by('#view').getByText('/fixture/local', { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).hash, '#backups');
     }
 
     // Navigation has changed the URL but the old dialog has not closed yet.
@@ -130,6 +154,35 @@ module.exports = async function backupAndPlacement(browser) {
     await by('dialog [type=submit]').click();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     assert.deepEqual(writes, [{ node: 'local', op: 'backup-save' }]);
+    writes.length = 0;
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await act('backup-start').click();
+    await by('dialog')
+      .getByText(/останется остановленным/)
+      .waitFor();
+    runtime.running = true;
+    await by('dialog [type=submit]').click();
+    await by('dialog')
+      .getByText(/приложение будет недоступно/)
+      .waitFor();
+    assert.deepEqual(writes, []);
+    destination = 'e'.repeat(64);
+    location = '/fixture/replacement';
+    await by('dialog [type=submit]').click();
+    await by('dialog')
+      .getByText(/fixture\/replacement/)
+      .waitFor();
+    assert.deepEqual(writes, []);
+    runtime.release = 'c'.repeat(32);
+    await by('dialog [type=submit]').click();
+    await by('dialog')
+      .getByText(/cccccccccccc/)
+      .waitFor();
+    assert.deepEqual(writes, []);
+    await by('dialog [name=verify]').uncheck();
+    await by('dialog [type=submit]').click();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    assert.deepEqual(writes, [{ node: 'local', op: 'backup-create' }]);
 
     await page.setViewportSize({ width: 320, height: 740 });
     await go('placement/lost-launch');

@@ -8,6 +8,11 @@ fn snapshot(id: &str, created: i64, checked: i64) -> Snapshot {
         fingerprint: digest("private"),
         created,
         checked,
+        verification: (checked > 0).then_some(Verification {
+            archive: created,
+            services: created,
+            data: checked,
+        }),
         snapshot: digest(format!("{id}-{created}")),
         ..Default::default()
     }

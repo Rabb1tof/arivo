@@ -14,7 +14,8 @@ import {
   on,
   onForm,
 } from './components.js';
-import { state, call, mutate, requestId } from './client.js';
+import { state, call, mutate, requestId, panel, signedIn } from './client.js';
+import { instanceState } from './instance-state.js';
 import { nodeName } from './targets.js';
 
 const providers = { outline: 'Outline', headscale: 'Headscale' };
@@ -90,33 +91,145 @@ export function supportsClients(node = state.nodes.find((n) => n.id === state.no
   return !!node?.local || (node?.control !== false && !/^0\.(?:\d|1[0-6])\./.test(node?.version));
 }
 
+// A lost one-time response must not be retried. Store only the node and
+// instance needing reconciliation, scoped to this signed-in browser tab.
+const pendingDeliveries = new Map();
+const reviewKey = 'arivo-client-review';
+const reviewId = (node, id) => JSON.stringify([node, id]);
+const lostHint =
+  'Выдача могла состояться. Проверьте список клиентов. Если ключ не получен, отзовите доступ перед новой выдачей.';
+function rememberDeliveries() {
+  try {
+    if (pendingDeliveries.size)
+      sessionStorage.setItem(reviewKey, JSON.stringify([...pendingDeliveries.keys()]));
+    else sessionStorage.removeItem(reviewKey);
+  } catch {
+    /* In-memory warnings still work. */
+  }
+}
+if (signedIn()) {
+  try {
+    const list = JSON.parse(sessionStorage.getItem(reviewKey) || '[]');
+    if (Array.isArray(list))
+      for (const id of list.slice(-64))
+        if (typeof id === 'string' && id.length <= 300)
+          pendingDeliveries.set(id, { waiting: false });
+  } catch {
+    /* Ignore incomplete browser state. */
+  }
+}
+globalThis.addEventListener?.('session-ended', () => {
+  pendingDeliveries.clear();
+  rememberDeliveries();
+});
+
+export function watchClientIssue(node, id, anchor) {
+  const key = reviewId(node, id);
+  if (pendingDeliveries.has(key)) throw Error(lostHint);
+  const marker = { waiting: true };
+  pendingDeliveries.set(key, marker);
+  rememberDeliveries();
+  const original = state.node;
+  const dialog = $('#modal');
+  const status = document.createElement('p');
+  status.setAttribute('role', 'status');
+  status.className = 'warn';
+  status.textContent =
+    'Запрос отправлен. Не закрывайте окно до ответа. Доступ можно получить только один раз.';
+  anchor.closest('form,.col').prepend(status);
+  const warn = () => {
+    if (pendingDeliveries.get(key) === marker && signedIn())
+      toast(server(node) + ' · ' + id + '. ' + lostHint);
+  };
+  dialog.addEventListener('close', warn, { once: true });
+  return (issued) => {
+    dialog.removeEventListener('close', warn);
+    if (pendingDeliveries.get(key) !== marker || !signedIn()) return false;
+    marker.waiting = false;
+    const visible = anchor.isConnected && dialog.open && state.node === original;
+    if (
+      visible &&
+      issued?.id === id &&
+      issued.credential &&
+      Object.hasOwn(providers, issued.provider)
+    ) {
+      pendingDeliveries.delete(key);
+      rememberDeliveries();
+      return true;
+    }
+    if (!visible) warn();
+    return false;
+  };
+}
+
+function localBlock(node) {
+  if (node?.online === false) return 'Нет связи с агентом. Проверьте подключение сервера.';
+  if (node?.control === false)
+    return 'Доступ к клиентам требует управления сервером. Узел подключён только для наблюдения.';
+  const features = node?.snapshot?.privileges?.enabled;
+  if (Array.isArray(features) && !features.includes('clients'))
+    return restricted()
+      ? 'Управление клиентами отключено на сервере. Обратитесь к администратору сервера.'
+      : 'Управление клиентами отключено. Администратор сервера может выполнить sudo arivo settings --enable clients и обновить состояние.';
+  return '';
+}
+
+export async function refreshClientNode(project, signal) {
+  if (!Object.hasOwn(providers, project.template) || restricted()) return;
+  const node = state.node;
+  const list = await panel('nodes', {}, signal).catch(() => null);
+  if (signal.aborted || node !== state.node || !Array.isArray(list)) return;
+  const next = list.find((n) => n.id === node);
+  const target = state.nodes.find((n) => n.id === node);
+  if (target) Object.assign(target, next || { online: false });
+}
+
 export function clientButton(p, label = 'Клиенты') {
   const ctx = { id: p.id, provider: p.template, node: state.node };
   const node = state.nodes.find((n) => n.id === state.node);
-  if (
-    !Object.hasOwn(providers, p.template) ||
-    !permitted(ctx, 'client-list') ||
-    node?.control === false
-  )
+  if (!Object.hasOwn(providers, p.template)) {
+    if (!restricted() && ['wg-easy', 'amneziawg', '3x-ui'].includes(p.template))
+      return html`<small
+        >Клиентов этого приложения добавляют в его собственной панели. Используйте защищённый адрес
+        управления из инструкции к шаблону.</small
+      >`;
     return '';
-  if (!supportsClients(node))
-    return html`<div class="col">
-      <small>Для управления клиентами нужен агент Arivo 0.17.0 или новее.</small>
-      ${restricted() ? '' : button('arivo-versions', 'Панель и агенты')}
+  }
+  if (!permitted(ctx, 'client-list')) return '';
+  const provider = providers[p.template];
+  const status = instanceState(p);
+  const reason =
+    localBlock(node) ||
+    (!supportsClients(node)
+      ? 'Для управления клиентами нужен агент Arivo 0.17.0 или новее.'
+      : status === 'stopped'
+        ? 'Для управления клиентами запустите ' + provider + '.'
+        : status === 'recovery'
+          ? 'Сначала завершите восстановление приложения и проверьте его состояние.'
+          : status === 'unknown'
+            ? 'Нет подтверждения запуска приложения. Обновите состояние.'
+            : '');
+  if (reason)
+    return html`<div class="col" data-client-block>
+      <b>Клиенты · ${provider}</b>
+      <small class="break">${reason}</small>
+      <div class="actions">
+        ${!restricted() && !supportsClients(node) && !localBlock(node) ? button('arivo-versions', 'Панель и агенты') : ''}
+        ${button('retry', 'Обновить состояние', { symbol: 'rotate' })}
+      </div>
     </div>`;
-  if (!p.runtime.running)
-    return html`<small>Для управления клиентами запустите ${providers[p.template]}.</small>`;
-  return button('client-open', label, {
-    id: key(ctx),
-    symbol: 'security',
-    title: label + ' · ' + providers[p.template] + ' · ' + p.id,
-  });
+  return html`<div class="client-entry">
+    ${button('client-open', label + ' · ' + provider, { id: key(ctx), symbol: 'security', title: label + ' · ' + provider + ' · ' + p.id })}
+    <small
+      >${provider === 'Outline' ? 'Выдача и отзыв ключей подключения' : 'Пользователи, приглашения и устройства'}</small
+    >
+  </div>`;
 }
 function actionButton(ctx, action, entry) {
   const op = operation(action);
   if (
     !permitted(ctx, op) ||
-    (op === 'client-issue' && ctx.blocked) ||
+    (op === 'client-issue' && (ctx.blocked || pendingDeliveries.has(reviewId(ctx.node, ctx.id)))) ||
     (op === 'client-user' && ctx.full)
   )
     return '';
@@ -188,10 +301,21 @@ on('client-page', (position) => {
   const ctx = contexts.get($('#client-directory'));
   if (ctx) return openClients(key(ctx), Number(position));
 });
+on('client-reconciled', async (_, b) => {
+  const ctx = contexts.get($('#client-directory'));
+  if (!ctx || !present(ctx, b)) return;
+  const k = reviewId(ctx.node, ctx.id);
+  if (pendingDeliveries.get(k)?.waiting) throw Error('Дождитесь ответа перед повторной проверкой.');
+  pendingDeliveries.delete(k);
+  rememberDeliveries();
+  await openClients(key(ctx), 0);
+});
 async function openClients(value, offset) {
   const [provider, id] = value.split('|');
   if (!Object.hasOwn(providers, provider) || !id) return;
   const ctx = { id, provider, node: state.node, owner: state.owner, member: state.member };
+  const denial = localBlock(state.nodes.find((n) => n.id === ctx.node));
+  if (denial || !permitted(ctx, 'client-list')) throw Error(denial || 'Нет права чтения клиентов.');
   dialog(
     'Клиенты',
     html`<div class="col" id="client-directory">
@@ -217,6 +341,7 @@ async function openClients(value, offset) {
       blocked: data.issue_blocked,
     });
     contexts.set(anchor, ctx);
+    const missed = pendingDeliveries.get(reviewId(ctx.node, id));
     paint(
       anchor,
       html`${identity(ctx)}
@@ -225,6 +350,15 @@ async function openClients(value, offset) {
         >
         ${data.local ? html`<small class="warn">Клиентские порты доступны только на сервере. Внешнее подключение через интернет сейчас закрыто.</small>` : ''}
         ${ctx.blocked ? html`<small class="warn">${ctx.blocked}</small>` : ''}
+        ${
+          missed
+            ? html`<div role="alert" data-client-unconfirmed class="client-failure">
+                <b>Требуется сверка</b>
+                <p>${lostHint}</p>
+                ${missed.waiting ? html`<small>Ждём ответ. Обновите список перед сверкой.</small>` : button('client-reconciled', 'Проверил список')}
+              </div>`
+            : ''
+        }
         ${ctx.entries.length > 5 ? field('client-filter', offset || data.next_offset != null ? 'Поиск на странице' : 'Поиск по имени или номеру', '', { type: 'search' }) : ''}
         <div id="client-entries" class="col">${contents(ctx, '')}</div>
         ${
@@ -392,12 +526,15 @@ onForm('client-apply', async (d, f) => {
   if (Date.now() >= deadline * 1000) throw Error('План истёк. Обновите список клиентов.');
   if (!present(ctx, f) || !permitted(ctx, op)) throw Error('Откройте список клиентов заново.');
   if (op === 'client-revoke' && !d.verified) throw Error('Сначала проверьте адресата.');
+  const track =
+    op === 'client-issue' && !restricted() ? watchClientIssue(ctx.node, ctx.id, f) : null;
   let result;
   try {
     result = await mutate(op, { ...request, plan, prepared, confirm: true }, ctx.node, {
       requestId: uuid,
     });
   } catch (error) {
+    track?.(null);
     if (!present(ctx, f)) return;
     dialog(
       'Проверьте результат',
@@ -415,8 +552,9 @@ onForm('client-apply', async (d, f) => {
     );
     return;
   }
+  const reveal = track?.(result.one_time);
   if (!present(ctx, f)) return;
-  if (result.one_time) return showClientSecret(result.one_time, ctx.node);
+  if (reveal) return showClientSecret(result.one_time, ctx.node);
   const pending = result.state === 'pending';
   const message = pending
     ? 'Запрос отправлен владельцу. Решение появится в уведомлениях.'

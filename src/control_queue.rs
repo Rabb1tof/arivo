@@ -169,6 +169,110 @@ struct Checked {
     builds: Option<String>,
 }
 
+// API and MCP share this check at proposal time and again when the owner
+// approves. The root executor repeats it under deployment.lock. A saved
+// instance's direct flag can outlive a change of the server's proxy mode.
+async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Result<String> {
+    let version = data["expected_config"]
+        .as_str()
+        .filter(|v| {
+            v.len() == 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+        .context("Передайте исходную config_version из projects в expected_config")?;
+    ensure!(
+        app["config_version"] == version,
+        crate::deploy::STALE_CONFIG
+    );
+    if let Some(previous) = data.get("previous_domains") {
+        ensure!(previous == &app["domains"], crate::deploy::STALE_CONFIG);
+    }
+    let domains = data
+        .get("domains")
+        .map(|value| value.as_array().context("Укажите список доменов"))
+        .transpose()?;
+    if let Some(names) = domains {
+        ensure!(
+            names.len() <= crate::catalog::MAX_DOMAINS,
+            "Слишком много доменов"
+        );
+        let mut unique = BTreeSet::new();
+        for value in names {
+            let host = crate::util::hostname(value.as_str().context("Проверьте домен")?)?;
+            ensure!(unique.insert(host), "Адреса дублируются");
+        }
+    }
+    let port = data
+        .get("publish")
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .context("Проверьте внешний порт")
+        })
+        .transpose()?;
+    if let Some(value) = data.get("redirect_aliases") {
+        let redirect = value.as_bool().context("Выберите режим перенаправления")?;
+        ensure!(
+            !redirect
+                || domains
+                    .or_else(|| app["domains"].as_array())
+                    .is_some_and(|names| names.len() >= 2),
+            "Для перенаправления нужны основной и дополнительный домены"
+        );
+    }
+    ensure!(
+        port.is_some() || domains.is_some() || data.get("redirect_aliases").is_some(),
+        "Укажите домены или внешний порт"
+    );
+    let runtime = &app["runtime"];
+    ensure!(
+        runtime["running"].is_boolean()
+            && (runtime["unknown"].is_null() || runtime["unknown"] == false)
+            && (runtime["publication_pending"].is_null()
+                || runtime["publication_pending"] == false)
+            && (runtime["recovery"].is_null() || runtime["recovery"] == ""),
+        crate::runtime::BIND_STATE
+    );
+    let mode = crate::runtime::BIND_MODE;
+    ensure!(
+        data.get("direct_public").is_none_or(Value::is_boolean),
+        mode
+    );
+    let proxy = node_call(s, node, "proxy", json!({})).await?;
+    ensure!(
+        proxy.get("managed").is_none_or(|v| v == true)
+            && proxy["pending"].is_null()
+            && proxy["trial"].is_null()
+            && proxy["transition"]["state"] != "running",
+        mode
+    );
+    let engine = field(&proxy, "engine");
+    match engine {
+        "none" => {
+            let running = data["direct_running"].as_bool().context(mode)?;
+            ensure!(runtime["running"] == running, crate::runtime::BIND_STATE);
+            let port = port.context(mode)?;
+            ensure!(
+                (port > 0) == (data["direct_public"] == true)
+                    && domains.is_none_or(Vec::is_empty)
+                    && data["redirect_aliases"] != true,
+                mode
+            );
+        }
+        "caddy" | "traefik" => {
+            ensure!(
+                data.get("direct_running").is_none()
+                    && data["direct_public"] != true
+                    && app["direct_public"] != true,
+                mode
+            );
+        }
+        _ => bail!(mode),
+    }
+    Ok(engine.to_owned())
+}
+
 async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) -> Result<Checked> {
     let mut state = json!({"version":env!("CARGO_PKG_VERSION")});
     if !resource.is_empty() {
@@ -177,14 +281,68 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == resource))
         {
-            state["current"] = json!([
-                old["runtime"]["release"],
-                old["runtime"]["changed"],
-                old["domains"],
-                old["publish"],
-                old["runtime"]["running"]
-            ]);
+            if op.name == "bind-domains" {
+                state["binding_engine"] = json!(binding_review(s, node, data, old).await?);
+            }
+            state["current"] = json!({
+                "release":old["runtime"]["release"],
+                "changed":old["runtime"]["changed"],
+                "config_version":old["config_version"],
+                "domains":old["domains"],
+                "publish":old["publish"],
+                "running":old["runtime"]["running"],
+                "unknown":old["runtime"]["unknown"]
+            });
+        } else if op.name == "bind-domains" {
+            bail!("Инстанс не найден. Обновите список проектов");
         }
+    }
+    if op.name == "access-log-save" {
+        let status = node_call(s, node, "access-log-settings", json!({})).await?;
+        ensure!(
+            status["revision"].is_string(),
+            "Для сверки журнала обновите агент до 0.18"
+        );
+        let policy: crate::requests::Settings = serde_json::from_value(status["settings"].clone())?;
+        let (next, reset) = policy.check_save(data, true)?;
+        state["access_policy"] = status["revision"].clone();
+        let choice = |flag: bool| {
+            if flag {
+                "Включено"
+            } else {
+                "Выключено"
+            }
+        };
+        let filter = |items: &[String], all: &str| {
+            if items.is_empty() {
+                json!(all)
+            } else {
+                json!(items)
+            }
+        };
+        state["launch"] = json!({
+            "История":if reset{"Удалится вся история обращений всех приложений на сервере"}else{"Сохраняется в пределах выбранных лимитов"},
+            "Сбор":choice(next.enabled),"Полные IP":choice(next.full_ip),
+            "Учётные записи":choice(next.identify),"Распознавание клиентов":choice(next.user_agent),
+            "Тип сети":choice(next.network),"Источники":format!("Панель · {}, прокси · {}",choice(next.panel),choice(next.proxy)),
+            "Проекты через прокси":filter(&next.projects,"Все проекты"),
+            "Домены через прокси":filter(&next.domains,"Все домены"),
+            "Хранение":format!("{} дн., до {} МиБ",next.days,next.mib)
+        });
+    }
+    if op.name == "backup-create" {
+        let status = node_call(s, node, "backup-status", json!({"id":resource,"limit":1})).await?;
+        let target = crate::backups::Approval::from_status(&status, &state["current"])?;
+        ensure!(
+            data["release"] == target.release
+                && data["destination"] == target.destination
+                && data["running"] == target.running
+                && data["confirm"] == true,
+            crate::backups::RECONFIRM
+        );
+        state["destination"] = json!(target.destination);
+        state["launch"] = json!({"Инстанс":resource,"Хранилище":&target.destination[..12],
+            "Простой":if target.running{"Остановка записи на время копирования"}else{"Инстанс останется остановленным"}});
     }
     if op.name == "deploy" && data["config"].is_object() {
         let cfg = &data["config"];
@@ -194,6 +352,9 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             "remove_env":data["remove_env"].as_array().cloned().unwrap_or_default()});
         if let Some(delivery) = data.get("delivery") {
             query["delivery"] = delivery.clone();
+        }
+        if let Some(expected) = data.get("expected_config") {
+            query["expected_config"] = expected.clone();
         }
         let reply = node_call(s, node, "preview", query).await?;
         ensure!(
@@ -234,6 +395,36 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             json!({"Обновление":"Только проверенная версия с прежними условиями запуска"});
     }
     if op.scope == "panel" {
+        if matches!(op.name, "invite" | "disable-fleet") {
+            let current = s.fleet.status().await?;
+            ensure!(
+                data["revision"] == current["revision"],
+                "Состав подключений изменился. Повторите проверку"
+            );
+            state["listener"] = current.clone();
+            state["launch"] = if op.name == "invite" {
+                let (name, address, port) = crate::fleet::Fleet::invitation(data)?;
+                let local = data["local"] == true;
+                let control = data["control"] == true;
+                json!({"Новое устройство":name,"Адрес":address,
+                    "Слушатель":format!("TCP {port} · {}",if local{"только через локальный туннель"}else{"все сетевые интерфейсы IPv4"}),
+                    "Управление":if control{"Разрешить"}else{"Только наблюдение"},
+                    "Обновление агента":if control && data["updates"]==true{"Разрешить"}else{"Выключено"},
+                    "Приглашение":"Одноразовое, действует 10 минут. Получит только владелец"})
+            } else {
+                json!({"Последствия":format!("Прервётся управление удалёнными серверами. В сети {} из {}. Активные приглашения будут отозваны · {}",current["online"],current["servers"],current["invitations"])})
+            };
+        }
+        if op.name == "rollback-panel" {
+            let current = s.rollout.status().await?;
+            ensure!(
+                current["rollback"] == true
+                    && current["rollback_version"].is_string()
+                    && current["rollback_version"] == data["expected"],
+                "Цель возврата изменилась. Обновите список версий"
+            );
+            state["launch"] = json!({"Текущая версия":current["current"],"Вернуть версию":current["rollback_version"]});
+        }
         if matches!(op.name, "job-save" | "job-pause" | "job-delete" | "job-run") {
             let id = if op.name == "job-save" {
                 field(&data["job"], "id")
@@ -389,6 +580,12 @@ async fn prepare(
         data.as_object_mut()
             .context("Ожидается объект")?
             .remove("request_id");
+        if matches!(op.name, "invite" | "disable-fleet") {
+            data["revision"] = s.fleet.status().await?["revision"].take();
+        }
+        if op.name == "rollback-panel" && data.get("expected").is_none() {
+            data["expected"] = s.rollout.status().await?["rollback_version"].take();
+        }
     }
     // Node receipts cannot collide with IDs supplied directly by other clients.
     else {
@@ -474,6 +671,34 @@ async fn prepare(
             "Подключение":if checked["local"].as_bool().context("Уточните режим публикации")?{"Только на сервере"}else{"Внешний адрес"},
             "Действие":checked["title"],
             "Получатель":checked["recipient"],"Последствия":checked["impact"]});
+    }
+    if op.name == "bind-domains" {
+        // A domain-only change may be the entire operation. Present every
+        // reviewed name, including aliases beyond the generic summary cap.
+        if let Some(names) = data.get("domains") {
+            details["domains"] = names.clone();
+        }
+        if let Some(redirect) = data["redirect_aliases"].as_bool() {
+            details["Переход на основной домен"] = json!(if redirect {
+                "Включить"
+            } else {
+                "Отключить"
+            });
+        }
+        if let Some(running) = data.get("direct_running") {
+            details["Простой"] = json!(match running.as_bool() {
+                Some(true) => "Инстанс может перезапуститься сразу после подтверждения",
+                Some(false) => "Только для остановленного инстанса",
+                None => bail!("Сверьте состояние инстанса перед изменением прямого порта"),
+            });
+            details["Публикация"] = json!(if data["direct_public"] == true {
+                "Прямой доступ по IP, HTTP без шифрования"
+            } else {
+                "Только на самом сервере"
+            });
+        } else {
+            details["Публикация"] = json!("Через прокси");
+        }
     }
     if matches!(op.name, "package-install" | "package-upgrade") {
         details["Начало окна"] = json!(data["start"].as_i64());
@@ -715,7 +940,12 @@ async fn prepare(
             details["Каталог"] = state["available"]["label"].clone();
         }
     }
-    if let Some(fields) = review.as_object() {
+    if op.name == "access-log-save" {
+        // Only the validated, complete policy describes the requested scope.
+        // Generic summaries cap arrays at 32 items and call revision a commit.
+        ensure!(review.is_object(), "Заново проверьте настройки журнала");
+        details = review;
+    } else if let Some(fields) = review.as_object() {
         for (name, value) in fields {
             ensure!(
                 name.len() <= 256 && value.is_string(),
@@ -811,7 +1041,7 @@ async fn run(
     // Finish and persist even if the caller drops the HTTP connection.
     let web = s.clone();
     tokio::spawn(Trace::current().scope(async move {
-        let issuing = request.operation.name == "client-issue";
+        let issuing = matches!(request.operation.name, "client-issue" | "invite");
         let result = async {
             let actor = request.actor.refresh(&web).await?;
             let current =
@@ -924,7 +1154,7 @@ async fn run(
                 .context("Требуется подтверждение владельца")?;
             ensure!(
                 !*g.revoked.borrow() && g.expires > now(),
-                "Сеанс завершён. Проверьте список клиентов"
+                "Сеанс завершён. Проверьте выданный доступ"
             );
             let mut value = result?;
             view["one_time"] = value["one_time"].take();
@@ -1122,14 +1352,18 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                     continue;
                 }
                 let target = field(&event, "target");
-                let node = if event["kind"] == "update"
+                let ssh = (event["kind"] == "security" && event["actor"] == "ssh")
+                    || (event["kind"] == "alert" && event["actor"] == "ssh-identity");
+                let node = if (event["kind"] == "update" || ssh)
                     && (target == "local" || Uuid::parse_str(target).is_ok())
                 {
                     target
                 } else {
                     ""
                 };
-                let destination = if event["actor"] == "advisory" {
+                let destination = if ssh {
+                    "ssh-users"
+                } else if event["actor"] == "advisory" {
                     "security"
                 } else {
                     ""

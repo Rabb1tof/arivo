@@ -27,9 +27,19 @@ const stateLabel = (row) =>
       }[row.source] || 'Нет данных';
 const revision = (current, latest) =>
   html`<div class="version-pair">
-    <span>Установлено <code>${short(current)}</code></span>
-    <span>Доступно <code>${short(latest)}</code></span>
-  </div>`;
+      <span>Установлено <code>${short(current)}</code></span>
+      <span>Доступно <code>${short(latest)}</code></span>
+    </div>
+    ${
+      [current, latest].some((id) => id?.length > 12)
+        ? html`<details class="revision-detail">
+            <summary>Полные идентификаторы</summary>
+            <code class="break">${current || '—'}</code><br /><code class="break"
+              >${latest || '—'}</code
+            >
+          </details>`
+        : ''
+    }`;
 function versionDetails(result) {
   if (result.kind === 'git')
     return html`<b>Ветка ${result.branch}</b>
@@ -91,13 +101,16 @@ async function check(id, external, project = false) {
   );
   const marker = $('#checking-version');
   try {
-    const app = external ? null : (await call('projects')).find((p) => p.id === id);
+    const app = external
+      ? null
+      : (await call('projects', {}, undefined, node)).find((p) => p.id === id);
+    if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
     if (!external && !app) throw Error('Инстанс не найден');
     if (app?.template && state.accessVersion >= 3 && app.template !== 'plainstats')
       return reviewTemplate(id);
     const result = external
-      ? await mutate('service-control', { id, action: 'check', project })
-      : await mutate('project-version', { id });
+      ? await mutate('service-control', { id, action: 'check', project }, node)
+      : await mutate('project-version', { id }, node);
     if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
     if (!external && result.kind === 'settings') return settings(result, app, node);
     const label =
@@ -183,8 +196,16 @@ on('apply-version', async (_, b) => {
   }
 });
 
+export const unknownService = (s) =>
+  !s || typeof s.running !== 'boolean' || ['unknown', 'not-loaded'].includes(s.state);
 export function controlButtons(s) {
-  if (!s.manage || s.managed_by) return '';
+  if (s.managed_by) return '';
+  if ((s.manage || s.restart) && unknownService(s))
+    return html`<small
+        >Состояние службы неизвестно. Проверьте его перед запуском или перезапуском.</small
+      >
+      ${button('recheck-service', 'Обновить состояние', { id: s.id, symbol: 'rotate' })}`;
+  if (!s.manage) return '';
   return html`${button('service-power', s.running ? 'Остановить' : 'Запустить', { id: s.id, kind: s.running ? 'danger' : '', symbol: s.running ? 'pause' : 'play' })}
   ${s.running ? button('restart-service', 'Перезапустить', { id: s.id, symbol: 'rotate' }) : ''}
   ${s.kind === 'docker' ? button('check-container', 'Проверить обновления', { id: s.id, symbol: 'cloud' }) : ''}

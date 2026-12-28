@@ -662,11 +662,51 @@ async function run(browser) {
     await toggle.click();
     await by('#modal').filter({ hasText: 'без прокси' }).waitFor();
     assert.equal(mutations.length, 1);
+    await by('#modal').filter({ hasText: 'Старый агент' }).waitFor();
+    assert.match(await by('#modal').innerText(), /перезапуститься сразу/);
     await by('#modal [data-action=close]').click();
     assert.equal(await toggle.isChecked(), false);
+    directApp.config_version = 'a'.repeat(64);
+    directApp.runtime.running = false;
+    await page.reload();
+    await toggle.click();
+    await by('dialog').filter({ hasText: 'Порт откроется при запуске' }).waitFor();
+    directApp.runtime.running = true;
+    await submit('publication');
+    await by('dialog [role=alert]').filter({ hasText: 'Состояние инстанса изменилось' }).waitFor();
+    assert.equal(mutations.length, 1);
+    directApp.runtime.running = false;
+    directApp.runtime.unknown = true;
+    await submit('publication');
+    await by('dialog [role=alert]').filter({ hasText: 'не подтверждено' }).waitFor();
+    assert.equal(mutations.length, 1);
+    delete directApp.runtime.unknown;
+    pending = { kind: 'proxy', ticket: 'network-change' };
+    await submit('publication');
+    await by('dialog [role=alert]').filter({ hasText: 'Режим сети изменился' }).waitFor();
+    assert.equal(mutations.length, 1);
+    pending = null;
+    await page.keyboard.press('Escape');
     await toggle.click();
     await submit('publication');
+    await card.locator('[name=direct-access]:checked').waitFor();
+    assert.equal(mutations.at(-1).direct_running, false);
+    assert.equal(mutations.at(-1).direct_public, true);
+    await toggle.click();
+    directApp.runtime.running = true;
+    await by('#modal [data-action=confirm]').click();
+    await by('dialog [role=alert]').filter({ hasText: 'Состояние инстанса изменилось' }).waitFor();
+    assert.equal(mutations.length, 2);
+    await page.keyboard.press('Escape');
+    directApp.publish = 0;
+    directApp.direct_public = false;
+    directApp.config_version = 'b'.repeat(64);
+    await page.reload();
+    await toggle.click();
+    await by('dialog').filter({ hasText: 'Инстанс перезапустится' }).waitFor();
+    await submit('publication');
     await card.locator('a[href="http://192.0.2.9:18080"]').waitFor();
+    assert.equal(mutations.at(-1).direct_running, true);
     assert.equal(mutations.at(-1).direct_public, true);
     assert.equal(mutations.at(-1).publish, 18080);
     await snap('direct-project');
@@ -675,17 +715,28 @@ async function run(browser) {
     await card.filter({ hasText: 'Только на сервере' }).waitFor();
     assert.equal(mutations.at(-1).publish, 0);
     assert.equal(await card.locator('a').count(), 0);
-    assert.equal(mutations.length, 3);
+    assert.equal(mutations.length, 4);
+    assert.equal(mutations.at(-1).direct_running, true);
     await act('edit-project', 'direct:prod').first().click();
     await by('#no-proxy-note').waitFor();
     await by('[name=expose]').check();
+    directApp.runtime.running = false;
+    await submit('deploy');
+    await by('#deploy-form [role=alert]')
+      .filter({ hasText: 'Состояние инстанса изменилось' })
+      .waitFor();
+    assert.equal(mutations.length, 4);
+    directApp.runtime.running = true;
     await submit('deploy');
     await card.locator('a[href="http://192.0.2.9:18080"]').waitFor();
+    assert.equal(mutations.at(-1).direct_running, true);
+    console.log('ok  direct changes bind startup state in cards and the editor before any restart');
     assert.equal(mutations.at(-1).direct_public, true);
     assert.equal(mutations.at(-1).id, 'direct:prod');
     assert.equal(mutations.at(-1).config, undefined);
     console.log('ok  direct_port_local_by_default_public_confirm_close_and_edit_without_rebuild');
     // Pre-existing Docker release from a node that used to have a managed proxy.
+    delete directApp.config_version;
     directApp = {
       ...directApp,
       direct: false,

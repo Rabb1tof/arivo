@@ -35,6 +35,14 @@ impl Drop for Session {
 pub(crate) struct Tunnel(Arc<Mutex<Option<Session>>>);
 
 impl Tunnel {
+    pub(crate) fn require_version(version: &str) -> Result<()> {
+        ensure!(
+            Fleet::at_least(version, (0, 18, 0)),
+            "Для проверки исходных данных и восстановления нужны агенты Arivo 0.18 или новее"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn request(
         &self,
         node: &Node,
@@ -53,6 +61,9 @@ impl Tunnel {
             "Агент в режиме наблюдения"
         );
         let link = fleet.link(server).await?;
+        // Check the actual connection used for this frame, including after
+        // a reconnect during preflight. This path does not use Fleet::call.
+        Self::require_version(&link.version)?;
         frame["_arivo_request"] = json!(crate::trace::Trace::current());
         link.request("transfer-data", &frame).await
     }

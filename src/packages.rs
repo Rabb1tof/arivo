@@ -25,6 +25,8 @@ pub const COMPONENTS: &[&str] = &[
     "openssh-client",
     "openssh-clients",
     "smartmontools",
+    "fail2ban",
+    "libpam-google-authenticator",
     "python3",
     "python3-venv",
     "python3-pip",

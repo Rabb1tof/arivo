@@ -321,6 +321,11 @@ async function run() {
       assert.equal(update.postDataJSON().update_id, id);
       assert.equal(update.postDataJSON().config, undefined);
       await by('#deploy-dock [data-state=done]').filter({ hasText: id }).first().waitFor();
+      // The task feed can finish before the project has reloaded. Confirm
+      // the new card is ready, not a stale action from the previous release.
+      await by('#view[aria-busy]').waitFor({ state: 'detached' });
+      await by('#view:not([aria-busy]) [data-action=unpublish-port]').first().waitFor();
+      console.log('ok  installed_git_update_returns_to_idle_project_card');
       await act('unpublish-port', id).click();
       await act('confirm').click();
       await serviceLink.waitFor({ state: 'detached' });
@@ -752,6 +757,8 @@ async function run() {
   }
 }
 run().catch((e) => {
+  const location = e.stack?.match(/installed_browser\.cjs:\d+:\d+/);
+  if (location) console.error('Installed UI failure at', location[0]);
   console.error(e.message.slice(0, 480));
   process.exitCode = 1;
 });

@@ -317,6 +317,21 @@ fn digest_ref(v: &str) -> bool {
         )
 }
 
+fn supported_compose(raw: &str) -> bool {
+    // Ubuntu's Compose reports package metadata such as
+    // +ds1-0ubuntu1~24.04.1. Only normalize that suffix for SemVer parsing.
+    // The full unmodified identifier still binds both sides of the transfer.
+    let version = raw.strip_prefix('v').unwrap_or(raw);
+    let normalized;
+    let version = if let Some((base, build)) = version.split_once('+') {
+        normalized = format!("{base}+{}", build.replace('~', "-"));
+        &normalized
+    } else {
+        version
+    };
+    semver::Version::parse(version).is_ok_and(|v| v.major >= 2)
+}
+
 pub(super) async fn tools() -> Result<(String, String, String)> {
     let docker = data::docker(&["version", "--format", "{{.Server.Version}}"])
         .await
@@ -345,7 +360,7 @@ pub(super) async fn tools() -> Result<(String, String, String)> {
         crate::dependencies::tag(&docker)
             && crate::dependencies::tag(&compose)
             && crate::dependencies::tag(&restic)
-            && semver::Version::parse(compose.trim_start_matches('v')).is_ok_and(|v| v.major >= 2)
+            && supported_compose(&compose)
             && semver::Version::parse(&restic).is_ok_and(|v| v >= semver::Version::new(0, 16, 0)),
         "Для переноса нужны Docker Compose 2 или новее и restic 0.16 или новее"
     );
@@ -367,7 +382,7 @@ fn platform(v: &Value, id: &str) -> Result<()> {
 
 // An image VOLUME is mounted by Docker even if Compose does not list it.
 // A different parent mount is insufficient: a nested anonymous volume wins.
-fn uncovered(
+pub(in crate::backups) fn uncovered(
     key: &str,
     service: &Value,
     image: &Value,
@@ -437,6 +452,28 @@ fn uncovered(
             if !mounted.contains(path) {
                 note(path)
             }
+        }
+    }
+    if data::database(field(service, "image")) == Some("postgres") {
+        // A declared named volume can be unused if PGDATA points to a
+        // sibling directory. Check literal declarations even for a stopped
+        // service or a legacy archive. Interpolation and command overrides
+        // are checked against the actual data_directory of a running DB.
+        let env = &service["environment"];
+        let path = env["PGDATA"].as_str().or_else(|| {
+            env.as_array()?.iter().rev().find_map(|value| {
+                value
+                    .as_str()?
+                    .split_once('=')
+                    .filter(|(k, _)| *k == "PGDATA")
+                    .map(|v| v.1)
+            })
+        });
+        if let Some(path) = path
+            && !path.contains('$')
+            && data::database_volume(service, path).is_err()
+        {
+            missing.insert("PGDATA вне именованного тома".into());
         }
     }
     Ok(missing)
@@ -609,6 +646,9 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
         images: pins,
     };
     info.validate()?;
+    // This same inventory runs when planning and again inside the export
+    // lock. Refuse before Stop if a new writer appeared during preparation.
+    data::check_live_sources(&key, &model, &living, &data::docker).await?;
     Ok(info)
 }
 
@@ -734,6 +774,130 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distribution_metadata_does_not_hide_compose_v2_or_bypass_the_minimum_version() {
+        for version in ["2.40.3+ds1-0ubuntu1~24.04.1", "v2.39.0", "2.0.0", "v5.0.2"] {
+            assert!(supported_compose(version), "{version}");
+        }
+        for version in [
+            "1.29.2+ds1-0ubuntu1~24.04.1",
+            "v1.25.0",
+            "2",
+            "vv2.0.0",
+            "2.1.~2",
+            "2.0.0+",
+            "2.0.0+invalid value",
+            "unknown",
+        ] {
+            assert!(!supported_compose(version), "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_rechecks_the_running_database_and_all_volume_writers() -> Result<()> {
+        // Compose expands the value on launch. Static mount coverage alone
+        // cannot prove that the live cluster is inside the mounted directory.
+        let source = b"services:\n  web:\n    image: site:stable\n    volumes: [files:/data]\n  pg:\n    image: library/postgres:17\n    environment:\n      PGDATA: ${DB_DIR:?}\n    volumes: [pages:/var/lib/postgresql/data]\nvolumes:\n  pages: {}\n  files: {}\n";
+        let cfg: Config = serde_json::from_value(json!({
+            "project":"site","instance":"prod","method":"compose","service":"web","source":"app.yaml",
+            "env":{"DB_DIR":"/var/lib/postgresql/data/cluster"}
+        }))?;
+        let model = crate::compose::plan(source, &cfg, "review")?.model;
+        let image = json!({"Config":{"Volumes":{"/var/lib/postgresql/data":{}}}});
+        assert!(uncovered("site", &model["services"]["pg"], &image, None)?.is_empty());
+        let web = "a".repeat(64);
+        let pg = "b".repeat(64);
+        let other = "c".repeat(64);
+        let living = BTreeMap::from([("web".into(), web.clone()), ("pg".into(), pg.clone())]);
+        let nested = "/var/lib/postgresql/data/cluster|12345";
+        for (directory, writer, expected, reads) in [
+            (nested, &pg, true, 3),
+            ("/var/lib/postgresql/data-other|12345", &pg, false, 1),
+            (nested, &other, false, 3),
+            (nested, &pg, true, 3),
+        ] {
+            let count = std::cell::Cell::new(0);
+            let run = async |args: &[&str]| {
+                count.set(count.get() + 1);
+                match args {
+                    ["exec", id, "sh", "-ec", sql] => {
+                        assert_eq!(*id, pg);
+                        assert!(sql.contains("pg_control_system()"));
+                        Ok(directory.to_owned())
+                    }
+                    [
+                        "ps",
+                        "--no-trunc",
+                        "--filter",
+                        "volume=site_files",
+                        "--quiet",
+                    ] => Ok(web.clone()),
+                    [
+                        "ps",
+                        "--no-trunc",
+                        "--filter",
+                        "volume=site_pages",
+                        "--quiet",
+                    ] => Ok(writer.clone()),
+                    _ => bail!("unexpected command in source preflight"),
+                }
+            };
+            let result = data::check_live_sources("site", &model, &living, &run).await;
+            assert_eq!(result.is_ok(), expected);
+            assert_eq!(count.get(), reads);
+            if let Err(error) = result {
+                let reason = error.to_string();
+                assert!(!reason.contains(directory));
+                assert!(reason.contains(if writer == &other {
+                    "сторонним контейнером"
+                } else {
+                    "каталог данных"
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_volume_does_not_cover_a_sibling_pgdata_directory() -> Result<()> {
+        let image = json!({"Config":{"Volumes":{"/var/lib/postgresql/data":{}}}});
+        let mounted = json!([{"Type":"volume","Name":"project_pages","Driver":"local",
+            "Destination":"/var/lib/postgresql/data"}]);
+        for spelling in [
+            "postgres:17",
+            "docker.io/postgres:17",
+            "library/postgres:17",
+        ] {
+            for array in [true, false] {
+                for (path, accepted) in [
+                    ("/var/lib/postgresql/data", true),
+                    ("/var/lib/postgresql/data/cluster", true),
+                    ("/var/lib/postgresql/data-other", false),
+                    ("/var/lib/postgresql/data/../elsewhere", false),
+                    ("/opt/untracked", false),
+                ] {
+                    let env = if array {
+                        json!([format!("PGDATA={path}")])
+                    } else {
+                        json!({"PGDATA":path})
+                    };
+                    let service = json!({"image":spelling,"environment":env,
+                        "volumes":["pages:/var/lib/postgresql/data:rw"]});
+                    for live in [None, Some(&mounted)] {
+                        assert_eq!(
+                            uncovered("project", &service, &image, live)?.is_empty(),
+                            accepted,
+                            "image={spelling}, array={array}, path={path}, running={}",
+                            live.is_some()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn every_service_must_cover_both_live_mounts_and_dockerfile_volumes() -> Result<()> {
         let pg = json!({"Config":{"Volumes":{"/var/lib/postgresql/data":{}}}});

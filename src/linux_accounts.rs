@@ -18,6 +18,8 @@ use std::{
 
 #[path = "linux_directory.rs"]
 mod directory;
+#[path = "linux_password.rs"]
+pub(crate) mod password;
 #[path = "linux_plan.rs"]
 mod plan;
 
@@ -56,6 +58,9 @@ struct Registry {
     users: BTreeMap<String, User>,
     groups: BTreeMap<String, Group>,
     names: BTreeSet<String>,
+    // Only the expected state is recorded. Passwords and verifiers stay in Linux.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    password_set: BTreeSet<String>,
     last_uid: u32,
     last_gid: u32,
 }
@@ -150,6 +155,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let request: plan::Request =
         serde_json::from_value(data.clone()).context("Проверьте поля операции Linux")?;
     let change = live.plan(&managed, &request)?;
+    crate::ssh_config::guard_linux(data)?;
     change.check_nss(&request).await?;
     let review = change.review(&managed, &live, &request)?;
     if !writing {
@@ -163,6 +169,8 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
         .plan(&managed, &request)?
         .review(&managed, &live, &request)?;
     confirm(op, data, &fresh)?;
+    // Repeat after the final OS inventory, under deployment.lock.
+    crate::ssh_config::guard_linux(data)?;
     // Reserve new names and IDs before modifying the OS. There is no
     // automatic reverse userdel or recursive clean-up on an uncertain result.
     let mut reservation = managed.clone();

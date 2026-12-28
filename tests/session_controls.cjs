@@ -41,8 +41,45 @@ module.exports = async function sessionControls(browser) {
     await go(project);
     await login();
     for (const expired of [false, true]) {
+      // The old select may still be mounted when a back navigation returns.
+      // Wait for the selected server and its replacement overview together.
       await by('.nodeSelect').selectOption('edge', { force: true });
-      await by('#view[aria-busy]').waitFor({ state: 'detached' });
+      await page.waitForFunction(
+        () =>
+          document.querySelector('.nodeSelect')?.value === 'edge' &&
+          !!document.querySelector('#view:not([aria-busy]) .hero'),
+      );
+      if (!expired) {
+        const list = origin + '/api/v1/panel/nodes';
+        const agent = origin + '/api/v1/nodes/edge/**';
+        await page.route(list, (route) =>
+          route.fulfill({
+            json: [
+              { id: 'local', local: true, online: true, control: true },
+              {
+                id: 'edge',
+                name: 'Edge',
+                control: true,
+                online: false,
+                version: null,
+                snapshot: null,
+              },
+            ],
+          }),
+        );
+        await page.route(agent, (route) =>
+          route.fulfill({ status: 400, json: { error: 'Агент не в сети' } }),
+        );
+        await page.reload();
+        await by('#view .page-error [data-action=retry]').waitFor();
+        await by('.server-switch[data-online=false]').waitFor();
+        await page.unroute(list);
+        await page.unroute(agent);
+        await by('#view .page-error [data-action=retry]').click();
+        await by('#view:not([aria-busy]) .hero').waitFor();
+        await by('.server-switch[data-online=true]').waitFor();
+        assert.equal(await by('.nodeSelect').inputValue(), 'edge');
+      }
       await go(project);
       await action('update-git').waitFor();
       await page.reload();
@@ -178,6 +215,20 @@ module.exports = async function sessionControls(browser) {
     await by('#connection').waitFor({ state: 'hidden' });
     await page.clock.fastForward(3500);
     await stale.waitFor();
+    await by('.server-switch[data-stale]').filter({ hasText: 'Нет свежих метрик' }).waitFor();
+    const beforeRefresh = api.commands('deploy').length;
+    // Open a running project while no fresh metric is available. The project
+    // request still succeeds. The next SSE must leave the controls usable.
+    await go(project);
+    await by('#view:not([aria-busy]) .projectHeader').waitFor();
+    await page.waitForFunction(() => window.subscriptions === 1);
+    await by('.server-switch[data-online=true]:not([data-stale])').waitFor();
+    await action('update-git').waitFor();
+    assert.equal(api.commands('deploy').length, beforeRefresh);
+    await go('monitor');
+    await by('#view:not([aria-busy]) #metric-grid').waitFor();
+    await page.waitForFunction(() => window.subscriptions === 1);
+    console.log('ok  a late metric never disables a responsive project');
     await page.evaluate(() => window.emitSample(0));
     await by('#connection').waitFor({ state: 'hidden' });
     await account();

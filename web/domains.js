@@ -37,7 +37,7 @@ import {
 } from './catalog.js';
 import { domainValues, domainEditor } from './domain-fields.js';
 import { deploying, submitTask } from './deployments.js';
-import { unlinkButton } from './publication.js';
+import { unlinkButton, editRevision, expectedBinding } from './publication.js';
 import { domainPolicy, checkDomains, fixedPrimary } from './domain-policy.js';
 import { unavailable } from './targets.js';
 import { routeCards, serverProxy, disabledProxy } from './proxy.js';
@@ -370,16 +370,28 @@ ${initial}</textarea></label
   </div>`;
 }
 async function verifyAssignment(project, domains, node) {
+  if (node !== state.node) throw Error('Сервер изменился. Откройте настройки заново.');
   checkDomains(project, domains);
   const latest = (await call('projects', {}, undefined, node)).find((p) => p.id === project.id);
   if (
+    state.node !== node ||
     !latest ||
     !destinationAllowed(latest) ||
     latest.template !== project.template ||
-    JSON.stringify(latest.domains) !== JSON.stringify(project.domains)
+    editRevision(latest) !== editRevision(project)
   )
     throw Error('Настройки инстанса изменились. Обновите список перед сохранением.');
   checkDomains(latest, domains);
+}
+const drafts = new WeakMap();
+function remember(f, projects) {
+  drafts.set(f, { node: state.node, projects });
+}
+function draft(f) {
+  const saved = drafts.get(f);
+  if (!saved || saved.node !== state.node || !f.isConnected || !f.closest('dialog[open]'))
+    throw Error('Сервер изменился. Откройте настройки заново.');
+  return saved;
 }
 function destination(selectTarget = false) {
   return select(
@@ -407,6 +419,7 @@ function addNames(names) {
     ),
     'Свободные имена сохраняются без публикации. Для панели подтверждайте адреса по одному. Настройте DNS отдельно.',
   );
+  remember($('[data-form=save-domains]'), apps());
 }
 on('add-domains', () => addNames([]));
 on('assign-name', (host) => addNames([host]));
@@ -428,6 +441,7 @@ on('new-subdomain', (base) => {
     'Нужна запись DNS для поддомена или подходящая запись со звёздочкой.',
   );
   const f = $('[data-form=subdomain]');
+  remember(f, apps());
   f.oninput = () => {
     f.querySelector('.hostname-preview').textContent =
       (f.elements.prefix.value.trim().toLowerCase() || 'app') + '.' + f.elements.zone.value;
@@ -435,9 +449,9 @@ on('new-subdomain', (base) => {
   f.oninput();
 });
 async function assign(names, target, asZones, f) {
-  const node = state.node;
+  const { node, projects } = draft(f);
   if (target === '-') throw Error('Выберите панель или инстанс.');
-  const app = apps().find((p) => p.id === target);
+  const app = projects.find((p) => p.id === target);
   const occupied = rows.find(
     (r) => r.kind !== 'free' && names.includes(r.host) && r.instance !== target,
   );
@@ -458,12 +472,16 @@ async function assign(names, target, asZones, f) {
     await changeCatalog('add', names, asZones, node);
     if (!f.isConnected || state.node !== node) return;
     if (target === '@panel') return await stagePanel(names[0]);
-    if (app && next.length !== app.domains.length)
+    if (app && next.length !== app.domains.length) {
+      if (!app.config_version) await verifyAssignment(app, next, node);
+      if (!f.isConnected || state.node !== node || !f.closest('dialog[open]')) return;
       await submitTask(
         'bind-domains',
-        { id: app.id, domains: next, previous_domains: app.domains },
+        { id: app.id, domains: next, previous_domains: app.domains, ...expectedBinding(app) },
         app,
+        node,
       );
+    }
     if (!f.isConnected || node !== state.node) return;
     close();
     toast((app ? 'Адреса ' + app.id : 'Сохранено в списке') + ' · ' + names.length);
@@ -517,8 +535,8 @@ on('forget-name', (name) =>
     },
   ),
 );
-function routeFields(id, add) {
-  const p = items.find((item) => item.id === id);
+function routeFields(id, add, projects = items) {
+  const p = projects.find((item) => item.id === id);
   const names = p.domains.length ? [...p.domains] : [''];
   if (add && p.domains.length && names.length < nameLimit) names.push('');
   return domainEditor(
@@ -563,17 +581,24 @@ function edit(host, instance) {
       host,
     ),
   );
+  remember($('[data-form=bind-domain]'), projects);
 }
 on('bind', () => edit(''));
 on('edit-domain', (host) => edit(host));
 on('instance-domains', async (id, b) => {
+  const node = state.node;
+  const card = b.closest('[data-binding-version]');
+  if (!card || card.dataset.bindingNode !== node) return;
   const [projects, addresses, catalog, addr] = await Promise.all([
-    call('projects'),
-    call('domains'),
-    readCatalog(),
+    call('projects', {}, undefined, node),
+    call('domains', {}, undefined, node),
+    readCatalog(undefined, node),
     local() ? panel('access') : null,
   ]);
-  if (!b.isConnected) return;
+  if (!b.isConnected || state.node !== node || $('#modal').open) return;
+  const app = projects.find((p) => p.id === id);
+  if (!app || editRevision(app) !== card.dataset.bindingVersion)
+    throw Error('Адреса инстанса изменились. Обновите страницу.');
   items = projects;
   routes = addresses;
   book = catalog;
@@ -581,26 +606,28 @@ on('instance-domains', async (id, b) => {
   edit('', id);
 });
 onChange('host-project', (v, b) => {
-  paint(b.form.querySelector('.route-fields'), routeFields(v, true));
+  paint(b.form.querySelector('.route-fields'), routeFields(v, true, draft(b.form).projects));
 });
 onForm('bind-domain', async ({ id }, f) => {
   const names = domainValues(f);
   if (!names.domains.length) throw Error('Укажите основной домен.');
-  const project = items.find((item) => item.id === id);
+  const { node, projects } = draft(f);
+  const project = projects.find((item) => item.id === id);
   if (!project) throw Error('Инстанс больше недоступен.');
   const button = f.querySelector('button[type=submit]');
   button.disabled = true;
   button.textContent = 'Сохраняем адреса…';
   try {
-    const node = state.node;
     await verifyAssignment(project, names.domains, node);
     if (!f.isConnected || node !== state.node) return;
     const removed = project.domains.filter((d) => !names.domains.includes(d));
     if (removed.length) await changeCatalog('add', removed, false, node);
-    if (!f.isConnected || node !== state.node) return;
+    if (removed.length && !project.config_version)
+      await verifyAssignment(project, names.domains, node);
+    if (!f.isConnected || node !== state.node || !f.closest('dialog[open]')) return;
     await submitTask(
       'bind-domains',
-      { id, ...names, previous_domains: project.domains },
+      { id, ...names, previous_domains: project.domains, ...expectedBinding(project) },
       project,
       node,
     );
@@ -608,7 +635,7 @@ onForm('bind-domain', async ({ id }, f) => {
     button.disabled = false;
     button.textContent = 'Сохранить';
   }
-  if (!f.isConnected) return;
+  if (!f.isConnected || node !== state.node || !f.closest('dialog[open]')) return;
   toast('Домены сохранены без пересборки');
   close();
   refresh();
@@ -616,8 +643,11 @@ onForm('bind-domain', async ({ id }, f) => {
 on('unlink', async (host, source) => {
   const node = state.node;
   const card = source.closest('[data-instance-domains]');
+  if (card && card.dataset.bindingNode !== node) return;
   const row = !card && rows.find((r) => r.kind === 'app' && r.host === host);
   const id = card ? state.id : row?.instance;
+  const original = items.find((p) => p.id === id);
+  const revision = card ? card.dataset.bindingVersion : original && editRevision(original);
   const previous = card
     ? card.dataset.instanceDomains.split(' ')
     : items.find((p) => p.id === id)?.domains;
@@ -652,6 +682,8 @@ on('unlink', async (host, source) => {
       const current = (await call('projects', {}, undefined, node)).find((p) => p.id === id);
       if (
         !current ||
+        node !== state.node ||
+        editRevision(current) !== revision ||
         !destinationAllowed(current) ||
         fixedPrimary(current, host) ||
         JSON.stringify(current.domains) !== JSON.stringify(previous)
@@ -664,7 +696,14 @@ on('unlink', async (host, source) => {
         next && remaining.includes(next)
           ? [next, ...remaining.filter((d) => d !== next)]
           : remaining;
-      await submitTask('bind-domains', { id, domains, previous_domains: previous }, project, node);
+      if (!project.config_version) await verifyAssignment(project, domains, node);
+      if (!source.isConnected || node !== state.node || !$('#modal').open) return;
+      await submitTask(
+        'bind-domains',
+        { id, domains, previous_domains: previous, ...expectedBinding(project) },
+        project,
+        node,
+      );
     },
   });
 });

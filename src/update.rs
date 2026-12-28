@@ -455,11 +455,12 @@ fn status(root: &Path) -> Result<Value> {
     };
     let base = fs::read_to_string("/etc/arivo/channel").unwrap_or_default();
     let base = base.trim().trim_end_matches('/');
+    let previous = compatible(&root.join("previous"), false).ok();
     let mut result = json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":!base.is_empty(),
         "checked_track":cached.get("track").and_then(Value::as_str).unwrap_or("installed"),
         "pinned":official_pin(base).is_some(),"pinned_version":official_pin(base),
         "official":official(base),"prerelease_supported":supports(base),
-        "rollback":compatible(&root.join("previous"),false).is_ok(),"last":last,"notes":cached["notes"]});
+        "rollback":previous.is_some(),"rollback_version":previous,"last":last,"notes":cached["notes"]});
     result["emergency_copy"] = json!(root.join("update-recovery").is_dir());
     result["legacy_emergency_copy"] = json!(
         root.join("recovery/arivo.sqlite").is_file() || root.join("recovery/arivo").is_file()
@@ -496,7 +497,7 @@ const INCOMPATIBLE: &str = "Ручной откат недоступен. Сов
 // rollback. Change the epoch for incompatible formats outside the SQL schema.
 fn data_format() -> String {
     crate::util::digest(concat!(
-        "arivo-grants-jobs-and-instances-v1-with-dns\n",
+        "arivo-grants-jobs-and-instances-v2-ssh-permissions\n",
         include_str!("../schema.sql"),
         include_str!("../migrations/002-deliveries.sql"),
         include_str!("../migrations/003-project-events.sql"),
@@ -506,34 +507,64 @@ fn data_format() -> String {
     ))
 }
 
-fn binary_id(dir: &Path) -> Result<String> {
-    let path = dir.join("arivo");
-    ensure!(fs::symlink_metadata(&path)?.is_file(), INCOMPATIBLE);
+fn file_digest(path: &Path) -> Result<String> {
+    ensure!(fs::symlink_metadata(path)?.is_file(), INCOMPATIBLE);
     let mut sha = Sha256::new();
     std::io::copy(&mut fs::File::open(path)?, &mut sha)?;
     Ok(data_encoding::HEXLOWER.encode(&sha.finalize()))
 }
 
+// Verify that the stopped database and the previous executable belong to the
+// same saved set. A manual rollback still changes *only* the executable.
+fn snapshot_proof(dir: &Path) -> Result<String> {
+    let ids = ["arivo", "arivo.sqlite", "arivo.sqlite-wal", "agent.json"]
+        .map(|name| -> Result<_> {
+            let path = dir.join(name);
+            if matches!(name, "arivo.sqlite-wal" | "agent.json") && !path.try_exists()? {
+                return Ok(None);
+            }
+            file_digest(&path).map(Some)
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(crate::util::digest(serde_json::to_vec(&ids)?))
+}
+
 fn mark_compatible(dir: &Path) -> Result<()> {
     write_atomic(
         &dir.join("compatibility.json"),
-        serde_json::to_vec(&json!({"format":data_format(),"sha256":binary_id(dir)?}))?,
+        serde_json::to_vec(
+            &json!({"format":data_format(),"version":VERSION,"proof":snapshot_proof(dir)?}),
+        )?,
         0o600,
     )
 }
 
-fn compatible(dir: &Path, verify: bool) -> Result<()> {
+fn compatible(dir: &Path, verify: bool) -> Result<String> {
     let record: Value = serde_json::from_slice(
         &read_limited(&dir.join("compatibility.json"), 1024).context(INCOMPATIBLE)?,
     )
     .context(INCOMPATIBLE)?;
+    let version = record["version"].as_str().context(INCOMPATIBLE)?;
     ensure!(
         record["format"] == data_format()
+            && semver::Version::parse(version).is_ok()
             && dir.join("arivo").is_file()
-            && (!verify || record["sha256"] == binary_id(dir)?),
+            && dir.join("arivo.sqlite").is_file()
+            && record["proof"].as_str().is_some_and(|s| s.len() == 64)
+            && (!verify || record["proof"] == snapshot_proof(dir).context(INCOMPATIBLE)?),
         INCOMPATIBLE
     );
-    Ok(())
+    Ok(version.to_owned())
+}
+
+fn check_target(dir: &Path, expected: Option<&str>) -> Result<String> {
+    let target = compatible(dir, true)?;
+    ensure!(
+        expected.is_none_or(|v| v == target),
+        "Версия для отката изменилась. Проверьте обновления заново"
+    );
+    Ok(target)
 }
 
 fn rollback_binary(dir: &Path, dest: &Path) -> Result<()> {
@@ -748,6 +779,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     lock.try_lock().context("Уже выполняется задание на узле")?;
     if matches!(op, Op::Apply | Op::Rollback) {
         crate::netchange::guard(root)?;
+        crate::ssh_config::guard(root)?;
     }
     let tmp = tempfile::Builder::new()
         .prefix("update-")
@@ -755,7 +787,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     let previous = root.join("previous");
     let new = if op == Op::Rollback {
         ensure!(previous.join("arivo").is_file(), "Нет сохранённой версии");
-        compatible(&previous, true)?;
+        check_target(&previous, expected)?;
         None
     } else {
         let mut src = Channel::load()?;
@@ -873,8 +905,8 @@ pub async fn broker(
         "update",
     ]);
     if op == Op::Rollback {
-        compatible(&root.join("previous"), true)?;
-        run.arg("rollback");
+        let version = check_target(&root.join("previous"), expected.as_deref())?;
+        run.arg("rollback").arg("--expected").arg(version);
     }
     run.arg("--request-id").arg(id.to_string());
     if op == Op::Apply {

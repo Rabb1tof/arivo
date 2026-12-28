@@ -2,7 +2,17 @@
   width: 100%;
   left: 0;
   image-rendering: auto;
+  object-fit: cover;
+}
+#scene.selectedArt.stretched {
   object-fit: fill;
+}
+/* The bundled artwork is 1254 × 246. Blend its left edge into the solid
+   title area on wide cards instead of blowing up a cropped strip. */
+#scene.selectedArt.landscape {
+  left: auto;
+  max-width: 1254px;
+  mask-image: linear-gradient(90deg, transparent, #000 29%);
 }
 .hero > .editScene {
   position: absolute;

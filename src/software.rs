@@ -244,6 +244,23 @@ pub async fn scan(system: bool) -> Result<Scan> {
     Ok(report)
 }
 
+// Keep the same repository identity for update reminders and SQL volume
+// checks. Only Docker Hub's implicit registry and library namespace expand.
+pub(crate) fn canonical_repository(image: &str) -> String {
+    let repo = crate::template_update::repository(image.trim());
+    match repo.split_once('/') {
+        None => format!("docker.io/library/{repo}"),
+        Some(("docker.io" | "index.docker.io", path)) if !path.contains('/') => {
+            format!("docker.io/library/{path}")
+        }
+        Some(("index.docker.io", path)) => format!("docker.io/{path}"),
+        Some((host, _)) if host != "localhost" && !host.contains(['.', ':']) => {
+            format!("docker.io/{repo}")
+        }
+        _ => repo.to_owned(),
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Component {
@@ -286,7 +303,15 @@ impl Component {
         }
     }
     pub fn key(&self) -> String {
-        format!("{}:{}:{}:{}", self.kind, self.name, self.arch, self.project)
+        let base = format!("{}:{}:{}:{}", self.kind, self.name, self.arch, self.project);
+        if self.kind != "image" {
+            return base;
+        }
+        // Unversioned keys from earlier releases do not prove which registry
+        // was checked. The service and repository survive a normal redeploy.
+        let canonical = canonical_repository(&self.source);
+        let source = crate::util::digest(format!("{}\n{canonical}", self.service));
+        format!("{base}:{source}")
     }
     pub fn candidate(&mut self, version: &str) {
         self.available = version.into();
@@ -456,6 +481,29 @@ pub async fn collect(node: &crate::node::Node) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canonical_hub_aliases_preserve_existing_update_reminder_keys() {
+        let mut row = Component::new("image", "db", "17", "postgres:17");
+        row.service = "store".into();
+        row.arch = "amd64".into();
+        row.project = "shop:prod".into();
+        let previous = format!(
+            "image:db:amd64:shop:prod:{}",
+            crate::util::digest("store\ndocker.io/library/postgres")
+        );
+        for alias in [
+            "postgres:17",
+            "library/postgres:18",
+            "docker.io/postgres",
+            "index.docker.io/library/postgres@sha256:aabbcc",
+        ] {
+            row.source = alias.into();
+            assert_eq!(row.key(), previous);
+        }
+        row.source = "registry.example:5000/library/postgres:17".into();
+        assert_ne!(row.key(), previous);
+    }
+
     #[test]
     fn only_installed_packages_and_exact_architectures_are_compared() -> Result<()> {
         let packages = packages(

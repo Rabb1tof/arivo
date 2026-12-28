@@ -126,6 +126,34 @@ module.exports = async (browser) => {
     assert.deepEqual(reminders, [
       { node: 'local', key: 'z', offer: 'tag', version: '1.2.4', action: 'skip' },
     ]);
+    // The local switcher still holds the pre-upgrade snapshot. A release
+    // refresh can see a newly upgraded server or a later permission review.
+    let needsReview = true;
+    await page.route(endpoint + 'panel/release', (r) =>
+      r.fulfill({
+        json: {
+          nodes: [
+            {
+              id: 'edge',
+              name: 'Edge',
+              online: true,
+              control: true,
+              updates: true,
+              version: '0.18.0-rc.1',
+              snapshot: { privileges: { review: needsReview } },
+            },
+            { id: 'offline', name: 'Archive', online: false, control: false },
+          ],
+          release: { current: '0.18.0-rc.1', configured: true, available: '0.18.0-rc.1' },
+          checks: false,
+        },
+      }),
+    );
+    await page.goto(origin + '/#updates/panel');
+    await daily.waitFor();
+    const permissions = by('.release-hero [data-id=nodes]');
+    assert.equal(await permissions.count(), 1);
+    assert.equal(await permissions.innerText(), 'Посмотреть разрешения');
     await page.route(endpoint + 'panel/nodes', (r) =>
       r.fulfill({
         json: [
@@ -165,6 +193,11 @@ module.exports = async (browser) => {
     assert.match(await policy.innerText(), /sudo arivo settings/);
     assert.equal(await policy.locator('input,button,select').count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    needsReview = false;
+    await page.goto(origin + '/#updates/panel');
+    await daily.waitFor();
+    assert.equal(await permissions.count(), 0);
+    console.log('ok  permissions warning tracks the current release response in both directions');
     api.check();
     console.log(
       'ok  update controls pin the inspected component and wait for confirmed toggle values',

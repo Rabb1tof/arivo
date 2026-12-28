@@ -43,18 +43,28 @@ def blocked_uninstall(panel, trial):
 def rehearse(panel, app, sql=False):
     key = app["id"]
     release = app["runtime"]["release"]
-    mutate(panel, "backup-create", id=key, release="stale", confirm=True, expected=400)
-    saved = mutate(panel, "backup-create", id=key, release=release, confirm=True)
+    running = app["runtime"]["running"]
+    before = panel.node("backup-status", {"id": key})
+    proof = dict(id=key, release=release, running=running, destination=before["destination"], confirm=True)
+    for mismatch in [dict(release="stale"), dict(running=not running), dict(destination="0"*64)]:
+        mutate(panel, "backup-create", expected=400, **(proof | mismatch))
+    assert panel.node("backup-status", {"id": key})["total"] == before["total"]
+    saved = mutate(panel, "backup-create", **proof)
     assert saved["created"] and not saved["checked"] and saved["bytes"] > 0
     assert len(saved["volumes"]) == (2 if sql else 1)
-    if sql:
+    if sql and not running:
+        assert not any(name.endswith(".sql") for name in saved["exports"])
+    elif sql:
         assert set(saved["exports"]) == {"pg-postgres.sql", "db-mariadb.sql"}
     else:
         assert "sqlite-1.db" in saved["exports"]
-    request = dict(id=key, snapshot=saved["snapshot"], confirm=True)
+    request = dict(id=key, snapshot=saved["snapshot"], destination=proof["destination"], confirm=True)
     mutate(panel, "backup-verify", **(request | {"id":"another:prod"}), expected=400)
     result = mutate(panel, "backup-verify", keep=True, **request)
     assert result["item"]["checked"] >= saved["created"]
+    checked = result["item"]["verification"]
+    assert saved["created"] <= checked["archive"] <= checked["services"] <= checked["data"]
+    assert checked["data"] == result["item"]["checked"] and result["result"]["data_verified"]
     assert result["result"]["isolated"] and result["result"]["databases"] == (2 if sql else 0)
     trial = result["result"]["trial"]["key"]
     assert trial.startswith("arivo-check-")
@@ -87,7 +97,7 @@ def rehearse(panel, app, sql=False):
     assert any(v["snapshot"] == saved["snapshot"] and v["checked"]
                for v in mutate(panel, "backup-refresh")["items"])
     current = next(r for r in panel.node("projects") if r["id"] == key)
-    assert current["runtime"]["running"] and current["runtime"]["release"] == release
+    assert current["runtime"]["running"] is running and current["runtime"]["release"] == release
 
 
 def file_backup(panel, web, app):
@@ -99,6 +109,17 @@ def file_backup(panel, web, app):
     mutate(panel, "backup-save", expected=400, initialize=True, settings=settings, stored=False)
     info = mutate(panel, "backup-save", initialize=True, settings=settings, stored=True)
     assert password not in json.dumps(info) and info["settings"]["keep"] == 2
+    original = root("docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", web)
+    elsewhere = settings | {"namespace": "other-" + uuid.uuid4().hex[:8]}
+    alternative = mutate(panel, "backup-save", initialize=True, settings=elsewhere, stored=True)
+    assert alternative["destination"] != info["destination"]
+    for running in [True, False]:
+        mutate(panel, "backup-create", expected=400, id=app["id"], release=app["runtime"]["release"],
+               running=running, destination=info["destination"], confirm=True)
+    assert panel.node("backup-status")["total"] == 0
+    assert root("docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", web) == original
+    restored = mutate(panel, "backup-save", initialize=False, settings=settings, stored=True)
+    assert restored["destination"] not in [alternative["destination"], info["destination"]]
     with tempfile.TemporaryDirectory() as work:
         source = Path(work) / "proof.db"
         db = sqlite3.connect(source)
@@ -106,6 +127,22 @@ def file_backup(panel, web, app):
         db.commit()
         db.close()
         root("docker", "cp", str(source), web + ":/data/proof.db")
+    # A writer outside the approved Compose project must block the copy
+    # before even a brief interruption. It must not be stopped by Arivo.
+    mounts = json.loads(root("docker", "inspect", "-f", "{{json .Mounts}}", web))
+    volume = next(row["Name"] for row in mounts if row["Destination"] == "/data")
+    foreign = root("docker", "run", "-d", "--network", "none", "-v", volume + ":/shared",
+                   "arivo-test:local", "/bin/busybox", "sleep", "180")
+    try:
+        refusal = mutate(panel, "backup-create", expected=400, id=app["id"], release=app["runtime"]["release"],
+                         running=True, destination=restored["destination"], confirm=True)
+        assert "сторонним контейнером" in refusal["error"]
+        assert root("docker", "inspect", "-f", "{{.State.Running}}", foreign) == "true"
+        assert root("docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", web) == original
+        assert panel.node("backup-status")["total"] == 0
+    finally:
+        root("docker", "rm", "-f", foreign)
+    print("ok  external volume writer blocks backup before downtime")
     rehearse(panel, app)
     assert root("docker", "exec", web, "/bin/busybox", "cat", "/data/proof") == "persisted"
     assert password not in json.dumps(panel.node("backup-status"))
@@ -117,9 +154,10 @@ def real_sql(panel):
         return
     yaml = """services:
   pg:
-    image: postgres:17-alpine
+    image: docker.io/postgres:17-alpine
     environment:
       POSTGRES_PASSWORD: ${APP_PASSWORD:?}
+      PGDATA: /var/lib/postgresql/data/cluster
     volumes: [pages:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
@@ -127,7 +165,7 @@ def real_sql(panel):
       timeout: 3s
       retries: 30
   db:
-    image: mariadb:11.8
+    image: library/mariadb:11.8
     environment:
       MARIADB_ROOT_PASSWORD: ${APP_PASSWORD:?}
     volumes: [records:/var/lib/mysql]
@@ -149,6 +187,7 @@ volumes:
         targets = app["runtime"]["targets"]
         pg = next(t.split(":",1)[1] for t in targets if "-pg-" in t)
         db = next(t.split(":",1)[1] for t in targets if "-db-" in t)
+        assert root("docker","exec",pg,"psql","-U","postgres","-Atc","SHOW data_directory") == "/var/lib/postgresql/data/cluster"
         root("docker","exec",pg,"psql","-U","postgres","-c","CREATE TABLE proof AS SELECT 42 AS answer")
         root("docker","exec",db,"sh","-ec",
              'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -e "CREATE DATABASE demo; CREATE TABLE demo.proof AS SELECT 42 AS answer"')
@@ -159,6 +198,11 @@ volumes:
         print("ok  PostgreSQL and MariaDB dumps, cold volumes, SQL responses in isolated verification")
         from lab_migration import copy_sql
         copy_sql(panel,app)
+        mutate(panel, "lifecycle", id=app["id"], action="stop")
+        app = next(row for row in panel.node("projects") if row["id"] == app["id"])
+        assert not app["runtime"]["running"]
+        rehearse(panel, app, True)
+        print("ok  stopped named PostgreSQL and MariaDB volumes restore their original rows without a SQL dump")
     finally:
         remove(panel, app, True)
 

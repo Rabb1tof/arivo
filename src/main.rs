@@ -55,6 +55,12 @@ mod services;
 mod software;
 mod sources;
 mod ssh_access;
+mod ssh_admin;
+mod ssh_config;
+mod ssh_diagnostics;
+mod ssh_identity;
+mod ssh_protection;
+mod ssh_terminal;
 mod store;
 mod systemd;
 mod tasks;
@@ -248,6 +254,13 @@ enum Command {
     #[command(hide = true)]
     Bridge,
     #[command(hide = true)]
+    SshConfigRecover {
+        #[arg(long, conflicts_with = "ticket")]
+        boot: bool,
+        #[arg(long, required_unless_present = "boot")]
+        ticket: Option<String>,
+    },
+    #[command(hide = true)]
     NetworkRecover {
         #[arg(long, conflicts_with = "ticket")]
         boot: bool,
@@ -411,6 +424,13 @@ async fn start(args: Cli) -> Result<()> {
         }
         Command::SshPublic { user } => ssh_access::read_public(&user).await?,
         Command::Bridge => bridge::serve().await?,
+        Command::SshConfigRecover { boot, ticket } => {
+            ensure!(
+                install::root(),
+                "Для восстановления SSH нужны права администратора"
+            );
+            ssh_config::recover(gateway::ROOT.as_ref(), ticket.as_deref(), boot).await?
+        }
         Command::NetworkRecover { boot, ticket } => {
             netchange::recover(gateway::ROOT.as_ref(), ticket.as_deref(), boot).await?
         }

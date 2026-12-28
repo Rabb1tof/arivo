@@ -2,47 +2,49 @@
 //! keys. A nonstandard identity provider or an incomplete check disables writes.
 use super::*;
 
+const RESERVED: &[&str] = &[
+    "root",
+    "nobody",
+    "daemon",
+    "bin",
+    "sys",
+    "users",
+    "admin",
+    "adm",
+    "sudo",
+    "wheel",
+    "docker",
+    "dockerroot",
+    "lxd",
+    "lxc",
+    "incus",
+    "podman",
+    "containerd",
+    "disk",
+    "shadow",
+    "ssh",
+    "sshd",
+    "systemd-journal",
+    "backup",
+    "kvm",
+    "libvirt",
+    "ubuntu",
+    "debian",
+    "operator",
+    "www-data",
+    "postgres",
+    "mysql",
+];
+const SERVICE_PREFIX: &str = "arivo";
+
 pub(super) fn allowed(name: &str) -> bool {
     (1..=31).contains(&name.len())
         && name.as_bytes()[0].is_ascii_lowercase()
         && name
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c))
-        && !name.starts_with("arivo")
-        && !matches!(
-            name,
-            "root"
-                | "nobody"
-                | "daemon"
-                | "bin"
-                | "sys"
-                | "users"
-                | "admin"
-                | "adm"
-                | "sudo"
-                | "wheel"
-                | "docker"
-                | "dockerroot"
-                | "lxd"
-                | "lxc"
-                | "incus"
-                | "podman"
-                | "containerd"
-                | "disk"
-                | "shadow"
-                | "ssh"
-                | "sshd"
-                | "systemd-journal"
-                | "backup"
-                | "kvm"
-                | "libvirt"
-                | "ubuntu"
-                | "debian"
-                | "operator"
-                | "www-data"
-                | "postgres"
-                | "mysql"
-        )
+        && !name.starts_with(SERVICE_PREFIX)
+        && !RESERVED.contains(&name)
 }
 
 fn load_text(path: &Path) -> Result<String> {
@@ -364,7 +366,7 @@ impl Live {
         );
         Ok(row)
     }
-    pub(super) fn user<'a>(&'a self, reg: &Registry, name: &str) -> Result<&'a User> {
+    pub(super) fn managed_user<'a>(&'a self, reg: &Registry, name: &str) -> Result<&'a User> {
         let row = self
             .users
             .iter()
@@ -383,7 +385,13 @@ impl Live {
                     .filter(|u| u.user == name || u.uid == row.uid)
                     .count()
                     == 1
-                && self.passwords.get(name).is_some_and(|p| p == "L")
+                && self.passwords.get(name).is_some_and(|p| {
+                    p == if reg.password_set.contains(name) {
+                        "P"
+                    } else {
+                        "L"
+                    }
+                })
                 && self.homes.get(name).is_some_and(|h| h.0 == row.uid),
             DRIFT
         );
@@ -403,6 +411,10 @@ impl Live {
                 .all(|g| self.groups.contains(g)),
             DRIFT
         );
+        Ok(row)
+    }
+    pub(super) fn user<'a>(&'a self, reg: &Registry, name: &str) -> Result<&'a User> {
+        let row = self.managed_user(reg, name)?;
         ensure!(
             !self.busy_users.contains(&row.uid)
                 && !self.sessions.iter().flatten().any(|v| v["user"] == name),
@@ -410,7 +422,7 @@ impl Live {
         );
         ensure!(
             !self.keys.contains(name),
-            "Сначала отзовите временные ключи в разделе SSH"
+            "Сначала отзовите ключи, выданные через Arivo в разделе SSH"
         );
         Ok(row)
     }
@@ -500,19 +512,20 @@ impl Live {
             groups.push(item);
         }
         json!({"users":users,"groups":groups,"sessions":self.sessions,"partial":partial,
+               "reserved_names":RESERVED,"reserved_prefix":SERVICE_PREFIX,
                "available":self.unavailable.is_empty(),"reason":self.unavailable,"homes":HOMES})
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::linux_accounts::plan::Request;
 
     const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nexisting:x:1001:1001:Private field:/home/existing:/bin/bash\nlena:x:20000:20000:Example:/var/lib/arivo-users/lena:/bin/bash\n";
     const GROUP: &str =
         "root:x:0:\nexisting:x:1001:\ndocker:x:998:\ndev:x:20000:\ntesters:x:20001:\n";
-    fn setup() -> Result<(Live, Registry)> {
+    pub(in crate::linux_accounts) fn setup() -> Result<(Live, Registry)> {
         let mut live = identities(PASSWD, GROUP)?;
         let mut reg = Registry::default();
         for row in &live.groups[3..] {

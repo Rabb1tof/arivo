@@ -40,7 +40,7 @@ const labels = {
   excluded: 'Исключение',
 };
 const destinations = {
-  'ssh-users': ['ssh-users', 'Пользователи и SSH'],
+  'ssh-users': ['ssh-users', 'Доступ SSH'],
   proxy: ['proxy', 'Проверить сеть'],
   project: ['projects', 'К инстансам'],
   alerts: ['alerts', 'Оповещения'],
@@ -129,7 +129,7 @@ export async function profiles(nodes, signal) {
           }
         </div>`,
         html`<div class="actions">
-          ${memberWorkflow() ? '' : button('go', 'Все серверы', { id: 'nodes' })}${canProfile('save') ? primary('profile-edit', 'Новый профиль', 'plus') : ''}
+          ${memberWorkflow() ? '' : button('go', 'Серверы', { id: 'nodes' })}${canProfile('save') ? primary('profile-edit', 'Новый профиль', 'plus') : ''}
         </div>`,
       )}
       <div id="profile-comparison" aria-live="polite"></div>

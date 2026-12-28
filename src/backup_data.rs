@@ -5,13 +5,82 @@ use std::io::Read;
 use std::process::Stdio;
 
 pub(super) fn database(image: &str) -> Option<&'static str> {
-    match image.split([':', '@']).next()? {
-        "postgres" | "docker.io/library/postgres" | "ghcr.io/immich-app/postgres" => {
-            Some("postgres")
-        }
-        "mariadb" | "docker.io/library/mariadb" => Some("mariadb"),
+    match crate::software::canonical_repository(image).as_str() {
+        "docker.io/library/postgres" | "ghcr.io/immich-app/postgres" => Some("postgres"),
+        "docker.io/library/mariadb" => Some("mariadb"),
         _ => None,
     }
+}
+
+pub(super) fn database_volume<'a, 'b>(
+    service: &'a Value,
+    directory: &'b str,
+) -> Result<(&'a str, &'b Path)> {
+    let path = Path::new(directory);
+    ensure!(
+        path.is_absolute()
+            && !directory.chars().any(char::is_control)
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir)),
+        "Неизвестный каталог базы"
+    );
+    let (volume, _, relative) = service["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let (name, spec) = m.as_str()?.split_once(':')?;
+            let mount = Path::new(spec.split(':').next()?);
+            Some((name, mount, path.strip_prefix(mount).ok()?))
+        })
+        .max_by_key(|(_, mount, _)| mount.components().count())
+        .context("Каталог работающей базы отсутствует в именованных томах")?;
+    Ok((ident(volume)?, relative))
+}
+
+pub(super) fn postgres_location(answer: &str) -> Result<(&str, u64)> {
+    let (path, id) = answer
+        .split_once('|')
+        .context("PostgreSQL не подтвердил каталог и номер кластера")?;
+    let id = id
+        .parse::<i64>()
+        .context("Не удалось получить номер кластера PostgreSQL")? as u64;
+    ensure!(id != 0, "Проверьте номер кластера PostgreSQL");
+    Ok((path, id))
+}
+
+// Neither the image VOLUME nor PGDATA proves where a running database
+// actually writes. Query the local socket before stopping any service, and
+// make the restored database pass the same check. Never expose the reply.
+pub(super) async fn database_check(
+    engine: &str,
+    service: &Value,
+    id: &str,
+    run: &impl AsyncFn(&[&str]) -> Result<String>,
+) -> Result<String> {
+    ensure!(valid_hash(id), "Не подтверждён контейнер базы");
+    let script = match engine {
+        // Keep configured database names, but never let libpq interpret an
+        // environment value as a connection string or an alternate endpoint.
+        "postgres" => {
+            r#"unset PGHOST PGHOSTADDR PGSERVICE PGSERVICEFILE; db="${POSTGRES_DB:-postgres}"; case "$db" in *=*|*://*) exit 1 ;; esac; export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -w -U "${POSTGRES_USER:-postgres}" -d "$db" -Atc "SELECT current_setting('data_directory'),system_identifier FROM pg_control_system()""#
+        }
+        "mariadb" => {
+            r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; exec mariadb --protocol=socket -uroot -Nse 'SELECT @@datadir'"#
+        }
+        _ => bail!("Неизвестный тип базы"),
+    };
+    let result = run(&["exec", id, "sh", "-ec", script])
+        .await
+        .context("Нет ответа на контрольный запрос к базе")?;
+    let path = if engine == "postgres" {
+        postgres_location(result.trim())?.0
+    } else {
+        result.trim()
+    };
+    database_volume(service, path)?;
+    Ok(result)
 }
 pub(super) async fn docker(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(
@@ -44,9 +113,9 @@ async fn dump(service: &str, id: &str, db: &str, dir: &Path) -> Result<String> {
     let dest = dir.join(&file);
     let stream = fs::File::create_new(&dest)?;
     let script = if db == "postgres" {
-        r#"export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_dumpall --no-password -U "${POSTGRES_USER:-postgres}""#
+        r#"unset PGHOST PGHOSTADDR PGSERVICE PGSERVICEFILE; export PGPASSWORD="$POSTGRES_PASSWORD"; exec pg_dumpall --no-password -U "${POSTGRES_USER:-postgres}""#
     } else {
-        r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; exec mariadb-dump -uroot --all-databases --single-transaction --quick --events --routines --triggers"#
+        r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; exec mariadb-dump --protocol=socket -uroot --all-databases --single-transaction --quick --events --routines --triggers"#
     };
     let status = tokio::time::timeout(
         Duration::from_secs(1800),
@@ -124,6 +193,58 @@ fn sqlite_dumps(base: &Path, dest: &Path) -> Result<Vec<String>> {
         0o600,
     )?;
     Ok(list)
+}
+
+#[derive(PartialEq)]
+enum SourceCheck {
+    BeforeStop,
+    BeforeCopy,
+}
+
+// Never stop an unrelated writer to make a backup work. A volume filter
+// can still list our own container as the stop notification propagates.
+// In that case check the full identity and final state, then require a fresh,
+// empty list. After copying we always use the stricter single check below.
+async fn source_writers(
+    volume: &str,
+    managed: &BTreeMap<String, String>,
+    stage: SourceCheck,
+    run: &impl AsyncFn(&[&str]) -> Result<String>,
+) -> Result<()> {
+    let filter = format!("volume={volume}");
+    let query = ["ps", "--no-trunc", "--filter", &filter, "--quiet"];
+    let reported = run(&query).await?;
+    if reported.is_empty() {
+        return Ok(());
+    }
+    for id in reported.lines() {
+        ensure!(
+            valid_hash(id) && managed.values().any(|known| known == id),
+            "Том {volume} используется сторонним контейнером. Проверьте подключения тома"
+        );
+        if stage == SourceCheck::BeforeCopy {
+            let state = run(&[
+                "container",
+                "inspect",
+                "--format",
+                "{{.Id}} {{.State.Status}} {{.State.Running}} {{.State.Restarting}} {{.State.Pid}}",
+                "--",
+                id,
+            ])
+            .await?;
+            ensure!(
+                state == format!("{id} exited false false 0"),
+                "Не удалось подтвердить остановку записи в том {volume}"
+            );
+        }
+    }
+    if stage == SourceCheck::BeforeCopy {
+        ensure!(
+            run(&query).await?.is_empty(),
+            "Docker не подтвердил освобождение тома {volume}. Сверьте состояние контейнеров"
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn assert_stopped(volume: &str) -> Result<()> {
@@ -233,6 +354,107 @@ pub(super) fn frozen(
     Ok((source, plan, recorded))
 }
 
+// Compare every service with its recorded image before taking a backup or
+// launching a restored stack. A usable logical dump alone is not evidence
+// that the service will start on the restored data.
+pub(super) async fn check_storage(
+    key: &str,
+    model: &Value,
+    images: &BTreeMap<String, String>,
+    running: &BTreeMap<String, String>,
+    template: &str,
+) -> Result<()> {
+    for (name, pin) in images {
+        ensure!(
+            crate::versions::image_id(pin),
+            "Не подтверждён образ службы {name}"
+        );
+        let image = crate::versions::inspect("image", pin)
+            .await
+            .context("Не найден исходный образ Docker")?;
+        ensure!(image["Id"] == *pin, "Изменился образ службы {name}");
+        let mut mounts = if let Some(id) = running.get(name) {
+            let view = docker(&[
+                "container",
+                "inspect",
+                "--format",
+                r#"{{.Image}}|{{json .Mounts}}"#,
+                "--",
+                id,
+            ])
+            .await?;
+            let (current, raw) = view
+                .split_once('|')
+                .context("Нет сведений о подключённых томах")?;
+            ensure!(current == pin, "Изменился запущенный образ службы {name}");
+            Some(serde_json::from_str::<Value>(raw)?)
+        } else {
+            None
+        };
+        let service = &model["services"][name];
+        if let Some(rows) = mounts.as_mut().and_then(Value::as_array_mut) {
+            rows.retain(|row| !managed_config(template, service, row));
+        }
+        let missing = migration::uncovered(key, service, &image, mounts.as_ref())?;
+        ensure!(
+            missing.is_empty(),
+            "Для службы {name} не все данные входят в копию. Подключите именованные тома и повторите проверку. {}",
+            missing.into_iter().take(6).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
+// Reuse the containers already matched to the reviewed images and mounts.
+// A move removes these containers before capture, so the SQL data directory
+// and every volume writer must be checked while they are still alive.
+pub(super) async fn check_live_sources(
+    key: &str,
+    model: &Value,
+    running: &BTreeMap<String, String>,
+    run: &impl AsyncFn(&[&str]) -> Result<String>,
+) -> Result<()> {
+    for (name, id) in running {
+        let service = &model["services"][name];
+        if let Some(engine) = database(field(service, "image")) {
+            database_check(engine, service, id, run)
+                .await
+                .with_context(|| {
+                    format!("Проверьте каталог данных службы {name} и её именованные тома")
+                })?;
+        }
+    }
+    for name in model["volumes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+    {
+        source_writers(
+            &format!("{key}_{name}"),
+            running,
+            SourceCheck::BeforeStop,
+            run,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn managed_config(template: &str, service: &Value, mount: &Value) -> bool {
+    let target = field(mount, "Destination");
+    mount["Type"] == "bind"
+        && mount["RW"] == false
+        && matches!(
+            (template, target),
+            ("headscale", "/etc/headscale/config.yaml")
+                | ("adguard-home", "/etc/coredns/Corefile")
+                | ("outline", "/run/outline.key" | "/run/outline.crt")
+        )
+        && service["configs"]
+            .as_array()
+            .is_some_and(|configs| configs.iter().any(|entry| entry["target"] == target))
+}
+
 pub(super) fn check_window(deadline: Option<&Value>) -> Result<()> {
     if let Some(end) = deadline {
         ensure!(
@@ -283,6 +505,10 @@ pub(super) async fn capture(
         sources.insert(name.clone(), record);
     }
     let running = live(item, &model).await?;
+    // Validate every service, including stopped databases which cannot
+    // supply a logical dump. No stop or compensating start before this.
+    check_storage(&key, &model, &recorded, &running, &cfg.template).await?;
+    check_live_sources(&key, &model, &running, &docker).await?;
     let engine = |name: &str| database(field(&model["services"][name], "image"));
     let mut exports = Vec::new();
     // The volume and container inventory can take time. Expiry here must not
@@ -312,7 +538,7 @@ pub(super) async fn capture(
         .await?;
         for (name, (stamp, source)) in &sources {
             let label = format!("{key}_{name}");
-            assert_stopped(&label).await?;
+            source_writers(&label, &running, SourceCheck::BeforeCopy, &docker).await?;
             ensure!(
                 crate::uninstall::volume_stamp(&key, &label).await?.0 == *stamp,
                 "Том заменён во время копирования"
@@ -376,6 +602,177 @@ pub(super) async fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stale_volume_filter_requires_exact_stop_and_a_fresh_empty_result() -> Result<()> {
+        let own = "1".repeat(64);
+        let other = "2".repeat(64);
+        let managed = BTreeMap::from([("web".to_owned(), own.clone())]);
+        for (stage, first, inspected, second, accepted, expected_reads) in [
+            (SourceCheck::BeforeStop, own.as_str(), "", "", true, 1),
+            (SourceCheck::BeforeStop, other.as_str(), "", "", false, 1),
+            (SourceCheck::BeforeCopy, "", "", "", true, 1),
+            (SourceCheck::BeforeCopy, &other, "", "", false, 1),
+            (
+                SourceCheck::BeforeCopy,
+                &own,
+                "running true false 235",
+                "",
+                false,
+                2,
+            ),
+            (
+                SourceCheck::BeforeCopy,
+                &own,
+                "restarting false true 0",
+                "",
+                false,
+                2,
+            ),
+            (
+                SourceCheck::BeforeCopy,
+                &own,
+                "exited false false 0",
+                &own,
+                false,
+                3,
+            ),
+            (
+                SourceCheck::BeforeCopy,
+                &own,
+                "exited false false 0",
+                &other,
+                false,
+                3,
+            ),
+            (
+                SourceCheck::BeforeCopy,
+                &own,
+                "exited false false 0",
+                "",
+                true,
+                3,
+            ),
+        ] {
+            let reads = std::cell::Cell::new(0);
+            let run = async |args: &[&str]| {
+                let n = reads.get() + 1;
+                reads.set(n);
+                if n == 2 {
+                    assert_eq!(&args[..2], ["container", "inspect"]);
+                    assert_eq!(args.last(), Some(&own.as_str()));
+                    return Ok(format!("{own} {inspected}"));
+                }
+                assert_eq!(
+                    args,
+                    [
+                        "ps",
+                        "--no-trunc",
+                        "--filter",
+                        "volume=site_data",
+                        "--quiet"
+                    ]
+                );
+                Ok(if n == 1 { first } else { second }.to_owned())
+            };
+            assert_eq!(
+                source_writers("site_data", &managed, stage, &run)
+                    .await
+                    .is_ok(),
+                accepted
+            );
+            assert_eq!(reads.get(), expected_reads);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_docker_hub_sql_aliases_and_the_known_immich_image_get_database_probes() {
+        for engine in ["postgres", "mariadb"] {
+            for name in [
+                engine.to_owned(),
+                format!("library/{engine}"),
+                format!("docker.io/{engine}"),
+                format!("docker.io/library/{engine}"),
+                format!("index.docker.io/{engine}"),
+                format!("index.docker.io/library/{engine}"),
+            ] {
+                for suffix in [
+                    "",
+                    ":17.2-alpine",
+                    "@sha256:0123456789",
+                    ":stable@sha256:aabbcc",
+                ] {
+                    let image = format!("{name}{suffix}");
+                    assert_eq!(database(&image), Some(engine), "{image}");
+                }
+            }
+            for other in [
+                "team",
+                "docker.io/team",
+                "registry.example:5000/library",
+                "localhost",
+            ] {
+                assert_eq!(database(&format!("{other}/{engine}:stable")), None);
+            }
+        }
+        assert_eq!(database("ghcr.io/immich-app/postgres:17"), Some("postgres"));
+        assert_eq!(database("ghcr.io/other/postgres:17"), None);
+    }
+
+    #[test]
+    fn only_known_read_only_template_configs_are_exempt_from_the_volume_check() {
+        let target = "/etc/headscale/config.yaml";
+        let service = json!({"configs":[{"source":"control","target":target}]});
+        let mut mount = json!({"Type":"bind","Destination":target,"RW":false});
+        assert!(managed_config("headscale", &service, &mount));
+        assert!(!managed_config("", &service, &mount));
+        assert!(!managed_config("headscale", &json!({}), &mount));
+        mount["RW"] = json!(true);
+        assert!(!managed_config("headscale", &service, &mount));
+        mount["RW"] = json!(false);
+        mount["Destination"] = json!("/var/lib/headscale");
+        assert!(!managed_config("headscale", &service, &mount));
+    }
+    #[tokio::test]
+    async fn database_directory_is_checked_against_the_actual_server_before_stopping() -> Result<()>
+    {
+        let id = "d".repeat(64);
+        for (engine, answer, wrong) in [
+            (
+                "postgres",
+                "/var/lib/postgresql/18/docker|123",
+                "/var/lib/postgresql-old|123",
+            ),
+            ("mariadb", "/var/lib/mysql/", "/opt/other/"),
+        ] {
+            let service = json!({"image":format!("docker.io/{engine}:latest"),
+                "volumes":[format!("sql:/var/lib/{}:rw",if engine=="postgres" {"postgresql"}else{"mysql"})]});
+            let probe = async |args: &[&str]| {
+                assert_eq!(&args[..4], ["exec", id.as_str(), "sh", "-ec"]);
+                assert!(args[4].contains(if engine == "postgres" {
+                    "pg_control_system()"
+                } else {
+                    "SELECT @@datadir"
+                }));
+                Ok(answer.to_owned())
+            };
+            assert_eq!(database_check(engine, &service, &id, &probe).await?, answer);
+            let result =
+                database_check(engine, &service, &id, &async |_| Ok(wrong.to_owned())).await;
+            assert!(result.is_err());
+            assert!(!result.unwrap_err().to_string().contains(wrong));
+            let failed =
+                database_check(engine, &service, &id, &async |_| bail!("no connection")).await;
+            assert!(failed.is_err());
+        }
+        let nested = json!({"volumes":["outer:/var/lib","cluster:/var/lib/postgresql"]});
+        assert_eq!(
+            database_volume(&nested, "/var/lib/postgresql/17/docker")?,
+            ("cluster", Path::new("17/docker"))
+        );
+        assert!(database_volume(&nested, "/var/lib/../etc").is_err());
+        Ok(())
+    }
     #[test]
     fn scheduled_backup_does_not_start_outside_the_window() -> Result<()> {
         check_window(None)?;

@@ -9,6 +9,7 @@ const root = path.join(__dirname, '..', 'web');
 const assets = new Set(
   fs
     .readdirSync(root)
+    .concat(['vendor/xterm/terminal.js', 'vendor/xterm/terminal.css'])
     .concat(fs.readdirSync(path.join(root, 'landscapes')).map((n) => 'landscapes/' + n)),
 );
 const ts = Math.floor(Date.now() / 1000);
@@ -270,7 +271,7 @@ async function fixture(page) {
       for (const row of lastPlacement.targets) row.state = 'running';
       return lastPlacement;
     },
-    'panel/placements': ({ id }) => {
+    'panel/placements': ({ id, review_stop }) => {
       if (!id) return lastPlacement ? [lastPlacement] : [];
       assert.equal(id, lastPlacement.id);
       if (lastPlacement.state === 'running' && polls++ > 0) {
@@ -281,7 +282,7 @@ async function fixture(page) {
           row.message = row.state === 'failed' ? 'Порт занят на Edge' : 'Запуск проверен';
         }
       }
-      return lastPlacement;
+      return review_stop ? { ...lastPlacement, stop_check: { external: [] } } : lastPlacement;
     },
     'panel/placement-stop': ({ id, confirm_stop }) => {
       assert.equal(id, lastPlacement.id);
@@ -331,13 +332,11 @@ async function fixture(page) {
     }),
     'auth/handoff': () => ({ owner: 'qa', token: 's'.repeat(43) }),
     'panel/nodes': () =>
-      newBuild
-        ? nodes.map((n) => ({
-            ...n,
-            version: '0.2.0',
-            snapshot: { ...n.snapshot, ts: Math.floor(Date.now() / 1000) },
-          }))
-        : nodes,
+      nodes.map((n) => ({
+        ...n,
+        ...(newBuild ? { version: '0.2.0' } : {}),
+        snapshot: { ...n.snapshot, ts: Math.floor(Date.now() / 1000) },
+      })),
     'panel/settings': () => ({ zone: 'example.test' }),
     'retry-https': () => ({ ready: false }),
     'panel/access-check': () => ({ addresses: ['192.0.2.2'], connected: '192.0.2.2', panel: true }),
@@ -383,6 +382,15 @@ async function fixture(page) {
       expires: ts + 600,
       fingerprint: 'fixture',
       installer: { version: '0.17.0-rc.1', source: 'official', published: true, prerelease: true },
+    }),
+    'panel/fleet-status': () => ({
+      listening: true,
+      port: 8732,
+      local_only: false,
+      online: 2,
+      servers: 2,
+      invitations: 1,
+      revision: 'initial',
     }),
     'panel/revoke': () => true,
     'panel/channel-set': ({ channel, config }) => {
@@ -463,7 +471,10 @@ async function fixture(page) {
     storage: () => ({ minutes: 1 }),
     overview: (_, node) => {
       const current = nodes.find((n) => n.id === node).snapshot;
-      return chartRecovery ? { ...current, ts: chartRecovery.before } : current;
+      return {
+        ...current,
+        ts: chartRecovery ? chartRecovery.before : Math.floor(Date.now() / 1000),
+      };
     },
     projects: (_, node) => {
       if (!newBuild)

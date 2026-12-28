@@ -135,7 +135,7 @@ pub(crate) fn selected(unit: &str, key: &str) -> Result<String> {
     Ok(release.into())
 }
 
-fn observed(report: &str, unit: &Path, key: &str, release: &str) -> Result<bool> {
+pub(super) fn observed(report: &str, unit: &Path, key: &str, release: &str) -> Result<bool> {
     let field = |key| {
         report
             .lines()

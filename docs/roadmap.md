@@ -4,6 +4,43 @@
 
 Все публикуемые сборки этого цикла — предрелизы. Этапы 0.15.0 и 0.16.0 объединены через отдельные PR без установочных выпусков. Их функции входят в накопительную 0.17.0. [Порядок установки и выбор канала](release-channels.md).
 
+## [0.18.0 · Серверы, доступ и SSH](https://github.com/Rabb1tof/arivo/milestone/18)
+
+Один накопительный предрелиз объединяет управление серверами, работу с SSH и обновлённую документацию. Этапы ниже задают порядок работы. Отдельно устанавливать промежуточные версии не требуется.
+
+| Этап | Результат | Задачи |
+| --- | --- | --- |
+| 1. Серверы | Выбор сервера вверху меню, отдельный список и быстрые действия. Для одного сервера показатели отображаются один раз. | [#73](https://github.com/Rabb1tof/arivo/issues/73) · [#74](https://github.com/Rabb1tof/arivo/issues/74) |
+| 2. Доступ | Создание пользователя и основной группы Linux, разделение прав команды Arivo и клиентов приложений. | [#75](https://github.com/Rabb1tof/arivo/issues/75) · [#76](https://github.com/Rabb1tof/arivo/issues/76) |
+| 3. Понятные действия | Обновление из «О панели», подключение Git, уведомления, панорама на широких экранах, последствия отключения агентов и других важных операций. | [#97](https://github.com/Rabb1tof/arivo/issues/97) · [#77](https://github.com/Rabb1tof/arivo/issues/77) · [#78](https://github.com/Rabb1tof/arivo/issues/78) · [#88](https://github.com/Rabb1tof/arivo/issues/88) |
+| 4. Подготовка SSH | Отдельное разрешение администратора, проверка правил, резервный вход и локальный откат без связи с панелью. | [#85](https://github.com/Rabb1tof/arivo/issues/85) · [#81](https://github.com/Rabb1tof/arivo/issues/81) |
+| 5. Выдача доступа | Выбор учётной записи, генерация и загрузка ключей, срок и ограничения по адресу, пароль Linux и правила входа. | [#79](https://github.com/Rabb1tof/arivo/issues/79) · [#80](https://github.com/Rabb1tof/arivo/issues/80) · [#82](https://github.com/Rabb1tof/arivo/issues/82) |
+| 6. Администрирование | Ограничения для пользователей и групп, защита root, порт SSH и управление подтверждёнными сеансами. | [#83](https://github.com/Rabb1tof/arivo/issues/83) · [#84](https://github.com/Rabb1tof/arivo/issues/84) |
+| 7. Назначения | Публичные ключи в профиле, приглашения для получателей и отзыв доступа на нескольких серверах. | [#89](https://github.com/Rabb1tof/arivo/issues/89) · [#90](https://github.com/Rabb1tof/arivo/issues/90) · [#93](https://github.com/Rabb1tof/arivo/issues/93) |
+| 8. Диагностика | Уведомления о входах, разбор отказа по учётной записи, адресу и порту. | [#91](https://github.com/Rabb1tof/arivo/issues/91) · [#92](https://github.com/Rabb1tof/arivo/issues/92) |
+| 9. Дополнительная защита | Второй фактор SSH, Fail2ban и защищённый терминал с отдельными разрешениями. | [#94](https://github.com/Rabb1tof/arivo/issues/94) · [#95](https://github.com/Rabb1tof/arivo/issues/95) · [#96](https://github.com/Rabb1tof/arivo/issues/96) |
+| 10. Повторное ревью | Регрессионные сценарии ниже, затем независимая проверка панели и исправлений. | [#117](https://github.com/Rabb1tof/arivo/issues/117) |
+| 11. Выпуск | Навигация в документации, проверка обновления и сценариев на ПК и телефоне, единый подписанный предрелиз. | [#86](https://github.com/Rabb1tof/arivo/issues/86) · [#87](https://github.com/Rabb1tof/arivo/issues/87) |
+
+### Что проверяем после 0.17.0-rc.1
+
+[Подготовка к обновлению и сценарии проверки 0.18.0](review-0.18.md)
+
+| Область | Сценарии | Задачи |
+| --- | --- | --- |
+| Проекты и публикация | Старая вкладка, первый запуск, образ Git Compose, восстановление маршрута | [#98](https://github.com/Rabb1tof/arivo/issues/98) · [#101](https://github.com/Rabb1tof/arivo/issues/101) · [#102](https://github.com/Rabb1tof/arivo/issues/102) · [#105](https://github.com/Rabb1tof/arivo/issues/105) |
+| Копии | Полнота восстановления, назначение и простой, большой индекс, критерии готовности | [#99](https://github.com/Rabb1tof/arivo/issues/99) · [#100](https://github.com/Rabb1tof/arivo/issues/100) · [#111](https://github.com/Rabb1tof/arivo/issues/111) · [#113](https://github.com/Rabb1tof/arivo/issues/113) |
+| Перенос | Проверка публикации до остановки источника, сохранность данных при очистке | [#104](https://github.com/Rabb1tof/arivo/issues/104) · [#106](https://github.com/Rabb1tof/arivo/issues/106) |
+| Обслуживание | Завершение шага очереди, версия для отката, пропуск обновления конкретного образа | [#103](https://github.com/Rabb1tof/arivo/issues/103) · [#107](https://github.com/Rabb1tof/arivo/issues/107) · [#108](https://github.com/Rabb1tof/arivo/issues/108) |
+| Мониторинг | Неполные данные Docker, единые статусы, проверки отозванного узла | [#109](https://github.com/Rabb1tof/arivo/issues/109) · [#110](https://github.com/Rabb1tof/arivo/issues/110) · [#112](https://github.com/Rabb1tof/arivo/issues/112) |
+| Клиенты | Закрытие формы во время выдачи, локальные ограничения сервера | [#114](https://github.com/Rabb1tof/arivo/issues/114) · [#115](https://github.com/Rabb1tof/arivo/issues/115) |
+
+### До стабильного выпуска
+
+Решение по составу поставляемых сборок Caddy отложено до отдельной проверки [#116](https://github.com/Rabb1tof/arivo/issues/116). Предрелиз не разрешает публикацию в стабильный канал.
+
+## Предыдущие этапы
+
 ## [0.11.0](https://github.com/Rabb1tof/arivo/milestone/8)
 
 В **Обслуживание → Обновления** можно выбрать подписанный предрелиз. В системных пакетах видны ход и результат проверки. Раздел безопасности различает остановленные инстансы и ошибки. Обновлены колокольчик, журнал обращений, подключение GitHub и ключ для одного репозитория.

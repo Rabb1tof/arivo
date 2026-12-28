@@ -1,4 +1,6 @@
-import { clientButton } from './client-access.js';
+import { instanceState } from './instance-state.js';
+import { clientButton, refreshClientNode } from './client-access.js';
+import { shortReference, reference } from './components.js';
 import { bindingLabel } from './container-ports.js';
 import { personalButton } from './personal.js';
 import { dependencies } from './evidence.js';
@@ -78,7 +80,9 @@ function newDeployments(items) {
     )}`;
 }
 export function projectTable(items) {
-  items = [...items].sort((a, b) => Number(b.runtime.running) - Number(a.runtime.running));
+  items = [...items].sort(
+    (a, b) => Number(instanceState(b) === 'running') - Number(instanceState(a) === 'running'),
+  );
   if (!items.length && pending().length) return newDeployments(items);
   if (!items.length)
     return html`<div class="card">${empty('На этом сервере ещё нет проектов.')}</div>`;
@@ -92,7 +96,7 @@ export function projectTable(items) {
             <th class="sm-hide">Тип запуска</th>
             <th class="desktop">CPU</th>
             <th class="desktop">ОЗУ</th>
-            <th class="tablet-hide">Адрес</th>
+            <th class="tablet-hide app-address">Адрес</th>
             <th style="width:58px" aria-label="Управление"></th>
           </tr>
         </thead>
@@ -104,7 +108,9 @@ export function projectTable(items) {
                   <button class="projectlink">
                     ${badge(symbols[p.method])}<span class="grow"
                       ><b class="trunc">${p.project}</b
-                      ><small class="trunc">${p.version} · ${p.instance}</small></span
+                      ><small class="trunc" title="${p.version}"
+                        >${shortReference(p.version)} · ${p.instance}</small
+                      ></span
                     >
                   </button>
                 </td>
@@ -114,7 +120,8 @@ export function projectTable(items) {
                 <td class="desktop" data-usage="ram">—</td>
                 <td class="tablet-hide soft" title="${route(p)}">
                   <div class="row">
-                    <span class="trunc">${addresses(p)[0] || '—'}</span>${serviceLink(p, true)}
+                    <span class="trunc">${addresses(p)[0]?.replace(/^https?:\/\//, '') || '—'}</span
+                    >${serviceLink(p, true)}
                   </div>
                 </td>
                 <td>${iconButton('project', 'Управление ' + p.project, 'more', p.id, 'ghost')}</td>
@@ -139,9 +146,13 @@ export function projectNumbers(items, s) {
 function instanceStatus(p) {
   const task = deploying(p.id);
   if (task) return taskBadge(task);
-  if (p.runtime.unknown) return html`<span class="tag">Нет данных</span>`;
-  if (p.runtime.publication_pending) return html`<span class="tag">Проверьте запуск</span>`;
-  return status(p.runtime.running);
+  const current = instanceState(p);
+  if (current === 'unknown') return html`<span class="tag">Нет данных</span>`;
+  if (current === 'recovery')
+    return html`<span class="tag"
+      >${p.runtime.recovery === 'stop' ? 'Остановка не подтверждена' : p.runtime.recovery === 'start' ? 'Запуск прерван' : 'Проверьте публикацию'}</span
+    >`;
+  return status(current === 'running');
 }
 function instanceRow(p, last) {
   return html`<div class="deployment">
@@ -152,9 +163,13 @@ function instanceRow(p, last) {
       >
       <small class="break">${route(p)}</small>
     </button>
-    <div>${instanceStatus(p)}<small>${methods[p.method]} · ${p.version}</small></div>
+    <div>
+      ${instanceStatus(p)}<small class="break" title="${p.version}"
+        >${methods[p.method]} · ${shortReference(p.version)}</small
+      >
+    </div>
     <div class="actions">
-      ${serviceLink(p)}${button('project-logs', 'Логи', { id: p.id, symbol: 'list' })}${iconButton('edit-project', 'Настройки', 'settings', p.id)}${removeButton(p.id, { compact: true, last })}${iconButton('project', 'Открыть инстанс', 'more', p.id, 'ghost')}
+      ${serviceLink(p)}${button('project-logs', 'Логи', { id: p.id, symbol: 'list' })}${iconButton('edit-project', 'Настройки', 'settings', p.id)}${instanceState(p) === 'recovery' ? '' : removeButton(p.id, { compact: true, last })}${iconButton('project', 'Открыть инстанс', 'more', p.id, 'ghost')}
     </div>
   </div>`;
 }
@@ -175,7 +190,7 @@ export async function projects(signal) {
     </section>`;
   });
   return {
-    view: html`${heading('Запущено ' + items.filter((i) => i.runtime.running).length + ' из ' + items.length, html`<div class="actions">${button('go', 'Шаблоны', { id: 'templates', symbol: 'overview' })}${primary('go', 'Развернуть', 'plus', 'deploy')}</div>`)}
+    view: html`${heading('Запущено ' + items.filter((i) => instanceState(i) === 'running').length + ' из ' + items.length, html`<div class="actions">${button('go', 'Шаблоны', { id: 'templates', symbol: 'overview' })}${primary('go', 'Развернуть', 'plus', 'deploy')}</div>`)}
       <div class="col">
         ${interrupted}${newDeployments(items)}${items.length || pending().length || interrupted ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
       </div>`,
@@ -255,27 +270,33 @@ function control(p, last) {
       >${task.operation === 'deploy' ? 'Обновляем инстанс. До проверки новой версии доступна предыдущая конфигурация.' : 'После завершения задания состояние обновится автоматически.'}</small
     >`;
   const id = p.id,
-    run = p.runtime.running;
-  if (p.runtime.unknown || p.runtime.publication_pending)
+    current = instanceState(p),
+    run = current === 'running';
+  if (current === 'unknown' || current === 'recovery') {
+    const node = state.nodes.find((s) => s.id === state.node);
+    const version = /^v?(\d+)\.(\d+)\./.exec(node?.version || '');
+    const supported = node?.local || (version && (+version[1] > 0 || +version[2] >= 18));
+    const message =
+      current === 'unknown'
+        ? 'Сервер не подтвердил состояние приложения. Проверьте подключение к Docker или systemd и обновите данные.'
+        : p.runtime.recovery === 'stop'
+          ? 'Публикация снята, остановка не подтверждена. Сверьте инстанс, чтобы вернуть адреса работающему приложению, или повторите остановку.'
+          : p.runtime.recovery === 'start'
+            ? 'Первый запуск прерван. Часть контейнеров может работать. Сверьте инстанс или остановите оставшиеся контейнеры. Данные сохранятся.'
+            : 'Публикация не подтверждена. Сверьте инстанс или остановите приложение.';
     return html`<div class="col" role="status">
-      <small>
-        ${
-          p.runtime.unknown
-            ? 'Сервер не подтвердил состояние приложения. Проверьте подключение к Docker или systemd и обновите данные.'
-            : p.method === 'systemd'
-              ? 'Проверьте выбранный релиз и службу systemd. После сверки повторите запуск или остановите службу.'
-              : 'Публикация не завершена. Проверьте журнал и повторите запуск или остановите оставшийся процесс.'
-        }
-      </small>
+      <small>${message}</small>
+      ${current === 'recovery' && !supported ? html`<small>Для сверки обновите агент на этом сервере до версии 0.18 или новее.</small>` : ''}
       <div class="actions">
         ${
-          p.runtime.unknown
+          current === 'unknown' || !supported
             ? button('reload-project', 'Проверить снова', { symbol: 'rotate' })
-            : button('start', 'Повторить запуск', { id, symbol: 'play' })
+            : button('reconcile', 'Сверить инстанс', { id, symbol: 'rotate', kind: 'primary' })
         }
         ${button('stop', 'Остановить', { id, symbol: 'pause', kind: 'danger' })}
       </div>
     </div>`;
+  }
   return html`<div class="actions">
     ${
       p.template && p.template !== 'plainstats' && state.accessVersion >= 3
@@ -322,15 +343,17 @@ export async function project(signal) {
   if (state.route === 'project-logs') return logView(p.project, p.runtime.targets, top);
   if (state.route === 'branches') return branches(p, all, top, signal);
   if (state.route === 'project-metrics') return metrics(p, top, signal);
-  const gateway = await serverProxy(signal);
+  const [gateway] = await Promise.all([serverProxy(signal), refreshClientNode(p, signal)]);
+  const recovering = instanceState(p) === 'recovery';
+  const actions = control(p, all.filter((v) => v.project === p.project).length === 1);
   return {
-    view: html`${top}
+    view: html`${top} ${recovering ? html`<section class="card pad">${actions}</section>` : ''}
       <div class="split setup">
         ${card(
           methods[p.method],
           html`${facts([
             ['Инстанс', p.instance],
-            ['Версия', p.version],
+            ['Версия', reference(p.version)],
             [
               'Источник',
               p.template
@@ -381,7 +404,7 @@ export async function project(signal) {
                 ${p.variables.length ? html`<span>${p.variables.join(', ')}</span>` : p.template ? 'Нет параметров' : ''}${!p.template || p.variables.length ? button('edit-variables', p.variables.length ? 'Изменить' : 'Добавить', { id: p.id }) : ''}
               </div>`,
             ],
-          ])}${control(p, all.filter((v) => v.project === p.project).length === 1)}
+          ])}${recovering ? '' : actions}
           ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
           ${state.nodes.length > 1 && !unavailable(state.nodes.find((n) => n.id === state.node)) ? (['adguard-home', 'headscale'].includes(p.template) ? html`<small class="break">Для другого сервера выберите этот шаблон в каталоге и заново настройте адрес и сеть.</small>` : html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>`) : ''}`,
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
@@ -652,6 +675,11 @@ for (const [action, label, warning] of [
     'Будет запущена предыдущая версия. Текущие домены и публикация по IP сохранятся. Откат не отменяет изменения базы данных и томов.',
   ],
   ['start', 'Запустить', 'Будет запущен последний сохранённый релиз.'],
+  [
+    'reconcile',
+    'Сверить',
+    'Arivo проверит владельца, релиз и готовность приложения. Если всё в порядке, сохранённые адреса снова станут доступны. Остановленный инстанс останется выключенным. При неполных данных публикация останется под запретом.',
+  ],
 ])
   on(action, async (id, button) => {
     const node = state.node;
@@ -666,6 +694,11 @@ for (const [action, label, warning] of [
       close();
       const updated = await submitTask('lifecycle', { id, action }, { id }, node);
       if (state.node !== node || hash !== location.hash || $('#modal').open) return;
-      if (action === 'start' || action === 'rollback') await checkPublication(updated, node);
+      if (
+        action === 'start' ||
+        action === 'rollback' ||
+        (action === 'reconcile' && instanceState(updated) === 'running')
+      )
+        await checkPublication(updated, node);
     });
   });

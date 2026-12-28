@@ -392,3 +392,60 @@ fn an_interrupted_native_activation_protects_the_old_and_selected_service_script
     assert!(release.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn unfinished_migration_removes_the_entire_release_from_manual_and_automatic_cleanup()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let apps = root.join("apps");
+    let key = crate::runtime::workload_id("api:prod");
+    let dir = root.join("instances").join(&key);
+    let rel = "b".repeat(32);
+    let control = dir.join(&rel);
+    let work = apps.join(&key).join(&rel);
+    fs::create_dir_all(&control)?;
+    fs::create_dir_all(&work)?;
+    fs::write(dir.join("owner"), "api:prod\ncompose")?;
+    fs::write(
+        control.join("compose-images.json"),
+        serde_json::to_vec(&json!({"web":format!("sha256:{}","e".repeat(64))}))?,
+    )?;
+    fs::write(control.join("env"), "private-fixture")?;
+    fs::File::open(&control)?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400))?;
+    let mut policy = Policy {
+        selected: [false, false, true, false],
+        ..Default::default()
+    };
+    let before = file_candidates(root, &apps, &policy)?;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].paths.len(), 2);
+    assert_eq!(before[0].tags.len(), 1);
+    let receipt = dir.join(crate::backups::migration::PENDING);
+    let fingerprint = digest(serde_json::to_vec(&(&policy, &before))?);
+    fs::write(&receipt, r#"{"id":"api:prod"}"#)?;
+    assert!(referenced_images(root)?.contains(&format!("sha256:{}", "e".repeat(64))));
+    assert!(
+        execute(root, policy.clone(), Some(fingerprint))
+            .await
+            .is_err()
+    );
+    for mode in ["auto", "report", "off"] {
+        policy.mode = mode.into();
+        let reply = execute(root, policy.clone(), None).await?;
+        assert_eq!(reply["count"], 0);
+        assert!(
+            reply["protected"][0]
+                .as_str()
+                .unwrap()
+                .ends_with("migration-pending.json")
+        );
+        assert!(!reply.to_string().contains("private-fixture"));
+        assert!(file_candidates(root, &apps, &policy)?.is_empty());
+    }
+    assert!(work.is_dir() && control.join("env").is_file());
+    fs::remove_file(receipt)?;
+    assert_eq!(file_candidates(root, &apps, &policy)?.len(), 1);
+    Ok(())
+}

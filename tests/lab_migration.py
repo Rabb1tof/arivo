@@ -42,16 +42,20 @@ volumes:
 
 class Broker(socketserver.BaseRequestHandler):
     def handle(self):
-        # One controlled connection failure, after the source has made its
-        # snapshot but before the destination has received its first packet.
-        if self.server.reject.is_set():
+        # Run the test callback only on the destination's warm request,
+        # after the source has been checked at the start of the operation.
+        if self.server.reject.is_set() or self.server.before_warm is not None:
             raw = self.request.recv(4, socket.MSG_PEEK | socket.MSG_WAITALL)
             if not raw:
                 return
             size = struct.unpack(">I", raw)[0]
             assert size <= 1024 * 1024
             prefix = self.request.recv(min(size + 4, 90), socket.MSG_PEEK | socket.MSG_WAITALL)
-            if b'"operation":"import"' in prefix:
+            if b'"operation":"warm"' in prefix and self.server.before_warm is not None:
+                callback = self.server.before_warm
+                self.server.before_warm = None
+                callback()
+            if b'"operation":"import"' in prefix and self.server.reject.is_set():
                 self.request.recv(size + 4, socket.MSG_WAITALL)
                 self.server.reject.clear()
                 msg = b'{"error":"simulated unavailable destination"}'
@@ -83,6 +87,7 @@ def peer(panel, home):
         broker.directory = directory
         broker.reject = threading.Event()
         worker = threading.Thread(target=broker.serve_forever, daemon=True)
+        broker.before_warm = None
         worker.start()
         child = subprocess.Popen(cmd + ["agent", "--broker", sock],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -95,7 +100,7 @@ def peer(panel, home):
                     break
                 time.sleep(.2)
             assert key
-            yield key, broker.reject
+            yield key, broker
         finally:
             if key:
                 panel.send("panel/revoke", {"id": key})
@@ -110,8 +115,9 @@ def peer(panel, home):
     root("rm", "-rf", "--one-file-system", "--", directory)
 
 
-def reject_anonymous_sql(panel, node):
-    """A named web upload must never hide an anonymous database volume."""
+def reject_incomplete_sql(panel, node, variant):
+    """Cover both static and interpolated PostgreSQL directories before downtime."""
+    sibling = variant != "anonymous"
     yaml = """services:
   web:
     image: arivo-test:local
@@ -131,9 +137,22 @@ def reject_anonymous_sql(panel, node):
 volumes:
   uploads: {}
 """
+    error = "/var/lib/postgresql/data"
+    env = {"APP_PASSWORD": secrets.token_urlsafe(24)}
+    if sibling:
+        # A genuine Hub alias and an empty volume at the image's VOLUME
+        # location. The live cluster actually lives beside that volume.
+        yaml = yaml.replace("image: postgres:17-alpine", "image: library/postgres:17-alpine")
+        yaml = yaml.replace("    healthcheck:", """      PGDATA: /var/lib/postgresql/data-other
+    volumes: [pages:/var/lib/postgresql/data]
+    healthcheck:""") + "  pages: {}\n"
+        error = "PGDATA"
+        if variant == "interpolated":
+            env["DB_DIR"] = "/var/lib/postgresql/data-other"
+            yaml = yaml.replace(env["DB_DIR"], "${DB_DIR:?}")
+            error = "каталог данных службы pg"
     config = dict(project="mixed"+uuid.uuid4().hex[:6], instance="prod", method="compose",
-                  source="compose.yaml", compose_yaml=yaml, service="web",
-                  env={"APP_PASSWORD":secrets.token_urlsafe(24)})
+                  source="compose.yaml", compose_yaml=yaml, service="web", env=env)
     preview = mutate(panel, "preview", config=config)
     app = mutate(panel, "deploy", config=config, preview=preview["hash"])
     volume = None
@@ -141,29 +160,53 @@ volumes:
         pg = next(t.split(":",1)[1] for t in app["runtime"]["targets"] if "-pg-" in t)
         mounts = json.loads(root("docker","inspect","--format","{{json .Mounts}}",pg))
         candidate = next(v for v in mounts if v["Destination"] == "/var/lib/postgresql/data")
-        assert candidate["Type"] == "volume" and len(candidate["Name"]) == 64
-        assert all(c in "0123456789abcdef" for c in candidate["Name"])
-        volume = candidate["Name"]
+        assert candidate["Type"] == "volume"
+        if sibling:
+            assert candidate["Name"].endswith("_pages")
+        else:
+            assert len(candidate["Name"]) == 64
+            assert all(c in "0123456789abcdef" for c in candidate["Name"])
+            volume = candidate["Name"]
         sql = ["docker","exec",pg,"psql","-U","postgres","-Atc"]
+        if sibling:
+            assert root(*sql, "SHOW data_directory") == "/var/lib/postgresql/data-other"
         root(*sql, "CREATE TABLE proof AS SELECT 42 AS answer")
-        start = root("docker","inspect","--format","{{.Id}}|{{.State.StartedAt}}",pg)
+        def starts():
+            return [root("docker","inspect","--format","{{.Id}}|{{.State.StartedAt}}",target.split(":",1)[1])
+                    for target in app["runtime"]["targets"]]
+        start = starts()
         refusal = panel.send("panel/migration-review",dict(node=node,source="local",mode="move",
             instance=app["id"],as_instance="received"),400)
-        assert "/var/lib/postgresql/data" in refusal["error"]
-        assert root("docker","inspect","--format","{{.Id}}|{{.State.StartedAt}}",pg)==start
+        assert error in refusal["error"]
+        def verify_refused(running):
+            status = panel.node("backup-status", {"id": app["id"]})
+            refused = mutate(panel, "backup-create", id=app["id"], release=app["runtime"]["release"],
+                             destination=status["destination"], running=running, confirm=True, expected=400)
+            assert error in refused["error"]
+            assert panel.node("backup-status", {"id": app["id"]})["total"] == 0
+        verify_refused(True)
+        assert starts() == start
         assert root(*sql, "SELECT answer FROM proof")=="42"
+        if variant != "interpolated":
+            # Stopped services can be checked against literal settings only.
+            mutate(panel, "lifecycle", id=app["id"], action="stop")
+            app = next(row for row in panel.node("projects") if row["id"] == app["id"])
+            assert not app["runtime"]["running"]
+            verify_refused(False)
+            assert candidate["Name"] in root("docker","volume","ls","-q").splitlines()
     finally:
         remove(panel,app,True)
         if volume and volume in root("docker","volume","ls","-q").splitlines():
             root("docker","volume","rm",volume)
-    print("ok  mixed named and anonymous volumes stop migration before pausing PostgreSQL")
+    print("ok  backup and migration refuse incomplete PostgreSQL coverage before downtime", variant)
 
 
 def copy_sql(panel, original):
     """Reuse the installed database images and marker rows from lab_backup."""
     with tempfile.TemporaryDirectory(prefix="arivo-sql-peer-") as home:
         with peer(panel, Path(home)) as (node, _):
-            reject_anonymous_sql(panel, node)
+            for variant in ["anonymous", "literal", "interpolated"]:
+                reject_incomplete_sql(panel, node, variant)
             dest = original["project"] + ":snapshot"
             args = dict(node=node, source="local")
             prefix = "nodes/" + node + "/"
@@ -206,7 +249,7 @@ def purge_target(panel, base, destination):
             assert panel.send(base+"remove-instance",body)["removed"]
 
 
-def transfer(panel, node, reject, home):
+def transfer(panel, node, broker, home):
     project = "move" + uuid.uuid4().hex[:7]
     key = project + ":prod"
     destination = project + ":received"
@@ -260,6 +303,32 @@ def transfer(panel, node, reject, home):
         root("docker", "cp", str(db), box + ":/data/proof.sqlite")
         assert http(port, "proof") == marker
         assert http(port, "ready").decode().split()[0] == digest
+        # The target uses an independent project. Attach a foreign writer to
+        # the source only after the plan and initial source preflight passed.
+        current = root("docker", "inspect", "-f", "{{.Id}}|{{.State.StartedAt}}", box)
+        mounts = json.loads(root("docker", "inspect", "-f", "{{json .Mounts}}", box))
+        volume = next(m["Name"] for m in mounts if m["Destination"] == "/data")
+        foreign = []
+        def attach_writer():
+            foreign.append(root("docker", "run", "-d", "--network", "none", "-v", volume + ":/shared",
+                                "arivo-test:local", "/bin/busybox", "sleep", "180"))
+        early = panel.send("panel/migration-review", req)
+        broker.before_warm = attach_writer
+        try:
+            panel.send("panel/migration-start", dict(args, id=early["id"], confirm_data=True,
+                                                     confirm_pause=True, confirm_stop=True))
+            failed = wait(early, "failed")
+            assert failed["migration"]["source_running"] is True
+            assert len(foreign) == 1 and root("docker", "inspect", "-f", "{{.State.Running}}", foreign[0]) == "true"
+            refusal = panel.send("panel/migration-review", req, 400)
+            assert "сторонним контейнером" in refusal["error"]
+            assert root("docker", "inspect", "-f", "{{.Id}}|{{.State.StartedAt}}", box) == current
+            assert http(port, "proof") == marker and not panel.send(base+"projects")
+        finally:
+            broker.before_warm = None
+            for container in foreign:
+                root("docker", "rm", "-f", container)
+        print("ok  a new volume writer between review and export leaves the source running unchanged")
         with socket.socket() as busy:
             busy.bind(("127.0.0.1", 0))
             busy.listen()
@@ -277,10 +346,10 @@ def transfer(panel, node, reject, home):
         panel.send("panel/migration-start", start | {"confirm_pause": False}, 400)
         machine(panel, read, route + "start", start | {"request_id": str(uuid.uuid4())}, 403)
         # Interruption while writers are paused must re-enable the old service.
-        reject.set()
+        broker.reject.set()
         panel.send("panel/migration-start", start)
         aborted = wait(plan, "failed")
-        assert not reject.is_set() and aborted["migration"]["source_running"]
+        assert not broker.reject.is_set() and aborted["migration"]["source_running"]
         assert http(port, "proof") == marker
         assert not panel.send(base + "projects")
         print("ok  failed migration resumes original HTTP and volume and does not create target")
@@ -329,5 +398,5 @@ if __name__=="__main__":
     assert os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
     current=connect()
     with tempfile.TemporaryDirectory(prefix="arivo-transfer-") as work:
-        with peer(current,Path(work)) as (node_id, fault):
-            transfer(current,node_id,fault,Path(work))
+        with peer(current,Path(work)) as (node_id, broker):
+            transfer(current,node_id,broker,Path(work))

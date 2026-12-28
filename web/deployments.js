@@ -48,6 +48,7 @@ const lifecycle = {
   stop: 'Останавливаем',
   restart: 'Перезапускаем',
   rollback: 'Откатываем',
+  reconcile: 'Сверяем инстанс',
 };
 const taskLabel = (t) =>
   (t?.operation === 'lifecycle' && lifecycle[t.action]) ||
@@ -401,9 +402,13 @@ export async function submitTask(operation, payload, targetConfig, node = state.
               : 'Адреса сохранены'
             : operation === 'deploy'
               ? 'Версия ' + result.version
-              : operation === 'service-control' && result.updated != null
-                ? 'Обновлено контейнеров · ' + result.updated
-                : 'Изменения применены';
+              : operation === 'lifecycle' && payload.action === 'reconcile'
+                ? result.runtime?.running
+                  ? 'Инстанс сверен, приложение работает'
+                  : 'Инстанс сверен, приложение остановлено'
+                : operation === 'service-control' && result.updated != null
+                  ? 'Обновлено контейнеров · ' + result.updated
+                  : 'Изменения применены';
     accept(node, {
       ...task,
       state: 'done',

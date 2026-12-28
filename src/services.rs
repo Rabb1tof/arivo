@@ -289,12 +289,40 @@ impl Node {
                 vec![]
             }
         };
+        let policies: BTreeMap<String, Policy> =
+            self.db.load("monitored").await?.unwrap_or_default();
+        let managed: BTreeMap<_, _> = self
+            .deployments()
+            .await?
+            .into_iter()
+            .flat_map(|d| {
+                let id = d.config.id();
+                d.runtime
+                    .targets
+                    .into_iter()
+                    .map(move |target| (target, id.clone()))
+            })
+            .collect();
         if self.broker.enabled() {
-            match self.broker.run(Task::Inventory).await {
-                Ok(Value::Array(rows)) => {
+            let priority = managed
+                .keys()
+                .chain(policies.keys())
+                .filter_map(|id| id.strip_prefix("docker:"))
+                .filter(|name| crate::util::ident(name).is_ok())
+                .take(1024)
+                .map(str::to_owned)
+                .collect();
+            match self.broker.run(Task::Inventory { priority }).await {
+                Ok(result) if result.is_array() || result["items"].is_array() => {
+                    let rows = if let Some(rows) = result.as_array() {
+                        rows
+                    } else {
+                        warning.push("Список Docker неполный. Для отсутствующих контейнеров состояние неизвестно");
+                        result["items"].as_array().context("Нет списка Docker")?
+                    };
                     for row in rows {
-                        let name = text(&row, "name")?;
-                        let hash = text(&row, "container")?;
+                        let name = text(row, "name")?;
+                        let hash = text(row, "container")?;
                         if row["manage"] == true {
                             grants.insert(format!("docker:{name}"));
                         }
@@ -308,8 +336,8 @@ impl Node {
                             id: format!("docker:{name}"),
                             kind: "docker".into(),
                             name: name.into(),
-                            description: text(&row, "image").unwrap_or_default().into(),
-                            state: text(&row, "state")?.into(),
+                            description: text(row, "image").unwrap_or_default().into(),
+                            state: text(row, "state")?.into(),
                             autostart: String::new(),
                             stack: row["stack"].as_str().unwrap_or_default().into(),
                             running: row["state"] == "running",
@@ -322,8 +350,6 @@ impl Node {
                 _ => warning.push("Нет данных Docker"),
             }
         }
-        let policies: BTreeMap<String, Policy> =
-            self.db.load("monitored").await?.unwrap_or_default();
         // Preserve the address for manual recovery. A missing unit is not
         // evidence of an outage, even after a second incomplete inventory.
         for (target, policy) in &policies {
@@ -347,18 +373,6 @@ impl Node {
                 });
             }
         }
-        let managed: BTreeMap<_, _> = self
-            .deployments()
-            .await?
-            .into_iter()
-            .flat_map(|d| {
-                let id = d.config.id();
-                d.runtime
-                    .targets
-                    .into_iter()
-                    .map(move |target| (target, id.clone()))
-            })
-            .collect();
         let mut targets = Vec::new();
         for unit in &mut units {
             unit.policy = policies.get(&unit.id).cloned().unwrap_or_default();

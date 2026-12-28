@@ -98,6 +98,11 @@ run_lab() {
 }
 
 run_lab apps python3 -u tests/lab_services.py
+# This one exercises an actual ssh.service and PAM timeout in a disposable
+# offline guest only. CI's ssh suite instead uses isolated mount namespaces.
+if [[ ${ARIVO_LAB_VM:-} == yes && $(hostname) == arivo-lab-* ]]; then
+    python3 -u tests/lab_ssh_config.py
+fi
 run_lab apps python3 -u tests/lab_ports.py
 run_lab apps python3 -u tests/lab_monitoring.py
 run_lab apps python3 -u tests/lab_stream.py
@@ -109,6 +114,8 @@ if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
     run_lab server python3 -u tests/lab_maintenance.py
     run_lab server python3 -u tests/lab_systemd.py
     run_lab ssh python3 -u tests/lab_os_access.py
+    run_lab ssh python3 -u tests/lab_ssh_keys.py
+    run_lab ssh python3 -u tests/lab_ssh_terminal.py
     run_lab ssh python3 -u tests/lab_linux_accounts.py
     run_lab data python3 -u tests/lab_migration.py
     if [[ ${ARIVO_CONTAINER_TEST:-} == yes ]]; then

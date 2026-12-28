@@ -190,13 +190,17 @@ def update(panel, tag, target, work, folder, channel):
     wait_until(switched, timeout=120)
 
 
-def check_installer_failure(work, old, current, target, schema, event):
+def check_installer_failure(work, old, current, target, schema, event, *, signed_installer=None):
     """The *real* old DB must still open after migration and a failed service start."""
     require_guest()
     before = pid("arivo.service")
     origin = [root("sha256sum", "/etc/arivo/"+name) for name in ("channel","release.pub","panel.env")]
+    if signed_installer:
+        saved_policy = root("sha256sum", "/etc/arivo/permissions.json")
+
     def install(flag):
-        return subprocess.run(["sudo","-n",str(current),"install",flag,"--local","--proxy","none"],
+        command = ["sh", str(signed_installer), "panel"] if signed_installer else [str(current), "install"]
+        return subprocess.run(["sudo", "-n", *command, flag, "--local", "--proxy", "none"],
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=165)
     mixed = install("--docker")
     assert mixed.returncode and b"--native" in mixed.stderr and b"--docker" in mixed.stderr
@@ -238,7 +242,10 @@ raise SystemExit(1)
         assert filecmp.cmp(old,INSTALLED,shallow=False)
         assert db_checkpoint()==[schema,event]
         assert [root("sha256sum","/etc/arivo/"+name) for name in ("channel","release.pub","panel.env")]==origin
-        root("test","!","-e","/etc/arivo/permissions.json")
+        if signed_installer:
+            assert root("sha256sum", "/etc/arivo/permissions.json") == saved_policy
+        else:
+            root("test","!","-e","/etc/arivo/permissions.json")
         assert pid("arivo.service")>0
     finally:
         root("rm","-f","--",dropin,probe,seen)

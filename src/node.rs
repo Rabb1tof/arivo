@@ -50,6 +50,7 @@ pub struct Node {
     pub checks: Arc<Semaphore>,
     pub tasks: crate::tasks::Tasks,
     pub requests: crate::requests::Journal,
+    pub terminals: crate::ssh_terminal::Pool,
 }
 impl Node {
     pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
@@ -71,6 +72,7 @@ impl Node {
             checks: Arc::new(Semaphore::new(1)),
             tasks: Default::default(),
             requests: Default::default(),
+            terminals: Default::default(),
         }
     }
     // Let an in-flight metadata sync finish before checking for competing
@@ -133,6 +135,16 @@ impl Node {
     }
 
     pub(crate) fn operation_hash(action: &str, data: &Value) -> Result<String> {
+        if action == "ssh-password-apply" {
+            // The idempotency database must never hold a guessable password
+            // digest. These request IDs are single-use, including on failure.
+            return Ok(crate::util::digest(serde_json::to_vec(&(
+                action,
+                field(data, "user"),
+                field(data, "plan"),
+                field(data, "request_id"),
+            ))?));
+        }
         Ok(crate::util::digest(serde_json::to_vec(&(action, data))?))
     }
     pub(crate) async fn require_feature(
@@ -177,6 +189,17 @@ impl Node {
                 | "ssh-users"
                 | "ssh-access"
                 | "ssh-plan"
+                | "ssh-admin-access"
+                | "ssh-key-plan"
+                | "ssh-session-plan"
+                | "ssh-config"
+                | "ssh-config-plan"
+                | "ssh-mfa-plan"
+                | "ssh-password-plan"
+                | "ssh-diagnose"
+                | "ssh-protection"
+                | "ssh-protection-plan"
+                | "ssh-protection-sample"
                 | "disk-overview"
                 | "disk-history"
                 | "package-list"
@@ -206,6 +229,11 @@ impl Node {
             !matches!(action, "removal-pending" | "finish-removal"),
             "Продолжение удаления доступно только локальному владельцу"
         );
+        // Interactive input, including a login prompt, must stay outside
+        // both the operation receipts and the database entirely.
+        if action.starts_with("ssh-terminal-") {
+            return self.terminals.call(self, action, data).await;
+        }
         if action == "server-permissions" {
             return self.broker.run(crate::broker::Task::Permissions).await;
         }
@@ -475,6 +503,10 @@ impl Node {
                     pending.fingerprint == hash,
                     "Номер операции занят другим запросом"
                 );
+                ensure!(
+                    action != "ssh-password-apply",
+                    "Смена пароля уже запущена. Проверьте пользователя до повтора"
+                );
                 // The first response can contain a newly issued credential.
                 // A concurrent retry must not subscribe to that private reply.
                 ensure!(
@@ -562,6 +594,10 @@ impl Node {
             })
             .await?;
         if let Some(record) = cached {
+            ensure!(
+                action != "ssh-password-apply",
+                "Этот запрос смены пароля уже обработан. Проверьте пользователя перед новой операцией"
+            );
             if let Some(message) = record["error"].as_str() {
                 bail!("{message}")
             }
@@ -637,6 +673,8 @@ impl Node {
                             "Пользователи и группы Linux"
                         }
                         "ssh-apply" => "Временный доступ SSH",
+                        "ssh-password-apply" => "Смена пароля Linux",
+                        op if crate::ssh_admin::is_extended(op) => "Управление SSH",
                         "disk-mount" | "disk-mount-plan" => "Подключение диска",
                         "disk-scan" | "disk-devices" => "Проверка дисков",
                         "bind-domains" => "Обновление адресов",
@@ -841,9 +879,35 @@ impl Node {
                     item.runtime.release == release && item.runtime.running,
                     "Новый инстанс изменился или остановлен"
                 );
-                self.broker
-                    .run(crate::broker::Task::CheckInstance { id, release })
-                    .await
+                ensure!(
+                    !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+                    "Назначение не подтвердило публикацию. Сначала сверьте инстанс"
+                );
+                if let Some(expected) = data.get("expected_publication") {
+                    ensure!(
+                        expected
+                            == &json!([
+                                item.config.domains,
+                                item.config.publish,
+                                item.config.ports
+                            ]),
+                        "Адреса назначения изменились после размещения. Сверьте домены и порты"
+                    );
+                }
+                let result = self
+                    .broker
+                    .run(crate::broker::Task::CheckInstance {
+                        id,
+                        release,
+                        expected_config: item.config_version(),
+                    })
+                    .await?;
+                // Preserve the public boolean contract. Only an internal
+                // placement review needs the external-route proof.
+                if data["review_external"] == true && data.get("expected_publication").is_some() {
+                    return Ok(result);
+                }
+                Ok(json!(result == true || result["verified"] == true))
             }
             "package-requirements" => crate::deploy_tools::call(self, &data).await,
             "package-list"
@@ -915,9 +979,7 @@ impl Node {
             | "linux-account-plan"
             | "linux-account-apply"
             | "linux-account-delete" => crate::linux_accounts::call(self, action, data).await,
-            "ssh-users" | "ssh-access" | "ssh-plan" | "ssh-apply" => {
-                crate::ssh_access::call(self, action, data).await
-            }
+            op if op.starts_with("ssh-") => crate::ssh_admin::call(self, op, data).await,
             "unit-info" | "unit-plan" | "unit-apply" => {
                 crate::systemd::call(self, action, data).await
             }

@@ -368,10 +368,65 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        // Check the actual connection again after an approval. A legacy
+        // owner UI can still use the old contract without either guard,
+        // but an old agent would silently ignore a supplied running state.
+        if matches!(op, "deploy" | "preview" | "bind-domains")
+            && data.get("expected_config").is_some()
+            || op == "bind-domains" && data.get("direct_running").is_some()
+            || op == "lifecycle" && data["action"] == "reconcile"
+            || op == "verify-instance" && data.get("expected_publication").is_some()
+        {
+            ensure!(
+                Self::at_least(&link.version, (0, 18, 0)),
+                "Обновите агент до 0.18.0 для сверки инстанса и его адресов"
+            );
+        }
+        if !Self::at_least(&link.version, (0, 18, 0)) {
+            match op {
+                "backup-create" | "backup-verify" => bail!(crate::backups::UPGRADE),
+                "backup-status" => {
+                    let mut status = link.request(op, data).await?;
+                    crate::backups::mark_legacy(&mut status);
+                    return Ok(status);
+                }
+                "template-plan" | "app-update-check" => {
+                    let plan = link.request(op, data).await?;
+                    crate::backups::legacy_update(&plan)?;
+                    return Ok(plan);
+                }
+                "template-apply" => {
+                    // This is the only legacy mutation whose mandatory
+                    // backup is checked by the agent alone. Re-read its
+                    // signed recipe instead of trusting an old approval.
+                    let plan = link
+                        .request(
+                            "template-plan",
+                            &json!({"id":data["id"],
+                        "values":data.get("values").cloned().unwrap_or_else(||json!({}))}),
+                        )
+                        .await?;
+                    crate::backups::legacy_update(&plan)?;
+                }
+                _ => {}
+            }
+        }
         if op == "deploy" && (data["guard_launch"] == true || data["delegated"] == true) {
             ensure!(
                 Self::at_least(&link.version, (0, 17, 0)),
                 "Обновите агент до 0.17.0 для проверки настроек запуска"
+            );
+        }
+        if crate::ssh_admin::is_extended(op)
+            || (matches!(op, "package-install-plan" | "package-install")
+                && matches!(
+                    data["component"].as_str(),
+                    Some("fail2ban" | "libpam-google-authenticator")
+                ))
+        {
+            ensure!(
+                Self::at_least(&link.version, (0, 18, 0)),
+                "Обновите агент до 0.18.0 для расширенного управления SSH"
             );
         }
         if op.starts_with("client-") {
@@ -634,6 +689,12 @@ impl Fleet {
         }
         Ok(Value::Array(list))
     }
+    // Only held while publishing the local probe checkpoint. Network
+    // measurements never keep an agent's revocation waiting.
+    pub(crate) async fn probe_membership(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.admission.lock().await
+    }
+
     // Retire the rule and any outstanding approval in the same commit
     // as the certificate. No operation already in flight is replayed.
     pub(crate) fn deactivate_rules(
@@ -659,27 +720,87 @@ impl Fleet {
         Ok(count)
     }
 
+    pub async fn status(&self) -> Result<Value> {
+        let _guard = self.admission.lock().await;
+        self.listener_status().await
+    }
+
+    // Called with admission locked so invitation redemption, cancellation and
+    // registering a new device cannot change the set during confirmation.
+    async fn listener_status(&self) -> Result<Value> {
+        let address = self.db.load::<SocketAddr>("fleet-address").await?;
+        let running = self
+            .server
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|t| !t.is_finished());
+        let keys = self
+            .db
+            .run(|c| {
+                let mut query = c.prepare(
+                    "SELECT k FROM kv WHERE k GLOB 'device:*'
+                 OR (k GLOB 'invite:*' AND json_extract(v,'$.expires')>?) ORDER BY k",
+                )?;
+                Ok(query
+                    .query_map([now()], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        let servers = keys.iter().filter(|k| k.starts_with("device:")).count();
+        let mut online: Vec<_> = self.links.read().await.keys().cloned().collect();
+        online.sort_unstable();
+        let revision = digest(serde_json::to_vec(&(address, running, &keys, &online))?);
+        Ok(json!({
+            "listening":running, "port":address.map(|a| a.port()),
+            "local_only":address.is_some_and(|a| a.ip().is_loopback()),
+            "online":online.len(), "servers":servers, "invitations":keys.len()-servers,
+            "revision":revision
+        }))
+    }
+
+    pub fn invitation(data: &Value) -> Result<(&str, &str, u16)> {
+        let name = text(data, "name")?.trim();
+        ensure!(
+            !name.is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
+            "Некорректное имя узла"
+        );
+        let address = text(data, "address")?;
+        ensure!(
+            address.len() <= 320
+                && !address.chars().any(char::is_whitespace)
+                && !address.contains(['@', '/', '\\', '#', '?']),
+            "Укажите адрес панели и порт агентов"
+        );
+        let parsed = url::Url::parse(&format!("https://{address}"))?;
+        ensure!(
+            parsed.host().is_some()
+                && parsed.path() == "/"
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "Укажите адрес панели и порт агентов"
+        );
+        let port = parsed
+            .port()
+            .context("Укажите фактический порт подключения агентов")?;
+        ensure!(port >= 1024, "Для агентов нужен непривилегированный порт");
+        Ok((name, address, port))
+    }
+
     pub async fn manage(&self, op: &str, data: Value) -> Result<Value> {
         match op {
             "invite" => {
                 let _guard = self.admission.lock().await;
-                let name = text(&data, "name")?.trim().to_owned();
-                ensure!(
-                    !name.is_empty() && name.len() <= 80 && !name.contains(['\r', '\n']),
-                    "Некорректное имя узла"
-                );
-                let address = text(&data, "address")?;
-                let parsed = url::Url::parse(&format!("https://{address}"))?;
-                ensure!(
-                    parsed.username().is_empty()
-                        && parsed.password().is_none()
-                        && parsed.host().is_some()
-                        && parsed.path() == "/"
-                        && parsed.query().is_none()
-                        && parsed.fragment().is_none(),
-                    "Укажите адрес панели и порт агентов"
-                );
-                let port = parsed.port_or_known_default().context("Не указан порт")?;
+                let (name, address, port) = Self::invitation(&data)?;
+                let name = name.to_owned();
+                if let Some(expected) = data.get("revision") {
+                    ensure!(
+                        expected == &self.listener_status().await?["revision"],
+                        "Состав подключений изменился. Проверьте приглашение заново"
+                    );
+                }
                 let ip = if data["local"] == true {
                     "127.0.0.1"
                 } else {
@@ -715,7 +836,7 @@ impl Fleet {
                 let _guard = self.admission.lock().await;
                 let id = text(&data, "id")?;
                 let device = self.device(id).await?;
-                let count = self
+                let (count, probes) = self
                     .db
                     .run(move |db| {
                         let tx = db.transaction()?;
@@ -727,8 +848,16 @@ impl Fleet {
                             "Доступ агента уже отозван"
                         );
                         let count = Self::deactivate_rules(&tx, &device.id, &device.name)?;
+                        let probes = tx.execute(
+                            "UPDATE kv SET v=json_set(v,'$.paused',json('true'),'$.worker',NULL,
+                             '$.former_target',CASE WHEN json_extract(v,'$.node')=?1 THEN ?2 ELSE json_extract(v,'$.former_target') END,
+                             '$.former_observer',CASE WHEN json_extract(v,'$.observer')=?1 THEN ?2 ELSE json_extract(v,'$.former_observer') END)
+                             WHERE k GLOB 'availability:*' AND json_valid(v)
+                                AND (json_extract(v,'$.node')=?1 OR json_extract(v,'$.observer')=?1)",
+                            rusqlite::params![device.id, device.name],
+                        )?;
                         tx.commit()?;
-                        Ok(count)
+                        Ok((count, probes))
                     })
                     .await?;
                 if let Some(l) = self.links.write().await.remove(id) {
@@ -737,13 +866,21 @@ impl Fleet {
                 self.db
                     .audit(
                         "agent",
-                        format!("Доступ агента отозван · остановлено правил {count}"),
+                        format!("Доступ агента отозван · остановлено правил {count} · внешних проверок {probes}"),
                     )
                     .await?;
                 Ok(json!(true))
             }
             "disable-fleet" => {
                 let _guard = self.admission.lock().await;
+                // Older API clients do not send a preview revision.
+                if let Some(expected) = data.get("revision") {
+                    let current = self.listener_status().await?;
+                    ensure!(
+                        expected == &current["revision"] && current["listening"] == true,
+                        "Подключения или приглашения изменились. Обновите список серверов и проверьте его заново"
+                    );
+                }
                 self.db
                     .run(|c| {
                         c.execute(
@@ -1225,6 +1362,98 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn direct_binding_flags_never_reach_a_legacy_link_but_owner_ui_stays_compatible()
+    -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        let server = "fixture";
+        db.save(
+            &format!("device:{server}"),
+            &Device {
+                id: server.into(),
+                name: "Fixture".into(),
+                fingerprint: "fixture".into(),
+                control: true,
+                updates: false,
+                created: 1,
+            },
+        )
+        .await?;
+        let fleet = Fleet::new(db);
+        for version in ["0.17.0", "unknown", "0.18.0-rc.1"] {
+            let (tx, mut requests) = mpsc::channel(2);
+            let link = Arc::new(Link {
+                tx,
+                id: AtomicU64::new(1),
+                replies: Default::default(),
+                last: watch::channel(Arc::new(Snapshot::default())).0,
+                services: watch::channel(()).0,
+                stop: watch::channel(false).0,
+                logs: Default::default(),
+                version: version.into(),
+            });
+            fleet
+                .links
+                .write()
+                .await
+                .insert(server.into(), link.clone());
+            let mut query = json!({"id":"shop:prod","publish":0,"request_id":uuid::Uuid::new_v4()});
+            if version != "0.18.0-rc.1" {
+                for (field, input) in [
+                    ("direct_running", json!(false)),
+                    ("direct_running", json!(true)),
+                    ("direct_running", Value::Null),
+                    ("expected_config", json!("")),
+                    ("expected_config", Value::Null),
+                    ("expected_config", json!("a".repeat(64))),
+                ] {
+                    let mut guarded = query.clone();
+                    guarded[field] = input;
+                    let refusal = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        fleet.call(server, "bind-domains", &guarded),
+                    )
+                    .await?
+                    .unwrap_err();
+                    assert!(refusal.to_string().contains("0.18.0"));
+                    assert!(
+                        requests.try_recv().is_err(),
+                        "an old agent received a state guard"
+                    );
+                }
+            } else {
+                query["expected_config"] = json!("a".repeat(64));
+                query["direct_running"] = json!(false);
+            }
+            let call = fleet.call(server, "bind-domains", &query);
+            tokio::pin!(call);
+            let frame = tokio::select! {
+                request=requests.recv()=>request.unwrap().unwrap(),
+                reply=&mut call=>panic!("wire request was lost: {reply:?}"),
+            };
+            assert_eq!(frame.kind, "bind-domains");
+            let sent: Value = serde_json::from_slice(&frame.payload)?;
+            assert_eq!(sent.get("expected_config"), query.get("expected_config"));
+            assert_eq!(sent.get("direct_running"), query.get("direct_running"));
+            link.replies
+                .lock()
+                .await
+                .get(&frame.id)
+                .unwrap()
+                .send_replace(Frame {
+                    id: frame.id,
+                    kind: "result".into(),
+                    payload: b"true".to_vec(),
+                    ..Default::default()
+                });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), call).await??,
+                true
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn progress_keeps_a_single_deploy_pending_until_the_terminal_frame() -> Result<()> {
         let (tx, mut requests) = mpsc::channel(2);
         let link = Link {
@@ -1285,11 +1514,26 @@ mod tests {
                 json!({"address":addr.to_string(),"local":true,"name":"lab","control":true}),
             )
             .await?;
+        let first = fleet.status().await?;
+        assert_eq!(first["port"], addr.port());
+        assert_eq!(first["invitations"], 1);
+        assert_eq!(first["servers"], 0);
+        assert_eq!(first["local_only"], true);
         let arg: Invitation =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(crate::util::field(&code, "code"))?)?;
         let cfg = enroll(arg.clone(), false, false).await?;
         assert!(enroll(arg, true, true).await.is_err());
         assert!(!cfg.control);
+        assert!(
+            fleet
+                .manage("disable-fleet", json!({"revision":first["revision"]}))
+                .await
+                .is_err()
+        );
+        let connected = fleet.status().await?;
+        assert_eq!(connected["listening"], true);
+        assert_eq!(connected["invitations"], 0);
+        assert_eq!(connected["servers"], 1);
         let id = cfg.id.clone();
         let node = Node::new(db, d.path().into(), None);
         node.metrics.latest.send_replace(Arc::new(Snapshot {
@@ -1341,7 +1585,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), feed.wait_for(|snap| snap.ts == 77)).await??;
         fleet.manage("revoke", json!({"id":id})).await?;
         assert!(fleet.call(&id, "overview", &json!({})).await.is_err());
-        fleet.manage("disable-fleet", json!({})).await?;
+        let final_state = fleet.status().await?;
+        fleet
+            .manage("disable-fleet", json!({"revision":final_state["revision"]}))
+            .await?;
+        assert_eq!(fleet.status().await?["listening"], false);
         session.abort();
         Ok(())
     }

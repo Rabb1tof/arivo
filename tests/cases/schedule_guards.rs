@@ -35,6 +35,24 @@ pub(crate) async fn fixture() -> Result<(tempfile::TempDir, Web, UnixListener)> 
         .inventory_version
         .store(1, std::sync::atomic::Ordering::Release);
     for project in ["first", "second", "third"] {
+        web.node
+            .services
+            .all
+            .write()
+            .await
+            .push(crate::services::Service {
+                id: format!("docker:{project}"),
+                kind: "docker".into(),
+                name: project.into(),
+                description: String::new(),
+                state: "running".into(),
+                autostart: String::new(),
+                stack: String::new(),
+                running: true,
+                managed_by: Some(format!("{project}:prod")),
+                policy: Default::default(),
+                group: Default::default(),
+            });
         db.save(&format!("instance:{project}:prod"),&json!({
             "config":{"project":project,"instance":"prod","service":"web","method":"compose","source":"compose.yaml"},
             "runtime":{"release":"a".repeat(32),"running":true,"targets":[format!("docker:{project}")],"revision":"","changed":1}
@@ -47,6 +65,11 @@ async fn queue(s: &Web, project: &str, due: i64, window: u16) -> Result<Job> {
         id: Uuid::new_v4().to_string(),
         title: project.into(),
         action: "backup".into(),
+        backup: Some(crate::backups::Approval {
+            destination: "d".repeat(64),
+            release: "b".repeat(32),
+            running: true,
+        }),
         targets: vec!["local".into()],
         instance: format!("{project}:prod"),
         zone: "UTC".into(),
@@ -85,6 +108,9 @@ async fn next(listener: &UnixListener, project: &str) -> Result<UnixStream> {
     assert_eq!(cmd["op"], "backup");
     assert_eq!(cmd["action"], "backup-create");
     assert_eq!(cmd["data"]["id"], format!("{project}:prod"));
+    assert_eq!(cmd["data"]["release"], "a".repeat(32));
+    assert_eq!(cmd["data"]["destination"], "d".repeat(64));
+    assert_eq!(cmd["data"]["running"], true);
     assert!(
         cmd["data"]["start_before"]
             .as_i64()
@@ -294,7 +320,23 @@ async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_ret
 #[tokio::test]
 async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_edit() -> Result<()>
 {
-    let (_dir, s, _socket) = fixture().await?;
+    let (_dir, s, socket) = fixture().await?;
+    let responder = tokio::spawn(async move {
+        while let Ok((mut client, _)) = socket.accept().await {
+            let len = client.read_u32().await.unwrap();
+            let mut bytes = vec![0; len as usize];
+            client.read_exact(&mut bytes).await.unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["action"], "backup-status");
+            result(
+                client,
+                json!({"data":{"installed":true,"data_verification":true,
+                "destination":"d".repeat(64)}}),
+            )
+            .await
+            .unwrap();
+        }
+    });
     let id = Uuid::new_v4();
     let raw = json!({"id":id,"title":"Night","action":"backup","targets":["local"],
         "instance":"first:prod","zone":"UTC","cron":"0 3 * * *","paused":true});
@@ -303,6 +345,26 @@ async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_e
     stale["paused"] = json!(false);
     assert!(manage(&s, "job-save", json!({"job":stale})).await.is_err());
     stale["revision"] = json!(0);
+    assert!(manage(&s, "job-save", json!({"job":stale})).await.is_err());
+    assert!(
+        manage(&s, "job-run", json!({"id":id,"revision":0}))
+            .await
+            .is_err()
+    );
+    stale["backup"] = json!({"release":"a".repeat(32),"destination":"d".repeat(64),"running":true});
+    for (field, wrong) in [
+        ("release", json!("b".repeat(32))),
+        ("destination", json!("e".repeat(64))),
+        ("running", json!(false)),
+    ] {
+        let mut changed = stale.clone();
+        changed["backup"][field] = wrong;
+        assert!(
+            manage(&s, "job-save", json!({"job":changed}))
+                .await
+                .is_err()
+        );
+    }
     let renamed = manage(&s, "job-save", json!({"job":stale})).await?;
     assert_eq!(renamed["revision"], 1);
     assert!(renamed["paused"] == true);
@@ -322,5 +384,70 @@ async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_e
     .await?;
     let current = s.node.db.load::<Job>(&format!("job:{id}")).await?.unwrap();
     assert!(!current.paused && current.next[0] > now() && current.revision == 2);
+    responder.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_target() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let id = Uuid::new_v4();
+    let key = format!("job:{id}");
+    let at = now();
+    let old = json!({"id":id,"title":"Night","action":"backup","targets":["local"],
+        "instance":"first:prod","zone":"UTC","cron":"0 3 * * *","next":[at]});
+    s.node.db.save(&key, &old).await?;
+    let job: Job = serde_json::from_value(old)?;
+    start(&s, &job.id, at, false, None).await?;
+    let ended = complete(&s, &job).await?;
+    assert_eq!(ended.last["state"], "failed");
+    assert_eq!(ended.last["targets"][0]["message"], UNREVIEWED);
+    assert!(ended.next[0] > at && ended.backup.is_none());
+    // Older clients may omit revision. Reading, pausing and removing remain
+    // possible, but neither a manual run nor a resume may infer consent.
+    let command = json!({"id":id});
+    assert_eq!(
+        manage(&s, "job-run", command.clone())
+            .await
+            .unwrap_err()
+            .to_string(),
+        UNREVIEWED
+    );
+    manage(&s, "job-pause", json!({"id":id,"paused":true})).await?;
+    assert_eq!(
+        manage(&s, "job-pause", json!({"id":id,"paused":false}))
+            .await
+            .unwrap_err()
+            .to_string(),
+        UNREVIEWED
+    );
+    let stored = s.node.db.load::<Job>(&key).await?.unwrap();
+    assert!(stored.paused && stored.backup.is_none());
+    manage(&s, "job-delete", command).await?;
+    assert!(s.node.db.load::<Job>(&key).await?.is_none());
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn target_state_drift_skips_the_backup_before_any_executor_call() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    s.node.services.all.write().await[0].running = false;
+    let job = queue(&s, "first", now(), 5).await?;
+    let ended = complete(&s, &job).await?;
+    assert_eq!(ended.last["state"], "failed");
+    assert_eq!(
+        ended.last["targets"][0]["message"],
+        crate::backups::RECONFIRM
+    );
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
     Ok(())
 }
