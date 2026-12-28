@@ -196,7 +196,8 @@ impl Run {
 fn finish(db: &Connection, record: &Value) -> Result<()> {
     put(db, "cleanup-result", record)?;
     let state = match field(record, "state") {
-        "failed" | "unknown" => "failed",
+        "failed" => "failed",
+        "unknown" => "unknown",
         "busy" | "skipped" | "cancelled" => "skipped",
         _ => "done",
     };

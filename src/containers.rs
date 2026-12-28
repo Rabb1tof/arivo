@@ -17,7 +17,7 @@ pub(crate) mod logs;
 #[path = "containers_recovery.rs"]
 pub(crate) mod recovery;
 
-fn docker() -> Command {
+pub(crate) fn docker() -> Command {
     #[cfg(test)]
     if let Ok(cmd) = crate::runtime::lifecycle_tests::SANDBOX.try_with(|dir| {
         let mut cmd = program("/bin/sh");

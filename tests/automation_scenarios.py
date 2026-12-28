@@ -900,6 +900,24 @@ class Controlled(PanelCase):
         self.check_rule(row)
         self.assertEqual(self.engine.restarts,1)
 
+    def test_unconfirmed_automatic_restart_never_rearms_without_recovery(self):
+        previous=self.engine.response
+        def respond(msg):
+            if msg["op"]=="auto_restart":
+                self.engine.restarts+=1
+                return DROP_REPLY
+            return previous(msg)
+        self.engine.response=respond
+        row=self.check_rule(self.restart())
+        self.assertEqual(row["last"]["status"],"unknown")
+        self.assertIn("Сверьте",row["last"]["message"])
+        self.check_rule(row)
+        self.assertEqual(self.engine.restarts,1)
+        with sqlite3.connect(self.db) as con:
+            events=con.execute("SELECT outcome,message FROM events WHERE kind='alert' AND message LIKE '%Worker%'").fetchall()
+        self.assertEqual([x[0] for x in events],["unknown"])
+        self.assertIn("Сверьте",events[0][1])
+
     def test_failed_action_notifies_once_and_latches_until_recovery(self):
         self.engine.failing=True
         row=self.check_rule(self.restart())
@@ -1156,6 +1174,72 @@ class Controlled(PanelCase):
         self.wait_plan("done")
         self.assertEqual(self.engine.actions,["package-upgrade"])
         self.assertNotEqual(sent[0],rejected[0])
+
+    def test_remote_backup_and_automatic_restart_keep_unconfirmed_state_over_mtls(self):
+        import socket
+        from agent_scenarios import agent, join
+        remote,sock=self.executor("uncertain.sock")
+        remote.features.extend(["backups","apps"])
+        original=remote.response
+        def respond(msg):
+            if msg["op"]=="auto_restart":
+                remote.restarts+=1
+                return DROP_REPLY
+            if msg["op"]=="backup":
+                result=original(msg)
+                if msg["action"]=="backup-status":
+                    return dict(result,backup_window=True)
+                return DROP_REPLY
+            return original(msg)
+        remote.response=respond
+        with socket.socket() as available:
+            available.bind(("127.0.0.1",0))
+            address=f"127.0.0.1:{available.getsockname()[1]}"
+        invite=self.panel("invite",name="unconfirmed",address=address,local=True,control=True,updates=False)
+        join(self.home,invite["code"],"--control")
+        with agent(self.home,"--broker",sock):
+            for _ in range(150):
+                peer=next((v for v in self.panel("nodes") if v["id"]!="local" and v["online"] and v["snapshot"]["ts"]),None)
+                if peer:
+                    break
+                time.sleep(.1)
+            self.assertTrue(peer)
+            node=peer["id"]
+            prefix="nodes/"+node+"/"
+            with sqlite3.connect(self.db) as source, sqlite3.connect(self.home/"arivo.sqlite") as db:
+                row=source.execute("SELECT k,v FROM kv WHERE k='instance:shop:prod'").fetchone()
+                db.execute("INSERT INTO kv(k,v) VALUES(?,?)",row)
+            self.owner.send(prefix+"services",{"refresh":True})
+            self.owner.send(prefix+"service-config",operation(id="docker:fixture",restart=True,monitor=True))
+            remote.online=False
+            rule=dict(name="Remote",signal="service",service="docker:fixture",action="restart",
+                      delay=0,cooldown=1,dry_run=False,ask=False)
+            saved=self.panel("trigger-save",rule=rule,node=node,confirm=True)
+            for _ in range(2):
+                saved=self.panel("trigger-check",id=saved["id"],node=node,generation=saved["generation"])
+                self.assertEqual(saved["last"]["status"],"unknown",saved)
+            self.assertEqual(remote.restarts,1)
+            job=dict(title="Remote copy",action="backup",instance="shop:prod",targets=[node],
+                     cron="0 3 * * *",zone="UTC",notify=True,window_minutes=7,
+                     backup=dict(destination=remote.destination,running=True,
+                                 release=remote.release,lineage=remote.release))
+            saved=self.panel("job-save",job=job)
+            self.panel("job-run",id=saved["id"],revision=saved["revision"])
+            for _ in range(150):
+                current=self.panel("jobs")["jobs"][0]
+                if not current["running"]:
+                    break
+                time.sleep(.1)
+            self.assertEqual(current["last"]["state"],"unknown",current)
+            self.assertIn("сверьте последний снимок",current["last"]["targets"][0]["message"])
+            self.assertEqual(remote.actions,["backup-create"])
+            with sqlite3.connect(self.home/"arivo.sqlite") as db:
+                row=db.execute("SELECT outcome FROM events WHERE kind='backup' ORDER BY id DESC LIMIT 1").fetchone()
+                self.assertEqual(row,("unknown",))
+            with sqlite3.connect(self.db) as db:
+                for kind in ["schedule","alert"]:
+                    row=db.execute("SELECT outcome FROM events WHERE kind=? AND message LIKE 'Remote%' ORDER BY id DESC LIMIT 1",(kind,)).fetchone()
+                    self.assertEqual(row,("unknown",))
 
     def test_sent_delegated_deploy_loses_reply_without_repeating_the_request(self):
         from concurrent.futures import ThreadPoolExecutor

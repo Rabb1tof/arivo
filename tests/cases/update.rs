@@ -2,6 +2,77 @@ use super::*;
 use crate::util::digest;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
+
+#[tokio::test]
+async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_predecessor()
+-> Result<()> {
+    for rollback in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let working = tempfile::Builder::new()
+            .prefix("update-")
+            .tempdir_in(root)?;
+        let stage = working.path().to_owned();
+        let saved = stage.join("before");
+        let binary = root.join("installed");
+        let previous = root.join("previous");
+        let db = root.join("arivo.sqlite");
+        fs::write(&db, "A data")?;
+        fs::write(&binary, "A")?;
+        snapshot(&previous, &binary, root)?;
+        mark_compatible(&previous)?;
+        fs::write(&db, "B data")?;
+        fs::write(&binary, "B")?;
+        snapshot(&saved, &binary, root)?;
+        mark_compatible(&saved)?;
+        let next = if rollback {
+            previous.join("arivo")
+        } else {
+            fs::write(stage.join("new"), "C")?;
+            stage.join("new")
+        };
+        let id = Uuid::new_v4();
+        switching::begin(root, &stage, id, &next, rollback)?;
+        copy_binary(&next, &binary)?;
+        fs::write(&db, "live changes")?;
+        let failure = recover(root, working, async { bail!("stop timeout") }, |_| {
+            panic!("must not restore on timeout")
+        })
+        .await
+        .unwrap_err();
+        record_failure(root, id, &failure)?;
+        assert!(failure.to_string().contains("stop timeout"));
+        assert!(check_target(&previous, None).is_err());
+        assert_eq!(
+            fs::read(root.join("update-recovery/arivo.sqlite"))?,
+            b"B data"
+        );
+        let installed = fs::read(&binary)?;
+        fs::write(&binary, "unrelated")?;
+        assert!(switching::finish(root, &binary).is_err());
+        fs::write(&binary, &installed)?;
+        fs::write(root.join("update-recovery/arivo.sqlite"), "partial")?;
+        assert!(switching::finish(root, &binary).is_err());
+        assert!(switching::guard(root).is_err());
+        assert_eq!(fs::read(&db)?, b"live changes");
+        fs::write(root.join("update-recovery/arivo.sqlite"), "B data")?;
+        // Simulate the later health probe succeeding. Reconciliation may
+        // rotate the verified snapshot but must never touch a running DB.
+        switching::finish(root, &binary)?;
+        switching::guard(root)?;
+        assert_eq!(
+            status(root)?["last"]["state"],
+            if rollback { "rolled_back" } else { "done" }
+        );
+        assert_eq!(check_target(&previous, None)?, VERSION);
+        assert_eq!(fs::read(previous.join("arivo"))?, b"B");
+        assert_eq!(fs::read(previous.join("arivo.sqlite"))?, b"B data");
+        assert_eq!(fs::read(&db)?, b"live changes");
+        assert_eq!(fs::read(&binary)?, installed);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn late_agent_reconnect_checks_the_recovered_set_without_the_staging_directory() -> Result<()>
 {

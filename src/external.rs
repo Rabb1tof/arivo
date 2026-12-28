@@ -3,7 +3,7 @@
 use crate::{
     broker::{output, program, restart_target},
     runtime,
-    util::{digest, ident, write_atomic},
+    util::{digest, docker_name, ident, write_atomic},
     versions::{Image, docker, field, inspect},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -46,7 +46,7 @@ fn container_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 pub(crate) async fn find(name: &str) -> Result<Value> {
-    let item = inspect("container", ident(name)?)
+    let item = inspect("container", docker_name(name)?)
         .await
         .context("Контейнер не найден. Обновите список сервисов")?;
     ensure!(

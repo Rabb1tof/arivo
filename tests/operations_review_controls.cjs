@@ -311,6 +311,100 @@ module.exports = async function operationsReview(browser) {
     await page.setViewportSize(previousSize);
     console.log('ok  proxy log approval shows the full list and unrestricted projects on mobile');
 
+    // A group approval belongs to the reviewed servers, not to the hub.
+    {
+      const source = 'West (7ad9beb7-dd7d-476b-a56a-0f7213871eb1)';
+      const destination = 'East (5eaab6fe-b50c-4cfa-bcf7-4226d3db3dbf)';
+      const details = {
+        Инстанс: 'worker:prod',
+        'Исходный сервер': source,
+        'Источник при проверке': 'Работает',
+        'Серверы назначения': destination,
+      };
+      let task;
+      const approved = [];
+      await intercept('panel/inbox', () => ({
+        unread: 0,
+        decisions: task ? 1 : 0,
+        items: task ? [task] : [],
+      }));
+      await intercept('panel/decision', (data) => {
+        assert.deepEqual(data, { id: task.operation_id, approve: true });
+        approved.push(data.id);
+        task = null;
+        return { state: 'done' };
+      });
+      for (const [action, label, title, summary] of [
+        [
+          'start',
+          'Разрешить параллельный запуск',
+          'Начать размещение',
+          {
+            ['1 · ' + destination + ' · Образ']: 'demo:stable',
+            ...details,
+            Сценарий: 'Перенос без остановки источника',
+            Последствия: 'Исходный инстанс продолжит работать.',
+            'Параллельный запуск':
+              'Несколько фоновых процессов могут дважды обработать одну и ту же задачу.',
+          },
+        ],
+        [
+          'stop',
+          'Остановить источник',
+          'Остановить исходный инстанс',
+          {
+            ...details,
+            Сценарий: 'Остановка источника после переноса',
+            Последствия: 'После проверки назначения остановится только исходный инстанс.',
+            'Релиз назначения': 'a'.repeat(32),
+          },
+        ],
+      ]) {
+        task = {
+          ...invitation,
+          id: action,
+          operation_id: action,
+          operation: 'panel.placement-' + action,
+          title,
+          summary,
+        };
+        await act('inbox').click();
+        await by('.notice-item').filter({ hasText: 'worker:prod' }).waitFor();
+        await act('review-op').press('Enter');
+        await by('dialog dd').filter({ hasText: 'worker:prod' }).waitFor();
+        const dialog = by('dialog[open]');
+        const text = await dialog.innerText();
+        assert(text.includes(source) && text.includes(destination) && text.includes('Работает'));
+        assert.equal(
+          await dialog
+            .locator('dt')
+            .filter({ hasText: /^Сервер$/ })
+            .count(),
+          0,
+        );
+        assert.equal(await act('decide-yes').innerText(), label);
+        if (action === 'start') {
+          assert.match(await dialog.locator('strong.warn').innerText(), /дважды/);
+          assert.match(text, /продолжит работать/);
+          assert(text.indexOf(source) < text.indexOf('demo:stable'));
+        } else {
+          assert.match(text, /остановится только исходный/);
+          assert.match(text, /прежнему адресу/);
+          assert.doesNotMatch(text, /дважды/);
+        }
+        await page.setViewportSize({ width: 360, height: 800 });
+        assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+        await act('decide-yes').press('Enter');
+        await by('#inbox').waitFor();
+        await close();
+        await page.setViewportSize(previousSize);
+      }
+      assert.deepEqual(approved, ['start', 'stop']);
+      console.log(
+        'ok  delegated placement shows parallel work and the exact source before stopping',
+      );
+    }
+
     // Both operations can finish after their dialog was closed. A late
     // reply must not dismiss a new draft or submit the old action again.
     {
@@ -467,7 +561,11 @@ module.exports = async function operationsReview(browser) {
       await rawToggle.waitFor();
       assert(!(await rawToggle.isChecked()));
       await rawToggle.check();
-      await by('[data-form=request-settings] [type=submit]').click();
+      // The old group may still be visible while the saved policy reloads.
+      await Promise.all([
+        page.waitForResponse(root + endpoint),
+        by('[data-form=request-settings] [type=submit]').click(),
+      ]);
       await page.waitForFunction(() => !document.querySelector('dialog[open]'));
       await group.waitFor();
       assert.equal(saves.length, 1);
@@ -742,6 +840,33 @@ module.exports = async function operationsReview(browser) {
     await act('client-open').waitFor();
     assert.equal(await act('member-lifecycle').count(), 0);
     console.log('ok  operator explicitly reloads local permissions without refreshing the tab');
+    let enabled = false;
+    const callsBefore = statuses.length;
+    await intercept('panel/my-access', () => ({
+      role: 'operator',
+      groups: [],
+      policy: {
+        ...policy,
+        targets: [{ node: 'local', project: 'outline', instance: 'prod' }],
+        operations: ['node.projects', 'node.client-list'],
+      },
+      nodes: [{ id: 'local', local: true, online: true, control: true, clients_enabled: enabled }],
+    }));
+    await page.reload();
+    await retry.waitFor();
+    assert.match(await by('[data-client-block]').innerText(), /отключено/);
+    assert.equal(await act('client-open').count(), 0);
+    assert.equal(statuses.length, callsBefore);
+    enabled = true;
+    await retry.click();
+    await Promise.all([
+      page.waitForResponse(root + 'nodes/local/client-list'),
+      act('client-open').click(),
+    ]);
+    await by('#client-directory').waitFor();
+    assert.equal(statuses.length, callsBefore + 1);
+    await close();
+    console.log('ok  instance-only operator sees local client availability without server metrics');
     await act('account').click();
     await by('dialog [data-action=sign-out][data-id=all]').click();
     await by('dialog').filter({ hasText: 'сеансы аккаунта' }).waitFor();

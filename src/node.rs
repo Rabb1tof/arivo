@@ -15,9 +15,14 @@ use tokio::sync::{Semaphore, broadcast};
 
 const UNKNOWN_RESULT: &str = "Проверьте состояние уже отправленного задания";
 
+#[derive(Clone)]
+enum WriteError {
+    Unknown,
+    Rejected(String),
+}
 struct Pending {
     fingerprint: String,
-    reply: broadcast::Sender<Result<Value, String>>,
+    reply: broadcast::Sender<Result<Value, WriteError>>,
 }
 
 // Keep only live operations. If a worker unwinds, subscribers see a closed
@@ -539,11 +544,13 @@ impl Node {
             }
         };
         if let Some(mut pending) = duplicate {
-            return pending
-                .recv()
-                .await
-                .context(UNKNOWN_RESULT)?
-                .map_err(anyhow::Error::msg);
+            return match pending.recv().await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(WriteError::Rejected(message))) => bail!("{message}"),
+                Ok(Err(WriteError::Unknown)) | Err(_) => {
+                    Err(crate::broker::MissingMutationReply.into())
+                }
+            };
         }
         let operation = Operation {
             active: self.operations.clone(),
@@ -561,7 +568,13 @@ impl Node {
             // only reply. New calls now read the completed record from SQLite.
             drop(operation);
             if reply.receiver_count() > 0 {
-                let _ = reply.send(result.as_ref().cloned().map_err(ToString::to_string));
+                let _ = reply.send(result.as_ref().cloned().map_err(|error| {
+                    if error.is::<crate::broker::MissingMutationReply>() {
+                        WriteError::Unknown
+                    } else {
+                        WriteError::Rejected(error.to_string())
+                    }
+                }));
             }
             result
         }));
@@ -570,7 +583,7 @@ impl Node {
         {
             return Ok(json!({"accepted":true,"request_id":request_id}));
         }
-        worker.await?
+        worker.await.context(crate::broker::MissingMutationReply)?
     }
 
     async fn execute_once(
@@ -602,7 +615,9 @@ impl Node {
                 )?;
                 ensure!(prior == hash, "Номер операции занят другим запросом");
                 Ok(Some(serde_json::from_str::<Value>(
-                    &result.context(UNKNOWN_RESULT)?,
+                    &result
+                        .context(crate::broker::MissingMutationReply)
+                        .context(UNKNOWN_RESULT)?,
                 )?))
             })
             .await?;
@@ -632,6 +647,13 @@ impl Node {
             "domain-check" | "retry-https" => crate::util::hostname(field(&data, "domain"))
                 .ok()
                 .map(str::to_owned),
+            "service-control" | "service-config" | "service-restart"
+                if field(&data, "id").starts_with("docker:") =>
+            {
+                crate::broker::unit(field(&data, "id"))
+                    .ok()
+                    .map(|_| field(&data, "id").to_owned())
+            }
             "service-control" | "service-config" | "service-restart" | "bind-domains"
             | "lifecycle" | "remove-instance" | "project-version" | "template-apply"
             | "dependency-apply" => {
@@ -664,7 +686,9 @@ impl Node {
             }
             Ok(v) => json!({"ok":v}),
             Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
-                if !matches!(action.as_str(), "deploy" | "lifecycle" | "service-control") {
+                if !action.starts_with("backup-")
+                    && !matches!(action.as_str(), "deploy" | "lifecycle" | "service-control")
+                {
                     let _ = self
                         .db
                         .record(

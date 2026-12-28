@@ -765,6 +765,9 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
             )
             .await
         }
+        Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
+            decision_result(s, r.id, pending.operation, "unknown").await
+        }
         Err(e) => finish(s, r.id, pending.operation, "failed", &short(&e)).await,
     }
 }

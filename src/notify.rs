@@ -241,6 +241,7 @@ struct Threshold {
     since: Option<i64>,
     last: Option<i64>,
     alarm: bool,
+    missing_recipient: bool,
 }
 impl Threshold {
     fn evaluate(&mut self, ts: i64, v: Option<f64>, limit: u8, minutes: u16) -> Option<bool> {
@@ -1445,16 +1446,23 @@ async fn evaluate_node(
             && limits.iter().all(|l| l.last.is_none())
             && r.thresholds.iter().any(|t| *t > 0)
         {
-            for (limit, alarm) in limits
+            for (limit, count) in limits
                 .iter_mut()
                 .zip(incidents::load_state(db, id, routes).await?)
             {
-                limit.alarm = alarm;
+                limit.alarm = count > 0;
+                limit.missing_recipient = limit.alarm && count < routes.len();
             }
         }
         for i in 0..3 {
             let mut next = limits[i];
-            if let Some(firing) = next.evaluate(s.ts, values[i], r.thresholds[i], r.minutes) {
+            let transition = next.evaluate(s.ts, values[i], r.thresholds[i], r.minutes);
+            // Reconcile only on a fresh high reading. The persisted cursor
+            // suppresses duplicates for recipients already notified.
+            let pending = next.missing_recipient
+                && next.alarm
+                && values[i].is_some_and(|v| v >= f64::from(r.thresholds[i]));
+            if let Some(firing) = transition.or(pending.then_some(true)) {
                 let label = ["CPU", "Память", "Диск"][i];
                 let msg = if firing {
                     "Порог превышен"
@@ -1469,8 +1477,11 @@ async fn evaluate_node(
                     clock_label(s.ts)
                 );
                 incidents::load_transition(db, id, r, i, firing, message.clone()).await?;
+                next.missing_recipient = false;
                 limits[i] = next;
-                db.audit("alert", message).await?;
+                if transition.is_some() {
+                    db.audit("alert", message).await?;
+                }
             } else {
                 limits[i] = next;
             }

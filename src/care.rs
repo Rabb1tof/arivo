@@ -621,7 +621,7 @@ async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -
             step.warning = "Краткая остановка. Проверьте совместимость данных и версий.".into();
         }
         step.proof = text(&proposal, if copy { "care_basis" } else { "basis" })
-            .context("Для совместного плана копий и обновлений нужен агент 0.13.0")?
+            .context("Не удалось сверить установленный релиз и его образы. Проверьте проект и версию агента")?
             .into();
         step.planned = json!({"release":proposal["release"],"from":proposal["current"],"to":proposal["next"],"template":template,"update":changed,"copy":copy});
         steps.push(step);

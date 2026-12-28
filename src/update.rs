@@ -719,12 +719,30 @@ async fn recover(
         let _dir = tmp.keep();
         bail!("Не удалось переместить копию из {}: {e}", saved.display());
     }
-    stop.await.map_err(|e| {
-        anyhow::anyhow!(
-            "Остановка не подтверждена. Файлы не заменены. Копия в {}. {e:#}",
+    if let Err(error) = stop.await {
+        // No restore has started. Keep the saved predecessor reachable
+        // through the original switch record if the target later boots.
+        // Both folders are on root's filesystem. Link only closed snapshot
+        // files, never the live database. No second database copy is needed.
+        let stage = tmp.keep();
+        let retain = || -> Result<()> {
+            fs::create_dir(&saved)?;
+            for item in fs::read_dir(&emergency)? {
+                let item = item?;
+                ensure!(item.file_type()?.is_file(), switching::PENDING);
+                fs::hard_link(item.path(), saved.join(item.file_name()))?;
+            }
+            fs::File::open(&saved)?.sync_all()?;
+            fs::File::open(&stage)?.sync_all()?;
+            Ok(())
+        };
+        let details = format!(
+            "Остановка не подтверждена. Файлы не заменены. Копия в {}. {error:#}",
             emergency.display()
-        )
-    })?;
+        );
+        retain().with_context(|| details.clone())?;
+        bail!("{details}");
+    }
     restore(&emergency)
 }
 async fn healthy_now(svc: &str) -> bool {

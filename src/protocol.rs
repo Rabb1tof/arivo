@@ -816,6 +816,9 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Текущая config_version инстанса из projects. Повторно получите настройки при конфликте."});
             fields["direct_running"] = json!({"type":"boolean","description":"Только при proxy.engine=none укажите runtime.running из свежего projects. true разрешает немедленный перезапуск, false допускает изменение только остановленного инстанса. При runtime.unknown=true дождитесь проверки. Для Caddy и Traefik поле не передавайте."});
         }
+        "placement-start" => {
+            fields["confirm_parallel"] = json!({"type":"boolean","description":"Если в placement-review получено parallel_required=true, передайте true только после проверки риска. Несколько экземпляров могут обработать задачу дважды. Для остановки источника после переноса нужен отдельный placement-stop."});
+        }
         "placement-stop" => {
             fields["confirm_stop"] = json!({"const":true,"description":"Подтвердите остановку источника. Внешний прокси требует отдельной проверки владельцем на странице размещения."});
         }

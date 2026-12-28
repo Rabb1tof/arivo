@@ -347,6 +347,29 @@ fn data_state(
     ))?))
 }
 
+fn recovery_basis(root: &Path, item: &Deployment) -> Result<String> {
+    let (source, _, images) = data::frozen(root, item)?;
+    data_state(item, &source, &images)
+}
+
+// Only the maintenance step which follows its own verified backup compares
+// this digest. A normal preview never needs repository access for it, and
+// a missing frozen manifest must not weaken or disable ordinary approvals.
+pub(crate) fn care_update_basis(
+    root: &Path,
+    item: &Deployment,
+    candidate: impl Serialize,
+) -> Result<Option<String>> {
+    let Ok(data) = recovery_basis(root, item) else {
+        return Ok(None);
+    };
+    Ok(Some(digest(serde_json::to_vec(&(
+        "care-with-backup-v1",
+        data,
+        candidate,
+    ))?)))
+}
+
 pub(crate) async fn require_verified(
     root: &Path,
     item: &Deployment,
@@ -361,9 +384,7 @@ pub(crate) async fn require_verified(
         repo.sync().await?;
     }
     let hash = item.fingerprint()?;
-    let basis = data::frozen(root, item)
-        .and_then(|(source, _, images)| data_state(item, &source, &images))
-        .ok();
+    let basis = recovery_basis(root, item).ok();
     let id = item.config.id();
     let clock = now();
     let mut verified = None;
@@ -527,24 +548,30 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
             "backup-save" => "Подключение хранилища",
             _ => "Чтение хранилища",
         };
-        node.db
+        let (state, description) = match &result {
+            Ok(_) => ("done", "Готово"),
+            Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
+                "unknown",
+                "Нужна сверка результата. Проверьте снимки и состояние инстанса.",
+            ),
+            Err(_) => ("failed", "Ошибка"),
+        };
+        // Failure to append a secondary event must never change the executor
+        // receipt or turn a completed backup into an invitation to repeat it.
+        if node
+            .db
             .record(
                 "backup",
-                Some((
-                    &id,
-                    "backup",
-                    if result.is_ok() { "done" } else { "failed" },
-                )),
-                format!(
-                    "{label} · {id} · {}",
-                    if result.is_ok() {
-                        "Готово"
-                    } else {
-                        "Ошибка"
-                    }
-                ),
+                Some((&id, "backup", state)),
+                format!("{label} · {id} · {description}"),
             )
-            .await?;
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "Arivo: не удалось записать событие резервного копирования · {action} · {state}"
+            );
+        }
     }
     result
 }

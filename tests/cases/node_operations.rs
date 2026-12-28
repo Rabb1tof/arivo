@@ -79,6 +79,56 @@ async fn matching_writes_share_one_broker_response_and_original_audit() -> Resul
 }
 
 #[tokio::test]
+async fn backup_missing_reply_survives_subscribers_cache_and_audit_failure() -> Result<()> {
+    for action in ["backup-create", "backup-verify", "backup-trim"] {
+        let (_dir, node, listener) = fixture()?;
+        let data = json!({"request_id":uuid::Uuid::new_v4(),"id":"demo:prod","confirm":true});
+        let first = node.call(action, data.clone());
+        tokio::pin!(first);
+        let (client, task) = tokio::select! {
+            result=&mut first=>panic!("expected a backup action {result:?}"),
+            pair=timeout(LIMIT,packet(&listener))=>pair??,
+        };
+        assert!(matches!(task,Task::Backup{action:ref op,..} if op==action));
+        let other = node.call(action, data.clone());
+        tokio::pin!(other);
+        tokio::select! {
+            biased;
+            result=&mut other=>panic!("subscriber detached {result:?}"),
+            _=tokio::task::yield_now()=>{},
+        }
+        if action == "backup-verify" {
+            node.db.run(|db|{
+                db.execute_batch("CREATE TEMP TRIGGER offline_audit BEFORE INSERT ON events WHEN NEW.kind='backup' BEGIN SELECT RAISE(FAIL,'audit unavailable'); END;")?;
+                Ok(())
+            }).await?;
+        }
+        // A well-framed envelope with no data and no explicit refusal.
+        reply(client, json!({})).await?;
+        let (a, b) = timeout(LIMIT, async { tokio::join!(first, other) }).await?;
+        for outcome in [a, b, node.call(action, data).await] {
+            let error = outcome.unwrap_err();
+            assert!(
+                error.is::<crate::broker::MissingMutationReply>(),
+                "{action}: {error}"
+            );
+        }
+        let entries = node.db.events(Some("backup".into()), 10).await?;
+        if action != "backup-verify" {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["outcome"], "unknown");
+            assert!(field(&entries[0], "message").contains("сверка"));
+        }
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn lost_executor_reply_keeps_the_same_unknown_result_without_resubmitting() -> Result<()> {
     let (_dir, node, listener) = fixture()?;
     node.db
@@ -242,6 +292,7 @@ async fn unclaimed_null_rows_never_replay_or_wait_for_a_missing_worker() -> Resu
         let error = timeout(LIMIT, node.call("save-storage", request))
             .await?
             .unwrap_err();
+        assert!(error.is::<crate::broker::MissingMutationReply>());
         assert!(error.to_string().contains("уже отправленного задания"));
     }
     assert!(node.db.load::<u32>("flush").await?.is_none());

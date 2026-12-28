@@ -1045,6 +1045,50 @@ async fn direct_publication_never_uses_an_old_stop_decision_or_a_partial_docker_
 }
 
 #[tokio::test]
+async fn external_container_grants_follow_the_full_name_and_exact_docker_id() -> Result<()> {
+    use crate::external::{Operation, execute, granted};
+    for size in [64, 65, 89, 128] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let name = "n".repeat(size);
+        let target = format!("docker:{name}");
+        let id = "a".repeat(64);
+        fs::write(
+            root.join("docker.sh"),
+            r#"set -eu
+cd "$FIXTURE"
+case "$1" in
+  container) [ "$2" = inspect ] && [ "$3" = -- ] && [ "$4" = "$(cat name)" ]
+    printf '[{"Name":"/%s","Id":"%s"}]\n' "$4" "$(cat id)" ;;
+  stop) echo "$*" >> calls ;;
+  *) exit 2 ;;
+esac"#,
+        )?;
+        fs::write(root.join("name"), &name)?;
+        fs::write(root.join("id"), &id)?;
+        SANDBOX
+            .scope(root.into(), async {
+                let run = |op| execute(root, &target, op, false, None);
+                assert!(run(Operation::Stop).await.is_err());
+                run(Operation::Grant).await?;
+                assert!(granted(root, &target, &id));
+                run(Operation::Stop).await?;
+                fs::write(root.join("id"), "b".repeat(64))?;
+                assert!(run(Operation::Stop).await.is_err());
+                run(Operation::Revoke).await?;
+                assert!(!granted(root, &target, &id));
+                assert_eq!(
+                    fs::read_to_string(root.join("calls"))?,
+                    format!("stop {id}\n")
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn long_compose_names_survive_launch_verification_recovery_and_stop() -> Result<()> {
     for size in [39, 40, 64] {
         let temp = tempfile::tempdir()?;

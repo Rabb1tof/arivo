@@ -91,6 +91,8 @@ struct Plan {
     mode: Mode,
     method: Method,
     source: Option<String>,
+    #[serde(skip)]
+    source_running: bool,
     created: i64,
     targets: Vec<Step>,
     state: &'static str,
@@ -306,6 +308,27 @@ fn check_move_destination(nodes: &Value, id: &str) -> Result<()> {
 }
 
 impl Plan {
+    fn confirm(&self, op: &str, data: &Value) -> Result<()> {
+        ensure!(
+            self.migration.is_none(),
+            "Подтвердите перенос данных через его собственный план"
+        );
+        match op {
+            "placement-start" => ensure!(
+                self.state != "review"
+                    || !self.parallel_required
+                    || data["confirm_parallel"] == true,
+                "Подтвердите второй запуск фонового процесса"
+            ),
+            "placement-stop" => ensure!(
+                data["confirm_stop"] == true,
+                "Подтвердите остановку исходного инстанса"
+            ),
+            _ => bail!("Неизвестная операция"),
+        }
+        Ok(())
+    }
+
     async fn verify_destination(
         &self,
         node: &Node,
@@ -611,6 +634,7 @@ impl Placements {
             id: Uuid::new_v4().to_string(),
             instance: config.id(),
             source: input.source,
+            source_running: running,
             mode: input.mode,
             method: config.method,
             created: now(),
@@ -657,16 +681,81 @@ impl Placements {
             .context("План недоступен. Проверьте инстансы на серверах")
     }
 
-    pub(crate) fn launch_summary(&self, id: &str) -> Result<(Value, i64)> {
-        let plan = self.get(id)?;
+    /// Only the reviewed plan determines where the instance runs. A delegated
+    /// request cannot describe a different source or hide a parallel launch.
+    pub(crate) fn approval_summary(
+        &self,
+        nodes: &Value,
+        op: &str,
+        data: &Value,
+    ) -> Result<(Value, Option<i64>)> {
+        let plan = self.get(text(data, "id")?)?;
+        plan.confirm(op, data)?;
+        let stop = op == "placement-stop";
         let expires = plan.created + 600;
-        ensure!(
-            plan.migration.is_none() && plan.state == "review" && expires > now(),
-            "План размещения изменился или устарел"
-        );
-        let mut details = json!({"Инстанс":plan.instance,"Сценарий":plan.mode,"Серверы":plan.targets.iter().map(|t|t.name.as_str()).collect::<Vec<_>>().join(", ")});
-        if let Some(source) = plan.source {
-            details["Исходный сервер"] = json!(source);
+        if stop {
+            ensure!(
+                plan.mode == Mode::Move && plan.state == "done" && plan.targets.len() == 1,
+                "Сначала дождитесь успешного переноса"
+            );
+        } else {
+            ensure!(
+                plan.state == "review" && expires > now(),
+                "План размещения изменился или устарел"
+            );
+        }
+        let label = |id: &str| -> Result<String> {
+            let name = server_name(nodes, id)?;
+            Ok(if name.is_empty() || name == id {
+                id.to_owned()
+            } else {
+                format!("{name} ({id})")
+            })
+        };
+        let targets = plan
+            .targets
+            .iter()
+            .map(|step| label(&step.node))
+            .collect::<Result<Vec<_>>>()?;
+        let mut details = json!({
+            "Инстанс":plan.instance,
+            "Серверы назначения":targets.join(", "),
+            "Сценарий":match plan.mode {
+                Mode::Deploy => "Новый запуск",
+                Mode::Copy => "Копирование настроек",
+                Mode::Move if stop => "Остановка источника после переноса",
+                Mode::Move => "Перенос без остановки источника",
+            }
+        });
+        if let Some(source) = &plan.source {
+            details["Исходный сервер"] = json!(label(source)?);
+            details["Источник при проверке"] = json!(if plan.source_running {
+                "Работает"
+            } else {
+                "Остановлен"
+            });
+        }
+        if stop {
+            details["Релиз назначения"] = json!(plan.targets[0].release);
+            details["Последствия"] = json!(if plan.source_running {
+                "После проверки назначения остановится только исходный инстанс. Копия продолжит работать, данные на источнике сохранятся."
+            } else {
+                "Исходный инстанс останется остановленным. Копия продолжит работать, данные на источнике сохранятся."
+            });
+            return Ok((details, None));
+        }
+        details["Последствия"] = json!(if plan.source_running && plan.mode == Mode::Move {
+            "Исходный инстанс продолжит работать. Его остановку нужно подтвердить отдельно."
+        } else if plan.source_running {
+            "После запуска копии исходный инстанс продолжит работать."
+        } else if plan.source.is_some() {
+            "Инстанс запустится на серверах назначения. Исходный инстанс останется остановленным."
+        } else {
+            "Инстанс запустится на каждом из выбранных серверов."
+        });
+        if plan.parallel_required {
+            details["Параллельный запуск"] =
+                json!("Несколько фоновых процессов могут дважды обработать одну и ту же задачу.");
         }
         if !plan.revision.is_empty() {
             details["Коммит"] = json!(plan.revision);
@@ -682,14 +771,14 @@ impl Placements {
                     value.is_string() && name.len() <= 256,
                     "Уточните описание условий запуска"
                 );
-                details[format!("{} · {} · {name}", index + 1, target.name)] = value.clone();
+                details[format!("{} · {} · {name}", index + 1, targets[index])] = value.clone();
             }
         }
         ensure!(
             serde_json::to_vec(&details)?.len() <= 128 * 1024,
             "Разделите размещение для согласования"
         );
-        Ok((details, expires))
+        Ok((details, Some(expires)))
     }
 
     async fn start(
@@ -966,29 +1055,14 @@ impl Placements {
         if op == "migration-start" {
             return self.migration_start(node, fleet, plan, data).await;
         }
-        ensure!(
-            plan.migration.is_none(),
-            "Подтвердите перенос данных через его собственный план"
-        );
+        plan.confirm(op, &data)?;
         match op {
             "placement-start" => {
-                ensure!(
-                    plan.state != "review"
-                        || !plan.parallel_required
-                        || data["confirm_parallel"] == true,
-                    "Подтвердите второй запуск фонового процесса"
-                );
                 let draft = serde_json::from_value(data["config"].clone())
                     .context("Проверьте настройки проекта")?;
                 self.start(node, fleet, plan, draft).await
             }
-            "placement-stop" => {
-                ensure!(
-                    data["confirm_stop"] == true,
-                    "Подтвердите остановку исходного инстанса"
-                );
-                self.stop(node, fleet, plan, &data, false).await
-            }
+            "placement-stop" => self.stop(node, fleet, plan, &data, false).await,
             _ => bail!("Неизвестная операция"),
         }
     }

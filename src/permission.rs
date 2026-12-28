@@ -1764,6 +1764,58 @@ impl Policy {
             mode
         }
     }
+    // Only the member UI needs the local client switch. A project and its
+    // client list must both be readable for at least one common target.
+    // Keep each permission's own rules and targets when checking groups.
+    pub(crate) fn shows_clients(&self, node: &str, readers: &[&Policy]) -> bool {
+        let (Some(list), Some(projects)) =
+            (lookup("node", "client-list"), lookup("node", "projects"))
+        else {
+            return false;
+        };
+        if !self.operations.contains(&list.id())
+            || (!self.templates.is_empty()
+                && !self
+                    .templates
+                    .iter()
+                    .any(|id| matches!(id.as_str(), "outline" | "headscale")))
+        {
+            return false;
+        }
+        let broad = self.mode_for(list, node, "") == Mode::Allow;
+        readers.iter().any(|reader| {
+            if reader.mode_for(projects, node, "") != Mode::Allow {
+                return false;
+            }
+            let both = |id: &str| {
+                self.permits(node, id)
+                    && reader.permits(node, id)
+                    && self.mode_for(list, node, id) == Mode::Allow
+                    && reader.mode_for(projects, node, id) == Mode::Allow
+            };
+            if !broad {
+                return self.rules.iter().any(|rule| {
+                    rule.operation == "node.client-list"
+                        && rule.node == node
+                        && !rule.resource.is_empty()
+                        && both(&rule.resource)
+                });
+            }
+            self.targets.iter().filter(|t| t.node == node).any(|t| {
+                if !t.instance.is_empty() {
+                    return both(&format!("{}:{}", t.project, t.instance));
+                }
+                reader.targets.iter().filter(|r| r.node == node).any(|r| {
+                    if !r.instance.is_empty() {
+                        both(&format!("{}:{}", r.project, r.instance))
+                    } else {
+                        t.project.is_empty() || r.project.is_empty() || t.project == r.project
+                    }
+                })
+            })
+        })
+    }
+
     pub fn visible(&self, nodes: &Value) -> Value {
         Value::Array(nodes.as_array().into_iter().flatten().filter(|entry|self.includes(field(entry,"id"))).map(|entry|{
             let mut item=json!({"id":entry["id"],"name":entry["name"],"online":entry["online"],"local":entry["local"],"version":entry["version"],"control":entry["control"],"updates":entry["updates"]});
@@ -1882,6 +1934,51 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_hint_needs_overlapping_project_and_client_read_targets() -> Result<()> {
+        let nodes = json!([{"id":"local","snapshot":{"privileges":{"enabled":["clients"]}}}]);
+        let make = |name: &str, project: &str, instance: &str| -> Result<Policy> {
+            Ok(serde_json::from_value(json!({
+                "targets":[{"node":"local","project":project,"instance":instance}],
+                "operations":[name], "rights":["read"]
+            }))?)
+        };
+        let projects = make("node.projects", "office", "prod")?;
+        let mut clients = make("node.client-list", "office", "prod")?;
+        assert!(clients.shows_clients("local", &[&projects, &clients]));
+        assert!(clients.shows_clients("local", &[&clients, &projects]));
+        assert!(!clients.shows_clients("local", &[&clients]));
+        assert!(!clients.shows_clients("edge", &[&projects, &clients]));
+        assert!(!clients.shows_clients("local", &[&make("node.projects", "office", "dev")?]));
+        clients.templates.push("wg-easy".into());
+        assert!(!clients.shows_clients("local", &[&projects]));
+        clients.templates.push("outline".into());
+        assert!(clients.shows_clients("local", &[&projects]));
+        clients.targets[0].instance.clear();
+        let broad = make("node.projects", "office", "")?;
+        assert!(clients.shows_clients("local", &[&projects]));
+        assert!(clients.shows_clients("local", &[&broad]));
+        assert!(!clients.shows_clients("local", &[&make("node.projects", "other", "")?]));
+        clients.rules.push(Rule {
+            node: "local".into(),
+            operation: "node.client-list".into(),
+            mode: Mode::Deny,
+            ..Default::default()
+        });
+        assert!(!clients.shows_clients("local", &[&projects]));
+        clients.rules.push(Rule {
+            node: "local".into(),
+            operation: "node.client-list".into(),
+            mode: Mode::Allow,
+            resource: "office:prod".into(),
+        });
+        assert!(clients.shows_clients("local", &[&projects]));
+        assert!(!clients.shows_clients("local", &[&make("node.projects", "office", "dev")?]));
+        assert!(clients.visible(&nodes)[0].get("clients_enabled").is_none());
+        assert!(clients.visible(&nodes)[0].get("snapshot").is_none());
+        Ok(())
+    }
+
     #[test]
     fn docker_log_limits_are_not_granted_by_an_old_services_snapshot() -> Result<()> {
         let nodes = serde_json::json!([{"id":"local"}]);

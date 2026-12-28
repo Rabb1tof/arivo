@@ -289,6 +289,27 @@ async fn backups_are_serial_per_node_and_a_queued_timeout_never_reaches_the_exec
 }
 
 #[tokio::test]
+async fn backup_missing_reply_is_unknown_for_schedule_and_audit() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let job = queue(&s, "first", now(), 5).await?;
+    result(next(&socket, "first").await?, json!({})).await?;
+    let state = complete(&s, &job).await?;
+    assert_eq!(state.last["state"], "unknown");
+    assert!(field(&state.last["targets"][0], "message").contains("сверьте последний снимок"));
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    for kind in ["backup", "schedule"] {
+        let rows = s.node.db.events(Some(kind.into()), 10).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["outcome"], "unknown");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn audit_or_final_save_failure_cannot_repeat_a_backup_or_stick_running() -> Result<()> {
     let (_dir, s, socket) = fixture().await?;
     let job = queue(&s, "first", now(), 5).await?;

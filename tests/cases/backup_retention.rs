@@ -207,6 +207,109 @@ async fn read_marker(
 }
 
 #[tokio::test]
+async fn project_update_review_survives_its_own_verified_copy_after_an_address_swap() -> Result<()>
+{
+    if !restic().is_file() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut app = deployment()?;
+    let id = app.config.id();
+    app.config.compose_yaml="services: {web: {image: web:local, pull_policy: never, volumes: [data:/data]}, api: {image: api:local, pull_policy: never}}\nvolumes: {data: {}}".into();
+    app.runtime
+        .path_targets
+        .insert("/api".into(), "172.18.0.5:9000".into());
+    let control = runtime::control_dir(root, &app);
+    fs::create_dir_all(&control)?;
+    let source = app.config.compose_yaml.as_bytes();
+    let mut model = crate::compose::plan(source, &app.config, &app.runtime.release[..12])?.model;
+    model["services"]["web"]["image"] = json!("installed-web");
+    model["services"]["api"]["image"] = json!("installed-api");
+    let image = |c: &str| format!("sha256:{}", c.repeat(64));
+    let images = json!({"web":image("1"),"api":image("2")});
+    write_atomic(
+        &control.join("compose.json"),
+        serde_json::to_vec(&model)?,
+        0o600,
+    )?;
+    write_atomic(
+        &control.join("compose-images.json"),
+        serde_json::to_vec(&images)?,
+        0o600,
+    )?;
+    runtime::save(root, &app)?;
+    // Docker inspection is scoped to the task. The two preview calls, local
+    // encrypted archive, marker read, verification receipt and update gate
+    // are real. No system daemon or public registry is contacted.
+    fs::write(
+        root.join("docker.sh"),
+        format!(
+            r#"set -eu
+case "$*" in
+    "image inspect -- installed-web") echo '[{{"Id":"{}"}}]' ;;
+    "image inspect -- web:local") echo '[{{"Id":"{}"}}]' ;;
+    "image inspect -- installed-api"|"image inspect -- api:local"|"image inspect -- sha256:"*) echo '[{{"Id":"{}"}}]' ;;
+    *) exit 2 ;;
+esac
+"#,
+            image("1"),
+            image("3"),
+            image("2")
+        ),
+    )?;
+    runtime::lifecycle_tests::SANDBOX
+        .scope(root.into(), async {
+            let draft = crate::versions::batch(root, &id, false, true).await?;
+            assert!(draft["care_basis"].is_string() && draft["changed"] == true);
+            assert_eq!(draft["backup"], "");
+            assert!(!root.join("recovery").exists());
+            let repo = local_repo(root, 2)?;
+            output(
+                repo.command().args(["init", "--repository-version", "2"]),
+                180,
+                16384,
+            )
+            .await?;
+            let basis = recovery_basis(root, &app)?;
+            let mut saved = put_marker(root, &repo, &app, 42).await?;
+            app.runtime.endpoint = Some("172.18.0.5:8080".into());
+            app.runtime
+                .path_targets
+                .insert("/api".into(), "172.18.0.4:9000".into());
+            app.runtime.changed += 1;
+            runtime::save(root, &app)?;
+            assert!(
+                crate::versions::batch(root, &id, false, false)
+                    .await
+                    .is_err()
+            );
+            read_marker(root, &repo, &saved, 42).await?;
+            saved.verification = Some(Verification {
+                archive: now(),
+                services: now(),
+                basis,
+                ..Default::default()
+            });
+            repo.verified(&mut saved, true).await?;
+            let apply = crate::versions::batch(root, &id, true, false).await?;
+            assert_eq!(apply["backup"], saved.snapshot);
+            assert_eq!(apply["check"], draft["check"]);
+            assert_eq!(apply["care_basis"], draft["care_basis"]);
+            assert_ne!(apply["basis"], draft["basis"]);
+            app.runtime.endpoint = Some("172.18.0.5:8081".into());
+            runtime::save(root, &app)?;
+            assert!(
+                crate::versions::batch(root, &id, false, false)
+                    .await
+                    .is_err()
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn retry_after_forget_and_refresh_prunes_unreferenced_data() -> Result<()> {
     if !restic().is_file() {
         return Ok(());

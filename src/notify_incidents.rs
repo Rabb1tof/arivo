@@ -103,19 +103,22 @@ pub(super) fn defer_once(db: &Connection, channel: &str, node: &str, message: &s
     Ok(())
 }
 
-pub(super) async fn load_state(db: &Store, node: &str, routes: &[String]) -> Result<[bool; 3]> {
+// A recipient added during a sustained alert starts without a cursor.
+// Preserve recovery for previous recipients while detecting that gap.
+pub(super) async fn load_state(db: &Store, node: &str, routes: &[String]) -> Result<[usize; 3]> {
     let node = node.to_owned();
     let routes = routes.to_vec();
     db.run(move |c| {
-        let mut alarms = [false; 3];
+        let mut counts = [0; 3];
         for ch in routes {
-            for (i, alarm) in alarms.iter_mut().enumerate() {
-                *alarm |=
+            for (i, count) in counts.iter_mut().enumerate() {
+                let down =
                     crate::store::get::<Cursor>(c, &format!("incident:{ch}:{node}:load-{i}"))?
                         .is_some_and(|s| s.down);
+                *count += usize::from(down);
             }
         }
-        Ok(alarms)
+        Ok(counts)
     })
     .await
 }

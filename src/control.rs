@@ -1171,7 +1171,7 @@ pub(super) async fn manage(s: &Web, g: &Grant, action: &str, data: Value) -> Res
                             json!({"source":source,"all":all})
                         })
                         .collect::<Vec<_>>();
-                    json!({"role":m.role,"nodes":Member::visible(&nodes,m.assignments().map(|(_,p)|p)),"policy":m.policy,"groups":m.inherited,"workflows":workflows})
+                    json!({"role":m.role,"nodes":m.visible_for_ui(&nodes),"policy":m.policy,"groups":m.inherited,"workflows":workflows})
                 }
                 _ => json!({"role":"owner","primary":primary,"nodes":nodes}),
             });

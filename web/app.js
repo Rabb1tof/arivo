@@ -630,7 +630,9 @@ window.addEventListener('task-open', ({ detail }) =>
 window.addEventListener('server-list-changed', () => {
   if (signedIn() && state.route === 'nodes') navigation();
 });
-on('retry', () => render({ refreshAccess: true }));
+const reloadAccess = () => render({ refreshAccess: true });
+on('retry', reloadAccess);
+on('ssh-reload', reloadAccess);
 on('retry-start', start);
 on('go', (page) => go(page));
 on('menu', () => document.body.classList.toggle('open'));

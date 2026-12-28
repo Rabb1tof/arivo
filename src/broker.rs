@@ -333,8 +333,9 @@ impl Task {
             Task::Update { action, .. } => {
                 !matches!(action, crate::update::Op::Status | crate::update::Op::Check)
             }
+            // Owner-only backup-trim is intentionally absent from the API registry.
+            Task::Backup { action, .. } => action != "backup-status",
             Task::Packages { action, .. }
-            | Task::Backup { action, .. }
             | Task::Network { action, .. }
             | Task::Disks { action, .. }
             | Task::Systemd { action, .. }

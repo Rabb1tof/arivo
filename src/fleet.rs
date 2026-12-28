@@ -203,9 +203,10 @@ impl Link {
             .and_then(|result| result.context("Связь с агентом потеряна"));
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
-        let mutation = !matches!(op, "preview" | "detect" | "source-files")
-            && !(op == "service-control" && data["action"] == "check")
-            && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
+        let mutation = op == "backup-trim"
+            || !matches!(op, "preview" | "detect" | "source-files")
+                && !(op == "service-control" && data["action"] == "check")
+                && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
         if mutation {
             received.context(MissingMutationReply)?;
         } else {
@@ -1608,6 +1609,10 @@ mod tests {
             ("deploy", "drop", true),
             ("lifecycle", "drop", true),
             ("service-restart", "unknown", true),
+            ("backup-create", "unknown", true),
+            ("backup-verify", "drop", true),
+            ("backup-trim", "drop", true),
+            ("backup-status", "drop", false),
             ("bind-domains", "result", true),
             ("preview", "drop", false),
             ("projects", "drop", false),

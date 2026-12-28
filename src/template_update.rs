@@ -563,7 +563,11 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         .unwrap_or_else(|| crate::now() + 900);
     changes.report["plan"] = json!(stamp(&item, &req, &pins, &backup, expires)?);
     changes.report["basis"] = json!(stamp(&item, &req, &pins, &backup, 0)?);
-    changes.report["care_basis"] = json!(stamp(&item, &req, &pins, "", 0)?);
+    changes.report["care_basis"] = json!(crate::backups::care_update_basis(
+        root,
+        &item,
+        ("template", &req.revision, &req.values, &pins),
+    )?);
     changes.report["release"] = json!(item.runtime.release);
     changes.report["expires"] = json!(expires);
     let Some(approval) = req.approval else {
@@ -708,6 +712,53 @@ mod review_tests {
         };
         Ok((item, req, source))
     }
+    #[tokio::test]
+    async fn joint_template_review_tolerates_only_renewed_compose_addresses() -> Result<()> {
+        // The pinned built-in image needs neither Docker nor a registry.
+        let (mut item, req, source) = example("headscale")?;
+        item.runtime.endpoint = Some("172.18.0.2:8080".into());
+        let root = tempfile::tempdir()?;
+        let dir = runtime::control_dir(root.path(), &item);
+        std::fs::create_dir_all(&dir)?;
+        let mut installed = BTreeMap::from([("app", format!("sha256:{}", "1".repeat(64)))]);
+        let plan = crate::compose::plan(&source, &item.config, &item.runtime.release[..12])?;
+        std::fs::write(dir.join("compose.json"), serde_json::to_vec(&plan.model)?)?;
+        std::fs::write(dir.join("template.yaml"), &source)?;
+        std::fs::write(
+            dir.join("compose-images.json"),
+            serde_json::to_vec(&installed)?,
+        )?;
+        runtime::save(root.path(), &item)?;
+        let before = execute(root.path(), req.clone()).await?;
+        assert!(before["care_basis"].is_string() && before["needs_backup"] != true);
+        assert!(!root.path().join("recovery").exists());
+        item.runtime.endpoint = Some("172.18.0.3:8080".into());
+        item.runtime.changed += 1;
+        runtime::save(root.path(), &item)?;
+        let after = execute(root.path(), req.clone()).await?;
+        assert_eq!(before["care_basis"], after["care_basis"]);
+        assert_ne!(before["basis"], after["basis"]);
+        assert_ne!(before["plan"], after["plan"]);
+        let mut changed = item.clone();
+        changed.runtime.endpoint = Some("172.18.0.3:8081".into());
+        runtime::save(root.path(), &changed)?;
+        assert_ne!(
+            execute(root.path(), req.clone()).await?["care_basis"],
+            before["care_basis"]
+        );
+        runtime::save(root.path(), &item)?;
+        installed.insert("app", format!("sha256:{}", "4".repeat(64)));
+        std::fs::write(
+            dir.join("compose-images.json"),
+            serde_json::to_vec(&installed)?,
+        )?;
+        assert_ne!(
+            execute(root.path(), req).await?["care_basis"],
+            before["care_basis"]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn n8n_together_stale_inputs_and_backup_gate() -> Result<()> {
         let (mut item, mut req, src) = example("n8n")?;

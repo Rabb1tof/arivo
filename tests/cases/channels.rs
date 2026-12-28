@@ -41,6 +41,72 @@ fn enabling_load_notifications_rearms_only_the_relevant_fleet_alarms() {
     assert!(!active.same_route(&later, "edge", "load"));
 }
 
+#[tokio::test]
+async fn active_alarm_reaches_new_destination_once_without_replaying_to_existing_recipient()
+-> Result<()> {
+    for still_high in [false, true] {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let mut rule = Rules {
+            thresholds: [80, 0, 0],
+            minutes: 1,
+            routes: [("load".to_owned(), vec!["mail".to_owned()])].into(),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        for ch in ["mail", "webhook"] {
+            config.channels.insert(
+                ch.into(),
+                Channel {
+                    enabled: true,
+                    ..Default::default()
+                },
+            );
+        }
+        config.rules.insert("edge".into(), rule.clone());
+        db.save("channels", &config).await?;
+        let mut limits = Default::default();
+        for ts in [1000, 1030, 1060] {
+            let mut s = sample(ts);
+            s.usage.cpu = Some(90.);
+            evaluate_node(&db, &rule, &mut limits, "edge", "lab", &s, ts).await?;
+        }
+        rule.routes.get_mut("load").unwrap().push("webhook".into());
+        config.rules.insert("edge".into(), rule.clone());
+        db.save("channels", &config).await?;
+        // A route change clears in-memory limits, not the original cursor.
+        limits = Default::default();
+        for ts in [1070, 1080, 1110, 1140, 1150, 1160] {
+            let mut s = sample(ts);
+            s.usage.cpu = match ts {
+                1070 => None,
+                1080..=1140 if still_high => Some(95.),
+                _ => Some(40.),
+            };
+            evaluate_node(&db, &rule, &mut limits, "edge", "lab", &s, ts).await?;
+        }
+        db.run(move |c| {
+            for ch in ["mail", "webhook"] {
+                let mut stmt =
+                    c.prepare("SELECT message FROM deliveries WHERE channel=?1 ORDER BY id")?;
+                let rows = stmt
+                    .query_map([ch], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if ch == "mail" || still_high {
+                    assert_eq!(rows.len(), 2, "{ch}: {rows:?}");
+                    assert!(rows[0].contains("Порог превышен"));
+                    assert!(rows[1].contains("Нагрузка в норме"));
+                } else {
+                    assert!(rows.is_empty(), "{rows:?}");
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.events(Some("alert".into()), 20).await?.len(), 2);
+    }
+    Ok(())
+}
+
 #[test]
 fn chart_range_defaults_to_six_hours_and_rejects_unknown_periods() -> Result<()> {
     let legacy: Channel = serde_json::from_value(json!({"charts":true}))?;

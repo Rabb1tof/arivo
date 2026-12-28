@@ -87,6 +87,22 @@ export function automationEntry() {
 
 const contexts = new WeakMap();
 const context = () => contexts.get($('#delegation'));
+// A later login can have the same account name and server. Invalidate
+// pending grants synchronously with the session, before any status fetch.
+let grantSession = 0;
+window.addEventListener('session-ended', () => grantSession++);
+function grantWindow(source) {
+  const session = grantSession,
+    owner = state.owner,
+    member = state.member;
+  return () =>
+    signedIn() &&
+    grantSession === session &&
+    owner === state.owner &&
+    member === state.member &&
+    source?.isConnected &&
+    !!source.closest('#modal[open]');
+}
 const labelFor = (row) =>
   row.role
     ? (row.pending
@@ -102,13 +118,15 @@ const labelFor = (row) =>
 
 async function directory(type) {
   const api = type === 'api-keys';
-  const identity = state.owner,
+  const session = grantSession,
+    identity = state.owner,
     current = state.node;
   const [result, definitions] = await Promise.all([
     panel(type, { action: 'list' }),
     api ? null : panel('operations'),
   ]);
-  if (state.owner !== identity || current !== state.node) return;
+  if (!signedIn() || session !== grantSession || state.owner !== identity || current !== state.node)
+    return;
   const list = api ? result.keys : result.members;
   const groups = result.groups || [];
   const rows = list.map(
@@ -556,7 +574,8 @@ on('add-rule', (_, b) => {
 });
 on('drop-rule', (_, b) => b.closest('[data-rule]').remove());
 
-function secretResult(type, result) {
+function secretResult(type, result, visible) {
+  if (!visible()) return;
   const api = type === 'api-keys';
   dialog(
     api ? 'Ключ создан' : 'Приглашение готово',
@@ -679,8 +698,10 @@ onForm('access-policy', async (d, f) => {
     if (ctx.initial === policyFields(f)) delete body.policy;
     return reviewTeam(ctx, body, f, directory);
   }
+  const visible = grantWindow(f);
+  if (!visible()) return;
   const result = await panel(type, body);
-  if (!f.isConnected) return;
+  if (!visible()) return;
   if (row || group || draft) {
     toast(
       group
@@ -690,7 +711,7 @@ onForm('access-policy', async (d, f) => {
           : 'Права сохранены',
     );
     await directory(type);
-  } else secretResult(type, result);
+  } else secretResult(type, result, visible);
 });
 on('grant-rotate', (id) => {
   const { type, list, api, unlimitedWrites } = context(),
@@ -701,6 +722,8 @@ on('grant-rotate', (id) => {
       ${api && row.writes && !row.expires && !unlimitedWrites ? html`<p>Новый ключ с записью будет действовать 90 дней.</p>` : ''}`,
     'Заменить',
     async () => {
+      const visible = grantWindow($('#modal[open] [data-action=confirm]'));
+      if (!visible()) return;
       secretResult(
         type,
         await panel(type, {
@@ -708,6 +731,7 @@ on('grant-rotate', (id) => {
           version: row.version,
           action: api ? 'rotate' : 'reinvite',
         }),
+        visible,
       );
     },
   );
@@ -1089,6 +1113,11 @@ function noticeContent(row) {
   });
   return { messages: lines, happened };
 }
+function placementReview(row) {
+  return row.operation === 'panel.placement-start' || row.operation === 'panel.placement-stop'
+    ? row.summary
+    : null;
+}
 function notice(row) {
   const { messages, happened } = noticeContent(row);
   const [main, ...lines] = messages;
@@ -1109,7 +1138,8 @@ function notice(row) {
       : category[row.kind] || messageState[row.state] || 'Операция';
   const meta = [
     row.actor,
-    missing ? 'Сервер недоступен · ' + row.node : server && title(row.node),
+    placementReview(row)?.['Инстанс'] ||
+      (missing ? 'Сервер недоступен · ' + row.node : server && title(row.node)),
     row.resolved_by && 'Решение · ' + row.resolved_by,
   ]
     .filter(Boolean)
@@ -1265,7 +1295,40 @@ on('review-op', (id) => {
   if (row.operation === 'node.dependency-branch') {
     return reviewDependencyBranch(row, title(row.node), refreshBell);
   }
-  const values = Object.entries(row.summary || {}).map(([k, v]) => {
+  const placement = placementReview(row);
+  const parallel = placement?.['Параллельный запуск'];
+  const summary = { ...row.summary };
+  const main = [['Запросил', row.actor]];
+  if (!placement) {
+    main.push(['Сервер', title(row.node)]);
+    if (row.resource && !summary['Инстанс']) main.push(['Объект', row.resource]);
+  }
+  main.push(['Подтвердить до', stamp(row.expires)]);
+  let approve =
+    row.operation === 'node.save-cleanup' ? 'Сохранить правила' : 'Подтвердить один раз';
+  if (placement) {
+    // The hub receives the request. The source and destinations belong to the plan.
+    for (const key of [
+      'Инстанс',
+      'Сценарий',
+      'Исходный сервер',
+      'Источник при проверке',
+      'Серверы назначения',
+      'Последствия',
+    ]) {
+      if (summary[key]) main.push([key, summary[key]]);
+      delete summary[key];
+    }
+    delete summary['Параллельный запуск'];
+    approve =
+      row.operation === 'panel.placement-stop'
+        ? 'Остановить источник'
+        : parallel
+          ? 'Разрешить параллельный запуск'
+          : 'Разрешить запуск';
+  }
+  const values = Object.entries(summary).map(([k, v]) => {
+    if (placement) return [html`<span class="break">${k}</span>`, v];
     if (row.operation === 'node.access-log-save' && Array.isArray(v)) {
       const list = v.join(', ');
       return [
@@ -1287,10 +1350,11 @@ on('review-op', (id) => {
     'Проверить план',
     html`<div class="col">
       <b>${row.title}</b>
-      ${facts([['Запросил', row.actor], ['Сервер', title(row.node)], ...(row.resource && !row.summary?.['Инстанс'] ? [['Объект', row.resource]] : []), ['Подтвердить до', stamp(row.expires)], ...values])}
+      ${parallel ? html`<strong class="warn">${parallel}</strong>` : ''}
+      ${facts([...main, ...values])}
       <small>${impact(row)}</small>
       <div class="actions">
-        ${button('decide-no', 'Отклонить', { id })}${primary('decide-yes', row.operation === 'node.save-cleanup' ? 'Сохранить правила' : 'Подтвердить один раз', 'check', id)}
+        ${button('decide-no', 'Отклонить', { id })}${primary('decide-yes', approve, 'check', id)}
       </div>
     </div>`,
   );
@@ -1310,6 +1374,12 @@ function impact(row) {
     return 'Ключ увидите только вы, один раз. В запросивший клиент вернётся только статус.';
   if (row.operation === 'node.client-revoke')
     return 'Проверьте получателя. Изменение может прервать доступ к серверу.';
+  if (row.operation === 'panel.placement-start')
+    return row.summary?.['Параллельный запуск']
+      ? 'Сначала убедитесь, что повторная обработка задач безопасна.'
+      : 'Проверьте параметры на каждом сервере назначения. Запуск не переносит данные томов и баз данных.';
+  if (row.operation === 'panel.placement-stop')
+    return 'Проверьте, что трафик и задачи уже направлены на новый сервер. Обращения к прежнему адресу могут прерваться.';
   if (row.operation === 'panel.migration-start')
     return 'Приложение может быть временно недоступно. Проверьте серверы, режим переноса и необходимость второго запуска.';
   if (row.operation === 'panel.care-start' || row.operation === 'panel.care-resume')

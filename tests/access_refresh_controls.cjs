@@ -126,6 +126,8 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     await page.locator('#delegation').waitFor();
     assert.equal(calls[5].version, 7);
     await page.keyboard.press('Escape');
+    await tab.keyboard.press('Escape');
+    await require('./late_grant_controls.cjs')(tab, key, ops);
     api.check();
   } finally {
     await page.unroute(root + 'panel/api-keys', handle);
@@ -192,6 +194,11 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
 
   const original = node.snapshot.privileges.enabled;
   const active = () => page.locator('#view [data-action=retry]').first();
+  await page.route(root + 'nodes/local/ssh-config', (r) =>
+    r.fulfill({
+      json: { users: [], editable: false, settings: { port: 22, root: 'no', managed_keys: true } },
+    }),
+  );
   await page.route(root + 'nodes/local/disk-overview', (r) =>
     r.fulfill({ json: { checked: 0, items: [], warnings: [] } }),
   );
@@ -218,7 +225,12 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
   ]) {
     if (role === 'ssh-protection')
       await page.route(root + 'nodes/local/ssh-users', (r) =>
-        r.fulfill({ json: { users: [], sessions: [] } }),
+        r.fulfill({
+          json: {
+            users: [{ user: 'fixture', login: true, uid: 20001, shell: '/bin/bash' }],
+            sessions: [],
+          },
+        }),
       );
     if (role === 'linux-users')
       await page.route(root + 'nodes/local/linux-accounts', (r) =>
@@ -226,6 +238,28 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
       );
     await page.goto(origin + '/#' + route);
     await active().waitFor();
+    if (role === 'ssh-protection') {
+      node.snapshot.privileges.enabled = [...original, 'ssh-admin'];
+      await Promise.all([page.waitForResponse(root + 'panel/nodes'), active().click()]);
+      await act(page, 'ssh-reload').waitFor();
+      assert.equal(await page.locator('#view ' + selector).count(), 0);
+      await act(page, 'ssh-terminal-picker').click();
+      await page.locator('dialog').filter({ hasText: '--enable ssh-terminal' }).waitFor();
+      await page.keyboard.press('Escape');
+      node.snapshot.privileges.enabled.push('ssh-protection', 'ssh-terminal');
+      await act(page, 'ssh-reload').click();
+      await page.locator('#view:not([aria-busy]) ' + selector).waitFor();
+      assert.equal(new URL(page.url()).hash, '#ssh-users');
+      await act(page, 'ssh-terminal-picker').click();
+      await page.locator('dialog select[name=user]').waitFor();
+      await page.keyboard.press('Escape');
+      node.snapshot.privileges.enabled = original;
+      await Promise.all([
+        page.waitForResponse(root + 'panel/nodes'),
+        act(page, 'ssh-reload').click(),
+      ]);
+      await active().waitFor();
+    }
     node.snapshot.privileges.enabled = [...original, role];
     await Promise.all([page.waitForResponse(root + 'panel/nodes'), active().click()]);
     await page

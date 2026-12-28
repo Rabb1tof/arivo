@@ -294,6 +294,7 @@ struct Checked {
     stamp: String,
     revision: String,
     cleanup_revision: Option<String>,
+    deadline: Option<i64>,
     review: Value,
     builds: Option<String>,
 }
@@ -532,6 +533,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         state["launch"] =
             json!({"Обновление":"Только проверенная версия с прежними условиями запуска"});
     }
+    let mut deadline = None;
     if op.scope == "panel" {
         if matches!(op.name, "invite" | "disable-fleet") {
             let current = s.fleet.status().await?;
@@ -580,6 +582,9 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             }
         }
         let nodes = s.fleet.nodes(&s.node).await?;
+        if matches!(op.name, "placement-start" | "placement-stop") {
+            (state["launch"], deadline) = s.placements.approval_summary(&nodes, op.name, data)?;
+        }
         state["servers"] = Value::Array(
             nodes
                 .as_array()
@@ -593,6 +598,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         stamp: digest(state.to_string()),
         revision: state["review"][1].as_str().unwrap_or_default().into(),
         cleanup_revision: state["cleanup_revision"].as_str().map(str::to_owned),
+        deadline,
         review: state["launch"].take(),
         builds: state["builds"].as_str().map(str::to_owned),
     })
@@ -764,6 +770,7 @@ async fn prepare(
         stamp,
         revision,
         cleanup_revision,
+        mut deadline,
         review,
         builds,
     } = if mode == Mode::Ask {
@@ -771,12 +778,7 @@ async fn prepare(
     } else {
         Checked::default()
     };
-    let mut client_deadline = None;
-    let mut details = if op.name == "placement-start" {
-        let (fields, deadline) = s.placements.launch_summary(text(&data, "id")?)?;
-        client_deadline = Some(deadline);
-        fields
-    } else if op.name == "migration-start" {
+    let mut details = if op.name == "migration-start" {
         s.placements.migration_summary(&data)?
     } else {
         summary(&data)
@@ -823,7 +825,7 @@ async fn prepare(
             (1..=900).contains(&ttl) && asked + ttl > now(),
             "План истёк. Проверьте действие заново"
         );
-        client_deadline = Some(asked + ttl);
+        deadline = Some(asked + ttl);
         details = json!({"Сервис":checked["provider"],"Инстанс":text(&checked,"id")?,
             "Адрес":text(&checked,"endpoint")?,
             "Подключение":if checked["local"].as_bool().context("Уточните режим публикации")?{"Только на сервере"}else{"Внешний адрес"},
@@ -1103,6 +1105,9 @@ async fn prepare(
         // change the policy after the approval snapshot was read.
         data["expected_revision"] = json!(revision);
         details = review;
+    } else if matches!(op.name, "placement-start" | "placement-stop") {
+        ensure!(review.is_object(), "Проверьте план размещения заново");
+        details = review;
     } else if op.name == "access-log-save" {
         // Only the validated, complete policy describes the requested scope.
         // Generic summaries cap arrays at 32 items and call revision a commit.
@@ -1140,7 +1145,7 @@ async fn prepare(
         title: op.title.into(),
         resource,
         created: now(),
-        expires: client_deadline.unwrap_or_else(|| now() + 900),
+        expires: deadline.unwrap_or_else(|| now() + 900),
         boot: s.control.boot.0,
         fingerprint: hash.clone(),
         summary: details,

@@ -175,7 +175,7 @@ export function policyCard(ctx) {
     <div class="actions">
       ${!s.managed_keys && (canWrite || (c.prepare_root && secure())) ? primary('ssh-policy', 'Подготовить SSH', 'terminal', 'prepare') : ''}
       ${canWrite ? button('ssh-policy', 'Настроить SSH') : ''}
-      ${button('ssh-reload', 'Проверить конфигурацию', { symbol: 'rotate' })}
+      ${button('ssh-reload', 'Проверить конфигурацию', { symbol: 'rotate', title: 'Проверить конфигурацию и разрешения SSH' })}
     </div>
     <details>
       <summary>Как проверены настройки</summary>

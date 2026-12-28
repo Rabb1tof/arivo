@@ -659,7 +659,10 @@ async fn finish(s: &Web, j: &Job, run: Uuid, at: i64, actor: &str, deadline: Opt
         let result = one(s, j, id, at / 60, deadline).await;
         let ok = result.is_ok();
         let uncertain = result.as_ref().is_err_and(|e| {
-            e.is::<std::io::Error>() || e.is::<rusqlite::Error>() || e.is::<serde_json::Error>()
+            e.is::<crate::broker::MissingMutationReply>()
+                || e.is::<std::io::Error>()
+                || e.is::<rusqlite::Error>()
+                || e.is::<serde_json::Error>()
         });
         let mut message = result.unwrap_or_else(|e| e.to_string().chars().take(240).collect());
         if !ok {

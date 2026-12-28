@@ -167,7 +167,7 @@ function localBlock(node) {
   if (node?.control === false)
     return 'Доступ к клиентам требует управления сервером. Узел подключён только для наблюдения.';
   const features = node?.snapshot?.privileges?.enabled;
-  if (Array.isArray(features) && !features.includes('clients'))
+  if (node?.clients_enabled === false || (Array.isArray(features) && !features.includes('clients')))
     return restricted()
       ? 'Управление клиентами отключено на сервере. Обратитесь к администратору сервера.'
       : 'Управление клиентами отключено. Администратор сервера может выполнить sudo arivo settings --enable clients и обновить состояние.';

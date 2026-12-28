@@ -1,5 +1,5 @@
 import { $, button, field, dialog, form, html, on, onForm, toast } from './components.js';
-import { state, signedIn, go, refresh, call } from './client.js';
+import { state, signedIn, go, call } from './client.js';
 import { nodeName } from './targets.js';
 
 export const secure = () => location.protocol === 'https:' && globalThis.isSecureContext;
@@ -255,8 +255,4 @@ on('ssh-install-component', async (component) => {
     throw Error('Для установки нужно разрешение «Пакеты ОС» на выбранном сервере.');
   const { review } = await import('./packages.js');
   if (active(ctx)) await review('install', { component });
-});
-on('ssh-reload', () => {
-  if ($('#modal').open) $('#modal').close();
-  refresh();
 });

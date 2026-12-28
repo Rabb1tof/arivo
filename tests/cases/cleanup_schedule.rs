@@ -339,6 +339,10 @@ async fn failure_interruption_and_missing_ack_are_visible_after_a_restart() -> R
     };
     assert_eq!(last["state"], "unknown");
     assert_eq!(last["slot"], crash);
+    assert_eq!(
+        node.db.events(Some("cleanup".into()), 1).await?[0]["outcome"],
+        "unknown"
+    );
     assert_eq!(node.db.load::<i64>("last_cleanup").await?, Some(crash / 60));
     assert!(
         tokio::time::timeout(Duration::from_millis(30), server.accept())

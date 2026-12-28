@@ -11,6 +11,7 @@ module.exports = async function backupAndPlacement(browser) {
   const act = (name) => by('[data-action="' + name + '"]:visible').first();
   const go = (route) => page.goto(origin + '/#' + route);
   const writes = [];
+  let unknown, acknowledge;
   const id = 'site:prod';
   const runtime = { running: false, release: 'a'.repeat(32), lineage: '8'.repeat(32) };
   let protocol = 2;
@@ -96,6 +97,19 @@ module.exports = async function backupAndPlacement(browser) {
         },
       });
     }
+    if (op === unknown) {
+      const body = route.request().postDataJSON();
+      assert.equal(body.id, id);
+      assert.equal(body.destination, destination);
+      assert(body.confirm && body.request_id);
+      if (op === 'backup-verify') assert.equal(body.snapshot, snapshot.snapshot);
+      writes.push({ node, op });
+      await acknowledge;
+      return route.fulfill({
+        status: 400,
+        json: { state: 'unknown', error: 'Нет ответа исполнителя' },
+      });
+    }
     if (op === 'backup-create') {
       const body = route.request().postDataJSON();
       assert.equal(body.release, runtime.release);
@@ -103,10 +117,10 @@ module.exports = async function backupAndPlacement(browser) {
       assert.equal(body.destination, destination);
       assert.equal(body.running, runtime.running);
       assert(body.confirm);
-      snapshot.retention_pending = !creating;
+      snapshot.retention_pending = !creating && !unknown;
       snapshot.checked = 0;
       if (creating) await creating;
-      else if (!failCheck) snapshot.checked = 1770000030;
+      else if (!failCheck && !unknown) snapshot.checked = 1770000030;
     }
     if (op === 'backup-verify') {
       const body = route.request().postDataJSON();
@@ -134,6 +148,7 @@ module.exports = async function backupAndPlacement(browser) {
       snapshot.retention_pending = false;
     }
     writes.push({ node, op });
+    if (op === 'backup-refresh') return route.fulfill({ json: { destination, items: [snapshot] } });
     return route.fulfill({
       json: op === 'backup-trim' ? { trimmed: true, item: snapshot } : snapshot,
     });
@@ -260,6 +275,76 @@ module.exports = async function backupAndPlacement(browser) {
     assert.deepEqual(
       writes.map((r) => r.op),
       ['backup-create', 'backup-verify', 'backup-verify'],
+    );
+    for (const [action, operation] of [
+      ['backup-start', 'backup-create'],
+      ['backup-start', 'backup-verify'],
+      ['backup-restore', 'backup-verify'],
+    ]) {
+      for (const closed of [false, true]) {
+        await by('#view[aria-busy]').waitFor({ state: 'detached' });
+        writes.length = 0;
+        // A previous successful verification isn't the missing receipt for this attempt.
+        if (action === 'backup-restore') snapshot.checked = 1770000040;
+        unknown = operation;
+        let release;
+        acknowledge = new Promise((resolve) => {
+          release = resolve;
+        });
+        await act(action).click();
+        const form = await by('dialog[open] form').elementHandle();
+        if (action === 'backup-restore') await by('dialog [name=keep]').check();
+        const sent = page.waitForRequest(origin + '/api/v1/nodes/local/' + operation);
+        await by('dialog [type=submit]').click();
+        await sent;
+        if (closed) {
+          await page.keyboard.press('Escape');
+          await by('dialog[open]').waitFor({ state: 'hidden' });
+        }
+        release();
+        await page.waitForFunction((f) => !f.dataset.pending, form);
+        const note =
+          operation === 'backup-create'
+            ? /Результат создания неизвестен/
+            : /Результат проверки неизвестен/;
+        if (closed) {
+          assert.equal(await by('dialog[open]').count(), 0);
+          assert.doesNotMatch(
+            await by('#toast').innerText(),
+            /Не удалось создать|Повторите проверку/,
+          );
+        } else {
+          assert.match(await by('dialog').innerText(), note);
+          assert.equal(await by('dialog [type=submit],dialog form').count(), 0);
+          assert.doesNotMatch(
+            await by('dialog').innerText(),
+            /Повторить проверку|Повторите проверку/,
+          );
+          assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+          await act('backup-finish').click();
+        }
+        await by('#backup-progress').filter({ hasText: note }).waitFor();
+        assert(await act('backup-start').isDisabled());
+        const expected =
+          action === 'backup-start' && operation === 'backup-verify'
+            ? ['backup-create', 'backup-verify']
+            : [operation];
+        assert.deepEqual(
+          writes.map((r) => r.op),
+          expected,
+        );
+        unknown = null;
+        await act('backup-read').click();
+        await by('#backup-progress').waitFor({ state: 'hidden' });
+        assert.deepEqual(
+          writes.map((r) => r.op),
+          [...expected, 'backup-refresh'],
+        );
+        assert(!(await act('backup-start').isDisabled()));
+      }
+    }
+    console.log(
+      'ok  HTTP 400 unknown backup, verification and retained trial require review without resubmission',
     );
     const closedCreation = async (afterClose) => {
       writes.length = 0;
