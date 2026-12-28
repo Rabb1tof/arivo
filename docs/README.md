@@ -43,4 +43,4 @@
 
 ## Для разработчиков
 
-[Сборка](development.md) · [Карта тестов](../tests/README.md) · [Стенд прокси](proxy-testing.md) · [Тестовые сертификаты ACME](proxy-acme.md) · [Ревью 0.17](review-0.17.md) · [Задачи 0.18](roadmap.md)
+[Сборка](development.md) · [Карта тестов](../tests/README.md) · [Стенд прокси](proxy-testing.md) · [Тестовые сертификаты ACME](proxy-acme.md) · [Проверки 0.18](review-0.18.md) · [Ревью 0.17](review-0.17.md) · [Задачи 0.18](roadmap.md)

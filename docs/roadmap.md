@@ -24,6 +24,8 @@
 
 ### Что проверяем после 0.17.0-rc.1
 
+[Подготовка к обновлению и сценарии проверки 0.18.0](review-0.18.md)
+
 | Область | Сценарии | Задачи |
 | --- | --- | --- |
 | Проекты и публикация | Старая вкладка, первый запуск, образ Git Compose, восстановление маршрута | [#98](https://github.com/Rabb1tof/arivo/issues/98) · [#101](https://github.com/Rabb1tof/arivo/issues/101) · [#102](https://github.com/Rabb1tof/arivo/issues/102) · [#105](https://github.com/Rabb1tof/arivo/issues/105) |

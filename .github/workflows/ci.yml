@@ -692,7 +692,7 @@ jobs:
             echo '### Что нового'
             grep -Fxq "## $GITHUB_REF_NAME" CHANGELOG.md
             awk -v heading="## $GITHUB_REF_NAME" '$0 == heading {show=1; next} /^## / && show {exit} show {print}' CHANGELOG.md
-            echo "[История версий](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md)"
+            echo "[История версий](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md) · [Руководства](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/README.md) · [Управление серверами](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/servers.md) · [Доступ SSH](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/ssh.md)"
             echo
             echo '### Установка панели'
             echo '```sh'

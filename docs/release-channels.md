@@ -26,14 +26,16 @@
 | `release` | `{}` | Текущая версия, канал, узлы и очередь |
 | `release-track` | `{"track":"prerelease"}` | Сохранение канала без установки |
 | `check-release` | `{}` | Проверка выбранного канала |
-| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.11.1-rc.1","accept_prerelease":true}` | Запуск только для выбранного узла и проверенной версии |
-| `retry-release` | `{"plan_id":"UUID плана","generation":2,"step":0,"server":"local","version":"0.17.0-rc.1","track":"prerelease","accept_prerelease":true}` | Повтор только проверенного шага |
+| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.18.0-rc.1","accept_prerelease":true}` | Запуск только для выбранного узла и проверенной версии |
+| `retry-release` | `{"plan_id":"UUID плана","generation":2,"step":0,"server":"local","version":"0.18.0-rc.1","track":"prerelease","accept_prerelease":true}` | Повтор только проверенного шага |
 
 Подставьте фактическую версию из проверки и идентификаторы разрешённых узлов. Для стабильной версии отдельное согласие на предрелиз не требуется. В MCP те же действия называются `panel_release`, `panel_release_track`, `panel_check_release`, `panel_start_release` и `panel_retry_release`.
 
 Для повтора запросите `release` заново. Возьмите `plan.id`, `plan.generation`, `plan.version` и `plan.track`. Номер шага начинается с нуля, `server` — идентификатор сервера этого шага. Если очередь изменилась, повтор отклоняется до запуска.
 
 ## Переход на 0.18.0
+
+[Что проверить перед установкой и как изменились сценарии восстановления](review-0.18.md).
 
 - Выберите **Предрелизы**, проверьте версию 0.18.0-rc.1 и прочитайте изменения. Сначала обновите панель, затем агенты. Для старых агентов отдельные действия, включая проверки копий и изменения SSH, недоступны до обновления.
 - Выполните `sudo arivo settings --show` на нужной машине. Прежние разрешения сохраняются, [новые права SSH](server-permissions.md) требуют отдельного выбора. Сеанс входа в Arivo не даёт прав администратора Linux автоматически.
