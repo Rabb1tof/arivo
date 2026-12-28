@@ -113,17 +113,22 @@ async function startCoverage(page, suite) {
   };
 }
 
-function report(dir, liveOnly) {
+function report(dir, liveOnly, requireAll) {
   const data = {};
   const suites = [...loopback, ...controlled];
   const intervals = { live: 0, controlled: 0, unverified: 0 };
   const sourceVersion = version();
   for (const suite of suites) {
     const file = path.join(dir, suite + '.json');
-    if (!fs.existsSync(file)) continue;
+    if (!fs.existsSync(file)) {
+      if (requireAll) throw Error('Missing UI coverage suite: ' + suite);
+      continue;
+    }
     const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (snapshot.format !== 2 || snapshot.version !== sourceVersion)
       throw Error('Stale UI counters for ' + suite);
+    if (requireAll && !Object.keys(snapshot.stats).length)
+      throw Error('Empty UI coverage suite: ' + suite);
     for (const kind of Object.keys(intervals)) intervals[kind] += snapshot.intervals[kind];
     for (const [module, entries] of Object.entries(snapshot.stats)) {
       const row = (data[module] ??= {});
@@ -180,4 +185,9 @@ function report(dir, liveOnly) {
     );
 }
 module.exports = { startCoverage };
-if (require.main === module) report(process.argv[2], process.argv.includes('--live-only'));
+if (require.main === module)
+  report(
+    process.argv[2],
+    process.argv.includes('--live-only'),
+    process.argv.includes('--require-all'),
+  );

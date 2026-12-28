@@ -649,6 +649,23 @@ mod tests {
         }
     }
     #[test]
+    fn a_window_closing_between_steps_defers_only_unstarted_work() {
+        let mut q = queue();
+        let boot = q.boot;
+        assert_eq!(q.reserve(boot, q.start - 1), None);
+        assert_eq!(q.reserve(boot, q.end - 1), Some(0));
+        q.finish(0, Ok(()));
+        assert_eq!(q.reserve(boot, q.end), None);
+        assert_eq!(q.state, "paused");
+        assert_eq!(q.steps[1].at, 0);
+        let next = q.end + 60;
+        q.resume(next, next + 60).unwrap();
+        assert_eq!(q.reserve(boot, next - 1), None);
+        assert_eq!(q.reserve(boot, next), Some(1));
+        assert_eq!(q.steps[0].state, "done");
+    }
+
+    #[test]
     fn failure_on_two_never_starts_three_and_retry_keeps_first() {
         let mut q = queue();
         let b = q.boot;

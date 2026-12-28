@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from lab_domains import free_port
-from lab_services import connect, mutate, require_guest, root
+from lab_services import connect, mutate, require_guest, root, stoppable
 from lab_remove_instance import projects, remove
 from lab_dependency_update import confirm, registry_update
 from lab_git import GitEndpoint, commit, run as git
@@ -41,7 +41,7 @@ def snapshots():
             layers.append(dict(mediaType="application/vnd.docker.image.rootfs.diff.tar.gzip",
                                digest=digest(layer), size=len(layer)))
     for n in range(3):
-        config["config"] = {"Cmd": ["/bin/busybox", "sleep", "1800"],
+        config["config"] = {"Cmd": ["/bin/sh", "-ec", stoppable("/bin/busybox sleep 1800")],
                             "Labels": {"test.release": str(n)}}
         source = json.dumps(config).encode()
         blobs[digest(source)] = source

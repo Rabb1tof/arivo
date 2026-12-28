@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { totp } = require('./otp.cjs');
+const { installedOtp } = require('./otp.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 const origin = 'http://127.0.0.1:8731';
 let step = 'setup';
@@ -153,7 +153,7 @@ async function run() {
     await page.goto(origin);
     await page.locator('[data-form=login] [name=name]').fill('owner');
     await page.locator('[name=password]').fill(owner.password);
-    await page.locator('[name=otp]').fill(totp(owner.secret));
+    await page.locator('[name=otp]').fill(await installedOtp(owner));
     await page.locator('[data-form=login] button[type=submit]').click();
     await page.locator('.hero').waitFor();
     await exercise(page, input);

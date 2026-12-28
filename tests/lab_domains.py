@@ -5,7 +5,7 @@ import socket
 import time
 import uuid
 import subprocess
-from lab_services import connect, root, mutate
+from lab_services import connect, root, mutate, stoppable
 from lab_deploy import place
 from lab_access import request
 
@@ -72,7 +72,8 @@ def main():
     p = connect()
     name = "route" + uuid.uuid4().hex[:6]
     c = dict(project=name, instance="prod", method="docker", source="arivo-test:local",
-             start="/bin/busybox mkdir -p /tmp; echo verified >/tmp/probe; exec /bin/busybox httpd -f -h /tmp -p 8088",
+             start="/bin/busybox mkdir -p /tmp; echo verified >/tmp/probe; " +
+                   stoppable("/bin/busybox httpd -f -h /tmp -p 8088"),
              port=8088, health="/probe")
     host = name + ".test"
     app = mutate(p, "deploy", config=c)

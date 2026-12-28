@@ -49,7 +49,7 @@ while [ "$n" -lt 50 ]; do
 done
 echo end-burst
 exec /bin/busybox sleep 300"""
-    root("docker", "run", "--rm", "-d", "--network", "none", "--name", name,
+    root("docker", "run", "--rm", "-d", "--init", "--network", "none", "--name", name,
          "arivo-test:local", "/bin/sh", "-ec", script)
     try:
         info = panel.node("services", {"refresh": True})

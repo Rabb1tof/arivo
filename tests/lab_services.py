@@ -8,9 +8,34 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from http_smoke import Panel
+from http_smoke import Panel, code_for
+from ci_timing import measure
 
 
+def stoppable(command):
+    """Run a fixed fixture command under a PID 1 that handles Docker's TERM."""
+    return ('trap \'kill -TERM "$!" 2>/dev/null || :; exit 0\' TERM; '
+            + command + ' & wait "$!"')
+
+
+def check_stop_signals():
+    # Keep one deliberately uncooperative PID 1. In all other tests a forced
+    # shutdown masks errors and adds the full grace period to every operation.
+    for responsive, expected in ((True, "0"), (False, "137")):
+        command = "/bin/busybox sleep 60"
+        script = stoppable(command) if responsive else "trap '' TERM; exec " + command
+        cid = root("docker", "run", "-d", "--init=false", "--network", "none", "--cap-drop=ALL",
+                   "--read-only", "arivo-test:local", "/bin/sh", "-ec", script)
+        try:
+            root("docker", "stop", "--time", "1", cid)
+            status = root("docker", "inspect", "-f", "{{.State.ExitCode}} {{.State.OOMKilled}}", cid)
+            assert status == expected + " false", (responsive, status)
+        finally:
+            root("docker", "rm", "-f", cid)
+    print("ok  container_stops_on_term_and_stubborn_worker_requires_force")
+
+
+@measure("commands")
 def root(*args):
     extra = []
     cli = args[0] == "arivo" or (args[0] == "sh" and Path(args[1]).name == "uninstall.sh")
@@ -50,6 +75,19 @@ def mutate(p, operation, expected=200, **args):
     return p.node(operation, dict(request_id=str(uuid.uuid4()), **args), expected=expected)
 
 
+def login_again(panel, path):
+    """Re-enter the disposable owner after a restart without replaying a code."""
+    owner = json.loads(path.read_text())
+    delay = (owner.get("otp_step", -1) + 1) * 30 + .1 - time.time()
+    if delay > 0:
+        time.sleep(delay)
+    owner["otp_step"] = int(time.time()) // 30
+    panel.token = panel.send("auth/login", dict(name="owner", password=owner["password"],
+                                               otp=code_for(owner["secret"])))["token"]
+    owner["token"] = panel.token
+    path.write_text(json.dumps(owner))
+
+
 def snapshot_log(p, target, lines=500):
     service = target.startswith(("systemd:", "docker:"))
     op = "service-log-export" if service else "log-export"
@@ -61,10 +99,11 @@ def snapshot_log(p, target, lines=500):
 
 def main():
     p = connect()
+    check_stop_signals()
     target = "docker:weather-api"
     command = ["docker", "inspect", "-f", "{{.State.Pid}}", "weather-api"]
     if "weather-api" not in root("docker", "ps", "-a", "--format", "{{.Names}}").splitlines():
-        root("docker", "run", "-d", "--network", "none", "--name", "weather-api",
+        root("docker", "run", "-d", "--init", "--network", "none", "--name", "weather-api",
              "arivo-test:local", "/bin/sh", "-c",
              "while :; do echo 'INFO gauge online'; /bin/busybox sleep 1; done")
     initial = root(*command)

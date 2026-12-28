@@ -193,19 +193,22 @@ def sequential(panel):
         assert not any(v["area"] in ("DNS","TLS","Порт приложения") for v in report["items"])
         assert "sites" in panel.send("panel/probe-options",{"node":"local"})
         candidates=[build(ref,"v2") for ref in refs]
+        # Prepare the moved tag before the window. Only retagging belongs
+        # between approval and the first execution.
+        moved=build(project+":moved","v3")
         # Pin the intended second tag before changing the tag that Arivo will observe.
         root("docker","image","tag",candidates[1],project+":approved")
         ordered=[{"node":"local","id":a["id"]} for a in apps]
         choices=panel.send("panel/app-update-options")["servers"][0]["items"]
         assert all(any(v["id"]==a["id"] for v in choices) for a in apps)
         now=int(time.time())
-        review=panel.send("panel/app-update-plan",dict(targets=ordered,start=now+15,end=now+900))
+        review=panel.send("panel/app-update-plan",dict(targets=ordered,start=now+5,end=now+900))
         assert all(step["state"]=="waiting" for step in review["steps"])
         request={k:review[k] for k in ("id","start","end","created")}
         request.update(targets=ordered,confirm=True,reviewed=True)
         panel.send("panel/app-update-start", request|dict(targets=ordered[::-1]),400)
         panel.send("panel/app-update-start",request)
-        build(refs[1],"v3")
+        root("docker","image","tag",moved,refs[1])
         stopped=wait_for(panel,"paused")
         assert [s["state"] for s in stopped["steps"]]==["done","failed","waiting"]
         current=projects(panel)

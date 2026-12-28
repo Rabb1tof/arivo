@@ -5,15 +5,14 @@ import json
 import os
 from pathlib import Path
 import re
-import time
 import uuid
 
-from http_smoke import Panel, code_for
+from http_smoke import Panel
 from lab_access import request
 from lab_deploy import place
 from lab_domains import assert_closed, fetch_ip, free_port
 from lab_proxy_wire import eventually
-from lab_services import mutate, require_guest, root
+from lab_services import login_again, mutate, require_guest, root, stoppable
 
 
 COMPOSE = """services:
@@ -143,7 +142,7 @@ def native_cases(panel, project, source):
 
 def docker_cases(panel, project):
     config = dict(project=project, instance="prod", method="docker", source="arivo-test:local",
-                  start="echo docker >/tmp/ready; exec /bin/busybox httpd -f -h /tmp -p 8088",
+                  start="echo docker >/tmp/ready; " + stoppable("/bin/busybox httpd -f -h /tmp -p 8088"),
                   port=8088, health="/ready", publish=free_port(), domains=[project + ".test"])
     app = deploy(panel, config)
     assert fetch_ip(app, "/ready", "127.0.0.1") == "docker"
@@ -252,12 +251,7 @@ def restart_panel(panel, path):
     assert eventually(lambda: panel.send("auth/status"))["registered"]
     panel.node("overview", expected=401)
     panel.token = None
-    if int(path.stat().st_mtime) // 30 == int(time.time()) // 30:
-        time.sleep(30 - time.time() % 30 + .1)
-    panel.token = panel.send("auth/login", dict(name="owner", password=owner["password"],
-                                               otp=code_for(owner["secret"])))["token"]
-    owner["token"] = panel.token
-    path.write_text(json.dumps(owner))
+    login_again(panel, path)
 
 
 def main():

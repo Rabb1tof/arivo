@@ -1,5 +1,4 @@
 // Run with an isolated Chromium installation. This fixture has no privileged socket.
-const { chromium } = require('playwright');
 const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { createInterface } = require('node:readline');
@@ -12,7 +11,7 @@ const assertNoOverflow = async (page) =>
   );
 
 const { totp } = require('./otp.cjs');
-async function run() {
+async function run(browser) {
   const win = process.platform === 'win32';
   const binary = process.argv[2] || 'target/debug/arivo';
   const child = spawn(
@@ -20,7 +19,6 @@ async function run() {
     [...(win ? ['-d', 'Ubuntu', '--exec', 'python3'] : []), 'tests/ui_fixture.py', binary],
     { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true },
   );
-  let browser;
   try {
     const consoleErrors = [];
     const data = await new Promise((resolve, reject) => {
@@ -28,7 +26,6 @@ async function run() {
       stream.once('line', (line) => resolve(JSON.parse(line)));
       child.once('exit', () => reject(Error('UI fixture not available')));
     });
-    browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({
       viewport: { width: 1440, height: 940 },
       locale: 'ru-RU',
@@ -720,10 +717,7 @@ async function run() {
     console.log('ok  browser_panorama_theme_mobile_and_no_exceptions');
   } finally {
     child.stdin.end();
-    await browser?.close();
   }
 }
-run().catch((e) => {
-  console.error(e.message.slice(0, 500));
-  process.exitCode = 1;
-});
+module.exports = run;
+if (require.main === module) require('./ui_runner.cjs').main('browser');

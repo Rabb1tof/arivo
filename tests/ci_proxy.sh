@@ -22,6 +22,7 @@ if [[ -n "${ARIVO_PROXY_REALITY_DIR:-}" && $mode != traefik ]]; then
 fi
 sudo -n docker image inspect arivo-test:local >/dev/null
 sudo -n docker compose version
+export ARIVO_DOCKER_TIMINGS=yes
 if [[ $mode != none ]]; then
     for engine in caddy traefik; do
         test -s "$cache/$engine.tar.gz"

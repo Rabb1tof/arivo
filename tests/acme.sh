@@ -35,11 +35,16 @@ chmod +x "$dir/pebble"
 PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 PEBBLE_AUTHZREUSE=0 \
     "$dir/pebble" -config "$dir/config" > "$dir/pebble.log" 2>&1 &
 pid=$!
-for i in {1..25}; do
+for _ in {1..25}; do
     if curl -qfs --noproxy '*' --cacert "$dir/ca.pem" https://127.0.0.1:17401/dir >/dev/null; then break; fi
     if ! kill -0 "$pid" 2>/dev/null; then tail -18 "$dir/pebble.log"; exit 1; fi
     sleep .2
 done
 curl -qfsS --noproxy '*' --cacert "$dir/ca.pem" https://127.0.0.1:17401/dir >/dev/null
 kill -0 "$pid"
-ARIVO_TEST_CA="$dir/ca.pem" cargo test --locked cert::scenarios::pebble -- --ignored --test-threads=1
+export ARIVO_TEST_CA="$dir/ca.pem"
+if [[ -n ${1:-} ]]; then
+    "$1" --ignored --test-threads=1 cert::scenarios::pebble
+else
+    cargo test --locked cert::scenarios::pebble -- --ignored --test-threads=1
+fi

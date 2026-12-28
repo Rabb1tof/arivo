@@ -1,23 +1,21 @@
 // UI-only contracts. Normal and installed end-to-end tests still run separately.
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { chromium } = require('playwright');
+const { withPage } = require('./ui_runner.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 
-async function run() {
-  const browser = await chromium.launch({ headless: true });
-  try {
-    await require('./deployment_review_controls.cjs')(browser);
-    await require('./automation_regression.cjs')(browser);
-    await require('./ssh_identity_controls.cjs')(browser);
-    await require('./ssh_admin_browser.cjs')(browser);
-    await require('./navigation_controls.cjs')(browser);
-    await require('./operations_review_controls.cjs')(browser);
-    await require('./update_review_controls.cjs')(browser);
-    await require('./backup_placement_controls.cjs')(browser);
-    await require('./ssh_protection_browser.cjs')(browser);
-    const page = await browser.newPage({ viewport: { width: 1380, height: 910 }, locale: 'ru-RU' });
+async function run(browser) {
+  await require('./deployment_review_controls.cjs')(browser);
+  await require('./automation_regression.cjs')(browser);
+  await require('./ssh_identity_controls.cjs')(browser);
+  await require('./ssh_admin_browser.cjs')(browser);
+  await require('./navigation_controls.cjs')(browser);
+  await require('./operations_review_controls.cjs')(browser);
+  await require('./update_review_controls.cjs')(browser);
+  await require('./backup_placement_controls.cjs')(browser);
+  await require('./ssh_protection_browser.cjs')(browser);
+  await withPage(browser, 1380, 910, async (page) => {
     const api = await fixture(page);
     const shot = async (label) => {
       if (process.env.ARIVO_SCREENSHOTS)
@@ -1020,9 +1018,11 @@ async function run() {
 
     await nav('overview');
     await hits(true);
-    await page.reload();
+    await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/stream') && response.ok()),
+      page.reload(),
+    ]);
     await by('.hero').waitFor();
-    await page.waitForTimeout(500);
     assert.equal(await by('#connection').isVisible(), false);
     api.offline(true);
     await nav('services');
@@ -1227,21 +1227,11 @@ async function run() {
     console.log('ok  browser_blocked_version_reload_does_not_repeat_or_lose_the_draft');
     api.check();
     await hits();
-    await require('./session_controls.cjs')(browser);
-    await require('./domain_detach.cjs')(browser);
-    await require('./instance_removal.cjs')(browser);
-    await require('./lifecycle.cjs')(browser);
-  } finally {
-    await browser.close();
-  }
+  });
+  await require('./session_controls.cjs')(browser);
+  await require('./domain_detach.cjs')(browser);
+  await require('./instance_removal.cjs')(browser);
+  await require('./lifecycle.cjs')(browser);
 }
-run().catch((e) => {
-  console.error(
-    e.message.slice(0, 480),
-    e.stack
-      .split('\n')
-      .filter((l) => l.includes('controls.cjs'))
-      .join('\n'),
-  );
-  process.exitCode = 1;
-});
+module.exports = run;
+if (require.main === module) require('./ui_runner.cjs').main('controls');
