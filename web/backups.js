@@ -290,7 +290,14 @@ export async function backups(signal) {
     !copy.busy &&
     !copy.uncertain &&
     rows.some((r) => r.snapshot === copy.snapshot && r.checked);
-  const message = !confirmed && copy?.destination === info.destination ? copy?.message : '';
+  const sameDestination = copy?.destination === info.destination;
+  const message = sameDestination
+    ? (!confirmed && copy?.message) || ''
+    : copy?.uncertain
+      ? 'Результат для прежнего хранилища неизвестен. Сверьте его снимки и журнал сервера. Для работы с текущим хранилищем нажмите «Обновить список».'
+      : copy?.busy
+        ? 'Дождитесь завершения операции в прежнем хранилище.'
+        : '';
   const notice =
     id && !readOnly
       ? html`<small
@@ -318,7 +325,7 @@ export async function backups(signal) {
     >
       <div class="col">
         <b>${stamp(r.created)} · ${bytes(r.bytes)}</b>
-        ${message && !copy.busy && copy.snapshot === r.snapshot ? html`<small class="gold">${copy.uncertain ? 'Сверьте результат проверки этого снимка' : 'Этот снимок нужно проверить'}</small>` : ''}
+        ${message && sameDestination && !copy.busy && copy.snapshot === r.snapshot ? html`<small class="gold">${copy.uncertain ? 'Сверьте результат проверки этого снимка' : 'Этот снимок нужно проверить'}</small>` : ''}
         <small
           >Тома · ${r.volumes.length} · Дампы · ${r.exports.length} ·
           ${!supported(info) || r.recheck ? 'Повторно проверьте восстановление данных' : r.checked ? 'Данные проверены ' + stamp(r.checked) : r.verification?.services ? 'Службы запустились, данные не подтверждены' : r.verification?.archive ? 'Архив доступен, запуск не подтверждён' : 'Восстановление не проверено'}</small

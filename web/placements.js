@@ -290,8 +290,19 @@ const phases = {
   stopped: 'Перенос завершён',
 };
 const active = (plan) => ['running', 'stopping'].includes(plan.state);
-const uncertain = (plan) => !plan.migration && plan.state === 'unknown';
-const phase = (plan) => (uncertain(plan) ? 'Требуется сверка' : phases[plan.state]);
+const lostStop = (plan) =>
+  !plan.migration &&
+  plan.mode === 'move' &&
+  plan.state === 'unknown' &&
+  plan.targets.length === 1 &&
+  plan.targets[0].state === 'done';
+const uncertain = (plan) => !plan.migration && plan.state === 'unknown' && !lostStop(plan);
+const phase = (plan) =>
+  lostStop(plan)
+    ? 'Сверьте остановку источника'
+    : uncertain(plan)
+      ? 'Требуется сверка'
+      : phases[plan.state];
 const titles = { deploy: 'Групповой деплой', move: 'Перенос', copy: 'Копирование' };
 
 function resultCard(plan) {
@@ -330,15 +341,23 @@ function resultCard(plan) {
           : ''
       }
       ${
-        plan.mode === 'move' && plan.state === 'done'
-          ? html`<div class="placement-warning">
-                Проверка запуска завершена. Отдельно проверьте доступ к приложению, данные и
-                переключение трафика. Исходный инстанс можно оставить работать.
+        lostStop(plan)
+          ? html`<div class="placement-warning" role="status">
+                Остановка не подтверждена. На новом сервере запуск проверен. Сверьте состояние
+                исходного инстанса и журнал. Повторной команды не будет.
               </div>
               <div class="actions">
-                ${button('stop-source', 'Остановить исходный инстанс', { id: plan.id, kind: 'danger' })}
+                ${button('open-placement', 'Проверить исходный инстанс', { id: plan.source })}
               </div>`
-          : ''
+          : plan.mode === 'move' && plan.state === 'done'
+            ? html`<div class="placement-warning">
+                  Проверка запуска завершена. Отдельно проверьте доступ к приложению, данные и
+                  переключение трафика. Исходный инстанс можно оставить работать.
+                </div>
+                <div class="actions">
+                  ${button('stop-source', 'Остановить исходный инстанс', { id: plan.id, kind: 'danger' })}
+                </div>`
+            : ''
       }
       ${plan.mode === 'move' && plan.state === 'stopped' ? html`<p>Исходный инстанс остановлен. Его конфигурация и данные сохранены.</p>` : ''}
     </div>`,
@@ -412,12 +431,24 @@ on('stop-source', async (id, source) => {
         throw Error(
           'Сначала проверьте каждый адрес во внешнем прокси и подтвердите переключение трафика.',
         );
-      const result = await panel('placement-stop', {
-        id,
-        confirm_stop: true,
-        ...approval,
-        ...(external.length ? { confirm_external: true, external_ticket: check.ticket } : {}),
-      });
+      let result;
+      try {
+        result = await panel('placement-stop', {
+          id,
+          confirm_stop: true,
+          ...approval,
+          ...(external.length ? { confirm_external: true, external_ticket: check.ticket } : {}),
+        });
+      } catch (error) {
+        if (!error.unknownOutcome && error.apiError && error.status < 500) throw error;
+        result = { state: 'unknown' };
+      }
+      if (result.state === 'unknown' && current()) {
+        // Closing the confirmation does not revoke a stop already sent.
+        // Leave any newer dialog untouched and switch only the result card.
+        paint(source.closest('[data-instance]'), resultCard({ ...plan, state: 'unknown' }));
+        return;
+      }
       if (!current() || !confirm.isConnected || !$('#modal').open) return;
       if (result.state === 'pending') toast('Запрос передан владельцу.');
       else if (result.state === 'stopped') toast('Исходный инстанс остановлен');

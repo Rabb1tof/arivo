@@ -333,6 +333,19 @@ module.exports = async function backupAndPlacement(browser) {
           writes.map((r) => r.op),
           expected,
         );
+        if (closed && operation === 'backup-create') {
+          // A new repository has no evidence about the original operation.
+          destination = 'f'.repeat(64);
+          location = '/fixture/third';
+          await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+          await by('#view').getByText(location, { exact: true }).waitFor();
+          await by('#backup-progress')
+            .filter({ hasText: /прежнего хранилища/ })
+            .waitFor();
+          assert.match(await by('#backup-progress').innerText(), /Обновить список/);
+          assert(await act('backup-start').isDisabled());
+          assert(await act('backup-restore').isDisabled());
+        }
         unknown = null;
         await act('backup-read').click();
         await by('#backup-progress').waitFor({ state: 'hidden' });
@@ -462,6 +475,27 @@ module.exports = async function backupAndPlacement(browser) {
     await by('#deploy-dock [data-state=done]').waitFor();
     assert.equal(api.commands('panel/placement-start').length, 0);
     assert.equal(api.commands('panel/placement-stop').length, 0);
+    let stops = 0;
+    await page.route(origin + '/api/v1/panel/placement-stop', (r) => {
+      stops++;
+      plan.state = 'unknown';
+      return r.fulfill({ status: 400, json: { state: 'unknown', error: 'Проверьте сервер' } });
+    });
+    await act('stop-source').click();
+    await act('confirm').click();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    const state = by('#placement-state');
+    await state.getByText('Проверить исходный инстанс').waitFor();
+    assert.equal(await act('stop-source').count(), 0);
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await state.locator('[data-target=edge][data-state=done]').waitFor();
+    assert.match(await state.innerText(), /Остановка не подтверждена/);
+    assert.equal(await state.locator('[data-action=stop-source]').count(), 0);
+    assert.equal(await state.locator('[data-action=open-placement][data-id=local]').count(), 1);
+    assert.equal(stops, 1);
+    console.log(
+      'ok  an unknown stop keeps the destination confirmed and routes to the source for review',
+    );
     api.check();
     await hits();
     console.log(

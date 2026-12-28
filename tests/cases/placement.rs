@@ -226,6 +226,60 @@ async fn fleet_partial_failure_keeps_success_and_does_not_stop_any_source() -> R
 }
 
 #[tokio::test]
+async fn lost_stop_reply_keeps_destination_done_without_offering_a_second_stop() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let source = c.first.id.clone();
+    let original = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"deploy","targets":[source],"config":draft()}),
+    )
+    .await?;
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":original["id"],"config":draft()}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &original["id"]).await?["state"], "done");
+    let migration=invoke(&c,&store,"placement-review",json!({"mode":"move","source":source,"targets":[c.second.id],"instance":"site:prod","data_ready":true})).await?;
+    let id = &migration["id"];
+    invoke(&c, &store, "placement-start", json!({"id":id})).await?;
+    assert_eq!(done(&c, &store, id).await?["state"], "done");
+    let gate = &c.first.machine.gate;
+    gate.lose_stop.store(true, O::SeqCst);
+    let request = json!({"id":id,"confirm_stop":true});
+    let lost = invoke(&c, &store, "placement-stop", request.clone())
+        .await
+        .unwrap_err();
+    assert!(lost.is::<crate::broker::MissingMutationReply>(), "{lost}");
+    for _ in 0..2 {
+        let seen = invoke(&c, &store, "placements", json!({"id":id})).await?;
+        assert_eq!(seen["state"], "unknown");
+        assert_eq!(seen["targets"][0]["state"], "done");
+        assert!(
+            invoke(&c, &store, "placement-stop", request.clone())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(gate.stops.load(O::SeqCst), 1);
+    assert!(
+        c.second
+            .machine
+            .node
+            .deployment("site:prod")
+            .await?
+            .runtime
+            .running
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn move_between_agents_never_returns_variables_and_requires_confirmed_healthy_destination()
 -> Result<()> {
     let c = Cluster::new(false, false).await?;

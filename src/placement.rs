@@ -1006,7 +1006,13 @@ impl Placements {
                 .iter_mut()
                 .find(|p| p.id == plan.id)
                 .context("Проверьте исходный инстанс")?;
-            saved.state = if result.is_ok() { "stopped" } else { "done" };
+            // The destination is still verified. Do not turn a lost
+            // acknowledgement into a fresh offer to stop the source.
+            saved.state = match &result {
+                Ok(_) => "stopped",
+                Err(e) if e.is::<crate::broker::MissingMutationReply>() => "unknown",
+                Err(_) => "done",
+            };
             result?;
             Ok::<_, anyhow::Error>(serde_json::to_value(saved)?)
         }))

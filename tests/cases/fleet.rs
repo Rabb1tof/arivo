@@ -15,6 +15,8 @@ mod migration;
 mod placement;
 #[derive(Default)]
 struct DeploymentGate {
+    lose_stop: std::sync::atomic::AtomicBool,
+    stops: AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     publication: std::sync::Mutex<Option<Value>>,
     started: tokio::sync::Notify,
@@ -186,6 +188,10 @@ impl Machine {
                     } => {
                         let item = active.get_mut(&id).unwrap();
                         item.runtime.running = false;
+                        deployment_gate.stops.fetch_add(1, O::SeqCst);
+                        if deployment_gate.lose_stop.load(O::SeqCst) {
+                            continue;
+                        }
                         json!(item)
                     }
                     Task::Update {
