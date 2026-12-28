@@ -57,6 +57,10 @@ test('live-only coverage excludes mocked intervals and keeps the full denominato
     assert.deepEqual(intervals, { live: 1, controlled: 2, unverified: 1 });
     const report = (...options) =>
       execFileSync(process.execPath, [cli, dir, ...options], { encoding: 'utf8' });
+    assert.throws(
+      () => execFileSync(process.execPath, [cli, dir, '--require-all'], { stdio: 'pipe' }),
+      /Missing UI coverage suite: installed/,
+    );
     assert.match(report('--live-only'), /\| client-access\.js \| 1 \| 4 \|/);
     assert.match(report(), /\| client-access\.js \| 4 \| 4 \|/);
   } finally {

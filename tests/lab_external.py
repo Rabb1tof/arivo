@@ -6,14 +6,14 @@ import tempfile
 import uuid
 from pathlib import Path
 from lab_domains import free_port
-from lab_services import connect, mutate, require_guest, root
+from lab_services import connect, mutate, require_guest, root, stoppable
 from lab_deploy import place
 from lab_dependency_update import local_compose_update
 
 
 def build(ref, version, broken=False):
     with tempfile.TemporaryDirectory() as work:
-        cmd = "exit 12" if broken else "exec /bin/busybox sleep 3600"
+        cmd = "exit 12" if broken else stoppable("/bin/busybox sleep 3600")
         Path(work, "Dockerfile").write_text(
             "FROM arivo-test:local\nLABEL sample.release=" + version +
             ('\nRUN ["/bin/busybox", "rm", "/bin/sh"]' if broken else '') +

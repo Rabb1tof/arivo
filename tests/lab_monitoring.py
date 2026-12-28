@@ -4,10 +4,9 @@ import os
 import time
 from pathlib import Path
 from urllib import error, request
-from http_smoke import code_for
 import uuid
 from lab_deploy import place
-from lab_services import connect, root, mutate
+from lab_services import connect, root, mutate, login_again
 
 
 def wait_for(check, seconds=15):
@@ -132,11 +131,7 @@ def main():
         panel.node("overview", expected=401)
         panel.token = None
         creds = Path(os.environ.get("RUNNER_TEMP", ".")) / ".owner-fixture"
-        user = json.loads(creds.read_text())
-        panel.token = panel.send("auth/login", dict(name="owner", password=user["password"],
-                                                   otp=code_for(user["secret"])))["token"]
-        user["token"] = panel.token
-        creds.write_text(json.dumps(user))
+        login_again(panel, creds)
         wait_for(discovered)
         assert history("host") and history(target) and history(selected) and not history(other)
         assert not inventory()[selected]["monitor"] and inventory()[target]["monitor"]

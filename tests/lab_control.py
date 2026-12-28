@@ -2,7 +2,7 @@
 import json
 import uuid
 from control_scenarios import machine, policy
-from lab_services import connect, require_guest, mutate
+from lab_services import connect, require_guest, mutate, stoppable
 from lab_remove_instance import remove
 
 
@@ -24,7 +24,7 @@ def main():
     try:
         # The test runner already contains a local image, no registry credentials are needed.
         cfg=dict(project=project,instance="test",method="docker",source="arivo-test:local",
-                 env={"MARKER":"not-part-of-the-inbox"},start="exec /bin/busybox sleep 900")
+                 env={"MARKER":"not-part-of-the-inbox"},start=stoppable("/bin/busybox sleep 900"))
         identifier=str(uuid.uuid4())
         proposal=rpc("node_deploy",node="local",config=cfg,request_id=identifier)
         assert proposal["state"]=="pending" and current() is None

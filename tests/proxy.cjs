@@ -1,6 +1,6 @@
 // End-to-end UI behavior with controlled node replies. Real systemd
 // installations and actual TLS listeners are exercised by ci_proxy.sh.
-const { chromium } = require('playwright');
+const { withPage } = require('./ui_runner.cjs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture, origin } = require('./control_fixture.cjs');
@@ -237,11 +237,9 @@ async function backgroundSwitch(page, hits, snap) {
   console.log('ok  only_current_failure_is_shown_and_timeout_observes_server_rollback');
 }
 
-async function run() {
-  const browser = await chromium.launch({ headless: true });
-  try {
-    await require('./proxy_bootstrap.cjs')(browser);
-    const page = await browser.newPage({ viewport: { width: 1366, height: 880 }, locale: 'ru-RU' });
+async function run(browser) {
+  await require('./proxy_bootstrap.cjs')(browser);
+  await withPage(browser, 1366, 880, async (page) => {
     page.setDefaultTimeout(7500);
     const api = await fixture(page);
     const hits = await require('./ui_coverage.cjs').startCoverage(page, 'proxy');
@@ -731,11 +729,7 @@ async function run() {
     await backgroundSwitch(page, hits, snap);
     api.check();
     await hits();
-  } finally {
-    await browser.close();
-  }
+  });
 }
-run().catch((e) => {
-  console.error(e);
-  process.exitCode = 1;
-});
+module.exports = run;
+if (require.main === module) require('./ui_runner.cjs').main('proxy');

@@ -13,7 +13,7 @@ from http_smoke import Panel
 from lab_deploy import COMPOSE, place
 from lab_domains import free_port, fetch_ip
 from lab_access import request as site_request
-from lab_services import require_guest, root, mutate, snapshot_log
+from lab_services import require_guest, root, mutate, snapshot_log, stoppable
 
 
 def run(script):
@@ -81,7 +81,7 @@ def run(script):
     common = {"project": "hostapps"}
     systemd = mutate(panel, "deploy", config=common | dict(method="systemd", instance="worker", source=source))
     direct = mutate(panel, "deploy", config=common | dict(method="docker", instance="demo", source=image,
-                                                          start="exec /bin/busybox sleep 3600"))
+                                                          start=stoppable("/bin/busybox sleep 3600")))
     bundle = mutate(panel, "deploy", config=common | dict(method="compose", instance="prod", source="check-app.yaml",
                                                          port=8900, service="web", health="/ready", publish=free_port()))
     assert fetch_ip(bundle, "/ready") == "ok"

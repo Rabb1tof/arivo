@@ -1,7 +1,6 @@
 // Static site assets and API replies are intercepted by the shared fixture.
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { chromium } = require('playwright');
 const { fixture, origin } = require('./control_fixture.cjs');
 
 async function run(browser, touch) {
@@ -207,15 +206,8 @@ async function run(browser, touch) {
   );
 }
 
-(async () => {
-  const browser = await chromium.launch({ headless: true });
-  try {
-    await run(browser, false);
-    await run(browser, true);
-  } finally {
-    await browser.close();
-  }
-})().catch((err) => {
-  console.error(err);
-  process.exitCode = 1;
-});
+module.exports = async (browser) => {
+  await run(browser, false);
+  await run(browser, true);
+};
+if (require.main === module) require('./ui_runner.cjs').main('tooltips');

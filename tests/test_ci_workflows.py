@@ -1,6 +1,7 @@
 """Static checks for CI trust boundaries. No tokens or workflow commands are used."""
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
@@ -9,8 +10,8 @@ import yaml
 
 
 DIR = Path(__file__).resolve().parents[1] / ".github" / "workflows"
-CI = yaml.load((DIR / "ci.yml").read_text(), Loader=yaml.BaseLoader)
-CATALOG = yaml.load((DIR / "template-updates.yml").read_text(), Loader=yaml.BaseLoader)
+CI = yaml.load((DIR / "ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+CATALOG = yaml.load((DIR / "template-updates.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
 class Workflows(unittest.TestCase):
@@ -45,6 +46,59 @@ class Workflows(unittest.TestCase):
         matrix = CI["jobs"]["published-upgrade"]["strategy"]["matrix"]
         self.assertEqual(set(matrix["arch"]), {"x86_64", "aarch64"})
         self.assertEqual(set(matrix["baseline"]), {"v0.3.3", "v0.14.0-rc.1"})
+
+    def test_release_artifacts_are_available_before_native_upgrade(self):
+        jobs = CI["jobs"]
+        for arch, suffix in (("x86_64", ""), ("aarch64", "-arm")):
+            build = jobs["build" + suffix]
+            self.assertEqual(build["env"]["ARCH"], arch)
+            self.assertNotIn("build_baseline.sh", str(build))
+            self.assertIn("tests/load_scenarios.py", str(build))
+            self.assertIn("arivo-linux-", str(build))
+            native = jobs["native-upgrade" + suffix]
+            self.assertEqual(native["needs"], ["revision", "build" + suffix])
+            self.assertEqual(native["runs-on"], build["runs-on"])
+            self.assertIn("tests/lab_upgrade.py", str(native))
+            self.assertIn("sha256sum -c arivo.sha256", str(native))
+        self.assertEqual(jobs["install"]["needs"], ["revision", "build"])
+
+    def test_both_binaries_run_every_install_group_and_proxy(self):
+        jobs = CI["jobs"]
+        required = {"apps", "server", "data", "ssh", "proxy-none", "proxy-caddy", "proxy-traefik"}
+        for job, parts in (("install", required), ("coverage-tests", required | {"core", "browser"})):
+            strategy = jobs[job]["strategy"]
+            suites = strategy["matrix"]["suite"]
+            self.assertEqual(strategy["fail-fast"], "false")
+            self.assertCountEqual(suites, parts)
+        self.assertEqual(jobs["coverage-tests"]["needs"], ["revision", "coverage-build"])
+        self.assertEqual(jobs["coverage"]["needs"], ["revision", "coverage-build", "coverage-tests"])
+        self.assertNotIn("arivo-linux-", str(jobs["coverage-tests"]))
+        self.assertNotIn("arivo-instrumented", str(jobs["install"]))
+        coverage = Path(__file__).with_name("coverage.sh").read_text(encoding="utf-8")
+        suites = re.search(r"^parts=\(([^)]+)\)$", coverage, re.M).group(1).split()
+        self.assertCountEqual(suites, jobs["coverage-tests"]["strategy"]["matrix"]["suite"])
+
+    def test_installer_preserves_shared_fixtures_and_all_lab_entry_points(self):
+        source = Path(__file__).with_name("ci_install.sh").read_text(encoding="utf-8")
+        calls = re.findall(r"^\s*(?:run_lab (\w+) )?(?:/usr/bin/)?python3 -u tests/lab_(\w+)\.py",
+                           source, re.M)
+        expected = {
+            "apps": "services ports monitoring stream deploy domains remove_instance access examples",
+            "server": "catalog maintenance systemd control git ssh_git cleanup external registry",
+            "data": "clients migration backup network_templates",
+            "ssh": "os_access linux_accounts",
+            "": "bootstrap lan uninstall panel_container",
+        }
+        self.assertEqual({group for group, _ in calls}, set(expected))
+        for group, scripts in expected.items():
+            self.assertEqual([name for key, name in calls if key == group], scripts.split())
+
+    def test_no_browser_or_cargo_cache_on_release_tags(self):
+        for name, spec in CI["jobs"].items():
+            for step in spec.get("steps", []):
+                if step.get("uses", "").startswith("actions/cache/restore@"):
+                    self.assertRegex(step["if"], r"github.ref_type (!= 'tag'|== 'branch')", name)
+                    self.assertNotIn("target", step["with"]["path"])
 
     def test_importing_the_upgrade_fixture_preserves_its_binary_and_tag(self):
         check = """import sys

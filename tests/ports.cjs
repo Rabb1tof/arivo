@@ -1,5 +1,5 @@
 // Isolated browser contract. All requests, including static assets, are intercepted.
-const { chromium } = require('playwright');
+const { withPage } = require('./ui_runner.cjs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture, origin } = require('./control_fixture.cjs');
@@ -87,10 +87,8 @@ const inventory = {
   ],
 };
 
-async function run() {
-  const browser = await chromium.launch({ headless: true });
-  try {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 840 }, locale: 'ru-RU' });
+async function run(browser) {
+  await withPage(browser, 1280, 840, async (page) => {
     page.setDefaultTimeout(8000);
     const api = await fixture(page);
     const hits = await require('./ui_coverage.cjs').startCoverage(page, 'ports');
@@ -307,11 +305,7 @@ async function run() {
     api.check();
     await hits();
     console.log('ok  read_only_agent_and_inactive_ufw_no_mutation_controls');
-  } finally {
-    await browser.close();
-  }
+  });
 }
-run().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+module.exports = run;
+if (require.main === module) require('./ui_runner.cjs').main('ports');

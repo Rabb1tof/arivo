@@ -490,7 +490,7 @@ def add_panel(panel, gateway, credentials):
 
 def deploy_stack(panel, project):
     def http(command):
-        return {"image": "arivo-test:local", "pull_policy": "never", "stop_grace_period": "1s",
+        return {"image": "arivo-test:local", "pull_policy": "never", "init": True, "stop_grace_period": "1s",
                 "command": ["/bin/sh", "-ec", command + "; exec /bin/busybox httpd -f -p 8088 -h /tmp"]}
 
     place(project + ".yaml", json.dumps({"services": {
@@ -574,7 +574,7 @@ def external(panel, gateway, project):
         name = project + "-external"
         file = Path(work) / "compose.yaml"
         file.write_text(json.dumps({"services": {"external": {
-            "image": "arivo-test:local", "container_name": name, "expose": ["8090", "8092/udp"],
+            "image": "arivo-test:local", "container_name": name, "init": True, "expose": ["8090", "8092/udp"],
             "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
             "command": ["/bin/sh", "-ec",
                         "echo external >/tmp/index.html; exec /bin/busybox httpd -f -p 8090 -h /tmp"],
