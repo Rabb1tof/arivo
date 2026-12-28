@@ -137,6 +137,68 @@ async fn result(mut client: UnixStream, data: Value) -> Result<()> {
 }
 
 #[tokio::test]
+async fn backup_operations_serialize_with_manifest_import_but_never_queue_another_write()
+-> Result<()> {
+    for action in ["backup-refresh", "backup-verify", "backup-create"] {
+        let (_dir, s, socket) = fixture().await?;
+        // Simulate the pending index refresh after a live backup readdressed a service.
+        s.node
+            .sync_instances
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Poll the sender until the entire request is on the wire. The
+        // server may accept a socket before the writer is polled again.
+        let incoming = || async {
+            let (mut client, _) = socket.accept().await?;
+            let payload: Value =
+                serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+            Ok::<_, anyhow::Error>((client, payload))
+        };
+        let import = s.node.deployments();
+        tokio::pin!(import);
+        let (original, request) = tokio::select! {
+            _=&mut import=>panic!("expected inventory before action"),
+            packet=timeout(Duration::from_secs(3),incoming())=>packet??,
+        };
+        assert_eq!(request["op"], "deployment_index");
+        let operation =
+            crate::backups::call(&s.node, action, json!({"id":"first:prod","running":true}));
+        tokio::pin!(operation);
+        tokio::select! {
+            res=&mut operation=>panic!("action completed during inventory: {res:?}"),
+            _=socket.accept()=>panic!("backup competed with the read-only inventory"),
+            _=sleep(Duration::from_millis(45))=>{}
+        }
+        result(original, json!({"data":{}})).await?;
+        timeout(Duration::from_secs(3), import).await??;
+        let (command, request) = tokio::select! {
+            res=&mut operation=>panic!("expected executor command after import: {res:?}"),
+            packet=timeout(Duration::from_secs(3),incoming())=>packet??,
+        };
+        assert_eq!(request["action"], action);
+        assert!(s.node.jobs.try_acquire().is_err());
+        let next = crate::backups::call(
+            &s.node,
+            "backup-create",
+            json!({"id":"first:prod","start_before":now()+60}),
+        );
+        let error = timeout(Duration::from_secs(1), next).await?.unwrap_err();
+        assert_eq!(error.to_string(), "Узел занят");
+        result(command, json!({"data":{"accepted":true}})).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(3), operation).await??["accepted"],
+            true
+        );
+        assert!(s.node.jobs.try_acquire().is_ok());
+        assert!(
+            timeout(Duration::from_millis(50), socket.accept())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn first_project_read_after_copy_uses_new_addresses_or_pending_publication() -> Result<()> {
     let (_dir, s, socket) = fixture().await?;
     let id = "first:prod";

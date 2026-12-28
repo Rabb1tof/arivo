@@ -341,7 +341,14 @@ async fn retry_after_forget_and_refresh_prunes_unreferenced_data() -> Result<()>
     let before = output(repo.command().args(["list", "blobs"]), 90, 65536).await?;
     let unused = digest("1");
     assert!(String::from_utf8_lossy(&before).contains(&unused));
-    let refreshed = execute(root, "backup-refresh", &json!({})).await?;
+    let held = runtime::lock_raw(root)?;
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(held);
+    };
+    let query = json!({});
+    let ((), refresh) = tokio::join!(release, execute(root, "backup-refresh", &query));
+    let refreshed = refresh?;
     assert_eq!(refreshed["total"], 1);
     assert_eq!(refreshed["items"][0]["retention_pending"], true);
     let retry = json!({"id":app.config.id(),"snapshot":saved.snapshot,"destination":repo.settings.destination,"confirm":true});
@@ -485,6 +492,45 @@ async fn real_restic_retains_a_failed_recheck_then_retries_only_expiry() -> Resu
         assert_eq!(repo.sync().await?.len(), usize::from(keep) + 1);
         read_marker(root, &repo, &repo.select(&id, &d.snapshot)?, 4).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_refresh_handles_a_brief_competing_lock_without_repeating_the_operation()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let held = runtime::lock_raw(root)?;
+    let input = json!({"retry_cleanup":true});
+    // This guard is checked only after acquiring the real deployment lock.
+    // Reaching it must not start retention or access a repository.
+    let attempt = execute(root, "backup-refresh", &input);
+    tokio::pin!(attempt);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut attempt)
+            .await
+            .is_err()
+    );
+    drop(held);
+    let error = tokio::time::timeout(Duration::from_secs(3), attempt)
+        .await?
+        .unwrap_err();
+    assert!(error.to_string().contains("отдельное решение"));
+    let _job = runtime::lock_raw(root)?;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(4),
+        execute(root, "backup-refresh", &input),
+    )
+    .await?
+    .unwrap_err();
+    assert!(refused.to_string().contains("Уже выполняется операция"));
+    let no_delay = tokio::time::timeout(
+        Duration::from_millis(150),
+        execute(root, "backup-create", &json!({})),
+    )
+    .await?
+    .unwrap_err();
+    assert!(no_delay.to_string().contains("Уже выполняется операция"));
     Ok(())
 }
 

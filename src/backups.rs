@@ -414,7 +414,26 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     if op == "backup-status" {
         return store::status(root, input);
     }
-    let _lock = runtime::lock(root)?;
+    // An index refresh can follow verification while another broker is
+    // publishing a short inventory update. Wait only for lock admission.
+    // Never replay repository access, cleanup or a stop/start operation.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let _lock = loop {
+        match runtime::lock(root) {
+            Ok(held) => break held,
+            Err(error)
+                if op == "backup-refresh"
+                    && matches!(
+                        error.downcast_ref::<fs::TryLockError>(),
+                        Some(fs::TryLockError::WouldBlock)
+                    )
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if op == "backup-save" {
         return store::configure(root, input).await;
     }
@@ -524,6 +543,19 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
     } else {
         String::new()
     };
+    // Serialize writes with the manifest import triggered by a live
+    // backup. Status stays readable while the executor holds this permit.
+    let _slot = if action == "backup-status" {
+        None
+    } else {
+        let slot = node.write_slot().await;
+        if slot.is_err() && action == "backup-create" && data.get("start_before").is_some() {
+            // The scheduler can retry this explicit pre-dispatch refusal
+            // inside its original window, rechecking consent first.
+            bail!("Узел занят");
+        }
+        Some(slot?)
+    };
     let restarting = action == "backup-create" && data["running"] == true && node.broker.enabled();
     let result = node
         .broker
@@ -534,8 +566,7 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
         .await;
     if restarting {
         // Even a failed dump or lost reply can leave new Docker addresses
-        // or a pending publication. Finish any older inventory import first.
-        let _sync = node.background_sync.lock().await;
+        // or a pending publication. Invalidate before releasing the slot.
         node.sync_instances
             .store(true, std::sync::atomic::Ordering::Release);
     }
