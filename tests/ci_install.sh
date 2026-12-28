@@ -11,7 +11,7 @@ binary=$(realpath "$1")
 suite=${2:-all}
 case "$suite" in
     all) ;;
-    apps|server|ssh|proxy-none|proxy-caddy|proxy-traefik)
+    apps|server|data|ssh|proxy-none|proxy-caddy|proxy-traefik)
         [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]] ;;
     *) echo "Unknown installer suite: $suite" >&2; exit 2 ;;
 esac
@@ -104,20 +104,21 @@ run_lab apps python3 -u tests/lab_stream.py
 run_lab apps python3 -u tests/lab_deploy.py
 if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
     run_lab server python3 -u tests/lab_catalog.py
-    run_lab apps python3 -u tests/lab_clients.py
+    # Outline initializes an isolated Restic repository for the data group.
+    run_lab data python3 -u tests/lab_clients.py
     run_lab server python3 -u tests/lab_maintenance.py
     run_lab server python3 -u tests/lab_systemd.py
     run_lab ssh python3 -u tests/lab_os_access.py
     run_lab ssh python3 -u tests/lab_linux_accounts.py
-    run_lab server python3 -u tests/lab_migration.py
+    run_lab data python3 -u tests/lab_migration.py
     if [[ ${ARIVO_CONTAINER_TEST:-} == yes ]]; then
-        run_lab apps python3 -u tests/lab_backup.py
+        run_lab data python3 -u tests/lab_backup.py
     fi
 fi
 run_lab server python3 -u tests/lab_control.py
 run_lab apps python3 -u tests/lab_domains.py
 if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
-    run_lab apps python3 -u tests/lab_network_templates.py
+    run_lab data python3 -u tests/lab_network_templates.py
 fi
 run_lab apps python3 -u tests/lab_remove_instance.py
 run_lab apps python3 -u tests/lab_access.py
@@ -130,7 +131,7 @@ run_lab apps python3 -u tests/lab_examples.py
 run_lab server python3 -u tests/lab_external.py
 run_lab server python3 -u tests/lab_registry.py
 
-if [[ $suite == server || $suite == ssh ]]; then
+if [[ $suite == server || $suite == data || $suite == ssh ]]; then
     "${installer[@]}" arivo uninstall --yes >/dev/null
     [[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
     exit 0

@@ -30,7 +30,7 @@ if [[ $phase == local ]]; then bin="$work/bin"; fi
 app="$bin/arivo"
 tests="$bin/arivo-tests"
 export LLVM_PROFILE_FILE="$work/%m-%p.profraw"
-parts=(core browser apps server ssh proxy-none proxy-caddy proxy-traefik)
+parts=(core browser apps server data ssh proxy-none proxy-caddy proxy-traefik)
 
 build() {
     mkdir -p "$bin"
@@ -127,7 +127,7 @@ case "$phase" in
             browser)
                 ARIVO_UI_COVERAGE="$part/browser" node tests/ui_runner.cjs "$app"
                 ;;
-            apps|server|ssh|proxy-none|proxy-caddy|proxy-traefik)
+            apps|server|data|ssh|proxy-none|proxy-caddy|proxy-traefik)
                 ARIVO_UI_COVERAGE="$part/browser" bash tests/coverage_services.sh "$app" "$work" "$suite"
                 ;;
             *) echo "Unexpected coverage suite: $suite" >&2; exit 2 ;;

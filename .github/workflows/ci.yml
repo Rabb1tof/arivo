@@ -106,8 +106,12 @@ jobs:
         run: |
           echo "ARIVO_TIMING_DIR=$RUNNER_TEMP/timings" >> "$GITHUB_ENV"
           echo "ARIVO_PROXY_CACHE=$RUNNER_TEMP/proxies" >> "$GITHUB_ENV"
-          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/chromium" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/screens"
+          case "$SUITE" in
+            http-ui|browser|apps|data|proxy-none)
+              echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/chromium" >> "$GITHUB_ENV"
+              mkdir -p "$RUNNER_TEMP/screens"
+              ;;
+          esac
       - name: Set up Rust
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
@@ -145,16 +149,14 @@ jobs:
           sh tests/ufw.sh
       - &restore-browser
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: >-
-          github.event_name == 'push' && github.ref_type == 'branch' && !github.event.repository.fork &&
-          (env.SUITE == 'http-ui' || env.SUITE == 'browser' || env.SUITE == 'apps' || env.SUITE == 'proxy-none')
+        if: env.PLAYWRIGHT_BROWSERS_PATH != '' && github.event_name == 'push' && github.ref_type == 'branch' && !github.event.repository.fork
         id: chromium
         with:
           path: ${{ runner.temp }}/chromium
           key: arivo-chromium-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
       - &install-browser
         name: Install and verify pinned Chromium
-        if: env.SUITE == 'http-ui' || env.SUITE == 'browser' || env.SUITE == 'apps' || env.SUITE == 'proxy-none'
+        if: env.PLAYWRIGHT_BROWSERS_PATH != ''
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
           bash tests/ci_browser.sh
@@ -219,7 +221,7 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix:
-        suite: [apps, server, browser, proxy-caddy, proxy-traefik, core, ssh, proxy-none]
+        suite: [apps, server, browser, proxy-caddy, proxy-traefik, core, proxy-none, data, ssh]
     env:
       RUST_TEST_THREADS: '1'
       SUITE: ${{ matrix.suite }}
@@ -236,13 +238,13 @@ jobs:
       - *test-environment
       - &lab-packages
         name: Install disposable lab tools
-        if: matrix.suite == 'core' || matrix.suite == 'apps' || matrix.suite == 'server' || matrix.suite == 'ssh'
+        if: "!startsWith(matrix.suite, 'proxy-') && matrix.suite != 'browser'"
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends restic skopeo python3-yaml python3-venv openssl openssh-client python3-apt python3-asyncssh dpkg-dev apt-utils gnupg
       - &lab-node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: matrix.suite == 'browser' || matrix.suite == 'apps' || matrix.suite == 'proxy-none'
+        if: env.PLAYWRIGHT_BROWSERS_PATH != ''
         with:
           node-version: '24'
           package-manager-cache: false
@@ -518,7 +520,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        suite: [apps, server, proxy-caddy, proxy-traefik, ssh, proxy-none]
+        suite: [apps, server, data, proxy-caddy, proxy-traefik, proxy-none, ssh]
     env:
       ARCH: x86_64
       SUITE: ${{ matrix.suite }}

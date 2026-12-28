@@ -10,8 +10,8 @@ import yaml
 
 
 DIR = Path(__file__).resolve().parents[1] / ".github" / "workflows"
-CI = yaml.load((DIR / "ci.yml").read_text(), Loader=yaml.BaseLoader)
-CATALOG = yaml.load((DIR / "template-updates.yml").read_text(), Loader=yaml.BaseLoader)
+CI = yaml.load((DIR / "ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+CATALOG = yaml.load((DIR / "template-updates.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
 class Workflows(unittest.TestCase):
@@ -64,7 +64,7 @@ class Workflows(unittest.TestCase):
 
     def test_both_binaries_run_every_install_group_and_proxy(self):
         jobs = CI["jobs"]
-        required = {"apps", "server", "ssh", "proxy-none", "proxy-caddy", "proxy-traefik"}
+        required = {"apps", "server", "data", "ssh", "proxy-none", "proxy-caddy", "proxy-traefik"}
         for job, parts in (("install", required), ("coverage-tests", required | {"core", "browser"})):
             strategy = jobs[job]["strategy"]
             suites = strategy["matrix"]["suite"]
@@ -74,18 +74,18 @@ class Workflows(unittest.TestCase):
         self.assertEqual(jobs["coverage"]["needs"], ["revision", "coverage-build", "coverage-tests"])
         self.assertNotIn("arivo-linux-", str(jobs["coverage-tests"]))
         self.assertNotIn("arivo-instrumented", str(jobs["install"]))
-        coverage = Path(__file__).with_name("coverage.sh").read_text()
+        coverage = Path(__file__).with_name("coverage.sh").read_text(encoding="utf-8")
         suites = re.search(r"^parts=\(([^)]+)\)$", coverage, re.M).group(1).split()
         self.assertCountEqual(suites, jobs["coverage-tests"]["strategy"]["matrix"]["suite"])
 
     def test_installer_preserves_shared_fixtures_and_all_lab_entry_points(self):
-        source = Path(__file__).with_name("ci_install.sh").read_text()
+        source = Path(__file__).with_name("ci_install.sh").read_text(encoding="utf-8")
         calls = re.findall(r"^\s*(?:run_lab (\w+) )?(?:/usr/bin/)?python3 -u tests/lab_(\w+)\.py",
                            source, re.M)
         expected = {
-            "apps": "services ports monitoring stream deploy clients backup domains network_templates "
-                    "remove_instance access examples",
-            "server": "catalog maintenance systemd migration control git ssh_git cleanup external registry",
+            "apps": "services ports monitoring stream deploy domains remove_instance access examples",
+            "server": "catalog maintenance systemd control git ssh_git cleanup external registry",
+            "data": "clients migration backup network_templates",
             "ssh": "os_access linux_accounts",
             "": "bootstrap lan uninstall panel_container",
         }
