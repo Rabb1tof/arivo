@@ -1,6 +1,46 @@
-import { $, html, paint, heading, button, icon, empty } from './components.js';
+import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
 import { state, call, stream } from './client.js';
 import { downloadDialog } from './downloads.js';
+import { dockerStorage } from './docker-logs.js';
+
+export function logStorage(sources, node = state.node) {
+  if (
+    node !== state.node ||
+    (state.member && state.access?.role !== 'owner') ||
+    state.nodes.find((n) => n.id === node)?.control === false
+  )
+    return '';
+  if (sources.some((id) => id.startsWith('systemd:')))
+    return button('system-log-storage', 'Хранение логов', { symbol: 'disk' });
+  return dockerStorage(sources);
+}
+
+on('system-log-storage', () => {
+  dialog(
+    'Хранение логов службы',
+    html`<div class="col">
+      <div class="col tight">
+        <b>Вывод в журнал systemd</b>
+        <span
+          >В «Настроить очистку» выберите «Системный журнал». Срок хранения общий для всех служб
+          сервера, включая SSH. Удалить из него записи только одной программы нельзя.</span
+        >
+      </div>
+      <div class="col tight">
+        <b>Приложение пишет в файл</b>
+        <span
+          >Для старых логов в /var/log выберите «Журналы служб». Если у программы своя папка, в
+          разделе «Папки приложений» укажите её путь, например /srv/shop/logs. Открытые файлы
+          пропускаются.</span
+        >
+      </div>
+      <small>Начните с отчёта. Переход к настройкам ничего не удаляет.</small>
+      <div>
+        ${button('go', 'Диски и очистка', { id: 'cleanup', symbol: 'disk', kind: 'primary' })}
+      </div>
+    </div>`,
+  );
+});
 
 // Exact short-iso messages from PID 1 only. A failed operation, a worker's
 // own output, extra diagnostic text and similar unit names remain visible.
@@ -23,6 +63,7 @@ export function logView(name, sources, header = '', node = state.node) {
           <span id="live" class="good">Подключение…</span><small id="line-count"></small>
         </div>
         <div class="actions">
+          ${logStorage(sources, node)}
           <button type="button" class="btn" id="save-logs">
             ${icon('download', 16)} Скачать логи
           </button>

@@ -36,6 +36,7 @@ function panel(data, node) {
   const known = +data.size_bytes > 0 && +data.files > 0;
   return html`
     ${facts([
+      ...(controlled ? [['Инстанс', instance]] : []),
       ['Управление', owner || 'Нет данных'],
       ['Драйвер Docker', driver === 'other' ? 'Другой драйвер' : driver],
       ...(rotating

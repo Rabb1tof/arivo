@@ -1,5 +1,4 @@
 import { instanceState } from './instance-state.js';
-import { dockerStorage } from './docker-logs.js';
 import { clientButton, refreshClientNode } from './client-access.js';
 import { shortReference, reference } from './components.js';
 import { bindingLabel } from './container-ports.js';
@@ -40,7 +39,7 @@ import {
 import { state, call, mutate, go, refresh } from './client.js';
 import { stopMessage } from './infrastructure.js';
 import { nodeName, unavailable } from './targets.js';
-import { logView } from './logs.js';
+import { logView, logStorage } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
 import { deploying, pending, currentTask, taskBadge, submitTask } from './deployments.js';
@@ -430,7 +429,7 @@ export async function project(signal) {
               }
             </div>`,
           )}
-          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${instanceState(p) === 'running' ? dockerStorage(p.runtime.targets || []) : ''}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
+          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${p.method === 'systemd' || instanceState(p) === 'running' ? logStorage(p.runtime.targets || []) : ''}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
           ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}${personalButton(p)}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>

@@ -860,7 +860,10 @@ export async function editor(signal) {
         }
       }
       if (edit && state.tab === 'variables') $('#variables')?.focus();
-      if (edit && state.tab === 'logs' && p.method !== 'systemd') f.elements.log_size_mib.focus();
+      if (edit && state.tab === 'logs' && p.method !== 'systemd') {
+        f.querySelector('[data-rotation]').scrollIntoView({ block: 'center' });
+        f.elements.log_size_mib.focus({ preventScroll: true });
+      }
     },
   };
 }

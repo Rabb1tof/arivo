@@ -578,7 +578,19 @@ module.exports = async function deploymentReview(browser) {
         ...app('stack', '', []),
         runtime: { running: true, primary: 'docker:web', targets: ['docker:web', 'docker:helper'] },
       };
-      await page.route(url + 'projects', (r) => r.fulfill({ json: [single, stack] }));
+      const unit = {
+        ...single,
+        project: 'weather',
+        id: 'weather:direct',
+        instance: 'direct',
+        method: 'systemd',
+        runtime: {
+          running: true,
+          primary: 'systemd:weather.service',
+          targets: ['systemd:weather.service'],
+        },
+      };
+      await page.route(url + 'projects', (r) => r.fulfill({ json: [single, stack, unit] }));
       await page.route(url + 'services', (r) =>
         r.fulfill({
           json: {
@@ -591,6 +603,15 @@ module.exports = async function deploymentReview(browser) {
                 state: 'running',
                 running: true,
                 manage: false,
+              },
+              {
+                id: 'docker:arivo-0000000000001234-api-1',
+                kind: 'docker',
+                name: 'arivo-0000000000001234-api-1',
+                stack: 'arivo-0000000000001234',
+                managed_by: stack.id,
+                state: 'running',
+                running: true,
               },
             ],
             version: 200,
@@ -633,6 +654,30 @@ module.exports = async function deploymentReview(browser) {
         return r.fulfill({ json: single });
       });
       const slot = by('dialog [data-log-limits]');
+      await page.setViewportSize({ width: 360, height: 800 });
+      await page.goto(origin + '/#services/docker');
+      const search = by('#service-query');
+      await search.fill('stack:prod');
+      const service = by('[data-service="docker:arivo-0000000000001234-api-1"]');
+      await service.waitFor();
+      assert.equal(await by('[data-service]').count(), 1);
+      assert.match(await service.locator('.svcName b').innerText(), /stack:prod.*api-1/);
+      assert.match(await service.innerText(), /arivo-0000000000001234-api-1/);
+      await search.clear();
+      await page.goto(origin + '/#project/weather%3Adirect');
+      await by('#view:not([aria-busy]) .projectHeader').filter({ hasText: 'weather' }).waitFor();
+      await click('system-log-storage');
+      const native = by('dialog[open]');
+      assert.match(await native.innerText(), /всех служб/);
+      assert.match(await native.innerText(), /Папки приложений/);
+      assert.equal(await native.locator('[data-action=go][data-id=cleanup]').count(), 1);
+      assert.equal(await native.locator('form,[data-action=confirm]').count(), 0);
+      assert(await native.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await page.keyboard.press('Escape');
+      assert.deepEqual(reads, []);
+      console.log(
+        'ok  search linked containers by project and explain shared systemd retention before any action',
+      );
       await page.goto(origin + '/#workload/docker%3Aexternal');
       await click('docker-storage');
       await slot.filter({ hasText: 'системный журнал' }).waitFor();
@@ -656,6 +701,7 @@ module.exports = async function deploymentReview(browser) {
       await click('docker-storage');
       await slot.filter({ hasText: 'json-file' }).waitFor();
       assert.match(await slot.innerText(), /28/);
+      assert.match(await slot.innerText(), /rotation:prod/);
       await click('edit-log-rotation');
       const size = by('#deploy-form [name=log_size_mib]');
       const amount = by('#deploy-form [name=log_files]');
