@@ -1147,10 +1147,21 @@ on('review-op', (id) => {
   if (row.operation === 'node.dependency-branch') {
     return reviewDependencyBranch(row, title(row.node), refreshBell);
   }
-  const values = Object.entries(row.summary || {}).map(([k, v]) => [
-    names[k.replace('config.', '')] || k,
-    typeof v === 'string' ? v : JSON.stringify(v),
-  ]);
+  const values = Object.entries(row.summary || {}).map(([k, v]) => {
+    if (row.operation === 'node.access-log-save' && Array.isArray(v)) {
+      const list = v.join(', ');
+      return [
+        k,
+        v.length > 4 || list.length > 128
+          ? html`<details class="break">
+              <summary>Показать список · ${v.length}</summary>
+              ${list}
+            </details>`
+          : list,
+      ];
+    }
+    return [names[k.replace('config.', '')] || k, typeof v === 'string' ? v : JSON.stringify(v)];
+  });
   dialog(
     'Проверить план',
     html`<div class="col">
@@ -1171,7 +1182,7 @@ function impact(row) {
   if (row.operation === 'panel.disable-fleet')
     return 'Работа приложений продолжится. Чтобы возобновить приём, создайте новое приглашение с тем же адресом и портом.';
   if (row.operation === 'node.access-log-save')
-    return 'Сверьте состав данных и сохранность истории. При смене источника может перезапуститься прокси.';
+    return 'Сверьте источники и историю. Фильтры проектов и доменов действуют вместе только для запросов через прокси. При смене источника возможен перезапуск прокси.';
   if (row.operation === 'node.access-log-clear')
     return 'Удалится вся история обращений выбранного сервера. Это действие нельзя отменить.';
   if (row.operation === 'node.client-issue')

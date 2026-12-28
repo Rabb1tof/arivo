@@ -45,6 +45,35 @@ class Delegation(unittest.TestCase):
         self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
         return reply["key"]["id"],reply["token"]
 
+    def test_owner_reviews_all_project_and_domain_filters_before_proxy_logging(self):
+        _,token=self.issue(policy(zones=["requests"],rights=["read","change"],mode="allow"))
+        initial=self.owner.node("access-log-settings")
+        def proposed(projects,domains):
+            settings=initial["settings"]|dict(enabled=True,panel=False,proxy=True,projects=projects,domains=domains)
+            proposal=operation(settings=settings,revision=initial["revision"],confirm=True)
+            result=machine(self.owner,token,"control/nodes/local/access-log-save",proposal,202)
+            inbox=self.owner.send("panel/inbox",{"action":"list"})
+            pending=next(v for v in inbox["items"] if v.get("operation_id")==result["operation_id"])
+            self.assertTrue(pending["can_decide"])
+            self.assertEqual(pending["summary"],result["summary"])
+            self.owner.send("panel/decision",dict(id=result["operation_id"],approve=False))
+            return pending["summary"]
+
+        limited=proposed(["shop"],[])
+        all_sites=proposed([],[])
+        self.assertNotEqual(limited,all_sites)
+        self.assertEqual(all_sites["Проекты через прокси"],"Все проекты")
+        self.assertEqual(all_sites["Домены через прокси"],"Все домены")
+        self.assertEqual(limited["Проекты через прокси"],["shop"])
+        projects=[f"app{i}" for i in range(128)]
+        domains=[f"d{i}.example.org" for i in range(128)]
+        many=proposed(projects,domains)
+        self.assertEqual(many["Проекты через прокси"],projects)
+        self.assertEqual(many["Домены через прокси"],domains)
+        self.assertNotIn("settings.domains",many)
+        self.assertNotIn("revision",many)
+        self.assertEqual(self.owner.node("access-log-settings")["revision"],initial["revision"])
+
     def test_history_retention_and_nested_visibility_use_one_complete_policy(self):
         self.owner.node("access-log-save",operation(settings=dict(enabled=True,panel=True,full_ip=True),confirm=True))
         before=self.owner.node("access-log-settings")

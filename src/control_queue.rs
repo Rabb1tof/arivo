@@ -204,11 +204,20 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 "Выключено"
             }
         };
+        let filter = |items: &[String], all: &str| {
+            if items.is_empty() {
+                json!(all)
+            } else {
+                json!(items)
+            }
+        };
         state["launch"] = json!({
             "История":if reset{"Удалится вся история обращений всех приложений на сервере"}else{"Сохраняется в пределах выбранных лимитов"},
             "Сбор":choice(next.enabled),"Полные IP":choice(next.full_ip),
             "Учётные записи":choice(next.identify),"Распознавание клиентов":choice(next.user_agent),
             "Тип сети":choice(next.network),"Источники":format!("Панель · {}, прокси · {}",choice(next.panel),choice(next.proxy)),
+            "Проекты через прокси":filter(&next.projects,"Все проекты"),
+            "Домены через прокси":filter(&next.domains,"Все домены"),
             "Хранение":format!("{} дн., до {} МиБ",next.days,next.mib)
         });
     }
@@ -554,6 +563,19 @@ async fn prepare(
             "Действие":checked["title"],
             "Получатель":checked["recipient"],"Последствия":checked["impact"]});
     }
+    if op.name == "bind-domains" {
+        if let Some(running) = data.get("direct_running") {
+            details["Простой"] = json!(match running.as_bool() {
+                Some(true) => "Инстанс может перезапуститься сразу после подтверждения",
+                Some(false) => "Только для остановленного инстанса",
+                None => bail!("Сверьте состояние инстанса перед изменением прямого порта"),
+            });
+        } else if data.get("direct_public").is_some() {
+            details["Простой"] = json!(
+                "При смене прямого доступа возможен немедленный перезапуск. Сверьте инстанс перед подтверждением"
+            );
+        }
+    }
     if matches!(op.name, "package-install" | "package-upgrade") {
         details["Начало окна"] = json!(data["start"].as_i64());
         details["Пакеты"] = json!(
@@ -794,7 +816,12 @@ async fn prepare(
             details["Каталог"] = state["available"]["label"].clone();
         }
     }
-    if let Some(fields) = review.as_object() {
+    if op.name == "access-log-save" {
+        // Only the validated, complete policy describes the requested scope.
+        // Generic summaries cap arrays at 32 items and call revision a commit.
+        ensure!(review.is_object(), "Заново проверьте настройки журнала");
+        details = review;
+    } else if let Some(fields) = review.as_object() {
         for (name, value) in fields {
             ensure!(
                 name.len() <= 256 && value.is_string(),

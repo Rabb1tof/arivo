@@ -282,6 +282,34 @@ module.exports = async function operationsReview(browser) {
     );
     console.log('ok  approving owner gets the exact invitation once and does not persist the code');
 
+    const allDomains = Array.from({ length: 128 }, (_, i) => 'app' + i + '.example.test');
+    await intercept('panel/inbox', () => ({
+      unread: 0,
+      decisions: 1,
+      items: [
+        {
+          ...invitation,
+          id: 'history',
+          operation_id: 'history',
+          operation: 'node.access-log-save',
+          title: 'Настроить сбор обращений',
+          summary: { 'Проекты через прокси': 'Все проекты', 'Домены через прокси': allDomains },
+        },
+      ],
+    }));
+    const previousSize = page.viewportSize();
+    await page.setViewportSize({ width: 360, height: 800 });
+    await act('inbox').click();
+    await act('review-op').click();
+    await by('dialog dd').filter({ hasText: 'Все проекты' }).waitFor();
+    await by('dialog summary').filter({ hasText: 'Показать список · 128' }).press('Enter');
+    const expanded = by('dialog details[open]');
+    assert.match(await expanded.innerText(), /app127\.example\.test/);
+    assert(await by('dialog[open]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await close();
+    await page.setViewportSize(previousSize);
+    console.log('ok  proxy log approval shows the full list and unrestricted projects on mobile');
+
     await go('jobs');
     await by('[data-action=job-detail][data-id=retired]').click();
     await by('[data-probe-history]').filter({ hasText: 'Last confirmed probe' }).waitFor();

@@ -723,7 +723,10 @@ async fn obsolete_publication_is_refused_by_editor_api_and_locked_executor_even_
         crate::runtime::bind_addresses(
             root,
             "api:prod",
-            &stamp,
+            crate::runtime::BindingReview {
+                config: &stamp,
+                direct_running: None
+            },
             before.config.domains.clone(),
             18080,
             false,

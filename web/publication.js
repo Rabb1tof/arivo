@@ -1,4 +1,5 @@
 import { instanceState } from './instance-state.js';
+import { serverProxy } from './proxy.js';
 import { privateDns, headscale } from './network-templates.js';
 import { fixedPrimary } from './domain-policy.js';
 import {
@@ -45,8 +46,37 @@ export function editRevision(project) {
     ])
   );
 }
-export const expectedBinding = (p) =>
-  p.config_version ? { expected_config: p.config_version } : {};
+export const directLegacyHint =
+  'Старый агент не умеет сверять состояние в момент изменения. Если к этому моменту приложение работает, оно может перезапуститься сразу. Для полной проверки обновите агент.';
+export function expectedBinding(p, direct = false) {
+  if (!p.config_version) return {};
+  return {
+    expected_config: p.config_version,
+    ...(direct ? { direct_running: p.runtime.running } : {}),
+  };
+}
+
+// A port change without a reverse proxy may stop and recreate the process.
+// Old agents can only be checked from the client, so re-read the mode too.
+export async function verifyDirectBinding(p, opened, node) {
+  const running = instanceState(p);
+  if (!['running', 'stopped'].includes(running))
+    throw Error('Состояние инстанса не подтверждено. Обновите страницу и повторите проверку.');
+  if (running !== opened)
+    throw Error(
+      'Состояние инстанса изменилось. Обновите страницу и заново проверьте условия перезапуска.',
+    );
+  const proxy = await serverProxy(undefined, node);
+  if (
+    proxy?.engine !== 'none' ||
+    proxy.managed === false ||
+    proxy.pending ||
+    proxy.transition?.state === 'running'
+  )
+    throw Error(
+      'Режим сети изменился или ожидает подтверждения. Сначала проверьте настройки прокси.',
+    );
+}
 export function directRisk(method) {
   return (
     'Доступ по IPv4 без прокси. HTTP не шифруется. Любой, кто может подключиться к порту, попадёт в приложение. ' +
@@ -195,6 +225,8 @@ function directAccess(p, canEdit) {
     data-direct-access
     data-binding-node="${state.node}"
     data-binding-version="${editRevision(p)}"
+    data-direct-state="${instanceState(p)}"
+    data-legacy="${String(!p.config_version)}"
   >
     <div class="spread wrap">
       <b>${published ? 'Прямой доступ' : 'Только на сервере'}</b>
@@ -373,7 +405,13 @@ function bindingSource(el) {
     el.closest('#view[aria-busy]')
   )
     throw Error('Сервер изменился. Откройте настройки заново.');
-  return { node: state.node, revision: box.dataset.bindingVersion, el };
+  return {
+    node: state.node,
+    revision: box.dataset.bindingVersion,
+    directState: box.dataset.directState,
+    legacy: box.dataset.legacy === 'true',
+    el,
+  };
 }
 function activeBinding(source, control) {
   return (
@@ -389,6 +427,10 @@ async function currentBinding(id, source, control) {
   if (!activeBinding(source, control)) return;
   if (!p || editRevision(p) !== source.revision || instanceState(p) === 'recovery')
     throw Error('Адреса инстанса изменились. Обновите страницу и проверьте порты заново.');
+  if (source.directState) {
+    await verifyDirectBinding(p, source.directState, source.node);
+    if (!activeBinding(source, control)) return;
+  }
   return p;
 }
 on('bind-local', (id, el) => unpublish(id, el, true, true));
@@ -433,7 +475,16 @@ async function publish(id, el, direct) {
         )}
         <div class="port-status" role="status"></div>
         <div class="warn">${direct ? directRisk(p.method) : publicationHint}</div>
-        ${direct ? html`<div class="row"><b>${p.runtime.running ? 'Инстанс перезапустится без пересборки.' : 'Порт откроется при запуске.'}</b>${help(cookieHint, 'Фильтрация и cookie')}</div>` : ''}
+        ${
+          direct
+            ? html`<div class="row">
+                  <b
+                    >${p.runtime.running ? 'Порт откроется сразу. Инстанс перезапустится без пересборки.' : 'Порт откроется при запуске.'}</b
+                  >${help(cookieHint, 'Фильтрация и cookie')}
+                </div>
+                ${source.legacy ? html`<small class="warn">${directLegacyHint}</small>` : ''}`
+            : ''
+        }
       `,
       p.publish ? 'Изменить порт' : 'Опубликовать порт',
       id,
@@ -464,7 +515,12 @@ onForm('publication', async (data, f, id) => {
       throw Error('Порт изменился. Проверьте настройки.');
     const updated = await submitTask(
       'bind-domains',
-      { id, publish, ...expectedBinding(f.original), ...(f.direct ? { direct_public: true } : {}) },
+      {
+        id,
+        publish,
+        ...expectedBinding(f.original, f.direct),
+        ...(f.direct ? { direct_public: true } : {}),
+      },
       { id, method: f.dataset.method },
       source.node,
     );
@@ -485,20 +541,25 @@ onForm('publication', async (data, f, id) => {
 on('unpublish-port', (id, el) => unpublish(id, el, false));
 function unpublish(id, el, direct, localOnly = false) {
   const source = bindingSource(el);
+  const message = localOnly
+    ? 'Arivo привяжет localhost с тем же релизом и откроет порт только на этом сервере.'
+    : direct
+      ? 'Подключения с других устройств перестанут работать. Локальный порт останется доступен на сервере.'
+      : 'Ссылки по IP и порту перестанут работать. Приложение и его домены останутся доступными внутри настроенных сетей.';
+  const effect =
+    source.directState === 'running'
+      ? 'Запущенный инстанс перезапустится без пересборки.'
+      : 'Инстанс останется остановленным.';
   confirmAction(
     localOnly ? 'Привязать localhost?' : 'Закрыть порт · ' + id + '?',
-    localOnly
-      ? 'Arivo перезапустит инстанс с тем же релизом и откроет порт только на этом сервере.'
-      : direct
-        ? 'Подключения с других устройств перестанут работать. Запущенный инстанс перезапустится, локальный порт останется доступен на сервере.'
-        : 'Ссылки по IP и порту перестанут работать. Приложение и его домены останутся доступными внутри настроенных сетей.',
+    direct ? message + ' ' + (source.legacy ? directLegacyHint : effect) : message,
     localOnly ? 'Привязать' : 'Закрыть порт',
     async () => {
       const project = await currentBinding(id, source, confirm);
       if (!project) return;
       await submitTask(
         'bind-domains',
-        { id, publish: 0, ...expectedBinding(project) },
+        { id, publish: 0, ...expectedBinding(project, direct) },
         { id, method: 'HTTP' },
         source.node,
       );

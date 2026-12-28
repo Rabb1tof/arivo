@@ -78,6 +78,9 @@ def mutate(p, operation, expected=200, **args):
         current=next((v for v in p.node("projects") if v["id"]==args["id"]),None)
         if current and current.get("config_version"):
             args["expected_config"]=current["config_version"]
+            if "publish" in args and "direct_running" not in args and p.node("proxy")["engine"] == "none":
+                assert not current["runtime"].get("unknown"), "Direct access requires live runtime data"
+                args["direct_running"] = current["runtime"]["running"]
     return p.node(operation, dict(request_id=str(uuid.uuid4()), **args), expected=expected)
 
 

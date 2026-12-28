@@ -94,6 +94,41 @@ class Maintenance(unittest.TestCase):
         machine(self.owner,token,"control/panel/job-save",operation(job=spec),403)
         machine(self.owner,token,"control/panel/software",{"node":"local"},403)
 
+    def test_failed_privacy_reset_keeps_settings_and_history_consistent(self):
+        node = self.owner.node
+        node("access-log-save", operation(settings=dict(enabled=True, full_ip=True, identify=True), confirm=True))
+        node("overview")
+        before = node("access-log-settings")
+        prior = node("access-log-full")["items"]
+        self.assertTrue(any(row["actor"] == "owner" and row["client"] == "127.0.0.1" for row in prior))
+        reset = operation(settings=dict(enabled=True), confirm=True,
+                          revision=before["revision"], clear_history=True)
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TRIGGER deny_reset BEFORE DELETE ON requests "
+                       "BEGIN SELECT RAISE(FAIL,'controlled'); END")
+        try:
+            node("access-log-save", reset, 400)
+            current = node("access-log-settings")
+            self.assertEqual(current["revision"], before["revision"])
+            self.assertEqual(current["settings"], before["settings"])
+            self.assertEqual(node("access-log-full")["items"], prior)
+            with sqlite3.connect(self.db) as db:
+                saved, = db.execute("SELECT v FROM kv WHERE k='request-policy'").fetchone()
+                self.assertEqual(json.loads(saved), before["settings"])
+        finally:
+            with sqlite3.connect(self.db) as db:
+                db.execute("DROP TRIGGER deny_reset")
+        node("access-log-save", reset)
+        node("access-log-save", reset, 400)
+        self.assertEqual(node("access-log")["items"], [])
+        node("overview")
+        revision = node("access-log-settings")["revision"]
+        node("access-log-save", operation(settings=before["settings"], revision=revision, confirm=True))
+        after = node("access-log-full")["items"]
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0]["client"], "127.0.0.×")
+        self.assertEqual(after[0]["actor"], "")
+
     def test_clients_are_claims_and_denied_requests_have_a_verified_stage(self):
         node = self.owner.node
         settings = dict(enabled=True, panel=True, user_agent=True, identify=True)

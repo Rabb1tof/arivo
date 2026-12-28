@@ -418,6 +418,79 @@ class Controlled(PanelCase):
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
 
+    def test_direct_publication_binds_confirmed_downtime_through_api_and_mcp(self):
+        access = policy(zones=["applications", "network"], rights=["read", "change"], mode="ask")
+        self.engine.features.extend(["apps", "network"])
+        token = self.panel("api-keys", action="create", name="direct-port", policy=access)["token"]
+        http = machine(self.owner, token, "openapi.json")["paths"]["/nodes/{node}/bind-domains"]
+        schema = http["post"]["requestBody"]["content"]["application/json"]["schema"]
+        tools = machine(self.owner, token, "mcp",
+                        dict(jsonrpc="2.0", id=3, method="tools/list", params={}))["result"]["tools"]
+        mcp = next(v for v in tools if v["name"] == "node_bind_domains")["inputSchema"]
+        for contract in (schema, mcp):
+            self.assertIn("expected_config", contract["required"])
+            field = contract["properties"]["direct_running"]
+            self.assertEqual(field["type"], "boolean")
+            self.assertIn("перезапуск", field["description"])
+
+        observed = "running"
+        sent = []
+        respond = self.engine.response
+        with sqlite3.connect(self.db) as db:
+            item = json.loads(db.execute("SELECT v FROM kv WHERE k='instance:shop:prod'").fetchone()[0])
+        item["config"].update(port=8080, direct=True)
+
+        def save():
+            with sqlite3.connect(self.db) as db:
+                db.execute("UPDATE kv SET v=? WHERE k='instance:shop:prod'", (json.dumps(item),))
+            self.owner.node("services", {"refresh": True})
+
+        def observe(msg):
+            if msg["op"] == "bind":
+                sent.append((msg["publish"], msg.get("direct_running")))
+                item["config"].update(publish=msg["publish"], direct_public=msg["direct_public"])
+                return item
+            rows = respond(msg)
+            if msg["op"] == "inventory":
+                next(row for row in rows if row["name"] == "shop")["state"] = observed
+            return rows
+
+        self.engine.response = observe
+        save()
+        project = self.owner.node("projects")[0]
+        body = dict(id=project["id"], publish=18083, direct_public=True,
+                    expected_config=project["config_version"])
+        for missing in ({}, {"direct_running":None}, {"direct_running":"false"}, {"direct_running":False}):
+            self.owner.node("bind-domains", operation(**(body | missing)), 400)
+        path = "control/nodes/local/bind-domains"
+        pending = machine(self.owner, token, path, operation(**body, direct_running=True), 202)
+        self.assertIn("перезапуститься", pending["summary"]["Простой"])
+        observed = "unknown"
+        save()
+        self.assertTrue(self.owner.node("projects")[0]["runtime"]["unknown"])
+        self.owner.node("bind-domains", operation(**body, direct_running=True), 400)
+        self.panel("decision", 400, id=pending["operation_id"], approve=True)
+        self.assertEqual(sent, [])
+        observed = "running"
+        save()
+        pending = machine(self.owner, token, path, operation(**body, direct_running=True), 202)
+        self.panel("decision", id=pending["operation_id"], approve=True)
+        self.assertEqual(sent, [(18083, True)])
+        observed = "exited"
+        item["runtime"]["running"] = False
+        save()
+        stopped = self.owner.node("projects")[0]
+        query = operation(node="local", id=project["id"], publish=0, direct_running=False,
+                          expected_config=stopped["config_version"])
+        rpc = dict(jsonrpc="2.0", id=7, method="tools/call",
+                   params=dict(name="node_bind_domains", arguments=query))
+        result = machine(self.owner, token, "mcp", rpc)["result"]
+        self.assertFalse(result["isError"])
+        removal = json.loads(result["content"][0]["text"])
+        self.assertIn("остановленного", removal["summary"]["Простой"])
+        self.panel("decision", id=removal["operation_id"], approve=True)
+        self.assertEqual(sent, [(18083, True), (0, False)])
+
     def test_backup_create_asks_owner_and_rechecks_the_exact_destination(self):
         access = policy(zones=["applications", "backups"], rights=["read", "change"], mode="ask")
         token = self.panel("api-keys", action="create", name="approve-backup", policy=access)["token"]

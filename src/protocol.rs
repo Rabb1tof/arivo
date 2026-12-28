@@ -237,6 +237,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         ],
         "bind-domains" => &[
             ("expected_config", "string", true),
+            ("direct_running", "boolean", false),
             ("domains", "strings", false),
             ("previous_domains", "strings", false),
             ("publish", "integer", false),
@@ -799,6 +800,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "bind-domains" => {
             fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Текущая config_version инстанса из projects. Повторно получите настройки при конфликте."});
+            fields["direct_running"] = json!({"type":"boolean","description":"Только при proxy.engine=none укажите runtime.running из свежего projects. true разрешает немедленный перезапуск, false допускает изменение только остановленного инстанса. При runtime.unknown=true дождитесь проверки. Для Caddy и Traefik поле не передавайте."});
         }
         "placement-stop" => {
             fields["confirm_stop"] = json!({"const":true,"description":"Подтвердите остановку источника. Внешний прокси требует отдельной проверки владельцем на странице размещения."});

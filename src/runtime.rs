@@ -2117,10 +2117,43 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
         }
     }
 }
+pub(crate) const BIND_MODE: &str = "Режим публикации изменился или не подтверждён. Обновите страницу. Для API передайте direct_running только при работе без прокси";
+pub(crate) const BIND_STATE: &str = "Состояние инстанса изменилось или не подтверждено. Обновите страницу и заново проверьте условия перезапуска";
+
+pub(crate) struct BindingReview<'a> {
+    pub config: &'a str,
+    /// None selects proxy-only changes. Direct ports can restart the process.
+    pub direct_running: Option<bool>,
+}
+
+async fn check_direct_state(root: &Path, item: &Deployment, expected: bool) -> Result<()> {
+    ensure!(item.runtime.running == expected, BIND_STATE);
+    if item.config.method == Method::Systemd {
+        ensure!(
+            native_state(root, item).await.context(BIND_STATE)? == expected,
+            BIND_STATE
+        );
+    } else {
+        let mut observed = item.clone();
+        let state = crate::containers::recovery::inspect(root, &mut observed)
+            .await
+            .context(BIND_STATE)?;
+        if expected {
+            ensure!(state.complete, BIND_STATE);
+            state.verify_ports(&observed).await.context(BIND_STATE)?;
+        } else {
+            // A partial stack or an exited process with a restart policy
+            // cannot be treated as a confirmed stopped deployment.
+            ensure!(state.ids.is_empty(), BIND_STATE);
+        }
+    }
+    Ok(())
+}
+
 pub async fn bind_addresses(
     root: &Path,
     id: &str,
-    expected_config: &str,
+    review: BindingReview<'_>,
     domains: Vec<String>,
     publish: u16,
     redirect_aliases: bool,
@@ -2129,13 +2162,23 @@ pub async fn bind_addresses(
     let _lock = lock(root)?;
     let mut item = active(root, id)?;
     ensure!(
-        item.config_version() == expected_config,
+        item.config_version() == review.config,
         crate::deploy::STALE_CONFIG
     );
     ensure!(
-        !item.runtime.publication_pending,
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
         "Сначала повторите запуск или остановите инстанс после ошибки публикации"
     );
+    // The engine, revision and live process are all checked under the same
+    // deployment lock, before changing the port file or withdrawing a route.
+    ensure!(
+        (crate::gateway::engine(root)? == crate::gateway::Engine::None)
+            == review.direct_running.is_some(),
+        BIND_MODE
+    );
+    if let Some(expected) = review.direct_running {
+        check_direct_state(root, &item, expected).await?;
+    }
     let previous = item.clone();
     item.config.check_domain_change(&domains)?;
     item.config.domains = domains;

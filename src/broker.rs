@@ -172,6 +172,8 @@ pub enum Task {
         id: String,
         #[serde(default)]
         expected_config: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_running: Option<bool>,
         domains: Vec<String>,
         #[serde(default)]
         redirect_aliases: bool,
@@ -747,6 +749,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Bind {
             id,
             expected_config,
+            direct_running,
             domains,
             publish,
             redirect_aliases,
@@ -755,7 +758,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             crate::runtime::bind_addresses(
                 root,
                 &id,
-                &expected_config,
+                crate::runtime::BindingReview {
+                    config: &expected_config,
+                    direct_running,
+                },
                 domains,
                 publish,
                 redirect_aliases,

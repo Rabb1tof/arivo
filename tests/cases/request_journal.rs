@@ -1,0 +1,403 @@
+//! Temporary SQLite and local broker transcripts only. Never start a proxy.
+use super::*;
+
+fn sample() -> Event {
+    Event {
+        ts: now(),
+        origin: "panel".into(),
+        client: "192.0.2.9".into(),
+        actor: "sample-owner".into(),
+        user_agent: "sample-client".into(),
+        ..Event::default()
+    }
+}
+
+async fn loaded() -> Result<(Journal, Store, Value)> {
+    let log = Journal::default();
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    log.call(&db,&Client(None),"access-log-save",json!({
+        "settings":{"enabled":true,"identify":true,"user_agent":true,"full_ip":true},"confirm":true
+    })).await?;
+    log.accept(sample());
+    log.flush(&db).await?;
+    log.accept(sample());
+    let view = log
+        .call(&db, &Client(None), "access-log-settings", json!({}))
+        .await?;
+    let reset = json!({"settings":{"enabled":true},"confirm":true,"revision":view["revision"],"clear_history":true});
+    Ok((log, db, reset))
+}
+
+async fn block_deletion(db: &Store) -> Result<()> {
+    db.run(|c| {
+        Ok(c.execute_batch(
+            "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON requests
+        BEGIN SELECT RAISE(FAIL,'controlled'); END;",
+        )?)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn privacy_reset_rolls_back_policy_and_buffer_together_on_failed_delete() -> Result<()> {
+    let (log, db, reset) = loaded().await?;
+    let client = Client(None);
+    block_deletion(&db).await?;
+    assert!(
+        log.call(&db, &client, "access-log-save", reset.clone())
+            .await
+            .is_err()
+    );
+    let old = log
+        .call(&db, &client, "access-log-settings", json!({}))
+        .await?;
+    assert_eq!(old["revision"], reset["revision"]);
+    assert!(
+        old["settings"]["full_ip"] == true
+            && db
+                .load::<Settings>("request-policy")
+                .await?
+                .unwrap()
+                .full_ip
+    );
+    assert_eq!(log.buffer.lock().unwrap().len(), 1);
+    assert_eq!(
+        db.run(
+            |c| Ok(c.query_row("SELECT COUNT(*) FROM requests", [], |row| row
+                .get::<_, i64>(0))?)
+        )
+        .await?,
+        1
+    );
+    db.run(|c| Ok(c.execute_batch("DROP TRIGGER fail_delete")?))
+        .await?;
+    log.call(&db, &client, "access-log-save", reset.clone())
+        .await?;
+    assert!(
+        log.call(&db, &client, "access-log-save", reset)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        log.call(&db, &client, "access-log", json!({})).await?["items"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_flush_or_manual_clear_preserves_the_pending_batch() -> Result<()> {
+    let (log, db, _) = loaded().await?;
+    log.missing.store(3, Ordering::Relaxed);
+    db.run(|c| {
+        Ok(c.execute_batch(
+            "CREATE TEMP TRIGGER fail_append BEFORE INSERT ON requests
+        BEGIN SELECT RAISE(FAIL,'controlled'); END;",
+        )?)
+    })
+    .await?;
+    assert!(log.flush(&db).await.is_err());
+    db.run(|c| Ok(c.execute_batch("DROP TRIGGER fail_append")?))
+        .await?;
+    block_deletion(&db).await?;
+    let client = Client(None);
+    assert!(
+        log.call(&db, &client, "access-log-clear", json!({"confirm":true}))
+            .await
+            .is_err()
+    );
+    assert_eq!(log.buffer.lock().unwrap().len(), 1);
+    assert_eq!(log.missing.load(Ordering::Relaxed), 3);
+    db.run(|c| Ok(c.execute_batch("DROP TRIGGER fail_delete")?))
+        .await?;
+    let rows = log.call(&db, &client, "access-log-full", json!({})).await?;
+    assert_eq!(rows["items"].as_array().unwrap().len(), 2);
+    log.call(&db, &client, "access-log-clear", json!({"confirm":true}))
+        .await?;
+    assert_eq!(log.missing.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        log.call(&db, &client, "access-log-full", json!({})).await?["items"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn in_flight_panel_calls_and_delayed_proxy_rows_cannot_undo_a_reset() -> Result<()> {
+    for clear in [true, false] {
+        let (log, db, reset) = loaded().await?;
+        let client = Client(None);
+        let (begin, entered) = tokio::sync::oneshot::channel();
+        let (release, finish) = tokio::sync::oneshot::channel();
+        let other = log.clone();
+        let old = tokio::spawn(async move {
+            capture(&other, sample(), async {
+                identity("old-user");
+                begin.send(()).unwrap();
+                finish.await.unwrap();
+                axum::response::Response::new(axum::body::Body::empty())
+            })
+            .await
+        });
+        entered.await?;
+        let rich = log
+            .call(&db, &client, "access-log-settings", json!({}))
+            .await?;
+        if clear {
+            log.call(&db, &client, "access-log-clear", json!({"confirm":true}))
+                .await?;
+        } else {
+            log.call(&db, &client, "access-log-save", reset).await?;
+            let restricted = log
+                .call(&db, &client, "access-log-settings", json!({}))
+                .await?;
+            log.call(
+                &db,
+                &client,
+                "access-log-save",
+                json!({"settings":rich["settings"],"confirm":true,
+                "revision":restricted["revision"]}),
+            )
+            .await?;
+        }
+        release.send(()).unwrap();
+        assert!(old.await?.status().is_success());
+        log.accept(Event {
+            actor: "new-user".into(),
+            ..sample()
+        });
+        let reply = log.call(&db, &client, "access-log-full", json!({})).await?;
+        assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["items"][0]["actor"], "new-user");
+        let through = db.load::<i64>("request-proxy-through").await?.unwrap();
+        let mut retained = db.load::<Settings>("request-policy").await?.unwrap();
+        retained.proxy = true;
+        db.save("request-policy", &retained).await?;
+        let restored = Journal::default();
+        restored.start(db.clone(), client.clone()).await?;
+        for ts in [through - 1, through, through + 1] {
+            restored.accept(Event {
+                origin: "traefik".into(),
+                ts,
+                ..sample()
+            });
+        }
+        let rows = restored
+            .call(&db, &client, "access-log-full", json!({"origin":"traefik"}))
+            .await?;
+        assert_eq!(rows["items"].as_array().unwrap().len(), 1);
+        assert_eq!(rows["items"][0]["ts"], through + 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_before_admission_does_not_change_the_journal() -> Result<()> {
+    let (log, db, reset) = loaded().await?;
+    let client = Client(None);
+    {
+        let _hold = log.write.lock().await;
+        tokio::select! {
+            biased;
+            _=log.call(&db,&client,"access-log-save",reset.clone())=>panic!("busy writer admitted the change"),
+            _=tokio::task::yield_now()=>{}
+        }
+    }
+    tokio::task::yield_now().await;
+    let view = log
+        .call(&db, &client, "access-log-settings", json!({}))
+        .await?;
+    assert_eq!(view["revision"], reset["revision"]);
+    assert_eq!(
+        log.call(&db, &client, "access-log-full", json!({})).await?["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn draining_proxy_data_does_not_lose_uncommitted_events_when_clear_fails() -> Result<()> {
+    use crate::broker::{read_packet, write_packet};
+    use tokio::net::UnixListener;
+    let log = Journal::default();
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    let policy = Settings {
+        enabled: true,
+        proxy: true,
+        full_ip: true,
+        ..Default::default()
+    };
+    db.save("request-policy", &policy).await?;
+    log.start(db.clone(), Client(None)).await?;
+    log.accept(sample());
+    log.flush(&db).await?;
+    block_deletion(&db).await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mock-broker");
+    let listener = UnixListener::bind(&path)?;
+    let client = Client(Some(path));
+    let proxy = async {
+        let (mut socket, _) = listener.accept().await?;
+        let task: Task = serde_json::from_slice(&read_packet(&mut socket).await?)?;
+        assert!(matches!(task, Task::Observe { settings: None, .. }));
+        let entry = Event {
+            origin: "caddy".into(),
+            ..sample()
+        };
+        write_packet(
+            &mut socket,
+            &serde_json::to_vec(&json!({"data":{"events":[entry]}}))?,
+        )
+        .await
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (sent, clear) = tokio::join!(
+            proxy,
+            log.call(&db, &client, "access-log-clear", json!({"confirm":true}))
+        );
+        sent?;
+        assert!(clear.is_err());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    db.run(|c| Ok(c.execute_batch("DROP TRIGGER fail_delete")?))
+        .await?;
+    let rows = log.call(&db, &client, "access-log-full", json!({})).await?;
+    assert_eq!(rows["items"].as_array().unwrap().len(), 2);
+    assert_eq!(rows["items"][0]["origin"], "caddy");
+    assert_eq!(rows["items"][1]["origin"], "panel");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_after_admission_finishes_the_reset_and_rejects_a_waiting_stale_form()
+-> Result<()> {
+    let (log, db, reset) = loaded().await?;
+    let blocked = db.clone();
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let (resume, go) = std::sync::mpsc::channel();
+    let hold = tokio::spawn(async move {
+        blocked
+            .run(move |_| {
+                started.send(()).unwrap();
+                go.recv_timeout(Duration::from_secs(8))?;
+                Ok(())
+            })
+            .await
+    });
+    waiting.await?;
+    let worker = log.clone();
+    let store = db.clone();
+    let request = reset.clone();
+    let task = tokio::spawn(async move {
+        worker
+            .call(&store, &Client(None), "access-log-save", request)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while log.write.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let client = Client(None);
+    let stale = log.call(&db, &client, "access-log-save", reset);
+    tokio::pin!(stale);
+    tokio::select! {
+        biased;
+        _=&mut stale=>panic!("a second change passed the active writer"),
+        _=tokio::task::yield_now()=>{}
+    }
+    resume.send(())?;
+    hold.await??;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), stale)
+            .await?
+            .is_err()
+    );
+    assert!(
+        !db.load::<Settings>("request-policy")
+            .await?
+            .unwrap()
+            .full_ip
+    );
+    assert_eq!(
+        log.call(&db, &client, "access-log", json!({})).await?["items"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_reset_compensates_a_proxy_switch_even_if_the_http_client_leaves() -> Result<()> {
+    use crate::broker::{read_packet, write_packet};
+    use tokio::net::UnixListener;
+    for restore in [true, false] {
+        let (log, db, mut reset) = loaded().await?;
+        reset["settings"]["panel"] = json!(false);
+        reset["settings"]["proxy"] = json!(true);
+        block_deletion(&db).await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mock-broker");
+        let listener = UnixListener::bind(&path)?;
+        let client = Client(Some(path));
+        let worker = log.clone();
+        let store = db.clone();
+        let submitted =
+            tokio::spawn(
+                async move { worker.call(&store, &client, "access-log-save", reset).await },
+            );
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for (enable, ua) in [(true, false), (false, true)] {
+                let (mut socket, _) = listener.accept().await?;
+                let task: Task = serde_json::from_slice(&read_packet(&mut socket).await?)?;
+                let Task::Observe {
+                    settings,
+                    user_agent,
+                } = task
+                else {
+                    panic!("unexpected task")
+                };
+                assert_eq!((settings, user_agent), (Some(enable), ua));
+                if enable && restore {
+                    submitted.abort();
+                }
+                let result = if enable || restore {
+                    json!({"data":true})
+                } else {
+                    json!({"error":"mock rollback failed"})
+                };
+                write_packet(&mut socket, &serde_json::to_vec(&result)?).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        if restore {
+            assert!(submitted.await.unwrap_err().is_cancelled());
+        } else {
+            let result = submitted.await?.unwrap_err();
+            assert!(
+                result
+                    .to_string()
+                    .contains("Возврат режима прокси не подтверждён")
+            );
+            assert!(
+                log.warning
+                    .lock()
+                    .unwrap()
+                    .contains("Возврат режима прокси")
+            );
+        }
+        let _guard = log.write.lock().await;
+        let policy = db.load::<Settings>("request-policy").await?.unwrap();
+        assert!(!policy.proxy && policy.full_ip);
+        assert_eq!(log.buffer.lock().unwrap().len(), 1);
+        assert!(log.panel());
+    }
+    Ok(())
+}

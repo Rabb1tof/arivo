@@ -566,6 +566,12 @@ esac
             let report=|state:&str,pid:u32|format!("FragmentPath={}\nLoadState=loaded\nNeedDaemonReload=no\nActiveState={state}\nMainPID={pid}\nUnitFileState=enabled\nDropInPaths=\nExecStart={{ path=/bin/sh ; argv[]={launch} ; }}\n",unit.display());
             fs::write(root.join("report"),report("active",111))?;
             save(root,&item)?;
+            check_direct_state(root,&item,true).await?;
+            for invalid in [report("inactive",0),report("activating",0),report("active",0)] {
+                fs::write(root.join("report"),invalid)?;
+                assert!(check_direct_state(root,&item,true).await.is_err());
+            }
+            fs::write(root.join("report"),report("active",111))?;
             let failure=lifecycle(root,&id,Change::Stop).await.unwrap_err();
             assert!(failure.to_string().contains("Публикация снята"));
             let pending=active(root,&id)?;
@@ -601,6 +607,102 @@ esac
             }
             Ok::<_,anyhow::Error>(())
         }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_publication_never_uses_an_old_stop_decision_or_a_partial_docker_inventory()
+-> Result<()> {
+    for running in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        SANDBOX
+            .scope(root.into(), async {
+                let mut item = prepare(root, running)?;
+                let id = item.config.id();
+                let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+                    .local_addr()?
+                    .port();
+                item.config.domains.clear();
+                item.config.direct = true;
+                item.config.bind = port;
+                item.runtime.endpoint = Some(format!("127.0.0.1:{port}"));
+                save(root, &item)?;
+                fs::write(root.join("routes.json"), "{}")?;
+                fs::write(root.join("gateway"), "none")?;
+                let version = item.config_version();
+                let apply = async |direct_running| {
+                    bind_addresses(
+                        root,
+                        &id,
+                        BindingReview {
+                            config: &version,
+                            direct_running,
+                        },
+                        vec![],
+                        port,
+                        false,
+                        true,
+                    )
+                    .await
+                };
+                // Same release and addresses, but Start or Stop already won.
+                assert_eq!(
+                    apply(Some(!running)).await.unwrap_err().to_string(),
+                    BIND_STATE
+                );
+                assert_eq!(apply(None).await.unwrap_err().to_string(), BIND_MODE);
+                fs::write(root.join("gateway"), "caddy")?;
+                assert_eq!(
+                    apply(Some(running)).await.unwrap_err().to_string(),
+                    BIND_MODE
+                );
+                fs::write(root.join("gateway"), "none")?;
+
+                // The manifest agrees with the request, but the live process
+                // has changed outside the panel or cannot be inspected.
+                fs::write(root.join("unavailable"), "")?;
+                assert_eq!(
+                    apply(Some(running)).await.unwrap_err().to_string(),
+                    BIND_STATE
+                );
+                fs::remove_file(root.join("unavailable"))?;
+                if running {
+                    fs::write(root.join("stale-image"), "")?;
+                    assert_eq!(apply(Some(true)).await.unwrap_err().to_string(), BIND_STATE);
+                    fs::remove_file(root.join("stale-image"))?;
+                    fs::remove_file(root.join("alive"))?;
+                    assert_eq!(apply(Some(true)).await.unwrap_err().to_string(), BIND_STATE);
+                    fs::write(root.join("alive"), "")?;
+                } else {
+                    fs::write(root.join("alive"), "")?;
+                    assert_eq!(
+                        apply(Some(false)).await.unwrap_err().to_string(),
+                        BIND_STATE
+                    );
+                    fs::remove_file(root.join("alive"))?;
+                }
+                assert_eq!(active(root, &id)?.fingerprint()?, item.fingerprint()?);
+                let before = fs::read_to_string(root.join("calls"))?;
+                assert!(!before.lines().any(|line| line.starts_with("stop ")
+                    || line.starts_with("rm ")
+                    || line.starts_with("run ")));
+                let confirmed = apply(Some(running)).await?;
+                assert_eq!(confirmed["runtime"]["running"], running);
+                assert_eq!(confirmed["config"]["publish"], port);
+                let log = fs::read_to_string(root.join("calls"))?;
+                assert_eq!(
+                    log.lines().filter(|line| line.starts_with("stop ")).count(),
+                    usize::from(running)
+                );
+                assert_eq!(
+                    log.lines().filter(|line| line.starts_with("run ")).count(),
+                    usize::from(running)
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
     }
     Ok(())
 }

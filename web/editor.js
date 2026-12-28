@@ -67,9 +67,13 @@ import {
   serverTitle,
 } from './sources.js';
 import { destinations, syncDestinations, selected, reviewPlacement } from './placements.js';
+import { instanceState } from './instance-state.js';
 import {
   suggestedPort,
   editRevision,
+  expectedBinding,
+  verifyDirectBinding,
+  directLegacyHint,
   publicationHint,
   directHint,
   directRisk,
@@ -754,6 +758,13 @@ export async function editor(signal) {
       const f = $('#deploy-form');
       f.direct = gateway?.engine === 'none' && gateway.managed !== false;
       f.recipe = recipe;
+      if (edit) {
+        f.originalBinding = p;
+        if (!p.config_version) $('#direct-restart').textContent = directLegacyHint;
+        else if (instanceState(p) === 'stopped')
+          $('#direct-restart').textContent =
+            'При изменении только прямого порта инстанс останется остановленным. Новое развёртывание запустит приложение.';
+      }
       f.savedYaml = edit && !!p.inline_compose;
       f.elements.method.disabled = edit || !!recipe;
       if (mine) setupPersonal(f, mine);
@@ -1032,6 +1043,10 @@ onForm('deploy', async (data, f) => {
           'Настройки инстанса изменились. Черновик остался на этой странице. Сверьте домены и порты в актуальных настройках перед повторным запуском.',
         );
       }
+      if (f.direct && addressesOnly(f, draft)) {
+        await verifyDirectBinding(latest, instanceState(f.originalBinding), node);
+        if (!current()) return;
+      }
     }
     if (JSON.stringify(draft) !== JSON.stringify(model(f)))
       throw Error('Настройки изменились. Проверьте запуск заново.');
@@ -1041,7 +1056,7 @@ onForm('deploy', async (data, f) => {
       submit.textContent = 'Сохраняем…';
       const changes = {
         id: f.projectId,
-        ...(f.editVersion ? { expected_config: f.editVersion } : {}),
+        ...expectedBinding(f.originalBinding, f.direct),
       };
       if (draft.redirect_aliases !== f.initial.redirect_aliases)
         changes.redirect_aliases = draft.redirect_aliases;

@@ -1135,6 +1135,38 @@ impl Node {
                 let expected=text(&data,"expected_config")
                     .context("Не указана версия адресов. Обновите страницу. Для API передайте config_version из projects в expected_config")?;
                 ensure!(expected == expected_config, STALE_CONFIG);
+                let direct_running = data
+                    .get("direct_running")
+                    .map(|v| {
+                        v.as_bool()
+                            .context("Укажите подтверждённое состояние инстанса в direct_running")
+                    })
+                    .transpose()?;
+                if let Some(expected) = direct_running {
+                    ensure!(
+                        data.get("publish").is_some() && previous.runtime.running == expected,
+                        crate::runtime::BIND_STATE
+                    );
+                    let services = self.services.all.read().await;
+                    let warning = self.services.warning.read().await;
+                    ensure!(
+                        !previous
+                            .runtime
+                            .targets
+                            .iter()
+                            .any(|id| crate::services::unknown(
+                                id,
+                                services.iter().find(|s| &s.id == id),
+                                &warning
+                            )),
+                        crate::runtime::BIND_STATE
+                    );
+                } else {
+                    ensure!(
+                        data["direct_public"] != true && !previous.config.direct_public,
+                        crate::runtime::BIND_MODE
+                    );
+                }
                 let mut config = previous.config;
                 ensure!(
                     data.get("domains").is_some()
@@ -1174,6 +1206,7 @@ impl Node {
                         .run(Task::Bind {
                             id: id.clone(),
                             expected_config,
+                            direct_running,
                             domains: config.domains,
                             redirect_aliases: config.redirect_aliases,
                             publish: config.publish,
