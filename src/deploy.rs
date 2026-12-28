@@ -1215,6 +1215,12 @@ impl Node {
                         .await?,
                 )?;
                 self.save_instance(&item).await?;
+                // A direct rebind can replace the process while discovery is
+                // sampling it. Never reuse that intermediate "stopped" state
+                // on the next project read or restart approval.
+                if direct_running == Some(true) {
+                    self.services.invalidate();
+                }
                 let action = if data.get("publish").is_some() {
                     if config.publish == 0 {
                         "Доступ по IP закрыт".into()

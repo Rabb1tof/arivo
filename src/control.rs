@@ -280,6 +280,10 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
     }
+    if op.name == "bind-domains" {
+        return server["control"] == true
+            && crate::fleet::Fleet::at_least(field(server, "version"), (0, 18, 0));
+    }
     if op.name == "deploy" || op.zone == "clients" {
         return server["control"] == true
             && crate::fleet::Fleet::at_least(field(server, "version"), (0, 17, 0));
@@ -1196,5 +1200,18 @@ mod capability_tests {
         let read_only = json!({"control":false,"version":"0.17.0"});
         assert!(!agent_allows(&read_only, list));
         assert!(!agent_allows(&read_only, launch));
+        let binding = permission::lookup("node", "bind-domains").unwrap();
+        for (version, available) in [
+            ("", false),
+            ("unknown", false),
+            ("0.17.0", false),
+            ("0.18.0-rc.1", true),
+            ("0.18.0", true),
+        ] {
+            let mut agent = json!({"version":version,"control":true});
+            assert_eq!(agent_allows(&agent, binding), available);
+            agent["control"] = json!(false);
+            assert!(!agent_allows(&agent, binding));
+        }
     }
 }

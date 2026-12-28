@@ -422,6 +422,9 @@ def no_proxy(panel, main, project, guest_ip):
             assert published["runtime"]["release"] == release
             exposed = pids(published)
             assert exposed != running
+            first = next(v for v in panel.node("projects") if v["id"] == key)
+            assert first["runtime"]["running"] and not first["runtime"].get("unknown")
+            assert first["config_version"] == published["config_version"]
             direct_access(published, guest_ip, published=PUBLISH)
             # Inspect only. Do not send a UFW confirmation from this suite.
             firewall = mutate(panel, "route-firewall", target=key)

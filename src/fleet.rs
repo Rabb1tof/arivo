@@ -368,8 +368,12 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        // Check the actual connection again after an approval. A legacy
+        // owner UI can still use the old contract without either guard,
+        // but an old agent would silently ignore a supplied running state.
         if matches!(op, "deploy" | "preview" | "bind-domains")
             && data.get("expected_config").is_some()
+            || op == "bind-domains" && data.get("direct_running").is_some()
             || op == "lifecycle" && data["action"] == "reconcile"
             || op == "verify-instance" && data.get("expected_publication").is_some()
         {
@@ -1357,6 +1361,98 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn direct_binding_flags_never_reach_a_legacy_link_but_owner_ui_stays_compatible()
+    -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        let server = "fixture";
+        db.save(
+            &format!("device:{server}"),
+            &Device {
+                id: server.into(),
+                name: "Fixture".into(),
+                fingerprint: "fixture".into(),
+                control: true,
+                updates: false,
+                created: 1,
+            },
+        )
+        .await?;
+        let fleet = Fleet::new(db);
+        for version in ["0.17.0", "unknown", "0.18.0-rc.1"] {
+            let (tx, mut requests) = mpsc::channel(2);
+            let link = Arc::new(Link {
+                tx,
+                id: AtomicU64::new(1),
+                replies: Default::default(),
+                last: watch::channel(Arc::new(Snapshot::default())).0,
+                services: watch::channel(()).0,
+                stop: watch::channel(false).0,
+                logs: Default::default(),
+                version: version.into(),
+            });
+            fleet
+                .links
+                .write()
+                .await
+                .insert(server.into(), link.clone());
+            let mut query = json!({"id":"shop:prod","publish":0,"request_id":uuid::Uuid::new_v4()});
+            if version != "0.18.0-rc.1" {
+                for (field, input) in [
+                    ("direct_running", json!(false)),
+                    ("direct_running", json!(true)),
+                    ("direct_running", Value::Null),
+                    ("expected_config", json!("")),
+                    ("expected_config", Value::Null),
+                    ("expected_config", json!("a".repeat(64))),
+                ] {
+                    let mut guarded = query.clone();
+                    guarded[field] = input;
+                    let refusal = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        fleet.call(server, "bind-domains", &guarded),
+                    )
+                    .await?
+                    .unwrap_err();
+                    assert!(refusal.to_string().contains("0.18.0"));
+                    assert!(
+                        requests.try_recv().is_err(),
+                        "an old agent received a state guard"
+                    );
+                }
+            } else {
+                query["expected_config"] = json!("a".repeat(64));
+                query["direct_running"] = json!(false);
+            }
+            let call = fleet.call(server, "bind-domains", &query);
+            tokio::pin!(call);
+            let frame = tokio::select! {
+                request=requests.recv()=>request.unwrap().unwrap(),
+                reply=&mut call=>panic!("wire request was lost: {reply:?}"),
+            };
+            assert_eq!(frame.kind, "bind-domains");
+            let sent: Value = serde_json::from_slice(&frame.payload)?;
+            assert_eq!(sent.get("expected_config"), query.get("expected_config"));
+            assert_eq!(sent.get("direct_running"), query.get("direct_running"));
+            link.replies
+                .lock()
+                .await
+                .get(&frame.id)
+                .unwrap()
+                .send_replace(Frame {
+                    id: frame.id,
+                    kind: "result".into(),
+                    payload: b"true".to_vec(),
+                    ..Default::default()
+                });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), call).await??,
+                true
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn progress_keeps_a_single_deploy_pending_until_the_terminal_frame() -> Result<()> {
         let (tx, mut requests) = mpsc::channel(2);

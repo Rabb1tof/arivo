@@ -169,6 +169,110 @@ struct Checked {
     builds: Option<String>,
 }
 
+// API and MCP share this check at proposal time and again when the owner
+// approves. The root executor repeats it under deployment.lock. A saved
+// instance's direct flag can outlive a change of the server's proxy mode.
+async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Result<String> {
+    let version = data["expected_config"]
+        .as_str()
+        .filter(|v| {
+            v.len() == 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+        .context("Передайте исходную config_version из projects в expected_config")?;
+    ensure!(
+        app["config_version"] == version,
+        crate::deploy::STALE_CONFIG
+    );
+    if let Some(previous) = data.get("previous_domains") {
+        ensure!(previous == &app["domains"], crate::deploy::STALE_CONFIG);
+    }
+    let domains = data
+        .get("domains")
+        .map(|value| value.as_array().context("Укажите список доменов"))
+        .transpose()?;
+    if let Some(names) = domains {
+        ensure!(
+            names.len() <= crate::catalog::MAX_DOMAINS,
+            "Слишком много доменов"
+        );
+        let mut unique = BTreeSet::new();
+        for value in names {
+            let host = crate::util::hostname(value.as_str().context("Проверьте домен")?)?;
+            ensure!(unique.insert(host), "Адреса дублируются");
+        }
+    }
+    let port = data
+        .get("publish")
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .context("Проверьте внешний порт")
+        })
+        .transpose()?;
+    if let Some(value) = data.get("redirect_aliases") {
+        let redirect = value.as_bool().context("Выберите режим перенаправления")?;
+        ensure!(
+            !redirect
+                || domains
+                    .or_else(|| app["domains"].as_array())
+                    .is_some_and(|names| names.len() >= 2),
+            "Для перенаправления нужны основной и дополнительный домены"
+        );
+    }
+    ensure!(
+        port.is_some() || domains.is_some() || data.get("redirect_aliases").is_some(),
+        "Укажите домены или внешний порт"
+    );
+    let runtime = &app["runtime"];
+    ensure!(
+        runtime["running"].is_boolean()
+            && (runtime["unknown"].is_null() || runtime["unknown"] == false)
+            && (runtime["publication_pending"].is_null()
+                || runtime["publication_pending"] == false)
+            && (runtime["recovery"].is_null() || runtime["recovery"] == ""),
+        crate::runtime::BIND_STATE
+    );
+    let mode = crate::runtime::BIND_MODE;
+    ensure!(
+        data.get("direct_public").is_none_or(Value::is_boolean),
+        mode
+    );
+    let proxy = node_call(s, node, "proxy", json!({})).await?;
+    ensure!(
+        proxy.get("managed").is_none_or(|v| v == true)
+            && proxy["pending"].is_null()
+            && proxy["trial"].is_null()
+            && proxy["transition"]["state"] != "running",
+        mode
+    );
+    let engine = field(&proxy, "engine");
+    match engine {
+        "none" => {
+            let running = data["direct_running"].as_bool().context(mode)?;
+            ensure!(runtime["running"] == running, crate::runtime::BIND_STATE);
+            let port = port.context(mode)?;
+            ensure!(
+                (port > 0) == (data["direct_public"] == true)
+                    && domains.is_none_or(Vec::is_empty)
+                    && data["redirect_aliases"] != true,
+                mode
+            );
+        }
+        "caddy" | "traefik" => {
+            ensure!(
+                data.get("direct_running").is_none()
+                    && data["direct_public"] != true
+                    && app["direct_public"] != true,
+                mode
+            );
+        }
+        _ => bail!(mode),
+    }
+    Ok(engine.to_owned())
+}
+
 async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) -> Result<Checked> {
     let mut state = json!({"version":env!("CARGO_PKG_VERSION")});
     if !resource.is_empty() {
@@ -177,6 +281,9 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == resource))
         {
+            if op.name == "bind-domains" {
+                state["binding_engine"] = json!(binding_review(s, node, data, old).await?);
+            }
             state["current"] = json!({
                 "release":old["runtime"]["release"],
                 "changed":old["runtime"]["changed"],
@@ -186,6 +293,8 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 "running":old["runtime"]["running"],
                 "unknown":old["runtime"]["unknown"]
             });
+        } else if op.name == "bind-domains" {
+            bail!("Инстанс не найден. Обновите список проектов");
         }
     }
     if op.name == "access-log-save" {
@@ -564,16 +673,31 @@ async fn prepare(
             "Получатель":checked["recipient"],"Последствия":checked["impact"]});
     }
     if op.name == "bind-domains" {
+        // A domain-only change may be the entire operation. Present every
+        // reviewed name, including aliases beyond the generic summary cap.
+        if let Some(names) = data.get("domains") {
+            details["domains"] = names.clone();
+        }
+        if let Some(redirect) = data["redirect_aliases"].as_bool() {
+            details["Переход на основной домен"] = json!(if redirect {
+                "Включить"
+            } else {
+                "Отключить"
+            });
+        }
         if let Some(running) = data.get("direct_running") {
             details["Простой"] = json!(match running.as_bool() {
                 Some(true) => "Инстанс может перезапуститься сразу после подтверждения",
                 Some(false) => "Только для остановленного инстанса",
                 None => bail!("Сверьте состояние инстанса перед изменением прямого порта"),
             });
-        } else if data.get("direct_public").is_some() {
-            details["Простой"] = json!(
-                "При смене прямого доступа возможен немедленный перезапуск. Сверьте инстанс перед подтверждением"
-            );
+            details["Публикация"] = json!(if data["direct_public"] == true {
+                "Прямой доступ по IP, HTTP без шифрования"
+            } else {
+                "Только на самом сервере"
+            });
+        } else {
+            details["Публикация"] = json!("Через прокси");
         }
     }
     if matches!(op.name, "package-install" | "package-upgrade") {
