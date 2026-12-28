@@ -57,10 +57,17 @@ PY
     )
     cat > "$work/compile" <<'WRAPPER'
 #!/bin/sh
+# CI builds and runs the instrumented binaries on the same Ubuntu 24.04
+# image. Pack relative relocations there instead of changing optimizations
+# or the installer's size ceiling. Local and release builds stay portable.
+if [ "${ARIVO_PACK_COVERAGE:-}" = yes ]; then
+    exec "$@" -Cinstrument-coverage -Clink-arg=-Wl,-z,pack-relative-relocs
+fi
 exec "$@" -Cinstrument-coverage
 WRAPPER
     chmod +x "$work/compile"
     export RUSTC_WORKSPACE_WRAPPER="$work/compile"
+    if [[ $phase == build ]]; then export ARIVO_PACK_COVERAGE=yes; fi
     cargo test --locked --no-run --message-format=json > "$work/tests.json"
     cargo build --locked --message-format=json > "$work/app.json"
     get_binary() {
@@ -77,6 +84,9 @@ PY
     cp "$(get_binary "$work/tests.json")" "$tests"
     cp "$(get_binary "$work/app.json")" "$app"
     if [[ $phase == build ]]; then
+        # Reject an oversized or damaged installation copy once before fan-out.
+        bash tests/coverage_copy.sh "$app" "$work/smoke-app"
+        test "$("$work/smoke-app" --version)" = "$("$app" --version)"
         git rev-parse HEAD > "$bin/revision"
         (cd "$bin" && sha256sum arivo arivo-tests revision > SHA256SUMS)
     fi

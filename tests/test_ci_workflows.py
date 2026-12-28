@@ -111,6 +111,23 @@ class Workflows(unittest.TestCase):
             self.assertIn(f"'{suite}'",coverage)
             self.assertIn(f"'{suite}'",(tests/f"{group}.cjs").read_text(encoding="utf-8"))
 
+    def test_instrumented_install_keeps_runtime_profiles_and_the_release_size_limit(self):
+        tests = Path(__file__).parent
+        build = (tests/"coverage.sh").read_text(encoding="utf-8")
+        installed = (tests/"coverage_services.sh").read_text(encoding="utf-8")
+        copy = (tests/"coverage_copy.sh").read_text(encoding="utf-8")
+        for script in [build, installed]:
+            self.assertIn("bash tests/coverage_copy.sh", script)
+        self.assertIn('if (( bytes > 67108864 ))', copy)
+        self.assertIn('[[ $before == "$after" ]]', copy)
+        for part in ["cnts", "names", "data"]:
+            self.assertIn("-x __llvm_prf_" + part, copy)
+            self.assertNotIn("--remove-section=__llvm_prf_" + part, copy)
+        self.assertIn('llvm-cov" export', build)
+        self.assertIn('-object "$app"', build)
+        self.assertIn("arguments+=(--require-all)", build)
+        self.assertNotIn("pack-relative-relocs", str(CI))
+
     def test_no_browser_or_cargo_cache_on_release_tags(self):
         for name, spec in CI["jobs"].items():
             for step in spec.get("steps", []):
