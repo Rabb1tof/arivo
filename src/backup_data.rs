@@ -401,15 +401,41 @@ pub(super) async fn check_storage(
             "Для службы {name} не все данные входят в копию. Подключите именованные тома и повторите проверку. {}",
             missing.into_iter().take(6).collect::<Vec<_>>().join(", ")
         );
-        if let Some(engine) = database(field(service, "image"))
-            && let Some(id) = running.get(name)
-        {
-            database_check(engine, service, id, &docker)
+    }
+    Ok(())
+}
+
+// Reuse the containers already matched to the reviewed images and mounts.
+// A move removes these containers before capture, so the SQL data directory
+// and every volume writer must be checked while they are still alive.
+pub(super) async fn check_live_sources(
+    key: &str,
+    model: &Value,
+    running: &BTreeMap<String, String>,
+    run: &impl AsyncFn(&[&str]) -> Result<String>,
+) -> Result<()> {
+    for (name, id) in running {
+        let service = &model["services"][name];
+        if let Some(engine) = database(field(service, "image")) {
+            database_check(engine, service, id, run)
                 .await
                 .with_context(|| {
                     format!("Проверьте каталог данных службы {name} и её именованные тома")
                 })?;
         }
+    }
+    for name in model["volumes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+    {
+        source_writers(
+            &format!("{key}_{name}"),
+            running,
+            SourceCheck::BeforeStop,
+            run,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -482,15 +508,7 @@ pub(super) async fn capture(
     // Validate every service, including stopped databases which cannot
     // supply a logical dump. No stop or compensating start before this.
     check_storage(&key, &model, &recorded, &running, &cfg.template).await?;
-    for name in sources.keys() {
-        source_writers(
-            &format!("{key}_{name}"),
-            &running,
-            SourceCheck::BeforeStop,
-            &docker,
-        )
-        .await?;
-    }
+    check_live_sources(&key, &model, &running, &docker).await?;
     let engine = |name: &str| database(field(&model["services"][name], "image"));
     let mut exports = Vec::new();
     // The volume and container inventory can take time. Expiry here must not

@@ -40,18 +40,26 @@ function checkbox(name, label) {
     ><input type="checkbox" name="${name}" required /><span>${label}</span></label
   >`;
 }
+function transferIssue(n) {
+  const block = unavailable(n);
+  if (block || n.local) return block;
+  const version = /^(\d+)\.(\d+)\.(\d+)(?:[-+].+)?$/.exec(n.version || '');
+  return version && (+version[1] > 0 || +version[2] >= 18) ? '' : 'Обновите агент до 0.18';
+}
 function destination({ candidates }, selected) {
   return html`<label class="field"
     >На какой сервер
     <select name="node" aria-label="На какой сервер" required>
-      ${candidates.map((n) => html`<option value="${n.id}" ${n.id === selected ? 'selected' : ''} ${unavailable(n) ? 'disabled' : ''}>${nodeName(n)}${unavailable(n) ? ' · ' + unavailable(n) : ''}</option>`)}
+      ${candidates.map((n) => html`<option value="${n.id}" ${n.id === selected ? 'selected' : ''} ${transferIssue(n) ? 'disabled' : ''}>${nodeName(n)}${transferIssue(n) ? ' · ' + transferIssue(n) : ''}</option>`)}
     </select>
   </label>`;
 }
 export function migrationForm(context) {
   const { app, source, candidates } = context;
   const draft = context.draft || {};
-  const selected = draft.node || candidates.find((n) => !unavailable(n))?.id;
+  const sourceIssue = transferIssue(state.nodes.find((n) => n.id === source));
+  const selected = draft.node || candidates.find((n) => !transferIssue(n))?.id;
+  const upgrade = sourceIssue || (!selected && candidates.some((n) => !unavailable(n)));
   const bind = app.port || ['mariadb', 'postgres', 'redis'].includes(app.template);
   dialog(
     'Перенос и копии',
@@ -64,12 +72,26 @@ export function migrationForm(context) {
         </div>
         <p>
           Передадим настройки, переменные и именованные тома Docker. Временную копию шифруем. На
-          обоих серверах нужны Arivo 0.17 или новее и restic от 0.16. До остановки проверим
+          обоих серверах нужны Arivo 0.18 или новее и restic от 0.16. До остановки проверим
           хранилища всех служб. Для анонимных томов сначала перенесите данные в именованные.
         </p>
         ${destination(context, selected)}
         <div data-restic-check role="status" class="col" hidden></div>
-        ${selected ? '' : html`<small class="gold">Нет доступных серверов с правом управления. Проверьте подключения агентов.</small>`}
+        ${
+          upgrade
+            ? html`<div class="col">
+                <small class="gold"
+                  >${sourceIssue ? label(source) + ' · ' + sourceIssue : 'Обновите агент на сервере назначения.'}
+                  Без обновления доступен перенос только настроек.</small
+                >
+                <div>${button('arivo-versions', 'Панель и агенты', { symbol: 'rotate' })}</div>
+              </div>`
+            : selected
+              ? ''
+              : html`<small class="gold"
+                  >Нет доступных серверов с правом управления. Проверьте подключения агентов.</small
+                >`
+        }
         <fieldset class="migration-mode">
           <legend>Что сделать с исходником</legend>
           <div class="placement-list">
@@ -115,14 +137,16 @@ export function migrationForm(context) {
         </details>
         <small>Проверка не останавливает приложение и не передаёт содержимое томов.</small>
       `,
-      selected ? 'Проверить перенос' : '',
+      selected && !sourceIssue ? 'Проверить перенос' : '',
       app.id,
     ),
   );
   const editor = $('[data-form=migration-review]');
   forms.set(editor, context);
-  editor.elements.node.addEventListener('change', () => checkRestic(editor));
-  checkRestic(editor);
+  if (selected && !sourceIssue) {
+    editor.elements.node.addEventListener('change', () => checkRestic(editor));
+    checkRestic(editor);
+  }
   resetDialog();
 }
 

@@ -33,6 +33,20 @@ pub(super) struct Details {
     public: Value,
 }
 
+// Resolve the same pair on review and on acceptance. A server may have
+// reconnected with a different agent while the plan was open.
+fn migration_server(nodes: &Value, id: &str) -> Result<String> {
+    let name = server_name(nodes, id)?;
+    let server = nodes
+        .as_array()
+        .and_then(|list| list.iter().find(|row| row["id"] == id))
+        .context("Обновите список серверов")?;
+    Tunnel::require_version(field(server, "version")).with_context(|| {
+        format!("Для переноса с данными обновите {name} до Arivo 0.18 или новее")
+    })?;
+    Ok(name)
+}
+
 pub(super) fn match_servers(plan: &Value, input: &Value) -> Result<()> {
     ensure!(
         plan["migration"].is_object()
@@ -183,21 +197,8 @@ impl Placements {
         );
         let destination = destination_id(&q.instance, &q.as_instance)?;
         let nodes = fleet.nodes(node).await?;
-        let from = server_name(&nodes, &q.source)?;
-        let name = server_name(&nodes, &q.node)?;
-        for server in nodes
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|v| v["id"] == q.node || v["id"] == q.source)
-        {
-            let version = field(server, "version");
-            ensure!(
-                version == env!("CARGO_PKG_VERSION")
-                    || semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 17)),
-                "Для переноса с проверкой томов обновите оба агента Arivo до 0.17 или новее"
-            );
-        }
+        let from = migration_server(&nodes, &q.source)?;
+        let name = migration_server(&nodes, &q.node)?;
         let link = Tunnel::default();
         let id = Uuid::new_v4().to_string();
         let request = Request {
@@ -326,8 +327,8 @@ impl Placements {
         confirm(&plan, &data)?;
         let nodes = fleet.nodes(node).await?;
         let from = plan.source.as_ref().context("Нет исходника")?;
-        server_name(&nodes, from)?;
-        server_name(&nodes, &plan.targets[0].node)?;
+        migration_server(&nodes, from)?;
+        migration_server(&nodes, &plan.targets[0].node)?;
         let job = Job {
             link: Tunnel::default(),
             node: node.clone(),

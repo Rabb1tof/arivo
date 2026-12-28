@@ -54,6 +54,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
         {
           ...original[0],
           local: false,
+          id: 'previous',
+          name: 'Архив',
+          version: '0.17.0-rc.1',
+          online: true,
+          control: true,
+        },
+        {
+          ...original[0],
+          local: false,
           id: 'target',
           name: 'Другая площадка',
           online: true,
@@ -184,6 +193,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await by('[data-form=migration-review]').waitFor();
     assert.equal(await field('node').inputValue(), 'target');
     assert(await by('dialog option[value=observer]').evaluate((el) => el.disabled));
+    const old = by('dialog option[value=previous]');
+    assert(await old.evaluate((el) => el.disabled));
+    assert.match(await old.textContent(), /Обновите агент до 0\.18/);
     await act('migration-settings').click();
     await by('[data-form=transfer]').waitFor();
     await act('migration-data').click();
