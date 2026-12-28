@@ -78,7 +78,7 @@ jobs:
     # Keep unrelated lock and socket fixtures apart, including the LLVM run.
     env:
       RUST_TEST_THREADS: '1'
-      SUITE: quality
+      SUITE: http-ui
     needs: revision
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -147,14 +147,14 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: >-
           github.event_name == 'push' && github.ref_type == 'branch' && !github.event.repository.fork &&
-          (env.SUITE == 'quality' || env.SUITE == 'browser' || env.SUITE == 'apps' || env.SUITE == 'proxy-none')
+          (env.SUITE == 'http-ui' || env.SUITE == 'browser' || env.SUITE == 'apps' || env.SUITE == 'proxy-none')
         id: chromium
         with:
           path: ${{ runner.temp }}/chromium
           key: arivo-chromium-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
       - &install-browser
         name: Install and verify pinned Chromium
-        if: env.SUITE == 'quality' || env.SUITE == 'browser' || env.SUITE == 'apps' || env.SUITE == 'proxy-none'
+        if: env.SUITE == 'http-ui' || env.SUITE == 'browser' || env.SUITE == 'apps' || env.SUITE == 'proxy-none'
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
           bash tests/ci_browser.sh

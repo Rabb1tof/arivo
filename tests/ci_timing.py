@@ -12,6 +12,7 @@ import time
 
 directory = Path(os.environ["ARIVO_TIMING_DIR"]) if os.environ.get("ARIVO_TIMING_DIR") else None
 started = time.monotonic()
+started_cpu = time.process_time()
 since = time.time()
 elapsed = {}
 
@@ -37,7 +38,7 @@ def stop_counts(events):
 
 def save(name):
     row = {"suite": name, "wall": round(time.monotonic() - started, 3),
-           "cpu": round(time.process_time(), 3),
+           "cpu": round(time.process_time() - started_cpu, 3),
            **{key: round(value, 3) for key, value in elapsed.items()}}
     if os.environ.get("ARIVO_DOCKER_TIMINGS") == "yes" and name.startswith("lab_"):
         # Docker has a bounded history. Query once per script and never record
@@ -75,6 +76,7 @@ if __name__ == "__main__":
             print("|", " | ".join(map(str, [*cells, pairs, row.get("sigkill", "—")])), "|")
         print("\nЗапуск и остановка входят в HTTP. Время операций может пересекаться.")
 elif directory:
-    suite = Path(sys.argv[0]).stem
+    # Import probes and inline helpers can set argv without running that file.
+    suite = Path(getattr(sys.modules["__main__"], "__file__", "") or "").stem
     if re.fullmatch(r"lab_[a-z_]+|[a-z_]+_scenarios|http_smoke", suite):
         atexit.register(save, suite)

@@ -1,6 +1,9 @@
 """Use synthetic counters only. No Docker or live credentials are needed."""
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,6 +12,17 @@ import ci_timing as timing
 
 
 class Timing(unittest.TestCase):
+    def test_import_only_workflow_probe_does_not_report_an_upgrade(self):
+        # test_ci_workflows emulates argv to exercise import-time behaviour.
+        with tempfile.TemporaryDirectory() as work:
+            subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "import sys; sys.argv[0]='lab_published_upgrade.py'; import ci_timing"],
+                cwd=Path(__file__).parent, check=True, timeout=10,
+                env=os.environ | {"ARIVO_TIMING_DIR": work},
+            )
+            self.assertEqual(timing.report(Path(work)), [])
+
     def test_records_failures_without_arguments(self):
         @timing.measure("http")
         def rejecting(_body):
