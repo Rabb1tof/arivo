@@ -41,8 +41,14 @@ module.exports = async function sessionControls(browser) {
     await go(project);
     await login();
     for (const expired of [false, true]) {
+      // The old select may still be mounted when a back navigation returns.
+      // Wait for the selected server and its replacement overview together.
       await by('.nodeSelect').selectOption('edge', { force: true });
-      await by('#view[aria-busy]').waitFor({ state: 'detached' });
+      await page.waitForFunction(
+        () =>
+          document.querySelector('.nodeSelect')?.value === 'edge' &&
+          !!document.querySelector('#view:not([aria-busy]) .hero'),
+      );
       await go(project);
       await action('update-git').waitFor();
       await page.reload();

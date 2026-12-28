@@ -84,6 +84,29 @@ dialog .error {
 [aria-busy='true'] {
   cursor: progress;
 }
+#view[aria-busy='true']::before {
+  content: '';
+  position: fixed;
+  inset: 0 0 auto;
+  height: 3px;
+  pointer-events: none;
+  z-index: 20;
+  background: var(--identity);
+  animation: view-refresh 1.2s ease-in-out 0.3s infinite alternate both;
+}
+@keyframes view-refresh {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #view[aria-busy='true']::before {
+    animation: none;
+  }
+}
 [data-action] {
   touch-action: manipulation;
 }

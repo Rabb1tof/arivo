@@ -427,6 +427,10 @@ async function render() {
   navigation();
   const target = $('#view');
   target.setAttribute('aria-busy', 'true');
+  // A finished task can reach the dock before its new project snapshot.
+  // Keep the old page visible, but never let it accept another decision.
+  // paint() replaces these children on both success and failure.
+  for (const section of target.children) section.inert = true;
   try {
     const result = await (
       isRestricted() &&

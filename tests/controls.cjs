@@ -505,6 +505,40 @@ async function run(browser) {
     await menu.locator('[role=option]').filter({ hasText: 'dev' }).click();
     await act('publish-port', 'site:dev').waitFor();
     assert.equal(await open.count(), 0);
+    // A task can complete while the old project is still on screen. Hold
+    // the replacement response so this also exercises a slow server.
+    {
+      let release;
+      const snapshot = new Promise((resolve) => {
+        release = resolve;
+      });
+      const endpoint = origin + '/api/v1/nodes/local/projects';
+      await page.route(
+        endpoint,
+        async (route) => {
+          await snapshot;
+          return route.fallback();
+        },
+        { times: 1 },
+      );
+      try {
+        await Promise.all([
+          page.waitForRequest(endpoint),
+          page.evaluate(() => window.dispatchEvent(new Event('background-refresh'))),
+        ]);
+        const old = act('publish-port', 'site:dev');
+        assert(await old.evaluate((e) => !!e.closest('[inert]')));
+        await old.focus();
+        assert(!(await old.evaluate((e) => e === document.activeElement)));
+        assert.equal(await by('dialog[open]').count(), 0);
+      } finally {
+        release();
+      }
+      await ready();
+      assert(
+        !(await act('publish-port', 'site:dev').evaluate((e) => e.closest('[inert]') !== null)),
+      );
+    }
     await act('publish-port', 'site:dev').click();
     assert.equal(await field('publish').inputValue(), '8080');
     await dismiss();

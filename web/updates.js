@@ -228,7 +228,7 @@ export async function updates(signal) {
               >${title}</span
             >
           </div>
-          ${state.nodes.some((n) => n.control && n.snapshot?.privileges?.review) ? html`<div class="row wrap"><small class="warn grow">После обновления проверьте разрешения на серверах. Новые возможности по умолчанию выключены.</small>${button('go', 'Посмотреть разрешения', { id: 'nodes', symbol: 'lock' })}</div>` : ''}
+          ${r.nodes.some((n) => n.control && n.snapshot?.privileges?.review) ? html`<div class="row wrap"><small class="warn grow">После обновления проверьте разрешения на серверах. Новые возможности по умолчанию выключены.</small>${button('go', 'Посмотреть разрешения', { id: 'nodes', symbol: 'lock' })}</div>` : ''}
           ${tracks(release, pending)}
           <div class="spread wrap">
             <small

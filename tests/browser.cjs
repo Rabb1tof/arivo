@@ -527,8 +527,18 @@ async function run(browser) {
       path.join(__dirname, '..', 'web', 'landscapes', '3.webp'),
     );
     await by('dialog[open]').waitFor({ state: 'hidden' });
-    await by('#scene.selectedArt').waitFor();
-    assert.equal(await by('img#scene').evaluate((el) => getComputedStyle(el).objectFit), 'fill');
+    await page.waitForFunction(() => {
+      const current = document.querySelector(
+        '#view:not([aria-busy]) img#scene.selectedArt.stretched',
+      );
+      return (
+        current?.isConnected &&
+        current.src.startsWith('blob:') &&
+        current.complete &&
+        current.naturalWidth > 0 &&
+        getComputedStyle(current).objectFit === 'fill'
+      );
+    });
     // Cross a real TOTP boundary. Refresh must not consume a second code.
     if (Math.floor(Date.now() / 30000) === otpStep)
       await new Promise((resolve) => setTimeout(resolve, 30050 - (Date.now() % 30000)));
