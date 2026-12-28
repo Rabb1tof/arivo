@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from urllib import error, request
+from ci_timing import measure
 
 
 def code_for(secret, offset=0):
@@ -29,6 +30,7 @@ class Panel:
         self.base = base
         self.token = None
 
+    @measure("http")
     def send(self, path, body=None, expected=200, **extra):
         headers = {"Content-Type": "application/json", "X-Arivo": "1", "Origin": self.base}
         if self.token:
@@ -46,7 +48,11 @@ class Panel:
             return json.load(resp) if resp.status != 304 else None
 
     def node(self, op, body=None, expected=200, **kw):
-        return self.send("nodes/local/" + op, body, expected, **kw)
+        action = body.get("action") if op == "lifecycle" and isinstance(body, dict) else op
+        kind = {"deploy": "launch", "start": "launch", "restart": "launch",
+                "stop": "stop", "remove-instance": "stop"}.get(action) if isinstance(action, str) else None
+        with measure(kind):
+            return self.send("nodes/local/" + op, body, expected, **kw)
 
     def enroll(self, code):
         data = {"name": "owner", "code": code}

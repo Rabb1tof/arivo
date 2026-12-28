@@ -40,6 +40,7 @@ curl -fsS http://127.0.0.1:8731/healthz
 "${installer[@]}" arivo update check
 sudo systemctl start docker
 sudo docker compose version
+export ARIVO_DOCKER_TIMINGS=yes
 if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
 (
   cd "$scratch"
@@ -128,6 +129,7 @@ if [ "$1" = --version ]; then echo "arivo 999.0.0"; exit 0; fi
 exit 1
 STUB
 chmod 700 "$scratch/bad"
+mv "$channel" "$scratch/working-channel"
 sh packaging/package.sh "$scratch/bad" "$scratch/test.pem" "$channel" "file://$channel"
 if "${installer[@]}" arivo update; then echo "Failed release reported success"; exit 1; fi
 "${installer[@]}" arivo update status > "$scratch/after.json"
@@ -141,7 +143,9 @@ if [[ -s "$scratch/backup-metadata" ]]; then
     echo "ok  failed_start_keeps_backup_repository_configuration"
 fi
 # Restore the functional test channel before exercising the standalone uninstaller.
-sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channel"
+mv "$channel" "$scratch/failed-channel"
+mv "$scratch/working-channel" "$channel"
+(cd "$channel" && sha256sum -c SHA256SUMS)
 python3 -u tests/lab_uninstall.py "$channel/uninstall.sh"
 
 # Both installer choices must work through a real terminal despite the curl pipe.

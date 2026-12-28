@@ -18,10 +18,12 @@ from lab_git import GitEndpoint, run
 from lab_domains import assert_closed, fetch_ip, free_port
 from lab_proxy_wire import eventually
 from lab_services import connect, mutate, require_guest, root
+from lab_deploy import build_command, hold_build
 
 SINGLE = """services:
   collector:
     build: .
+    init: true
     environment:
       SAMPLE_NAME: ${SAMPLE_NAME:-demo}
       SAMPLE_PASSWORD: ${SAMPLE_PASSWORD:?required}
@@ -37,6 +39,7 @@ volumes:
 MULTI = """services:
   db:
     image: arivo-test:local
+    init: true
     environment:
       DB: ${POSTGRES_DB}
       PASSWORD: ${POSTGRES_PASSWORD}
@@ -44,6 +47,7 @@ MULTI = """services:
     stop_grace_period: 1s
   api:
     image: arivo-test:${IMAGE_TAG:-local}
+    init: true
     pull_policy: never
     environment:
       ASPNETCORE_URLS: http://+:5000
@@ -54,6 +58,7 @@ MULTI = """services:
     stop_grace_period: 1s
   frontend:
     image: arivo-test:local
+    init: true
     depends_on: [api]
     expose: ['80']
     environment: {PUBLIC_LABEL: frontend}
@@ -349,12 +354,15 @@ def main():
                     url = f"https://localhost:{server.server_port}"
                     lifecycle(panel, url)
                     if os.environ.get("ARIVO_INSTALLED_UI") == "yes":
-                        subprocess.run(
-                            ["node", "tests/installed_browser.cjs"],
-                            env=os.environ | {"ARIVO_EXAMPLES": url, "ARIVO_TEST_PORT": str(free_port())},
-                            check=True,
-                            timeout=360,
-                        )
+                        with hold_build() as marker:
+                            subprocess.run(
+                                ["node", "tests/installed_browser.cjs"],
+                                env=os.environ | {"ARIVO_EXAMPLES": url, "ARIVO_TEST_PORT": str(free_port()),
+                                                  "ARIVO_BUILD_COMMAND": build_command(marker),
+                                                  "ARIVO_BUILD_HOLD": str(marker)},
+                                check=True,
+                                timeout=360,
+                            )
                 finally:
                     server.shutdown()
                     worker.join()

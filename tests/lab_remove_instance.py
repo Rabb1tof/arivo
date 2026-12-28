@@ -13,7 +13,7 @@ from lab_access import request
 from lab_deploy import place
 from lab_domains import assert_closed, fetch_ip, free_port
 from lab_proxy_wire import eventually
-from lab_services import mutate, require_guest, root
+from lab_services import mutate, require_guest, root, stoppable
 
 
 COMPOSE = """services:
@@ -143,7 +143,7 @@ def native_cases(panel, project, source):
 
 def docker_cases(panel, project):
     config = dict(project=project, instance="prod", method="docker", source="arivo-test:local",
-                  start="echo docker >/tmp/ready; exec /bin/busybox httpd -f -h /tmp -p 8088",
+                  start="echo docker >/tmp/ready; " + stoppable("/bin/busybox httpd -f -h /tmp -p 8088"),
                   port=8088, health="/ready", publish=free_port(), domains=[project + ".test"])
     app = deploy(panel, config)
     assert fetch_ip(app, "/ready", "127.0.0.1") == "docker"

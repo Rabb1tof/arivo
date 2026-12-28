@@ -8,7 +8,7 @@ from pathlib import Path
 
 from lab_deploy import COMPOSE, place
 from lab_domains import assert_closed, fetch_ip, free_port
-from lab_services import connect, mutate, require_guest, root
+from lab_services import connect, mutate, require_guest, root, stoppable
 
 
 def fail_without_changes(*command):
@@ -62,7 +62,7 @@ def main():
             instance="standalone",
             method="docker",
             source="arivo-test:local",
-            start="exec /bin/busybox sleep 3600",
+            start=stoppable("/bin/busybox sleep 3600"),
         ),
     )
     domain = name + ".test"

@@ -1,10 +1,13 @@
 """End-to-end release tests for the disposable lab VMs only."""
 import json
+import os
 import socket
 import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
 from lab_services import connect, root, mutate
 
 COMPOSE = """services:
@@ -33,6 +36,26 @@ def place(name, contents):
     subprocess.run(["sudo", "-n", "tee", temp], input=contents.encode(),
                    stdout=subprocess.DEVNULL, check=True)
     root("chmod", "755", temp)
+
+
+@contextmanager
+def hold_build():
+    # systemd-run uses PrivateTmp. The build account can observe this marker
+    # under /run but only the test runner can remove it.
+    directory = Path(root("mktemp", "-d", "/run/arivo-build.XXXXXXXXXX"))
+    marker = directory / "hold"
+    try:
+        root("chown", str(os.getuid()), str(directory))
+        directory.chmod(0o755)
+        marker.touch()
+        yield marker
+    finally:
+        marker.unlink(missing_ok=True)
+        root("rmdir", str(directory))
+
+
+def build_command(marker):
+    return f"timeout 60 sh -c 'while test -e {marker}; do sleep .1; done'"
 
 
 def real_local_placement(p, base):
@@ -201,8 +224,8 @@ def main():
         assert tasks[0]['target']==created[2] and tasks[0]['state']=='failed'
         assert 'internal-test-value' not in json.dumps(tasks)
         print("ok  native_build_failure_keeps_running_version_and_secrets")
-        good = configs[2] | dict(version="3.1", build="sleep 4")
-        with ThreadPoolExecutor(max_workers=1) as queue:
+        with ThreadPoolExecutor(max_workers=1) as queue, hold_build() as marker:
+            good = configs[2] | dict(version="3.1", build=build_command(marker))
             job = queue.submit(mutate, p, "deploy", config=good, edit=True)
             for _ in range(100):
                 active = [t for t in p.node("deployment-tasks") if t["state"] == "running"]
@@ -216,6 +239,7 @@ def main():
             # Availability checks stay usable even when the write slot is busy.
             check = mutate(p, "port-status", id=created[0], port=8731)
             assert not check["available"] and str(8731) in check["message"]
+            marker.unlink()
             assert job.result(timeout=150)["version"] == "3.1"
         assert next(d for d in p.node("projects") if d["id"] == created[0])["runtime"]["release"] == old
         print("ok  busy_node_names_active_deploy_and_allows_port_check_without_second_change")

@@ -600,7 +600,10 @@ async function run() {
     await act('source-kind', 'systemd').click();
     await input('source').fill('worker');
     await input('start').fill('');
-    await input('build').fill('sleep 12');
+    // The standalone remote lab has no shared filesystem with this browser.
+    const hold = process.env.ARIVO_BUILD_HOLD;
+    if (hosted) assert.ok(hold && process.env.ARIVO_BUILD_COMMAND);
+    await input('build').fill(hold ? process.env.ARIVO_BUILD_COMMAND : 'sleep 12');
     await act('editor-mode', 'simple').click();
     let launches = 0;
     page.on('request', (req) => {
@@ -624,6 +627,7 @@ async function run() {
     await page.reload();
     await by('#deploy-placeholder .task-badge').waitFor();
     await shot('deploying');
+    if (hold) fs.unlinkSync(hold);
     await act('redeploy', project + ':nightly').waitFor();
     await by('#deploy-dock [data-state=done]')
       .filter({ hasText: project + ':nightly' })
