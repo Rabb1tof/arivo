@@ -10,8 +10,13 @@ async function run() {
   try {
     await require('./deployment_review_controls.cjs')(browser);
     await require('./automation_regression.cjs')(browser);
+    await require('./ssh_identity_controls.cjs')(browser);
+    await require('./ssh_admin_browser.cjs')(browser);
+    await require('./navigation_controls.cjs')(browser);
+    await require('./operations_review_controls.cjs')(browser);
     await require('./update_review_controls.cjs')(browser);
     await require('./backup_placement_controls.cjs')(browser);
+    await require('./ssh_protection_browser.cjs')(browser);
     const page = await browser.newPage({ viewport: { width: 1380, height: 910 }, locale: 'ru-RU' });
     const api = await fixture(page);
     const shot = async (label) => {
@@ -281,7 +286,10 @@ async function run() {
     await nodeMenu.click();
     const menu = by('#arivo-choices');
     await menu.waitFor();
-    assert.equal(await menu.locator('[aria-selected=true]').innerText(), 'panel-fixture');
+    assert.match(
+      await menu.locator('[aria-selected=true]').innerText(),
+      /^panel-fixture\s+В сети$/,
+    );
     await shot('server-choices');
     await page.keyboard.press('End');
     await page.keyboard.press('Home');

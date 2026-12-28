@@ -60,7 +60,7 @@ function open(select) {
           aria-disabled="${String(o.disabled)}"
           aria-selected="${String(o.selected)}"
         >
-          <span class="break">${o.label}</span>${o.selected ? icon('check', 16) : ''}
+          ${o.dataset.connection ? html`<span class="break node-choice">${o.label}<small>${o.dataset.connection}</small></span>` : html`<span class="break">${o.label}</span>`}${o.selected ? icon('check', 16) : ''}
         </div>`,
     )}`,
   );

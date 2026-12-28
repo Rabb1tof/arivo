@@ -1,3 +1,4 @@
+import { shortReference, reference } from './components.js';
 import { html, icon, stamp, empty, button, bytes } from './components.js';
 
 const labels = {
@@ -83,7 +84,7 @@ function show(value, key) {
         )
         .join(', ') || '—'
     );
-  if (['release', 'commit'].includes(key)) return String(value).slice(0, 12);
+  if (['release', 'commit', 'version'].includes(key)) return reference(value);
   return String(value);
 }
 export function eventList(items) {
@@ -142,11 +143,12 @@ export function eventList(items) {
           >${icon(security || external ? 'lock' : denied ? 'alerts' : 'events', 17)}</span
         >
         <div class="grow break">
-          <b>${headline}</b>
+          <b>${shortReference(headline)}</b>
           ${
-            details.length
+            details.length || shortReference(headline) !== headline
               ? html`<details class="audit-raw">
                   <summary>Подробности</summary>
+                  ${shortReference(headline) !== headline ? html`<div>${headline}</div>` : ''}
                   ${details.map((s) => html`<div>${s}</div>`)}
                 </details>`
               : ''

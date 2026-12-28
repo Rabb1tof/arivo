@@ -116,6 +116,8 @@ jobs:
         with:
           path: ~/.cargo/registry/cache
           key: ${{ steps.registry.outputs.cache-primary-key }}
+      - name: Check SSH protection with isolated Fail2ban
+        run: bash tests/check_ssh_protection.sh
       - name: Check SFTP and S3 backup providers on loopback
         run: bash tests/check_backup_providers.sh
       - name: Test HTTP activation and session lifecycle

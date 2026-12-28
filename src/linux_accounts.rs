@@ -18,6 +18,8 @@ use std::{
 
 #[path = "linux_directory.rs"]
 mod directory;
+#[path = "linux_password.rs"]
+pub(crate) mod password;
 #[path = "linux_plan.rs"]
 mod plan;
 
@@ -56,6 +58,9 @@ struct Registry {
     users: BTreeMap<String, User>,
     groups: BTreeMap<String, Group>,
     names: BTreeSet<String>,
+    // Only the expected state is recorded. Passwords and verifiers stay in Linux.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    password_set: BTreeSet<String>,
     last_uid: u32,
     last_gid: u32,
 }

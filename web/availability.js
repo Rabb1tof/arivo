@@ -22,6 +22,7 @@ import {
   confirmAction,
 } from './components.js';
 import { state, panel, go, refresh } from './client.js';
+import { instanceState } from './instance-state.js';
 import { nodeName } from './targets.js';
 
 const labels = {
@@ -33,7 +34,8 @@ const labels = {
   paused: 'Пауза',
 };
 const name = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
-const route = (c) => name(c.observer) + ' → ' + name(c.node);
+const route = (c) =>
+  (c.former_observer || name(c.observer)) + ' → ' + (c.former_target || name(c.node));
 const url = (s) => s.kind.toUpperCase() + ' · ' + s.host + ':' + s.port;
 const status = (c) =>
   html`<span
@@ -56,10 +58,10 @@ function summary(c) {
 }
 export function attention(projects, checks) {
   const trouble = checks.filter((c) => ['down', 'warning', 'unknown'].includes(c.state));
-  const stopped = projects.filter(
-    (p) => !p.runtime.running && !trouble.some((c) => c.site.instance === p.id),
+  const affected = projects.filter(
+    (p) => instanceState(p) !== 'running' && !trouble.some((c) => c.site.instance === p.id),
   );
-  if (!trouble.length && !stopped.length) return '';
+  if (!trouble.length && !affected.length) return '';
   return card(
     'Требует внимания',
     html`<div class="col">
@@ -71,7 +73,7 @@ export function attention(projects, checks) {
               ${summary(c)} ${button('diagnose', 'Проверить', { id: c.site.instance })}
             </div>`,
         )}
-      ${stopped.slice(0, 4).map((p) => html`<div class="spread wrap"><span>${p.id} · остановлен</span>${button('diagnose', 'Проверить', { id: p.id })}</div>`)}
+      ${affected.slice(0, 4).map((p) => html`<div class="spread wrap"><span class="break">${p.id} · ${{ stopped: 'Остановлен', unknown: 'Нет данных', recovery: 'Нужна сверка состояния' }[instanceState(p)]}</span>${button('diagnose', 'Проверить', { id: p.id })}</div>`)}
       ${trouble.length > 4 ? button('go', 'Все проверки', { id: 'availability' }) : ''}
     </div>`,
   );
@@ -100,8 +102,15 @@ export async function availability(signal, tabs) {
                     >
                     <div class="actions">
                       ${button('probe-details', 'История', { id: c.id })}
-                      ${button('probe-check', 'Запустить сейчас', { id: c.id, symbol: 'rotate' })}
-                      ${button('probe-toggle', c.paused ? 'Продолжить' : 'Пауза', { id: c.id })}
+                      ${
+                        c.detached
+                          ? html`<small class="warn"
+                              >Один из серверов отключён. Откройте историю, чтобы удалить
+                              проверку.</small
+                            >`
+                          : html` ${button('probe-check', 'Запустить сейчас', { id: c.id, symbol: 'rotate' })}
+                            ${button('probe-toggle', c.paused ? 'Продолжить' : 'Пауза', { id: c.id })}`
+                      }
                       ${button('diagnose', 'Почему не работает?', { id: c.site.instance })}
                     </div>
                   </div>`,
@@ -127,16 +136,19 @@ export async function availability(signal, tabs) {
   };
 }
 const find = (id) => views.get($('#availability-list'))?.find((c) => c.id === id);
-on('probe-details', async (id, b) => {
-  const node = state.node;
+on('probe-details', (id, b) => probeHistory(state.node, id, b));
+export async function probeHistory(node, id, b, observer) {
+  const selected = state.node;
   const { items } = await panel('probe-list', { node, id });
-  if (!b.isConnected) return;
+  if (!b.isConnected || state.node !== selected) return;
   const c = items[0];
-  if (!c) throw Error('Проверка уже удалена.');
+  if (!c || c.id !== id || c.node !== node || (observer && c.observer !== observer))
+    throw Error('Проверка изменилась или уже удалена. Обновите список.');
   dialog(
     'История проверки',
-    html`<div class="col">
+    html`<div class="col" data-probe-history>
       ${summary(c)}
+      ${c.detached ? html`<p class="warn">Проверка остановлена. Сервер отключён. История сохранится до удаления проверки. Для другого сервера создайте новую проверку.</p>` : ''}
       ${facts([
         ['Интервал', interval(c)],
         ['Ошибок подряд', c.failures],
@@ -155,15 +167,20 @@ on('probe-details', async (id, b) => {
       )}
     </div>`,
   );
-});
+  views.set($('[data-probe-history]'), { c, selected });
+}
 on('probe-remove', (id) => {
-  const c = find(id);
-  if (!c) return;
+  const { c, selected } = views.get($('[data-probe-history]')) || {};
+  if (!c || id !== c.id) return;
   confirmAction(
     'Удалить проверку?',
-    url(c.site) + ' · история измерений этой проверки удалится. Приложение продолжит работать.',
+    url(c.site) +
+      ' · ' +
+      route(c) +
+      ' · история измерений этой проверки удалится. Приложение продолжит работать.',
     'Удалить',
     async () => {
+      if (selected !== state.node) throw Error('Сервер изменился. Откройте историю заново.');
       await panel('probe-delete', { ...request(c), confirm: true });
       refresh();
     },

@@ -98,7 +98,7 @@ async fn special_checks_pin_all_images_and_do_not_relax_ordinary_recovery_or_mig
         let check = Check::for_template(id)?.unwrap();
         assert!(super::super::model(&dir, &row).is_err());
         assert!(
-            super::super::verify_saved(root, &dir, &row, true)
+            super::super::verify_saved(root, &dir, &row, true, &mut Default::default())
                 .await
                 .is_err()
         );
@@ -159,7 +159,7 @@ async fn special_checks_pin_all_images_and_do_not_relax_ordinary_recovery_or_mig
         let service = if id == "adguard-home" { "dns" } else { "app" };
         changed.insert(service.to_owned(), format!("sha256:{}", "3".repeat(64)));
         fs::write(dir.join("images.json"), serde_json::to_vec(&changed)?)?;
-        let error = super::super::verify_saved(root, &dir, &row, false)
+        let error = super::super::verify_saved(root, &dir, &row, false, &mut Default::default())
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Снимок сохранён"));

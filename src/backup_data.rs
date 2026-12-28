@@ -233,6 +233,72 @@ pub(super) fn frozen(
     Ok((source, plan, recorded))
 }
 
+// Compare every service with its recorded image before taking a backup or
+// launching a restored stack. A usable logical dump alone is not evidence
+// that the service will start on the restored data.
+pub(super) async fn check_storage(
+    key: &str,
+    model: &Value,
+    images: &BTreeMap<String, String>,
+    running: &BTreeMap<String, String>,
+    template: &str,
+) -> Result<()> {
+    for (name, pin) in images {
+        ensure!(
+            crate::versions::image_id(pin),
+            "Не подтверждён образ службы {name}"
+        );
+        let image = crate::versions::inspect("image", pin)
+            .await
+            .context("Не найден исходный образ Docker")?;
+        ensure!(image["Id"] == *pin, "Изменился образ службы {name}");
+        let mut mounts = if let Some(id) = running.get(name) {
+            let view = docker(&[
+                "container",
+                "inspect",
+                "--format",
+                r#"{{.Image}}|{{json .Mounts}}"#,
+                "--",
+                id,
+            ])
+            .await?;
+            let (current, raw) = view
+                .split_once('|')
+                .context("Нет сведений о подключённых томах")?;
+            ensure!(current == pin, "Изменился запущенный образ службы {name}");
+            Some(serde_json::from_str::<Value>(raw)?)
+        } else {
+            None
+        };
+        let service = &model["services"][name];
+        if let Some(rows) = mounts.as_mut().and_then(Value::as_array_mut) {
+            rows.retain(|row| !managed_config(template, service, row));
+        }
+        let missing = migration::uncovered(key, service, &image, mounts.as_ref())?;
+        ensure!(
+            missing.is_empty(),
+            "Для службы {name} не все данные входят в копию. Подключите именованные тома и повторите проверку. {}",
+            missing.into_iter().take(6).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn managed_config(template: &str, service: &Value, mount: &Value) -> bool {
+    let target = field(mount, "Destination");
+    mount["Type"] == "bind"
+        && mount["RW"] == false
+        && matches!(
+            (template, target),
+            ("headscale", "/etc/headscale/config.yaml")
+                | ("adguard-home", "/etc/coredns/Corefile")
+                | ("outline", "/run/outline.key" | "/run/outline.crt")
+        )
+        && service["configs"]
+            .as_array()
+            .is_some_and(|configs| configs.iter().any(|entry| entry["target"] == target))
+}
+
 pub(super) fn check_window(deadline: Option<&Value>) -> Result<()> {
     if let Some(end) = deadline {
         ensure!(
@@ -283,6 +349,9 @@ pub(super) async fn capture(
         sources.insert(name.clone(), record);
     }
     let running = live(item, &model).await?;
+    // Validate every service, including stopped databases which cannot
+    // supply a logical dump. No stop or compensating start before this.
+    check_storage(&key, &model, &recorded, &running, &cfg.template).await?;
     let engine = |name: &str| database(field(&model["services"][name], "image"));
     let mut exports = Vec::new();
     // The volume and container inventory can take time. Expiry here must not
@@ -376,6 +445,20 @@ pub(super) async fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_known_read_only_template_configs_are_exempt_from_the_volume_check() {
+        let target = "/etc/headscale/config.yaml";
+        let service = json!({"configs":[{"source":"control","target":target}]});
+        let mut mount = json!({"Type":"bind","Destination":target,"RW":false});
+        assert!(managed_config("headscale", &service, &mount));
+        assert!(!managed_config("", &service, &mount));
+        assert!(!managed_config("headscale", &json!({}), &mount));
+        mount["RW"] = json!(true);
+        assert!(!managed_config("headscale", &service, &mount));
+        mount["RW"] = json!(false);
+        mount["Destination"] = json!("/var/lib/headscale");
+        assert!(!managed_config("headscale", &service, &mount));
+    }
     #[test]
     fn scheduled_backup_does_not_start_outside_the_window() -> Result<()> {
         check_window(None)?;

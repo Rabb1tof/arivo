@@ -5,6 +5,7 @@ use crate::{schedule::Schedule, trace::Trace};
 
 const WINDOW_END: &str = "Окно запуска копии закончилось";
 const PAUSED: &str = "Пока копия ждала запуска, задание приостановили";
+const UNREVIEWED: &str = "Откройте «Изменить» в расписании копии, проверьте хранилище и допустимый простой, затем сохраните задание";
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -21,6 +22,8 @@ struct Job {
     source: String,
     instance: String,
     verify: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup: Option<crate::backups::Approval>,
     #[serde(skip_serializing_if = "Option::is_none")]
     window_minutes: Option<u16>,
     next: Vec<i64>,
@@ -122,7 +125,10 @@ async fn validate(s: &Web, job: &Job) -> Result<()> {
         );
     } else {
         ensure!(
-            job.instance.is_empty() && !job.verify && job.window_minutes.is_none(),
+            job.instance.is_empty()
+                && !job.verify
+                && job.window_minutes.is_none()
+                && job.backup.is_none(),
             "Настройка относится к резервным копиям"
         );
     }
@@ -142,6 +148,29 @@ async fn validate(s: &Web, job: &Job) -> Result<()> {
             "Агент в режиме наблюдения"
         );
     }
+    Ok(())
+}
+
+async fn review_backup(s: &Web, job: &Job) -> Result<()> {
+    let expected = job.backup.as_ref().context(UNREVIEWED)?;
+    let node = &job.targets[0];
+    let status = command(
+        s,
+        node,
+        "backup-status",
+        json!({"id":job.instance,"limit":1}),
+    )
+    .await?;
+    let projects = command(s, node, "projects", json!({})).await?;
+    let selected = projects
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|app| app["id"] == job.instance && app["method"] == "compose")
+        })
+        .context("Инстанс для копии недоступен")?;
+    let actual = crate::backups::Approval::from_status(&status, &selected["runtime"])?;
+    ensure!(actual == *expected, crate::backups::RECONFIRM);
     Ok(())
 }
 
@@ -189,11 +218,19 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
     if action == "job-run" {
         return start(s, text(&data, "id")?, now(), true, data.get("revision")).await;
     }
-    let _hold = s.maintenance.schedule.lock().await;
-    if action == "job-save" {
-        let mut j: Job =
+    let draft = if action == "job-save" {
+        let j: Job =
             serde_json::from_value(data["job"].clone()).context("Проверьте поля задания")?;
         validate(s, &j).await?;
+        if j.action == "backup" {
+            review_backup(s, &j).await?;
+        }
+        Some(j)
+    } else {
+        None
+    };
+    let _hold = s.maintenance.schedule.lock().await;
+    if let Some(mut j) = draft {
         j.next = schedule(&j.cron, &j.zone)?;
         let all = db.list::<Job>("job:").await?;
         ensure!(
@@ -277,6 +314,10 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
             let paused = data["paused"]
                 .as_bool()
                 .context("Укажите состояние задания")?;
+            ensure!(
+                paused || job.action != "backup" || job.backup.is_some(),
+                UNREVIEWED
+            );
             if job.paused != paused {
                 job.paused = paused;
                 job.revision = job
@@ -323,6 +364,7 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
     );
     match j.action.as_str() {
         "backup" => {
+            let approved = j.backup.as_ref().context(UNREVIEWED)?;
             let end = deadline.context("Не определено окно резервной копии")?;
             ensure!(now() <= end, WINDOW_END);
             let queue = {
@@ -341,6 +383,11 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
                     status["backup_window"] == true,
                     "Обновите агент. Для копии по расписанию нужна проверка окна запуска на самом сервере"
                 );
+                ensure!(status["data_verification"] == true, crate::backups::UPGRADE);
+                ensure!(
+                    status["destination"] == approved.destination,
+                    crate::backups::RECONFIRM
+                );
             }
             let projects = command(s, id, "projects", json!({})).await?;
             let current = projects
@@ -350,6 +397,11 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
                         .find(|r| r["id"] == j.instance && r["method"] == "compose")
                 })
                 .context("Инстанс для резервного копирования не найден")?;
+            ensure!(
+                current["runtime"]["unknown"] != true
+                    && current["runtime"]["running"] == approved.running,
+                crate::backups::RECONFIRM
+            );
             let mut retry_secs = 2u64;
             let saved = loop {
                 let latest = s
@@ -364,7 +416,8 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
                 );
                 ensure!(now() <= end, WINDOW_END);
                 let result=command(s,id,"backup-create",json!({
-                    "id":j.instance,"release":current["runtime"]["release"],"confirm":true,"start_before":end
+                    "id":j.instance,"release":current["runtime"]["release"],"confirm":true,"start_before":end,
+                    "destination":approved.destination,"running":approved.running
                 })).await;
                 match result {
                     Ok(saved) => break saved,
@@ -391,7 +444,7 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
                     s,
                     id,
                     "backup-verify",
-                    json!({"id":j.instance,"snapshot":saved["snapshot"],"confirm":true}),
+                    json!({"id":j.instance,"snapshot":saved["snapshot"],"confirm":true,"destination":approved.destination}),
                 )
                 .await?;
                 Ok(format!("{} · копия создана и проверена", j.instance))
@@ -624,6 +677,10 @@ async fn start(
     if let Some(revision) = revision {
         job.check_revision(revision)?;
     }
+    ensure!(
+        !manual || job.action != "backup" || job.backup.is_some(),
+        UNREVIEWED
+    );
     let old = job.skipped;
     let deadline = job.deadline(at, manual);
     let Some(run) = job.claim(at, manual, s.maintenance.boot)? else {

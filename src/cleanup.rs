@@ -187,7 +187,22 @@ fn directories(path: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(res)
 }
+fn pending_migration(dir: &Path) -> Result<bool> {
+    let file = dir.join(crate::backups::migration::PENDING);
+    Ok(file.is_symlink() || file.try_exists()?)
+}
+
+#[cfg(test)]
 fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candidate>> {
+    discover_files(root, apps, rules, &mut Vec::new())
+}
+
+fn discover_files(
+    root: &Path,
+    apps: &Path,
+    rules: &Policy,
+    protected_migrations: &mut Vec<String>,
+) -> Result<Vec<Candidate>> {
     let mut out = vec![];
     for (kind, folder, suffixes) in [
         (0, "archives", &[".log.gz", ".log.old"][..]),
@@ -230,6 +245,22 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
         }
     }
     for dir in directories(&root.join("instances"))? {
+        // A missing active.json is not evidence that a transfer failed
+        // before first launch. Keep all release data, including its tags.
+        if pending_migration(&dir)? {
+            if protected_migrations.len() < 128
+                && let Some(key) = dir.file_name().and_then(|n| n.to_str())
+                && key
+                    .strip_prefix("arivo-")
+                    .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                protected_migrations.push(format!(
+                    "/var/lib/arivo-executor/instances/{key}/{}",
+                    crate::backups::migration::PENDING
+                ));
+            }
+            continue;
+        }
         let active = dir.join("active.json");
         let mut protected = BTreeSet::new();
         let activated = active.try_exists()?;
@@ -356,6 +387,28 @@ fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candi
     }
     Ok(out)
 }
+// A release awaiting migration recovery may only have its frozen image
+// receipts. A missing tag must not turn that local image into garbage.
+fn referenced_images(root: &Path) -> Result<BTreeSet<String>> {
+    let mut referenced = BTreeSet::new();
+    for dir in directories(&root.join("instances"))? {
+        for rel in directories(&dir)? {
+            let image = rel.join("image");
+            if image.try_exists()? {
+                let id = String::from_utf8(read_limited(&image, 128)?)?;
+                referenced.insert(id.trim().to_owned());
+            }
+            let pins = rel.join("compose-images.json");
+            if pins.try_exists()? {
+                let images: BTreeMap<String, String> =
+                    serde_json::from_slice(&read_limited(&pins, 64 * 1024)?)?;
+                referenced.extend(images.into_values());
+            }
+        }
+    }
+    Ok(referenced)
+}
+
 async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
     if !Path::new("/var/run/docker.sock").exists() {
         return Ok(vec![]);
@@ -375,14 +428,7 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
         1024 * 1024,
     )
     .await?;
-    let mut referenced = BTreeSet::new();
-    for dir in directories(&root.join("instances"))? {
-        for rel in directories(&dir)? {
-            if let Ok(value) = fs::read_to_string(rel.join("image")) {
-                referenced.insert(value);
-            }
-        }
-    }
+    let referenced = referenced_images(root)?;
     let mut rows = vec![];
     for id in std::str::from_utf8(&ids)?.lines().take(500) {
         if !id.starts_with("sha256:") || id.len() != 71 || referenced.contains(id) {
@@ -454,7 +500,9 @@ pub(crate) async fn selected(
     guard
         .try_lock()
         .context("Уже выполняется задание на узле")?;
-    let mut items = file_candidates(root, Path::new(APPS), &rules)?;
+    let mut protected = Vec::new();
+    let mut items = discover_files(root, Path::new(APPS), &rules, &mut protected)?;
+    protected.sort();
     if rules.selected[1] {
         items.extend(images(&rules, root).await?);
     }
@@ -492,6 +540,16 @@ pub(crate) async fn selected(
         );
         ensure!(rules.mode != "report", "В режиме отчёта удаление отключено");
         for candidate in &items {
+            if let Some(dir) = candidate.paths.first().and_then(|p| p.parent())
+                && dir.parent() == Some(root.join("instances").as_path())
+            {
+                ensure!(
+                    !pending_migration(dir)?,
+                    "Идёт сверка переноса. Релиз исключён из очистки"
+                );
+            }
+        }
+        for candidate in &items {
             if candidate.kind == 1 {
                 output(
                     program("/usr/bin/docker").args(["image", "rm", &candidate.id]),
@@ -514,7 +572,7 @@ pub(crate) async fn selected(
         return Ok(json!({"count":items.len(),"bytes":bytes,"remaining":remaining}));
     }
     Ok(
-        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"selectable":true}),
+        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"selectable":true,"protected":protected}),
     )
 }
 impl Node {

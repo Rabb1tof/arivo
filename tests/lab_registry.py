@@ -16,8 +16,8 @@ from pathlib import Path
 
 from lab_domains import free_port
 from lab_services import connect, mutate, require_guest, root
-from lab_remove_instance import remove
-from lab_dependency_update import registry_update
+from lab_remove_instance import projects, remove
+from lab_dependency_update import confirm, registry_update
 from lab_git import GitEndpoint, commit, run as git
 
 
@@ -97,7 +97,7 @@ class Registry(BaseHTTPRequestHandler):
     do_GET = do_HEAD = send
 
 
-def private_stack(panel, folder, context, registry, tag, access, name):
+def private_stack(panel, folder, context, registry, tag, access, name, server, versions):
     """Fetch a private Compose recipe and its image with independent grants."""
     project_dir = Path(folder) / "stack.git"
     project_dir.mkdir()
@@ -125,7 +125,52 @@ def private_stack(panel, folder, context, registry, tag, access, name):
             assert remote.access not in json.dumps([preview, live])
             remove(panel, live, True)
             print("ok  private_git_compose_and_registry_with_distinct_access")
+            # Keep the mutable tag on A while applying B by immutable digest.
+            # Re-reading the tag for an env-only edit would silently undo B.
+            (project_dir / "compose.yaml").write_text(
+                f"services:\n  web:\n    image: {tag}\n    pull_policy: missing\n")
+            original = commit(project_dir, "use the installed image")
+            grant = mutate(panel, "source-access", action="save", scope="project", project=name,
+                           kind="git", target=remote.repo, login="reader", secret=remote.access)
+            cfg["connections"]["git"] = grant["id"]
+            cfg["instance"] = "pin"
+            preview = mutate(panel, "preview", config=cfg)
+            assert preview["revision"] == original
+            live = mutate(panel, "deploy", config=cfg, preview=preview["hash"])
+            assert live["runtime"]["revision"]==original
+            def running_id(instance):
+                primary = instance["runtime"]["primary"]
+                assert primary.startswith("docker:")
+                return root("docker", "inspect", "-f", "{{.Image}}", primary.removeprefix("docker:"))
+
+            old_tag = root("docker", "image", "inspect", "-f", "{{.Id}}", tag)
+            assert running_id(live) == old_tag
+            server.version = versions[1]
+            plan = panel.node("dependency-plan", dict(id=live["id"], release=live["runtime"]["release"],
+                                                     reference="main"))
+            assert plan["changed"] and any(row["manifest"] == digest(versions[1]) for row in plan["artifacts"])
+            result = mutate(panel, "dependency-apply", **confirm(plan))
+            updated = projects(panel)[live["id"]]
+            updated_id = running_id(updated)
+            assert result["healthy"] and updated_id != old_tag and updated["runtime"]["revision"] == original
+            assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == old_tag
+            edit = dict(config=cfg | dict(env={"ARIVO_PIN_TEST": "changed"}), edit=True, merge_env=True,
+                        expected_config=updated["config_version"])
+            preview = mutate(panel, "preview", **edit)
+            assert preview["revision"] == original and "Образы Compose" not in preview["deployment_review"]
+            edited = mutate(panel, "deploy", **edit, preview=preview["hash"], reviewed_revision=original)
+            assert edited["runtime"]["revision"] == original and "ARIVO_PIN_TEST" in edited["variables"]
+            assert edited["runtime"]["registry_manifests"] == updated["runtime"]["registry_manifests"]
+            assert running_id(edited) == updated_id
+            assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == old_tag
+            changed = commit(project_dir, "review a different commit")
+            preview = mutate(panel, "preview", **(edit | dict(expected_config=edited["config_version"])))
+            assert preview["revision"] == changed and "Новый коммит" in preview["deployment_review"]["Образы Compose"]
+            assert running_id(edited) == updated_id
+            remove(panel, edited, True)
+            print("ok  private_git_compose_env_edit_kept_digest_with_old_local_tag_and_reviewed_new_sha")
         finally:
+            server.version = versions[0]
             remote.shutdown()
             worker.join()
 
@@ -169,7 +214,7 @@ def run():
             app = mutate(panel, "deploy", config=dict(project=name, instance="prod", method="docker", source=tag,
                          connections={"registries": {registry: grant["id"]}}))
             assert app["runtime"]["running"] and server.password not in json.dumps(app)
-            private_stack(panel, loc, ctx, registry, tag, grant["id"], name)
+            private_stack(panel, loc, ctx, registry, tag, grant["id"], name, server, versions)
             server.version = versions[1]
             updates = mutate(panel,"project-version",id=app["id"])
             assert updates["available"]

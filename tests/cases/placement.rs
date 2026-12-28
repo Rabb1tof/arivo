@@ -321,6 +321,29 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
             .is_err()
     );
     assert!(first.deployment(key).await?.runtime.running);
+    // Same release and a live process are insufficient after a failed
+    // publication. The mTLS destination must refuse before calling Stop.
+    let mut pending = dest.clone();
+    pending.runtime.publication_pending = true;
+    second.db.save("instance:site:prod", &pending).await?;
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    assert!(first.deployment(key).await?.runtime.running);
+    pending.runtime.publication_pending = false;
+    pending
+        .config
+        .domains
+        .push("changed.example.test".to_owned());
+    second.db.save("instance:site:prod", &pending).await?;
+    assert!(
+        invoke(&c, &store, "placement-stop", stop.clone())
+            .await
+            .is_err()
+    );
+    assert!(first.deployment(key).await?.runtime.running);
     second.db.save("instance:site:prod", &dest).await?;
     first.db.save("instance:site:prod", &changed).await?;
     assert!(

@@ -286,7 +286,26 @@ impl Component {
         }
     }
     pub fn key(&self) -> String {
-        format!("{}:{}:{}:{}", self.kind, self.name, self.arch, self.project)
+        let base = format!("{}:{}:{}:{}", self.kind, self.name, self.arch, self.project);
+        if self.kind != "image" {
+            return base;
+        }
+        // Unversioned keys from earlier releases do not prove which registry
+        // was checked. The service and repository survive a normal redeploy.
+        let repo = crate::template_update::repository(self.source.trim());
+        let canonical = match repo.split_once('/') {
+            None => format!("docker.io/library/{repo}"),
+            Some(("docker.io" | "index.docker.io", path)) if !path.contains('/') => {
+                format!("docker.io/library/{path}")
+            }
+            Some(("index.docker.io", path)) => format!("docker.io/{path}"),
+            Some((host, _)) if host != "localhost" && !host.contains(['.', ':']) => {
+                format!("docker.io/{repo}")
+            }
+            _ => repo.to_owned(),
+        };
+        let source = crate::util::digest(format!("{}\n{canonical}", self.service));
+        format!("{base}:{source}")
     }
     pub fn candidate(&mut self, version: &str) {
         self.available = version.into();

@@ -231,6 +231,18 @@ on('preview-clean', async (_, buttonEl) => {
   dialog(
     'Предпросмотр очистки',
     html`<div class="col" data-clean-preview>
+      ${
+        report.protected?.length
+          ? html`<details>
+              <summary>Незавершённые переносы защищены от очистки</summary>
+              <p>
+                Проверьте результат переноса и данные на целевом сервере. Передайте администратору
+                пути к записям для сверки.
+              </p>
+              ${report.protected.map((file) => html`<code class="break">${file}</code>`)}
+            </details>`
+          : ''
+      }
       <div class="spread wrap" aria-live="polite">
         <b id="clean-count">${items.length} объектов</b
         ><span id="clean-sum">До ${bytes(report.bytes)}</span>

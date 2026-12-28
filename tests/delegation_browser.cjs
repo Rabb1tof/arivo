@@ -11,7 +11,22 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await by('dialog[open]').waitFor({ state: 'hidden' });
   };
   const viewport = page.viewportSize();
-  assert.equal(await by('#side [data-rail][data-action=go]').count(), 8);
+  assert.deepEqual(
+    await by('#side [data-rail][data-action=go]').evaluateAll((rows) =>
+      rows.map((el) => el.dataset.id),
+    ),
+    [
+      'overview',
+      'nodes',
+      'projects',
+      'services',
+      'traffic',
+      'cleanup',
+      'events',
+      'integrations',
+      'settings',
+    ],
+  );
   await nav('settings');
   await action('members').click();
   await action('grant-new').click();
@@ -40,6 +55,8 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await visitor.locator('[data-form=member-signin] [type=submit]').click();
     await visitor.locator('[data-action=go][data-id=settings]').last().waitFor();
     assert.equal(await visitor.locator('#side [data-rail][data-id=integrations]').count(), 0);
+    assert.equal(await visitor.locator('#side [data-rail][data-id=nodes]').count(), 0);
+    assert.equal(await visitor.locator('#side .brand + .server-switch .nodeSelect').count(), 1);
     await assertNoOverflow(visitor);
     await visitor.route('**/nodes/local/backup-status', (route) =>
       route.fulfill({

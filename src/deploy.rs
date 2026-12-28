@@ -212,6 +212,20 @@ impl Method {
     }
 }
 impl Config {
+    fn publication(&self) -> Value {
+        json!([
+            self.port,
+            self.bind,
+            self.publish,
+            self.direct_public,
+            self.domains,
+            self.redirect_aliases,
+            self.ports,
+            self.paths,
+            self.dns
+        ])
+    }
+
     pub fn id(&self) -> String {
         format!("{}:{}", self.project, self.instance)
     }
@@ -531,10 +545,12 @@ pub struct Runtime {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tcp_targets: BTreeMap<u16, String>,
     pub running: bool,
-    /// Running was confirmed but publication failed and cleanup was refused.
+    /// The process or publication still needs an explicit owner decision.
     /// Automatic discovery must not expose this service after a reboot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publication_pending: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recovery: String,
     pub changed: i64,
     pub revision: String,
 }
@@ -543,7 +559,63 @@ pub struct Deployment {
     pub config: Config,
     pub runtime: Runtime,
 }
+pub(crate) const STALE_CONFIG: &str = "Настройки инстанса изменились. Обновите форму, проверьте домены и порты и повторите предпросмотр";
+
 impl Deployment {
+    /// A release fixes the private launch inputs. Addresses can still be
+    /// edited in place, even within a single second. Do not expose a digest
+    /// of secrets or invalidate valid edits when a Docker lease changes.
+    pub(crate) fn config_version(&self) -> String {
+        digest(
+            json!([
+                self.config.id(),
+                self.runtime.release,
+                self.config.method,
+                self.config.direct,
+                self.config.publication()
+            ])
+            .to_string(),
+        )
+    }
+
+    fn edit_publication(&self, desired: &mut Config, data: &Value) -> Result<()> {
+        let raw = &data["config"];
+        let old = &self.config;
+        if raw.get("ports").is_none() {
+            desired.ports.clone_from(&old.ports);
+        }
+        if raw.get("publish").is_none() {
+            desired.publish = old.publish;
+            desired.direct_public = old.direct_public;
+        }
+        if raw.get("domains").is_none() {
+            desired.domains.clone_from(&old.domains);
+            if raw.get("redirect_aliases").is_none() {
+                desired.redirect_aliases = old.redirect_aliases;
+            }
+        }
+        if raw.get("bind").is_none() {
+            desired.bind = old.bind;
+        }
+        if raw.get("port").is_none() {
+            desired.port = old.port;
+        }
+        if raw.get("paths").is_none() {
+            desired.paths.clone_from(&old.paths);
+        }
+        if raw.get("dns").is_none() {
+            desired.dns.clone_from(&old.dns);
+        }
+        if let Some(expected) = data.get("expected_config") {
+            ensure!(*expected == self.config_version(), STALE_CONFIG);
+        } else {
+            // Existing clients may still edit parameters, but cannot open
+            // an address by replaying the contents of an old form.
+            ensure!(desired.publication() == old.publication(), STALE_CONFIG);
+        }
+        Ok(())
+    }
+
     pub(crate) fn fingerprint(&self) -> Result<String> {
         Ok(digest(serde_json::to_vec(self)?))
     }
@@ -574,6 +646,7 @@ impl Deployment {
         }
         v["variables"] = json!(self.config.env.keys().collect::<Vec<_>>());
         v["id"] = Value::String(self.config.id());
+        v["config_version"] = json!(self.config_version());
         v["runtime"] = json!(self.runtime);
         v["runtime"].as_object_mut().unwrap().remove("build_inputs");
         if self.config.direct {
@@ -644,6 +717,7 @@ pub struct Hook {
 #[serde(rename_all = "snake_case")]
 pub enum Change {
     Start,
+    Reconcile,
     Stop,
     Restart,
     Rollback,
@@ -788,7 +862,13 @@ impl Node {
         let all = self.deployments().await?;
         check_conflicts(&config, &all)?;
         let id = config.id();
-        if let Some(old) = all.iter().find(|p| p.config.id() == id) {
+        let prior = all.iter().find(|p| p.config.id() == id);
+        let expected_config = prior.map(Deployment::config_version);
+        if let Some(old) = prior {
+            ensure!(
+                !old.runtime.publication_pending,
+                "Сначала сверьте состояние инстанса после незавершённой операции"
+            );
             if !config.template.is_empty() {
                 ensure!(
                     crate::recipes::bytes(&old.config)? == crate::recipes::bytes(&config)?
@@ -817,6 +897,7 @@ impl Node {
                 automatic_from,
                 guard_launch,
                 reviewed_builds,
+                expected_config,
             })
             .await
         {
@@ -1050,6 +1131,10 @@ impl Node {
                 let id = text(&data, "id")?.to_owned();
                 let previous = self.deployment(&id).await?;
                 let before = crate::timeline::instance(&previous);
+                let expected_config = previous.config_version();
+                if let Some(version) = data.get("expected_config") {
+                    ensure!(*version == expected_config, STALE_CONFIG);
+                }
                 let mut config = previous.config;
                 ensure!(
                     data.get("domains").is_some()
@@ -1088,6 +1173,7 @@ impl Node {
                     self.broker
                         .run(Task::Bind {
                             id: id.clone(),
+                            expected_config,
                             domains: config.domains,
                             redirect_aliases: config.redirect_aliases,
                             publish: config.publish,
@@ -1240,6 +1326,7 @@ impl Node {
                     .await?
                 {
                     ensure!(data["edit"] == true, "Инстанс уже существует");
+                    old.edit_publication(&mut config, &data)?;
                     if data["keep_compose"] == true {
                         ensure!(
                             !old.config.compose_yaml.is_empty() && config.compose_yaml.is_empty(),
@@ -1248,16 +1335,12 @@ impl Node {
                         config.compose_yaml = old.config.compose_yaml;
                     }
                     config.edit_variables(old.config.env, &data)?;
-                    if data["config"].get("ports").is_none() {
-                        config.ports = old.config.ports;
-                    }
-                    if data["config"].get("publish").is_none() {
-                        config.publish = old.config.publish;
-                        config.direct_public = old.config.direct_public;
-                    }
                     config.automatic = old.config.automatic;
                 } else {
-                    ensure!(data["edit"] != true, "Инстанс больше не существует");
+                    ensure!(
+                        data["edit"] != true && data.get("expected_config").is_none(),
+                        "Инстанс больше не существует"
+                    );
                     ensure!(
                         data["keep_compose"] != true,
                         "Для нового инстанса нужен файл Compose"
@@ -1403,6 +1486,7 @@ impl Node {
                 }
                 let description = match action {
                     Change::Start => "Запуск",
+                    Change::Reconcile => "Сверка инстанса",
                     Change::Stop => "Остановка",
                     Change::Restart => "Перезапуск",
                     Change::Remove => "Удаление инстанса",

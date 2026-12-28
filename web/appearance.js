@@ -64,7 +64,7 @@ function legible(hex, light) {
 const defaults = {
   theme: 'dark',
   mode: 'panorama',
-  slim: true,
+  slim: false,
   word: true,
   palette: 6,
   base: 0,
@@ -194,15 +194,16 @@ export async function showScene() {
     const pic = new Image();
     pic.src = src;
     await pic.decode();
-    canvas.classList.add('selectedArt');
-    const w = (canvas.width = 1600),
-      h = (canvas.height = Math.round(
-        (w * (canvas.clientHeight || 180)) / (canvas.clientWidth || 1100),
-      ));
-    const scale = Math.max(w / pic.width, h / pic.height);
-    const width = fit === 'cover' ? pic.width * scale : w,
-      height = fit === 'cover' ? pic.height * scale : h;
-    canvas.getContext('2d').drawImage(pic, (w - width) / 2, (h - height) / 2, width, height);
+    // Let the browser sample the original once at the final layout size,
+    // including after a sidebar resize or a change in display density.
+    if (!canvas.isConnected || canvas !== $('#scene')) return;
+    pic.id = 'scene';
+    pic.alt = '';
+    pic.setAttribute('aria-hidden', 'true');
+    pic.classList.add('selectedArt');
+    if (fit === 'stretch') pic.classList.add('stretched');
+    else if (image !== 'custom') pic.classList.add('landscape');
+    canvas.replaceWith(pic);
   } catch {
     panorama(canvas);
   } finally {

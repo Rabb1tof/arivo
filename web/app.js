@@ -16,6 +16,7 @@ import {
   tabs,
   initActions,
   dialog,
+  confirmAction,
   empty,
 } from './components.js';
 import {
@@ -62,6 +63,10 @@ import { integrations, alerts, deliveries } from './notifications.js';
 import { nodes } from './fleet.js';
 import { infrastructure } from './infrastructure.js';
 import { sshUsers } from './ssh-users.js';
+import { profileButton, openSshOffer } from './ssh-identity.js';
+import { linuxAccounts } from './linux-accounts.js';
+import { serverSelector, updateConnection, nextSection } from './server-nav.js';
+import { nodeName } from './targets.js';
 import { traffic } from './traffic.js';
 import { updates } from './updates.js';
 import { software } from './software.js';
@@ -78,7 +83,8 @@ const routes = {
   updates: ['Обновления', updates],
   nodes: ['Серверы', nodes],
   infrastructure: ['Карта инфраструктуры', infrastructure],
-  'ssh-users': ['Пользователи и SSH', sshUsers],
+  'ssh-users': ['Доступ SSH', sshUsers],
+  'linux-users': ['Пользователи и группы Linux', linuxAccounts],
   integrations: ['Интеграции', integrations],
   alerts: ['Оповещения', alerts],
   deliveries: ['Журнал доставки', deliveries],
@@ -115,7 +121,7 @@ const routes = {
   usage: ['Нагрузка панели', usage],
 };
 const groups = [
-  ['overview', 'projects', 'services'],
+  ['overview', 'nodes', 'projects', 'services'],
   ['traffic', 'cleanup', 'events'],
   ['integrations', 'settings'],
 ];
@@ -125,9 +131,9 @@ const parents = {
   workflows: 'overview',
   backups: 'cleanup',
   requests: 'events',
-  nodes: 'overview',
-  infrastructure: 'overview',
-  'ssh-users': 'overview',
+  infrastructure: 'nodes',
+  'ssh-users': 'nodes',
+  'linux-users': 'nodes',
   domains: 'traffic',
   security: 'events',
   alerts: 'integrations',
@@ -255,7 +261,8 @@ function railButton() {
   </button>`;
 }
 function navigation() {
-  const current = parents[state.route] || state.route;
+  const group = parents[state.route] || state.route;
+  const current = isRestricted() && group === 'nodes' ? 'overview' : group;
   const item = (k) => {
     if (!routes[k]) return '';
     const name = routes[k][0];
@@ -275,19 +282,9 @@ function navigation() {
     html`<div class="brand">
         ${mark()}${railButton()}${iconButton('menu', 'Закрыть меню', 'close', '', 'ghost ml mobnav')}
       </div>
-      ${(isRestricted() ? [['overview', 'settings']] : groups).map((keys, i) =>
-        keys.some((k) => routes[k])
-          ? html`<div class="navgroup">
-              ${keys.map(item)}
-              ${
-                i === 0
-                  ? html`<select class="nodeSelect" aria-label="Активный сервер" data-change="node">
-                      ${state.nodes.map((n) => html`<option value="${n.id}" ${n.id === state.node ? 'selected' : ''}>${n.name || n.snapshot?.host?.name || 'Локальный сервер'}</option>`)}
-                    </select>`
-                  : ''
-              }
-            </div>`
-          : '',
+      ${serverSelector()}
+      ${(isRestricted() ? [['overview', 'settings']] : groups).map((keys) =>
+        keys.some((k) => routes[k]) ? html`<div class="navgroup">${keys.map(item)}</div>` : '',
       )}
       <div class="navfoot">
         <button class="navitem" data-rail="О панели" aria-label="О панели" data-action="about">
@@ -302,8 +299,7 @@ function navigation() {
   const title =
     current === 'settings'
       ? 'Настройки'
-      : current === 'overview' &&
-          !['ssh-users', 'infrastructure', 'workflows'].includes(state.route)
+      : ['overview', 'monitor', 'availability'].includes(state.route)
         ? 'Обзор'
         : routes[state.route][0];
   const host =
@@ -405,6 +401,7 @@ async function render() {
         return '';
       }
     });
+  if (parts[0] === 'ssh-users' && parts[1] === '@linux') parts.splice(0, 2, 'linux-users');
   const route = parts[0] || 'overview';
   if (['panorama', 'compact'].includes(route)) state.mode = route;
   state.route = Object.hasOwn(routes, route) ? route : 'overview';
@@ -418,6 +415,7 @@ async function render() {
       'requests',
       'infrastructure',
       'ssh-users',
+      'linux-users',
       'workflows',
       'backups',
     ].includes(state.route)
@@ -432,9 +430,15 @@ async function render() {
   try {
     const result = await (
       isRestricted() &&
-        !['settings', 'requests', 'infrastructure', 'ssh-users', 'workflows', 'backups'].includes(
-          state.route,
-        )
+        ![
+          'settings',
+          'requests',
+          'infrastructure',
+          'ssh-users',
+          'linux-users',
+          'workflows',
+          'backups',
+        ].includes(state.route)
         ? memberPage
         : routes[state.route][1]
     )(signal);
@@ -454,6 +458,7 @@ async function render() {
       const stale = () => {
         if (here !== generation || !alive()) return;
         state.online = false;
+        updateConnection(false);
         alert.hidden = false;
         alert.textContent = 'Данные устарели. Проверяем подключение…';
       };
@@ -461,6 +466,7 @@ async function render() {
       const age = ts ? Math.max(0, Date.now() - ts * 1000) : 0;
       if (age >= 35000) return stale();
       state.online = true;
+      updateConnection(true);
       alert.hidden = true;
       expiry = setTimeout(stale, 35000 - age);
     };
@@ -485,6 +491,7 @@ async function render() {
           if (here !== generation || signal.aborted || document.hidden) return;
           clearTimeout(expiry);
           state.online = false;
+          updateConnection(false);
           const alert = $('#connection');
           alert.hidden = false;
           alert.textContent = 'Связь с сервером потеряна. Переподключение…';
@@ -502,7 +509,7 @@ async function render() {
     paint(
       target,
       html`<div class="card page-error">
-        ${empty(e.message, button('retry', 'Повторить', { symbol: 'rotate' }))}
+        ${empty(e.message, html`<div class="actions">${button('retry', 'Повторить', { symbol: 'rotate' })}${!isRestricted() && state.route !== 'nodes' ? button('go', 'К серверам', { id: 'nodes', symbol: 'server' }) : button('go', 'К обзору', { id: 'overview' })}</div>`)}
       </div>`,
     );
   }
@@ -536,7 +543,7 @@ async function start() {
           '#view',
           empty(
             'Нет доступных серверов. Попросите владельца назначить права лично или через группу.',
-            button('sign-out', 'Выйти'),
+            html`<div class="actions">${profileButton()}${button('sign-out', 'Выйти')}</div>`,
           ),
         );
         return;
@@ -560,6 +567,7 @@ async function start() {
   }
 }
 function openNode(id, hash = '#overview') {
+  const fromServers = state.route === 'nodes' && hash !== '#nodes';
   reset();
   if ($('#modal').open) close();
   const view = $('#view');
@@ -567,12 +575,49 @@ function openNode(id, hash = '#overview') {
   view.setAttribute('aria-busy', 'true');
   state.node = id;
   state.snapshot = null;
-  history.replaceState(null, '', hash);
+  if (fromServers) history.pushState(null, '', hash);
+  else history.replaceState(null, '', hash);
   return start();
 }
+
+function requestNode(id, hash, input) {
+  const from = state.node;
+  const target = state.nodes.find((n) => n.id === id);
+  if (input) input.value = from;
+  if (!target) {
+    toast('Список серверов изменился. Обновите страницу.');
+    return;
+  }
+  const dirty = $(
+    '#view form[data-edited]:not([data-pending]):not([data-form=request-filters]), #deploy-form[data-dirty]:not([data-pending])',
+  );
+  if (from !== id && dirty && !$('#modal').open) {
+    confirmAction(
+      'Сменить сервер?',
+      html`Открыть ${nodeName(target)}? Несохранённые изменения на сервере
+      ${nodeName(state.nodes.find((n) => n.id === from))} будут потеряны. Отмените переход, чтобы
+      вернуться к форме.`,
+      'Сменить сервер',
+      () => {
+        if (from !== state.node || !dirty.isConnected)
+          throw Error('Страница изменилась. Выберите сервер заново.');
+        return openNode(id, hash);
+      },
+    );
+    return;
+  }
+  return openNode(id, hash);
+}
+
 window.addEventListener('task-open', ({ detail }) =>
-  openNode(detail.node, '#' + detail.route + '/' + encodeURIComponent(detail.id)),
+  requestNode(
+    detail.node,
+    '#' + detail.route + (detail.id ? '/' + encodeURIComponent(detail.id) : ''),
+  ),
 );
+window.addEventListener('server-list-changed', () => {
+  if (signedIn() && state.route === 'nodes') navigation();
+});
 on('retry', refresh);
 on('retry-start', start);
 on('go', (page) => go(page));
@@ -590,31 +635,64 @@ on('rail', () => {
   navigation();
   window.dispatchEvent(new Event('resize'));
 });
-on('about', () =>
+on('about', () => {
+  const version =
+    state.nodes.find((n) => n.local)?.version ||
+    document.querySelector('meta[name=arivo-release]')?.content;
   dialog(
     'Arivo',
     html`<div class="col">
       ${mark()}
       <p>Less overhead. More control.</p>
-      ${button('go', 'Нагрузка панели', { id: 'usage', symbol: 'monitor' })}
+      ${/^\d+\.\d+\.\d+/.test(version) ? html`<b>${version} · ${version.split('+')[0].includes('-') ? 'Предрелиз' : 'Стабильный выпуск'}</b>` : ''}
+      ${
+        isRestricted()
+          ? ''
+          : html`${button('arivo-versions', 'Обновления · Панель и агенты', { symbol: 'rotate' })}
+            ${button('go', 'Нагрузка панели', { id: 'usage', symbol: 'monitor' })}`
+      }
     </div>`,
-  ),
-);
+  );
+});
 on('account', () =>
   dialog(
     roleLabel() + ' · ' + state.owner,
     html`<div class="col">
-      ${button('go', 'Настройки доступа', { id: 'settings', symbol: 'lock' })}
-      ${button('sign-out', 'Выйти')}${button('sign-out', 'Выйти на всех устройствах', { id: 'all', kind: 'danger' })}
+      ${button('go', 'Настройки доступа', { id: 'settings', symbol: 'lock' })} ${profileButton()}
+      ${button('sign-out', 'Выйти')}${button('sign-out', state.member ? 'Выйти на всех устройствах' : 'Завершить все сеансы панели', { id: 'all', kind: 'danger' })}
     </div>`,
   ),
 );
 on('sign-out', async (what) => {
-  await auth('logout', { all: what === 'all' });
-  clearSession();
+  const account = state.owner,
+    member = state.member;
+  const exit = async () => {
+    if (!signedIn() || account !== state.owner || member !== state.member)
+      throw Error('Сеанс изменился. Откройте профиль заново.');
+    await auth('logout', { all: what === 'all' });
+    clearSession();
+  };
+  if (what !== 'all') return exit();
+  confirmAction(
+    member ? 'Выйти на всех устройствах?' : 'Завершить все сеансы панели?',
+    html`${member ? 'Завершатся все сеансы аккаунта «' + account + '», включая эту вкладку.' : 'Вы и все участники выйдете из Arivo на всех устройствах. Код перехода на новый адрес перестанет действовать.'}
+    Несохранённые данные могут потеряться. Для продолжения потребуется войти заново. Приложения
+    продолжат работать.`,
+    member ? 'Выйти везде' : 'Завершить все сеансы',
+    exit,
+  );
 });
-on('switch-node', (id) => openNode(id));
-onChange('node', (id) => openNode(id));
+on('switch-node', (id) => requestNode(id, '#overview'));
+onChange('node', (id, el) =>
+  requestNode(
+    id,
+    nextSection(
+      state.nodes.find((n) => n.id === id),
+      isRestricted(),
+    ),
+    el,
+  ),
+);
 initActions();
 watchBuild();
 initTasks(() => bootstrapped);
@@ -623,6 +701,10 @@ for (const e of ['pointerover', 'focusin']) $('#side').addEventListener(e, showT
 for (const e of ['pointerout', 'focusout', 'scroll']) $('#side').addEventListener(e, hideTip);
 window.addEventListener('resize', hideTip);
 window.addEventListener('hashchange', () => {
+  if (location.hash.startsWith('#ssh-offer/')) {
+    location.reload();
+    return;
+  }
   scrollTo(0, 0);
   render();
 });
@@ -673,4 +755,4 @@ document.addEventListener('visibilitychange', () => {
     tryRefresh();
 });
 applyAppearance();
-showLogin();
+if (!openSshOffer()) showLogin();

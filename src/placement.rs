@@ -206,7 +206,11 @@ fn display_error(e: &anyhow::Error, cfg: &Config) -> String {
 
 fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
     ensure!(
-        out["id"] == id && out["runtime"]["running"] == true,
+        out["id"] == id
+            && out["runtime"]["running"] == true
+            && out["runtime"]["publication_pending"] != true
+            && out["runtime"]["unknown"] != true
+            && field(&out["runtime"], "recovery").is_empty(),
         "Сервер не подтвердил запуск"
     );
     ensure!(
@@ -222,6 +226,36 @@ fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
 }
 
 impl Plan {
+    async fn verify_destination(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        step: &Step,
+        release: &str,
+    ) -> Result<()> {
+        let public =
+            !self.domains.is_empty() || self.publish != 0 || self.ports.iter().any(|p| p.public);
+        let current = step.node == "local"
+            || fleet
+                .connected_version(&step.node)
+                .await
+                .is_some_and(|v| (v.major, v.minor) >= (0, 18));
+        ensure!(
+            current || !public,
+            "Для проверки публикации обновите агент назначения до версии 0.18 или новее. Источник продолжает работать"
+        );
+        let mut query = json!({"id":self.instance,"release":release});
+        if current {
+            query["expected_publication"] = json!([self.domains, self.publish, self.ports]);
+        }
+        let verified = command(node, fleet, &step.node, "verify-instance", query).await?;
+        ensure!(
+            verified == true,
+            "Новый инстанс не подтвердил готовность. Источник продолжает работать"
+        );
+        Ok(())
+    }
+
     fn summarize(&mut self) {
         self.state = if self.targets.iter().any(|t| t.state == "running") {
             "running"
@@ -262,15 +296,7 @@ impl Plan {
             "Нет окончательного ответа агента"
         );
         let release = confirmed_release(&answer["result"], &self.instance, &self.revision)?;
-        let verified = command(
-            node,
-            fleet,
-            &step.node,
-            "verify-instance",
-            json!({"id":self.instance,"release":release}),
-        )
-        .await?;
-        ensure!(verified == true, "Работающий инстанс не подтвердил релиз");
+        self.verify_destination(node, fleet, step, &release).await?;
         Ok(Some(release))
     }
 }
@@ -653,15 +679,8 @@ impl Placements {
         // Re-check the actual processes, optional HTTP health check and the exact
         // new release, not a stale snapshot. The source also checks its identity
         // inside its job lock before stopping.
-        let ok = command(
-            node,
-            fleet,
-            &dst.node,
-            "verify-instance",
-            json!({"id":plan.instance,"release":dst.release}),
-        )
-        .await?;
-        ensure!(ok == true, "Новый инстанс не подтвердил готовность");
+        plan.verify_destination(node, fleet, dst, &dst.release)
+            .await?;
         {
             let mut list = self.0.lock().unwrap();
             let saved = list

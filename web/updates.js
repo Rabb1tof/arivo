@@ -263,7 +263,7 @@ export async function updates(signal) {
                   </div>`
                 : ''
             }
-            ${release.rollback ? html`<div class="actions">${button('rollback-panel', 'Вернуть предыдущую версию', { symbol: 'events', disabled: pending })}</div>` : release.rollback_reason ? html`<small>${release.rollback_reason}</small>` : ''}`,
+            ${release.rollback ? html`<div class="actions">${button('rollback-panel', 'Вернуть ' + (release.rollback_version || 'предыдущую версию'), { id: release.rollback_version || '', symbol: 'events', disabled: pending })}</div>` : release.rollback_reason ? html`<small>${release.rollback_reason}</small>` : ''}`,
         )}
       </div>
       ${history(release)}
@@ -407,13 +407,13 @@ on('retry-upgrade', () => {
     'primary',
   );
 });
-on('rollback-panel', () =>
+on('rollback-panel', (version) =>
   confirmAction(
-    'Вернуть предыдущую версию?',
+    version ? 'Вернуть Arivo ' + version + '?' : 'Вернуть предыдущую версию?',
     'Вернётся предыдущая совместимая сборка. Действующие настройки, права, отозванные ключи и расписания сохранятся. Панель перезапустится.',
     'Восстановить',
     async () => {
-      await panel('rollback-panel');
+      await panel('rollback-panel', { expected: version || undefined });
       toast('Дождитесь перезапуска и войдите снова');
     },
   ),

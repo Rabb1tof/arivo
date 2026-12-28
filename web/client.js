@@ -95,7 +95,11 @@ export function rememberNode() {
 // and list filters, but never resolve an instance against a fresh session.
 export function hasNodeTarget() {
   return (
-    location.hash.includes('/') && !/^#(domains|placement|services|deploy)\//.test(location.hash)
+    location.hash.includes('/') &&
+    !/^#(domains|placement|services|deploy)\//.test(location.hash) &&
+    !/^#(?:linux-users\/(?:users|groups)|ssh-users\/(?:%40|@)linux\/(?:users|groups)|updates\/(?:panel|system|apps|security))$/i.test(
+      location.hash,
+    )
   );
 }
 function forgetTarget() {
@@ -118,6 +122,7 @@ export function signedIn() {
   return !!token;
 }
 export function clearSession(notify = true) {
+  window.dispatchEvent(new Event('session-ended'));
   rememberProxyTransition('local', null);
   rememberProxyTransition(state.node, null);
   token = '';

@@ -130,6 +130,8 @@ const labels = {
   'openssh-client': 'Клиент OpenSSH для Git',
   'openssh-clients': 'Клиент OpenSSH для Git',
   smartmontools: 'Диагностика дисков SMART',
+  fail2ban: 'Защита SSH от повторных попыток входа',
+  'libpam-google-authenticator': 'Одноразовые коды для SSH на Debian и Ubuntu',
   python3: 'Запуск программ Python',
   'python3-venv': 'Виртуальное окружение Python',
   'python3-pip': 'Установка библиотек Python',

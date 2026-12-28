@@ -388,7 +388,9 @@ def no_proxy(panel, main, project, guest_ip):
         direct_conflict(panel, rival)
         for change in ({"domains": [SITE]}, {"publish": PUBLISH}):
             mutate(panel, "bind-domains", id=key, **change, expected=400)
-            mutate(panel, "deploy", config=config | change, edit=True, expected=400)
+            refused=mutate(panel, "deploy", config=config | change, edit=True,
+                           expected_config=app["config_version"], expected=400)
+            assert "Настройки инстанса изменились" not in refused["error"]
         if config["method"] == "systemd":
             native_access_errors(panel, app, config, guest_ip)
             mutate(panel, "route-save", host=TCP, kind="tcp", target=key, port=PUBLISH,
@@ -676,7 +678,7 @@ def deploy_site(panel, project, mode):
     mutate(panel, "bind-domains", id=key, domains=[SITE, ALIAS])
     assert eventually(lambda: gateway.request(ALIAS, "/ready"))[1]
     mutate(panel, "bind-domains", id=key, domains=[ALIAS, SITE], previous_domains=[SITE], expected=400)
-    mutate(panel, "bind-domains", id=key, redirect_aliases=True)
+    routed = mutate(panel, "bind-domains", id=key, redirect_aliases=True)
     assert check_engine(panel, mode, True) == proxy
     assert pids(site) == initial
     gateway.site()
@@ -685,7 +687,7 @@ def deploy_site(panel, project, mode):
         info = mutate(panel, "domain-check", domain=name)
         assert info["local"] and info["tls"] and info["http_status"] < 500
     config.update(domains=[SITE, ALIAS], redirect_aliases=True, publish=PUBLISH)
-    changed = mutate(panel, "deploy", edit=True, replace_env=True,
+    changed = mutate(panel, "deploy", edit=True, replace_env=True, expected_config=routed["config_version"],
                      config=config | {"version": "v2", "env": {"LABEL": "v2"}})
     assert changed["runtime"]["previous"] == site["runtime"]["release"]
     eventually(lambda: gateway.site(version="v2"))

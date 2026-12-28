@@ -28,13 +28,21 @@ import {
   facts,
   help,
 } from './components.js';
-import { state, panel, refresh, go } from './client.js';
+import { state, panel, refresh, go, rememberNode } from './client.js';
+import { serverActions } from './server-nav.js';
+import {
+  connectionInfo,
+  connectionsView,
+  observeConnection,
+  loadConnection,
+} from './agent-connection.js';
 
 import { totals, nodeName } from './targets.js';
 import { profiles, hasWorkflows } from './profiles.js';
 import { serverAccess } from './server-access.js';
 
 function infrastructure(list) {
+  if (list.length === 1) return html`<div class="server-grid single">${nodeCard(list[0])}</div>`;
   const t = totals(list);
   const rate = (n) => (n == null ? '—' : number(n / 125000, 2) + ' Мбит/с');
   const stat = (label, symbol, value, note) =>
@@ -56,51 +64,90 @@ function infrastructure(list) {
         ${stat('Сеть', 'net', '↓ ' + rate(t.rx), '↑ ' + rate(t.tx))}
       </div>
     </div>
-    <div class="connectorgrid">${list.map(nodeCard)}</div>`;
+    <div class="server-grid">${list.map(nodeCard)}</div>`;
 }
 
 function nodeCard(n) {
   const s = n.snapshot;
   const active = state.node === n.id;
-  return html`<section class="card pad col">
+  const observer = !n.control || s?.privileges?.enabled?.length === 0;
+  return html`<section
+    class="card pad col server-card ${active ? 'is-current' : ''}"
+    data-server="${n.id}"
+  >
     <div class="spread wrap">
       <div class="row">
         ${badge('server', n.local ? 'green' : 'blue')}
         <div class="grow">
           <h2 class="break">${nodeName(n)}</h2>
           <small
-            >${n.local ? 'Панель' : n.control && s?.privileges?.enabled?.length !== 0 ? 'Управление' : 'Только наблюдение'}
-            · ${n.version || '—'}</small
+            >${n.local ? 'Панель · ' : ''}${observer ? 'Только наблюдение' : 'Управление'} ·
+            ${n.version || 'Версия неизвестна'}${active ? ' · Выбран' : ''}</small
           >
         </div>
       </div>
       ${status(n.online, 'В сети', 'Нет связи')}
     </div>
-    ${
-      s?.ts
-        ? html`<div>
-            ${facts([
-              ['Процессор', s.cpu == null ? '—' : number(s.cpu) + '% · ' + s.host.cores + ' vCPU'],
-              ['ОЗУ', bytes(s.ram) + ' из ' + bytes(s.host.total)],
-              ['Диск', s.host?.capacity ? bytes(s.free) + ' свободно' : 'Нет данных'],
-              ['Обновлено', stamp(s.ts)],
-            ])}
-          </div>`
-        : empty('Нет актуальных данных агента.')
-    }
-    ${serverAccess(n)}
-    <div class="actions">
+    <div class="server-content">
+      <div class="server-info col">
+        ${
+          s?.ts
+            ? html`<div>
+                ${facts([
+                  [
+                    'Процессор',
+                    s.cpu == null ? '—' : number(s.cpu) + '% · ' + s.host.cores + ' vCPU',
+                  ],
+                  ['ОЗУ', bytes(s.ram) + ' из ' + bytes(s.host.total)],
+                  ['Диск', s.host?.capacity ? bytes(s.free) + ' свободно' : 'Нет данных'],
+                  [n.online ? 'Обновлено' : 'Последние данные', stamp(s.ts)],
+                ])}
+              </div>`
+            : empty('Нет актуальных данных агента.')
+        }
+        ${serverAccess(n)}
+      </div>
+      <div class="col">
+        ${
+          !n.online
+            ? html`<small class="warn"
+                >Нет связи с агентом. Действия станут доступны после подключения.</small
+              >`
+            : !n.control
+              ? html`<small
+                  >Команды на этом сервере отключены. Для управления нужно разрешение при
+                  подключении агента.</small
+                >`
+              : observer
+                ? html`<small>Доступен просмотр. Изменения отключены в разрешениях сервера.</small>`
+                : ''
+        }
+        ${serverActions(n)}
+      </div>
+    </div>
+    <div class="server-options actions">
       ${button('switch-node', active ? 'Открыть обзор' : 'Выбрать сервер', { id: n.id, symbol: 'overview', kind: active ? 'primary' : '', disabled: !n.online })}
-      ${n.control ? button('node-components', 'Компоненты', { id: n.id }) : ''}
-      ${state.serverTools && n.control ? button('ssh-open', 'Пользователи и SSH', { id: n.id, disabled: !n.online }) : ''}
       ${hasWorkflows() && n.control && n.online ? button('profile-open', 'Применить профиль', { id: n.id }) : ''}
       ${!n.local ? button('revoke', 'Отключить', { kind: 'danger', id: n.id }) : ''}
     </div>
   </section>`;
 }
+function applyList(list) {
+  const signature = (rows) =>
+    JSON.stringify(rows.map((n) => [n.id, n.name, n.online, n.control, n.snapshot?.host?.name]));
+  const changed = signature(list) !== signature(state.nodes);
+  state.nodes = list;
+  if (!list.some((n) => n.id === state.node)) {
+    state.node = list.find((n) => n.local)?.id || list[0]?.id || 'local';
+    state.snapshot = list.find((n) => n.id === state.node)?.snapshot;
+    rememberNode();
+  }
+  if (changed) window.dispatchEvent(new Event('server-list-changed'));
+}
 export async function nodes(signal) {
   const list = await panel('nodes', {}, signal);
-  state.nodes = list;
+  if (signal.aborted) return {};
+  applyList(list);
   if (hasWorkflows() && state.id === 'profiles') return profiles(list, signal);
   let timer;
   async function poll() {
@@ -109,7 +156,8 @@ export async function nodes(signal) {
       if (!document.hidden && !$('#modal').open) {
         const next = await panel('nodes', {}, signal);
         if (signal.aborted) return;
-        state.nodes = next;
+        applyList(next);
+        if (!$('#modal').open) void loadConnection();
         const grid = $('#fleet-content');
         if (
           grid &&
@@ -128,6 +176,7 @@ export async function nodes(signal) {
   }
   return {
     mount() {
+      observeConnection(signal);
       timer = setTimeout(poll, 10000);
     },
     dispose() {
@@ -135,13 +184,12 @@ export async function nodes(signal) {
     },
     view: html`${heading(html`<span id="fleet-count">В сети · ${list.filter((n) => n.online).length} из ${list.length}</span>`, html`<div class="actions">${iconButton('retry', 'Обновить', 'rotate')}${state.serverTools ? button('go', 'Карта', { id: 'infrastructure', symbol: 'projects' }) : ''}${hasWorkflows() ? button('profile-open', 'Профили') : ''}${primary('invite', 'Добавить сервер', 'plus')}</div>`, 'Агент сам подключается к панели. Если связь прервалась, проекты продолжают работать, а устаревшие команды не отправляются повторно.')}
       <div class="col" id="fleet-content">${infrastructure(list)}</div>
-      <div class="actions">
-        ${button('stop-fleet', 'Закрыть порт агентов', { symbol: 'lock' })}
-      </div>`,
+      ${connectionsView()}`,
   };
 }
 on('invite', () => {
-  const address = location.hostname + ':8732';
+  const info = connectionInfo();
+  const address = location.hostname + ':' + (info?.listening ? info.port : 8732);
   dialog(
     'Подключить сервер',
     form(
@@ -149,7 +197,7 @@ on('invite', () => {
       html`
         ${field('name', 'Название сервера', '', { required: true, placeholder: 'vps-02', maxLength: 70 })}
         ${field('address', 'Адрес панели для агента', address, { required: true, placeholder: 'panel.example.org:8732' })}
-        ${toggle('local', 'Только через локальный туннель', false)}
+        ${toggle('local', 'Только через локальный туннель', !!info?.local_only)}
         <div class="row">
           ${toggle('control', 'Разрешить управление сервером', false, 'grant-control')}
           ${help('Агенту нужен доступ к указанному адресу панели. Панель сможет запускать, изменять и останавливать приложения, настраивать UFW и прокси, читать общий системный журнал. На агенте нужно отдельно подтвердить управление при подключении. Обновления разрешаются отдельно.', 'Разрешения на управление агентом')}
@@ -168,7 +216,7 @@ on('invite', () => {
 onChange('grant-control', (_, b) => {
   $('#allow-updates').hidden = !b.checked;
 });
-onForm('invite', async (data) => {
+onForm('invite', async (data, f) => {
   const request = {
     name: data.name,
     address: data.address,
@@ -177,6 +225,8 @@ onForm('invite', async (data) => {
     updates: !!(data.updates && data.control),
   };
   const result = await panel('invite', request);
+  void loadConnection();
+  if (!f.isConnected || !f.closest('dialog[open]')) return;
   const flags = (request.control ? ' --control' : '') + (request.updates ? ' --updates' : '');
   const info = result.installer || {};
   const version = info.version || state.nodes.find((n) => n.local)?.version || '';
@@ -256,27 +306,21 @@ on('revoke', async (id, b) => {
   if (state.node !== selected) throw Error('Сервер изменился. Выберите его заново.');
   confirmAction(
     'Отключить ' + n.name + '?',
-    html`Сертификат агента будет отозван. Проекты на сервере останутся доступны. Для повторного
-    подключения нужно новое приглашение. Старые правила не перенесутся. ${warning}`,
+    html`Сертификат агента будет отозван. Управление и мониторинг через Arivo прекратятся. Проекты и
+    выданные ключи SSH останутся на сервере. Внешние проверки с участием этого сервера остановятся,
+    их историю можно открыть и удалить в разделе «Задания». Для подключения заново создайте
+    приглашение. Старые правила и проверки не перенесутся. ${warning}`,
     'Отозвать доступ',
     async () => {
       if (state.node !== selected || !state.nodes.some((row) => row.id === id && !row.local))
         throw Error('Сервер изменился. Проверьте подключение заново.');
       await panel('revoke', { id });
-      if (state.node === id) state.node = 'local';
+      if (state.node === id) {
+        state.node = 'local';
+        state.snapshot = state.nodes.find((row) => row.local)?.snapshot;
+        rememberNode();
+      }
       refresh();
     },
   );
 });
-on('stop-fleet', () =>
-  confirmAction(
-    'Закрыть порт агентов?',
-    'Удалённые узлы потеряют связь с панелью, а неиспользованные приглашения станут недействительными. Чтобы снова открыть порт, создайте приглашение.',
-    'Закрыть порт',
-    async () => {
-      await panel('disable-fleet');
-      state.node = 'local';
-      refresh();
-    },
-  ),
-);

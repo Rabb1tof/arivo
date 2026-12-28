@@ -21,6 +21,7 @@ import {
   toast,
 } from './components.js';
 import { state, call, panel, go, refresh } from './client.js';
+import { serverActions } from './server-nav.js';
 import { availability, attention } from './availability.js';
 import { metricCards, detailChart, renderCharts, series, addPoint, rangePicker } from './charts.js';
 import { PlotProbe } from './plot.js';
@@ -108,6 +109,14 @@ export async function overview(signal) {
   addPoint(points, s);
   const eventButton = button('go', 'Все события', { id: 'events' });
   const view = html`${overviewTabs()} ${monitor ? '' : hero(s)}
+    ${
+      !monitor && state.serverTools
+        ? serverActions(
+            state.nodes.find((n) => n.id === state.node),
+            true,
+          )
+        : ''
+    }
     <section>
       ${monitor || state.mode === 'panorama' ? heading('Ресурсы', rangePicker()) : ''}
       <div id="metric-grid">${metricCards(s)}</div>
@@ -122,18 +131,6 @@ export async function overview(signal) {
         : ''
     }
     ${monitor ? '' : securityStrip(accessSummary)}
-    ${
-      !monitor && state.serverTools
-        ? html`<details class="server-manage">
-            <summary>Управление сервером</summary>
-            <div class="actions">
-              ${button('go', 'Все серверы', { id: 'nodes', symbol: 'server' })}
-              ${button('go', 'Карта', { id: 'infrastructure', symbol: 'projects' })}
-              ${state.nodes.find((n) => n.id === state.node)?.control !== false ? button('ssh-open', 'Пользователи и SSH', { id: state.node, symbol: 'terminal' }) : ''}
-            </div>
-          </details>`
-        : ''
-    }
     ${checks ? attention(projects, checks.items) : ''}
     <section id="home-projects">
       ${heading('Проекты', primary('go', 'Развернуть', 'plus', 'deploy'))} ${projectTable(projects)}

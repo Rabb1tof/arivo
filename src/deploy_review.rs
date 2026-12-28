@@ -540,7 +540,51 @@ pub(super) fn attach(
     source: Option<&[u8]>,
     base: Option<&Path>,
 ) -> Result<()> {
-    let (review, hash) = describe(root, cfg, source, base)?;
+    let (mut review, hash) = describe(root, cfg, source, base)?;
+    if let Some(bytes) = source
+        && cfg.method == Method::Compose
+        && cfg.template.is_empty()
+        && state_dir(root, &cfg.id())
+            .join("active.json")
+            .try_exists()?
+    {
+        let current = active(root, &cfg.id())?;
+        let proposed = Deployment {
+            config: cfg.clone(),
+            runtime: Runtime {
+                revision: reply["revision"].as_str().unwrap_or("").into(),
+                ..Default::default()
+            },
+        };
+        let model = crate::compose::plan(bytes, cfg, "preview")?;
+        let keep = crate::versions::retained_compose(root, &current, &proposed, bytes, &model)?;
+        let mut resolve = Vec::new();
+        for (name, row) in model.model["services"]
+            .as_object()
+            .context("Нет сервисов Compose")?
+        {
+            if keep.contains_key(name) || service_build(&model, row).is_some() {
+                continue;
+            }
+            if matches!(model.pull.get(name), Some(crate::compose::Pull::Always)) {
+                resolve.push(format!("{name} (обновлять всегда)"));
+            } else {
+                resolve.push(name.to_owned());
+            }
+        }
+        if !resolve.is_empty() {
+            let reason =
+                if !cfg.repo.is_empty() && proposed.runtime.revision != current.runtime.revision {
+                    "Новый коммит Git. "
+                } else {
+                    ""
+                };
+            review["Образы Compose"] = json!(format!(
+                "{reason}Для {} образ будет выбран заново по правилам Compose. Версия может измениться",
+                resolve.join(", ")
+            ));
+        }
+    }
     reply["deployment_review"] = review;
     reply["build_review"] = json!(hash);
     Ok(())

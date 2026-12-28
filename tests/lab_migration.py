@@ -150,8 +150,20 @@ volumes:
         refusal = panel.send("panel/migration-review",dict(node=node,source="local",mode="move",
             instance=app["id"],as_instance="received"),400)
         assert "/var/lib/postgresql/data" in refusal["error"]
+        def verify_refused(running):
+            status = panel.node("backup-status", {"id": app["id"]})
+            refused = mutate(panel, "backup-create", id=app["id"], release=app["runtime"]["release"],
+                             destination=status["destination"], running=running, confirm=True, expected=400)
+            assert "/var/lib/postgresql/data" in refused["error"]
+            assert panel.node("backup-status", {"id": app["id"]})["total"] == 0
+        verify_refused(True)
         assert root("docker","inspect","--format","{{.Id}}|{{.State.StartedAt}}",pg)==start
         assert root(*sql, "SELECT answer FROM proof")=="42"
+        mutate(panel, "lifecycle", id=app["id"], action="stop")
+        app = next(row for row in panel.node("projects") if row["id"] == app["id"])
+        assert not app["runtime"]["running"]
+        verify_refused(False)
+        assert volume in root("docker","volume","ls","-q").splitlines()
     finally:
         remove(panel,app,True)
         if volume and volume in root("docker","volume","ls","-q").splitlines():

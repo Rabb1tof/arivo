@@ -99,6 +99,61 @@ class Delegation(unittest.TestCase):
             self.assertEqual(json.loads(repeated["content"][0]["text"])["state"], "done")
             self.assertEqual(executor.actions, [executor.digest])
 
+    def test_api_and_mcp_reject_revoked_publication_even_at_the_same_release(self):
+        from automation_scenarios import FakeExecutor
+
+        class Versions(FakeExecutor):
+            def response(self, msg):
+                if msg["op"] == "preview":
+                    return dict(hash="c"*64, changes=[], missing=[], revision="",
+                                deployment_review={"Сервис":"web"})
+                if msg["op"] == "deploy":
+                    self.actions.append(msg.get("expected_config"))
+                    self.item = dict(config=msg["config"],runtime=dict(release="d"*32, revision="",
+                                running=True, targets=["docker:fixture"], changed=int(time.time())))
+                    return self.item
+                if msg["op"]=="bind":
+                    self.item["config"]["publish"] = msg["publish"]
+                    self.item["config"]["domains"] = msg["domains"]
+                    self.actions.append(msg["expected_config"])
+                    return self.item
+                if msg["op"]=="refresh_routes":
+                    return {}
+                return super().response(msg)
+
+        path=str(self.db.parent/"config.sock")
+        executor=Versions()
+        executor.features.extend(["apps","network"])
+        broker=executor.start(path)
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        with serve("--broker", path) as (panel,code,_):
+            panel.enroll(code)
+            rights=policy(zones=["applications","network"],rights=["read","install","change"],mode="allow")
+            token=panel.send("panel/api-keys",dict(action="create",name="release",policy=rights))["token"]
+            config=dict(project="site", instance="prod", method="compose",service="web",source="compose.yaml",
+                        port=8080, publish=18080,domains=["app.example.test"])
+            old=panel.node("deploy",dict(config=config,preview="c"*64,request_id=str(uuid.uuid4())))
+            original=old["config_version"]
+            query=dict(config=config | dict(env={"DEBUG":"0"}),edit=True,merge_env=True,preview="c"*64,
+                       expected_config=original,request_id=str(uuid.uuid4()))
+            url="control/nodes/local/deploy"
+            self.assertEqual(machine(panel,token,url,query,202)["state"],"pending")
+            revoked=panel.node("bind-domains",dict(id=old["id"],domains=[],publish=0,
+                               expected_config=original,request_id=str(uuid.uuid4())))
+            self.assertNotEqual(revoked["config_version"],original)
+            self.assertEqual(revoked["runtime"]["release"],old["runtime"]["release"])
+            panel.send("panel/decision",dict(id=query["request_id"],approve=True),400)
+            query["request_id"]=str(uuid.uuid4())
+            machine(panel,token,url,query,400)
+            query["request_id"]=str(uuid.uuid4())
+            body=dict(jsonrpc="2.0",id=3,method="tools/call",
+                      params=dict(name="node_deploy",arguments=query | dict(node="local")))
+            self.assertTrue(machine(panel,token,"mcp",body)["result"]["isError"])
+            self.assertEqual(executor.actions,[None,original])
+            self.assertEqual(executor.item["config"]["publish"],0)
+            self.assertEqual(executor.item["config"]["domains"],[])
+
     def test_detached_instances_are_only_visible_to_the_local_owner(self):
         self.assertEqual(self.owner.send("panel/removal-pending"), {"items":[]})
         request = dict(id="test:prod", delete_data=True, expected="stale", request_id=str(uuid.uuid4()))
@@ -300,8 +355,14 @@ class Delegation(unittest.TestCase):
         _,scheduler=self.issue(policy(zones=["automation"],rights=["read","change"],mode="allow"))
         machine(self.owner,scheduler,"control/panel/job-save",dict(job=job,request_id=str(uuid.uuid4())),403)
         self.owner.send("panel/job-save",{"job":job|{"instance":""}},400)
-        saved=self.owner.send("panel/job-save",{"job":job})
+        self.owner.send("panel/job-save",{"job":job},400)
+        # A legacy schedule may be inspected or deleted without silently
+        # approving a destination and downtime which the owner never reviewed.
+        saved = job | {"id":str(uuid.uuid4())}
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT INTO kv(k,v) VALUES(?,?)",("job:"+saved["id"],json.dumps(saved)))
         self.assertEqual(self.owner.send("panel/jobs")["jobs"][0]["instance"],"sample:prod")
+        self.owner.send("panel/job-run",{"id":saved["id"]},400)
         machine(self.owner,scheduler,"control/panel/job-run",dict(id=saved["id"],request_id=str(uuid.uuid4())),403)
         self.owner.send("panel/job-delete",{"id":saved["id"]})
         # A malformed offline document may be larger than an ordinary API body.

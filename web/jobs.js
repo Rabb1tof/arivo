@@ -23,9 +23,11 @@ import {
 } from './components.js';
 import { state, panel, refresh, go, backgroundRefresh } from './client.js';
 import { nodeName } from './targets.js';
+import { inspectBackup, sameBackupTarget } from './backups.js';
 import { hasWorkflows } from './profiles.js';
 import { rulesView, attachRules } from './triggers.js';
 import { care, planButton } from './care.js';
+import { probeHistory } from './availability.js';
 
 const labels = {
   maintenance: 'План обслуживания',
@@ -59,12 +61,19 @@ function dates(items, zone) {
 }
 const describe = (j) => (j.builtin === 'updates' ? 'Раз в сутки' : j.cron + ' · ' + j.zone);
 const following = (j) => (j.paused ? 'На паузе' : j.next?.length ? dates(j.next, j.zone)[0] : '—');
+const targetsLabel = (j) =>
+  j.builtin === 'availability'
+    ? [j.former_observer || name(j.targets[1]), j.former_target || name(j.targets[0])].join(' → ')
+    : j.targets.map(name).join(', ');
+const needsReview = (job) => job.action === 'backup' && !job.backup;
 const jobState = (j) =>
-  j.running
-    ? j.action === 'backup'
-      ? 'В очереди или выполняется'
-      : 'Выполняется'
-    : results[j.last?.state] || 'Нет запусков';
+  needsReview(j)
+    ? 'Нужна сверка'
+    : j.running
+      ? j.action === 'backup'
+        ? 'В очереди или выполняется'
+        : 'Выполняется'
+      : results[j.last?.state] || 'Нет запусков';
 let current;
 function lines(list) {
   return html`<div class="component-grid">
@@ -76,13 +85,11 @@ function lines(list) {
           data-action="job-detail"
           data-id="${j.id}"
         >
-          <span class="break"
-            ><b>${j.title}</b><small>${j.targets.map(name).join(', ')}</small></span
-          >
+          <span class="break"><b>${j.title}</b><small>${targetsLabel(j)}</small></span>
           <span>${following(j)}<small>${describe(j)}</small></span>
           <span
             class="${['failed', 'unknown', 'skipped'].includes(j.last?.state) ? 'warn' : 'soft'}"
-            >${j.builtin ? 'Настроено в разделе' : jobState(j)}</span
+            >${j.detached ? 'Сервер отключён · История' : j.builtin ? 'Настроено в разделе' : jobState(j)}</span
           >
         </button>`,
     )}
@@ -197,16 +204,18 @@ function selectedJob(id) {
     throw Error('Задание или сервер изменились. Откройте актуальные настройки.');
   return job;
 }
-on('job-detail', (id) => {
+on('job-detail', (id, b) => {
   const j = [...current.jobs, ...current.builtin].find((t) => t.id === id);
   if (!j) return;
+  if (j.builtin === 'availability' && j.detached)
+    return probeHistory(j.targets[0], j.id, b, j.targets[1]);
   detail = { node: state.node, job: j };
   dialog(
     j.title,
     html`<div class="col">
       ${facts([
         ['Действие', labels[j.action]],
-        ['Серверы', j.targets.map(name).join(', ')],
+        ['Серверы', targetsLabel(j)],
         ['Расписание', describe(j)],
         ['Следующий запуск', following(j)],
         ...(j.builtin
@@ -232,12 +241,13 @@ on('job-detail', (id) => {
       ])}
       ${j.last?.targets?.map((r) => html`<div class="grant-row"><b>${name(r.node)}</b><small class="${r.success ? '' : 'warn'}">${r.message}</small></div>`)}
       ${j.last?.message ? html`<small>${j.last.message}</small>` : ''}
+      ${needsReview(j) ? html`<p class="gold">В старом расписании не записаны хранилище и разрешение на остановку. Новые копии не будут создаваться, пока вы не нажмёте «Изменить», не проверите условия и не сохраните задание.</p>` : ''}
       <div class="actions">
         ${
           j.builtin
             ? button('job-origin', 'Открыть настройки', { id: j.id })
-            : html` ${button('job-run', 'Запустить сейчас', { id, disabled: !!j.running, kind: 'primary' })}
-              ${button('job-pause', j.paused ? 'Продолжить' : 'Пауза', { id })}
+            : html` ${button('job-run', 'Запустить сейчас', { id, disabled: !!j.running || needsReview(j), kind: 'primary' })}
+              ${button('job-pause', j.paused ? 'Продолжить' : 'Пауза', { id, disabled: j.paused && needsReview(j) })}
               ${button('job-edit', 'Изменить', { id, disabled: !!j.running })}
               ${button('job-delete', 'Удалить', { id, kind: 'danger', disabled: !!j.running })}`
         }
@@ -255,11 +265,35 @@ on('job-origin', (id) => {
       new CustomEvent('task-open', { detail: { node: j.targets[0], route: j.builtin, id: '' } }),
     );
 });
-on('job-run', async (id) => {
-  await panel('job-run', { id, revision: selectedJob(id).revision ?? 0 });
-  close();
-  toast('Задание запущено');
-  refresh();
+on('job-run', async (id, opener) => {
+  const job = selectedJob(id);
+  const run = async () => {
+    if (selectedJob(id) !== job) throw Error('Проверьте актуальную версию расписания.');
+    await panel('job-run', { id, revision: job.revision ?? 0 });
+    close();
+    toast('Задание запущено');
+    refresh();
+  };
+  if (job.action !== 'backup') return run();
+  const target = await inspectBackup(job.targets[0], job.instance);
+  if (!opener.isConnected || selectedJob(id) !== job) return;
+  if (!target || !sameBackupTarget(job.backup, target.approval))
+    throw Error(
+      'Назначение или режим запуска изменились. Нажмите «Изменить» и подтвердите условия заново.',
+    );
+  confirmAction(
+    'Запустить копирование сейчас?',
+    html`
+      <b class="break">${targetsLabel(job)} · ${job.instance}</b><br />
+      <span class="break">Хранилище · ${target.location}</span><br />
+      ${target.approval.running ? 'На время копирования приложение будет недоступно.' : 'Инстанс останется остановленным.'}
+      На начало задания есть ${job.window_minutes ?? 5} мин с момента подтверждения. Если очередь не
+      освободится, запуск будет пропущен. Начатое копирование завершится.
+    `,
+    'Запустить копирование',
+    run,
+    'primary',
+  );
 });
 on('job-pause', async (id) => {
   const job = selectedJob(id);
@@ -329,9 +363,30 @@ const periods = [
   ['cron', 'Профи · cron'],
 ];
 const days = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
-function editJob(action, job, instance = job?.instance || '') {
+function backupNotice(target, changed) {
+  return html`<span class="break">Хранилище · ${target.location}</span>
+    <small>Релиз при проверке · ${target.approval.release.slice(0, 12)}</small>
+    ${changed ? html`<p class="gold">Условия изменились или в старом расписании отсутствует подтверждение. Сохраните задание, чтобы использовать показанные условия.</p>` : ''}
+    <p>
+      ${target.approval.running ? 'На время создания копии приложение будет недоступно. Выберите период с небольшой нагрузкой.' : 'Копирование разрешено только для остановленного инстанса. Запускать его не будем.'}
+    </p>`;
+}
+async function editJob(action, job, instance = job?.instance || '', opener) {
   const backup = action === 'backup';
   const targets = job?.targets || [state.node];
+  const selected = state.node,
+    owner = state.owner,
+    route = location.hash;
+  const target = backup ? await inspectBackup(targets[0], instance) : null;
+  if (
+    state.node !== selected ||
+    state.owner !== owner ||
+    location.hash !== route ||
+    !opener.isConnected
+  )
+    return;
+  if (backup && !target)
+    throw Error('Сначала подключите хранилище резервных копий на этом сервере.');
   const cron = job?.cron || '0 9 * * *';
   const simple = /^(\d+) (\d+) \* \* (\*|1-5|[0-7])$/.exec(cron);
   const hhmm = simple ? [simple[2], simple[1]].map((v) => v.padStart(2, '0')).join(':') : '09:00';
@@ -375,11 +430,14 @@ function editJob(action, job, instance = job?.instance || '') {
             ? html`
                 <input type="hidden" name="targets" value="${targets[0]}" />
                 <input type="hidden" name="instance" value="${instance}" />
-                <b>${name(targets[0])} · ${instance}</b>
-                <p>
-                  На время создания копии приложение будет недоступно. Выберите период с небольшой
-                  нагрузкой.
-                </p>
+                <b class="break">${name(targets[0])} · ${instance}</b>
+                <div data-backup-terms role="status" class="col">
+                  ${backupNotice(target, job && !sameBackupTarget(job.backup, target.approval))}
+                </div>
+                <small
+                  >Берём актуальный релиз. После смены хранилища или состояния запуска понадобится
+                  снова подтвердить расписание.</small
+                >
                 ${field('window_minutes', 'Окно запуска, мин', job?.window_minutes ?? 5, { type: 'number', min: 1, max: 60, required: true })}
                 <small
                   >Копии на одном сервере выполняются по очереди. Если от назначенного времени
@@ -452,6 +510,7 @@ function editJob(action, job, instance = job?.instance || '') {
   );
   const f = $('[data-form=scheduled-job]');
   f.originalJob = job;
+  f.backupTarget = target?.approval;
   f.originNode = state.node;
   f.oninput = (e) => {
     if (e.target.name === 'job_action' && Object.values(labels).includes(f.elements.title.value))
@@ -474,7 +533,7 @@ on('backup-schedule', async (instance, b) => {
   const found = data.jobs.find(
     (j) => j.action === 'backup' && j.targets.includes(state.node) && j.instance === instance,
   );
-  editJob('backup', found, instance);
+  await editJob('backup', found, instance, b);
 });
 on('job-open', async (kind, b) => {
   const selected = state.node;
@@ -486,11 +545,11 @@ on('job-open', async (kind, b) => {
     state.route === 'jobs'
       ? null
       : data.jobs.find((j) => j.action === kind && j.targets.includes(state.node));
-  editJob(kind, found);
+  await editJob(kind, found, undefined, b);
 });
-on('job-edit', (id) => {
+on('job-edit', (id, b) => {
   const job = selectedJob(id);
-  editJob(job.action, job);
+  return editJob(job.action, job, undefined, b);
 });
 onForm('scheduled-job', async (data, f, id) => {
   const targets = new FormData(f).getAll('targets');
@@ -499,6 +558,21 @@ onForm('scheduled-job', async (data, f, id) => {
   const prior = f.originalJob;
   if (state.node !== f.originNode)
     throw Error('Сервер изменился. Проверьте адресатов задания заново.');
+  if (action === 'backup') {
+    const latest = await inspectBackup(targets[0], data.instance);
+    if (!f.isConnected || state.node !== f.originNode) return;
+    if (!latest) throw Error('Проверьте хранилище резервных копий.');
+    if (
+      !sameBackupTarget(f.backupTarget, latest.approval) ||
+      f.backupTarget.release !== latest.approval.release
+    ) {
+      const terms = f.querySelector('[data-backup-terms]');
+      f.backupTarget = latest.approval;
+      paint(terms, backupNotice(latest, true));
+      terms.scrollIntoView({ block: 'center' });
+      return;
+    }
+  }
   await panel('job-save', {
     job: {
       id,
@@ -511,6 +585,7 @@ onForm('scheduled-job', async (data, f, id) => {
       ...(action === 'backup'
         ? {
             instance: data.instance,
+            backup: f.backupTarget,
             verify: !!data.verify,
             window_minutes: Number(data.window_minutes),
           }

@@ -39,6 +39,9 @@ module.exports = async function deploymentReview(browser) {
     app('network', 'headscale', ['vpn.example.test']),
     app('site', '', ['app.example.test']),
   ];
+  const edited = projects.find((p) => p.id === 'site:prod');
+  edited.config_version = '1'.repeat(64);
+  edited.runtime.release = '9'.repeat(32);
   const by = (s) => page.locator(s);
   const click = async (name) =>
     by('[data-action="' + name + '"]')
@@ -177,14 +180,107 @@ module.exports = async function deploymentReview(browser) {
     await editor.locator('button[type=submit]').click();
     await editor.locator('button[type=submit]').filter({ hasText: 'Подтвердить запуск' }).waitFor();
     assert.equal(submitted, undefined);
+    // A second tab removes the publication without deploying another release.
+    edited.domains = [];
+    edited.config_version = '2'.repeat(64);
     await editor.locator('button[type=submit]').click();
+    await editor
+      .locator('[role=alert]')
+      .filter({ hasText: 'Настройки инстанса изменились' })
+      .waitFor();
+    assert.equal(submitted, undefined);
+    assert.equal(await editor.locator('[name=version]').inputValue(), 'changed-settings');
+    assert.equal(await editor.getAttribute('data-build-review'), null);
+    await page.goto(origin + '/#project/site%3Aprod');
+    await click('redeploy');
+    await editor.locator('[name=version]').fill('changed-settings');
+    await editor.locator('button[type=submit]').click();
+    await editor.locator('button[type=submit]').filter({ hasText: 'Подтвердить запуск' }).click();
     await by('[data-action=update-git]').waitFor();
+    assert.equal(submitted.expected_config, edited.config_version);
+    assert.deepEqual(submitted.config.domains, []);
     assert.equal(submitted.reviewed_builds, checkedBuild);
+    console.log('ok  a stale Compose draft cannot republish a detached domain on the same release');
     assert.equal(submitted.preview, checkedImage);
     assert.equal(submitted.reviewed_revision, 'd'.repeat(40));
     console.log(
       'ok  a draft change invalidates the build approval and deploy submits only the reviewed inputs',
     );
+    const reconciles = [];
+    await page.route(origin + '/api/v1/nodes/local/lifecycle', async (route) => {
+      const request = route.request().postDataJSON();
+      reconciles.push(request);
+      edited.runtime.running = false;
+      delete edited.runtime.unknown;
+      delete edited.runtime.publication_pending;
+      delete edited.runtime.recovery;
+      await route.fulfill({ json: edited });
+    });
+    for (const [width, reason, description] of [
+      [360, 'start', 'Первый запуск прерван'],
+      [1280, 'stop', 'Публикация снята, остановка не подтверждена'],
+    ]) {
+      await page.setViewportSize({ width, height: 800 });
+      edited.domains = ['app.example.test'];
+      Object.assign(edited.runtime, {
+        publication_pending: true,
+        running: true,
+        recovery: reason,
+        unknown: reason === 'start',
+      });
+      const count = reconciles.length;
+      const dismiss = by('#deploy-dock [data-action=dismiss-task]:visible').first();
+      for (let i = 0; i < 10 && (await dismiss.isVisible()); i++) await dismiss.click();
+      await page.goto(origin + '/#projects');
+      await by('#view').filter({ hasText: 'Запущено 4 из 5' }).waitFor();
+      await page.goto(origin + '/#project/site%3Aprod');
+      await by('#view [role=status]').filter({ hasText: description }).waitFor();
+      assert.equal(await by('#view [data-action=stop]').count(), 1);
+      assert.equal(
+        await by(
+          '#view [data-action=start], #view [data-action=restart], #view .service-link, #view a[href="https://app.example.test"]',
+        ).count(),
+        0,
+      );
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await shot('reconcile-' + reason + '-' + width);
+      await click('reconcile');
+      await by('dialog')
+        .filter({ hasText: 'Остановленный инстанс останется выключенным' })
+        .waitFor();
+      await page.keyboard.press('Escape');
+      assert.equal(reconciles.length, count);
+      await click('reconcile');
+      await click('confirm');
+      await by('#view [data-action=start]').waitFor();
+      assert.equal(reconciles.length, count + 1);
+      assert.equal(reconciles[count].action, 'reconcile');
+      assert.equal(reconciles[count].id, edited.id);
+      assert.match(reconciles[count].request_id, /^[a-f0-9-]{36}$/);
+    }
+    edited.domains = [];
+    edited.runtime.running = true;
+    console.log(
+      'ok  interrupted start and stop are not live links, reconcile requires confirmation on phone and desktop',
+    );
+    const priorAgent = {
+      ...edited,
+      runtime: { ...edited.runtime, publication_pending: true },
+      domains: ['app.example.test'],
+    };
+    delete priorAgent.config_version;
+    await page.route(origin + '/api/v1/nodes/edge/projects', (r) =>
+      r.fulfill({ json: [priorAgent] }),
+    );
+    await by('.nodeSelect').selectOption('edge', { force: true });
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await page.goto(origin + '/#project/site%3Aprod');
+    await by('#view [role=status]').filter({ hasText: 'обновите агент' }).waitFor();
+    assert.equal(await by('#view [data-action=reconcile], #view .service-link').count(), 0);
+    assert.equal(await by('#view [data-action=stop]').count(), 1);
+    await by('.nodeSelect').selectOption('local', { force: true });
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    console.log('ok  legacy agents retain Stop and explain the upgrade needed to reconcile');
     await require('./navigate.cjs')(page, 'services');
     const syncUrl = origin + '/api/v1/nodes/local/services';
     let resume;

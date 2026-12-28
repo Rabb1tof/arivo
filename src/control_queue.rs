@@ -180,11 +180,31 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             state["current"] = json!([
                 old["runtime"]["release"],
                 old["runtime"]["changed"],
+                old["config_version"],
                 old["domains"],
                 old["publish"],
                 old["runtime"]["running"]
             ]);
         }
+    }
+    if op.name == "backup-create" {
+        let status = node_call(s, node, "backup-status", json!({"id":resource,"limit":1})).await?;
+        let target = crate::backups::Approval::from_status(
+            &status,
+            &json!({
+                "release":state["current"][0],"running":state["current"][4]
+            }),
+        )?;
+        ensure!(
+            data["release"] == target.release
+                && data["destination"] == target.destination
+                && data["running"] == target.running
+                && data["confirm"] == true,
+            crate::backups::RECONFIRM
+        );
+        state["destination"] = json!(target.destination);
+        state["launch"] = json!({"Инстанс":resource,"Хранилище":&target.destination[..12],
+            "Простой":if target.running{"Остановка записи на время копирования"}else{"Инстанс останется остановленным"}});
     }
     if op.name == "deploy" && data["config"].is_object() {
         let cfg = &data["config"];
@@ -194,6 +214,9 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             "remove_env":data["remove_env"].as_array().cloned().unwrap_or_default()});
         if let Some(delivery) = data.get("delivery") {
             query["delivery"] = delivery.clone();
+        }
+        if let Some(expected) = data.get("expected_config") {
+            query["expected_config"] = expected.clone();
         }
         let reply = node_call(s, node, "preview", query).await?;
         ensure!(
@@ -1122,14 +1145,18 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                     continue;
                 }
                 let target = field(&event, "target");
-                let node = if event["kind"] == "update"
+                let ssh = (event["kind"] == "security" && event["actor"] == "ssh")
+                    || (event["kind"] == "alert" && event["actor"] == "ssh-identity");
+                let node = if (event["kind"] == "update" || ssh)
                     && (target == "local" || Uuid::parse_str(target).is_ok())
                 {
                     target
                 } else {
                     ""
                 };
-                let destination = if event["actor"] == "advisory" {
+                let destination = if ssh {
+                    "ssh-users"
+                } else if event["actor"] == "advisory" {
                     "security"
                 } else {
                     ""

@@ -1,0 +1,246 @@
+// HTTPS page fixture. All endpoints are intercepted before DNS.
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { fixture, origin } = require('./control_fixture.cjs');
+const { startCoverage } = require('./ui_coverage.cjs');
+module.exports = async function sshIdentityControls(browser) {
+  const page = await browser.newPage({ viewport: { width: 360, height: 800 }, locale: 'ru-RU' });
+  const api = await fixture(page);
+  const hits = await startCoverage(page, 'ssh-identity-controls');
+  const by = (selector) => page.locator(selector);
+  const action = (name) => by('[data-action="' + name + '"]:visible').first();
+  const pub = by('[data-public-key]');
+  const submit = by('[data-form=ssh-public-key] [type=submit]');
+  const error = [];
+  page.on('pageerror', (e) => error.push(e.message));
+  page.setDefaultTimeout(7500);
+  const commands = [];
+  const claims = [];
+  const keys = [];
+  const token = 'a'.repeat(32) + '.' + 'b'.repeat(43);
+  const fingerprint = (key) =>
+    'SHA256:' +
+    createHash('sha256')
+      .update(Buffer.from(key.split(' ')[1], 'base64'))
+      .digest('base64')
+      .replace(/=+$/, '');
+  const profile = origin + '/api/v1/panel/ssh-identities';
+  try {
+    await page.route(origin + '/api/v1/auth/status', (r) =>
+      r.fulfill({
+        json: {
+          registered: true,
+          password: true,
+          handoff: true,
+          session: { owner: 'qa' },
+          server_tools: true,
+        },
+      }),
+    );
+    const reviewer = {
+      user: 'reviewer',
+      uid: 1601,
+      shell: '/bin/bash',
+      login: true,
+      managed: true,
+    };
+    const node = origin + '/api/v1/nodes/local/';
+    await page.route(origin + '/api/v1/panel/nodes', (r) =>
+      r.fulfill({
+        json: [
+          {
+            id: 'local',
+            online: true,
+            control: true,
+            local: true,
+            version: '0.18.0-rc.1',
+            snapshot: { host: { name: 'panel-fixture' }, privileges: { enabled: ['ssh-admin'] } },
+          },
+        ],
+      }),
+    );
+    await page.route(node + 'ssh-users', (r) =>
+      r.fulfill({ json: { users: [reviewer], sessions: [] } }),
+    );
+    await page.route(node + 'ssh-config', (r) =>
+      r.fulfill({
+        json: {
+          editable: true,
+          settings: { port: 22, managed_keys: true },
+          users: [{ name: 'reviewer', allowed: true }],
+        },
+      }),
+    );
+    await page.route(node + 'ssh-admin-access', (r) =>
+      r.fulfill({
+        json: {
+          ...reviewer,
+          key_management: true,
+          keys: [],
+          sessions: [],
+          grants: [],
+          history: [],
+          original: [],
+          audit: [],
+        },
+      }),
+    );
+    let invitation;
+    await page.route(profile, (r) => {
+      const body = r.request().postDataJSON();
+      commands.push(body);
+      if (body.action === 'save') {
+        assert.equal(body.fingerprint, fingerprint(body.key));
+        const row = { name: body.name, fingerprint: body.fingerprint, id: 'test-key' };
+        keys.push(row);
+        return r.fulfill({ json: row });
+      }
+      if (body.action === 'remove') {
+        assert.equal(body.fingerprint, keys[0].fingerprint);
+        keys.length = 0;
+        return r.fulfill({ json: { removed: true } });
+      }
+      if (body.action === 'invite') {
+        assert.equal(body.node, 'local');
+        assert.equal(body.user, 'reviewer');
+        const id = commands.filter((v) => v.action === 'invite').length;
+        invitation = {
+          id: 'link-' + id,
+          node: body.node,
+          user: body.user,
+          name: body.name,
+          deadline: Math.floor(Date.now() / 1000) + 900,
+        };
+        return r.fulfill({
+          json: { ...invitation, token: id === 1 ? 'c'.repeat(32) + '.' + 'd'.repeat(43) : token },
+        });
+      }
+      if (body.action === 'cancel') {
+        assert.equal(body.id, invitation.id);
+        invitation = null;
+        return r.fulfill({ json: { cancelled: true } });
+      }
+      if (body.action === 'options' && invitation?.submitted) {
+        const first = { id: 'foreign', fingerprint: 'SHA256:other', name: 'Other', login: 'other' };
+        const alternate = { ...invitation, id: 'earlier', fingerprint: 'SHA256:earlier' };
+        return r.fulfill({ json: { keys: [first, alternate, invitation] } });
+      }
+      return r.fulfill({
+        json: { keys, assignments: [], invitations: invitation ? [invitation] : [] },
+      });
+    });
+    await page.goto(origin + '/#settings');
+    await by('[data-form=handoff] [name=code]').fill('transition');
+    await by('[data-form=handoff] [type=submit]').click();
+    await by('#view [data-action=ssh-profile]').click();
+    await action('ssh-profile-add').click();
+    await by('[data-form=ssh-public-key] [name=name]').fill('Notebook');
+    await pub.fill('-----BEGIN OPENSSH PRIVATE KEY-----');
+    assert.equal(await pub.inputValue(), '');
+    assert(await submit.isDisabled());
+    await by('[data-pub-file]').setInputFiles({
+      name: 'invalid.pub',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('-----BEGIN PRIVATE KEY-----'),
+    });
+    await by('[data-key-fingerprint]').filter({ hasText: 'Приватный ключ удалён' }).waitFor();
+    assert.equal(commands.filter((x) => x.action === 'save').length, 0);
+    const ready = page.waitForEvent('download');
+    await action('ssh-profile-generate').click();
+    const download = await ready;
+    assert.equal(download.suggestedFilename(), 'arivo_ed25519');
+    await download.delete();
+    const key = await pub.inputValue();
+    assert(key.startsWith('ssh-ed25519 '));
+    await by('[data-key-fingerprint]')
+      .filter({ hasText: fingerprint(key) })
+      .waitFor();
+    assert(await by('dialog').evaluate((n) => n.scrollWidth <= n.clientWidth + 1));
+    await submit.click();
+    await by('#ssh-profile').filter({ hasText: 'Notebook' }).waitFor();
+    await action('ssh-profile-remove').click();
+    await by('dialog').filter({ hasText: 'Выданный доступ сохранится' }).waitFor();
+    await action('confirm').click();
+    await by('#ssh-profile').filter({ hasText: 'пока нет' }).waitFor();
+    assert.equal(commands.filter((x) => x.action === 'save').length, 1);
+    assert(!JSON.stringify(commands).includes('PRIVATE KEY'));
+    await page.keyboard.press('Escape');
+    await page.goto(origin + '/#ssh-users/reviewer');
+    const invite = async () => {
+      await action('ssh-invite').click();
+      await by('[data-form=ssh-invitation] [name=name]').fill('Support');
+      await by('[data-form=ssh-invitation] [type=submit]').click();
+      return by('[data-ssh-offer-url]').inputValue();
+    };
+    const revoked = await invite();
+    await action('ssh-invite-cancel').click();
+    await action('confirm').click();
+    await by('#ssh-profile').waitFor();
+    assert(!(await page.content()).includes(revoked));
+    await page.keyboard.press('Escape');
+    const url = await invite();
+    assert.equal(url, origin + '/#ssh-offer/' + token);
+    assert.equal(commands.filter((v) => v.action === 'cancel').length, 1);
+    assert.equal(await by('dialog').evaluate((n) => n.scrollWidth <= n.clientWidth + 1), true);
+    assert(!JSON.stringify(commands).includes(token));
+    assert.deepEqual(api.commands('ssh-key-apply'), []);
+    await page.route(origin + '/api/v1/auth/ssh-offer', (r) => {
+      const req = r.request();
+      const body = req.postDataJSON();
+      assert(!req.headers().authorization && !req.headers().cookie);
+      assert(body.token === token);
+      claims.push(body);
+      return r.fulfill({
+        json:
+          body.action === 'inspect'
+            ? { user: 'reviewer', deadline: Math.floor(Date.now() / 1000) + 900 }
+            : { submitted: true, fingerprint: body.fingerprint },
+      });
+    });
+    await page.goto(url);
+    await by('[data-form=ssh-public-key]').waitFor();
+    assert(!page.url().includes(token));
+    assert(!(await page.content()).includes(token));
+    const file = { name: 'device.pub', mimeType: 'text/plain', buffer: Buffer.from(key) };
+    await by('[data-pub-file]').setInputFiles(file);
+    await by('[data-key-fingerprint]')
+      .filter({ hasText: fingerprint(key) })
+      .waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await submit.click();
+    await by('#firstRunForm').filter({ hasText: 'Ключ отправлен' }).waitFor();
+    assert.deepEqual(
+      claims.map((c) => c.action),
+      ['inspect', 'submit'],
+    );
+    assert.equal(claims[1].key, key.split(' ').slice(0, 2).join(' '));
+    assert(!JSON.stringify(claims).includes('PRIVATE KEY'));
+    invitation = {
+      ...invitation,
+      login: 'Приглашение',
+      submitted: true,
+      invited: true,
+      fingerprint: claims[1].fingerprint,
+    };
+    await page.goto(origin + '/#settings');
+    await page.reload();
+    await by('#view [data-action=ssh-profile]').click();
+    await action('ssh-key-target').click();
+    await action('ssh-new-key').click();
+    await by('dialog [name=identity]').waitFor();
+    assert.equal(await by('dialog [name=identity]').inputValue(), invitation.id);
+    assert.equal(await by('dialog [data-fingerprint]').innerText(), invitation.fingerprint);
+    assert.deepEqual(api.commands('ssh-key-apply'), []);
+    assert(
+      !(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).includes(token),
+    );
+    assert.deepEqual(error, []);
+    api.check();
+    await hits();
+    console.log(
+      'ok  profile keeps only public keys and an invitation submits once without session credentials',
+    );
+  } finally {
+    await page.close();
+  }
+};

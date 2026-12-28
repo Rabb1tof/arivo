@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 // The comparison covers file data, permissions, numeric owners, directory
 // entries and link text. Never follow a symlink supplied by a workload.
-fn tree(root: &Path) -> Result<Vec<u8>> {
+pub(in crate::backups) fn tree(root: &Path) -> Result<Vec<u8>> {
     crate::uninstall::check_tree(root)?;
     let mut hash = Sha256::new();
     let mut waiting = vec![root.to_owned()];

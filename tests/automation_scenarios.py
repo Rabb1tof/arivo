@@ -300,6 +300,7 @@ class FakeExecutor:
         self.stop_after_upgrade = False
         self.installed = False
         self.backup = ""
+        self.destination = "d"*64
         self.release = "a"*32
         self.verified = False
         self.version = "1"
@@ -346,9 +347,12 @@ class FakeExecutor:
         if op == "backup":
             action=msg["action"]
             if action=="backup-status":
-                return dict(installed=True,settings=dict(kind="local",namespace="private-value"))
+                return dict(installed=True, data_verification=True, destination=self.destination,
+                            settings=dict(kind="local",namespace="private-value"))
             self.actions.append(action)
             if action=="backup-create":
+                assert msg["data"]["running"] and msg["data"]["destination"] == self.destination
+                assert msg["data"]["release"] == self.release
                 self.backup = "b"*64
                 return dict(id=msg["data"]["id"],release=self.release,snapshot=self.backup)
             self.verified = (msg["data"]["snapshot"]==self.backup)
@@ -502,6 +506,10 @@ class Controlled(PanelCase):
     def test_explicit_pause_survives_a_stale_edit_and_duplicate_requests(self):
         spec=dict(title="Nightly",action="backup",instance="shop:prod",targets=["local"],
                   cron="0 3 * * *",zone="UTC",notify=True,window_minutes=7)
+        self.panel("job-save",400,job=spec)
+        spec["backup"] = dict(destination=self.engine.destination, running=True, release=self.engine.release)
+        for stale in [dict(running=False),dict(destination="e"*64),dict(release="c"*32)]:
+            self.panel("job-save",400,job=spec | {"backup": spec["backup"] | stale})
         saved=self.panel("job-save",job=spec)
         self.assertEqual(saved["revision"],1)
         old={"id":saved["id"],"revision":saved["revision"]}
@@ -634,6 +642,111 @@ class Controlled(PanelCase):
         run=self.check_rule(self.restart())
         self.assertEqual(run["last"]["status"],"done")
         self.assertEqual(self.engine.restarts,1)
+
+    def block_final_write(self,key):
+        self.assertIn(key,("application-wave","care-plan"))
+        with sqlite3.connect(self.db) as con:
+            con.execute(f"""CREATE TRIGGER paused_write BEFORE UPDATE ON kv WHEN OLD.k='{key}'
+                AND json_extract(OLD.v,'$.state') IN ('running','stopping')
+                AND json_extract(NEW.v,'$.state') NOT IN ('running','stopping')
+                BEGIN SELECT RAISE(FAIL,'temporarily unavailable'); END""")
+
+    def allow_final_write(self):
+        with sqlite3.connect(self.db) as con:
+            con.execute("DROP TRIGGER IF EXISTS paused_write")
+
+    def test_completed_work_survives_failed_final_write_without_replaying_the_package_operation(self):
+        applied=threading.Event()
+        respond=self.engine.response
+        def fail_final(msg):
+            result=respond(msg)
+            if msg.get("action")=="package-upgrade":
+                self.block_final_write("care-plan")
+                applied.set()
+            return result
+        self.engine.response=fail_final
+        self.engine.verified=True
+        server=dict(node="local",packages=["tree:amd64"],apps=["shop:prod"])
+        draft=self.panel("care-plan",servers=[server],min_free_mib=1)
+        self.panel("care-start",id=draft["id"],confirm=True,impact=True,**draft["spec"])
+        try:
+            self.assertTrue(applied.wait(20))
+            time.sleep(.35)
+            current=self.panel("care-status")["plan"]
+            self.assertEqual(current["state"],"running")
+            self.panel("care-stop",id=current["id"],cycle=current["cycle"],confirm=True)
+            self.assertEqual(self.panel("care-status")["plan"]["state"],"stopping")
+        finally:
+            self.allow_final_write()
+        settled=self.wait_plan("paused")
+        self.assertEqual(settled["steps"][1]["state"],"done")
+        self.assertEqual(self.engine.actions,["package-upgrade"])
+        self.panel("care-resume",id=draft["id"],cycle=settled["cycle"],confirm=True,impact=True)
+        self.wait_plan("done")
+        self.assertEqual(self.engine.actions,["package-upgrade","deploy","check_instance"])
+
+    def test_wave_retries_failed_status_across_a_pause_then_verifies_the_same_release(self):
+        self.engine.verified=True
+        checked=threading.Event()
+        respond=self.engine.response
+        def fail_check(msg):
+            result=respond(msg)
+            if msg.get("op")=="check_instance" and not checked.is_set():
+                self.block_final_write("application-wave")
+                checked.set()
+                raise ValueError("controlled health check failure")
+            return result
+        self.engine.response=fail_check
+        targets=[dict(node="local",id="shop:prod")]
+        review=self.panel("app-update-plan",targets=targets)
+        self.panel("app-update-start",id=review["id"],targets=targets,created=review["created"],
+                   start=review["start"],end=review["end"],confirm=True,reviewed=True)
+        def until(state):
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                current=self.panel("app-update-status")["plan"]
+                if current["state"]==state:return current
+                time.sleep(.08)
+            self.fail((state,current["state"]))
+        try:
+            self.assertTrue(checked.wait(20))
+            time.sleep(.35)
+            current=until("running")
+            self.panel("app-update-stop",id=current["id"],intent="pause",generation=current["generation"],confirm=True)
+            until("stopping")
+        finally:
+            self.allow_final_write()
+        settled=until("paused")
+        self.assertEqual(settled["steps"][0]["state"],"failed")
+        self.assertEqual(settled["steps"][0]["after"],self.engine.release)
+        self.panel("app-update-resume",id=review["id"],generation=settled["generation"],confirm=True)
+        until("done")
+        self.assertEqual(self.engine.actions,["deploy","check_instance","check_instance"])
+
+    def test_wave_lost_deploy_result_requires_reconciliation_before_a_new_plan(self):
+        self.engine.verified=True
+        respond=self.engine.response
+        def lose_reply(msg):
+            result=respond(msg)
+            if msg.get("op")=="deploy":
+                raise ValueError("controlled unconfirmed result")
+            return result
+        self.engine.response=lose_reply
+        targets=[dict(node="local",id="shop:prod")]
+        review=self.panel("app-update-plan",targets=targets)
+        self.panel("app-update-start",id=review["id"],targets=targets,created=review["created"],
+                   start=review["start"],end=review["end"],confirm=True,reviewed=True)
+        for _ in range(150):
+            state=self.panel("app-update-status")["plan"]
+            if state["state"]=="paused":break
+            time.sleep(.1)
+        self.assertEqual(state["state"],"paused")
+        self.assertTrue(state["steps"][0]["unconfirmed"])
+        self.assertEqual(state["steps"][0]["state"],"unknown")
+        self.panel("app-update-resume",400,id=state["id"],generation=state["generation"],confirm=True)
+        cancelled=self.panel("app-update-stop",id=state["id"],generation=state["generation"],intent="cancel",confirm=True)
+        self.assertEqual(cancelled["state"],"cancelled")
+        self.assertEqual(self.engine.actions,["deploy"])
 
     def test_ordered_copies_verification_packages_and_application(self):
         server=dict(node="local",services=["docker:fixture"],backups=["shop:prod"],

@@ -6,6 +6,11 @@ const path = require('node:path');
 const sources = path.join(__dirname, '..', 'web');
 const controlled = [
   'controls',
+  'navigation-controls',
+  'operations-review-controls',
+  'ssh-identity-controls',
+  'ssh-admin-controls',
+  'ssh-protection-controls',
   'deployment-review-controls',
   'automation-regression',
   'update-review-controls',

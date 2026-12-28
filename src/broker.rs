@@ -59,6 +59,7 @@ pub enum Task {
         action: String,
         data: Value,
     },
+    SshTerminal(crate::ssh_terminal::Start),
     SshAccess {
         action: String,
         data: Value,
@@ -105,7 +106,10 @@ pub enum Task {
         user_agent: bool,
     },
     Software,
-    Inventory,
+    Inventory {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        priority: Vec<String>,
+    },
     DeploymentIndex,
     DeployTools {
         method: crate::deploy::Method,
@@ -166,6 +170,8 @@ pub enum Task {
     },
     Bind {
         id: String,
+        #[serde(default)]
+        expected_config: String,
         domains: Vec<String>,
         #[serde(default)]
         redirect_aliases: bool,
@@ -187,6 +193,8 @@ pub enum Task {
         guard_launch: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reviewed_builds: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_config: Option<String>,
     },
     PortStatus {
         id: String,
@@ -211,6 +219,7 @@ pub enum Task {
     CheckInstance {
         id: String,
         release: String,
+        expected_config: String,
     },
     Lifecycle {
         id: String,
@@ -346,6 +355,9 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             &serde_json::to_vec(&json!({"error":e.to_string()}))?,
         )
         .await;
+    }
+    if let Task::SshTerminal(start) = task {
+        return crate::ssh_terminal::serve(socket, root, start).await;
     }
     if let Task::Migration { operation, data } = task {
         let result = crate::backups::migration::serve(root, socket, &operation, data).await;
@@ -536,35 +548,94 @@ async fn pipe_logs(child: &mut tokio::process::Child, sock: &mut UnixStream) -> 
     Ok(())
 }
 
-async fn inventory(root: &Path) -> Result<Value> {
+async fn inventory(root: &Path, priority: &[String]) -> Result<Value> {
+    ensure!(
+        priority.len() <= 1024,
+        "Слишком много целей проверки Docker"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    for name in priority {
+        names.insert(ident(name)?);
+    }
     if !Path::new("/var/run/docker.sock").exists() {
-        return Ok(json!([]));
+        return Ok(if names.is_empty() {
+            json!([])
+        } else {
+            json!({"items":[],"partial":true})
+        });
     }
     let mut cmd = program("/usr/bin/docker");
     cmd.args(["ps","--all","--no-trunc","--format","{{.ID}}|{{.Names}}|{{.State}}|{{.Image}}|{{.Label \"com.docker.compose.project\"}}|{{.Label \"com.docker.compose.service\"}}"]);
     let raw = output(&mut cmd, 8, 512 * 1024).await?;
+    docker_inventory(root, std::str::from_utf8(&raw)?, &names)
+}
+
+fn docker_inventory(
+    root: &Path,
+    raw: &str,
+    names: &std::collections::BTreeSet<&str>,
+) -> Result<Value> {
     let mut rows = vec![];
-    for line in std::str::from_utf8(&raw)?.lines().take(1024) {
-        let cols: Vec<_> = line.split('|').collect();
-        if cols.len() == 6
-            && ident(cols[1]).is_ok()
-            && cols[0].len() == 64
-            && cols[0].bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            rows.push(json!({"container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],"stack":cols[4],"service":cols[5],"manage":crate::external::granted(root,&format!("docker:{}",cols[1]),cols[0])}));
+    let mut partial = false;
+    // Inspect the entire bounded listing. Reserve space first for monitored
+    // and deployed targets, even if they occur beyond the display limit.
+    let mut priority = Vec::new();
+    let mut rest = Vec::new();
+    for line in raw.lines() {
+        let mut cols = line.split('|');
+        let Some(name) = cols.nth(1) else {
+            partial = true;
+            continue;
+        };
+        if names.contains(name) {
+            priority.push(line);
+        } else if rest.len() < 1024 {
+            rest.push(line);
+        } else {
+            partial = true;
         }
     }
-    Ok(Value::Array(rows))
+    let mut remaining = MAX_PACKET - 8192;
+    for line in priority.into_iter().chain(rest) {
+        if rows.len() == 1024 {
+            partial = true;
+            break;
+        }
+        let cols: Vec<_> = line.split('|').collect();
+        if cols.len() != 6
+            || ident(cols[1]).is_err()
+            || cols[0].len() != 64
+            || !cols[0].bytes().all(|b| b.is_ascii_hexdigit())
+            || cols[2].is_empty()
+        {
+            partial = true;
+            continue;
+        }
+        let row = json!({"container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],"stack":cols[4],"service":cols[5],"manage":crate::external::granted(root,&format!("docker:{}",cols[1]),cols[0])});
+        let size = serde_json::to_vec(&row)?.len() + 1;
+        if size > remaining {
+            partial = true;
+            continue;
+        }
+        remaining -= size;
+        rows.push(row);
+    }
+    Ok(if partial {
+        json!({"items":rows,"partial":true})
+    } else {
+        Value::Array(rows)
+    })
 }
 async fn execute(task: Task, root: &Path) -> Result<Value> {
     match task {
         Task::Permissions => Ok(crate::local_policy::public()),
+        Task::SshTerminal(_) => bail!("Терминалу требуется отдельное подключение"),
         Task::RouteFirewall {
             target,
             confirmation,
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
-        Task::Inventory => inventory(root).await,
+        Task::Inventory { priority } => inventory(root, &priority).await,
         Task::Observe {
             settings,
             user_agent,
@@ -589,9 +660,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::LinuxAccounts { action, data } => {
             crate::linux_accounts::executor(root, &action, &data).await
         }
-        Task::SshAccess { action, data } => crate::ssh_access::executor(root, &action, &data).await,
+        Task::SshAccess { action, data } => crate::ssh_admin::execute(root, &action, &data).await,
         Task::Infrastructure => {
-            crate::topology::executor(root, &inventory(root).await.unwrap_or_default())
+            crate::topology::executor(root, &inventory(root, &[]).await.unwrap_or_default())
         }
         Task::Advisories { remote } => crate::advisories::host(remote).await,
         Task::PersonalPreview { id, release } => crate::personal::executor(root, &id, &release),
@@ -675,6 +746,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::RefreshRoutes => crate::routes::refresh(root).await,
         Task::Bind {
             id,
+            expected_config,
             domains,
             publish,
             redirect_aliases,
@@ -683,6 +755,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             crate::runtime::bind_addresses(
                 root,
                 &id,
+                &expected_config,
                 domains,
                 publish,
                 redirect_aliases,
@@ -711,6 +784,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             automatic_from,
             guard_launch,
             reviewed_builds,
+            expected_config,
             ..
         } => {
             crate::runtime::deploy(
@@ -723,20 +797,17 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                     automatic_from: automatic_from.as_deref(),
                     guard_launch,
                     reviewed_builds: reviewed_builds.as_deref(),
+                    expected_config: expected_config.as_deref(),
                 },
             )
             .await
         }
-        Task::CheckInstance { id, release } => {
-            let item = crate::runtime::active(root, &id)?;
-            ensure!(
-                item.runtime.running && item.runtime.release == release,
-                "Новый инстанс уже изменён или остановлен"
-            );
-            crate::runtime::verify_running(&item).await?;
-            if item.config.template == "headscale" {
-                crate::network_templates::https(root, &item.config).await?;
-            }
+        Task::CheckInstance {
+            id,
+            release,
+            expected_config,
+        } => {
+            crate::runtime::verify_release(root, &id, &release, &expected_config).await?;
             Ok(json!(true))
         }
         Task::Preview { mut config, create } => {
@@ -918,6 +989,33 @@ async fn security() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_inventory_keeps_deployed_targets_and_marks_gaps() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let hash = "a".repeat(64);
+        let mut lines = (1..=1024)
+            .map(|i| format!("{hash}|svc{i}|running|example||\n"))
+            .collect::<String>();
+        let priority = std::collections::BTreeSet::from(["svc1024", "svc1025"]);
+        let full = docker_inventory(d.path(), &lines, &priority)?;
+        assert_eq!(full.as_array().unwrap().len(), 1024);
+        lines.push_str(&format!("{hash}|svc1025|running|example||\n"));
+        let reduced = docker_inventory(d.path(), &lines, &priority)?;
+        assert_eq!(reduced["partial"], true);
+        assert_eq!(reduced["items"][0]["name"], "svc1024");
+        assert_eq!(reduced["items"][1]["name"], "svc1025");
+        assert_eq!(reduced["items"][1]["state"], "running");
+        assert_eq!(reduced["items"].as_array().unwrap().len(), 1024);
+        let malformed = docker_inventory(d.path(), "partial\n", &priority)?;
+        assert_eq!(malformed["partial"], true);
+        assert!(crate::services::unknown(
+            "docker:missing",
+            None,
+            "Список Docker неполный"
+        ));
+        Ok(())
+    }
     #[tokio::test]
     async fn deploy_progress_is_not_a_terminal_broker_reply() -> Result<()> {
         let (mut client, mut broker) = UnixStream::pair()?;

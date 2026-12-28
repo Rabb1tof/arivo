@@ -181,8 +181,6 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   };
   try {
     await nav('overview');
-    await by('.server-manage summary').click();
-    await action('ssh-open').click();
     await action('linux-open').click();
     await ready();
     await by('[name=linux-search]').fill('root');
@@ -231,7 +229,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await by('[data-ssh-source]')
       .getByText(/AuthorizedKeysFile/)
       .waitFor();
-    await action('linux-open').click();
+    await action('go', 'linux-users').click();
     await ready();
     await page.setViewportSize({ width: 375, height: 815 });
     await action('linux-user', 'readerqa').click();

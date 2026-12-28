@@ -15,7 +15,9 @@ module.exports = async function navigate(page, id) {
   const by = (s) => page.locator(s);
   const ready = async () => by('#view[aria-busy]').waitFor({ state: 'detached' });
   if (id === 'nodes') {
-    await by('#head [data-action=go][data-id=nodes]:visible').first().click();
+    await by('#side [data-rail][data-id=nodes]').click();
+    await by('#side [data-id=nodes][aria-current=page]').waitFor();
+    await by('#head h1').filter({ hasText: 'Серверы' }).waitFor();
     await by('#fleet-count').waitFor();
   } else {
     const primary = group || id;

@@ -181,7 +181,11 @@ export async function addresses(signal) {
                   (local && (id === 'private' || id === 'local')),
               )
               .map(([id, label]) =>
-                button('access-mode', label, { id, kind: addr.mode === id ? 'selected' : '' }),
+                button('access-mode', addr.mode === id ? label + ' · Выбрано' : label, {
+                  id,
+                  kind: addr.mode === id ? 'selected' : '',
+                  disabled: addr.mode === id,
+                }),
               )}
           </div>`
         : '';
@@ -198,6 +202,7 @@ export async function addresses(signal) {
                   ? 'Домены и частный IP'
                   : labels[addr.mode],
             ],
+            ['Текущий адрес', location.origin],
             ['Локальный вход', addr.local_port ? 'localhost:' + addr.local_port : '—'],
           ])}
           ${localNetwork(addr, password)}${actions}
@@ -261,6 +266,7 @@ on('panel-addresses', () => go('domains', 'panel'));
 on('domain-zones', () => go('domains', 'zones'));
 on('storage', async (id) => {
   await mutate('save-storage', { minutes: Number(id) });
+  toast('Интервал записи метрик сохранён');
   refresh();
 });
 
@@ -273,6 +279,11 @@ on('access-mode', (mode) =>
     'Применить',
     async () => {
       await panel('access-mode', { mode });
+      toast(
+        mode === 'cancel'
+          ? 'Смена адреса отменена'
+          : 'Режим входа обновлён. Проверьте доступные адреса.',
+      );
       refresh();
     },
   ),

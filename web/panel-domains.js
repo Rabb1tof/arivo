@@ -206,6 +206,7 @@ export function panelDomains(addr, free) {
               >`
         }
         <div class="actions">
+          ${button('go', 'К адресам панели', { id: 'addresses', symbol: 'domains' })}
           ${button('go', 'Настройки входа', { id: 'settings', symbol: 'settings' })}
           ${addr.managed && [...names, addr.pending].some((d) => d && !d.endsWith('.test')) ? portButton('@panel') : ''}
         </div>
@@ -213,14 +214,27 @@ export function panelDomains(addr, free) {
     )}
   </div>`;
 }
-onForm('access-stage', async (data) => {
+onForm('access-stage', async (data, form) => {
   const names = parseNames(data.domain);
   if (names.length !== 1) throw Error('Для панели подтверждайте один домен за раз.');
-  await stagePanel(names[0]);
+  const progress = document.createElement('small');
+  progress.setAttribute('role', 'status');
+  progress.textContent = 'Подготавливаем адрес и проверяем настройки HTTPS…';
+  form.querySelector('[role=alert]').before(progress);
+  try {
+    await stagePanel(names[0], form);
+  } finally {
+    progress.remove();
+  }
 });
-export async function stagePanel(domain) {
+export async function stagePanel(domain, form) {
+  const node = state.node;
+  const route = location.hash;
   const r = await panel('access-stage', { domain });
+  const stale = () => (form && !form.isConnected) || node !== state.node || location.hash !== route;
+  if (stale()) return toast('Адрес добавлен. Для нового кода откройте «Домены → Панель».');
   if (!r.external && !r.domain.endsWith('.test')) await reviewPorts('@panel', 'local');
+  if (stale()) return toast('Проверьте новый адрес в разделе «Домены → Панель».');
   dialog(
     'Проверьте новый адрес',
     html`<div class="col">

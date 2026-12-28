@@ -389,6 +389,8 @@ export function initActions() {
     const message = el.querySelector('[role=alert]');
     if (message) message.textContent = '';
     el.dataset.pending = 'true';
+    const announce = el.matches('button,form') && !el.hasAttribute('aria-busy');
+    if (announce) el.setAttribute('aria-busy', 'true');
     try {
       await fn(...args);
     } catch (e) {
@@ -406,6 +408,7 @@ export function initActions() {
       } else toast(e.message);
     } finally {
       delete el.dataset.pending;
+      if (announce) el.removeAttribute('aria-busy');
     }
   }
   document.addEventListener('click', (e) => {
@@ -436,6 +439,17 @@ export function initActions() {
     confirmed = undefined;
     $('#modal').replaceChildren();
   });
+}
+export const shortReference = (value) =>
+  String(value ?? '').replace(/\b([0-9a-f]{12})(?:[0-9a-f]{28}|[0-9a-f]{52})\b/gi, '$1…');
+export function reference(value) {
+  const brief = shortReference(value);
+  return value && brief !== String(value)
+    ? html`<details class="revision-detail">
+        <summary class="break" aria-label="Показать полностью · ${brief}">${brief}</summary>
+        <code class="break">${value}</code>
+      </details>`
+    : value;
 }
 export function number(v, digits = 1) {
   return v == null || !Number.isFinite(Number(v))

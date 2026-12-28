@@ -43,18 +43,28 @@ def blocked_uninstall(panel, trial):
 def rehearse(panel, app, sql=False):
     key = app["id"]
     release = app["runtime"]["release"]
-    mutate(panel, "backup-create", id=key, release="stale", confirm=True, expected=400)
-    saved = mutate(panel, "backup-create", id=key, release=release, confirm=True)
+    running = app["runtime"]["running"]
+    before = panel.node("backup-status", {"id": key})
+    proof = dict(id=key, release=release, running=running, destination=before["destination"], confirm=True)
+    for mismatch in [dict(release="stale"), dict(running=not running), dict(destination="0"*64)]:
+        mutate(panel, "backup-create", expected=400, **(proof | mismatch))
+    assert panel.node("backup-status", {"id": key})["total"] == before["total"]
+    saved = mutate(panel, "backup-create", **proof)
     assert saved["created"] and not saved["checked"] and saved["bytes"] > 0
     assert len(saved["volumes"]) == (2 if sql else 1)
-    if sql:
+    if sql and not running:
+        assert not any(name.endswith(".sql") for name in saved["exports"])
+    elif sql:
         assert set(saved["exports"]) == {"pg-postgres.sql", "db-mariadb.sql"}
     else:
         assert "sqlite-1.db" in saved["exports"]
-    request = dict(id=key, snapshot=saved["snapshot"], confirm=True)
+    request = dict(id=key, snapshot=saved["snapshot"], destination=proof["destination"], confirm=True)
     mutate(panel, "backup-verify", **(request | {"id":"another:prod"}), expected=400)
     result = mutate(panel, "backup-verify", keep=True, **request)
     assert result["item"]["checked"] >= saved["created"]
+    checked = result["item"]["verification"]
+    assert saved["created"] <= checked["archive"] <= checked["services"] <= checked["data"]
+    assert checked["data"] == result["item"]["checked"] and result["result"]["data_verified"]
     assert result["result"]["isolated"] and result["result"]["databases"] == (2 if sql else 0)
     trial = result["result"]["trial"]["key"]
     assert trial.startswith("arivo-check-")
@@ -87,7 +97,7 @@ def rehearse(panel, app, sql=False):
     assert any(v["snapshot"] == saved["snapshot"] and v["checked"]
                for v in mutate(panel, "backup-refresh")["items"])
     current = next(r for r in panel.node("projects") if r["id"] == key)
-    assert current["runtime"]["running"] and current["runtime"]["release"] == release
+    assert current["runtime"]["running"] is running and current["runtime"]["release"] == release
 
 
 def file_backup(panel, web, app):
@@ -99,6 +109,17 @@ def file_backup(panel, web, app):
     mutate(panel, "backup-save", expected=400, initialize=True, settings=settings, stored=False)
     info = mutate(panel, "backup-save", initialize=True, settings=settings, stored=True)
     assert password not in json.dumps(info) and info["settings"]["keep"] == 2
+    original = root("docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", web)
+    elsewhere = settings | {"namespace": "other-" + uuid.uuid4().hex[:8]}
+    alternative = mutate(panel, "backup-save", initialize=True, settings=elsewhere, stored=True)
+    assert alternative["destination"] != info["destination"]
+    for running in [True, False]:
+        mutate(panel, "backup-create", expected=400, id=app["id"], release=app["runtime"]["release"],
+               running=running, destination=info["destination"], confirm=True)
+    assert panel.node("backup-status")["total"] == 0
+    assert root("docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", web) == original
+    restored = mutate(panel, "backup-save", initialize=False, settings=settings, stored=True)
+    assert restored["destination"] not in [alternative["destination"], info["destination"]]
     with tempfile.TemporaryDirectory() as work:
         source = Path(work) / "proof.db"
         db = sqlite3.connect(source)
@@ -159,6 +180,11 @@ volumes:
         print("ok  PostgreSQL and MariaDB dumps, cold volumes, SQL responses in isolated verification")
         from lab_migration import copy_sql
         copy_sql(panel,app)
+        mutate(panel, "lifecycle", id=app["id"], action="stop")
+        app = next(row for row in panel.node("projects") if row["id"] == app["id"])
+        assert not app["runtime"]["running"]
+        rehearse(panel, app, True)
+        print("ok  stopped named PostgreSQL and MariaDB volumes restore their original rows without a SQL dump")
     finally:
         remove(panel, app, True)
 

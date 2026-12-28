@@ -23,6 +23,10 @@ struct Check {
     id: Uuid,
     node: String,
     observer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    former_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    former_observer: Option<String>,
     site: Site,
     interval: u16,
     threshold: u8,
@@ -56,6 +60,8 @@ impl Check {
             id: Uuid::new_v4(),
             node,
             observer,
+            former_target: None,
+            former_observer: None,
             site,
             interval: interval as u16,
             threshold: threshold as u8,
@@ -71,6 +77,22 @@ impl Check {
             worker: None,
             boot,
         })
+    }
+    fn detached(&self) -> bool {
+        self.former_target.is_some() || self.former_observer.is_some()
+    }
+    fn check_nodes(&mut self, active: &std::collections::BTreeSet<String>) {
+        if !active.contains(&self.node) {
+            self.former_target.get_or_insert_with(|| self.node.clone());
+        }
+        if !active.contains(&self.observer) {
+            self.former_observer
+                .get_or_insert_with(|| self.observer.clone());
+        }
+        if self.detached() {
+            self.paused = true;
+            self.worker = None;
+        }
     }
     fn key(&self) -> String {
         format!("availability:{}", self.id)
@@ -105,6 +127,7 @@ impl Check {
     }
     fn public(&self, full: bool) -> Value {
         let mut row = json!({"id":self.id,"node":self.node,"observer":self.observer,"site":self.site,
+            "detached":self.detached(),"former_target":self.former_target,"former_observer":self.former_observer,
             "interval":self.interval,"threshold":self.threshold,"paused":self.paused,"next":self.next,
             "failures":self.failures,"down_since":self.down_since,"last_restored":self.last_restored,
             "last_duration":self.last_duration,"last":self.history.front(),"state":self.current()});
@@ -238,7 +261,10 @@ async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> R
     let token = Uuid::new_v4();
     let mut check = {
         let _hold = s.maintenance.schedule.lock().await;
+        let _devices = s.fleet.probe_membership().await;
         let mut c = db.load::<Check>(&key).await?.context("Нет проверки")?;
+        c.check_nodes(&registered(s).await?);
+        ensure!(!c.detached(), "Сервер отключён. Создайте проверку заново");
         ensure!(c.observer == observer, "Наблюдатель изменился");
         if !manual && (c.paused || c.next > now()) {
             return Ok(c.public(false));
@@ -263,6 +289,7 @@ async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> R
     check.worker = None;
     {
         let _hold = s.maintenance.schedule.lock().await;
+        let _devices = s.fleet.probe_membership().await;
         let current = db.load::<Check>(&key).await?.context("Проверка удалена")?;
         ensure!(
             current.worker == Some(token),
@@ -328,14 +355,36 @@ async fn notify(
     Ok(())
 }
 
+async fn registered(s: &Web) -> Result<std::collections::BTreeSet<String>> {
+    let mut ids = std::collections::BTreeSet::from(["local".to_owned()]);
+    for device in s.node.db.list::<Value>("device:").await? {
+        ids.insert(text(&device, "id")?.to_owned());
+    }
+    Ok(ids)
+}
+
+// Older databases may include checks for nodes that were already revoked.
+// Do not confuse an offline, still trusted device with a deleted one.
+async fn checks(s: &Web) -> Result<Vec<Check>> {
+    let mut rows = s.node.db.list::<Check>("availability:").await?;
+    if !rows.is_empty() {
+        let ids = registered(s).await?;
+        for c in &mut rows {
+            c.check_nodes(&ids);
+        }
+    }
+    Ok(rows)
+}
+
 pub(super) async fn schedules(s: &Web) -> Result<Vec<Value>> {
-    let rows = s.node.db.list::<Check>("availability:").await?;
+    let rows = checks(s).await?;
     Ok(rows.iter().map(|c|json!({"id":c.id,"title":c.label(),"targets":[c.node,c.observer],"action":"availability",
+        "detached":c.detached(),"former_target":c.former_target,"former_observer":c.former_observer,
         "builtin":"availability","paused":c.paused,"next":[c.next],"cron":format!("Раз в {} мин",c.interval),"zone":"UTC"})).collect())
 }
 pub(super) async fn kick(s: &Web) -> Result<()> {
     let mut snapshots = BTreeMap::<String, Sites>::new();
-    for c in s.node.db.list::<Check>("availability:").await? {
+    for c in checks(s).await? {
         if !c.paused
             && c.next <= now()
             && (c.worker.is_none() || c.boot != s.maintenance.boot || now() - c.last_run > 120)
@@ -356,7 +405,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     match action {
         "probe-options" => return Ok(json!({"sites":options(s,node).await?})),
         "probe-list" => {
-            let rows = db.list::<Check>("availability:").await?;
+            let rows = checks(s).await?;
             let id = field(data, "id");
             let instance = field(data, "instance");
             let entries = rows
@@ -382,6 +431,12 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                 "Можно выбрать только опубликованные адреса этого инстанса"
             );
             let _guard = s.maintenance.schedule.lock().await;
+            let _devices = s.fleet.probe_membership().await;
+            let active = registered(s).await?;
+            ensure!(
+                active.contains(&value.node) && active.contains(&value.observer),
+                "Состав серверов изменился. Выберите цель и наблюдателя ещё раз"
+            );
             let rows = db.list::<Check>("availability:").await?;
             ensure!(rows.len() < 64, "Достигнут предел в 64 проверки");
             ensure!(
@@ -419,6 +474,12 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
             run(s, id, true, &existing.observer, Sites::default()).await
         }
         "probe-pause" => {
+            let _devices = s.fleet.probe_membership().await;
+            existing.check_nodes(&registered(s).await?);
+            ensure!(
+                !existing.detached(),
+                "Сервер отключён. Создайте проверку заново"
+            );
             existing.paused = data["paused"]
                 .as_bool()
                 .context("Укажите состояние расписания")?;
@@ -488,6 +549,62 @@ mod tests {
         assert!(revoked.to_string().contains("Адрес больше не принадлежит"));
         assert_eq!(probe.last_verified, 0);
         server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_probe_targets_and_observers_retain_history_until_explicit_removal()
+    -> Result<()> {
+        for target in [true, false] {
+            let (_dir, s, _listener) = super::super::jobs::guards::fixture().await?;
+            let db = &s.node.db;
+            let old = Uuid::new_v4().simple().to_string();
+            let replacement = Uuid::new_v4().simple().to_string();
+            let server = |id: &str| json!({"id":id,"name":"Edge","fingerprint":"fixture","control":true,"updates":false,"created":1});
+            db.save(&format!("device:{old}"), &server(&old)).await?;
+            let mut probe = Check::new(&config(), s.maintenance.boot)?;
+            (probe.node, probe.observer) = if target {
+                (old.clone(), "local".into())
+            } else {
+                ("local".into(), old.clone())
+            };
+            probe.history.push_back(Sample {
+                at: now(),
+                ok: Some(true),
+                detail: "before".into(),
+                ..Default::default()
+            });
+            probe.worker = Some(Uuid::new_v4());
+            db.save(&probe.key(), &probe).await?;
+            assert!(!schedules(&s).await?[0]["detached"].as_bool().unwrap());
+            s.fleet.manage("revoke", json!({"id":old})).await?;
+            let audit = db.events(Some("agent".into()), 1).await?;
+            assert!(field(&audit[0], "message").contains("внешних проверок 1"));
+            db.save(&format!("device:{replacement}"), &server(&replacement))
+                .await?;
+            let row = db.load::<Check>(&probe.key()).await?.unwrap();
+            assert!(row.paused && row.detached() && row.worker.is_none());
+            let details = json!({"node":probe.node,"observer":probe.observer,"id":probe.id,"paused":false,"confirm":true});
+            let plan = schedules(&s).await?;
+            assert_eq!(
+                plan[0][if target {
+                    "former_target"
+                } else {
+                    "former_observer"
+                }],
+                "Edge"
+            );
+            assert!(plan[0]["paused"] == true && plan[0]["detached"] == true);
+            let views = call(&s, "probe-list", &details).await?;
+            assert_eq!(views["items"][0]["history"][0]["detail"], "before");
+            assert!(call(&s, "probe-pause", &details).await.is_err());
+            assert!(call(&s, "probe-run", &details).await.is_err());
+            // Rows imported from a previous release also appear as detached.
+            db.save(&probe.key(), &probe).await?;
+            assert_eq!(schedules(&s).await?[0]["detached"], true);
+            call(&s, "probe-delete", &details).await?;
+            assert!(schedules(&s).await?.is_empty());
+        }
         Ok(())
     }
 

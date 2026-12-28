@@ -35,13 +35,12 @@ import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
-import { controlButtons } from './versions.js';
+import { controlButtons, unknownService } from './versions.js';
 import { submitTask } from './deployments.js';
 import { removeButton } from './instance-removal.js';
 
 function serviceStatus(s) {
-  if (['unknown', 'not-loaded'].includes(s.state))
-    return html`<small class="warn">Нет данных</small>`;
+  if (unknownService(s)) return html`<small class="warn">Нет данных</small>`;
   return status(
     s.running,
     s.kind === 'systemd' && s.state === 'exited' ? 'Выполнена' : 'Работает',
@@ -303,7 +302,7 @@ on('service-menu', async (id, el) => {
       ${settingsButton(s, 'Настройки сервиса')}
       ${s.managed_by ? removeButton(s.managed_by, { service: true }) : ''}
       ${inventory.control && !isObserver() ? controlButtons(s) : ''}
-      ${s.restart && !s.manage && !isObserver() ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
+      ${s.restart && !s.manage && !unknownService(s) && !isObserver() ? button('restart-service', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
     </div>`,
   );
 });
@@ -338,8 +337,20 @@ on('service-config', (id) => {
 onChange('manage-service', (_, el) => {
   $('#restart-only').hidden = el.checked;
 });
+on('recheck-service', async (id, b) => {
+  const node = state.node;
+  const latest = await call('services', { refresh: true }, undefined, node);
+  if (!b.isConnected || node !== state.node) return;
+  if (unknownService(latest.items?.find((row) => row.id === id)))
+    throw Error('Нет свежих данных о службе. Проверьте связь с исполнителем и повторите позже.');
+  if (b.closest('dialog') && !b.closest('dialog[open]')) return;
+  if (b.closest('dialog[open]')) close();
+  toast('Состояние получено. Заново выберите действие.');
+  refresh();
+});
 on('service-power', async (id, b) => {
   const s = found(id);
+  if (unknownService(s)) throw Error('Обновите состояние службы перед действием.');
   const action = s.running ? 'stop' : 'start';
   const label = s.running ? 'Остановить' : 'Запустить';
   const node = state.node;
@@ -353,6 +364,8 @@ on('service-power', async (id, b) => {
     label,
     async () => {
       if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');
+      if (unknownService(found(id)) || found(id).running !== s.running)
+        throw Error('Состояние службы изменилось. Откройте её заново.');
       close();
       await submitTask('service-control', { id, action }, { id, method: s.kind }, node);
     },
@@ -373,12 +386,15 @@ onForm('configure-service', async (data, f, id) => {
 on('restart-service', (id) => {
   const node = state.node;
   const service = found(id);
+  if (unknownService(service)) throw Error('Обновите состояние службы перед перезапуском.');
   confirmAction(
     'Перезапустить ' + service.name + '?',
     'Активные подключения могут прерваться.',
     'Перезапустить',
     async () => {
       if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');
+      if (unknownService(found(id)) || found(id).running !== service.running)
+        throw Error('Состояние службы изменилось. Откройте её заново.');
       close();
       if (service.manage)
         await submitTask(

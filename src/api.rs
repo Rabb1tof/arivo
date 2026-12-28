@@ -93,6 +93,14 @@ pub async fn router(
         maintenance: maintenance::Maintenance::default(),
     };
     tokio::spawn(maintenance::run(state.clone()));
+    let monitor = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let _ =
+                crate::ssh_protection::tick(&monitor.node, &monitor.fleet, &monitor.notify).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
     let app = routes(state.clone());
     if lan.is_some() {
         state.access.start_lan(lan, app.clone())?;
@@ -498,6 +506,12 @@ async fn auth_handler(
     let Some(origin) = origin(&s, &h) else {
         return unauthorized();
     };
+    if action == "ssh-offer" {
+        if !origin.starts_with("https://") {
+            return error(StatusCode::FORBIDDEN, "Для приглашения SSH нужен HTTPS");
+        }
+        return json_result(crate::ssh_identity::offer(&s.node.db, data).await);
+    }
     let g = grant(&s, &h).await;
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
@@ -719,7 +733,7 @@ async fn call(
     State(s): State<Web>,
     Path(NodeOperation { node, action }): Path<NodeOperation>,
     h: HeaderMap,
-    OperationInput(data): OperationInput,
+    OperationInput(mut data): OperationInput,
 ) -> Response {
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
@@ -731,6 +745,56 @@ async fn call(
         if member.role != "owner" {
             return control::member_call(&s, member, "node", &node, &action, data).await;
         }
+    }
+    if crate::ssh_admin::requires_tls(&action) && !g.origin.starts_with("https://") {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Чтобы управлять доступом SSH, откройте Arivo по HTTPS",
+        );
+    }
+    if action.starts_with("ssh-terminal-") {
+        let session = match crate::ssh_terminal::bind(&g.key, &node, &mut data) {
+            Ok(session) => session,
+            Err(e) => return json_result(Err(e)),
+        };
+        let response = if node == "local" {
+            s.node.call(&action, data).await
+        } else {
+            s.fleet.call(&node, &action, &data).await
+        };
+        if action == "ssh-terminal-open" && response.is_ok() {
+            // Expiration/revocation closes the remote SSH client even if the
+            // original tab was disconnected without sending its close event.
+            let guard = g.clone();
+            let node_state = s.node.clone();
+            let fleet = s.fleet.clone();
+            tokio::spawn(async move {
+                if tokio::time::timeout(crate::ssh_terminal::LIFETIME, guard.ended())
+                    .await
+                    .is_ok()
+                {
+                    let payload = json!({"session":session});
+                    if node == "local" {
+                        let _ = node_state.call("ssh-terminal-close", payload).await;
+                    } else {
+                        let _ = fleet.call(&node, "ssh-terminal-close", &payload).await;
+                    }
+                }
+            });
+        }
+        if *g.revoked.borrow() || g.expires <= crate::now() {
+            return unauthorized();
+        }
+        return json_result(response);
+    }
+    if matches!(
+        action.as_str(),
+        "ssh-protection-plan" | "ssh-protection-apply"
+    ) {
+        let Some(fields) = data.as_object_mut() else {
+            return error(StatusCode::BAD_REQUEST, "Проверьте параметры защиты SSH");
+        };
+        fields.insert("caller_ip".into(), json!(crate::trace::Trace::current().ip));
     }
     // Only the hub may dispatch an already validated managed destination.
     if action == "transfer-data" {
@@ -763,6 +827,14 @@ async fn call(
             Err(error) => json_result(Err(error)),
         };
     }
+    let assignment = if matches!(action.as_str(), "ssh-key-plan" | "ssh-key-apply") {
+        match crate::ssh_identity::prepare(&s.node.db, &node, &action, &mut data).await {
+            Ok(attempt) => attempt,
+            Err(e) => return json_result(Err(e)),
+        }
+    } else {
+        None
+    };
     let response = if node != "local" {
         s.fleet.call(&node, &action, &data).await
     } else if action == "project-result" {
@@ -788,7 +860,15 @@ async fn call(
     } else {
         s.node.call(&action, data).await
     };
-    if action == "client-issue" && (*g.revoked.borrow() || g.expires <= crate::now()) {
+    if assignment.is_some()
+        && let Err(e) =
+            crate::ssh_identity::finish(&s.node.db, assignment, response.as_ref().ok()).await
+    {
+        return json_result(Err(e));
+    }
+    if (action == "client-issue" || crate::ssh_admin::is_extended(&action))
+        && (*g.revoked.borrow() || g.expires <= crate::now())
+    {
         return unauthorized();
     }
     if action == "history"
@@ -822,6 +902,27 @@ async fn panel(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
+    if action == "ssh-identities" {
+        if !g.origin.starts_with("https://") {
+            return error(
+                StatusCode::FORBIDDEN,
+                "Для работы с ключами SSH нужен HTTPS",
+            );
+        }
+        let owner = if g.member.is_some() {
+            let Ok(member) = s.auth.current_member(&g).await else {
+                return unauthorized();
+            };
+            member.role == "owner"
+        } else {
+            true
+        };
+        let result = crate::ssh_identity::panel(&s.node.db, &g, owner, data).await;
+        if *g.revoked.borrow() || g.expires <= crate::now() {
+            return unauthorized();
+        }
+        return json_result(result);
+    }
     if matches!(
         action.as_str(),
         "team" | "api-keys" | "my-access" | "inbox" | "decision" | "operations"
@@ -838,6 +939,18 @@ async fn panel(
     }
     // Detached instances stay local. These owner-only operations are never
     // advertised through delegated roles, API keys, MCP or fleet requests.
+    if matches!(action.as_str(), "ssh-alerts" | "ssh-alerts-save") {
+        if action == "ssh-alerts-save" && !g.origin.starts_with("https://") {
+            return error(
+                StatusCode::FORBIDDEN,
+                "Для настройки уведомлений SSH нужен HTTPS",
+            );
+        }
+        return json_result(crate::ssh_protection::alerts(&s.node, &s.fleet, &action, &data).await);
+    }
+    if action == "fleet-status" {
+        return json_result(s.fleet.status().await);
+    }
     if action == "removal-pending" {
         if !s.node.broker.enabled() {
             return json_result(Ok(json!({"items":[]})));
@@ -904,7 +1017,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
                 .run(crate::broker::Task::Update {
                     action: crate::update::Op::Rollback,
                     track: crate::update::Track::Installed,
-                    expected: None,
+                    expected: data["expected"].as_str().map(str::to_owned),
                     request_id: None,
                 })
                 .await

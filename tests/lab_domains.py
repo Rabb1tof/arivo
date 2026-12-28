@@ -100,7 +100,9 @@ def main():
             assert mutate(p, "port-status", id=key, port=first)["available"]
             print("ok  busy_loopback_port_reports_conflict_and_offers_free_public_port")
             mutate(p, "bind-domains", id=key, publish=occupied, expected=400)
-            mutate(p, "deploy", config=c | {"publish": occupied}, edit=True, expected=400)
+            busy_result=mutate(p, "deploy", config=c | {"publish": occupied}, edit=True,
+                               expected_config=exposed["config_version"], expected=400)
+            assert "Настройки инстанса изменились" not in busy_result["error"]
             assert fetch_ip(exposed, "/probe") == "verified"
         assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
         print("ok  publish_running_docker_on_server_ip_without_restart_or_port_takeover")
@@ -151,7 +153,9 @@ def main():
         panel = "reserved.arivo.test"
         p.send("panel/access-stage", {"domain": panel})
         mutate(p, "bind-domains", id=key, domains=[panel], expected=400)
-        mutate(p, "deploy", config=c | {"domains": [panel]}, edit=True, expected=400)
+        refused=mutate(p, "deploy", config=c | {"domains": [panel]}, edit=True,
+                       expected_config=pair["config_version"], expected=400)
+        assert "Настройки инстанса изменились" not in refused["error"]
         assert request(alias, "/probe").strip() == b"verified"
         assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
         p.send("panel/access-mode", {"mode": "cancel"})
@@ -196,7 +200,13 @@ def main():
         print("ok  change_and_close_ip_listener_preserves_domain_and_application")
         # The previous release still references host. Detaching it after the
         # next deployment must survive a rollback to that release.
-        current = mutate(p, "deploy", config=c | {"domains": [host]}, edit=True)
+        old_version = private["config_version"]
+        assert old_version != exposed["config_version"]
+        conflict=mutate(p, "deploy", config=c | {"domains":[host],"publish":second},
+                        expected_config=exposed["config_version"], edit=True, expected=400)
+        assert "Настройки инстанса изменились" in conflict["error"]
+        assert_closed(second)
+        current = mutate(p, "deploy", config=c | {"domains": [host]}, edit=True, expected_config=old_version)
         assert current["runtime"]["previous"] == app["runtime"]["release"]
         mutate(p, "bind-domains", id=key, domains=[])
         assert all(r["host"] != host for r in p.node("domains"))

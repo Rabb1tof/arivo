@@ -347,64 +347,78 @@ pub(crate) fn preserve_images(
     old: &Deployment,
     cfg: &crate::deploy::Config,
 ) -> Result<Option<Reviewed>> {
-    if !old.config.repo.is_empty()
+    if cfg.method != Method::Docker
+        || old.config.method != cfg.method
         || !cfg.repo.is_empty()
+        || !old.config.repo.is_empty()
         || cfg.source != old.config.source
-        || cfg.template != old.config.template
-        || cfg.method != old.config.method
+        || cfg.id() != old.config.id()
     {
         return Ok(None);
     }
-    let dir = runtime::control_dir(root, old);
-    let mut images = std::collections::BTreeMap::new();
-    let mut hash = String::new();
-    match cfg.method {
-        Method::Systemd => return Ok(None),
-        Method::Docker => {
-            let id = String::from_utf8(runtime::read_limited(&dir.join("image"), 128)?)?;
-            images.insert(cfg.instance.clone(), id.trim().to_owned());
-        }
-        Method::Compose => {
-            if cfg.compose_yaml != old.config.compose_yaml {
-                return Ok(None);
-            }
-            let bytes = runtime::compose_source(old)?;
-            if old.runtime.registry_manifests.is_empty()
-                && !dir.join("compose-images.json").try_exists()?
-            {
-                return Ok(None);
-            }
-            if runtime::frozen_compose(root, old)? != bytes {
-                return Ok(None);
-            }
-            let before = crate::compose::plan(&bytes, &old.config, "compare")?;
-            let after = crate::compose::plan(&bytes, cfg, "compare")?;
-            let services = after.model["services"]
-                .as_object()
-                .context("Нет сервисов Compose")?;
-            if !after.builds.is_empty()
-                || services.iter().any(|(name, service)| {
-                    before.model["services"][name]["image"] != service["image"]
-                })
-            {
-                return Ok(None);
-            }
-            hash = digest(&bytes);
-            images = serde_json::from_slice(&runtime::read_limited(
-                &dir.join("compose-images.json"),
-                16 * 1024,
-            )?)?;
-            ensure!(
-                images.keys().eq(services.keys()),
-                "Проверьте сохранённые образы Compose"
-            );
-        }
-    }
+    let file = runtime::control_dir(root, old).join("image");
+    let id = String::from_utf8(runtime::read_limited(&file, 128)?)?;
     ensure!(
-        images.values().all(|id| image_id(id)),
-        "Не удалось подтвердить образы текущей версии"
+        image_id(id.trim()),
+        "Не удалось подтвердить образ текущей версии"
     );
-    Ok(Some(Reviewed { hash, images }))
+    Ok(Some(Reviewed {
+        hash: String::new(),
+        images: std::collections::BTreeMap::from([(cfg.instance.clone(), id.trim().into())]),
+    }))
+}
+
+/// Compare the actual checkout after cloning. A branch name or the current
+/// contents of a writable working directory cannot stand in for the SHA.
+pub(crate) fn retained_compose(
+    root: &Path,
+    old: &Deployment,
+    next: &Deployment,
+    source: &[u8],
+    plan: &crate::compose::Plan,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    use crate::compose::Pull;
+    let cfg = &next.config;
+    let prior = &old.config;
+    if cfg.method != Method::Compose
+        || prior.method != Method::Compose
+        || cfg.id() != prior.id()
+        || cfg.source != prior.source
+        || cfg.template != prior.template
+        || cfg.repo != prior.repo
+        || cfg.directory != prior.directory
+        || cfg.compose_yaml != prior.compose_yaml
+        || !plan.builds.is_empty()
+        || !cfg.repo.is_empty()
+            && (next.runtime.revision != old.runtime.revision || old.runtime.revision.is_empty())
+    {
+        return Ok(Default::default());
+    }
+    let dir = runtime::control_dir(root, old);
+    let path = dir.join("compose-images.json");
+    if old.runtime.registry_manifests.is_empty() && !path.try_exists()? {
+        return Ok(Default::default());
+    }
+    if runtime::frozen_compose(root, old)? != source {
+        return Ok(Default::default());
+    }
+    let before = crate::compose::plan(source, prior, "review")?;
+    let services = plan.model["services"]
+        .as_object()
+        .context("Нет сервисов Compose")?;
+    let mut pins: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&runtime::read_limited(&path, 16 * 1024)?)?;
+    ensure!(
+        pins.keys().eq(services.keys()) && pins.values().all(|id| image_id(id)),
+        "Проверьте сохранённые образы Compose"
+    );
+    // Never defeat an explicit pull_policy: always. A changed image selector
+    // invalidates only its own pin; unrelated services keep their versions.
+    pins.retain(|name, _| {
+        before.model["services"][name]["image"] == plan.model["services"][name]["image"]
+            && !matches!(plan.pull.get(name), Some(Pull::Always))
+    });
+    Ok(pins)
 }
 
 pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Result<Reviewed> {

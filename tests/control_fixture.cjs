@@ -9,6 +9,7 @@ const root = path.join(__dirname, '..', 'web');
 const assets = new Set(
   fs
     .readdirSync(root)
+    .concat(['vendor/xterm/terminal.js', 'vendor/xterm/terminal.css'])
     .concat(fs.readdirSync(path.join(root, 'landscapes')).map((n) => 'landscapes/' + n)),
 );
 const ts = Math.floor(Date.now() / 1000);
@@ -383,6 +384,15 @@ async function fixture(page) {
       expires: ts + 600,
       fingerprint: 'fixture',
       installer: { version: '0.17.0-rc.1', source: 'official', published: true, prerelease: true },
+    }),
+    'panel/fleet-status': () => ({
+      listening: true,
+      port: 8732,
+      local_only: false,
+      online: 2,
+      servers: 2,
+      invitations: 1,
+      revision: 'initial',
     }),
     'panel/revoke': () => true,
     'panel/channel-set': ({ channel, config }) => {

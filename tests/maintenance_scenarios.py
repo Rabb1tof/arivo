@@ -9,6 +9,7 @@ import uuid
 from control_scenarios import machine, policy
 from http_scenarios import serve, raw, operation
 from automation_scenarios import Controlled, Workflow
+from ssh_identity_scenarios import SshIdentity
 
 
 class Maintenance(unittest.TestCase):
@@ -120,7 +121,12 @@ class Maintenance(unittest.TestCase):
             data=json.dumps(db.execute("SELECT body FROM requests").fetchall())
         for marker in ["never-log-agent-data","203.0.113.222","unrelated.invalid","Mozilla/5.0"]:
             self.assertNotIn(marker,data)
-        node("access-log-save",operation(settings=settings|{"user_agent":False},confirm=True))
+        before = node("access-log-settings")
+        less = settings | {"user_agent":False}
+        node("access-log-save",operation(settings=less,confirm=True,revision=before["revision"]),400)
+        node("access-log-save",operation(settings=less,confirm=True,revision="stale",clear_history=True),400)
+        self.assertTrue(node("access-log")["items"])
+        node("access-log-save",operation(settings=less,confirm=True,revision=before["revision"],clear_history=True))
         self.assertEqual(node("access-log")["items"],[])
         with raw(self.owner, "/api/v1/nodes/local/overview", b"{}", {"User-Agent":"Googlebot/2.0"}) as r:
             self.assertEqual(r.status,200)

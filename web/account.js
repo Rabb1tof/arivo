@@ -19,6 +19,7 @@ import { state, auth, refresh } from './client.js';
 import { credential, otpField } from './auth.js';
 import { teamEntry, memberSettings } from './delegation.js';
 import { serverAccess } from './server-access.js';
+import { profileButton } from './ssh-identity.js';
 
 const titles = {
   password: 'Изменить пароль',
@@ -94,6 +95,7 @@ export async function accountSettings() {
       </div>
       <div class="col">
         ${teamEntry()}
+        ${state.serverTools ? card('Публичные ключи SSH', html`<div class="col"><small>Сохраните ключ один раз. Владелец отдельно подтверждает доступ к каждому серверу.</small>${profileButton()}</div>`) : ''}
         ${state.nodes.some((n) => n.control && n.snapshot?.privileges) ? card('Разрешения на серверах', html`<div class="col">${state.nodes.filter((n) => n.control && n.snapshot?.privileges).map((n) => html`<div><b class="break">${n.name || n.snapshot?.host?.name || n.id}</b>${serverAccess(n)}</div>`)}</div>`) : ''}
         ${
           !state.member
@@ -113,7 +115,7 @@ export async function accountSettings() {
               ['Текущий адрес', location.origin],
             ])}
             <div class="actions">
-              ${button('go', 'Журнал входов', { id: 'security', symbol: 'list' })}${button('sign-out', 'Выйти на всех устройствах', { id: 'all' })}
+              ${button('go', 'Журнал входов', { id: 'security', symbol: 'list' })}${button('sign-out', 'Завершить все сеансы панели', { id: 'all', kind: 'danger' })}
             </div>`,
         )}
         ${card(

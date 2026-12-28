@@ -68,7 +68,7 @@ async fn first_project_list_uses_live_targets_before_background_discovery() -> R
                         "api:stopped":stopped.fingerprint()?,
                     }),
                     Task::SystemUnits => json!([]),
-                    Task::Inventory => {
+                    Task::Inventory { .. } => {
                         scans += 1;
                         json!([
                             {"name":"api","container":"a".repeat(64),"state":"running"},
@@ -194,11 +194,13 @@ async fn after_broker_commit_failed_sqlite_write_must_be_reconciled() -> Result<
         Some(socket),
     );
     let refresh = async {
-        loop {
+        let (mut inventory, mut deployment) = (false, false);
+        while !inventory || !deployment {
             let (client, t) = packet(&listener).await?;
             match t {
                 Task::SystemUnits => respond(client, json!([])).await?,
-                Task::Inventory => {
+                Task::Inventory { .. } => {
+                    inventory = true;
                     respond(client,json!([{"name":"api","container":"a".repeat(64),"state":"running","image":"fixture"}])).await?;
                 }
                 Task::DeploymentIndex => {
@@ -208,7 +210,7 @@ async fn after_broker_commit_failed_sqlite_write_must_be_reconciled() -> Result<
                     let active = crate::runtime::active(root, &id)?;
                     assert_eq!(active.fingerprint()?, fingerprint);
                     respond(client, json!(active)).await?;
-                    break;
+                    deployment = true;
                 }
                 _ => panic!("unexpected task"),
             }
@@ -439,7 +441,7 @@ async fn retry_after_cancelled_git_delivery_must_not_disappear() -> Result<()> {
             match t {
                 Task::DeploymentIndex => respond(client, json!({})).await?,
                 Task::SystemUnits => respond(client, json!([])).await?,
-                Task::Inventory => return Ok::<_, anyhow::Error>(client),
+                Task::Inventory { .. } => return Ok::<_, anyhow::Error>(client),
                 _ => panic!("no work should have started"),
             }
         }
@@ -472,7 +474,7 @@ async fn retry_after_cancelled_git_delivery_must_not_disappear() -> Result<()> {
             let (client, t) = packet(&listener).await?;
             match t {
                 Task::SystemUnits => respond(client, json!([])).await?,
-                Task::Inventory => {
+                Task::Inventory { .. } => {
                     respond(client, inventory).await?;
                     break;
                 }
@@ -556,7 +558,7 @@ async fn returning_to_an_old_git_revision_is_not_a_repeat_of_the_original_delive
                             let result = match task {
                                 Task::DeploymentIndex => json!({}),
                                 Task::SystemUnits => json!([]),
-                                Task::Inventory => json!([{"name":"api","container":"a".repeat(64),"state":"running","image":"fixture"}]),
+                                Task::Inventory { .. } => json!([{"name":"api","container":"a".repeat(64),"state":"running","image":"fixture"}]),
                                 Task::Deploy {check, automatic_from, guard_launch, ..} => {
                                     assert!(!duplicate && guard_launch);
                                     assert_eq!(automatic_from.as_deref(), Some("api:prod"));
@@ -638,7 +640,7 @@ async fn failed_update_invalidates_a_mid_switch_snapshot_even_when_the_manifest_
                         client.write_all(&msg).await?;
                     }
                     Task::SystemUnits => respond(client, json!([])).await?,
-                    Task::Inventory => {
+                    Task::Inventory { .. } => {
                         inventory_reads += 1;
                         respond(client,json!([{"name":"api","container":"a".repeat(64),"state":if restored{"running"}else{"exited"}}])).await?;
                     }
@@ -654,5 +656,87 @@ async fn failed_update_invalidates_a_mid_switch_snapshot_even_when_the_manifest_
         .await??;
         assert_eq!((mutations, inventory_reads), (1, 1));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn obsolete_publication_is_refused_by_editor_api_and_locked_executor_even_for_same_release()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let node = Node::new(Store::open(&root.join("db"))?, root.into(), None);
+    let mut before = deployment()?;
+    before.config.port = 8080;
+    before.config.publish = 18080;
+    before.config.domains = vec!["old.example.test".into()];
+    let stamp = before.config_version();
+    assert_eq!(before.exposed()["config_version"], stamp);
+    let mut live = before.clone();
+    live.config.domains.clear();
+    live.config.publish = 0;
+    assert_ne!(stamp, live.config_version());
+    assert_eq!(before.runtime.release, live.runtime.release);
+    node.db.save("instance:api:prod", &live).await?;
+    std::fs::create_dir_all(crate::runtime::control_dir(root, &live))?;
+    crate::runtime::save(root, &live)?;
+    let mut draft = json!({"edit":true,"merge_env":true,"config":before.config});
+    draft["config"]["env"] = json!({"VARIABLE":"changed"});
+    for op in ["preview", "deploy"] {
+        let error = node.project_call(op, draft.clone()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Настройки инстанса изменились"),
+            "{error}"
+        );
+    }
+    draft["expected_config"] = json!(stamp);
+    for op in ["preview", "deploy"] {
+        let error = node.project_call(op, draft.clone()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Настройки инстанса изменились"),
+            "{error}"
+        );
+    }
+    let stale = crate::runtime::deploy(
+        root,
+        before.config.clone(),
+        None,
+        None,
+        None,
+        crate::runtime::Launch {
+            automatic_from: None,
+            guard_launch: false,
+            reviewed_builds: None,
+            expected_config: Some(&stamp),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(stale.to_string().contains("Настройки инстанса изменились"));
+    assert!(
+        crate::runtime::bind_addresses(
+            root,
+            "api:prod",
+            &stamp,
+            before.config.domains.clone(),
+            18080,
+            false,
+            false
+        )
+        .await
+        .is_err()
+    );
+    let latest = crate::runtime::active(root, "api:prod")?;
+    assert_eq!(latest.fingerprint()?, live.fingerprint()?);
+    let mut partial: Config = serde_json::from_value(
+        json!({"project":"api","instance":"prod","method":"docker","source":"app:1"}),
+    )?;
+    before.edit_publication(&mut partial, &json!({"config":{"env":{"NEW":"value"}}}))?;
+    assert_eq!(partial.publication(), before.config.publication());
+    let mut explicit = live.config.clone();
+    before.edit_publication(
+        &mut explicit,
+        &json!({"expected_config":stamp,"config":{"domains":[],"publish":0}}),
+    )?;
+    assert!(explicit.domains.is_empty() && explicit.publish == 0);
     Ok(())
 }

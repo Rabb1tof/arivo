@@ -93,7 +93,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "lifecycle" => {
             required.extend(["id", "action"]);
-            fields["action"] = json!({"enum":["start","stop","restart","rollback"]});
+            fields["action"] = json!({"enum":["start","stop","restart","rollback","reconcile"]});
         }
         "service-control" => {
             required.extend(["id", "action"]);
@@ -228,6 +228,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("git_access", "string", false),
         ],
         "deploy" | "preview" => &[
+            ("expected_config", "string", false),
             ("delivery", "string", false),
             ("external_https", "boolean", false),
             ("merge_env", "boolean", false),
@@ -235,6 +236,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("keep_compose", "boolean", false),
         ],
         "bind-domains" => &[
+            ("expected_config", "string", false),
             ("domains", "strings", false),
             ("previous_domains", "strings", false),
             ("publish", "integer", false),
@@ -429,11 +431,14 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "backup-create" => &[
             ("id", "string", true),
             ("release", "string", true),
+            ("destination", "string", true),
+            ("running", "boolean", true),
             ("confirm", "boolean", true),
         ],
         "backup-verify" => &[
             ("id", "string", true),
             ("snapshot", "string", true),
+            ("destination", "string", false),
             ("confirm", "boolean", true),
             ("keep", "boolean", false),
         ],
@@ -786,7 +791,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["plan"] = json!({"type":"string","description":"Действующий план из personal-preview для сохранения, из personal-template для удаления."});
             fields["confirm"] = json!({"const":true});
         }
+        "bind-domains" => {
+            fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Текущая config_version инстанса из projects. Повторно получите настройки при конфликте."});
+        }
         "deploy" | "preview" => {
+            fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"При edit передавайте исходную config_version из projects. Изменение адресов требует свежей версии."});
             fields["delivery"] = json!({"enum":["polling","worker","webhook"],"description":"Для профиля из detect. Опрос и фоновый обработчик работают без публикации, а для вебхука нужны домен и порт."});
             fields["external_https"] = json!({"type":"boolean","description":"Подтверждён собственный HTTPS-прокси для вебхука."});
         }
@@ -869,6 +878,13 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["offset"] = json!({"type":"integer","minimum":0,"description":"Ответ содержит items, offset, total и next_offset. Последняя страница возвращает null в next_offset."});
             fields["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
         }
+        "backup-create" | "backup-verify" => {
+            fields["destination"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Текущая версия настроек из backup-status.destination. Изменение требует новой проверки."});
+            if op.name == "backup-create" {
+                fields["running"] = json!({"type":"boolean","description":"Точное значение projects.runtime.running. true подтверждает временную остановку записи, false требует уже остановленный инстанс."});
+                fields["release"] = json!({"type":"string","description":"Текущий projects.runtime.release выбранного инстанса."});
+            }
+        }
         "backup-save" => {
             fields["settings"] = json!({"type":"object","required":["kind","namespace","keep","password"],
                 "properties":{"kind":{"enum":["local","s3","sftp"]},"namespace":{"type":"string","maxLength":40},"keep":{"type":"integer","minimum":1,"maximum":90},
@@ -920,6 +936,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 "id":{"type":"string","description":"Идентификатор существующего задания. Для создания пропустите."},
                 "revision":{"type":"integer","minimum":0,"description":"При редактировании обязательна текущая версия из jobs. Для старого задания 0. Паузу меняет только job-pause."},
                 "window_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"Допустимое опоздание начала резервного копирования относительно слота. По умолчанию пять минут."},
+                "backup":{"type":"object","description":"Обязательно для action=backup. При сохранении сверяются release, running и destination. Для каждого запуска берётся свежий релиз, назначение и разрешение на простой сохраняются.","required":["release","running","destination"],"additionalProperties":false,
+                    "properties":{"release":{"type":"string"},"running":{"type":"boolean"},"destination":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
                 "action":{"enum":["updates","inventory","catalog","disks","cleanup","summary","backup"]},"instance":{"type":"string"},
                 "verify":{"type":"boolean"},"targets":{"type":"array","items":{"type":"string"}},"zone":{"type":"string"},"cron":{"type":"string"},"title":{"type":"string"}}});
         }

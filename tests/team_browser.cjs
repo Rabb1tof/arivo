@@ -121,6 +121,13 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await by('dialog')
       .getByText(/запись в Linux останутся/)
       .waitFor();
+    await by('dialog [data-team-impact]')
+      .filter({ hasText: 'SSH-ключи продолжат действовать' })
+      .waitFor();
+    assert.match(
+      await by('dialog [data-team-impact]').innerText(),
+      /Серверы → Доступ SSH → Выданные ключи/,
+    );
     await fit();
     await act('confirm');
     await by('#delegation').waitFor();

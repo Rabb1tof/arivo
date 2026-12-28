@@ -99,9 +99,27 @@ module.exports = async function automationRegression(browser) {
       });
     });
     let jobReads = 0;
+    const approval = { release: 'a'.repeat(32), destination: 'd'.repeat(64), running: true };
+    await reply('nodes/local/backup-status', () => ({
+      installed: true,
+      data_verification: true,
+      destination: approval.destination,
+      settings: { location: '/fixture/night' },
+    }));
+    await reply('nodes/local/projects', () => [
+      {
+        id: 'site:prod',
+        method: 'compose',
+        runtime: {
+          running: approval.running,
+          release: approval.release,
+        },
+      },
+    ]);
     const job = {
       id: 'job',
       action: 'backup',
+      backup: { ...approval },
       title: 'Nightly',
       targets: ['local'],
       zone: 'UTC',
@@ -208,10 +226,26 @@ module.exports = async function automationRegression(browser) {
     assert.deepEqual(api.commands('panel/job-run'), []);
     await card.click();
     assert(await act('job-run').isEnabled());
+    await act('job-run').click();
+    await act('confirm').waitFor();
+    assert.match(await by('dialog').innerText(), /Hub.*site:prod/);
+    assert.match(await by('dialog').innerText(), /7 мин с момента подтверждения/);
+    assert.match(await by('dialog').innerText(), /приложение будет недоступно/);
+    assert.deepEqual(api.commands('panel/job-run'), []);
+    await close();
+    await card.click();
     await act('job-edit').click();
+    await field('window_minutes').waitFor();
     await mobile();
     assert.equal(await field('window_minutes').inputValue(), '7');
     await field('title').fill('Edited');
+    approval.running = false;
+    await by('dialog [type=submit]').click();
+    await by('dialog [data-backup-terms]')
+      .getByText(/только для остановленного/)
+      .waitFor();
+    assert.equal(writes.length, 0);
+    assert.equal(await field('title').inputValue(), 'Edited');
     job.revision++;
     job.paused = true;
     await by('dialog [type=submit]').click();
@@ -221,6 +255,16 @@ module.exports = async function automationRegression(browser) {
     assert(!Object.hasOwn(writes[0], 'paused'));
     assert.equal(writes[0].title, 'Edited');
     assert.equal(writes[0].window_minutes, 7);
+    assert.deepEqual(writes[0].backup, approval);
+    await close();
+    delete job.backup;
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await card.filter({ hasText: 'Нужна сверка' }).click();
+    assert(await act('job-run').isDisabled());
+    assert(await act('job-pause').isDisabled());
+    await by('dialog')
+      .getByText(/В старом расписании/)
+      .waitFor();
     await close();
     console.log('ok  jobs refresh after a modal closes and old drafts never send pause state');
 
@@ -244,6 +288,8 @@ module.exports = async function automationRegression(browser) {
     await nav('nodes');
     await by('[data-action=revoke][data-id=edge]').click();
     await by('dialog').filter({ hasText: 'Watch Edge' }).waitFor();
+    assert.match(await by('dialog').innerText(), /Внешние проверки/);
+    assert.match(await by('dialog').innerText(), /выданные ключи SSH/);
     await act('confirm').click();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     await by('[data-action=revoke][data-id=edge]').waitFor({ state: 'detached' });

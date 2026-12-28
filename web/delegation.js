@@ -1,4 +1,12 @@
-import { clientButton, showClientSecret, expireApproval } from './client-access.js';
+import {
+  clientButton,
+  showClientSecret,
+  expireApproval,
+  watchClientIssue,
+} from './client-access.js';
+import { instanceState } from './instance-state.js';
+import { shortReference as abbreviate, reference } from './components.js';
+import { profileButton } from './ssh-identity.js';
 import { logView } from './logs.js';
 import { reviewDependencyBranch } from './dependency-branch.js';
 import { detailChart, draw } from './charts.js';
@@ -53,12 +61,16 @@ export const roleLabel = () =>
 export function teamEntry() {
   if (!state.accessVersion || isRestricted()) return '';
   return card(
-    'Пользователи и роли',
-    html`<p class="soft">
-        Назначайте права в Arivo лично или через группы. Пользователи Linux находятся в карточке
-        сервера.
-      </p>
-      ${button('members', 'Управлять пользователями', { symbol: 'security' })}`,
+    'Команда Arivo',
+    html`<div class="col">
+      <small
+        >Приглашайте участников и назначайте доступ к панели лично или через группы. Системные
+        пользователи Linux и SSH находятся в разделе «Серверы».</small
+      >
+      <div class="actions">
+        ${button('members', 'Пользователи и группы Arivo', { symbol: 'people' })}${!state.member ? button('manage-api', 'Ключи API и MCP', { symbol: 'lock' }) : ''}
+      </div>
+    </div>`,
   );
 }
 
@@ -121,7 +133,7 @@ async function directory(type) {
       </article>`,
   );
   dialog(
-    api ? 'API и MCP' : 'Пользователи и роли',
+    api ? 'API и MCP' : 'Пользователи и группы Arivo',
     html`<div id="delegation" class="col">
       ${
         api
@@ -668,6 +680,7 @@ export function memberSettings() {
             ['Роль', roleLabel()],
           ])}
           ${isRestricted() ? effective({ ...state.access, groups: (state.access.groups || []).map((g) => g.id) }, state.access.groups || [], true) : ''}
+          ${profileButton()}
           ${form(
             'change-member-password',
             html` ${field('password', 'Текущий пароль', '', { type: 'password', required: true, autocomplete: 'current-password' })}
@@ -763,7 +776,8 @@ export async function memberPage(signal) {
       ${can('backup-status') ? button('go', 'Резервные копии', { id: 'backups', symbol: 'disk' }) : ''}
       ${state.serverTools && allowed('panel.infrastructure') ? button('go', 'Карта', { id: 'infrastructure' }) : ''}
       ${workflowAreas().length ? button('go', 'Автоматизация', { id: 'workflows', symbol: 'list' }) : ''}
-      ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', 'Пользователи и SSH', { id: node }) : state.serverTools && allowed('node.linux-accounts', '', true) ? button('linux-open', 'Пользователи и группы Linux') : ''}
+      ${state.serverTools && whole && allowed('node.linux-accounts', '', true) ? button('linux-open', 'Пользователи и группы Linux', { id: node, symbol: 'users' }) : ''}
+      ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', 'Доступ SSH', { id: node, symbol: 'terminal' }) : ''}
       ${
         apps.length
           ? apps.map((row) =>
@@ -771,18 +785,31 @@ export async function memberPage(signal) {
                 row.id,
                 html`<div class="col">
                   ${facts([
-                    ['Состояние', row.runtime.running ? 'Запущен' : 'Остановлен'],
-                    ['Версия', row.version || '—'],
+                    [
+                      'Состояние',
+                      {
+                        running: 'Запущен',
+                        stopped: 'Остановлен',
+                        unknown: 'Нет данных',
+                        recovery: 'Нужна сверка состояния',
+                      }[instanceState(row)],
+                    ],
+                    ['Версия', reference(row.version) || '—'],
                   ])}
                   <div class="actions">
                     ${clientButton(row)}
                     ${row.runtime.targets.length && can('history', row.id) ? button('member-metrics', 'Метрики', { id: row.id }) : ''}
                     ${row.runtime.targets.length && can('service-log-export', row.id) ? button('member-logs', 'Логи', { id: row.id }) : ''}
                     ${
-                      can('lifecycle', row.id)
-                        ? html` ${button('member-lifecycle', row.runtime.running ? 'Перезапустить' : 'Запустить', { id: row.id + '|' + (row.runtime.running ? 'restart' : 'start') })}
-                          ${row.runtime.running ? button('member-lifecycle', 'Остановить', { id: row.id + '|stop' }) : ''}`
-                        : ''
+                      ['unknown', 'recovery'].includes(instanceState(row))
+                        ? html`<small
+                              >Обновите данные или попросите владельца проверить состояние
+                              инстанса.</small
+                            >${button('retry', 'Проверить состояние', { symbol: 'rotate' })}`
+                        : can('lifecycle', row.id)
+                          ? html` ${button('member-lifecycle', instanceState(row) === 'running' ? 'Перезапустить' : 'Запустить', { id: row.id + '|' + (instanceState(row) === 'running' ? 'restart' : 'start') })}
+                            ${instanceState(row) === 'running' ? button('member-lifecycle', 'Остановить', { id: row.id + '|stop' }) : ''}`
+                          : ''
                     }
                   </div>
                 </div>`,
@@ -940,9 +967,14 @@ const category = {
   schedule: 'Задание',
   alert: 'Оповещение',
 };
-const abbreviate = (value) =>
-  String(value || '').replace(/\b([0-9a-f]{12})[0-9a-f]{28,52}\b/gi, '$1…');
 function destination(row) {
+  if (
+    row.destination === 'ssh-users' &&
+    !isRestricted() &&
+    row.node &&
+    state.nodes.some((n) => n.id === row.node)
+  )
+    return ['ssh-users', '', 'К доступу SSH'];
   if (row.kind !== 'update' || isRestricted()) return null;
   if (row.destination === 'security' || row.title.startsWith('Проверено записей поддержки'))
     return ['updates', 'security', 'К проверке'];
@@ -957,7 +989,11 @@ function notice(row) {
   const [main, ...lines] = row.title.split('\n').filter(Boolean);
   const titleText = abbreviate(main),
     detail = lines.slice(0, 2).map(abbreviate);
-  const long = titleText !== main || lines.length > 2 || lines.some((l) => abbreviate(l) !== l);
+  const long =
+    titleText !== main ||
+    lines.length > 2 ||
+    lines.some((l) => abbreviate(l) !== l) ||
+    (!!row.resource && abbreviate(row.resource) !== row.resource);
   const action = destination(row);
   const server = row.node && state.nodes.find((n) => n.id === row.node);
   const label = row.can_decide
@@ -983,12 +1019,14 @@ function notice(row) {
       <b class="break">${titleText}</b>
       ${detail.map((line) => html`<span class="notice-line break">${line}</span>`)}
       ${meta ? html`<small class="break">${meta}</small>` : ''}
-      ${row.resource ? html`<code class="break">${row.resource}</code>` : ''}
+      ${row.resource ? html`<code class="break">${abbreviate(row.resource)}</code>` : ''}
       ${
         long
           ? html`<details>
               <summary>Подробности</summary>
-              <div class="notice-full break">${row.title}</div>
+              <div class="notice-full break">
+                ${row.title}${row.resource ? html`<br /><code>${row.resource}</code>` : ''}
+              </div>
             </details>`
           : ''
       }
@@ -1009,10 +1047,30 @@ async function inbox(filter = 'all', change = {}) {
   clearTimeout(timer);
   const previous = $('#notice-list');
   const scroll = activeInboxFilter === filter && previous ? previous.scrollTop : 0;
-  const r = await panel('inbox', change);
-  if (seq !== generation || !signedIn()) return;
+  if (!previous)
+    dialog('Уведомления', html`<div id="inbox"><p role="status">Загружаем уведомления…</p></div>`);
+  const marker = $('#inbox');
+  const alive = () => seq === generation && signedIn() && marker.isConnected && $('#modal').open;
+  let r;
+  try {
+    marker.setAttribute('aria-busy', 'true');
+    r = await panel('inbox', change);
+  } catch (e) {
+    if (alive()) {
+      if (previous) throw e;
+      paint(
+        marker,
+        html`<p role="alert">${e.message}</p>
+          ${button('inbox', 'Повторить', { id: filter })}`,
+      );
+    }
+    return;
+  } finally {
+    marker.removeAttribute('aria-busy');
+    if (seq === generation && signedIn()) timer = setTimeout(refreshBell, 60000);
+  }
+  if (!alive()) return;
   remember(r);
-  timer = setTimeout(refreshBell, 60000);
   lastInbox = r;
   activeInboxFilter = filter;
   const list = r.items.filter(
@@ -1032,11 +1090,12 @@ async function inbox(filter = 'all', change = {}) {
               html`<button
                 class="btn ${filter === key ? 'primary' : ''}"
                 type="button"
+                aria-label="${label}"
                 aria-pressed="${String(filter === key)}"
                 data-action="inbox"
                 data-id="${key}"
               >
-                ${label}
+                ${key === 'pending' ? html`<span class="notice-label-wide">${label}</span><span class="notice-label-small">Решения · ${r.decisions}</span>` : label}
               </button>`,
           )}
         </div>
@@ -1048,12 +1107,14 @@ async function inbox(filter = 'all', change = {}) {
     </div>`,
   );
   const d = $('#modal');
-  const anchor = $('#head .notice-bell')?.getBoundingClientRect();
+  const anchor = [...document.querySelectorAll('#head .notice-bell')]
+    .find((el) => el.getClientRects().length)
+    ?.getBoundingClientRect();
   const right =
     anchor && anchor.width ? Math.max(14, Math.min(innerWidth - anchor.right, innerWidth / 5)) : 20;
   d.style.setProperty('--notice-right', right + 'px');
   $('#notice-list').scrollTop = scroll;
-  if (previous) $('[data-action=inbox][aria-pressed=true]')?.focus({ preventScroll: true });
+  $('#inbox [data-action=inbox][aria-pressed=true]')?.focus({ preventScroll: true });
 }
 on('inbox', (filter) => inbox(filter || 'all'));
 on('read-all', (filter) => inbox(filter, { action: 'read-all' }));
@@ -1144,19 +1205,25 @@ async function decide(id, approve) {
   if (client && approve && Date.now() >= plan.expires * 1000)
     throw Error('План истёк. Обновите список.');
   const buttons = $('#modal').querySelectorAll('[data-action^=decide-]');
+  const track =
+    approve && plan?.operation === 'node.client-issue'
+      ? watchClientIssue(plan.node, plan.resource, buttons[0])
+      : null;
   buttons.forEach((b) => (b.disabled = true));
   try {
     const result = await panel('decision', { id, approve });
+    const reveal = track?.(result?.node === plan?.node ? result.one_time : null);
     if (result?.one_time) {
-      if (buttons[0]?.isConnected && $('#modal').open)
-        showClientSecret(result.one_time, result.node);
+      if (reveal) showClientSecret(result.one_time, result.node);
       refreshBell();
       return;
     }
+    if (!buttons[0]?.isConnected || !$('#modal').open) return;
     await inbox('pending');
   } catch (error) {
+    track?.(null);
     if (!client || !approve) throw error;
-    if (!buttons[0]?.isConnected) return;
+    if (!buttons[0]?.isConnected || !$('#modal').open) return;
     dialog(
       'Проверьте результат',
       html`<div class="col">

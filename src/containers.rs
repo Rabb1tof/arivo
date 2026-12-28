@@ -12,6 +12,9 @@ use std::fs;
 use std::path::Path;
 use tokio::process::Command;
 
+#[path = "containers_recovery.rs"]
+pub(crate) mod recovery;
+
 fn docker() -> Command {
     #[cfg(test)]
     if let Ok(cmd) = crate::runtime::lifecycle_tests::SANDBOX.try_with(|dir| {
@@ -210,6 +213,7 @@ pub async fn prepare(
     item: &mut Deployment,
     preview: Option<&str>,
     reviewed: Option<&crate::versions::Reviewed>,
+    previous: Option<&Deployment>,
 ) -> Result<()> {
     let cfg = &item.config;
     let dir = control_dir(root, item);
@@ -275,6 +279,19 @@ pub async fn prepare(
                 "Файл Compose изменился. Откройте предпросмотр заново"
             );
             let mut plan = crate::compose::plan(&source, cfg, tag)?;
+            let retained = if let Some(old) = previous.filter(|_| reviewed.is_none()) {
+                let pins = crate::versions::retained_compose(root, old, item, &source, &plan)?;
+                item.runtime.registry_manifests = old
+                    .runtime
+                    .registry_manifests
+                    .iter()
+                    .filter(|(service, _)| pins.contains_key(*service))
+                    .map(|(name, manifest)| (name.clone(), manifest.clone()))
+                    .collect();
+                pins
+            } else {
+                BTreeMap::new()
+            };
             if auth.enabled() {
                 for (service, entry) in plan.model["services"]
                     .as_object()
@@ -337,6 +354,8 @@ pub async fn prepare(
                             .context("Проверьте образы заново")?
                             .clone()
                     }
+                } else if let Some(id) = retained.get(service) {
+                    id.clone()
                 } else {
                     pinned(
                         v["image"].as_str().context("Нет образа")?,
@@ -454,6 +473,8 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
                 "--label",
             ])
             .arg(format!("io.arivo.instance={name}"))
+            .arg("--label")
+            .arg(format!("io.arivo.release={}", item.runtime.release))
             .args([
                 "--security-opt",
                 "no-new-privileges",
@@ -690,6 +711,9 @@ async fn container_id(name: &str) -> Result<Option<String>> {
 }
 
 pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
+    if item.runtime.recovery == "start" {
+        return recovery::stop(root, item).await;
+    }
     let name = item.config.runtime();
     if item.config.method == Method::Docker {
         if let Some(id) = container_id(&name).await? {

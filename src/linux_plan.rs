@@ -285,6 +285,7 @@ impl Live {
                 let u = self.user(reg, name)?;
                 number = u.uid;
                 desired.users.remove(name);
+                desired.password_set.remove(name);
                 let mut count = 0;
                 for g in desired.groups.values_mut() {
                     if g.members.remove(name) {

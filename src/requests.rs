@@ -419,7 +419,7 @@ impl Journal {
                     && broker.enabled()
                     && tick % 15 == 1
                     && let Ok(access) = broker.run(Task::Permissions).await
-                    && access["schema"] == 1
+                    && matches!(access["schema"].as_u64(), Some(1 | 2))
                     && (access["review"] == false || access["previous"].is_string())
                     && !crate::local_policy::allowed(
                         &access,
@@ -531,7 +531,7 @@ impl Journal {
         let prev = self.active.read().unwrap().clone();
         match action {
             "access-log-settings" => Ok(
-                json!({"settings":prev,"missing":self.missing.load(Ordering::Relaxed),"warning":self.warning.lock().unwrap().clone()}),
+                json!({"settings":prev,"revision":crate::util::digest(serde_json::to_vec(&prev)?),"missing":self.missing.load(Ordering::Relaxed),"warning":self.warning.lock().unwrap().clone()}),
             ),
             "access-log-save" => {
                 let next: Settings = serde_json::from_value(data["settings"].clone())
@@ -546,6 +546,23 @@ impl Journal {
                     *self.active.read().unwrap() == prev,
                     "Настройки уже изменились. Откройте их заново"
                 );
+                let reset = (prev.full_ip && !next.full_ip)
+                    || (prev.identify && !next.identify)
+                    || (prev.network && !next.network)
+                    || (prev.user_agent && !next.user_agent);
+                // Old clients used a single explicit confirm for the whole
+                // operation. A reviewed form must bind the decision to what
+                // it displayed, including which switches trigger a purge.
+                if let Some(revision) = data.get("revision") {
+                    ensure!(
+                        revision == &crate::util::digest(serde_json::to_vec(&prev)?),
+                        "Настройки сбора изменились. Обновите журнал и проверьте параметры заново"
+                    );
+                    ensure!(
+                        !reset || data["clear_history"] == true,
+                        "Подтвердите удаление всей истории обращений на выбранном сервере"
+                    );
+                }
                 if (prev.enabled && prev.proxy) != (next.enabled && next.proxy)
                     || (next.enabled && next.proxy && prev.user_agent != next.user_agent)
                 {
@@ -571,10 +588,6 @@ impl Journal {
                     }
                     return Err(e);
                 }
-                let reset = (prev.full_ip && !next.full_ip)
-                    || (prev.identify && !next.identify)
-                    || (prev.network && !next.network)
-                    || (prev.user_agent && !next.user_agent);
                 *self.active.write().unwrap() = next.clone();
                 self.warning.lock().unwrap().clear();
                 if reset {

@@ -1783,7 +1783,7 @@ impl Policy {
             "lifecycle" => ensure!(
                 matches!(
                     field(data, "action"),
-                    "start" | "stop" | "restart" | "rollback"
+                    "start" | "stop" | "restart" | "rollback" | "reconcile"
                 ),
                 "Удаление доступно отдельной операцией"
             ),

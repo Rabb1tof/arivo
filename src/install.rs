@@ -228,6 +228,7 @@ pub async fn install(opts: Options) -> Result<()> {
     let mode = install_mode(requested, agent)?;
     let executor = Path::new(crate::gateway::ROOT);
     crate::netchange::guard(executor)?;
+    crate::ssh_config::guard(executor)?;
     let retained = crate::uninstall::retained_lock()?;
     let existing = Path::new("/etc/arivo/role").exists() || retained.is_some();
     let engine = select_engine(

@@ -190,8 +190,9 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  width: min(46rem, 94vw);
-  max-height: min(80dvh, 52rem);
+  width: min(33rem, 94vw);
+  max-height: min(80dvh, 48rem);
+  padding: 18px;
 }
 #modal:has(#inbox)::backdrop {
   background: color-mix(in srgb, var(--bg) 26%, transparent);
@@ -205,8 +206,26 @@
   gap: 12px;
 }
 #inbox .notice-controls {
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
+}
+#inbox .notice-controls .btn {
+  font-size: 0.84rem;
+  padding: 7px 10px;
+  min-height: 36px;
+}
+#inbox .notice-controls .actions {
+  gap: 4px;
+}
+#inbox .notice-controls [data-action='read-all'] {
+  margin-left: auto;
+  color: var(--identity);
+}
+#inbox[aria-busy='true'] {
+  cursor: progress;
+}
+#inbox[aria-busy='true'] #notice-list {
+  opacity: 0.72;
 }
 #notice-list {
   min-height: 0;
@@ -220,9 +239,9 @@
 #inbox .notice-item {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 10px;
   min-width: 0;
-  padding: 13px 3px;
+  padding: 11px 2px;
 }
 #inbox .notice-item + .notice-item {
   border-top: 1px solid var(--rule);
@@ -286,24 +305,38 @@
 }
 @media (min-width: 880px) {
   #modal[open]:has(#inbox) {
-    inset: 72px var(--notice-right, 24px) auto auto;
-    max-height: min(calc(100dvh - 100px), 52rem);
+    position: fixed;
+    inset: 68px var(--notice-right, 24px) auto auto;
+    max-height: min(calc(100dvh - 92px), 48rem);
     margin: 0;
   }
+}
+#inbox .notice-label-small {
+  display: none;
 }
 @media (max-width: 670px) {
   #modal[open]:has(#inbox) {
     width: calc(100vw - 20px);
     max-height: 92dvh;
   }
+  #inbox .notice-label-wide {
+    display: none;
+  }
+  #inbox .notice-label-small {
+    display: inline;
+  }
   #inbox .notice-controls .actions {
-    gap: 5px;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+    gap: 4px;
+    width: 100%;
   }
   #inbox .notice-controls .btn {
-    font-size: 0.84rem;
-    padding: 8px 10px;
+    font-size: 0.82rem;
+    padding: 8px 5px;
     min-height: 40px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   #inbox .notice-item {
     align-items: stretch;

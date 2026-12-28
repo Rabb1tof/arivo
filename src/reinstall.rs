@@ -87,6 +87,27 @@ async fn run(command: &mut Command, ready: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+// A reinstall changes the immediate predecessor, but has no proof that the
+// previous program supports binary-only rollback. Retire the older proof
+// before starting the new service. Put it back only with the original state.
+fn retire_proof(root: &Path, before: &Path) -> Result<()> {
+    let file = root.join("previous/compatibility.json");
+    if file.try_exists()? {
+        ensure!(fs::symlink_metadata(&file)?.is_file(), INCOMPATIBLE);
+        fs::rename(file, before.join("former-compatibility.json"))?;
+    }
+    Ok(())
+}
+fn restore_proof(root: &Path, before: &Path) -> Result<()> {
+    let from = before.join("former-compatibility.json");
+    if from.try_exists()? {
+        let file = root.join("previous/compatibility.json");
+        ensure!(!file.try_exists()?, INCOMPATIBLE);
+        fs::rename(from, file)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn execute(
     command: &mut Command,
     mode: &str,
@@ -133,7 +154,10 @@ pub(crate) async fn execute(
     let (binary, home) = (Path::new(BIN), Path::new(HOME));
     prepare_switch(
         stop(svc, docker),
-        || capture(&before, files, binary, home),
+        || {
+            capture(&before, files, binary, home)?;
+            retire_proof(root, &before)
+        },
         resume,
     )
     .await
@@ -146,7 +170,8 @@ pub(crate) async fn execute(
     }
     let failure = result.unwrap_err();
     recover(root, tmp, stop(svc, docker), |dir| {
-        put_back(dir, files, binary, home)
+        put_back(dir, files, binary, home)?;
+        restore_proof(root, dir)
     })
     .await
     .context("Автоматический возврат не завершён. Проверьте аварийную копию панели")?;
@@ -205,6 +230,30 @@ mod tests {
         assert_eq!(fs::metadata(&file)?.mode() & 0o777, 0o600);
         Ok(())
     }
+    #[test]
+    fn installation_cannot_jump_over_a_release_or_lose_the_old_history_on_failure() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path();
+        let prior = root.join("previous");
+        let before = root.join("before");
+        fs::create_dir(&prior)?;
+        fs::create_dir(&before)?;
+        fs::write(prior.join("arivo"), b"version A")?;
+        fs::write(prior.join("arivo.sqlite"), b"db A")?;
+        mark_compatible(&prior)?;
+        assert_eq!(status(root)?["rollback_version"], VERSION);
+        assert!(check_target(&prior, Some("0.0.0")).is_err());
+        retire_proof(root, &before)?;
+        assert_eq!(status(root)?["rollback"], false);
+        assert!(check_target(&prior, None).is_err());
+        assert_eq!(fs::read(prior.join("arivo.sqlite"))?, b"db A");
+        restore_proof(root, &before)?;
+        assert_eq!(check_target(&prior, Some(VERSION))?, VERSION);
+        fs::write(prior.join("arivo.sqlite"), b"db B")?;
+        assert!(check_target(&prior, None).is_err());
+        Ok(())
+    }
+
     #[test]
     fn change_mode_and_binary_in_independent_steps_only() -> Result<()> {
         for (old, new) in [("native", "docker"), ("docker", "native")] {

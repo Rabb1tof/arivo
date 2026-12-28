@@ -105,12 +105,33 @@ function sourceKey(f) {
     ...['repo', 'branch', 'directory'].map((k) => f.elements[k].value.trim()),
   ]);
 }
+function editRevision(project) {
+  // A pre-0.18 agent lacks the executor-side token. Recheck all displayed
+  // bindings before submission without sending unsupported fields to it.
+  return (
+    project.config_version ||
+    JSON.stringify([
+      project.runtime?.release,
+      project.domains,
+      project.redirect_aliases,
+      project.port,
+      project.bind,
+      project.publish,
+      project.direct_public,
+      project.paths,
+      project.ports,
+      project.dns,
+    ])
+  );
+}
+
 function payloadFor(f, config) {
   const remove = removedKeys(f);
   // Older agents reject unknown fields on preview and deployment.
   const { redirect_aliases, ...base } = config;
   return {
     config: redirect_aliases ? config : base,
+    ...(f.editVersion ? { expected_config: f.editVersion } : {}),
     ...profileRequest(f),
     ...(keepYaml(f) ? { keep_compose: true } : {}),
     edit: f.existing,
@@ -148,7 +169,9 @@ function model(f) {
     env: recipe ? templateEnv(f, env) : method === 'compose' ? composeEnv(f, env) : env,
     ...(!f.direct && method === 'compose' && data.paths.trim()
       ? { paths: readPaths(data.paths) }
-      : {}),
+      : f.editVersion && f.hadPaths
+        ? { paths: [] }
+        : {}),
     port: background(f) ? 0 : Number(data.port),
     publish: data.expose ? Number(data.publish) : 0,
     ...(f.direct && data.expose ? { direct_public: true } : {}),
@@ -754,6 +777,9 @@ export async function editor(signal) {
       if (mine) setupPersonal(f, mine);
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
+      f.editVersion = edit ? p.config_version : '';
+      f.openedRevision = edit ? editRevision(p) : '';
+      f.hadPaths = edit && !!p.paths?.length;
       f.hadPorts = edit && !!p.ports?.length;
       syncDestinations(f);
       f.projectId = edit ? p.id : '';
@@ -1013,13 +1039,28 @@ onForm('deploy', async (data, f) => {
       JSON.stringify(targets) === JSON.stringify(selected(f));
     await validatePort(f);
     if (!current()) return;
+    if (f.existing) {
+      const latest = (await call('projects', {}, undefined, node)).find(
+        (p) => p.id === f.projectId,
+      );
+      if (!current()) return;
+      if (!latest || editRevision(latest) !== f.openedRevision) {
+        invalidatePreview(f);
+        throw Error(
+          'Настройки инстанса изменились. Черновик остался на этой странице. Сверьте домены и порты в актуальных настройках перед повторным запуском.',
+        );
+      }
+    }
     if (JSON.stringify(draft) !== JSON.stringify(model(f)))
       throw Error('Настройки изменились. Проверьте запуск заново.');
     if (addressesOnly(f, draft)) {
       checkDomains(f.initial, draft.domains);
       note.textContent = 'Сохраняем адреса без пересборки приложения…';
       submit.textContent = 'Сохраняем…';
-      const changes = { id: f.projectId };
+      const changes = {
+        id: f.projectId,
+        ...(f.editVersion ? { expected_config: f.editVersion } : {}),
+      };
       if (draft.redirect_aliases !== f.initial.redirect_aliases)
         changes.redirect_aliases = draft.redirect_aliases;
       if (draft.publish !== f.initial.publish) {

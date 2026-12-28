@@ -23,11 +23,84 @@ fn compose(dir: &Path, key: &str) -> Command {
     ]);
     cmd
 }
+struct Database<'a> {
+    engine: &'a str,
+    volumes: &'a Path,
+    service: &'a Value,
+}
+
+impl Database<'_> {
+    fn directory(&self, path: &str) -> Result<PathBuf> {
+        let path = Path::new(path);
+        ensure!(
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|p| matches!(p, std::path::Component::ParentDir)),
+            "Неизвестный каталог базы"
+        );
+        let (volume, _, relative) = self.service["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let (name, spec) = m.as_str()?.split_once(':')?;
+                let mount = Path::new(spec.split(':').next()?);
+                Some((name, mount, path.strip_prefix(mount).ok()?))
+            })
+            .max_by_key(|(_, mount, _)| mount.components().count())
+            .context("Каталог работающей базы отсутствует в именованных томах")?;
+        let dir = self.volumes.join(ident(volume)?).join(relative);
+        ensure!(
+            dir.canonicalize()? == dir && fs::symlink_metadata(&dir)?.is_dir(),
+            "Каталог базы не найден среди файлов снимка"
+        );
+        Ok(dir)
+    }
+
+    fn verify(&self, answer: &str) -> Result<()> {
+        if self.engine == "postgres" {
+            let (path, id) = answer
+                .split_once('|')
+                .context("PostgreSQL не подтвердил каталог и номер кластера")?;
+            let dir = self.directory(path)?;
+            let info = regular(&dir, "global/pg_control", 1024 * 1024)?;
+            // The first field of PostgreSQL ControlFileData is the native
+            // 64-bit system identifier, preserved across recovery.
+            let expected = u64::from_ne_bytes(
+                info.get(..8)
+                    .context("Нет номера кластера PostgreSQL")?
+                    .try_into()?,
+            );
+            let actual = id
+                .parse::<i64>()
+                .context("Не удалось получить номер кластера PostgreSQL")?
+                as u64;
+            ensure!(
+                actual != 0 && actual == expected && !regular(&dir, "PG_VERSION", 128)?.is_empty(),
+                "Запущенный кластер PostgreSQL не совпал с данными снимка"
+            );
+        } else {
+            ensure!(self.engine == "mariadb", "Неизвестный тип базы");
+            let system = self.directory(answer)?.join("mysql");
+            ensure!(
+                system.canonicalize()? == system
+                    && fs::read_dir(&system)?
+                        .flatten()
+                        .any(|entry| entry.file_type().is_ok_and(|t| t.is_file())
+                            && entry.metadata().is_ok_and(|m| m.len() > 0)),
+                "В снимке нет системной базы MariaDB из каталога работающего сервера"
+            );
+        }
+        Ok(())
+    }
+}
+
 async fn probe(
     dir: &Path,
     key: &str,
     service: &str,
-    db: Option<&str>,
+    db: Option<Database<'_>>,
     port: u16,
     health: &str,
     private: Option<(&network::Check, &str)>,
@@ -35,16 +108,16 @@ async fn probe(
     let result = output(compose(dir, key).args(["ps", "--quiet", service]), 20, 2048).await?;
     let id = std::str::from_utf8(&result)?.trim();
     ensure!(valid_hash(id), "Восстановленная служба не запустилась");
-    if let Some(engine) = db {
-        let script = if engine == "postgres" {
-            r#"export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -w -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" -Atc 'SELECT 1'"#
+    if let Some(db) = db {
+        let script = if db.engine == "postgres" {
+            r#"unset PGHOST PGHOSTADDR PGSERVICE PGSERVICEFILE; export PGPASSWORD="$POSTGRES_PASSWORD"; exec psql -X -w -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" -Atc "SELECT current_setting('data_directory'),system_identifier FROM pg_control_system()""#
         } else {
-            r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; exec mariadb -uroot -Nse 'SELECT 1'"#
+            r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; exec mariadb --protocol=socket -uroot -Nse 'SELECT @@datadir'"#
         };
-        ensure!(
-            docker(&["exec", id, "sh", "-ec", script]).await?.trim() == "1",
-            "Нет ответа на контрольный запрос к базе"
-        );
+        let observed = docker(&["exec", id, "sh", "-ec", script])
+            .await
+            .context("Нет ответа на контрольный запрос к базе")?;
+        db.verify(observed.trim())?;
     }
     if port > 0 {
         let addr = docker(&[
@@ -64,11 +137,9 @@ async fn probe(
             );
             return check.probe(addr, port).await;
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        if !health.is_empty() {
+            return runtime::application_http(&format!("{addr}:{port}"), health).await;
+        }
         let limit = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             if let Ok(Ok(_)) = tokio::time::timeout(
@@ -76,12 +147,6 @@ async fn probe(
                 tokio::net::TcpStream::connect((addr, port)),
             )
             .await
-                && (health.is_empty()
-                    || client
-                        .get(format!("http://{addr}:{port}{health}"))
-                        .send()
-                        .await
-                        .is_ok_and(|r| r.status().is_success() || r.status().is_redirection()))
             {
                 break;
             }
@@ -231,7 +296,7 @@ async fn load_volume(dir: &Path, trial: &mut Trial, work: &Path, name: &str) -> 
     );
     crate::uninstall::check_tree(&target)?;
     data::assert_stopped(&volume).await?;
-    trial.stamps.insert(volume, stamp);
+    trial.stamps.insert(volume.clone(), stamp.clone());
     trial.save(work)?;
     output(
         program("/usr/bin/cp")
@@ -243,11 +308,27 @@ async fn load_volume(dir: &Path, trial: &mut Trial, work: &Path, name: &str) -> 
     )
     .await
     .context("Не удалось восстановить временный том")?;
-    Ok(())
+    let equal = tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>(migration::tree(&path)? == migration::tree(&target)?)
+    })
+    .await??;
+    ensure!(
+        equal && crate::uninstall::volume_stamp(key, &volume).await?.0 == stamp,
+        "Файлы тестового тома не совпали с архивом"
+    );
+    data::assert_stopped(&volume).await
 }
 
 pub(super) async fn verify(dir: &Path, row: &Snapshot, keep: bool) -> Result<Value> {
-    launch(dir, row, keep, model(dir, row)?, None).await
+    launch(
+        dir,
+        row,
+        keep,
+        model(dir, row)?,
+        None,
+        &mut Verification::default(),
+    )
+    .await
 }
 
 pub(super) async fn verify_saved(
@@ -255,6 +336,7 @@ pub(super) async fn verify_saved(
     dir: &Path,
     row: &Snapshot,
     keep: bool,
+    proof: &mut Verification,
 ) -> Result<Value> {
     let (item, mut model, mut images) = payload(dir, row)?;
     let special = network::Check::for_template(&item.config.template)?;
@@ -267,7 +349,7 @@ pub(super) async fn verify_saved(
             .await?;
     }
     quarantine(&mut model, &row.volumes.iter().cloned().collect(), &images)?;
-    launch(dir, row, keep, (item, model, images), special).await
+    launch(dir, row, keep, (item, model, images), special, proof).await
 }
 
 async fn launch(
@@ -276,6 +358,7 @@ async fn launch(
     keep: bool,
     (item, mut model, images): Restored,
     special: Option<network::Check>,
+    verified: &mut Verification,
 ) -> Result<Value> {
     let base = dir.parent().context("Нет временной папки")?;
     ensure!(
@@ -284,6 +367,16 @@ async fn launch(
     );
     let mut trial = Trial::new(row, &images);
     let key = trial.key.clone();
+    // Legacy archives may have omitted anonymous storage. Validate image
+    // declarations even when the original instance no longer exists.
+    data::check_storage(
+        &key,
+        &model,
+        &images,
+        &BTreeMap::new(),
+        &item.config.template,
+    )
+    .await?;
     cleanup::ensure_empty(&key, docker).await?;
     let temp = tempfile::Builder::new()
         .prefix("rehearsal-")
@@ -323,12 +416,15 @@ async fn launch(
         let env=if special.is_some(){String::new()}else{item.config.env_text()};
         write_atomic(&work.join("env"),env,0o600)?;
         output(compose(work,&key).args(["up","--detach","--no-build","--pull","never","--wait","--wait-timeout","120"]),165,256*1024).await.context("Временная копия не прошла проверку запуска Compose")?;
+        verified.services=now();
         for (service,db) in &engines{
             let port=if *service==item.config.service{main_port}else{0};
             let private=special.as_ref().map(|kind|(kind,images[service].as_str()));
-            probe(work,&key,service,*db,port,&item.config.health,private).await?;
+            let volumes=dir.join("volumes");
+            let db=db.map(|engine|Database{engine,volumes:&volumes,service:&model["services"][service]});
+            probe(work,&key,service,db,port,&item.config.health,private).await?;
         }
-        Ok(json!({"isolated":true,"services":images.len(),"databases":engines.values().flatten().count(),
+        Ok(json!({"isolated":true,"data_verified":true,"services":images.len(),"databases":engines.values().flatten().count(),
             "volumes":row.volumes.len(),"port":main_port,"exports":row.exports.len()}))
     }.await;
     if result.is_ok() && keep {
@@ -447,4 +543,101 @@ pub(super) async fn discard(base: &Path, id: &str, key: &str) -> Result<Value> {
     let work = base.join(key);
     cleanup::cleanup(&work, &mut trial, docker).await?;
     Ok(json!({"discarded":true}))
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, response::Redirect, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn postgres_probe_must_match_the_recovered_cluster_and_named_volume() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("pg/17/main");
+        fs::create_dir_all(dir.join("global"))?;
+        fs::write(dir.join("PG_VERSION"), b"17\n")?;
+        fs::write(dir.join("global/pg_control"), 17345u64.to_ne_bytes())?;
+        let service = json!({"volumes":["pg:/var/lib/postgresql:rw","upload:/srv"]});
+        let postgres = Database {
+            engine: "postgres",
+            volumes: tmp.path(),
+            service: &service,
+        };
+        postgres.verify("/var/lib/postgresql/17/main|17345")?;
+        for reply in [
+            "1",
+            "/var/lib/postgresql/17/main|54321",
+            "/elsewhere|17345",
+            "/var/lib/postgresql/../pg/17/main|17345",
+            "/srv|17345",
+        ] {
+            assert!(postgres.verify(reply).is_err());
+        }
+        let service = json!({"volumes":["db:/var/lib/mysql"]});
+        let maria = Database {
+            engine: "mariadb",
+            volumes: tmp.path(),
+            service: &service,
+        };
+        fs::create_dir_all(tmp.path().join("db/mysql"))?;
+        assert!(maria.verify("/var/lib/mysql/").is_err());
+        fs::write(tmp.path().join("db/mysql/global_priv.MAD"), b"test")?;
+        maria.verify("/var/lib/mysql/")?;
+        assert!(maria.verify("/var/lib/another").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_and_trial_checks_require_the_same_successful_http_response() -> Result<()> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let routes = Router::new()
+            .route(
+                "/ok",
+                get(move || {
+                    let hits = counted.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route("/signin", get(|| async { Redirect::temporary("/ok") }))
+            .route(
+                "/302",
+                get(|| async { (StatusCode::FOUND, [("location", "/ok")]) }),
+            )
+            .route("/down", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route(
+                "/cold",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    StatusCode::OK
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = listener.local_addr()?.to_string();
+        let app = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let (ok, moved, temporary, down, cold) = tokio::join!(
+            runtime::application_http(&endpoint, "/ok"),
+            runtime::application_http(&endpoint, "/302"),
+            runtime::application_http(&endpoint, "/signin"),
+            runtime::application_http(&endpoint, "/down"),
+            runtime::application_http(&endpoint, "/cold")
+        );
+        app.abort();
+        ok?;
+        cold?;
+        assert!(moved.is_err() && temporary.is_err() && down.is_err());
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "redirects must not hit the target path"
+        );
+        Ok(())
+    }
 }

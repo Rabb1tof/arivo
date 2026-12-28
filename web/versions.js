@@ -27,9 +27,19 @@ const stateLabel = (row) =>
       }[row.source] || 'Нет данных';
 const revision = (current, latest) =>
   html`<div class="version-pair">
-    <span>Установлено <code>${short(current)}</code></span>
-    <span>Доступно <code>${short(latest)}</code></span>
-  </div>`;
+      <span>Установлено <code>${short(current)}</code></span>
+      <span>Доступно <code>${short(latest)}</code></span>
+    </div>
+    ${
+      [current, latest].some((id) => id?.length > 12)
+        ? html`<details class="revision-detail">
+            <summary>Полные идентификаторы</summary>
+            <code class="break">${current || '—'}</code><br /><code class="break"
+              >${latest || '—'}</code
+            >
+          </details>`
+        : ''
+    }`;
 function versionDetails(result) {
   if (result.kind === 'git')
     return html`<b>Ветка ${result.branch}</b>
@@ -183,8 +193,16 @@ on('apply-version', async (_, b) => {
   }
 });
 
+export const unknownService = (s) =>
+  !s || typeof s.running !== 'boolean' || ['unknown', 'not-loaded'].includes(s.state);
 export function controlButtons(s) {
-  if (!s.manage || s.managed_by) return '';
+  if (s.managed_by) return '';
+  if ((s.manage || s.restart) && unknownService(s))
+    return html`<small
+        >Состояние службы неизвестно. Проверьте его перед запуском или перезапуском.</small
+      >
+      ${button('recheck-service', 'Обновить состояние', { id: s.id, symbol: 'rotate' })}`;
+  if (!s.manage) return '';
   return html`${button('service-power', s.running ? 'Остановить' : 'Запустить', { id: s.id, kind: s.running ? 'danger' : '', symbol: s.running ? 'pause' : 'play' })}
   ${s.running ? button('restart-service', 'Перезапустить', { id: s.id, symbol: 'rotate' }) : ''}
   ${s.kind === 'docker' ? button('check-container', 'Проверить обновления', { id: s.id, symbol: 'cloud' }) : ''}

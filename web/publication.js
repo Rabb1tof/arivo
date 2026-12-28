@@ -1,3 +1,4 @@
+import { instanceState } from './instance-state.js';
 import { privateDns, headscale } from './network-templates.js';
 import { fixedPrimary } from './domain-policy.js';
 import {
@@ -138,7 +139,7 @@ export function addresses(p, host = location.hostname, here = state.node === 'lo
 }
 
 export function serviceLink(p, compact = false) {
-  const url = p.runtime.running && addresses(p)[0];
+  const url = instanceState(p) === 'running' && addresses(p)[0];
   if (!url) return '';
   return html`<a
     class="${compact ? 'icon' : 'btn'} service-link"
@@ -248,6 +249,16 @@ function addressRow(p, url, canEdit) {
 }
 
 export function publication(p, direct = false, canEdit = true) {
+  const current = instanceState(p);
+  if (current === 'recovery' || current === 'unknown') {
+    const saved = addresses(p);
+    return html`<div class="col" data-instance-domains="${p.domains.join(' ')}">
+      <small
+        >${current === 'recovery' ? 'Доступ не подтверждён. Сначала сверьте инстанс.' : 'Сервер пока не подтвердил доступность приложения.'}</small
+      >
+      ${saved.map((url) => html`<code class="break">${url}</code>`)}
+    </div>`;
+  }
   if (p.template === 'adguard-home') return privateDns(p, canEdit);
   if (p.template === 'headscale') return headscale(p, canEdit);
   if (!p.port && p.template && p.ports?.length) return templateAccess(p, canEdit);

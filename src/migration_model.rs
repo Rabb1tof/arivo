@@ -367,7 +367,7 @@ fn platform(v: &Value, id: &str) -> Result<()> {
 
 // An image VOLUME is mounted by Docker even if Compose does not list it.
 // A different parent mount is insufficient: a nested anonymous volume wins.
-fn uncovered(
+pub(in crate::backups) fn uncovered(
     key: &str,
     service: &Value,
     image: &Value,

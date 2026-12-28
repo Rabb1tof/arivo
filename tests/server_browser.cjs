@@ -218,7 +218,6 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('map-destination').click();
     await act('stop', app.id).waitFor();
     await nav('overview');
-    await by('.server-manage summary').click();
     await act('ssh-open').click();
     await by('[name=ssh-filter]').fill('develop');
     await act('ssh-user', 'develop').click();

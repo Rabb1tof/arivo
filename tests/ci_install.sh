@@ -69,6 +69,9 @@ printf '%s\n' '[Service]' 'Environment=ARIVO_PROXY_HTTP_PORT=19080 ARIVO_PROXY_H
   sudo tee /run/systemd/system/arivo-broker@.service.d/listeners.conf >/dev/null
 sudo systemctl daemon-reload
 python3 -u tests/lab_services.py
+if [[ "${ARIVO_LAB_VM:-}" == yes && "$(hostname)" == arivo-lab-* ]]; then
+    python3 -u tests/lab_ssh_config.py
+fi
 python3 -u tests/lab_ports.py
 python3 -u tests/lab_monitoring.py
 python3 -u tests/lab_stream.py
@@ -79,6 +82,8 @@ if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     python3 -u tests/lab_maintenance.py
     python3 -u tests/lab_systemd.py
     python3 -u tests/lab_os_access.py
+    python3 -u tests/lab_ssh_keys.py
+    python3 -u tests/lab_ssh_terminal.py
     python3 -u tests/lab_linux_accounts.py
     python3 -u tests/lab_migration.py
 fi

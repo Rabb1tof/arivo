@@ -25,7 +25,11 @@ const HOME: &str = "/var/lib/arivo";
 const SYSTEM: &str = "/etc/systemd/system";
 const BINARY: &str = "/usr/local/bin/arivo";
 const RETAINED: &str = "/var/lib/arivo-executor/kept-apps";
-const UNITS: [(&str, &str); 7] = [
+const UNITS: [(&str, &str); 8] = [
+    (
+        "arivo-ssh-config-recover.service",
+        "Description=Arivo SSH configuration rollback on startup",
+    ),
     (
         "arivo-network-recover.service",
         "Description=Arivo network rollback on startup",
@@ -1773,6 +1777,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     }
     root_directory(root)?;
     crate::netchange::guard(root)?;
+    crate::ssh_config::guard(root)?;
     check_tree(root)?;
     check_gateway()?;
     if installed {
@@ -1817,6 +1822,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         None
     };
     crate::netchange::guard(root)?;
+    crate::ssh_config::guard(root)?;
     if unresolved_data(root, dry_run)? {
         return Ok(());
     }
