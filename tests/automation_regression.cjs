@@ -272,7 +272,28 @@ module.exports = async function automationRegression(browser) {
     await by('dialog')
       .getByText(/В старом расписании/)
       .waitFor();
+    assert.match(await by('dialog').innerText(), /После сохранения нажмите «Продолжить»/);
+    await act('job-edit').click();
+    await by('dialog')
+      .getByText(/Задание останется на паузе/)
+      .waitFor();
     await close();
+    job.paused = false;
+    job.revision++;
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await card.filter({ hasText: 'После сверки' }).click();
+    assert(await act('job-run').isDisabled());
+    assert(await act('job-pause').isEnabled());
+    assert.match(await by('dialog').innerText(), /После сохранения расписание начнёт действовать/);
+    assert.doesNotMatch(await by('dialog').innerText(), /Продолжить/);
+    await act('job-edit').click();
+    await by('dialog')
+      .getByText(/После сохранения расписание начнёт действовать/)
+      .waitFor();
+    await mobile();
+    await close();
+    assert.equal(writes.length, 1);
+    assert.deepEqual(api.commands('panel/job-pause'), []);
     console.log('ok  jobs refresh after a modal closes and old drafts never send pause state');
 
     await act('trigger-new').click();

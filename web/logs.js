@@ -4,14 +4,11 @@ import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
 
 export function logStorage(sources, node = state.node) {
-  if (
-    node !== state.node ||
-    (state.member && state.access?.role !== 'owner') ||
-    state.nodes.find((n) => n.id === node)?.control === false
-  )
-    return '';
-  if (sources.some((id) => id.startsWith('systemd:')))
+  if (node !== state.node || (state.member && state.access?.role !== 'owner')) return '';
+  if (sources.some((id) => id.startsWith('systemd:'))) {
+    if (state.nodes.find((n) => n.id === node)?.control === false) return '';
     return button('system-log-storage', 'Хранение логов', { symbol: 'disk' });
+  }
   return dockerStorage(sources);
 }
 

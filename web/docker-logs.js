@@ -54,7 +54,7 @@ function panel(data, node) {
           ? html`<p>
                 Логи попадают в системный журнал. Его очистка затрагивает все службы сервера.
               </p>
-              <div>${button('go', 'Диски и очистка', { id: 'cleanup', symbol: 'disk' })}</div>`
+              ${here?.control === false ? '' : html`<div>${button('go', 'Диски и очистка', { id: 'cleanup', symbol: 'disk' })}</div>`}`
           : !rotating
             ? html`<p>
                 Хранением управляет драйвер или внешний сборщик. Срок и размер проверьте у
@@ -93,7 +93,7 @@ function panel(data, node) {
       >Вручную очищать файлы Docker небезопасно. Перед пересозданием скачайте нужные логи и
       убедитесь, что данные приложения хранятся в томах.</small
     >
-    ${controlled && here?.control !== false ? html`<div>${button('edit-log-rotation', source === 'compose' ? 'К настройкам запуска' : 'Настроить ротацию', { id: instance, symbol: 'settings' })}</div>` : ''}
+    ${here?.control === false ? html`<small>Только наблюдение. Изменять настройки на этом сервере нельзя.</small>` : controlled ? html`<div>${button('edit-log-rotation', source === 'compose' ? 'К настройкам запуска' : 'Настроить ротацию', { id: instance, symbol: 'settings' })}</div>` : ''}
   `;
 }
 

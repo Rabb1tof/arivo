@@ -820,6 +820,58 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(launches[0].reviewed_revision, undefined);
       console.log('ok  a new Git deployment shows and sends only the latest reviewed SHA');
     }
+    {
+      // The owner can inspect Docker retention on an observation-only
+      // connection. Do not offer redeployment or server-wide cleanup.
+      await page.route(origin + '/api/v1/panel/nodes', (r) =>
+        r.fulfill({
+          json: [
+            { id: 'local', name: 'Local', local: true, control: true, online: true },
+            {
+              id: 'watch',
+              name: 'Read only',
+              control: false,
+              online: true,
+              version: '0.18.0-rc.2',
+            },
+          ],
+        }),
+      );
+      await page.goto(origin + '/#services/docker');
+      await by('#view:not([aria-busy]) #service-query').waitFor();
+      await page.evaluate(() => window.dispatchEvent(new Event('signed-in')));
+      await by('.nodeSelect option[value=watch]')
+        .filter({ hasText: 'Read only' })
+        .waitFor({ state: 'attached' });
+      await by('.nodeSelect').selectOption('watch', { force: true });
+      const prefix = origin + '/api/v1/nodes/watch/';
+      for (const driver of ['json-file', 'journald']) {
+        await page.route(
+          prefix + 'docker-logs',
+          (r) =>
+            r.fulfill({
+              json: {
+                id: 'docker:weather',
+                driver,
+                source: 'arivo',
+                instance: 'weather:prod',
+                size_bytes: 7 * 1024 ** 2,
+                files: 4,
+              },
+            }),
+          { times: 1 },
+        );
+        await page.goto(origin + '/#workload/docker%3Aweather');
+        await by('#view:not([aria-busy]) [data-action=docker-storage]').click();
+        await by('dialog [data-log-limits]').filter({ hasText: driver }).waitFor();
+        assert.equal(
+          await by('dialog [data-action=edit-log-rotation],dialog [data-id=cleanup]').count(),
+          0,
+        );
+        await page.keyboard.press('Escape');
+      }
+      console.log('ok  observer-mode owner reads container limits without being offered changes');
+    }
     api.check();
     await hits();
   } finally {

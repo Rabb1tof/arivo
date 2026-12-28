@@ -60,12 +60,21 @@ function dates(items, zone) {
   return items.map((ts) => formatter.format(new Date(ts * 1000)));
 }
 const describe = (j) => (j.builtin === 'updates' ? 'Раз в сутки' : j.cron + ' · ' + j.zone);
-const following = (j) => (j.paused ? 'На паузе' : j.next?.length ? dates(j.next, j.zone)[0] : '—');
+const needsReview = (job) => job?.action === 'backup' && !job.backup?.lineage;
+const resumeNotice =
+  'После сохранения расписание начнёт действовать. Если хотите отложить запуск, сначала поставьте задание на паузу.';
+const following = (j) =>
+  j.paused
+    ? 'На паузе'
+    : needsReview(j)
+      ? 'После сверки'
+      : j.next?.length
+        ? dates(j.next, j.zone)[0]
+        : '—';
 const targetsLabel = (j) =>
   j.builtin === 'availability'
     ? [j.former_observer || name(j.targets[1]), j.former_target || name(j.targets[0])].join(' → ')
     : j.targets.map(name).join(', ');
-const needsReview = (job) => job.action === 'backup' && !job.backup?.lineage;
 const jobState = (j) =>
   needsReview(j)
     ? 'Нужна сверка'
@@ -241,7 +250,7 @@ on('job-detail', (id, b) => {
       ])}
       ${j.last?.targets?.map((r) => html`<div class="grant-row"><b>${name(r.node)}</b><small class="${r.success ? '' : 'warn'}">${r.message}</small></div>`)}
       ${j.last?.message ? html`<small>${j.last.message}</small>` : ''}
-      ${needsReview(j) ? html`<p class="gold">В старом расписании нет подтверждения для этой установки приложения. Если инстанс создан заново, проверьте его имя, хранилище и допустимый простой через «Изменить». Сохраните задание и снимите его с паузы. Если копии больше не нужны, удалите задание.</p>` : ''}
+      ${needsReview(j) ? html`<p class="gold">В старом расписании нет подтверждения для этой установки приложения. До сверки копии по нему не создаются. Нажмите «Изменить», проверьте инстанс, хранилище и допустимый простой. ${j.paused ? 'После сохранения нажмите «Продолжить», когда будете готовы.' : resumeNotice}</p>` : ''}
       <div class="actions">
         ${
           j.builtin
@@ -413,7 +422,7 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
     form(
       'scheduled-job',
       html`
-        ${job?.paused ? html`<small class="warn">Задание останется на паузе. Чтобы запустить его по расписанию, отдельно нажмите «Продолжить» в карточке.</small>` : ''}
+        ${job?.paused ? html`<small class="warn">Задание останется на паузе. Чтобы запустить его по расписанию, отдельно нажмите «Продолжить» в карточке.</small>` : needsReview(job) ? html`<p class="gold">${resumeNotice}</p>` : ''}
         ${hasWorkflows() && !job && !backup ? html`<div class="spread wrap"><b>Запуск по расписанию</b>${button('trigger-new', 'По событию')}</div>` : ''}
         ${select(
           'job_action',
