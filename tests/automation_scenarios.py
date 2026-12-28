@@ -418,6 +418,57 @@ class Controlled(PanelCase):
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
 
+    def test_backup_create_asks_owner_and_rechecks_the_exact_destination(self):
+        access = policy(zones=["applications", "backups"], rights=["read", "change"], mode="ask")
+        token = self.panel("api-keys", action="create", name="approve-backup", policy=access)["token"]
+        path = "control/nodes/local/backup-create"
+        project = self.owner.node("projects")[0]
+        self.assertEqual(project["publish"], 0)
+        self.assertTrue(project["runtime"]["running"])
+        body = dict(id=project["id"], release=project["runtime"]["release"],
+                    destination=self.engine.destination, running=True, confirm=True)
+        for override in ({"release": "9"*32}, {"destination": "f"*64}, {"running": False}):
+            machine(self.owner, token, path, operation(**(body | override)), 400)
+        pending = machine(self.owner, token, path, operation(**body), 202)
+        self.assertEqual(pending["state"], "pending")
+        self.assertIn(body["destination"][:12], pending["summary"].values())
+        self.assertTrue(any("Остановка" in str(v) for v in pending["summary"].values()))
+        self.assertEqual(self.engine.actions, [])
+        self.engine.destination = "e"*64
+        self.panel("decision", 400, id=pending["operation_id"], approve=True)
+        self.assertEqual(self.engine.actions, [])
+        query = operation(**(body | dict(destination=self.engine.destination)))
+        fresh = machine(self.owner, token, path, query, 202)
+        self.assertEqual(fresh["state"], "pending")
+        self.assertEqual(self.engine.actions, [])
+        self.panel("decision", id=fresh["operation_id"], approve=True)
+        self.assertEqual(self.engine.actions, ["backup-create"])
+        self.assertEqual(machine(self.owner, token, path, query)["state"], "done")
+        self.assertEqual(self.engine.actions, ["backup-create"])
+
+    def test_backup_create_cannot_be_reviewed_when_runtime_is_unknown(self):
+        access = policy(zones=["applications", "backups"], rights=["read", "change"], mode="ask")
+        token = self.panel("api-keys", action="create", name="unknown-backup", policy=access)["token"]
+        respond = self.engine.response
+
+        def missing_shop(msg):
+            result = respond(msg)
+            if msg["op"] == "inventory":
+                return dict(partial=True, items=[item for item in result if item["name"] != "shop"])
+            return result
+
+        self.engine.response = missing_shop
+        self.owner.node("services", {"refresh": True})
+        project = self.owner.node("projects")[0]
+        self.assertTrue(project["runtime"]["unknown"])
+        self.assertFalse(project["runtime"]["running"])
+        args = operation(id=project["id"], release=project["runtime"]["release"],
+                         destination=self.engine.destination, running=False, confirm=True)
+        reply = machine(self.owner, token, "control/nodes/local/backup-create", args, 400)
+        self.assertIn("не подтверждено", reply["error"])
+        self.assertEqual(self.panel("inbox")["decisions"], 0)
+        self.assertEqual(self.engine.actions, [])
+
     def test_workflow_options_and_nested_actions_exclude_explicitly_hidden_instances(self):
         zones=["profiles","maintenance","servers","applications","backups","automation","app-updates"]
         _,token=self.issue(zones,["read","change","install"],rules=[

@@ -177,24 +177,20 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == resource))
         {
-            state["current"] = json!([
-                old["runtime"]["release"],
-                old["runtime"]["changed"],
-                old["config_version"],
-                old["domains"],
-                old["publish"],
-                old["runtime"]["running"]
-            ]);
+            state["current"] = json!({
+                "release":old["runtime"]["release"],
+                "changed":old["runtime"]["changed"],
+                "config_version":old["config_version"],
+                "domains":old["domains"],
+                "publish":old["publish"],
+                "running":old["runtime"]["running"],
+                "unknown":old["runtime"]["unknown"]
+            });
         }
     }
     if op.name == "backup-create" {
         let status = node_call(s, node, "backup-status", json!({"id":resource,"limit":1})).await?;
-        let target = crate::backups::Approval::from_status(
-            &status,
-            &json!({
-                "release":state["current"][0],"running":state["current"][4]
-            }),
-        )?;
+        let target = crate::backups::Approval::from_status(&status, &state["current"])?;
         ensure!(
             data["release"] == target.release
                 && data["destination"] == target.destination
