@@ -49,6 +49,37 @@ module.exports = async function sessionControls(browser) {
           document.querySelector('.nodeSelect')?.value === 'edge' &&
           !!document.querySelector('#view:not([aria-busy]) .hero'),
       );
+      if (!expired) {
+        const list = origin + '/api/v1/panel/nodes';
+        const agent = origin + '/api/v1/nodes/edge/**';
+        await page.route(list, (route) =>
+          route.fulfill({
+            json: [
+              { id: 'local', local: true, online: true, control: true },
+              {
+                id: 'edge',
+                name: 'Edge',
+                control: true,
+                online: false,
+                version: null,
+                snapshot: null,
+              },
+            ],
+          }),
+        );
+        await page.route(agent, (route) =>
+          route.fulfill({ status: 400, json: { error: 'Агент не в сети' } }),
+        );
+        await page.reload();
+        await by('#view .page-error [data-action=retry]').waitFor();
+        await by('.server-switch[data-online=false]').waitFor();
+        await page.unroute(list);
+        await page.unroute(agent);
+        await by('#view .page-error [data-action=retry]').click();
+        await by('#view:not([aria-busy]) .hero').waitFor();
+        await by('.server-switch[data-online=true]').waitFor();
+        assert.equal(await by('.nodeSelect').inputValue(), 'edge');
+      }
       await go(project);
       await action('update-git').waitFor();
       await page.reload();

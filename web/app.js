@@ -378,7 +378,7 @@ function reset() {
   hideTip();
   document.body.classList.remove('open');
 }
-async function render() {
+async function render({ nodesChecked = false } = {}) {
   // A tab can become visible before startup reads finish. Let start() render
   // the latest hash once, without invalidating the in-flight node request.
   if (!signedIn() || !bootstrapped) return;
@@ -431,6 +431,10 @@ async function render() {
   // Keep the old page visible, but never let it accept another decision.
   // paint() replaces these children on both success and failure.
   for (const section of target.children) section.inert = true;
+  // A retry or navigation after an outage needs fresh membership and grants.
+  // Refresh only an explicitly offline selection, never on a late metric.
+  if (!nodesChecked && state.nodes.some((n) => n.id === state.node && n.online === false))
+    return start();
   try {
     const result = await (
       isRestricted() &&
@@ -561,7 +565,7 @@ async function start() {
     if (here !== generation || !signedIn()) return;
     bootstrapped = true;
     refreshBell();
-    await render();
+    await render({ nodesChecked: true });
   } catch (e) {
     if (here !== generation || !signedIn()) return;
     $('#view').removeAttribute('aria-busy');
