@@ -31,16 +31,59 @@ struct Receipt {
     resolved_by: Option<String>,
     result: Option<Value>,
 }
-fn effective_state(state: &str, current: bool, expires: i64, at: i64) -> &str {
-    match state {
-        "pending" if expires <= at || !current => "expired",
-        "running" if !current => "unknown",
-        _ => state,
+// A boot id alone cannot distinguish a long-running operation from one whose
+// result could not be saved in this process. Track only live operation ids.
+#[derive(Clone, Default)]
+pub(super) struct Active(std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>);
+struct Execution(Active, String);
+
+impl Active {
+    fn claim(&self, id: Uuid) -> Result<Execution> {
+        let key = id.to_string();
+        ensure!(
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone()),
+            "Операция уже выполняется"
+        );
+        Ok(Execution(self.clone(), key))
+    }
+
+    fn state<'a>(&self, id: &str, state: &'a str, current: bool, expires: i64, at: i64) -> &'a str {
+        match state {
+            "pending" if expires <= at || !current => "expired",
+            "running"
+                if !current
+                    || !self
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(id) =>
+            {
+                "unknown"
+            }
+            _ => state,
+        }
     }
 }
+
+impl Drop for Execution {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
+const VERIFY_RESULT: &str = "Проверьте фактический результат операции. Панель не смогла подтвердить итог. Не отправляйте команду повторно.";
+
 impl Receipt {
     fn effective(&self, s: &Web) -> &str {
-        effective_state(
+        s.control.active.state(
+            &self.id.to_string(),
             &self.state,
             self.boot == s.control.boot.0,
             self.expires,
@@ -48,12 +91,97 @@ impl Receipt {
         )
     }
     fn public(&self, s: &Web) -> Value {
-        json!({"operation_id":self.id,"actor":self.actor,"kind":self.kind,"operation":self.op,
+        let state = self.effective(s);
+        let mut view = json!({"operation_id":self.id,"actor":self.actor,"kind":self.kind,"operation":self.op,
             "title":self.title,"node":self.node,"resource":self.resource,"created":self.created,"expires":self.expires,
-            "state":self.effective(s),"summary":self.summary,"resolved_by":self.resolved_by,"result":self.result})
+            "state":state,"summary":self.summary,"resolved_by":self.resolved_by,"result":self.result});
+        if state == "unknown" {
+            view["result"] = json!({"error":VERIFY_RESULT});
+        }
+        view
     }
     async fn save(&self, s: &Web) -> Result<()> {
         s.node.db.save(&format!("receipt:{}", self.id), self).await
+    }
+
+    async fn audited(
+        &self,
+        s: &Web,
+        expected: Option<&'static str>,
+        message: String,
+    ) -> Result<()> {
+        let key = self.id.to_string();
+        let actor = match self.kind.as_str() {
+            "key" => "api",
+            "trigger" => "scheduler",
+            _ => "member",
+        };
+        let outcome = match self.state.as_str() {
+            "unknown" => Some((key.as_str(), actor, "unknown")),
+            "failed" => Some((key.as_str(), actor, "failed")),
+            _ => None,
+        };
+        let append = crate::store::Store::event_writer("operation", outcome, message, Value::Null);
+        let next = self.clone();
+        let key = format!("receipt:{}", self.id);
+        s.node
+            .db
+            .finish_write(move |db| {
+                let tx = db.transaction()?;
+                let current = crate::store::get::<Receipt>(&tx, &key)?;
+                match (current, expected) {
+                    (Some(row), Some(before)) => ensure!(
+                        row.fingerprint == next.fingerprint
+                            && row.boot == next.boot
+                            && row.state == before,
+                        "Состояние запроса изменилось"
+                    ),
+                    (None, None) => {}
+                    _ => bail!("Запрос уже рассмотрен или недоступен"),
+                }
+                crate::store::put(&tx, &key, &next)?;
+                append(&tx)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn finish(&mut self, s: &Web) {
+        // Only retry the local write. The target action can already have
+        // succeeded, including one-time credentials that are never persisted.
+        let message = format!(
+            "{} · {} · {} · {}",
+            self.actor,
+            self.node,
+            self.title,
+            match self.state.as_str() {
+                "done" => "выполнено",
+                "unknown" => "не получено подтверждение, нужна сверка результата",
+                _ => "ошибка",
+            }
+        );
+        for delay in [0, 100, 250, 600] {
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            match self.audited(s, Some("running"), message.clone()).await {
+                Ok(()) => return,
+                Err(e) if e.is::<rusqlite::Error>() => {}
+                Err(_) => break,
+            }
+        }
+        self.state = "unknown".into();
+        self.result = Some(json!({"error":VERIFY_RESULT}));
+        // If even this write fails, dropping Execution makes the durable
+        // running claim read as unknown on retries, in the inbox and on restart.
+        let _ = self
+            .audited(
+                s,
+                Some("running"),
+                format!("{} · {} · нужна сверка результата", self.node, self.title),
+            )
+            .await;
     }
 }
 pub(super) struct Pending {
@@ -165,6 +293,8 @@ fn summary(data: &Value) -> Value {
 struct Checked {
     stamp: String,
     revision: String,
+    cleanup_revision: Option<String>,
+    deadline: Option<i64>,
     review: Value,
     builds: Option<String>,
 }
@@ -293,9 +423,17 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 "running":old["runtime"]["running"],
                 "unknown":old["runtime"]["unknown"]
             });
+            if op.name == "backup-create" {
+                state["current"]["lineage"] = old["runtime"]["lineage"].clone();
+            }
         } else if op.name == "bind-domains" {
             bail!("Инстанс не найден. Обновите список проектов");
         }
+    }
+    if op.name == "save-cleanup" {
+        let current = node_call(s, node, "cleanup-policy", json!({})).await?;
+        state["launch"] = crate::cleanup::Policy::review(&current, data)?;
+        state["cleanup_revision"] = current["revision"].clone();
     }
     if op.name == "access-log-save" {
         let status = node_call(s, node, "access-log-settings", json!({})).await?;
@@ -335,6 +473,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         let target = crate::backups::Approval::from_status(&status, &state["current"])?;
         ensure!(
             data["release"] == target.release
+                && data.get("lineage").is_none_or(|v| v == &target.lineage)
                 && data["destination"] == target.destination
                 && data["running"] == target.running
                 && data["confirm"] == true,
@@ -394,6 +533,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         state["launch"] =
             json!({"Обновление":"Только проверенная версия с прежними условиями запуска"});
     }
+    let mut deadline = None;
     if op.scope == "panel" {
         if matches!(op.name, "invite" | "disable-fleet") {
             let current = s.fleet.status().await?;
@@ -442,6 +582,9 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             }
         }
         let nodes = s.fleet.nodes(&s.node).await?;
+        if matches!(op.name, "placement-start" | "placement-stop") {
+            (state["launch"], deadline) = s.placements.approval_summary(&nodes, op.name, data)?;
+        }
         state["servers"] = Value::Array(
             nodes
                 .as_array()
@@ -454,6 +597,8 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
     Ok(Checked {
         stamp: digest(state.to_string()),
         revision: state["review"][1].as_str().unwrap_or_default().into(),
+        cleanup_revision: state["cleanup_revision"].as_str().map(str::to_owned),
+        deadline,
         review: state["launch"].take(),
         builds: state["builds"].as_str().map(str::to_owned),
     })
@@ -462,6 +607,29 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
 async fn load(s: &Web, id: Uuid) -> Result<Option<Receipt>> {
     s.node.db.load(&format!("receipt:{id}")).await
 }
+fn fingerprint(a: &Actor, node: &str, op: &Op, data: &Value) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&(
+        a.id,
+        a.generation,
+        node,
+        op.id(),
+        data,
+    ))?))
+}
+
+pub(super) async fn replay(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Result<bool> {
+    let Some(id) = data["request_id"]
+        .as_str()
+        .and_then(|v| Uuid::parse_str(v).ok())
+    else {
+        return Ok(false);
+    };
+    let hash = fingerprint(a, node, op, data)?;
+    Ok(load(s, id)
+        .await?
+        .is_some_and(|r| r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash))
+}
+
 pub(super) async fn status(s: &Web, a: &Actor, id: Uuid) -> Result<Value> {
     let record = load(s, id)
         .await?
@@ -480,15 +648,15 @@ pub(super) async fn submit(
     match prepare(s, a, op, node, data, mode).await? {
         Prepared::Saved(value) => Ok(value),
         Prepared::Run(work) => {
-            let (receipt, pending) = *work;
-            run(s, receipt, pending, None).await
+            let (receipt, pending, executing) = *work;
+            run(s, receipt, pending, None, executing).await
         }
     }
 }
 
 enum Prepared {
     Saved(Value),
-    Run(Box<(Receipt, Pending)>),
+    Run(Box<(Receipt, Pending, Execution)>),
 }
 
 pub(in crate::api) async fn cancel_trigger(s: &Web, rule: Uuid, id: Uuid) -> Result<bool> {
@@ -557,13 +725,7 @@ async fn prepare(
     }
     let id = Uuid::parse_str(text(&data, "request_id")?)
         .context("Для изменения передайте уникальный UUID в request_id")?;
-    let hash = digest(serde_json::to_vec(&(
-        a.id,
-        a.generation,
-        node,
-        op.id(),
-        &data,
-    ))?);
+    let hash = fingerprint(a, node, op, &data)?;
     let repeat = |r: Receipt| -> Result<Prepared> {
         ensure!(
             r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash,
@@ -597,6 +759,7 @@ async fn prepare(
             "reviewed_revision",
             "reviewed_builds",
             "placement_revision",
+            "manual_create",
             "guard_launch",
             "delegated",
         ] {
@@ -606,6 +769,8 @@ async fn prepare(
     let Checked {
         stamp,
         revision,
+        cleanup_revision,
+        mut deadline,
         review,
         builds,
     } = if mode == Mode::Ask {
@@ -613,12 +778,7 @@ async fn prepare(
     } else {
         Checked::default()
     };
-    let mut client_deadline = None;
-    let mut details = if op.name == "placement-start" {
-        let (fields, deadline) = s.placements.launch_summary(text(&data, "id")?)?;
-        client_deadline = Some(deadline);
-        fields
-    } else if op.name == "migration-start" {
+    let mut details = if op.name == "migration-start" {
         s.placements.migration_summary(&data)?
     } else {
         summary(&data)
@@ -665,7 +825,7 @@ async fn prepare(
             (1..=900).contains(&ttl) && asked + ttl > now(),
             "План истёк. Проверьте действие заново"
         );
-        client_deadline = Some(asked + ttl);
+        deadline = Some(asked + ttl);
         details = json!({"Сервис":checked["provider"],"Инстанс":text(&checked,"id")?,
             "Адрес":text(&checked,"endpoint")?,
             "Подключение":if checked["local"].as_bool().context("Уточните режим публикации")?{"Только на сервере"}else{"Внешний адрес"},
@@ -940,7 +1100,15 @@ async fn prepare(
             details["Каталог"] = state["available"]["label"].clone();
         }
     }
-    if op.name == "access-log-save" {
+    if let Some(revision) = cleanup_revision {
+        // Compare again while committing on the executor. Another tab can
+        // change the policy after the approval snapshot was read.
+        data["expected_revision"] = json!(revision);
+        details = review;
+    } else if matches!(op.name, "placement-start" | "placement-stop") {
+        ensure!(review.is_object(), "Проверьте план размещения заново");
+        details = review;
+    } else if op.name == "access-log-save" {
         // Only the validated, complete policy describes the requested scope.
         // Generic summaries cap arrays at 32 items and call revision a commit.
         ensure!(review.is_object(), "Заново проверьте настройки журнала");
@@ -977,7 +1145,7 @@ async fn prepare(
         title: op.title.into(),
         resource,
         created: now(),
-        expires: client_deadline.unwrap_or_else(|| now() + 900),
+        expires: deadline.unwrap_or_else(|| now() + 900),
         boot: s.control.boot.0,
         fingerprint: hash.clone(),
         summary: details,
@@ -997,7 +1165,7 @@ async fn prepare(
         expires: receipt.expires,
         snapshot: stamp,
     };
-    {
+    let executing = {
         let mut pending = s.control.gate.lock().await;
         pending.retain(|_, r| r.expires > now());
         if let Some(existing) = load(s, id).await? {
@@ -1010,26 +1178,25 @@ async fn prepare(
                 receipt.expires > now(),
                 "План истёк. Проверьте действие заново"
             );
-            ensure!(pending.len() < 64, "Очередь подтверждений заполнена")
-        }
-        receipt.save(s).await?;
-        if mode == Mode::Ask {
-            pending.insert(id, request);
-            drop(pending);
-            s.node
-                .db
-                .audit(
-                    "operation",
+            ensure!(pending.len() < 64, "Очередь подтверждений заполнена");
+            receipt
+                .audited(
+                    s,
+                    None,
                     format!(
                         "Запрошено подтверждение · {} · {} · {node}",
                         a.name, op.title
                     ),
                 )
                 .await?;
+            pending.insert(id, request);
             return Ok(Prepared::Saved(receipt.public(s)));
         }
-    }
-    Ok(Prepared::Run(Box::new((receipt, request))))
+        let executing = s.control.active.claim(id)?;
+        receipt.save(s).await?;
+        executing
+    };
+    Ok(Prepared::Run(Box::new((receipt, request, executing))))
 }
 
 async fn run(
@@ -1037,6 +1204,7 @@ async fn run(
     mut record: Receipt,
     request: Pending,
     human: Option<Grant>,
+    executing: Execution,
 ) -> Result<Value> {
     // Finish and persist even if the caller drops the HTTP connection.
     let web = s.clone();
@@ -1088,7 +1256,12 @@ async fn run(
             Ok::<_, anyhow::Error>(value)
         }
         .await;
-        record.state = if result.is_ok() { "done" } else { "failed" }.into();
+        record.state = match &result {
+            Ok(_) => "done",
+            Err(e) if e.is::<crate::broker::MissingMutationReply>() => "unknown",
+            Err(_) => "failed",
+        }
+        .into();
         if let Ok(value) = &result {
             // The one-time response may include private parameters. Keep only
             // status fields and a reference to the resulting object for retries.
@@ -1119,33 +1292,22 @@ async fn run(
                 out["healthy"] = value["healthy"].clone();
             }
             record.result = Some(out)
+        } else if record.state == "unknown" {
+            record.result = Some(json!({"error":VERIFY_RESULT}));
         } else {
             record.result =
                 Some(json!({"error":"Операция не выполнена. Проверьте права, версию и журнал."}))
         }
-        record.save(&web).await?;
+        record.finish(&web).await;
+        drop(executing);
         if record.kind == "trigger" {
             super::automation::decision_result(&web, record.actor_id, record.id, &record.state)
                 .await?;
         }
-        web.node
-            .db
-            .audit(
-                "operation",
-                format!(
-                    "{} · {} · {} · {}",
-                    record.actor,
-                    record.node,
-                    record.title,
-                    if result.is_ok() {
-                        "выполнено"
-                    } else {
-                        "ошибка"
-                    }
-                ),
-            )
-            .await?;
         let mut view = record.public(&web);
+        if record.state == "unknown" && (!issuing || result.is_err()) {
+            return Ok(view);
+        }
         if issuing {
             // Only the approving human's live session receives the one-time
             // credential. It is not part of the persisted result or status.
@@ -1169,6 +1331,14 @@ async fn run(
 }
 
 pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
+    // Once a decision is committed, closing the tab must not strand it
+    // between removing the pending body and handing it off to the executor.
+    let (web, grant, data) = (s.clone(), g.clone(), data.clone());
+    tokio::spawn(Trace::current().scope(async move { decide_once(&web, &grant, &data).await }))
+        .await?
+}
+
+async fn decide_once(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
     let id = Uuid::parse_str(text(data, "id")?)?;
     let approve = data["approve"]
         .as_bool()
@@ -1195,16 +1365,11 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
     };
     record.resolved_by = Some(g.owner.clone());
     record.state = if approve { "running" } else { "rejected" }.into();
-    record.save(s).await?;
-    let mut request = pending.remove(&id).context("План устарел")?;
-    if let Some(access) = write {
-        request.data["write"] = access;
-    }
-    drop(pending);
-    s.node
-        .db
-        .audit(
-            "operation",
+    let executing = approve.then(|| s.control.active.claim(id)).transpose()?;
+    record
+        .audited(
+            s,
+            Some("pending"),
             format!(
                 "{} · {} · {}",
                 g.owner,
@@ -1216,15 +1381,22 @@ pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
                 record.title
             ),
         )
-        .await?;
-    if !approve {
-        if record.kind == "trigger" {
-            super::automation::decision_result(s, record.actor_id, record.id, &record.state)
-                .await?;
-        }
-        return Ok(record.public(s));
+        .await
+        .context(
+            "Не удалось сохранить решение. Команда не запущена. Проверьте очередь подтверждений",
+        )?;
+    let mut request = pending.remove(&id).context("План устарел")?;
+    if let Some(access) = write {
+        request.data["write"] = access;
     }
-    run(s, record, request, Some(g.clone())).await
+    drop(pending);
+    if let Some(executing) = executing {
+        return run(s, record, request, Some(g.clone()), executing).await;
+    }
+    if record.kind == "trigger" {
+        super::automation::decision_result(s, record.actor_id, record.id, &record.state).await?;
+    }
+    Ok(record.public(s))
 }
 
 /// Keep session, durable receipt and in-memory revocation together even
@@ -1262,6 +1434,7 @@ async fn inbox_receipts(
     ensure!(owner || member.is_some(), Denied);
     let viewer = member.map(|id| id.to_string());
     let boot = s.control.boot.0.to_string();
+    let active = s.control.active.clone();
     let at = now();
     s.node.db.run(move|db|{
         let (index,filter)=if owner {
@@ -1290,7 +1463,7 @@ async fn inbox_receipts(
         })?;
         rows.map(|row|{
             let (key,actor,status,process,expires,body)=row?;
-            let state=effective_state(&status,process==boot,expires,at);
+            let state=active.state(key.trim_start_matches("receipt:"),&status,process==boot,expires,at);
             Ok(Notice {
                 id:format!("{}-{state}",key.trim_start_matches("receipt:")),
                 can_decide:owner && viewer.as_ref()!=Some(&actor) && state=="pending",
@@ -1407,12 +1580,26 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
         _ => bail!("Неизвестное действие с уведомлением"),
     }
     let unread = ids.difference(&seen).count();
+    let mut reply = json!({"unread":unread,"decisions":decisions});
+    // Shorten the visible owner's bell interval only for active SSH events.
+    // No broker or agent calls are made from this path.
+    if owner && s.node.db.run(|db|{
+        Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM kv w
+            WHERE k GLOB 'ssh-watch:*' AND json_extract(v,'$.settings.enabled')=1
+            AND (json_extract(v,'$.settings.root')=1 OR json_extract(v,'$.settings.new_ip')=1
+              OR json_extract(v,'$.settings.failures')=1 OR json_extract(v,'$.settings.all_logins')=1)
+            AND (k='ssh-watch:local' OR EXISTS(SELECT 1 FROM kv d WHERE d.k='device:'||substr(w.k,11))))",[],|row|row.get::<_,bool>(0))?)
+    }).await? {
+        reply["poll_after_seconds"]=json!(5);
+        reply["latest_event"]=json!(ids.iter().filter_map(|s|s.strip_prefix("event-")?.parse::<i64>().ok()).max());
+    }
     if summary {
-        return Ok(json!({"unread":unread,"decisions":decisions}));
+        return Ok(reply);
     }
     messages.sort_by_key(|v| std::cmp::Reverse(v["created"].as_i64().unwrap_or_default()));
     for row in &mut messages {
         row["read"] = json!(seen.contains(field(row, "id")));
     }
-    Ok(json!({"unread":unread,"decisions":decisions,"items":messages}))
+    reply["items"] = Value::Array(messages);
+    Ok(reply)
 }

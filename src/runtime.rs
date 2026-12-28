@@ -440,7 +440,7 @@ async fn clone_git(
     Ok(revision)
 }
 
-fn commit_id(s: &str) -> bool {
+pub(crate) fn commit_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|v| v.is_ascii_hexdigit())
 }
 
@@ -896,18 +896,19 @@ async fn stage(
     if !c.repo.is_empty() {
         let access = crate::connections::git_for(root, &c.connections.git, &c.project, &c.repo)?;
         item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id, access.as_ref()).await?;
+        // Compare immediately after checkout, before any build or report.
+        if let Some(revision) = git.expected_revision.filter(|s| !s.is_empty()) {
+            ensure!(
+                item.runtime.revision.eq_ignore_ascii_case(revision),
+                "Ветка Git изменилась после проверки. Откройте предпросмотр заново"
+            );
+        }
         // Never fail deployment solely because its optional report is unavailable.
         let _ = crate::dependencies::capture(&item, &meta);
         if c.template == "plainstats" {
             ensure!(
                 item.runtime.revision == crate::templates::PLAINSTATS_COMMIT,
                 "Тег Plainstats больше не указывает на проверенный коммит"
-            );
-        }
-        if let Some(revision) = git.expected_revision.filter(|s| !s.is_empty()) {
-            ensure!(
-                item.runtime.revision == revision,
-                "Ветка Git изменилась. Сначала обновите исходный инстанс или верните нужную ревизию"
             );
         }
         if let Some((old, check)) = git.checked {
@@ -982,7 +983,7 @@ async fn stage(
             &mut item,
             preview.or(confirmed.as_deref()),
             images,
-            git.previous,
+            git.previous.or(git.baseline),
         )
         .await?;
     }
@@ -1258,13 +1259,28 @@ pub(crate) async fn verify_release(
     verify_running(&item).await?;
     let mut external = Vec::new();
     let listener = (cfg.publish != 0 && !cfg.direct_public).then(|| format!(":{}", cfg.publish));
-    if !cfg.domains.is_empty() || cfg.publish != 0 || cfg.ports.iter().any(|p| p.public) {
-        if cfg.method == Method::Systemd {
+    let published =
+        !cfg.domains.is_empty() || cfg.publish != 0 || cfg.ports.iter().any(|p| p.public);
+    if cfg.method == Method::Systemd {
+        if published {
             ensure!(native_state(root, &item).await?, "Служба не работает");
-        } else {
-            let mut observed = item.clone();
-            let state = crate::containers::recovery::inspect(root, &mut observed).await?;
-            ensure!(state.complete, "Не все контейнеры инстанса работают");
+        }
+    } else {
+        // A running process with a recycled name is not proof of the release.
+        // Match every image and owner, including workers with no listeners.
+        let mut observed = item.clone();
+        let state = crate::containers::recovery::inspect(root, &mut observed).await?;
+        ensure!(
+            state.complete
+                && observed.runtime.targets.len() == item.runtime.targets.len()
+                && observed
+                    .runtime
+                    .targets
+                    .iter()
+                    .all(|t| item.runtime.targets.contains(t)),
+            "Не все контейнеры инстанса работают"
+        );
+        if published {
             state.verify_ports(&observed).await?;
             crate::containers::resolve_endpoints(&mut observed).await?;
             ensure!(
@@ -1321,7 +1337,10 @@ pub(crate) async fn verify_release(
         &item.runtime.path_targets,
         &external,
     ))?);
-    Ok(json!({"verified":true,"external":external,"publication":stamp}))
+    Ok(
+        json!({"verified":true,"external":external,"publication":stamp,
+        "images_verified": cfg.method != Method::Systemd}),
+    )
 }
 
 pub async fn verify_running(item: &Deployment) -> Result<()> {
@@ -1384,11 +1403,24 @@ fn check_launch(root: &Path, item: &Deployment) -> Result<()> {
         // working release before validating the model chosen for rollback.
         let file = control_dir(root, item).join("compose.json");
         let model: Value = serde_json::from_slice(&read_limited(&file, 1024 * 1024)?)?;
-        crate::compose::check_dependencies(
-            model["services"]
-                .as_object()
-                .context("Нет сервисов Compose")?,
-        )?;
+        let services = model["services"]
+            .as_object()
+            .context("Нет сервисов Compose")?;
+        crate::compose::check_dependencies(services)?;
+        ensure!(
+            services
+                .get(&item.config.service)
+                .is_some_and(Value::is_object),
+            "В релизе отсутствует основной сервис Compose"
+        );
+        for path in &item.config.paths {
+            ensure!(
+                services.get(&path.service).is_some_and(Value::is_object),
+                "В релизе нет сервиса {} для текущего пути {}. Сверьте маршруты перед запуском",
+                path.service,
+                path.prefix
+            );
+        }
     }
     crate::routes::check_addresses(root, &item.config)
 }
@@ -1420,19 +1452,36 @@ async fn process_running(item: &Deployment) -> Result<bool> {
     crate::containers::running(item).await
 }
 
-fn record_first_launch(root: &Path, item: &Deployment) -> Result<()> {
+fn mark_launch(item: &mut Deployment, replacement: bool) {
+    item.runtime.running = false;
+    item.runtime.publication_pending = true;
+    item.runtime.recovery = if replacement { "replace" } else { "start" }.into();
+    item.runtime.targets.clear();
+    item.runtime.primary = None;
+    item.runtime.endpoint = None;
+    item.runtime.path_targets.clear();
+    item.runtime.tcp_targets.clear();
+    item.runtime.changed = now();
+}
+
+fn record_launch(root: &Path, item: &Deployment, stopped: Option<&Deployment>) -> Result<()> {
     let path = state_dir(root, &item.config.id()).join("active.json");
-    ensure!(!path.try_exists()?, "Инстанс уже существует");
+    if let Some(old) = stopped {
+        // The stopped release retains its own immutable image receipts and
+        // manifest. active.json must name the candidate before Docker can
+        // reuse any name, even if its first response is never delivered.
+        ensure!(
+            !old.runtime.running
+                && !old.runtime.publication_pending
+                && item.runtime.previous.as_ref() == Some(&old.runtime.release)
+                && old.config.id() == item.config.id(),
+            "Не подтверждён предыдущий релиз"
+        );
+    } else {
+        ensure!(!path.try_exists()?, "Инстанс уже существует");
+    }
     let mut pending = item.clone();
-    pending.runtime.running = false;
-    pending.runtime.publication_pending = true;
-    pending.runtime.recovery = "start".into();
-    pending.runtime.targets.clear();
-    pending.runtime.primary = None;
-    pending.runtime.endpoint = None;
-    pending.runtime.path_targets.clear();
-    pending.runtime.tcp_targets.clear();
-    pending.runtime.changed = now();
+    mark_launch(&mut pending, stopped.is_some());
     // Both the deployment index and cleanup already honour this private,
     // durable receipt. Do not remove any earlier tombstone until commit.
     write_atomic(&path, serde_json::to_vec(&pending)?, 0o600)
@@ -1520,7 +1569,7 @@ async fn quiesce(root: &Path, item: &mut Deployment, disable: bool) -> Result<()
     let withdraw = crate::routes::list(root)?
         .values()
         .any(|r| crate::bindings::belongs_to(r, &id))
-        && item.runtime.recovery != "start";
+        && !item.runtime.launch_unverified();
     if withdraw && !item.runtime.publication_pending {
         // A crash between proxy reload and Stop cannot be mistaken for a
         // complete publication by the next background inventory.
@@ -1566,26 +1615,24 @@ async fn compensate(
     item: &mut Deployment,
     stopped: Option<&Deployment>,
 ) -> Result<()> {
-    let first = stopped.is_none() && item.config.method != Method::Systemd;
-    if first {
-        item.runtime.recovery = "start".into();
+    let unconfirmed = item.config.method != Method::Systemd
+        && stopped.is_none_or(|old| old.runtime.release != item.runtime.release);
+    if unconfirmed {
+        // With a lost run/up response there may be no registered targets.
+        // Discover the candidate by its immutable release and image instead.
+        mark_launch(item, stopped.is_some());
     }
     if let Err(failure) = stop(root, item, true).await {
-        if first {
-            // A failed command can still have created part of a stack.
-            // Retain a discoverable receipt even when Docker itself is down.
-            item.runtime.publication_pending = true;
-            item.runtime.running = false;
-            item.runtime.targets.clear();
-            item.runtime.primary = None;
-            item.runtime.endpoint = None;
-            item.runtime.path_targets.clear();
-            item.runtime.tcp_targets.clear();
-            item.runtime.changed = now();
+        if unconfirmed {
             let _ = crate::containers::recovery::inspect(root, item).await;
             save(root, item)
                 .context("Не удалось обновить запись прерванного запуска. Проверьте инстанс")?;
-            return Err(failure.context("Первый запуск прерван, остановка не подтверждена. Сверьте инстанс или выполните «Остановить»"));
+            let message = if stopped.is_some() {
+                "Смена релиза прервана, остановка новой версии не подтверждена. Сверьте инстанс или выполните «Остановить»"
+            } else {
+                "Первый запуск прерван, остановка не подтверждена. Сверьте инстанс или выполните «Остановить»"
+            };
+            return Err(failure.context(message));
         }
         // Never start a second release if the first might still be running.
         // Leave an independently verified process addressable by Stop, while
@@ -1606,7 +1653,7 @@ async fn compensate(
     // A final directory sync may fail after active.json was renamed.
     if let Some(old) = stopped {
         save(root, old)?;
-    } else if first {
+    } else if unconfirmed {
         let dir = state_dir(root, &item.config.id());
         ensure!(
             active(root, &item.config.id())?.runtime.release == item.runtime.release,
@@ -1646,11 +1693,21 @@ async fn transition(
             .as_ref()
             .is_some_and(|p| p.runtime.running && !p.runtime.publication_pending);
     if let Some(old) = &mut previous {
+        // A deployment or rollback changes the release, not the instance
+        // that was approved for scheduled backups. A new install has no old.
+        if item.config.method == Method::Compose && item.runtime.release != old.runtime.release {
+            item.runtime.lineage = old.runtime.lineage().to_owned();
+        }
         quiesce(root, old, false)
             .await
             .context("Не удалось остановить старую версию")?;
-    } else if item.config.method != Method::Systemd {
-        record_first_launch(root, &item)?;
+    }
+    if item.config.method != Method::Systemd
+        && previous
+            .as_ref()
+            .is_none_or(|old| old.runtime.release != item.runtime.release)
+    {
+        record_launch(root, &item, previous.as_ref())?;
     }
     if let Err(error) = activate(root, &mut item).await {
         compensate(root, &mut item, previous.as_ref()).await?;
@@ -1692,10 +1749,29 @@ pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
 }
 
 pub(crate) struct Launch<'a> {
+    pub manual_create: bool,
     pub automatic_from: Option<&'a str>,
     pub guard_launch: bool,
     pub reviewed_builds: Option<&'a str>,
     pub expected_config: Option<&'a str>,
+}
+
+impl Launch<'_> {
+    fn fresh_name(&self, cfg: &Config, create: Option<&str>, check: Option<&str>) -> Result<bool> {
+        // A first owner deployment can reuse its retained data. Group placement,
+        // a webhook and an approved remote request still require a fresh name.
+        ensure!(
+            !self.manual_create
+                || (!self.guard_launch
+                    && self.automatic_from.is_none()
+                    && !cfg.automatic
+                    && !cfg.repo.is_empty()
+                    && create.is_some_and(commit_id)
+                    && check.is_none()),
+            "Проверьте коммит Git перед первым запуском"
+        );
+        Ok(create.is_some() && !self.manual_create)
+    }
 }
 
 pub async fn deploy(
@@ -1708,7 +1784,9 @@ pub async fn deploy(
 ) -> Result<Value> {
     let _lock = lock(root)?;
     configure_access(root, &mut cfg)?;
+    let fresh_name = launch.fresh_name(&cfg, create, check)?;
     let Launch {
+        manual_create: _,
         automatic_from,
         guard_launch,
         reviewed_builds,
@@ -1766,7 +1844,7 @@ pub async fn deploy(
         ensure!(old.is_none(), "Инстанс уже существует");
     }
     if old.is_none() {
-        crate::uninstall::check_reuse(root, &cfg, create.is_some())?;
+        crate::uninstall::check_reuse(root, &cfg, fresh_name)?;
         if cfg.method == Method::Compose {
             crate::uninstall::check_retained_volumes(root, &cfg).await?;
         }
@@ -1906,13 +1984,15 @@ pub(crate) async fn stage_received(
 pub(crate) async fn launch_received(
     root: &Path,
     item: Deployment,
-    before_start: impl FnOnce() -> Result<()>,
+    before_start: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<Deployment> {
     check_destination(root, &item.config)?;
     // Deterministic preflight failures can still safely resume the source.
     // switch repeats this read immediately before invoking the runtime.
     check_launch(root, &item)?;
-    before_start()?;
+    // The target reservation must be visible before creating its first
+    // volume. Only this in-flight transfer may cross that reservation.
+    before_start().await?;
     switch(root, item, None).await
 }
 
@@ -1998,6 +2078,7 @@ fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()
     old.publish = current.publish;
     old.direct_public = current.direct_public;
     old.ports.clone_from(&current.ports);
+    old.paths.clone_from(&current.paths);
     old.dns.clone_from(&current.dns);
     // A previous container image must not re-enable a revoked proxy secret.
     // These recipes take their access settings exclusively from the env file.
@@ -2112,6 +2193,9 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
                 "Не совпадает идентификатор инстанса"
             );
             rollback_access(root, &mut rollback.config, &item.config)?;
+            // Paths belong to the current publication. Discard addresses
+            // from the old lease before rediscovering the live services.
+            rollback.runtime.path_targets.clear();
             rollback.runtime.previous = Some(item.runtime.release.clone());
             Ok(json!(switch(root, rollback, Some(item)).await?))
         }
@@ -2148,6 +2232,25 @@ async fn check_direct_state(root: &Path, item: &Deployment, expected: bool) -> R
         }
     }
     Ok(())
+}
+
+// The absence of cached targets is not evidence that a worker stopped.
+// Recheck the manifest and the exact running containers (or systemd unit)
+// under the same lock as a deployment, at both review and acceptance.
+pub(crate) async fn check_worker_source(root: &Path, id: &str, identity: &str) -> Result<Value> {
+    let _hold = lock(root)?;
+    let item = active(root, id)?;
+    ensure!(
+        item.config.port == 0
+            && !item.runtime.publication_pending
+            && item.runtime.recovery.is_empty()
+            && crate::placement::identity(&item)? == identity,
+        "Фоновая задача изменилась. Сначала сверьте исходный инстанс"
+    );
+    check_direct_state(root, &item, item.runtime.running)
+        .await
+        .context("Не удалось подтвердить состояние фоновой задачи. Проверьте исходный инстанс и повторите проверку")?;
+    Ok(json!(true))
 }
 
 pub async fn bind_addresses(

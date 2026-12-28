@@ -3,7 +3,12 @@ const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 module.exports = async function sshProtectionControls(browser) {
-  const page = await browser.newPage({ viewport: { width: 375, height: 815 }, locale: 'ru-RU' });
+  const page = await browser.newPage({
+    viewport: { width: 375, height: 815 },
+    locale: 'ru-RU',
+    timezoneId: 'Europe/Moscow',
+    hasTouch: true,
+  });
   const api = await fixture(page);
   const hits = await startCoverage(page, 'ssh-protection-controls');
   page.setDefaultTimeout(7500);
@@ -62,18 +67,50 @@ module.exports = async function sshProtectionControls(browser) {
   let opened = 0;
   let plan;
   try {
+    await page.clock.install();
+    let latest = 10;
+    const notice = {
+      node: 'local',
+      kind: 'security',
+      created: Date.UTC(2026, 11, 28, 14, 38, 10) / 1000,
+      read: false,
+      destination: 'ssh-users',
+    };
+    await page.route(origin + '/api/v1/panel/inbox', (r) =>
+      send(r, {
+        decisions: 0,
+        unread: 2,
+        latest_event: latest,
+        poll_after_seconds: 5,
+        items: [
+          {
+            ...notice,
+            id: 'event-' + latest,
+            title: 'SSH · 2026-12-28 14:37:05 UTC · Вход root · 192.0.2.10',
+          },
+          {
+            ...notice,
+            id: 'event-9',
+            title: 'SSH · Lab · 2026-12-28 14:36 UTC · Вход root · 192.0.2.11',
+          },
+        ],
+      }),
+    );
     await page.route(origin + '/api/v1/auth/status', (r) =>
       send(r, {
         registered: true,
         password: true,
         handoff: true,
-        session: { owner: 'qa', server_tools: true, access_version: 8 },
+        access_version: 8,
+        server_tools: true,
+        session: { owner: 'qa' },
       }),
     );
     await page.route(origin + '/api/v1/auth/handoff', (r) =>
       send(r, { owner: 'qa', token: 's'.repeat(43), server_tools: true, access_version: 8 }),
     );
     await page.route(origin + '/api/v1/panel/nodes', (r) => send(r, [server]));
+    await page.route(origin + '/api/v1/panel/probe-list', (r) => send(r, { items: [] }));
     await page.route(origin + '/api/v1/nodes/local/ssh-users', (r) =>
       send(r, {
         managed: true,
@@ -93,7 +130,9 @@ module.exports = async function sshProtectionControls(browser) {
       const body = r.request().postDataJSON();
       assert.equal(body.node, 'local');
       assert.equal(body.revision, prefs.revision);
-      assert(body.confirm && body.settings.enabled && body.settings.external);
+      assert(
+        body.confirm && body.settings.all_logins && body.settings.enabled && body.settings.external,
+      );
       Object.assign(prefs, { settings: body.settings, revision: 'after', checked: now });
       return send(r, prefs);
     });
@@ -140,6 +179,7 @@ module.exports = async function sshProtectionControls(browser) {
     assert.equal(await act('ssh-ban-edit').count(), 0);
     await act('ssh-alert-edit').click();
     await field('enabled').check();
+    await field('all_logins').check();
     await field('external').check();
     await submit();
     await by('dialog').getByText('В панели и интеграциях').waitFor();
@@ -166,6 +206,38 @@ module.exports = async function sshProtectionControls(browser) {
       .getByText(/только диагностика/)
       .waitFor();
     assert.equal(await act('ssh-unban-edit').count(), 0);
+    const denied = state.blocked;
+    Object.assign(state, {
+      blocked_known: true,
+      blocked: [],
+      reason: 'Несколько действий. Проверьте fail2ban-client get sshd actions.',
+    });
+    await act('ssh-protection-reload').click();
+    await by('dialog').getByText('Блокировки SSH · 0').waitFor();
+    await by('dialog')
+      .getByText(/нет заблокированных адресов/)
+      .waitFor();
+    assert.doesNotMatch(
+      await by('dialog').innerText(),
+      /Список не подтверждён|Полный список блокировок недоступен/,
+    );
+    assert.equal(await act('ssh-ban-edit').count(), 0);
+    const originalRules = state.rules;
+    Object.assign(state, {
+      blocked_known: false,
+      rules: null,
+      observed: { maxretry: 4, ignoreip: null, action: 'nftables' },
+      reason: 'Не удалось получить полный список блокировок.',
+    });
+    await act('ssh-protection-reload').click();
+    await by('dialog').getByText('Полный список блокировок недоступен.').waitFor();
+    assert.doesNotMatch(await by('dialog').innerText(), /Блокировки SSH · 0/);
+    await by('dialog summary').filter({ hasText: 'Параметры правила' }).first().click();
+    const details = await by('dialog details').innerText();
+    assert.match(details, /nftables/);
+    assert.doesNotMatch(details, /undefined|null|NaN/);
+    assert.equal(await act('ssh-rule-edit').count(), 0);
+    Object.assign(state, { blocked_known: true, rules: originalRules, blocked: denied });
     state.writable = true;
     state.reason = '';
     await act('ssh-protection-reload').click();
@@ -195,6 +267,23 @@ module.exports = async function sshProtectionControls(browser) {
     await act('ssh-protection-open').click();
     await act('ssh-ban-edit').waitFor();
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await page.keyboard.press('Escape');
+    await act('inbox').click();
+    const card = by('[data-notice=event-10]');
+    await card.waitFor();
+    assert.match(await card.innerText(), /17:37:05/);
+    assert.doesNotMatch(await card.innerText(), /UTC/);
+    const old = await by('[data-notice=event-9]').innerText();
+    assert.equal(old.split('Lab').length, 2);
+    assert.match(old, /17:36/);
+    latest++;
+    await page.clock.runFor(5500);
+    await by('[data-notice=event-11]').waitFor();
+    await page.touchscreen.tap(6, 6);
+    await by('#inbox').waitFor({ state: 'hidden' });
+    console.log(
+      'ok  visible inbox refreshes for SSH, timestamps use local time and touch dismisses the drawer',
+    );
     api.check();
     await hits();
     console.log('ok  optional SSH alerts and owner-only Fail2ban previews on desktop and mobile');

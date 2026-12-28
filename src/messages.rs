@@ -2,25 +2,7 @@
 //! styles are generated from the same short headings and label/value rows.
 use super::*;
 
-pub(super) fn size(n: u64) -> String {
-    if n < 1024 {
-        return format!("{n} Б");
-    }
-    let mut value = n as f64;
-    let mut unit = "Б";
-    for next in ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"] {
-        if value < 1024. {
-            break;
-        }
-        value /= 1024.;
-        unit = next;
-    }
-    let number = format!("{value:.2}").replace('.', ",");
-    format!(
-        "{} {unit}",
-        number.trim_end_matches('0').trim_end_matches(',')
-    )
-}
+pub(super) use crate::util::format_size as size;
 
 pub(super) fn percent(n: Option<f64>) -> String {
     n.filter(|v| v.is_finite()).map_or_else(

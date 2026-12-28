@@ -15,9 +15,14 @@ use tokio::sync::{Semaphore, broadcast};
 
 const UNKNOWN_RESULT: &str = "Проверьте состояние уже отправленного задания";
 
+#[derive(Clone)]
+enum WriteError {
+    Unknown,
+    Rejected(String),
+}
 struct Pending {
     fingerprint: String,
-    reply: broadcast::Sender<Result<Value, String>>,
+    reply: broadcast::Sender<Result<Value, WriteError>>,
 }
 
 // Keep only live operations. If a worker unwinds, subscribers see a closed
@@ -83,6 +88,10 @@ impl Node {
     }
 
     pub async fn maintenance_loop(self) {
+        // A slow package transaction or SSH sync must not hide a cleanup slot.
+        tokio::join!(self.cleanup_scheduler(), self.background_maintenance());
+    }
+    async fn background_maintenance(&self) {
         loop {
             if self.resume_pushes().await.is_err() {
                 eprintln!("Arivo: очередь автодеплоя временно недоступна");
@@ -103,14 +112,11 @@ impl Node {
                     })
                     .await;
             }
-            if let Err(e) = crate::packages::tick(&self).await {
+            if let Err(e) = crate::packages::tick(self).await {
                 let _ = self
                     .db
                     .audit("error", format!("Обслуживание пакетов · {e}"))
                     .await;
-            }
-            if let Err(e) = self.cleanup_tick().await {
-                let _ = self.db.audit("error", format!("Обслуживание · {e}")).await;
             }
         }
     }
@@ -172,6 +178,7 @@ impl Node {
                 | "timeline"
                 | "health"
                 | "services"
+                | "docker-logs"
                 | "security"
                 | "security-summary"
                 | "logs"
@@ -395,7 +402,9 @@ impl Node {
             return Ok(json!({"state":if active {"running"}else{"unknown"}}));
         };
         let result: Value = serde_json::from_str(&value)?;
-        Ok(if let Some(error) = result.get("error") {
+        Ok(if result["unknown"] == true {
+            json!({"state":"unknown"})
+        } else if let Some(error) = result.get("error") {
             json!({"state":"failed","error":error})
         } else {
             json!({"state":"done","result":result["ok"]})
@@ -456,10 +465,19 @@ impl Node {
         let v = &record["ok"];
         let result = match action {
             "backup-create" => {
-                json!({"id":v["id"],"release":v["release"],"snapshot":v["snapshot"]})
+                let mut out = json!({"id":v["id"],"release":v["release"],"snapshot":v["snapshot"]});
+                if v["retention_pending"] == true {
+                    out["retention_pending"] = json!(true);
+                }
+                out
             }
             "backup-verify" => {
-                json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"]}})
+                let mut out =
+                    json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"]}});
+                if v["item"]["retention_pending"] == true {
+                    out["item"]["retention_pending"] = json!(true);
+                }
+                out
             }
             "package-upgrade" => {
                 json!({"scheduled":v["scheduled"],"applied":v["applied"],"unchanged":v["unchanged"],
@@ -526,11 +544,13 @@ impl Node {
             }
         };
         if let Some(mut pending) = duplicate {
-            return pending
-                .recv()
-                .await
-                .context(UNKNOWN_RESULT)?
-                .map_err(anyhow::Error::msg);
+            return match pending.recv().await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(WriteError::Rejected(message))) => bail!("{message}"),
+                Ok(Err(WriteError::Unknown)) | Err(_) => {
+                    Err(crate::broker::MissingMutationReply.into())
+                }
+            };
         }
         let operation = Operation {
             active: self.operations.clone(),
@@ -548,7 +568,13 @@ impl Node {
             // only reply. New calls now read the completed record from SQLite.
             drop(operation);
             if reply.receiver_count() > 0 {
-                let _ = reply.send(result.as_ref().cloned().map_err(ToString::to_string));
+                let _ = reply.send(result.as_ref().cloned().map_err(|error| {
+                    if error.is::<crate::broker::MissingMutationReply>() {
+                        WriteError::Unknown
+                    } else {
+                        WriteError::Rejected(error.to_string())
+                    }
+                }));
             }
             result
         }));
@@ -557,7 +583,7 @@ impl Node {
         {
             return Ok(json!({"accepted":true,"request_id":request_id}));
         }
-        worker.await?
+        worker.await.context(crate::broker::MissingMutationReply)?
     }
 
     async fn execute_once(
@@ -589,7 +615,9 @@ impl Node {
                 )?;
                 ensure!(prior == hash, "Номер операции занят другим запросом");
                 Ok(Some(serde_json::from_str::<Value>(
-                    &result.context(UNKNOWN_RESULT)?,
+                    &result
+                        .context(crate::broker::MissingMutationReply)
+                        .context(UNKNOWN_RESULT)?,
                 )?))
             })
             .await?;
@@ -597,6 +625,10 @@ impl Node {
             ensure!(
                 action != "ssh-password-apply",
                 "Этот запрос смены пароля уже обработан. Проверьте пользователя перед новой операцией"
+            );
+            ensure!(
+                record["unknown"] != true,
+                crate::broker::MissingMutationReply
             );
             if let Some(message) = record["error"].as_str() {
                 bail!("{message}")
@@ -615,6 +647,13 @@ impl Node {
             "domain-check" | "retry-https" => crate::util::hostname(field(&data, "domain"))
                 .ok()
                 .map(str::to_owned),
+            "service-control" | "service-config" | "service-restart"
+                if field(&data, "id").starts_with("docker:") =>
+            {
+                crate::broker::unit(field(&data, "id"))
+                    .ok()
+                    .map(|_| field(&data, "id").to_owned())
+            }
             "service-control" | "service-config" | "service-restart" | "bind-domains"
             | "lifecycle" | "remove-instance" | "project-version" | "template-apply"
             | "dependency-apply" => {
@@ -646,6 +685,21 @@ impl Node {
                 json!({"ok":{"ok":true,"applied":true,"repeat":true}})
             }
             Ok(v) => json!({"ok":v}),
+            Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
+                if !action.starts_with("backup-")
+                    && !matches!(action.as_str(), "deploy" | "lifecycle" | "service-control")
+                {
+                    let _ = self
+                        .db
+                        .record(
+                            "error",
+                            Some((target.as_deref().unwrap_or(&action), "owner", "unknown")),
+                            "Нет подтверждения операции. Сверьте фактическое состояние",
+                        )
+                        .await;
+                }
+                json!({"unknown":true,"error":crate::broker::MissingMutationReply.to_string()})
+            }
             Err(e) => {
                 // Deploy and lifecycle errors already have an instance-specific entry.
                 if crate::trace::Trace::current().reason.is_none() {
@@ -707,7 +761,16 @@ impl Node {
                 }
             }
         };
-        self.db.finish_operation(key, fingerprint, record).await?;
+        let finished = self.db.finish_operation(key, fingerprint, record).await;
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::broker::MissingMutationReply>())
+        {
+            finished.context(crate::broker::MissingMutationReply)?;
+        } else {
+            finished?;
+        }
         result
     }
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
@@ -763,9 +826,8 @@ impl Node {
                 }
                 Ok(result)
             }
-            "services" | "service-config" | "service-restart" | "service-control" => {
-                self.service_call(action, data).await
-            }
+            "services" | "service-config" | "service-restart" | "service-control"
+            | "docker-logs" => self.service_call(action, data).await,
             "security" => self.security().await,
             "security-summary" => self.db.security_summary().await,
             "deployment-tasks" => Ok(json!(self.tasks.list())),
@@ -920,7 +982,9 @@ impl Node {
             | "system-boot"
             | "server-reboot" => crate::packages::call(self, action, data).await,
             "backup-status" | "backup-save" | "backup-refresh" | "backup-create"
-            | "backup-verify" | "backup-discard" => crate::backups::call(self, action, data).await,
+            | "backup-verify" | "backup-discard" | "backup-trim" => {
+                crate::backups::call(self, action, data).await
+            }
             "advisories" | "advisory-check" | "advisory-defer" => {
                 crate::advisories::call(self, action, &data).await
             }

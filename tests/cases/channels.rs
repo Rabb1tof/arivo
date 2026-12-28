@@ -41,6 +41,72 @@ fn enabling_load_notifications_rearms_only_the_relevant_fleet_alarms() {
     assert!(!active.same_route(&later, "edge", "load"));
 }
 
+#[tokio::test]
+async fn active_alarm_reaches_new_destination_once_without_replaying_to_existing_recipient()
+-> Result<()> {
+    for still_high in [false, true] {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let mut rule = Rules {
+            thresholds: [80, 0, 0],
+            minutes: 1,
+            routes: [("load".to_owned(), vec!["mail".to_owned()])].into(),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        for ch in ["mail", "webhook"] {
+            config.channels.insert(
+                ch.into(),
+                Channel {
+                    enabled: true,
+                    ..Default::default()
+                },
+            );
+        }
+        config.rules.insert("edge".into(), rule.clone());
+        db.save("channels", &config).await?;
+        let mut limits = Default::default();
+        for ts in [1000, 1030, 1060] {
+            let mut s = sample(ts);
+            s.usage.cpu = Some(90.);
+            evaluate_node(&db, &rule, &mut limits, "edge", "lab", &s, ts).await?;
+        }
+        rule.routes.get_mut("load").unwrap().push("webhook".into());
+        config.rules.insert("edge".into(), rule.clone());
+        db.save("channels", &config).await?;
+        // A route change clears in-memory limits, not the original cursor.
+        limits = Default::default();
+        for ts in [1070, 1080, 1110, 1140, 1150, 1160] {
+            let mut s = sample(ts);
+            s.usage.cpu = match ts {
+                1070 => None,
+                1080..=1140 if still_high => Some(95.),
+                _ => Some(40.),
+            };
+            evaluate_node(&db, &rule, &mut limits, "edge", "lab", &s, ts).await?;
+        }
+        db.run(move |c| {
+            for ch in ["mail", "webhook"] {
+                let mut stmt =
+                    c.prepare("SELECT message FROM deliveries WHERE channel=?1 ORDER BY id")?;
+                let rows = stmt
+                    .query_map([ch], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if ch == "mail" || still_high {
+                    assert_eq!(rows.len(), 2, "{ch}: {rows:?}");
+                    assert!(rows[0].contains("Порог превышен"));
+                    assert!(rows[1].contains("Нагрузка в норме"));
+                } else {
+                    assert!(rows.is_empty(), "{rows:?}");
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        assert_eq!(db.events(Some("alert".into()), 20).await?.len(), 2);
+    }
+    Ok(())
+}
+
 #[test]
 fn chart_range_defaults_to_six_hours_and_rejects_unknown_periods() -> Result<()> {
     let legacy: Channel = serde_json::from_value(json!({"charts":true}))?;
@@ -169,6 +235,61 @@ async fn discord_requires_a_message_id_preserves_thread_and_retries_rate_limits(
 }
 
 #[tokio::test]
+async fn acknowledged_webhook_retries_only_the_receipt_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/receipt", listener.local_addr()?);
+    let (tx, mut rx) = mpsc::channel(8);
+    let router = Router::new().fallback(post(move || {
+        let sent = tx.clone();
+        async move {
+            sent.send(()).await.unwrap();
+            StatusCode::NO_CONTENT
+        }
+    }));
+    let service = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    db.save(
+        "channels",
+        &json!({"channels":{"webhook":{"secret":url,"enabled":true}},"rules":{}}),
+    )
+    .await?;
+    queue(&db, "webhook", "local", "only once".into()).await?;
+    db.run(|db|{
+        db.execute_batch("CREATE TRIGGER blocked_ack BEFORE UPDATE OF state ON deliveries WHEN NEW.state='sent' BEGIN SELECT RAISE(FAIL,'temporary refusal'); END;")?;
+        Ok(())
+    }).await?;
+    let monitor = Notifications::default();
+    let mut delivery = std::pin::pin!(monitor.drain(&node, &fleet, "webhook"));
+    tokio::select! {
+        result=&mut delivery=>panic!("sent status lost: {result:?}"),
+        signal=timeout(Duration::from_secs(5),rx.recv())=>assert!(signal?.is_some())
+    }
+    assert!(
+        timeout(Duration::from_millis(240), &mut delivery)
+            .await
+            .is_err()
+    );
+    db.run(|c| {
+        c.execute_batch("DROP TRIGGER blocked_ack")?;
+        Ok(())
+    })
+    .await?;
+    assert!(timeout(Duration::from_secs(5), delivery).await??);
+    assert!(!monitor.drain(&node, &fleet, "webhook").await?);
+    assert!(rx.try_recv().is_err());
+    let rows = monitor.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(rows[0]["state"], "sent");
+    assert_eq!(rows[0]["tries"], 1);
+    service.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn webhook_rejects_negative_ack_and_keeps_id_and_body_across_retry() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
@@ -278,7 +399,16 @@ async fn discord_daily_summary_sends_one_confirmed_png_only_when_enabled() -> Re
         }}))?;
         db.save("channels", &cfg).await?;
         let message = summary(&sample(now()));
-        send_messages(&db, &rules, "local", vec![(topic, message.clone())]).await?;
+        queue_periodic(
+            &db,
+            &rules,
+            "local",
+            topic,
+            format!("test:{topic}"),
+            json!(charts),
+            message.clone(),
+        )
+        .await?;
         assert!(n.drain(&node, &fleet, "discord").await?);
         let (uri, headers, bytes) = rx.try_recv()?;
         assert_eq!(uri.query(), Some("wait=true"));
@@ -415,16 +545,17 @@ async fn one_full_queue_still_allows_other_recipients() -> Result<()> {
         .into(),
         ..Default::default()
     };
-    assert!(
-        send_messages(
-            &db,
-            &rules,
-            "local",
-            vec![("urgent", "deploy failed".into())]
-        )
-        .await
-        .is_err()
-    );
+    queue_periodic(
+        &db,
+        &rules,
+        "local",
+        "urgent",
+        "deploy-error".into(),
+        json!(1),
+        "deploy failed".into(),
+    )
+    .await?;
+    assert_eq!(db.run(|c|Ok(c.query_row("SELECT count(*) FROM deliveries WHERE message='deploy failed' AND channel='webhook' AND state='deferred'",[],|r|r.get::<_,i64>(0))?)).await?,1);
     let count=db.run(|c|Ok(c.query_row("SELECT count(*) FROM deliveries WHERE message='deploy failed' AND channel IN ('telegram','mail')",[],|r|r.get::<_,i64>(0))?)).await?;
     assert_eq!(count, 2);
     Ok(())

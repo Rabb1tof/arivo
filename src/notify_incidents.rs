@@ -66,6 +66,9 @@ fn push(
                 ],
             )?;
             let id = db.last_insert_rowid();
+            if source.starts_with("load-") {
+                crate::store::put(db, &format!("incident-topic:{id}"), &"load")?;
+            }
             if blocked {
                 crate::store::put(db, &format!("incident-parent:{id}"), &cursor.last)?;
             }
@@ -76,6 +79,90 @@ fn push(
         db.last_insert_rowid()
     };
     crate::store::put(db, &key, &Cursor { down, last: id })
+}
+
+fn deferred_urgent(db: &Connection, channel: &str, node: &str) -> Result<(i64, i64)> {
+    Ok(db.query_row("SELECT count(*),coalesce(max(d.id),0) FROM deliveries d JOIN kv k ON k.k='incident-topic:'||d.id
+        WHERE channel=?1 AND node=?2 AND state='deferred' AND json_extract(k.v,'$')='urgent'",params![channel,node],|r|Ok((r.get(0)?,r.get(1)?)))?)
+}
+
+// One-off alerts cannot rely on another tick for the same period. Give
+// each recipient bounded durable overflow, independent of probe transitions.
+pub(super) fn defer_once(db: &Connection, channel: &str, node: &str, message: &str) -> Result<()> {
+    let (n, last) = deferred_urgent(db, channel, node)?;
+    if n >= 64 {
+        db.execute("UPDATE deliveries SET message=substr(?1,1,1500),ts=?2 WHERE id=?3 AND state='deferred'",params![format!("Очередь перегружена. Часть предупреждений объединена. Последнее событие · {message}"),now(),last])?;
+    } else {
+        db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,substr(?4,1,1500),'deferred',?1,0)",params![now(),channel,node,message])?;
+        crate::store::put(
+            db,
+            &format!("incident-topic:{}", db.last_insert_rowid()),
+            &"urgent",
+        )?;
+    }
+    Ok(())
+}
+
+// A recipient added during a sustained alert starts without a cursor.
+// Preserve recovery for previous recipients while detecting that gap.
+pub(super) async fn load_state(db: &Store, node: &str, routes: &[String]) -> Result<[usize; 3]> {
+    let node = node.to_owned();
+    let routes = routes.to_vec();
+    db.run(move |c| {
+        let mut counts = [0; 3];
+        for ch in routes {
+            for (i, count) in counts.iter_mut().enumerate() {
+                let down =
+                    crate::store::get::<Cursor>(c, &format!("incident:{ch}:{node}:load-{i}"))?
+                        .is_some_and(|s| s.down);
+                *count += usize::from(down);
+            }
+        }
+        Ok(counts)
+    })
+    .await
+}
+
+pub(super) async fn load_transition(
+    db: &Store,
+    node: &str,
+    rule: &Rules,
+    index: usize,
+    alarm: bool,
+    message: String,
+) -> Result<()> {
+    let node = node.to_owned();
+    let rule = rule.clone();
+    db.finish_write(move |c| {
+        let tx = c.transaction()?;
+        let cfg = crate::store::get::<Config>(&tx, "channels")?.unwrap_or_default();
+        let routes = rule.routes.get("load");
+        if routes.is_some_and(|r| !r.is_empty()) {
+            ensure!(
+                cfg.rules
+                    .get(&node)
+                    .is_some_and(|r| r.routes.get("load") == routes
+                        && r.thresholds == rule.thresholds
+                        && r.minutes == rule.minutes),
+                "Правила оповещений изменились"
+            );
+            for channel in routes.into_iter().flatten() {
+                if cfg.channels.get(channel).is_some_and(|c| c.enabled) {
+                    push(
+                        &tx,
+                        channel,
+                        &node,
+                        &format!("load-{index}"),
+                        alarm,
+                        &message,
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await
 }
 
 // Called by each existing delivery consumer. No extra timers, sockets, or
@@ -102,14 +189,52 @@ pub(super) fn promote(db: &Connection, channel: &str) -> Result<()> {
             params![now(), prefix, id],
         )?;
         db.execute(
-            "DELETE FROM kv WHERE k=?1",
-            [format!("incident-parent:{id}")],
+            "DELETE FROM kv WHERE k='incident-parent:'||?1 OR k='incident-topic:'||?1",
+            [id],
         )?;
     }
     Ok(())
 }
 
 impl Notifications {
+    // Called inside the same transaction as the journal cursor and the
+    // inbox. Never collapse earlier SSH packets into the last deferred row.
+    pub(crate) fn enqueue_ssh(
+        db: &Connection,
+        node: &str,
+        messages: &[String],
+    ) -> Result<(Vec<String>, bool)> {
+        let mut routes = Vec::new();
+        let mut full = false;
+        if !messages.is_empty() {
+            let mut cfg = crate::store::get::<Config>(db, "channels")?.unwrap_or_default();
+            active_rules(db, &mut cfg)?;
+            for dest in cfg
+                .rules
+                .get(node)
+                .and_then(|r| r.routes.get("urgent"))
+                .into_iter()
+                .flatten()
+            {
+                if routes.contains(dest) || !cfg.channels.get(dest).is_some_and(|c| c.enabled) {
+                    continue;
+                }
+                routes.push(dest.clone());
+                for message in messages {
+                    if queue_has_room(db, dest)? {
+                        enqueue(db, dest, node, message, false)?;
+                    } else if deferred_urgent(db, dest, node)?.0 < 64 {
+                        defer_once(db, dest, node, message)?;
+                    } else {
+                        full = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((routes, full))
+    }
+
     pub(crate) async fn incident(
         &self,
         db: &Store,

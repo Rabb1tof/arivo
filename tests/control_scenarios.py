@@ -45,6 +45,45 @@ class Delegation(unittest.TestCase):
         self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
         return reply["key"]["id"],reply["token"]
 
+    def test_schedule_review_covers_all_deletions_and_expires_on_resave(self):
+        before=self.owner.node("cleanup-policy")
+        access=policy(zones=["servers"],rights=["read","change"],mode="ask")
+        _, key=self.issue(access)
+        path="control/nodes/local/save-cleanup"
+        for mode in ["off","report","auto"]:
+            settings=before["policy"] | dict(mode=mode,hour=17,minute=47,weekday=0,
+                server=dict(journal=14,rotated=7,apt=3,folders=[dict(path="/srv/web/logs",kind="logs",days=9)]))
+            body=operation(policy=settings)
+            pending=machine(self.owner,key,path,body,202)
+            summary=pending["summary"]
+            self.assertIn("Вручную",summary["Сейчас"])
+            self.assertIn("/srv/web/logs",summary["Новые сроки"])
+            self.assertIn("14 дн.",summary["Новые сроки"])
+            if mode != "off":
+                self.assertIn("17:47 МСК",summary["После сохранения"])
+            if mode == "auto":
+                self.assertIn("без дополнительных",summary["Удаление"])
+            self.owner.node("save-cleanup",operation(policy=before["policy"]))
+            self.owner.send("panel/decision",dict(id=body["request_id"],approve=True),400)
+            self.assertEqual(self.owner.node("cleanup-policy")["policy"],before["policy"])
+        _, immediate=self.issue(access | dict(mode="allow"))
+        guarded=machine(self.owner,immediate,path,operation(policy=settings),202)
+        self.assertIn("Автоочистка",guarded["summary"]["После сохранения"])
+        self.owner.send("panel/decision",dict(id=guarded["operation_id"],approve=False))
+        request_id=str(uuid.uuid4())
+        packet=dict(jsonrpc="2.0",id=47,method="tools/call",
+                    params=dict(name="node_save_cleanup",arguments=dict(
+                        node="local",policy=settings,request_id=request_id)))
+        reply=machine(self.owner,immediate,"mcp",packet)["result"]
+        self.assertFalse(reply["isError"],reply)
+        requested=json.loads(reply["content"][0]["text"])
+        self.assertEqual(requested["state"],"pending")
+        self.assertEqual(requested["summary"],guarded["summary"])
+        self.owner.node("save-cleanup",operation(policy=before["policy"]))
+        self.owner.send("panel/decision",dict(id=request_id,approve=True),400)
+        self.assertEqual(self.owner.node("cleanup-policy")["policy"],before["policy"])
+        self.owner.node("save-cleanup",operation(policy=before["policy"],expected_revision=before["revision"]),400)
+
     def test_owner_reviews_all_project_and_domain_filters_before_proxy_logging(self):
         _,token=self.issue(policy(zones=["requests"],rights=["read","change"],mode="allow"))
         initial=self.owner.node("access-log-settings")
@@ -280,6 +319,16 @@ class Delegation(unittest.TestCase):
             machine(self.owner,token,"control/panel/"+action,request,403)
             machine(self.owner,token,"control/nodes/local/"+action,request,403)
 
+    def test_failed_service_commands_audit_only_valid_docker_names(self):
+        for name in ["w"*size for size in (64,65,89,128,129)] + ["broken/name","a..b"]:
+            target="docker:"+name
+            self.owner.node("service-control",operation(id=target,action="stop"),400)
+            entry=self.owner.node("events",dict(kind="error"))[0]["message"]
+            if len(name)<=128 and name.isalnum():
+                self.assertIn(target,entry)
+            else:
+                self.assertNotIn(target,entry)
+
     def test_placement_preview_separates_optional_transport_ids_from_configuration(self):
         from automation_scenarios import FakeExecutor
 
@@ -317,9 +366,196 @@ class Delegation(unittest.TestCase):
             pending=machine(panel,token,"control/panel/placement-start",install,202)
             self.assertEqual(pending["state"],"pending")
             self.assertIn("fixture:1",pending["summary"].values())
+            self.assertIn("local",pending["summary"]["Серверы назначения"])
+            self.assertNotIn("Исходный сервер",pending["summary"])
+            self.assertNotIn("Параллельный запуск",pending["summary"])
             self.assertLessEqual(pending["expires"],result["created"]+600)
             panel.send("panel/decision",dict(id=install["request_id"],approve=False))
             self.assertNotIn("deploy",executor.actions)
+
+    def test_owner_checks_parallel_launch_and_the_actual_source_before_stop(self):
+        import socket
+        import tempfile
+        from agent_scenarios import agent, join
+        from automation_scenarios import FakeExecutor
+
+        class Executor(FakeExecutor):
+            def response(self, msg):
+                op = msg["op"]
+                if op == "preview":
+                    return dict(changes=[], deployment_review={"Образ":"demo:stable"})
+                if op == "check_worker_source":
+                    return True
+                if op == "check_instance":
+                    return dict(verified=True,images_verified=True)
+                if op == "deploy":
+                    self.actions.append(op)
+                    self.item = dict(config=msg["config"],runtime=dict(release=self.release,
+                                     revision="",running=True,targets=["docker:fixture"],changed=14))
+                    return self.item
+                if op == "lifecycle":
+                    self.actions.append((msg["id"],msg["action"]))
+                    self.item["runtime"]["running"] = self.online = False
+                    return self.item
+                return super().response(msg)
+
+        def executor(name):
+            path = str(self.db.parent/name)
+            handler = Executor()
+            handler.features.append("apps")
+            broker = handler.start(path)
+            self.addCleanup(broker.server_close)
+            self.addCleanup(broker.shutdown)
+            return handler, path
+
+        source, remote = executor("source.sock")
+        target, local = executor("target.sock")
+        source.release = "b"*32
+        with serve("--broker",local) as (panel,code,_), tempfile.TemporaryDirectory() as home:
+            panel.enroll(code)
+            with socket.socket() as available:
+                available.bind(("127.0.0.1",0))
+                address=f"127.0.0.1:{available.getsockname()[1]}"
+            invite = panel.send("panel/invite",dict(name="source-peer",address=address,local=True,
+                                                     control=True,updates=False))
+            join(home,invite["code"],"--control")
+            with agent(home,"--broker",remote):
+                for _ in range(150):
+                    peer=next((v for v in panel.send("panel/nodes") if v["id"]!="local"
+                               and v["online"] and v["snapshot"]["ts"]),None)
+                    if peer:
+                        break
+                    time.sleep(.1)
+                self.assertTrue(peer)
+                remote_id = peer["id"]
+                cfg = dict(project="worker",instance="prod",method="docker",source="demo:stable",
+                           port=0,env={"TOKEN":"private-worker-value"})
+                panel.send("nodes/"+remote_id+"/deploy",operation(config=cfg))
+                rights = policy(zones=["applications"],rights=["read","install","change"],
+                                targets=[dict(node=remote_id),dict(node="local")],mode="allow")
+                token = panel.send("panel/api-keys",dict(action="create",name="release",policy=rights))["token"]
+                group = dict(mode="deploy",targets=[remote_id,"local"],config=cfg|dict(project="new-group"))
+                preview = machine(panel,token,"control/panel/placement-review",group)
+                self.assertTrue(preview["parallel_required"])
+                group_request = operation(id=preview["id"],config=group["config"],confirm_parallel=True)
+                pending = machine(panel,token,"control/panel/placement-start",group_request,202)
+                group_info = pending["summary"]
+                self.assertNotIn("Исходный сервер",group_info)
+                self.assertNotIn("Источник при проверке",group_info)
+                self.assertIn("дважды",group_info["Параллельный запуск"])
+                for node_id in group["targets"]:
+                    self.assertIn(node_id,group_info["Серверы назначения"])
+                panel.send("panel/decision",dict(id=pending["operation_id"],approve=False))
+
+                query = dict(mode="move",targets=["local"],source=remote_id,instance="worker:prod",data_ready=True)
+                plan = machine(panel,token,"control/panel/placement-review",query)
+                self.assertTrue(plan["parallel_required"])
+
+                def proposals(action, **consent):
+                    path="control/panel/placement-"+action
+                    machine(panel,token,path,operation(id=plan["id"]),400)
+                    approved=operation(id=plan["id"],**consent)
+                    first=machine(panel,token,path,approved,202)
+                    args=operation(id=plan["id"],**consent)
+                    packet=dict(jsonrpc="2.0",id=3,method="tools/call",
+                                params=dict(name="panel_placement_"+action,arguments=args))
+                    reply=machine(panel,token,"mcp",packet)["result"]
+                    self.assertFalse(reply["isError"],reply)
+                    second=json.loads(reply["content"][0]["text"])
+                    inbox=panel.send("panel/inbox")["items"]
+                    for proposal in (first,second):
+                        self.assertEqual(proposal["state"],"pending")
+                        owner=next(v for v in inbox if v.get("operation_id")==proposal["operation_id"])
+                        self.assertTrue(owner["can_decide"])
+                        self.assertEqual(owner["summary"],first["summary"])
+                        self.assertEqual(owner["summary"],proposal["summary"])
+                        self.assertNotIn("private-worker-value",json.dumps([owner,proposal]))
+                    details=first["summary"]
+                    self.assertEqual(details["Инстанс"],"worker:prod")
+                    self.assertIn("source-peer",details["Исходный сервер"])
+                    self.assertIn(remote_id,details["Исходный сервер"])
+                    self.assertIn("local",details["Серверы назначения"])
+                    self.assertEqual(details["Источник при проверке"],"Работает")
+                    return details, first["operation_id"], second["operation_id"]
+
+                machine(panel,token,"control/panel/placement-stop",operation(id=plan["id"],confirm_stop=True),400)
+                details, first, second = proposals("start",confirm_parallel=True)
+                self.assertIn("дважды",details["Параллельный запуск"])
+                self.assertIn("продолжит работать",details["Последствия"])
+                self.assertEqual(target.actions,[])
+                panel.send("panel/decision",dict(id=first,approve=True))
+                for _ in range(100):
+                    current=panel.send("panel/placements",dict(id=plan["id"]))
+                    if current["state"]!="running":
+                        break
+                    time.sleep(.05)
+                self.assertEqual(current["state"],"done",current)
+                panel.send("panel/decision",dict(id=second,approve=True),400)
+                self.assertEqual(target.actions,["deploy"])
+                details, first, second = proposals("stop",confirm_stop=True)
+                self.assertNotIn("Параллельный запуск",details)
+                self.assertIn("остановится только исходный",details["Последствия"])
+                self.assertEqual(details["Релиз назначения"],target.release)
+                self.assertEqual(source.actions,["deploy"])
+                panel.send("panel/decision",dict(id=second,approve=True))
+                panel.send("panel/decision",dict(id=first,approve=True),400)
+                self.assertEqual(source.actions,["deploy",("worker:prod","stop")])
+                self.assertEqual(target.actions,["deploy"])
+
+    def test_editing_api_keys_checks_the_open_version_and_never_implicitly_grants_new_operations(self):
+        def keys(action,expected=200,**fields):
+            return self.owner.send("panel/api-keys",dict(action=action,**fields),expected)
+        original=keys("create",name="operator",policy=policy(zones=["services","applications"]))
+        identifier=original["key"]["id"]
+        token=original["token"]
+        def current():
+            return next(row for row in keys("list")["keys"] if row["id"]==identifier)
+        # A previous release granted services.read but knew nothing of Docker
+        # log settings. Simulate this stored snapshot in the disposable DB.
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE kv SET v=json_set(v,'$.policy.operations',json(?)) WHERE k=?",
+                       (json.dumps(["node.services"]),"api-key:"+identifier))
+        old=current()
+        self.assertIn("version",old)
+        self.assertNotIn("hash",old)
+        self.assertEqual(old["policy"]["operations"],["node.services"])
+        def denied():
+            machine(self.owner,token,"control/nodes/local/docker-logs",{},403)
+            self.assertNotIn("/nodes/{node}/docker-logs",machine(self.owner,token,"openapi.json")["paths"])
+        denied()
+        for stale in [{},{"version":None},{"version":""},{"version":True},{"version":old["version"]+1}]:
+            keys("edit",400,id=identifier,name="stale",policy=policy(),**stale)
+        changed=keys("edit",id=identifier,name="renamed",version=old["version"])["key"]
+        self.assertEqual(changed["policy"],old["policy"])
+        self.assertEqual(changed["expires"],old["expires"])
+        denied()
+        # Re-submit the same zones without an operations field, as older UIs
+        # did on every edit. Only an explicit grant may extend the snapshot.
+        expiry=int(time.time())+3600
+        unchanged=keys("edit",id=identifier,name=changed["name"],version=changed["version"],
+                  expires=expiry,policy=policy(zones=["services","applications"]))["key"]
+        self.assertEqual(unchanged["policy"],old["policy"])
+        self.assertEqual(unchanged["expires"],expiry)
+        scope=keys("edit",id=identifier,version=unchanged["version"],name="limited",
+                   policy=policy(zones=["services"]))["key"]
+        self.assertEqual(scope["policy"]["operations"],["node.services"])
+        for action in ["rotate","revoke"]:
+            keys(action,400,id=identifier,version=old["version"])
+            keys(action,400,id=identifier,version=None)
+        keys("edit",400,id=identifier,name="stale",version=old["version"],policy=old["policy"])
+        self.assertEqual(current(),scope)
+        denied()
+        for operations in [["node.deploy"],["node.services"],["node.docker-logs","node.docker-logs"],None]:
+            keys("edit",400,id=identifier,version=scope["version"],name="limited",add_operations=operations)
+        increased=keys("edit",id=identifier,version=scope["version"],name="limited",
+                       add_operations=["node.docker-logs"])["key"]
+        self.assertIn("node.docker-logs",increased["policy"]["operations"])
+        self.assertFalse(any("deploy" in name for name in increased["policy"]["operations"]))
+        rotated=keys("rotate",id=identifier,version=increased["version"])
+        machine(self.owner,token,"control/capabilities",expected=401)
+        keys("revoke",400,id=identifier,version=increased["version"])
+        keys("revoke",id=identifier,version=rotated["key"]["version"])
+        machine(self.owner,rotated["token"],"control/capabilities",expected=401)
 
     def test_write_keys_default_to_ninety_days_without_granting_indefinite_writes(self):
         create = lambda body, status=200: self.owner.send("panel/api-keys",dict(action="create",name="operator") | body,status)
@@ -329,8 +565,8 @@ class Delegation(unittest.TestCase):
         create(dict(policy=permission,expires=0),400)
         readonly = create(dict(policy=policy(),expires=0))["key"]
         self.assertEqual(readonly["expires"],0)
-        self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",policy=permission,expires=0),400)
-        upgraded=self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",policy=permission))["key"]
+        self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",version=readonly["version"],policy=permission,expires=0),400)
+        upgraded=self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",version=readonly["version"],policy=permission))["key"]
         self.assertAlmostEqual(upgraded["expires"]-time.time(),90*86400,delta=8)
 
     def test_prerelease_track_requires_permission_and_cannot_self_approve(self):
@@ -389,6 +625,58 @@ class Delegation(unittest.TestCase):
                 self.assertNotIn("dns",rows["alpha:prod"])
             else:
                 self.assertEqual(rows["alpha:prod"]["dns"],dns)
+
+    def test_scoped_member_receives_client_availability_without_node_metrics(self):
+        from automation_scenarios import FakeExecutor
+
+        class Fixture(FakeExecutor):
+            def response(self, msg):
+                if msg["op"] == "host_space":
+                    return {"privileges":{"enabled":self.features,"review":False}}
+                return super().response(msg)
+
+        for enabled in (False,True):
+            executor=Fixture()
+            if enabled:
+                executor.features.append("clients")
+            path=str(self.db.parent / ("readiness-"+str(int(enabled))+".sock"))
+            broker=executor.start(path)
+            self.addCleanup(broker.server_close)
+            self.addCleanup(broker.shutdown)
+            with serve("--broker",path) as (panel,code,_):
+                panel.enroll(code)
+                for _ in range(75):
+                    info=panel.send("panel/nodes")[0]["snapshot"].get("privileges")
+                    if info is not None:
+                        break
+                    time.sleep(.04)
+                self.assertEqual(info["enabled"],executor.features)
+                scoped=policy(targets=[dict(node="local",project="office",instance="prod")],
+                              zones=["applications","clients"])
+                def member(name,grant):
+                    invite=panel.send("panel/team",dict(action="invite",name=name,role="operator",policy=grant))
+                    client=Panel(panel.base)
+                    client.token=client.send("auth/join",dict(name=name,code=invite["code"],password="only-temporary-owner"))["token"]
+                    return client
+                client=member("scoped",scoped)
+                node=client.send("panel/my-access")["nodes"][0]
+                self.assertEqual(node["clients_enabled"],enabled)
+                self.assertNotIn("snapshot",node)
+                self.assertNotIn("privileges",node)
+                client.node("overview",expected=403)
+                client.node("client-list",dict(id="office:test"),403)
+                for name,grant in [
+                    ("reader",scoped|dict(zones=["applications"])),
+                    ("denied",scoped|dict(rules=[dict(node="local",resource="office:prod",operation="node.client-list",mode="deny")]))
+                ]:
+                    restricted=member(name,grant)
+                    self.assertNotIn("clients_enabled",restricted.send("panel/my-access")["nodes"][0])
+                    restricted.node("client-list",dict(id="office:prod"),403)
+                token=panel.send("panel/api-keys",dict(action="create",name="machine",
+                    policy=scoped|dict(zones=["servers","applications","clients"])))["token"]
+                rows=machine(panel,token,"control/panel/nodes",{})
+                self.assertNotIn("snapshot",rows[0])
+                self.assertNotIn("clients_enabled",rows[0])
 
     def test_scoped_login_invite_revoke_and_server_side_filters(self):
         for project in ("shop","other"):
@@ -456,6 +744,11 @@ class Delegation(unittest.TestCase):
             return machine(self.owner,key,"mcp",body)["result"]
         self.assertIn("Встроенный",api(token,"catalog-status")["active"]["label"])
         self.assertFalse(api(token,"backup-status")["executor"])
+        _,storage=self.issue(policy(zones=["backup-storage","backups"],
+                                    rights=["read","change","delete"],mode="allow",full_spec=True))
+        api(storage,"backup-trim",operation(id="shop:prod",snapshot="a"*64,destination="b"*64,confirm=True),403)
+        self.assertTrue(rpc(storage,"backup-trim")["isError"])
+        self.assertNotIn("/nodes/{node}/backup-trim",machine(self.owner,storage,"openapi.json")["paths"])
         for op in ["catalog-status","backup-status"]:
             self.assertFalse(rpc(token,op)["isError"])
             self.assertTrue(rpc(none,op)["isError"])
@@ -555,6 +848,11 @@ class Delegation(unittest.TestCase):
         spec = machine(self.owner, full, "openapi.json")
         self.assertEqual(spec["x-operation-count"], len(ops))
         schemas = tools(full)
+        self.assertIn("id", schemas["node_docker_logs"]["required"])
+        for name in ("node_preview", "node_deploy"):
+            rotation=schemas[name]["properties"]["config"]["properties"]["log_rotation"]
+            self.assertEqual(set(rotation["required"]),{"size_mib","files"})
+            self.assertFalse(rotation["additionalProperties"])
         for row in ops:
             node = row["scope"] == "node"
             name = row["scope"] + "_" + row["name"].replace("-", "_")
@@ -617,6 +915,83 @@ class Delegation(unittest.TestCase):
         self.owner.send("panel/api-keys",dict(action="revoke",id=identifier))
         machine(self.owner,changed["token"],"control/capabilities",expected=401)
 
+    def pause_plan(self, operation_kind="inventory"):
+        job = self.owner.send("panel/job-save", {"job": dict(title="Review", action=operation_kind,
+            cron=f"0 {(time.gmtime().tm_hour + 6) % 24} * * *", zone="UTC", targets=["local"])})
+        _, key = self.issue(policy(zones=["automation"], rights=["read", "change"], mode="ask"))
+        action = "control/panel/job-pause"
+        query = operation(id=job["id"], revision=job["revision"], paused=True)
+        proposal = machine(self.owner, key, action, query, 202)
+        self.assertEqual(proposal["state"], "pending")
+        return key, action, query, dict(id=proposal["operation_id"], approve=True)
+
+    def test_decision_audit_failure_never_consumes_or_starts_the_approval(self):
+        key, action, query, decision = self.pause_plan()
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER reject_review BEFORE INSERT ON events
+                WHEN NEW.kind='operation' AND (instr(NEW.message,'Одобрено') OR instr(NEW.message,'Отклонено'))
+                BEGIN SELECT RAISE(FAIL,'review unavailable'); END""")
+        try:
+            for approve in (True, False):
+                self.owner.send("panel/decision", decision | dict(approve=approve), 400)
+                self.assertFalse(self.owner.send("panel/jobs")["jobs"][0]["paused"])
+                self.assertEqual(machine(self.owner, key, action, query, 202)["state"], "pending")
+                self.assertEqual(self.owner.send("panel/inbox")["decisions"], 1)
+        finally:
+            with sqlite3.connect(self.db) as db:
+                db.execute("DROP TRIGGER reject_review")
+        completed = self.owner.send("panel/decision", decision)
+        self.assertEqual(completed["state"], "done")
+        self.assertEqual(machine(self.owner, key, action, query)["state"], "done")
+        self.assertTrue(self.owner.send("panel/jobs")["jobs"][0]["paused"])
+
+    def test_completion_retries_only_the_receipt_and_reports_unrecoverable_writes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                key, action, query, decision = self.pause_plan("updates" if persistent else "inventory")
+                status = "control/operations/" + decision["id"]
+                with sqlite3.connect(self.db) as db:
+                    db.execute("""CREATE TRIGGER block_receipt BEFORE UPDATE ON kv
+                        WHEN OLD.k GLOB 'receipt:*' AND json_extract(OLD.v,'$.state')='running'
+                        BEGIN SELECT RAISE(FAIL,'result unavailable'); END""")
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        request = pool.submit(self.owner.send, "panel/decision", decision)
+                        deadline = time.monotonic() + 6
+                        while time.monotonic() < deadline:
+                            with sqlite3.connect(self.db) as db:
+                                paused = db.execute("SELECT json_extract(v,'$.paused') FROM kv WHERE k=?",
+                                                    ("job:" + query["id"],)).fetchone()[0]
+                            if paused:
+                                break
+                            time.sleep(.015)
+                        self.assertTrue(paused)
+                        if not persistent:
+                            time.sleep(.1)
+                            self.assertEqual(machine(self.owner,key,status)["state"],"running")
+                            with sqlite3.connect(self.db) as db:
+                                db.execute("DROP TRIGGER block_receipt")
+                        reply = request.result(timeout=6)
+                finally:
+                    with sqlite3.connect(self.db) as db:
+                        db.execute("DROP TRIGGER IF EXISTS block_receipt")
+                expected = "unknown" if persistent else "done"
+                self.assertEqual(reply["state"], expected)
+                self.assertEqual(machine(self.owner,key,status)["state"],expected)
+                self.assertEqual(machine(self.owner,key,action,query)["state"],expected)
+                self.owner.send("panel/decision",decision,400)
+                inbox = self.owner.send("panel/inbox")
+                row = next(item for item in inbox["items"] if item.get("operation_id") == decision["id"])
+                self.assertEqual(row["state"],expected)
+                self.assertEqual(row["id"], decision["id"] + "-" + expected)
+                self.assertFalse(row["can_decide"])
+                if persistent:
+                    self.assertIn("Проверьте", row["result"]["error"])
+                with sqlite3.connect(self.db) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='schedule' AND message LIKE '%На паузе%'").fetchone()[0],
+                                     2 if persistent else 1)
+
     def test_read_receipt_never_approves_and_retries_are_idempotent(self):
         rights=policy(zones=["panel"],rights=["read","change"],mode="ask")
         identifier,token=self.issue(rights)
@@ -655,7 +1030,8 @@ class Delegation(unittest.TestCase):
         self.owner.node("save-storage",dict(minutes=1,request_id=str(uuid.uuid4())))
         self.assertEqual(machine(self.owner,token,path,dict(minutes=5,request_id=req))["state"],"done")
         self.assertEqual(self.owner.node("storage")["minutes"],1)
-        self.owner.send("panel/api-keys",dict(action="edit",id=key,name="readonly",policy=policy()))
+        version=next(v["version"] for v in self.owner.send("panel/api-keys", {"action":"list"})["keys"] if v["id"]==key)
+        self.owner.send("panel/api-keys",dict(action="edit",id=key,name="readonly",version=version,policy=policy()))
         machine(self.owner,token,path,dict(minutes=1,request_id=str(uuid.uuid4())),403)
         self.owner.send("panel/api-keys",dict(action="create",name="past",expires=int(time.time())-10,policy=policy()),400)
 

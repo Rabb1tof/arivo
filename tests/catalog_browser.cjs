@@ -42,13 +42,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     ports: [],
     domains: ['app.example.org'],
     variables: ['DB_PASSWORD'],
-    runtime: { release: 'a'.repeat(32), running: true, targets: [], changed: 1000 },
+    runtime: {
+      release: 'a'.repeat(32),
+      lineage: 'a'.repeat(32),
+      running: true,
+      targets: [],
+      changed: 1000,
+    },
   };
   const status = {
     executor: true,
     installed: true,
     destination: 'd'.repeat(64),
     data_verification: true,
+    backup_protocol: 2,
     local: '/var/backups/arivo',
     settings: null,
     items: [],
@@ -167,11 +174,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     }
     if (op === 'backup-create') {
       assert.equal(body.release, app.runtime.release);
+      assert.equal(body.lineage, app.runtime.lineage);
       assert.equal(body.destination, status.destination);
       assert.equal(body.running, app.runtime.running);
       const saved = {
         id,
         snapshot: 'b'.repeat(64),
+        lineage: app.runtime.lineage,
         created: 1770000000,
         checked: 0,
         volumes: ['data'],
@@ -187,6 +196,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       if (app.template === 'headscale') assert.equal(body.keep, false);
       status.items[0].checked = 1770000040;
       return send({
+        item: { ...status.items[0], retention_pending: body.keep === false },
         result: { data_verified: true, services: 3, volumes: 1, databases: 1, port: 5678 },
       });
     }
@@ -247,6 +257,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('backup-restore').click();
     await field('keep').waitFor();
     await submit();
+    await by('dialog')
+      .getByText(/Повторите только очистку/)
+      .waitFor();
     app.template = 'headscale';
     await act('backup-finish').click();
     await by('[data-ephemeral=yes] [data-action=backup-restore]').click();

@@ -6,7 +6,26 @@
 
 ## [0.18.0 · Серверы, доступ и SSH](https://github.com/Rabb1tof/arivo/milestone/18)
 
-Один накопительный предрелиз объединяет управление серверами, работу с SSH и обновлённую документацию. Этапы ниже задают порядок работы. Отдельно устанавливать промежуточные версии не требуется.
+### 0.18.0-rc.2
+
+Один накопительный предрелиз объединяет обращения пользователей, повторную проверку прав оператора и замечания ревью V01–V38. [Что изменится при обновлении и как проверить результат](review-0.18-rc2.md).
+
+| Область | Что проверить | Задачи |
+| --- | --- | --- |
+| Расписание и очистка | Ежедневный отчёт по Москве, разовая проверка, выбор источников, отдельное подтверждение автоматического удаления. Старое подтверждение утрачивает силу после сохранения. | [#140](https://github.com/Rabb1tof/arivo/issues/140) · [#141](https://github.com/Rabb1tof/arivo/issues/141) · [#137](https://github.com/Rabb1tof/arivo/issues/137) · [#154](https://github.com/Rabb1tof/arivo/issues/154) · [#157](https://github.com/Rabb1tof/arivo/issues/157) · [#160](https://github.com/Rabb1tof/arivo/issues/160) |
+| Логи и обращения | Ротация Docker, просмотр служебных записей по запросу, фильтры, группы обращений и подробности User-Agent. | [#148](https://github.com/Rabb1tof/arivo/issues/148) · [#152](https://github.com/Rabb1tof/arivo/issues/152) · [#139](https://github.com/Rabb1tof/arivo/issues/139) · [#151](https://github.com/Rabb1tof/arivo/issues/151) |
+| SSH и Linux | Выдача ключа из карточки, адрес подключения, диагностика, терминал, правила SSH и Fail2ban, повторное создание группы с новым GID. | [#142](https://github.com/Rabb1tof/arivo/issues/142) · [#143](https://github.com/Rabb1tof/arivo/issues/143) · [#144](https://github.com/Rabb1tof/arivo/issues/144) · [#145](https://github.com/Rabb1tof/arivo/issues/145) · [#147](https://github.com/Rabb1tof/arivo/issues/147) · [#131](https://github.com/Rabb1tof/arivo/issues/131) |
+| События входа | История после паузы, одновременные входы, быстрая доставка и открытие колокольчика во время опроса. | [#146](https://github.com/Rabb1tof/arivo/issues/146) · [#130](https://github.com/Rabb1tof/arivo/issues/130) · [#168](https://github.com/Rabb1tof/arivo/issues/168) · [#167](https://github.com/Rabb1tof/arivo/issues/167) |
+| Доступ и интерфейс | Проверка прав оператора и владельца, ключи API, выход из панели, закрытие окон и кнопки в строках портов. | [#115](https://github.com/Rabb1tof/arivo/issues/115) · [#165](https://github.com/Rabb1tof/arivo/issues/165) · [#169](https://github.com/Rabb1tof/arivo/issues/169) · [#170](https://github.com/Rabb1tof/arivo/issues/170) · [#149](https://github.com/Rabb1tof/arivo/issues/149) · [#150](https://github.com/Rabb1tof/arivo/issues/150) |
+| Резервные копии | Последняя проверенная копия, сверка приложения, период простоя, свежий адрес после старта. Повтор проверки существующего снимка и завершение очистки restic. | [#120](https://github.com/Rabb1tof/arivo/issues/120) · [#121](https://github.com/Rabb1tof/arivo/issues/121) · [#127](https://github.com/Rabb1tof/arivo/issues/127) · [#132](https://github.com/Rabb1tof/arivo/issues/132) · [#155](https://github.com/Rabb1tof/arivo/issues/155) · [#158](https://github.com/Rabb1tof/arivo/issues/158) · [#166](https://github.com/Rabb1tof/arivo/issues/166) |
+| Развёртывание | Закрепление ревизии Git, привязка образов, длинные имена Compose, адреса и пути при восстановлении. | [#162](https://github.com/Rabb1tof/arivo/issues/162) · [#122](https://github.com/Rabb1tof/arivo/issues/122) · [#124](https://github.com/Rabb1tof/arivo/issues/124) · [#125](https://github.com/Rabb1tof/arivo/issues/125) · [#135](https://github.com/Rabb1tof/arivo/issues/135) · [#156](https://github.com/Rabb1tof/arivo/issues/156) |
+| Перенос | Состояние и образ фонового приложения, совместимость агентов и защита данных в процессе копирования. | [#123](https://github.com/Rabb1tof/arivo/issues/123) · [#136](https://github.com/Rabb1tof/arivo/issues/136) · [#159](https://github.com/Rabb1tof/arivo/issues/159) · [#164](https://github.com/Rabb1tof/arivo/issues/164) |
+| Обновление и подтверждения | Проверка фактического результата после потери связи, защита аварийного комплекта и завершение обновления после запоздалого старта. | [#126](https://github.com/Rabb1tof/arivo/issues/126) · [#133](https://github.com/Rabb1tof/arivo/issues/133) · [#153](https://github.com/Rabb1tof/arivo/issues/153) · [#161](https://github.com/Rabb1tof/arivo/issues/161) |
+| Мониторинг и оповещения | Порядок доставки, пропуски измерений, статусы Telegram, отзыв доступа и защита от повторной отправки после сбоя записи. | [#128](https://github.com/Rabb1tof/arivo/issues/128) · [#129](https://github.com/Rabb1tof/arivo/issues/129) · [#134](https://github.com/Rabb1tof/arivo/issues/134) · [#138](https://github.com/Rabb1tof/arivo/issues/138) · [#163](https://github.com/Rabb1tof/arivo/issues/163) |
+
+### 0.18.0-rc.1
+
+В первую сборку вошли управление серверами, работа с SSH и обновлённая документация. Устанавливать её отдельно перед rc.2 не требуется.
 
 | Этап | Результат | Задачи |
 | --- | --- | --- |

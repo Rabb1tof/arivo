@@ -7,6 +7,31 @@ pub(crate) fn enabled() -> bool {
     store::restic().is_file()
 }
 
+#[test]
+fn temporary_migration_keeps_rc1_payloads_and_never_transfers_a_schedule_identity() -> Result<()> {
+    let mut origin: Deployment = serde_json::from_value(json!({
+        "config":{"project":"demo","instance":"prod","method":"compose","service":"web","source":"compose.yaml"},
+        "runtime":{"release":"a".repeat(32),"running":true,"targets":["docker:web"],"revision":"","changed":42}
+    }))?;
+    let legacy = serde_json::to_value(&origin)?;
+    assert!(legacy["runtime"].get("lineage").is_none());
+    let fingerprint = origin.fingerprint()?;
+    assert_eq!(origin.runtime.lineage(), origin.runtime.release);
+    origin.runtime.lineage = "b".repeat(32);
+    let copy = transfer_copy(origin.clone());
+    assert_eq!(serde_json::to_value(&copy)?, legacy);
+    assert_eq!(copy.fingerprint()?, fingerprint);
+    assert_ne!(copy.fingerprint()?, origin.fingerprint()?);
+    let empty: Snapshot =
+        serde_json::from_value(json!({"id":"demo:prod","release":"a".repeat(32),
+        "fingerprint":fingerprint,"created":42,"volumes":[],"exports":[],"bytes":42}))?;
+    let ticket = serde_json::to_value(&empty)?;
+    for key in ["lineage", "verification", "retention_pending"] {
+        assert!(ticket.get(key).is_none());
+    }
+    Ok(())
+}
+
 pub(crate) async fn source(stream: &mut UnixStream, input: Value) -> Result<()> {
     let info: Source = serde_json::from_value(input)?;
     let server = tempfile::tempdir()?;

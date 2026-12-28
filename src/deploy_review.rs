@@ -46,6 +46,7 @@ pub(super) fn require_unchanged(old: &Deployment, next: &Config, child: bool) ->
 pub(super) struct Files {
     pub compose: Option<String>,
     pub builds: BTreeMap<String, String>,
+    needs_registry_pins: bool,
 }
 
 pub(crate) struct BuildInput {
@@ -164,6 +165,8 @@ pub(super) fn git_files(cfg: &Config, base: &Path) -> Result<Files> {
                 if let Some((folder, file)) = service_build(&plan, service) {
                     let input = build_input(&inside(&context, folder)?, file)?;
                     files.builds.insert(name.clone(), input.stamp);
+                } else if !matches!(plan.pull.get(name), Some(crate::compose::Pull::Always)) {
+                    files.needs_registry_pins = true;
                 }
             }
         }
@@ -183,6 +186,15 @@ pub(super) fn verify_files(
         );
         if let Some(source) = &files.compose {
             ensure!(*source == digest(frozen_compose(root, old)?), REVIEW);
+            // Without the old receipt an automatic update could only guess
+            // which image a mutable registry tag meant on the last launch.
+            ensure!(
+                !files.needs_registry_pins
+                    || control_dir(root, old)
+                        .join("compose-images.json")
+                        .try_exists()?,
+                "Нет подтверждённых образов предыдущего релиза. Сверьте образы в настройках запуска и подтвердите развёртывание вручную"
+            );
         }
     }
     Ok(files.compose.clone())
@@ -444,6 +456,9 @@ fn fields(
     if !cfg.directory.is_empty() {
         add(&mut fields, "Папка", cfg.directory.clone());
     }
+    if let Some(rotation) = cfg.log_rotation {
+        add(&mut fields, "Ротация логов Docker", rotation.summary());
+    }
     if cfg.method != Method::Compose {
         if cfg.method == Method::Docker && !cfg.repo.is_empty() {
             let stamp = file_field(
@@ -491,6 +506,26 @@ fn fields(
         );
         add(&mut fields, "Основной сервис", plan.selected.clone());
         for (name, service) in services {
+            if plan.declared_logs.contains(name) {
+                use crate::util::field;
+                let v = &service["logging"];
+                let options = &v["options"];
+                add(
+                    &mut fields,
+                    &format!("Логи Compose · {name}"),
+                    format!(
+                        "{} · {} × {} · сжатие {}",
+                        field(v, "driver"),
+                        field(options, "max-size"),
+                        field(options, "max-file"),
+                        match field(options, "compress") {
+                            "true" => "включено",
+                            "false" => "выключено",
+                            _ => "по умолчанию",
+                        }
+                    ),
+                );
+            }
             if let Some((context, path)) = service_build(&plan, service) {
                 let folder = base
                     .map(|dir| inside(&compose_folder(dir, cfg)?, context))

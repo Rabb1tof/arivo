@@ -254,6 +254,68 @@ input.rel-pick {
 .component-grid {
   min-width: 0;
 }
+#request-entries .request-group {
+  padding: 0;
+  border: 0;
+}
+.request-group > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.request-group > summary::-webkit-details-marker {
+  display: none;
+}
+.request-group[open] > summary {
+  background: var(--hover);
+}
+.request-count {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: 10px;
+  color: var(--text);
+  font-size: 0.875rem;
+}
+.request-count::after {
+  content: '';
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  width: 7px;
+  height: 7px;
+  margin: 0 3px 4px 10px;
+  transform: rotate(45deg);
+}
+.request-group[open] .request-count::after {
+  transform: rotate(225deg);
+  margin-bottom: -2px;
+}
+.request-event {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  width: 100%;
+  gap: 8px;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 12px 14px;
+  text-align: left;
+  min-height: 44px;
+  color: var(--text);
+  font-size: 0.9rem;
+}
+.request-event:hover {
+  background: var(--hover);
+}
+.request-agent code {
+  display: block;
+  white-space: pre-wrap;
+  margin-top: 10px;
+}
+@media (max-width: 680px) {
+  .request-event {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}
 [data-form='scheduled-job'] fieldset {
   margin: 0;
   border: 1px solid var(--line);

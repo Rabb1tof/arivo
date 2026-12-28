@@ -45,13 +45,75 @@ pub struct Key {
 
 impl Key {
     fn public(&self) -> Value {
-        json!({"id":self.id,"name":self.name,"created":self.created,"expires":self.expires,
+        json!({"id":self.id,"name":self.name,"version":self.version,"created":self.created,"expires":self.expires,
             "expired":self.expires>0&&self.expires<=now(),"policy":self.policy,"writes":has_writes(&self.policy)})
     }
     fn issue(&mut self) -> String {
         let token = format!("arivo_k_{}.{}", self.id.simple(), random_token(32));
         self.hash = digest(&token);
         token
+    }
+
+    fn update_policy(&mut self, data: &Value, nodes: &Value, create: bool) -> Result<()> {
+        let mut policy: Policy = match data.get("policy") {
+            Some(raw) => {
+                serde_json::from_value(raw.clone()).context("Проверьте параметры доступа")?
+            }
+            None if create => bail!("Укажите права ключа"),
+            None if data.get("add_operations").is_none() => return Ok(()),
+            None => self.policy.clone(),
+        };
+        // A metadata-only edit from an older form can still repeat the
+        // original policy. Never use a caller-supplied operations list.
+        policy.operations.clone_from(&self.policy.operations);
+        if !create
+            && data.get("add_operations").is_none()
+            && serde_json::to_value(&policy)? == serde_json::to_value(&self.policy)?
+        {
+            return Ok(());
+        }
+        policy.prepare(nodes)?;
+        if !create {
+            let mut add: Vec<String> = match data.get("add_operations") {
+                Some(value) => serde_json::from_value(value.clone())
+                    .context("Проверьте выбранные новые действия")?,
+                None => Vec::new(),
+            };
+            // Grant the reviewed catalogue for new zone/right pairs. Keep
+            // existing pairs at their issued snapshot unless the owner
+            // explicitly names the extra actions in this versioned edit.
+            for op in OPS {
+                if self.policy.zones.iter().any(|zone| zone == op.zone)
+                    && self.policy.rights.iter().any(|right| right == op.right)
+                {
+                    let id = op.id();
+                    if !self.policy.operations.contains(&id) && policy.operations.contains(&id) {
+                        if let Some(index) = add.iter().position(|item| item == &id) {
+                            add.remove(index);
+                        } else {
+                            policy.operations.retain(|item| item != &id);
+                        }
+                    }
+                }
+            }
+            ensure!(
+                add.is_empty(),
+                "Список новых действий изменился. Откройте настройки ключа заново"
+            );
+            ensure!(
+                !policy.operations.is_empty(),
+                "Не осталось разрешённых действий. Проверьте зоны доступа"
+            );
+            ensure!(
+                policy
+                    .rules
+                    .iter()
+                    .all(|rule| policy.operations.contains(&rule.operation)),
+                "Правило относится к действию, которого нет у этого ключа. Проверьте доступ отдельно"
+            );
+        }
+        self.policy = policy;
+        Ok(())
     }
     pub async fn active(db: &Store, id: Uuid) -> Result<Self> {
         db.load::<Self>(&format!("api-key:{id}"))
@@ -97,23 +159,36 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
         }
     } else {
         let id = Uuid::parse_str(text(data, "id")?)?;
-        db.load::<Key>(&format!("api-key:{id}"))
+        let key = db
+            .load::<Key>(&format!("api-key:{id}"))
             .await?
-            .context("Ключ не найден")?
+            .filter(|key| key.id == id)
+            .context("Ключ не найден")?;
+        // All management calls hold Control::administration through save.
+        // Legacy direct rotations and revocations may omit the version.
+        if action == "edit" || data.get("version").is_some() {
+            ensure!(
+                data["version"].as_u64() == Some(key.version),
+                "Ключ изменён или открыта старая форма. Обновите список ключей и повторите проверку"
+            );
+        }
+        key
     };
     let slot = format!("api-key:{}", key.id);
     let mut secret = None;
     let label = match action {
         "create" | "edit" => {
-            let name = field(data, "name").trim();
+            let name = if action == "edit" && data.get("name").is_none() {
+                key.name.as_str()
+            } else {
+                field(data, "name").trim()
+            };
             ensure!(
                 !name.is_empty() && name.len() <= 64 && !name.chars().any(|c| c.is_control()),
                 "Дайте ключу короткое название"
             );
             key.name = name.to_owned();
-            key.policy = serde_json::from_value(data["policy"].clone())
-                .context("Проверьте параметры доступа")?;
-            key.policy.prepare(nodes)?;
+            key.update_policy(data, nodes, action == "create")?;
             let writes = has_writes(&key.policy);
             let old = (action == "edit").then_some(key.expires);
             let unlimited = if writes
@@ -155,7 +230,10 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
         "revoke" => "Отозван",
         _ => bail!("Неизвестное действие с ключом"),
     };
-    key.version += 1;
+    key.version = key
+        .version
+        .checked_add(1)
+        .context("Исчерпан номер версии ключа")?;
     if action == "revoke" {
         db.delete(&slot).await?;
     } else {

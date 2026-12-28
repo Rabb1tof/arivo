@@ -75,9 +75,11 @@ class Gateway:
             conn = HTTPConnection(LOOPBACK, port, timeout=5)
         try:
             conn.request(method, path, body=body, headers={"Host": host, **(headers or {})})
-            # Confirmation can issue a second certificate under instrumentation.
-            # Keep the short socket deadline for mutation receipts and all reads.
-            if path.endswith("/panel/access-confirm"):
+            # Both synchronous panel route writes wait for the proxy to
+            # accept the new routes (up to 10 s for Traefik). A 5 s read
+            # can expire before that verdict, especially with LLVM enabled.
+            # Keep short deadlines for probes and asynchronous receipts.
+            if method == "POST" and path.endswith(("/panel/access-confirm", "/panel/access-domain")):
                 conn.sock.settimeout(15)
             r = conn.getresponse()
             route = "/api/v1/tab/…" if path.startswith("/api/v1/tab/") else path

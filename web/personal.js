@@ -48,6 +48,9 @@ function summary(recipe) {
     ['Порт приложения', c.port || 'Без порта'],
     ['CPU', c.cpu ? c.cpu + ' vCPU' : 'Без лимита'],
     ['ОЗУ', c.memory ? c.memory + ' МиБ' : 'Без лимита'],
+    ...(c.log_rotation
+      ? [['Логи Docker', c.log_rotation.size_mib + ' МиБ × ' + c.log_rotation.files]]
+      : []),
     [
       'Перезапуск',
       { 'on-failure': 'При ошибке', always: 'Всегда', no: 'Вручную' }[c.restart] || 'По умолчанию',

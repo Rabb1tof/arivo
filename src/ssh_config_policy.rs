@@ -9,6 +9,31 @@ const MARK: &str = "# Arivo SSH policy v1 ";
 const END: &str = "# End Arivo SSH policy\n";
 const MATCH: &str = "# Arivo SSH user passwords";
 pub(super) const INCLUDE: &str = "/etc/ssh/sshd_config.d/*.conf";
+const BOUND_GROUP: &str = "Имя группы связано с правилами SSH или их нельзя проверить. Сверьте правила на сервере либо выберите другое имя.";
+
+/// Recreating even an empty group can reactivate an old rule by name.
+/// Check both managed and manual policy without returning other SSH names
+/// to the caller who has only the Linux account capability.
+pub(crate) fn guard_group_reuse(name: &str) -> Result<()> {
+    let file = host::path(host::MAIN);
+    if !file.is_symlink() && !file.try_exists()? {
+        return Ok(());
+    }
+    let doc = host::read(&file).context(BOUND_GROUP)?;
+    let (overlay, body) = Overlay::extract(&doc.text).context(BOUND_GROUP)?;
+    let policy = &overlay.policy;
+    ensure!(
+        !policy
+            .allow_groups
+            .iter()
+            .chain(&policy.deny_groups)
+            .flatten()
+            .any(|entry| entry == name),
+        BOUND_GROUP
+    );
+    host::includes(body, Some(name)).context(BOUND_GROUP)?;
+    Ok(())
+}
 
 /// Linux account changes can invalidate a previously approved Match block
 /// even without a key in /etc/ssh/arivo-keys. Only protect Arivo's own
@@ -64,6 +89,8 @@ pub(crate) fn guard_linux(data: &Value) -> Result<()> {
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
     pub managed_keys: bool,
+    #[serde(default)]
+    pub key_only: bool,
     pub password: bool,
     pub root: String,
     pub port: u16,
@@ -257,7 +284,8 @@ impl Settings {
     }
 
     pub fn password_for(&self, user: &Account) -> bool {
-        user.mfa.is_none()
+        !self.key_only
+            && user.mfa.is_none()
             && self.allows(user)
             && (user.uid != 0 || self.root == "yes")
             && self
@@ -334,6 +362,50 @@ fn effective_values(raw: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+// A policy which is unsafe to edit can still have readable global defaults.
+// Return only known SSH directives, never Match bodies, paths or client data.
+pub(super) fn observed(raw: &str) -> Value {
+    let toggle = |name| match effective_values(raw, name).as_slice() {
+        [v] if v == "yes" => Some(true),
+        [v] if v == "no" => Some(false),
+        _ => None,
+    };
+    let methods = effective_values(raw, "authenticationmethods");
+    let methods = (!methods.is_empty()
+        && methods.len() <= 16
+        && methods.iter().all(|text| {
+            text.len() <= 96
+                && text.split(',').all(|value| {
+                    matches!(
+                        value,
+                        "any"
+                            | "publickey"
+                            | "password"
+                            | "keyboard-interactive"
+                            | "keyboard-interactive:pam"
+                            | "hostbased"
+                            | "gssapi-with-mic"
+                            | "none"
+                    )
+                })
+        }))
+    .then(|| methods.join(" "));
+    let root = match effective_values(raw, "permitrootlogin").as_slice() {
+        [v] if matches!(v.as_str(), "without-password" | "prohibit-password") => {
+            Some("prohibit-password".to_owned())
+        }
+        [v] if matches!(v.as_str(), "yes" | "no" | "forced-commands-only") => Some(v.clone()),
+        _ => None,
+    };
+    let ports = effective_values(raw, "port")
+        .into_iter()
+        .map(|v| v.parse::<u16>().ok().filter(|n| *n > 0))
+        .collect::<Option<Vec<_>>>()
+        .filter(|v| !v.is_empty() && v.len() <= 64);
+    json!({"ports":ports,"methods":methods,"publickey":toggle("pubkeyauthentication"),"password":toggle("passwordauthentication"),
+        "interactive":toggle("kbdinteractiveauthentication"),"root":root})
+}
+
 pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effective> {
     let field = |key| -> Result<&str> {
         let mut values = raw
@@ -352,14 +424,17 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
         Ok(value)
     };
     let factor = account.and_then(|u| u.mfa);
+    let methods = field("authenticationmethods")?;
+    let key_only = factor.is_none() && methods == "publickey";
     let scheme = match factor {
+        None if key_only => "publickey",
         None => "any",
         Some(Factor::Totp) => "publickey,keyboard-interactive:pam",
         Some(Factor::SecurityKey) => "publickey",
     };
     ensure!(
-        field("authenticationmethods")? == scheme,
-        "В SSH задана отдельная схема AuthenticationMethods. Измените её вручную, чтобы сохранить многофакторный вход"
+        methods == scheme,
+        "Условия AuthenticationMethods отличаются от ожидаемых. Проверьте правила OpenSSH вручную"
     );
     if factor == Some(Factor::SecurityKey) {
         let options = field("pubkeyauthoptions")?
@@ -388,7 +463,8 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
         "no"
     };
     ensure!(
-        field("kbdinteractiveauthentication")? == interactive
+        (field("kbdinteractiveauthentication")? == interactive
+            || (key_only && field("kbdinteractiveauthentication")? == "yes"))
             && field("permitemptypasswords")? == "no",
         "Интерактивная аутентификация или пустые пароли требуют ручной проверки SSH"
     );
@@ -434,7 +510,8 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
     Ok(Effective {
         settings: Settings {
             managed_keys: paths.iter().any(|v| v == SOURCE),
-            password,
+            key_only,
+            password: password && !key_only,
             root: root.into(),
             port,
             allow_users: effective_values(raw, "allowusers"),
@@ -447,7 +524,12 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
     })
 }
 
-pub(super) fn inspect_base(text: &str, main: bool) -> Result<(bool, bool)> {
+pub(super) fn inspect_base(
+    text: &str,
+    main: bool,
+    restriction: &mut Option<&'static str>,
+    reused_group: Option<&str>,
+) -> Result<(bool, bool)> {
     let mut include = false;
     let mut port = false;
     for raw in text.lines() {
@@ -475,6 +557,23 @@ pub(super) fn inspect_base(text: &str, main: bool) -> Result<(bool, bool)> {
             .next()
             .unwrap_or("")
             .trim();
+        // Keep checking every include and file owner even in read-only mode.
+        // Unsupported policy is not permission to load an untrusted source.
+        if let Some(group) = reused_group {
+            // Wildcards and conditional group selectors cannot prove
+            // non-membership for a group which does not currently exist.
+            if matches!(name.as_str(), "allowgroups" | "denygroups") {
+                ensure!(
+                    !value.is_empty()
+                        && value
+                            .split_ascii_whitespace()
+                            .all(|v| legal_name(v) && !v.eq_ignore_ascii_case(group)),
+                    BOUND_GROUP
+                );
+            } else if name == "match" {
+                ensure!(!value.to_ascii_lowercase().contains("group"), BOUND_GROUP);
+            }
+        }
         match name.as_str() {
             "include" => {
                 ensure!(
@@ -485,16 +584,20 @@ pub(super) fn inspect_base(text: &str, main: bool) -> Result<(bool, bool)> {
             }
             "port" | "listenaddress" => port = true,
             "match" => {
-                bail!("Обнаружен собственный блок Match. Arivo сохранила настройки без изменений")
+                restriction.get_or_insert("Правила Match задают условия для отдельных подключений. Проверьте вход в карточке пользователя. Эти правила меняются на сервере.");
             }
             "allowusers" | "denyusers" | "allowgroups" | "denygroups" => {
-                bail!("Списки доступа SSH настроены вручную. Проверьте их на сервере")
+                restriction.get_or_insert("Списки доступа SSH настроены вручную. Проверьте разрешения пользователя и его группы на сервере.");
             }
-            "authenticationmethods" if value != "any" => {
-                bail!("Нельзя изменить вручную заданные AuthenticationMethods")
+            "authenticationmethods"
+                if !matches!(value, "any" | "publickey" | "\"any\"" | "\"publickey\"") =>
+            {
+                restriction.get_or_insert("На сервере задана собственная схема AuthenticationMethods. Arivo не заменяет эти требования к входу. Проверьте их в sshd_config и sshd_config.d, сохранив требуемые факторы.");
             }
             "loglevel" if !matches!(value.to_ascii_lowercase().as_str(), "info" | "verbose") => {
-                bail!("Для проверки входа нужен журнал OpenSSH уровня INFO или VERBOSE")
+                restriction.get_or_insert(
+                    "Для проверки входа нужен журнал OpenSSH уровня INFO или VERBOSE.",
+                );
             }
             _ => {}
         }
@@ -626,6 +729,11 @@ impl Overlay {
         );
         let update: Changes =
             serde_json::from_value(change.clone()).context("Проверьте значения настроек SSH")?;
+        ensure!(
+            !current.settings.key_only
+                || (update.password.is_none() && update.password_users.is_none()),
+            "Сервер принимает только ключи (AuthenticationMethods publickey). Правила паролей SSH недоступны"
+        );
         let mut owned = self.clone();
         let mut next = current.clone();
         let new = &mut next.settings;
@@ -664,7 +772,8 @@ impl Overlay {
         {
             ensure!(
                 matches!(mode.as_str(), "no" | "prohibit-password")
-                    && !(new.root == "forced-commands-only" && mode != "no"),
+                    && !(new.root == "forced-commands-only" && mode != "no")
+                    && !(new.key_only && new.root == "no" && mode != "no"),
                 "Для root разрешён запрет входа или вход по ключам без ослабления принудительных команд"
             );
             summary.push(
@@ -679,7 +788,7 @@ impl Overlay {
             new.root = mode;
         }
         ensure!(
-            new.root != "yes" || !new.password,
+            new.root != "yes" || !new.password || change == &json!({"managed_keys":true}),
             "Выберите для root запрет входа или вход только по ключу"
         );
         if let Some(port) = update.port

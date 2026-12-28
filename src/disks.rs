@@ -169,6 +169,15 @@ fn unescape(raw: &str) -> String {
 // Check the mount table before touching the directory: even stat(2) can
 // block on a disconnected network share. Do not descend into bind mounts.
 fn local_tree(raw: &str, dir: &Path, is_volume: bool) -> bool {
+    let Some(boundary) = (if is_volume { dir.parent() } else { Some(dir) }) else {
+        return false;
+    };
+    local_directory(raw, dir, boundary, true)
+}
+
+// A cleanup rule may cover files in a directory on a separate local /srv
+// or /var/log, but never a nested mount of a different application's data.
+pub(crate) fn local_directory(raw: &str, dir: &Path, boundary: &Path, recursive: bool) -> bool {
     let mut matched = false;
     for line in raw.lines() {
         let Some((head, tail)) = line.split_once(" - ") else {
@@ -178,13 +187,14 @@ fn local_tree(raw: &str, dir: &Path, is_volume: bool) -> bool {
             continue;
         };
         let point = PathBuf::from(unescape(target));
-        if point.starts_with(dir) && (point != dir || is_volume) {
+        if recursive && point != dir && point.starts_with(dir) {
             return false;
         }
         if dir.starts_with(&point) {
             let fs = tail.split_ascii_whitespace().next().unwrap_or("");
-            if !local_filesystem(fs)
-                && !matches!(fs, "overlay" | "tmpfs" | "rootfs" | "ramfs" | "virtiofs")
+            if !boundary.starts_with(&point)
+                || !local_filesystem(fs)
+                    && !matches!(fs, "overlay" | "tmpfs" | "rootfs" | "ramfs" | "virtiofs")
             {
                 return false;
             }

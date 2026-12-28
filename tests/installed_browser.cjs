@@ -184,7 +184,8 @@ async function run() {
         page.waitForResponse((response) => response.url().endsWith('/preview')),
         by('#deploy-form button[type=submit]').click(),
       ]);
-      const checkedBuild = (await previewResponse.json()).build_review;
+      const { build_review: checkedBuild, revision: checkedCommit } = await previewResponse.json();
+      assert.match(checkedCommit, /^[a-f0-9]{40}$/);
       assert.match(checkedBuild, /^[a-f0-9]{64}$/);
       await by('#map-preview').filter({ hasText: 'Сборка и запуск' }).waitFor();
       const [launch] = await Promise.all([
@@ -192,6 +193,8 @@ async function run() {
         by('#deploy-form button[type=submit]').filter({ hasText: 'Подтвердить запуск' }).click(),
       ]);
       assert.equal(launch.postDataJSON().reviewed_builds, checkedBuild);
+      assert.equal(launch.postDataJSON().placement_revision, checkedCommit);
+      assert.equal(launch.postDataJSON().manual_create, true);
       const id = 'single-' + project + ':prod';
       await act('redeploy', id).waitFor();
       await by('.projectHeader .status').filter({ hasText: 'Работает' }).waitFor();

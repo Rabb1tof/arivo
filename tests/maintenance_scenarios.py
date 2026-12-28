@@ -168,6 +168,70 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(node("access-log")["items"][0]["user_agent"],"")
         self.assertEqual(node("access-log",{"agent":"google"})["items"],[])
 
+    def test_request_assets_are_real_calls_and_agent_header_requires_owner_opt_in(self):
+        node = self.owner.node
+        token = self.panel("api-keys", action="create", name="journal",
+            policy=policy(zones=["requests", "addresses"], rights=["read", "change"], mode="allow"))["token"]
+        browser = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        headers = {"User-Agent":browser, "Cookie":"private=never-copy"}
+        settings = dict(enabled=True, panel=True, user_agent=True, full_ip=True)
+        node("access-log-save",operation(settings=settings,confirm=True))
+        before = node("access-log-settings")
+        self.assertTrue(before["supports_user_agent_raw"])
+        self.assertFalse(before["settings"].get("user_agent_raw", False))
+        for path in ["/app.js", "/requests.js", "/app.js", "/never-copy"]:
+            with raw(self.owner, path+"?token=never-copy", headers=headers) as reply:
+                self.assertEqual(reply.status,404 if path=="/never-copy" else 200)
+        query = {"agent":"chrome", "include_user_agent_raw":True}
+        rows = node("access-log", query)["items"]
+        self.assertEqual([r.get("asset") for r in rows],[None,"app.js","requests.js","app.js"])
+        self.assertTrue(all(r["path"] == "/…" for r in rows))
+        self.assertTrue(all(r["agent_details"] == {"kind":"Браузер", "version":"131.0.0.0",
+                            "platform":"Windows", "device":"Компьютер"} for r in rows))
+        self.assertNotIn(browser, json.dumps(rows))
+        self.assertNotIn("never-copy", json.dumps(rows))
+        self.assertEqual(node("access-log", query)["items"], rows)
+        enable = operation(settings=settings|dict(user_agent_raw=True),confirm=True,revision=before["revision"])
+        machine(self.owner,token,"control/nodes/local/access-log-save",enable,403)
+        node("access-log-save",enable|dict(revision="stale"),400)
+        node("access-log-save",enable)
+        with raw(self.owner,"/app.js?token=never-copy",headers=headers) as reply:
+            self.assertEqual(reply.status,200)
+        for unsafe in ["Chrome/125.0 (private=never-copy)", "Chrome/125.0 " + "X"*600]:
+            with raw(self.owner,"/app.js",headers={"User-Agent":unsafe}) as reply:
+                self.assertEqual(reply.status,200)
+        rows = node("access-log", query)["items"]
+        self.assertEqual(len(rows),7)
+        self.assertEqual(rows[2]["user_agent_raw"],browser)
+        self.assertTrue(rows[0]["user_agent_hidden"] and rows[1]["user_agent_hidden"])
+        self.assertNotIn("never-copy",json.dumps(rows))
+        for name in ["access-log","access-log-full"]:
+            self.assertNotIn(browser,json.dumps(node(name)["items"]))
+            path="control/nodes/local/"+name
+            machine(self.owner,token,path,query,403)
+            delegated = machine(self.owner,token,path,dict(agent="chrome"))
+            self.assertNotIn(browser,json.dumps(delegated))
+            self.assertNotIn("user_agent_raw",json.dumps(delegated))
+        rpc=machine(self.owner,token,"mcp",dict(jsonrpc="2.0",id=4,method="tools/call",
+            params=dict(name="node_access_log",arguments=query|dict(node="local"))))
+        self.assertTrue(rpc["result"]["isError"])
+        active = node("access-log-settings")
+        disable = operation(settings=settings,confirm=True,revision=active["revision"])
+        node("access-log-save",disable,400)
+        self.assertEqual(node("access-log",query)["items"][2]["user_agent_raw"], browser)
+        node("access-log-save", operation(settings=settings,confirm=True,
+                                        revision=active["revision"],clear_agent_headers=True))
+        scrubbed=node("access-log",query)["items"]
+        self.assertEqual(len(scrubbed),7)
+        self.assertEqual(scrubbed[2]["agent_details"]["platform"], "Windows")
+        self.assertNotIn("user_agent_raw",json.dumps(scrubbed))
+        with sqlite3.connect(self.db) as db:
+            persisted=json.dumps(db.execute("SELECT body FROM requests").fetchall())
+        self.assertNotIn(browser,persisted)
+        self.assertNotIn("never-copy",persisted)
+        self.assertNotIn("user_agent_raw",persisted)
+
     def test_traffic_omits_raw_urls_masks_ip_and_requires_distinct_grants(self):
         def set_policy(**kw):
             return self.owner.node("access-log-save",operation(settings=kw,confirm=True))

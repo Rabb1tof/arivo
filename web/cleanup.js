@@ -2,64 +2,149 @@ import {
   $,
   html,
   paint,
-  form,
-  field,
-  select,
-  toggle,
   on,
-  onForm,
   onChange,
   button,
   icon,
   primary,
-  heading,
   card,
-  badge,
   confirmAction,
   dialog,
-  close,
   toast,
   empty,
   bytes,
-  stamp,
 } from './components.js';
-import { state, call, mutate, refresh } from './client.js';
-import { diskPanel } from './disks.js';
-import { hasWorkflows } from './profiles.js';
-import { planButton } from './care.js';
+import { state, call, mutate, refresh, go } from './client.js';
+import { diskPanel, refreshDisks } from './disks.js';
+import {
+  categories,
+  days,
+  timeOf,
+  modes,
+  editRules,
+  ageOf,
+  extra,
+  fileScope,
+  summaryBytes,
+} from './cleanup-rules.js';
 
-const categories = [
-  ['Архивы логов', 'events', 'blue'],
-  ['Образы Docker', 'layers', 'violet'],
-  ['Временные файлы', 'disk', 'gold'],
-  ['Старые релизы', 'projects', 'green'],
-];
-const modes = [
-  ['off', 'Выключена'],
-  ['report', 'Только отчёт'],
-  ['auto', 'Автоочистка'],
-];
-const days = [
-  'Ежедневно',
-  'Понедельник',
-  'Вторник',
-  'Среда',
-  'Четверг',
-  'Пятница',
-  'Суббота',
-  'Воскресенье',
-];
-const pad = (x) => String(x).padStart(2, '0');
-let policy, report;
+let policy, report, supported, revision;
+const moscow = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Europe/Moscow',
+  day: 'numeric',
+  month: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const when = (ts) => (ts ? moscow.format(new Date(ts * 1000)) + ' МСК' : '—');
+const statuses = {
+  running: 'Идёт проверка',
+  busy: 'Сервер занят',
+  empty: 'Нечего очищать',
+  done: 'Готово',
+  failed: 'Ошибка',
+  cancelled: 'Отменено',
+  skipped: 'Пропущено',
+  unknown: 'Требуется сверка',
+};
+
+// The durable notification also includes the time, shown separately here.
+const details = (message, label = false) =>
+  message?.replace(/^(Автоочистка|Отчёт) · \d\d:\d\d МСК · /, label ? '$1 · ' : '');
+function timing(info) {
+  const p = info.policy;
+  const last = info.schedule?.last;
+  return html`<div class="col tight">
+      <h3>${p.mode === 'off' ? 'Выключена · очистка вручную' : modes[p.mode][0]}</h3>
+      ${
+        p.mode !== 'off'
+          ? html`<div>${days[p.weekday]} · ${timeOf(p)} МСК</div>
+              ${info.schedule?.next ? html`<small>Следующий запуск · ${when(info.schedule.next)}</small>` : ''}`
+          : ''
+      }
+      <small class="${p.mode === 'auto' ? 'gold' : ''}">${modes[p.mode][1]}</small>
+    </div>
+    ${
+      last
+        ? html`<div class="clean-last col tight" data-state="${last.state}">
+            <small
+              >${last.mode === 'report' ? 'Отчёт' : 'Автоочистка'} ·
+              ${when(last.at || last.slot)}</small
+            >
+            <b
+              class="${['done', 'empty'].includes(last.state) ? 'good' : last.state === 'running' ? '' : 'gold'}"
+              >${statuses[last.state] || 'Проверьте журнал'}</b
+            >
+            <span class="break">${details(last.message)}</span>
+          </div>`
+        : p.mode !== 'off' && info.schedule
+          ? html`<small>Результат появится здесь после первого запуска.</small>`
+          : ''
+    }`;
+}
+const historyList = (list) =>
+  html`${list?.length ? list.map((j) => html`<div class="list-row"><span class="break">${details(j.message, true)}</span><small>${when(j.ts)}</small></div>`) : html`<small>Здесь появятся отчёты, результаты очистки и изменения расписания.</small>`}`;
+function scope(p) {
+  const files = [4, 5, 6, 0, 1, 2, 3]
+    .filter((i) => ageOf(p, i))
+    .map((i) => [categories[i][0], categories[i][1], ageOf(p, i)]);
+  for (const f of p.server?.folders || [])
+    files.push([
+      f.path,
+      {
+        rotated: 'После ротации',
+        logs: 'Включая закрытые .log',
+        temporary: 'Временные файлы',
+        cache: 'Кэш',
+      }[f.kind],
+      f.days,
+    ]);
+  return html`<div>
+    ${
+      files.length
+        ? files.map(
+            ([name, about, age]) =>
+              html`<div class="cleanRow">
+                <div class="grow break"><b>${name}</b><small>${about}</small></div>
+                <b class="cleanAmount">${age} дн.</b>
+              </div>`,
+          )
+        : html`<small>Выберите источники и срок хранения в настройках очистки.</small>`
+    }
+    ${!p.server?.journal && !p.server?.rotated && supported ? html`<small class="clean-scope">Журнал systemd и файлы служб в /var/log не выбраны. Добавьте их в настройках очистки.</small>` : ''}
+    <button
+      type="button"
+      class="protect"
+      data-action="protection"
+      data-help="Тома, базы данных, резервные копии и пользовательские теги сохраняются. Вместе со старой или незавершённой сборкой удаляются её собственные теги Arivo. Защищены активный, предыдущий и три последних релиза. Файлами логов Docker управляет сам Docker."
+    >
+      ${icon('lock', 16)} Что под защитой
+    </button>
+    <details class="disk-group">
+      <summary>Как ограничить логи Docker</summary>
+      <small
+        >Найдите приложение по имени, нажмите на контейнер и выберите «Хранение логов». Новые лимиты
+        применяются при следующем развёртывании. Если используется journald, выберите «Системный
+        журнал».</small
+      >
+      ${button('clean-docker', 'К контейнерам Docker', { symbol: 'layers' })}
+    </details>
+  </div>`;
+}
 
 export async function cleanup(signal) {
+  const node = state.node;
   const [info, host, disks] = await Promise.all([
     call('cleanup-policy', {}, signal),
     call('overview', {}, signal),
     diskPanel(signal),
   ]);
+  if (signal.aborted || node !== state.node) return;
   policy = info.policy;
-  const p = policy;
+  supported = !!info.server_sources;
+  revision = info.revision;
+  report = null;
+  const config = button('cleanup-config', 'Настроить очистку', { symbol: 'settings' });
   const view = html`<section class="card pad col spaceHead">
       <div class="spread wrap">
         <div>
@@ -67,7 +152,7 @@ export async function cleanup(signal) {
           <div class="largeAmount">${host.host.capacity ? bytes(host.free, 2) : 'Нет данных'}</div>
         </div>
         <div class="actions">
-          ${button('inspect', 'К диску', { id: 'disk', symbol: 'disk' })}${primary('preview-clean', 'Предпросмотр очистки', 'list')}
+          ${config}${primary('preview-clean', 'Предпросмотр очистки', 'list')}
         </div>
       </div>
       <div class="spaceBar">
@@ -75,9 +160,9 @@ export async function cleanup(signal) {
       </div>
       <div class="spread wrap diskLegend">
         <span
-          >${host.host.capacity ? 'Занято ' + bytes(host.disk) + ' из ' + bytes(host.host.capacity) : 'Проверьте связь с исполнителем. Правила диска и обслуживание будут ждать замера.'}</span
-        ><span id="available-clean"></span>
-        ${hasWorkflows() ? planButton() : ''}
+          >${host.host.capacity ? 'Занято ' + bytes(host.disk) + ' из ' + bytes(host.host.capacity) : 'Проверьте подключение к серверу.'}</span
+        >
+        <span id="available-clean" role="status">Предпросмотр ничего не удаляет</span>
       </div>
       ${
         host.filesystems
@@ -102,123 +187,99 @@ export async function cleanup(signal) {
           : ''
       }
     </section>
-    ${disks}
     <div class="careGrid">
+      ${card('Источники и сроки хранения', html`<div id="clean-scope">${scope(policy)}</div>`)}
       ${card(
-        'Что очищать',
-        html`<div>
-          ${categories.map(
-            ([name, symbol, color], i) =>
-              html`<div class="cleanRow">
-                ${badge(symbol, color)}
-                <div class="grow"><b>${name}</b></div>
-                <div class="cleanAmount">
-                  ${p.days[i]} д.<small>${p.selected[i] ? 'Выбрано' : 'Пропуск'}</small>
-                </div>
-              </div>`,
-          )}
-          <button
-            type="button"
-            class="protect"
-            data-action="protection"
-            data-help="Тома, базы данных, резервные копии и пользовательские теги сохраняются. Вместе со старой или незавершённой сборкой удаляются её собственные теги Arivo. Защищены активный, предыдущий и три последних релиза."
-          >
-            ${icon('lock', 16)} Что под защитой
-          </button>
-        </div>`,
-      )}
-      ${card(
-        'Автоочистка',
-        html`<div class="col">
-          <h3>${modes.find(([id]) => id === p.mode)[1]}</h3>
-          ${p.mode !== 'off' ? html`<p>${days[p.weekday]} · ${pad(p.hour)}:${pad(p.minute)} МСК</p>` : ''}
-          <div>${button('cleanup-config', 'Настроить', { symbol: 'settings' })}</div>
-        </div>`,
+        'Расписание очистки',
+        html`<div role="status" id="clean-schedule" class="col">${timing(info)}</div>
+          <div class="actions">
+            ${button('cleanup-config', 'Изменить расписание', { symbol: 'settings' })}${button('retry', 'Обновить', { symbol: 'rotate' })}
+          </div>
+          <small id="clean-stale" class="gold" role="status"></small>`,
       )}
     </div>
-    ${card('Журнал', info.events.length ? html`<div>${info.events.map((j) => html`<div class="list-row"><span>${j.message}</span><small>${stamp(j.ts)}</small></div>`)}</div>` : empty('История операций появится здесь.'))}`;
-  return { view };
-}
-on('cleanup-config', () => {
-  const p = policy;
-  const enabled = state.nodes.find((n) => n.id === state.node)?.snapshot?.privileges?.enabled;
-  const missing = ['cleanup', 'auto-cleanup'].filter(
-    (key) => Array.isArray(enabled) && !enabled.includes(key),
-  );
-  dialog(
-    'Настройки очистки',
-    form(
-      'clean',
-      html`
-        ${select('mode', 'Режим', modes, p.mode, 'clean-mode')}
-        <div class="grid2" id="schedule-fields" ${p.mode === 'off' ? 'hidden' : ''}>
-          ${select(
-            'weekday',
-            'Повтор',
-            days.map((d, i) => [i, d]),
-            p.weekday,
-          )}${field('at', 'Время · МСК', pad(p.hour) + ':' + pad(p.minute), { type: 'time', required: true })}
-        </div>
-        <div>
-          ${categories.map(
-            ([label], i) =>
-              html`<div class="spread cleanRow">
-                <div class="grow">${toggle('pick' + i, label, p.selected[i])}</div>
-                <div class="keep-days">
-                  ${field('days' + i, 'Дней', p.days[i], { type: 'number', min: 1, max: 3650, required: true })}
-                </div>
-              </div>`,
-          )}
-        </div>
-        <small
-          class="gold"
-          role="status"
-          id="schedule-warning"
-          ${p.mode === 'auto' ? '' : 'hidden'}
-        >
-          ${
-            missing.length
-              ? html`Для удаления по расписанию администратор сервера должен разрешить действие
-                  командой
-                  <code class="break">sudo arivo settings --enable ${missing.join(',')}</code>.
-                  Затем обновите страницу. Пока доступен режим «Только отчёт».`
-              : 'Для удаления по расписанию нужно отдельное разрешение на сервере. Перед удалением будут повторно проверены правила и состав файлов. Если измените режим во время проверки, старое действие отменится.'
-          }
-        </small>
-      `,
-    ),
-  );
-  const save = $('[data-form=clean] [type=submit]');
-  save.dataset.blocked = missing.length ? 'yes' : 'no';
-  save.disabled = missing.length > 0 && p.mode === 'auto';
-});
-onChange('clean-mode', (value, input) => {
-  $('#schedule-fields').hidden = value === 'off';
-  $('#schedule-warning').hidden = value !== 'auto';
-  const save = input.form.querySelector('[type=submit]');
-  save.disabled = save.dataset.blocked === 'yes' && value === 'auto';
-});
-onForm('clean', async (data) => {
-  const [hour, minute] = data.at.split(':').map(Number);
-  const policy = {
-    mode: data.mode,
-    weekday: Number(data.weekday),
-    hour,
-    minute,
-    selected: categories.map((_, i) => !!data['pick' + i]),
-    days: categories.map((_, i) => Number(data['days' + i])),
+    ${disks ? html`<div id="storage-report">${disks}</div>` : ''}
+    ${card('История очистки', html`<div id="clean-events">${historyList(info.events)}</div>`)}`;
+  let polling,
+    previous = JSON.stringify([info.schedule?.last, info.schedule?.next, info.events]);
+  const check = async () => {
+    if (document.hidden || polling || node !== state.node || signal.aborted) return;
+    polling = true;
+    try {
+      const data = await call('cleanup-policy', {}, signal, node);
+      if (node !== state.node || signal.aborted) return;
+      if (data.revision !== revision || JSON.stringify(data.policy) !== JSON.stringify(policy)) {
+        if ($('#modal').open) {
+          $('#clean-stale').textContent =
+            'Правила изменились. Сверьте настройки после закрытия окна.';
+          return;
+        }
+        refresh();
+        return;
+      }
+      const signature = JSON.stringify([data.schedule?.last, data.schedule?.next, data.events]);
+      if (signature !== previous) {
+        paint('#clean-schedule', timing(data));
+        paint('#clean-events', historyList(data.events));
+        previous = signature;
+      }
+      $('#clean-stale').textContent = '';
+      await refreshDisks(signal, node).catch(() => {});
+    } catch {
+      if (!signal.aborted && node === state.node)
+        $('#clean-stale').textContent =
+          'Не удалось обновить результат. Показываем последние полученные данные.';
+    } finally {
+      polling = false;
+    }
   };
-  await mutate('save-cleanup', { policy });
-  close();
-  refresh();
-});
+  let timer;
+  return {
+    view,
+    mount() {
+      if (!info.schedule) return;
+      timer = setInterval(check, 12000);
+      document.addEventListener('visibilitychange', check);
+    },
+    dispose() {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', check);
+    },
+  };
+}
+on('clean-docker', () => go('services', 'docker'));
+on('cleanup-config', () => editRules(policy, supported, revision));
 on('preview-clean', async (_, buttonEl) => {
   const node = state.node;
-  const preview = await call('cleanup-preview');
-  if (!buttonEl.isConnected || node !== state.node) return;
+  const before = $('#modal').firstElementChild;
+  let preview;
+  const original = Array.from(buttonEl.childNodes);
+  buttonEl.disabled = true;
+  buttonEl.textContent = 'Проверяем файлы…';
+  $('#available-clean').textContent = 'Ищем файлы, срок хранения которых истёк…';
+  try {
+    preview = await call('cleanup-preview', {}, undefined, node);
+  } catch (error) {
+    if (!buttonEl.isConnected || node !== state.node) return;
+    $('#available-clean').textContent = 'Проверка не завершена. ' + error.message;
+    throw error;
+  } finally {
+    if (buttonEl.isConnected) {
+      buttonEl.replaceChildren(...original);
+      buttonEl.disabled = false;
+    }
+  }
+  if (
+    !buttonEl.isConnected ||
+    node !== state.node ||
+    ($('#modal').open && $('#modal').firstElementChild !== before)
+  )
+    return;
   // A legacy agent may include non-selected categories in its list.
   // Never offer to delete a different number of objects than shown.
-  const items = preview.items.filter((i) => policy.selected[i.kind]);
+  const items = preview.items.filter((i) =>
+    i.kind === 7 ? policy.server?.folders?.length : !!ageOf(policy, i.kind),
+  );
   if (
     items.length !== preview.count ||
     items.reduce((sum, row) => sum + row.bytes, 0) !== preview.bytes
@@ -226,7 +287,9 @@ on('preview-clean', async (_, buttonEl) => {
     throw Error('Состав или правила изменились. Обновите страницу и проверьте список ещё раз.');
   }
   report = { ...preview, items, node, selection: 0 };
-  $('#available-clean').textContent = 'Можно освободить до ' + bytes(report.bytes);
+  $('#available-clean').textContent = items.length
+    ? summaryBytes(report.bytes, report.journal)
+    : 'Подходящих файлов нет';
   const selectItems = report.selectable && policy.mode !== 'report' && items.length > 0;
   dialog(
     'Предпросмотр очистки',
@@ -244,9 +307,11 @@ on('preview-clean', async (_, buttonEl) => {
           : ''
       }
       <div class="spread wrap" aria-live="polite">
-        <b id="clean-count">${items.length} объектов</b
-        ><span id="clean-sum">До ${bytes(report.bytes)}</span>
+        <b id="clean-count">Действий · ${items.length}</b
+        ><span id="clean-sum">${summaryBytes(report.bytes, report.journal)}</span>
       </div>
+      ${report.protected_work ? html`<small>Рабочие каталоги systemd с возможными данными · ${report.protected_work}. Они исключены из очистки.</small>` : ''}
+      ${extra(report)}
       ${report.remaining ? html`<small>Осталось ещё ${report.remaining}. После очистки откройте следующий предпросмотр.</small>` : ''}
       ${items.length && policy.mode === 'report' ? html`<small>В режиме отчёта удаление отключено.</small>` : ''}
       ${selectItems ? html`<label class="cleanFile"><input type="checkbox" data-change="clean-all" checked />Выбрать всё</label>` : ''}
@@ -258,12 +323,17 @@ on('preview-clean', async (_, buttonEl) => {
                   html`<label class="cleanFile">
                     ${selectItems ? html`<input type="checkbox" data-change="clean-one" value="${i.id}" checked />` : ''}
                     <span class="grow break"
-                      >${i.name}<small>${categories[i.kind][0]} · ${i.age} д.</small></span
-                    ><span>${bytes(i.bytes)}</span>
+                      >${i.name}<small
+                        >${categories[i.kind][0]}${i.kind === 4 ? ' · все службы, включая SSH' : ' · ' + i.age + ' дн.'}</small
+                      ></span
+                    ><span>${fileScope(i)}</span>
                   </label>`,
               )}
             </div>`
-          : empty('В выбранных категориях нет устаревших объектов.')
+          : empty(
+              'Подходящих файлов нет. Измените источники или срок хранения и повторите проверку.',
+              button('cleanup-config', 'Настроить очистку', { symbol: 'settings' }),
+            )
       }
       <div class="actions end">
         ${button('close', 'Закрыть')}${items.length && policy.mode !== 'report' ? button('remove-files', 'Очистить…', { kind: 'danger' }) : ''}
@@ -281,7 +351,10 @@ function recalculate() {
   all.checked = checked.length === list.length;
   all.indeterminate = checked.length > 0 && !all.checked;
   $('#clean-count').textContent = 'Выбрано · ' + checked.length + ' из ' + list.length;
-  $('#clean-sum').textContent = 'До ' + bytes(size);
+  $('#clean-sum').textContent = summaryBytes(
+    size,
+    report.items.some((row, i) => row.kind === 4 && list[i]?.checked),
+  );
   $('#modal [data-action=remove-files]').disabled = !checked.length;
 }
 onChange('clean-all', (_, el) => {
@@ -315,8 +388,9 @@ on('remove-files', async (_, b) => {
   }
   const node = state.nodes.find((n) => n.id === snapshot.node);
   const description = html`Сервер · ${node?.name || node?.snapshot?.host?.name || snapshot.node}.
-  Будет удалено объектов · ${chosen.count}. Можно освободить до ${bytes(chosen.bytes)}. Перед
-  удалением состав будет проверен ещё раз. Отменить удаление нельзя.`;
+  Выбрано действий · ${chosen.count}. ${summaryBytes(chosen.bytes, chosen.journal)}.
+  ${chosen.journal ? 'В системном журнале это затронет историю всех служб, включая SSH. Удаляются целые архивные файлы по сроку хранения.' : ''}
+  Перед удалением состав будет проверен ещё раз. Отменить удаление нельзя.`;
   confirmAction('Подтвердите очистку', description, 'Удалить', async () => {
     if (state.node !== snapshot.node)
       throw Error('Сервер изменился. Откройте предпросмотр заново.');
@@ -327,16 +401,30 @@ on('remove-files', async (_, b) => {
       { confirmed: chosen.confirmed, ...pick },
       snapshot.node,
     );
-    toast('Удалено объектов · ' + result.count);
+    if (
+      state.node !== snapshot.node ||
+      snapshot !== report ||
+      !files.isConnected ||
+      !$('#modal').open
+    )
+      return;
+    toast(
+      'Выполнено действий · ' +
+        result.count +
+        (result.journal_done
+          ? ' · Обслуживание журнала завершено' +
+            (result.journal_freed != null ? ' · освобождено ' + bytes(result.journal_freed) : '')
+          : ''),
+    );
     refresh();
   });
   const files = document.createElement('details');
   files.open = chosen.items.length <= 6;
   paint(
     files,
-    html`<summary>Что будет удалено · ${chosen.items.length}</summary>
+    html`<summary>Выбранные действия · ${chosen.items.length}</summary>
       <ul class="break clean-confirm">
-        ${chosen.items.map((row) => html`<li>${row.name} · ${bytes(row.bytes)}</li>`)}
+        ${chosen.items.map((row) => html`<li>${row.name} · ${fileScope(row)}</li>`)}
       </ul>`,
   );
   $('#modal [data-action=confirm]').closest('.actions').before(files);

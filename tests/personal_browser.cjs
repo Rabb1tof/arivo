@@ -117,6 +117,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     }
     if (op === 'personal-templates') return send({ items: saved ? [entry] : [] });
     if (op === 'personal-template') return send({ ...entry, recipe });
+    if (op === 'preview' && d.config.repo)
+      return send({ changes: [], revision: '2'.repeat(40), service: d.config.source });
     if (op === 'preview')
       return send({
         hash: 'previewed',
@@ -296,9 +298,14 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       .getByText(/--local/)
       .waitFor();
     await submit('deploy');
+    await by('#map-preview [data-reviewed-commit] summary').waitFor();
+    assert.equal(deploys.length, 1);
+    await submit('deploy');
     await act('dependency-open', 'polling:prod').waitFor();
     assert.equal(deploys.length, 2);
     const bot = deploys.at(-1);
+    assert.equal(bot.placement_revision, '2'.repeat(40));
+    assert.equal(bot.manual_create, true);
     assert.equal(bot.delivery, 'polling');
     assert.equal(bot.config.method, 'systemd');
     assert.equal(bot.config.start, 'exec python3 bot.py --local');

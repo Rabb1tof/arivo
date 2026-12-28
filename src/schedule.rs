@@ -94,37 +94,87 @@ impl Schedule {
         })
     }
 
+    fn matches_date(&self, date: jiff::civil::Date) -> bool {
+        let dom = self.day.values.contains(&date.day());
+        let dow = self
+            .weekday
+            .values
+            .contains(&date.weekday().to_sunday_zero_offset());
+        self.month.values.contains(&date.month())
+            && if self.day.wildcard || self.weekday.wildcard {
+                dom && dow
+            } else {
+                dom || dow
+            }
+    }
+
+    fn instant(&self, date: jiff::civil::Date, hour: i8, minute: i8) -> Result<Option<i64>> {
+        let dt = date.at(hour, minute, 0, 0);
+        let ts = self.zone.to_ambiguous_timestamp(dt).earlier()?;
+        Ok((ts.to_zoned(self.zone.clone()).datetime() == dt).then(|| ts.as_second()))
+    }
+
+    // Count the occurrences superseded by the latest due time. Whole days
+    // without an offset change cost one operation even for a minute cron.
+    // For partial days, DST gaps and folds, use the same rules as next().
+    pub(crate) fn latest_due(&self, first: i64, through: i64) -> Result<(i64, u32)> {
+        let mut latest = first;
+        let mut missed = 0u32;
+        let start = Timestamp::from_second(first)?.to_zoned(self.zone.clone());
+        let end = Timestamp::from_second(through)?.to_zoned(self.zone.clone());
+        let mut date = start.date();
+        while date <= end.date() {
+            let tomorrow = date.tomorrow()?;
+            if self.matches_date(date) {
+                if date != start.date()
+                    && date != end.date()
+                    && let Some(day) = self.instant(date, 0, 0)?
+                    && self.instant(tomorrow, 0, 0)? == Some(day + 86400)
+                {
+                    missed = missed
+                        .saturating_add((self.hour.values.len() * self.minute.values.len()) as u32);
+                    latest = day
+                        + i64::from(*self.hour.values.last().context("Нет часа запуска")?) * 3600
+                        + i64::from(*self.minute.values.last().context("Нет минуты запуска")?) * 60;
+                } else {
+                    for &hour in &self.hour.values {
+                        for &minute in &self.minute.values {
+                            if let Some(ts) = self.instant(date, hour, minute)?
+                                && ts > first
+                                && ts <= through
+                            {
+                                latest = latest.max(ts);
+                                missed = missed.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+            date = tomorrow;
+        }
+        Ok((latest, missed))
+    }
+
     pub fn next(&self, after: i64) -> Result<Vec<i64>> {
         let start = Timestamp::from_second(after)?.to_zoned(self.zone.clone());
         let mut date = start.date();
         let mut result = Vec::new();
         // Allows three leap-day occurrences including a skipped century.
         for _ in 0..(366 * 17) {
-            let dom = self.day.values.contains(&date.day());
-            let dow = self
-                .weekday
-                .values
-                .contains(&date.weekday().to_sunday_zero_offset());
-            let matches = if self.day.wildcard || self.weekday.wildcard {
-                dom && dow
-            } else {
-                dom || dow
-            };
-            if self.month.values.contains(&date.month()) && matches {
+            if self.matches_date(date) {
                 for &hour in &self.hour.values {
                     for &minute in &self.minute.values {
                         if date == start.date() && (hour, minute) <= (start.hour(), start.minute())
                         {
                             continue;
                         }
-                        let dt = date.at(hour, minute, 0, 0);
-                        let ts = self.zone.to_ambiguous_timestamp(dt).earlier()?;
-                        if ts.as_second() <= after
-                            || ts.to_zoned(self.zone.clone()).datetime() != dt
-                        {
+                        let Some(ts) = self.instant(date, hour, minute)? else {
+                            continue;
+                        };
+                        if ts <= after {
                             continue;
                         }
-                        result.push(ts.as_second());
+                        result.push(ts);
                         if result.len() == 3 {
                             return Ok(result);
                         }
@@ -142,6 +192,30 @@ mod tests {
     use super::*;
     fn at(s: &str) -> i64 {
         s.parse::<Timestamp>().unwrap().as_second()
+    }
+
+    #[test]
+    fn catch_up_counts_skipped_slots_and_only_the_first_occurrence_of_a_fold() -> Result<()> {
+        let daily = Schedule::parse("0 3 * * *", "UTC")?;
+        let first = at("2026-03-26T03:00:00Z");
+        let today = first + 2 * 86400;
+        assert_eq!(daily.latest_due(first, today - 60)?, (today - 86400, 1));
+        assert_eq!(daily.latest_due(first, today + 60)?, (today, 2));
+        assert_eq!(daily.latest_due(first, today + 300)?, (today, 2));
+        let dense = Schedule::parse("* * * * *", "UTC")?;
+        assert_eq!(dense.latest_due(first, today + 120)?, (today + 120, 2882));
+        let berlin = Schedule::parse("30 2 * * *", "Europe/Berlin")?;
+        let march = at("2026-03-28T01:30:00Z");
+        assert_eq!(
+            berlin.latest_due(march, at("2026-03-30T00:31:00Z"))?,
+            (at("2026-03-30T00:30:00Z"), 1)
+        );
+        let autumn = at("2026-10-24T00:30:00Z");
+        assert_eq!(
+            berlin.latest_due(autumn, at("2026-10-25T01:32:00Z"))?,
+            (at("2026-10-25T00:30:00Z"), 1)
+        );
+        Ok(())
     }
 
     #[test]

@@ -32,8 +32,8 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
             .join(item.config.runtime())
             .join(&item.runtime.release);
         fs::create_dir_all(&meta)?;
-        fs::create_dir_all(work.join("bin"))?;
-        fs::write(work.join("bin/app"), "cached build")?;
+        fs::create_dir_all(&work)?;
+        crate::util::write_atomic(&work.join("app"), "cached build", 0o500)?;
         fs::write(meta.join("manifest.json"), serde_json::to_vec(&item)?)?;
         releases.push(item);
     }
@@ -56,7 +56,10 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400))?;
     let data = root.join("database.sqlite");
     fs::write(&data, "must stay")?;
-    let rules = Policy::default();
+    let rules = Policy {
+        selected: [true; 4],
+        ..Default::default()
+    };
     let items = file_candidates(root, &applications, &rules)?;
     assert_eq!(items.len(), 2);
     let release = items.iter().find(|r| r.kind == 3).unwrap();
@@ -68,8 +71,61 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
             .iter()
             .any(|r| r.kind == 2 && r.paths == [abandoned.clone()])
     );
+    let old_work = applications.join(&key).join(&releases[2].runtime.release);
+    let interrupted = applications.join(&key).join(abandoned.file_name().unwrap());
+    fs::create_dir(&interrupted)?;
+    for folder in [&old_work, &interrupted] {
+        fs::write(folder.join("state.sqlite"), "keep")?;
+        assert!(remove_native(folder).is_err());
+    }
+    let mut protected = 0;
+    let keep = discover_files(root, &applications, &rules, &mut vec![], &mut protected)?;
+    assert!(keep.is_empty());
+    assert_eq!(protected, 2);
+    for folder in [&old_work, &interrupted] {
+        assert_eq!(fs::read(folder.join("state.sqlite"))?, b"keep");
+    }
+    assert!(old_work.join("app").exists());
+    fs::remove_file(old_work.join("state.sqlite"))?;
+    remove_native(&old_work)?;
+    assert!(!old_work.exists());
     assert!(total(&store, 0, &mut 1, &mut Sha256::new()).is_err());
     assert_eq!(fs::read_to_string(data)?, "must stay");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deep_build_is_visited_only_when_its_category_is_selected() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let owner = "deep:prod";
+    let project = root
+        .join("instances")
+        .join(crate::runtime::workload_id(owner));
+    let rel = project.join(uuid::Uuid::new_v4().simple().to_string());
+    let mut deepest = rel.clone();
+    for _ in 0..40 {
+        deepest.push("d");
+    }
+    fs::create_dir_all(deepest)?;
+    fs::write(project.join("owner"), "deep:prod\ndocker")?;
+    fs::create_dir(root.join("archives"))?;
+    let log = root.join("archives/a.log.old");
+    fs::write(&log, b"saved")?;
+    for path in [&rel, &log] {
+        fs::File::open(path)?.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400),
+        )?;
+    }
+    let mut rules = Policy {
+        selected: [true, false, false, false],
+        ..Default::default()
+    };
+    assert_eq!(execute(root, rules.clone(), None).await?["count"], 1);
+    rules.selected[2] = true;
+    let message = execute(root, rules, None).await.unwrap_err().to_string();
+    assert!(message.contains(owner) && message.contains("Слишком большой"));
+    assert!(rel.is_dir() && log.is_file());
     Ok(())
 }
 
@@ -111,7 +167,9 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
                     rules,
                     confirm: None,
                 } => (rules, None),
-                Task::AutoCleanup { rules, confirm } if rules.automatic() => (rules, Some(confirm)),
+                Task::AutoCleanup { rules, confirm, .. } if rules.automatic() => {
+                    (rules, Some(confirm))
+                }
                 _ => bail!("unexpected operation"),
             };
             actions.push((rules.mode.clone(), confirm.is_some()));
@@ -134,6 +192,8 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
     node()
         .maintenance("save-cleanup", json!({"policy":rules}))
         .await?;
+    // Keep the activation time on the same simulated clock as the ticks.
+    store.save("cleanup-since", &(ts - 90)).await?;
     node().cleanup_at(ts - 60).await?;
     node().cleanup_at(ts).await?;
     node().cleanup_at(ts + 10).await?;
@@ -149,6 +209,7 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
     node()
         .maintenance("save-cleanup", json!({"policy":rules}))
         .await?;
+    store.save("cleanup-since", &(ts + 120)).await?;
     node().cleanup_at(ts + 86400).await?;
     node().cleanup_at(ts + 86401).await?;
     assert!(!file.exists());
@@ -169,6 +230,63 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_revision_retires_both_manual_approvals_and_a_late_auto_job_never_deletes()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let cache = root.join("cache");
+    fs::create_dir(&cache)?;
+    for name in ["file.tmp", "second.tmp"] {
+        fs::File::create(cache.join(name))?.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 86400),
+        )?;
+    }
+    let mut policy = Policy {
+        approval: Some(uuid::Uuid::new_v4()),
+        ..Default::default()
+    };
+    let original = execute(root, policy.clone(), None).await?;
+    let list = Some(vec![field(&original["items"][0], "id").to_owned()]);
+    let subset = selected(root, policy.clone(), None, list.clone()).await?;
+    assert_eq!(subset["snapshot"], original["confirmed"]);
+    policy.approval = Some(uuid::Uuid::new_v4());
+    assert!(
+        execute(
+            root,
+            policy.clone(),
+            Some(field(&original, "confirmed").into())
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        selected(
+            root,
+            policy.clone(),
+            Some(field(&subset, "confirmed").into()),
+            list
+        )
+        .await
+        .is_err()
+    );
+    assert!(Policy::submitted(&json!(policy)).is_err());
+    policy.mode = "auto".to_owned();
+    policy.approval = None;
+    let plan = execute(root, policy.clone(), None).await?;
+    let stopped = before_deadline(
+        root,
+        policy,
+        Some(field(&plan, "confirmed").into()),
+        None,
+        Some(now()),
+    )
+    .await?;
+    assert_eq!(stopped["expired"], true);
+    assert_eq!(fs::read_dir(cache)?.count(), 2);
     Ok(())
 }
 
@@ -303,6 +421,7 @@ async fn saving_report_off_or_the_same_settings_retires_an_inflight_preview() ->
             "off"
         );
         save_during_preview(&node, &listener, &policy, true).await?;
+        db.save("cleanup-since", &89900).await?;
         let worker = node.clone();
         let task = tokio::spawn(async move { worker.cleanup_at(90000).await });
         let (mut preview, _) = listener.accept().await?;
@@ -329,6 +448,8 @@ async fn saving_report_off_or_the_same_settings_retires_an_inflight_preview() ->
             result=task=>result??,
             _=listener.accept()=>panic!("old approval survived a policy change"),
         }
+        let saved = node.maintenance("cleanup-policy", json!({})).await?;
+        assert_eq!(saved["schedule"]["last"]["state"], "cancelled");
         let guard = node.cleanup_gate.lock().await;
         assert!(
             node.maintenance("save-cleanup", json!({"policy":next}))

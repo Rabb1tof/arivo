@@ -1,0 +1,353 @@
+use super::*;
+use crate::broker::{read_packet, write_packet};
+use tokio::net::UnixListener;
+
+// 2026-12-28 (Monday), 17:47 in Moscow.
+const SLOT: i64 = 1_798_469_220;
+
+async fn fixture(mode: &str) -> Result<(tempfile::TempDir, Node, UnixListener)> {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("scheduler.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let db = Store::open(&dir.path().join("state.db"))?;
+    let policy = Policy {
+        mode: mode.into(),
+        hour: 17,
+        minute: 47,
+        weekday: 0,
+        ..Default::default()
+    };
+    db.save("cleanup", &policy).await?;
+    db.save("cleanup-since", &(SLOT - 600)).await?;
+    let node = Node::new(db, dir.path().to_owned(), Some(socket));
+    Ok((dir, node, listener))
+}
+
+async fn answer(server: &UnixListener, remove: bool, reply: Value) -> Result<()> {
+    let (mut client, _) = server.accept().await?;
+    let task: Task = serde_json::from_slice(&read_packet(&mut client).await?)?;
+    match task {
+        Task::Cleanup { confirm: None, .. } => assert!(!remove),
+        Task::AutoCleanup {
+            rules,
+            confirm,
+            deadline,
+        } => {
+            assert_eq!(deadline % 60, 0);
+            assert!(rules.automatic() && remove);
+            assert_eq!(confirm, "receipt");
+        }
+        _ => bail!("unexpected scheduled action"),
+    }
+    write_packet(&mut client, &serde_json::to_vec(&json!({"data":reply}))?).await
+}
+
+#[tokio::test]
+async fn moscow_1747_claims_once_and_shows_empty_and_delayed_reports() -> Result<()> {
+    let (_dir, node, server) = fixture("report").await?;
+    node.cleanup_at(SLOT - 1).await?;
+    let before = node.cleanup_status(SLOT - 1).await?;
+    assert_eq!(before["server_sources"], true);
+    assert_eq!(
+        before["schedule"],
+        json!({"server_time":SLOT-1,"active_since":SLOT-600,"next":SLOT,"last":null})
+    );
+    let empty = json!({"count":0,"bytes":0,"remaining":0,"confirmed":"receipt","items":[]});
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            node.cleanup_at(SLOT + 1),
+            node.cleanup_at(SLOT + 1),
+            answer(&server, false, empty)
+        )
+    })
+    .await??;
+    let now = node.cleanup_status(SLOT + 2).await?;
+    let last = &now["schedule"]["last"];
+    assert_eq!(last["slot"], SLOT);
+    assert_eq!(last["state"], "empty");
+    assert_eq!(last["count"], 0);
+    assert!(field(last, "message").contains("17:47 МСК"));
+    assert!(last.get("confirmed").is_none());
+    assert_eq!(now["events"].as_array().unwrap().len(), 1);
+    assert_eq!(now["schedule"]["next"], SLOT + DAY);
+    let late = SLOT + DAY + 24 * 60;
+    let report = json!({"count":3,"bytes":4096,"remaining":4,"journal":true,"confirmed":"receipt"});
+    tokio::try_join!(
+        node.schedule_cleanup(|| late, true),
+        answer(&server, false, report)
+    )?;
+    let status = node.maintenance("cleanup-policy", json!({})).await?;
+    let record = &status["schedule"]["last"];
+    assert_eq!(record["slot"], SLOT + DAY);
+    assert_eq!(record["state"], "done");
+    assert_eq!(record["remaining"], 4);
+    assert_eq!(record["journal"], true);
+    assert!(field(record, "message").contains("18:11 МСК"));
+    assert!(field(record, "message").contains("заранее неизвестен"));
+    assert!(field(record, "message").contains("4 КиБ"));
+    assert!(field(record, "message").contains("ещё 4"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn enabling_a_report_during_the_minute_does_not_backdate_it() -> Result<()> {
+    let (_dir, node, server) = fixture("report").await?;
+    node.db.save("cleanup-since", &(SLOT + 2)).await?;
+    assert_eq!(
+        node.cleanup_status(SLOT + 2).await?["schedule"]["next"],
+        SLOT + DAY
+    );
+    tokio::time::timeout(Duration::from_secs(2), node.cleanup_at(SLOT + 60)).await??;
+    assert!(node.cleanup_status(SLOT + 60).await?["schedule"]["last"].is_null());
+    tokio::try_join!(
+        node.cleanup_at(SLOT + DAY),
+        answer(&server, false, json!({"count":0,"bytes":0}))
+    )?;
+    assert_eq!(
+        node.cleanup_status(SLOT + DAY).await?["schedule"]["last"]["state"],
+        "empty"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn weekly_report_expires_after_a_day_and_a_saved_pause_is_visible() -> Result<()> {
+    let (_dir, node, server) = fixture("report").await?;
+    let mut policy: Policy = node.db.load("cleanup").await?.unwrap();
+    policy.weekday = 1;
+    node.db.save("cleanup", &policy).await?;
+    let last = SLOT + DAY;
+    assert_eq!(
+        node.cleanup_status(last).await?["schedule"]["next"],
+        SLOT + 7 * DAY
+    );
+    node.cleanup_at(last).await?;
+    assert_eq!(
+        node.cleanup_status(last).await?["schedule"]["last"]["state"],
+        "skipped"
+    );
+    policy.mode = "off".into();
+    let start = now();
+    node.maintenance("save-cleanup", json!({"policy":policy}))
+        .await?;
+    let status = node.maintenance("cleanup-policy", json!({})).await?;
+    assert!(status["schedule"]["next"].is_null());
+    assert!(status["schedule"]["active_since"].as_i64().unwrap() >= start);
+    node.cleanup_at(SLOT + 7 * DAY).await?;
+    assert_eq!(node.db.load::<i64>("last_cleanup").await?, Some(SLOT / 60));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), server.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn report_waits_for_a_short_job_then_keeps_background_packages_queued() -> Result<()> {
+    let (_dir, node, server) = fixture("report").await?;
+    let slot = node.jobs.acquire().await?;
+    let package = json!({"id":Uuid::new_v4(),"selection":{"start":0,"end":1}});
+    node.db.save("os-maintenance-window", &package).await?;
+    let preview = async {
+        while node.db.load::<Value>("cleanup-result").await?.is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            node.cleanup_status(SLOT).await?["schedule"]["last"]["state"],
+            "running"
+        );
+        drop(slot);
+        let (mut client, _) = server.accept().await?;
+        assert!(matches!(
+            serde_json::from_slice::<Task>(&read_packet(&mut client).await?)?,
+            Task::Cleanup { confirm: None, .. }
+        ));
+        // Even an expired job cannot be consumed while the preview owns the server slot.
+        crate::packages::tick(&node).await?;
+        assert_eq!(
+            node.db.load::<Value>("os-maintenance-window").await?,
+            Some(package)
+        );
+        let result = json!({"data":{"count":0,"bytes":0}});
+        write_packet(&mut client, &serde_json::to_vec(&result)?).await
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::try_join!(node.cleanup_at(SLOT), preview)
+    })
+    .await??;
+    assert_eq!(
+        node.cleanup_status(SLOT).await?["schedule"]["last"]["state"],
+        "empty"
+    );
+    // The local scheduler now sees the elapsed window. No package is dispatched.
+    crate::packages::tick(&node).await?;
+    assert!(
+        node.db
+            .load::<Value>("os-maintenance-window")
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        node.db.load::<Value>("os-window-result").await?.unwrap()["state"],
+        "failed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_never_catches_up_or_repeats_a_busy_or_reconfigured_slot() -> Result<()> {
+    let (_dir, node, server) = fixture("auto").await?;
+    let occupied = node.jobs.acquire().await?;
+    node.cleanup_at(SLOT + 59).await?;
+    let status = node.cleanup_status(SLOT + 59).await?;
+    assert_eq!(status["schedule"]["last"]["state"], "busy");
+    assert!(field(&status["schedule"]["last"], "message").contains("Сервер занят"));
+    drop(occupied);
+    node.cleanup_at(SLOT + 59).await?;
+    node.cleanup_at(SLOT + DAY + 60).await?;
+    assert_eq!(
+        node.cleanup_status(SLOT + DAY + 60).await?["schedule"]["last"]["state"],
+        "skipped"
+    );
+
+    let new = SLOT + 2 * DAY;
+    node.db.save("cleanup-since", &(new + 1)).await?;
+    node.cleanup_at(new + 2).await?;
+    assert_eq!(
+        node.db.load::<i64>("last_cleanup").await?,
+        Some((SLOT + DAY) / 60)
+    );
+    node.db.delete("cleanup-since").await?;
+    node.schedule_cleanup(|| new + DAY, true).await?;
+    assert_eq!(node.db.load::<i64>("cleanup-since").await?, Some(new + DAY));
+    assert_eq!(
+        node.db.load::<i64>("last_cleanup").await?,
+        Some((SLOT + DAY) / 60)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), server.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_preview_and_empty_auto_never_dispatch_delete_but_journal_actions_count()
+-> Result<()> {
+    let (_dir, node, server) = fixture("auto").await?;
+    let run = node.reserve_cleanup(SLOT, false).await?.unwrap();
+    let at = std::cell::Cell::new(SLOT);
+    let mut sent = false;
+    let preview = async {
+        let (mut client, _) = server.accept().await?;
+        assert!(matches!(
+            serde_json::from_slice::<Task>(&read_packet(&mut client).await?)?,
+            Task::Cleanup { confirm: None, .. }
+        ));
+        at.set(SLOT + 60);
+        let r = json!({"data":{"count":1,"bytes":0,"confirmed":"receipt"}});
+        write_packet(&mut client, &serde_json::to_vec(&r)?).await
+    };
+    let (status, _) = tokio::try_join!(node.run_cleanup(&run, || at.get(), &mut sent), preview)?;
+    assert!(!sent);
+    assert_eq!(status["state"], "skipped");
+    let empty = json!({"count":0,"bytes":0,"confirmed":"receipt"});
+    tokio::try_join!(node.cleanup_at(SLOT + DAY), answer(&server, false, empty))?;
+    assert_eq!(
+        node.cleanup_status(SLOT + DAY).await?["schedule"]["last"]["state"],
+        "empty"
+    );
+    let next = SLOT + 2 * DAY;
+    let action = async {
+        answer(
+            &server,
+            false,
+            json!({"count":1,"bytes":0,"journal":true,"confirmed":"receipt"}),
+        )
+        .await?;
+        answer(
+            &server,
+            true,
+            json!({"count":1,"bytes":0,"journal_done":true,"journal_freed":42}),
+        )
+        .await
+    };
+    tokio::try_join!(node.cleanup_at(next), action)?;
+    let out = node.cleanup_status(next).await?;
+    let last = &out["schedule"]["last"];
+    assert_eq!(last["state"], "done");
+    assert_eq!(last["count"], 1);
+    assert_eq!(last["journal_done"], true);
+    assert_eq!(last["journal_freed"], 42);
+    assert!(field(last, "message").contains("42 Б"));
+    assert!(!field(last, "message").contains("0 Б"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failure_interruption_and_missing_ack_are_visible_after_a_restart() -> Result<()> {
+    let (dir, node, server) = fixture("auto").await?;
+    let offline = Node::new(node.db.clone(), dir.path().to_owned(), None);
+    offline.cleanup_at(SLOT).await?;
+    assert_eq!(
+        offline.cleanup_status(SLOT).await?["schedule"]["last"]["state"],
+        "failed"
+    );
+    let next = SLOT + DAY;
+    let interrupt = async {
+        answer(
+            &server,
+            false,
+            json!({"count":1,"bytes":10,"confirmed":"receipt"}),
+        )
+        .await?;
+        let (mut client, _) = server.accept().await?;
+        assert!(matches!(
+            serde_json::from_slice::<Task>(&read_packet(&mut client).await?)?,
+            Task::AutoCleanup { .. }
+        ));
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(node.cleanup_at(next), interrupt)?;
+    node.schedule_cleanup(|| next + 1, true).await?;
+    assert_eq!(
+        node.cleanup_status(next).await?["schedule"]["last"]["state"],
+        "unknown"
+    );
+    let crash = next + DAY;
+    node.reserve_cleanup(crash, false).await?.unwrap();
+    assert_eq!(
+        node.cleanup_status(crash).await?["schedule"]["last"]["state"],
+        "running"
+    );
+    // Prevent any firing when testing the real timer against the host clock.
+    node.db.save("cleanup", &Policy::default()).await?;
+    let observer = async {
+        loop {
+            let last = node.db.load::<Value>("cleanup-result").await?.unwrap();
+            if last["state"] != "running" {
+                return Ok::<_, anyhow::Error>(last);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let last = tokio::select! {
+        _=offline.maintenance_loop()=>bail!("scheduler stopped unexpectedly"),
+        r=tokio::time::timeout(Duration::from_secs(5),observer)=>r??,
+    };
+    assert_eq!(last["state"], "unknown");
+    assert_eq!(last["slot"], crash);
+    assert_eq!(
+        node.db.events(Some("cleanup".into()), 1).await?[0]["outcome"],
+        "unknown"
+    );
+    assert_eq!(node.db.load::<i64>("last_cleanup").await?, Some(crash / 60));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), server.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}

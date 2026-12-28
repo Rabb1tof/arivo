@@ -64,7 +64,8 @@ def check_command(www, temp, channel):
     current=json.loads(root("cat",policy))
     assert {"updates","network","apps","clients","auto-deploy"}.issubset(current["enabled"])
     assert "unlimited-writes" in current["enabled"]
-    assert current["schema"] == 2
+    assert current["schema"] == 3
+    assert "host-cleanup" in current["enabled"]
     assert {"ssh", "ssh-admin", "ssh-password", "ssh-mfa", "ssh-protection", "ssh-terminal"}.issubset(current["enabled"])
     print("ok  readme_curl_pipe_installs_without_root_shell_or_interactive_stdin")
     pid = root("systemctl", "show", "arivo", "-p", "MainPID", "--value")

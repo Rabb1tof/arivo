@@ -169,6 +169,10 @@ ExecStart=/usr/local/bin/arivo broker --uid $(id -u arivo)
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
+# Skip routine start/stop notices from PID 1 on every socket connection.
+# Keep the broker's stderr and systemd failures in the journal.
+SyslogLevel=notice
+LogLevelMax=notice
 UMask=0077
 ProtectHome=true
 PrivateTmp=true

@@ -791,7 +791,12 @@ pub(crate) async fn apply_caddy(
     }
     let mut conf = rendered(all, certs)?;
     if crate::requests::proxy::enabled(root) && !root.join("kept-apps").exists() {
-        crate::requests::proxy::caddy(&mut conf, all, crate::requests::proxy::agents(root));
+        crate::requests::proxy::caddy(
+            &mut conf,
+            all,
+            crate::requests::proxy::agents(root),
+            crate::requests::proxy::headers(root),
+        );
     }
     if has_sites(all)
         && let Ok(env) = fs::read_to_string("/etc/arivo/panel.env")
@@ -963,6 +968,56 @@ pub(crate) async fn suspend_for_removal(
         commit_table(root, &before, &paused, || Ok(()), publish).await?;
     }
     Ok(())
+}
+
+// A backup temporarily withdrew these routes under deployment.lock. Preserve
+// the exact set of enabled listeners, parked bindings and unrelated rules.
+// On failure commit_table restores the suspended table, never a recycled IP.
+pub(crate) async fn resume_after_copy(
+    root: &Path,
+    item: &Deployment,
+    mut before: BTreeMap<String, Route>,
+) -> Result<()> {
+    let id = item.config.id();
+    let mut resume = BTreeMap::new();
+    for (key, route) in &mut before {
+        if route.enabled && crate::bindings::belongs_to(route, &id) {
+            resume.insert(key.clone(), route.clone());
+            route.enabled = false;
+        }
+    }
+    ensure!(
+        list(root)? == before,
+        "Таблица маршрутов изменилась во время копирования"
+    );
+    if resume.is_empty() {
+        return crate::runtime::save(root, item);
+    }
+    let mut next = before.clone();
+    crate::bindings::refresh(root, &mut resume, Some(item)).await;
+    for (key, mut route) in resume {
+        if route.instance == id {
+            route.target = item
+                .runtime
+                .endpoint
+                .clone()
+                .context("Нет адреса приложения")?;
+            route.paths.clone_from(&item.runtime.path_targets);
+        }
+        ensure!(
+            route.enabled && key == route.host,
+            "Не подтверждён адрес маршрута после копирования"
+        );
+        next.insert(key, route);
+    }
+    commit_table(
+        root,
+        &before,
+        &next,
+        || crate::runtime::save(root, item),
+        apply,
+    )
+    .await
 }
 
 pub(crate) async fn remove_instance(

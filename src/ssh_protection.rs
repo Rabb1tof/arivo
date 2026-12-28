@@ -22,7 +22,7 @@ use uuid::Uuid;
 mod jail;
 #[path = "ssh_protection_alerts.rs"]
 mod watch;
-pub(crate) use watch::{alerts, tick};
+pub(crate) use watch::{alerts, monitor};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +31,8 @@ struct Event {
     ip: IpAddr,
     accepted: bool,
     root: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -43,7 +45,7 @@ struct Snapshot {
     keys: Option<Vec<(String, Uuid, i64)>>,
 }
 
-fn event(line: &[u8]) -> Option<Event> {
+fn event(line: &[u8], names: bool) -> Option<Event> {
     let raw: Value = serde_json::from_slice(line).ok()?;
     if !matches!(field(&raw, "_COMM"), "sshd" | "sshd-session" | "sshd-auth") {
         return None;
@@ -61,10 +63,14 @@ fn event(line: &[u8]) -> Option<Event> {
         ip: field(&row, "ip").parse::<IpAddr>().ok()?.to_canonical(),
         accepted,
         root: accepted && row["login"] == "root",
+        login: row["login"]
+            .as_str()
+            .filter(|v| names && accepted && crate::ssh_access::valid_login(v))
+            .map(str::to_owned),
     })
 }
 
-async fn journal(since: i64) -> Result<(Vec<Event>, bool)> {
+async fn journal(since: i64, names: bool) -> Result<(Vec<Event>, bool)> {
     let probe = output(
         program("/usr/bin/journalctl").args([
             "--no-pager",
@@ -106,7 +112,7 @@ async fn journal(since: i64) -> Result<(Vec<Event>, bool)> {
         lines
             .into_iter()
             .skip(usize::from(partial))
-            .filter_map(event)
+            .filter_map(|line| event(line, names))
             .collect(),
         partial,
     ))
@@ -118,7 +124,11 @@ async fn sample(data: &Value) -> Snapshot {
         .as_i64()
         .unwrap_or(at - 600)
         .clamp(at - 86400, at);
-    let read = journal(since).await.ok();
+    let read = if data["journal"] == false {
+        None
+    } else {
+        journal(since, data["login_names"] == true).await.ok()
+    };
     let partial = read.as_ref().is_some_and(|(_, partial)| *partial);
     let keys = if data["keys"] == true {
         crate::ssh_access::expirations(since, at + 86400).ok()
@@ -165,10 +175,19 @@ mod tests {
                 false,
             ),
         ] {
-            let item = event(&serde_json::to_vec(
+            let raw = serde_json::to_vec(
                 &json!({"_COMM":"sshd","MESSAGE":line,"__REALTIME_TIMESTAMP":"1730012345000000"}),
-            )?)
-            .unwrap();
+            )?;
+            let item = event(&raw, false).unwrap();
+            let detailed = event(&raw, true).unwrap();
+            if success {
+                assert_eq!(
+                    detailed.login.as_deref(),
+                    Some(if is_root { "root" } else { "operator" })
+                );
+            } else {
+                assert!(detailed.login.is_none());
+            }
             assert_eq!(item.accepted, success);
             assert_eq!(item.root, is_root);
             let public = serde_json::to_string(&item)?;
@@ -186,7 +205,7 @@ mod tests {
             assert!(
                 event(&serde_json::to_vec(
                     &json!({"_COMM":comm,"MESSAGE":msg,"__REALTIME_TIMESTAMP":"1730012345000000"})
-                )?)
+                )?,true)
                 .is_none()
             );
         }

@@ -28,8 +28,38 @@ mod recovery;
 mod store;
 
 pub(crate) const RECONFIRM: &str = "Изменились хранилище, релиз или состояние запуска. Заново проверьте назначение и допустимый простой";
-pub(crate) const UPGRADE: &str =
-    "Для проверки назначения и восстановления данных обновите агент Arivo до 0.18 или новее";
+pub(crate) const UPGRADE: &str = "Для безопасного хранения копий и сверки инстанса обновите агент до Arivo 0.18.0-rc.2 или новее";
+
+// Unlike the original 0.18 preview, rc.2 separates independent installations
+// which have reused the same name. The wire version must be checked again
+// after any reconnect, including between status and a scheduled command.
+pub(crate) fn supports_retention(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| {
+        let mut minimum = semver::Version::new(0, 18, 0);
+        minimum.pre = semver::Prerelease::new("rc.2").unwrap();
+        v.cmp_precedence(&minimum).is_ge()
+    })
+}
+
+// Executed in the same SQLite transaction as local removal. A replay of an
+// old remote receipt must not invalidate a newly approved replacement.
+pub(crate) fn detach_jobs(
+    db: &rusqlite::Connection,
+    node: &str,
+    id: &str,
+    lineage: &str,
+) -> Result<()> {
+    db.execute(
+        "UPDATE kv SET v=json_remove(json_set(v,'$.paused',json('true'),
+                '$.revision',coalesce(json_extract(v,'$.revision'),0)+1),'$.backup')
+         WHERE k GLOB 'job:*' AND json_extract(v,'$.action')='backup'
+           AND json_extract(v,'$.instance')=?1 AND json_extract(v,'$.targets[0]')=?2
+           AND (json_extract(v,'$.backup.lineage')=?3 OR json_extract(v,'$.backup.lineage') IS NULL)
+           AND (json_extract(v,'$.backup') IS NOT NULL OR coalesce(json_extract(v,'$.paused'),0)=0)",
+        rusqlite::params![id,node,lineage],
+    )?;
+    Ok(())
+}
 
 pub(crate) fn legacy_update(plan: &Value) -> Result<()> {
     ensure!(
@@ -48,6 +78,7 @@ pub(crate) fn mark_legacy(status: &mut Value) {
     if let Some(obj) = status.as_object_mut() {
         obj.remove("destination");
         obj.remove("data_verification");
+        obj.remove("backup_protocol");
     }
     for key in ["items", "instances"] {
         if let Some(rows) = status.get_mut(key).and_then(Value::as_array_mut) {
@@ -65,11 +96,19 @@ pub(crate) struct Approval {
     pub destination: String,
     pub release: String,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lineage: String,
 }
 
 impl Approval {
+    pub(crate) fn scoped(&self) -> bool {
+        valid_lineage(&self.lineage)
+    }
     pub(crate) fn from_status(status: &Value, runtime: &Value) -> Result<Self> {
-        ensure!(status["data_verification"] == true, UPGRADE);
+        ensure!(
+            status["data_verification"] == true && status["backup_protocol"] == 2,
+            UPGRADE
+        );
         ensure!(
             status["installed"] == true && status["index_error"] != true,
             "Проверьте доступность хранилища и обновите список копий"
@@ -84,14 +123,13 @@ impl Approval {
             "Состояние инстанса не подтверждено"
         );
         let release = text(runtime, "release")?;
-        ensure!(
-            release.len() == 32 && release.bytes().all(|c| c.is_ascii_hexdigit()),
-            RECONFIRM
-        );
+        let lineage = field(runtime, "lineage");
+        ensure!(valid_lineage(release) && valid_lineage(lineage), RECONFIRM);
         Ok(Self {
             destination: destination.into(),
             release: release.into(),
             running: runtime["running"].as_bool().context(RECONFIRM)?,
+            lineage: lineage.into(),
         })
     }
 
@@ -100,6 +138,9 @@ impl Approval {
             valid_hash(destination)
                 && request["destination"] == destination
                 && request["release"] == item.runtime.release
+                && valid_lineage(item.runtime.lineage())
+                && (request.get("lineage").is_none() && request.get("start_before").is_none()
+                    || request["lineage"] == item.runtime.lineage())
                 && request["running"] == item.runtime.running,
             RECONFIRM
         );
@@ -113,6 +154,10 @@ struct Verification {
     archive: i64,
     services: i64,
     data: i64,
+    // Recorded only after the archived configuration and images were checked.
+    // This digest covers private inputs and must stay out of public replies.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    basis: String,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -120,6 +165,8 @@ struct Verification {
 struct Snapshot {
     id: String,
     release: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    lineage: String,
     fingerprint: String,
     created: i64,
     volumes: Vec<String>,
@@ -128,14 +175,19 @@ struct Snapshot {
     #[serde(default)]
     snapshot: String,
     #[serde(default)]
+    // Last successful check, independent of the latest attempt. It protects
+    // the archive even when the new attempt fails and invalidates its proof.
     checked: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verification: Option<Verification>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retention_pending: bool,
 }
 impl Snapshot {
     fn same_archive(&self, other: &Self) -> bool {
         self.id == other.id
             && self.release == other.release
+            && self.lineage == other.lineage
             && self.fingerprint == other.fingerprint
             && self.created == other.created
             && self.volumes == other.volumes
@@ -161,6 +213,11 @@ impl Snapshot {
         valid_id(&self.id)?;
         ensure!(
             valid_hash(&self.fingerprint)
+                && (self.lineage.is_empty() || valid_lineage(&self.lineage))
+                && self
+                    .verification
+                    .as_ref()
+                    .is_none_or(|v| v.basis.is_empty() || valid_hash(&v.basis))
                 && self.release.len() == 32
                 && self.release.bytes().all(|c| c.is_ascii_hexdigit())
                 && self.created > 0
@@ -174,9 +231,42 @@ impl Snapshot {
         Ok(())
     }
     fn public(&self) -> Value {
-        json!({"id":self.id,"release":self.release,"created":self.created,"checked":if self.verified(){self.checked}else{0},
-            "verification":self.verification,"recheck":self.checked_before()&&!self.verified(),
-            "volumes":self.volumes,"exports":self.exports,"bytes":self.bytes,"snapshot":self.snapshot})
+        let progress = self
+            .verification
+            .as_ref()
+            .map(|v| json!({"archive":v.archive,"services":v.services,"data":v.data}));
+        let mut item = json!({"id":self.id,"release":self.release,"lineage":self.lineage,"created":self.created,
+            "checked":if self.verified(){self.checked}else{0},"retention_pending":self.retention_pending,
+            "verification":progress,"recheck":self.checked_before()&&!self.verified(),
+            "volumes":self.volumes,"exports":self.exports,"bytes":self.bytes,"snapshot":self.snapshot});
+        if self.retention_pending {
+            item["warning"] = json!(
+                "Копия сохранена. Очистка старых снимков не подтверждена. Повторите только очистку в резервных копиях."
+            );
+        }
+        item
+    }
+}
+fn valid_lineage(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|v| v.is_ascii_hexdigit())
+}
+
+// Each independent history gets its own limit. Protect both the newest
+// successful snapshot ever and the latest one whose proof still holds.
+#[derive(Default)]
+struct Retention {
+    count: usize,
+    previous: bool,
+    verified: bool,
+}
+impl Retention {
+    fn protected(&mut self, row: &Snapshot, keep: usize) -> bool {
+        self.count += 1;
+        let protect =
+            (!self.previous && row.checked_before()) || (!self.verified && row.verified());
+        self.previous |= row.checked_before();
+        self.verified |= row.verified();
+        self.count > keep && protect
     }
 }
 fn valid_id(id: &str) -> Result<()> {
@@ -221,24 +311,95 @@ pub(crate) fn trials_on_disk(root: &Path) -> Result<Vec<Value>> {
     recovery::trials(&path)
 }
 
+// Container addresses and observation timestamps can change on an ordinary
+// restart. Keep the port, routes, release, private settings and frozen image
+// IDs in the proof. The full deployment fingerprint still authenticates the
+// exact payload used by recovery and migration.
+fn data_state(
+    item: &Deployment,
+    source: &[u8],
+    images: &BTreeMap<String, String>,
+) -> Result<String> {
+    let mut stable = item.clone();
+    let runtime = &mut stable.runtime;
+    runtime.changed = 0;
+    for endpoint in runtime
+        .endpoint
+        .iter_mut()
+        .chain(runtime.path_targets.values_mut())
+        .chain(runtime.tcp_targets.values_mut())
+    {
+        if let Ok(socket) = endpoint.parse::<std::net::SocketAddr>() {
+            let private = match socket.ip() {
+                std::net::IpAddr::V4(ip) => ip.is_private(),
+                std::net::IpAddr::V6(ip) => ip.is_unique_local(),
+            };
+            if private {
+                *endpoint = format!("private:{}", socket.port());
+            }
+        }
+    }
+    Ok(digest(serde_json::to_vec(&(
+        "backup-data-v1",
+        stable,
+        digest(source),
+        images,
+    ))?))
+}
+
+fn recovery_basis(root: &Path, item: &Deployment) -> Result<String> {
+    let (source, _, images) = data::frozen(root, item)?;
+    data_state(item, &source, &images)
+}
+
+// Only the maintenance step which follows its own verified backup compares
+// this digest. A normal preview never needs repository access for it, and
+// a missing frozen manifest must not weaken or disable ordinary approvals.
+pub(crate) fn care_update_basis(
+    root: &Path,
+    item: &Deployment,
+    candidate: impl Serialize,
+) -> Result<Option<String>> {
+    let Ok(data) = recovery_basis(root, item) else {
+        return Ok(None);
+    };
+    Ok(Some(digest(serde_json::to_vec(&(
+        "care-with-backup-v1",
+        data,
+        candidate,
+    ))?)))
+}
+
 pub(crate) async fn require_verified(
     root: &Path,
     item: &Deployment,
     refresh: bool,
 ) -> Result<String> {
+    ensure!(
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+        "Сначала сверьте состояние инстанса после незавершённого запуска"
+    );
     let repo = store::Repository::open(root)?;
     if refresh {
         repo.sync().await?;
     }
     let hash = item.fingerprint()?;
+    let basis = recovery_basis(root, item).ok();
     let id = item.config.id();
     let clock = now();
     let mut verified = None;
     repo.scan(|row| {
         if verified.is_none()
             && row.id == id
-            && row.fingerprint == hash
+            && (row.lineage.is_empty() || row.lineage == item.runtime.lineage())
             && row.verified()
+            && row.verification.as_ref().is_some_and(|proof| {
+                if proof.basis.is_empty() {
+                    row.fingerprint == hash
+                } else {
+                    basis.as_ref() == Some(&proof.basis)
+                }
+            })
             && (clock - 86400..=clock).contains(&row.created)
             && row.checked <= clock
         {
@@ -253,7 +414,26 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     if op == "backup-status" {
         return store::status(root, input);
     }
-    let _lock = runtime::lock(root)?;
+    // An index refresh can follow verification while another broker is
+    // publishing a short inventory update. Wait only for lock admission.
+    // Never replay repository access, cleanup or a stop/start operation.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let _lock = loop {
+        match runtime::lock(root) {
+            Ok(held) => break held,
+            Err(error)
+                if op == "backup-refresh"
+                    && matches!(
+                        error.downcast_ref::<fs::TryLockError>(),
+                        Some(fs::TryLockError::WouldBlock)
+                    )
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if op == "backup-save" {
         return store::configure(root, input).await;
     }
@@ -266,6 +446,10 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             .await;
     }
     if op == "backup-refresh" {
+        ensure!(
+            input.get("retry_cleanup").is_none(),
+            "Для очистки требуется отдельное решение владельца"
+        );
         store::Repository::open(root)?.sync().await?;
         return store::status(root, &json!({}));
     }
@@ -283,9 +467,23 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             let stage = stage(root)?;
             let deadline = input.get("start_before");
             data::check_window(deadline)?;
-            let info = data::capture(root, &item, stage.path(), deadline).await?;
+            let mut info =
+                data::capture(root, &item, stage.path(), data::Purpose::Backup(deadline)).await?;
+            info.lineage = item.runtime.lineage().to_owned();
             let saved = repo.archive(stage.path(), info).await?;
             Ok(saved.public())
+        }
+        "backup-trim" => {
+            let repo = store::Repository::open(root)?;
+            ensure!(input["destination"] == repo.settings.destination, RECONFIRM);
+            let mut row = repo.select(id, text(input, "snapshot")?)?;
+            ensure!(
+                !row.lineage.is_empty()
+                    && row.lineage == runtime::active(root, id)?.runtime.lineage(),
+                "Эта история относится к прежней установке. Снимки сохранены"
+            );
+            repo.retry_retention(&mut row).await?;
+            Ok(json!({"item":row.public(),"trimmed":true}))
         }
         "backup-verify" => {
             let repo = store::Repository::open(root)?;
@@ -296,6 +494,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                 RECONFIRM
             );
             let mut row = repo.select(id, text(input, "snapshot")?)?;
+            recovery::admit(&store::work(root)?, input["keep"] == true)?;
             let stage = stage(root)?;
             let (_, _, free, _) = crate::metrics::space(stage.path())?;
             ensure!(
@@ -322,7 +521,10 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                 repo.record(&row)?;
             }
             let result = result?;
-            repo.verified(&mut row).await?;
+            let maintain = !row.lineage.is_empty()
+                && runtime::active(root, id)
+                    .is_ok_and(|item| item.runtime.lineage() == row.lineage);
+            repo.verified(&mut row, maintain).await?;
             Ok(json!({"item":row.public(),"result":result}))
         }
         _ => bail!("Неизвестная операция резервного копирования"),
@@ -341,6 +543,20 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
     } else {
         String::new()
     };
+    // Serialize writes with the manifest import triggered by a live
+    // backup. Status stays readable while the executor holds this permit.
+    let _slot = if action == "backup-status" {
+        None
+    } else {
+        let slot = node.write_slot().await;
+        if slot.is_err() && action == "backup-create" && data.get("start_before").is_some() {
+            // The scheduler can retry this explicit pre-dispatch refusal
+            // inside its original window, rechecking consent first.
+            bail!("Узел занят");
+        }
+        Some(slot?)
+    };
+    let restarting = action == "backup-create" && data["running"] == true && node.broker.enabled();
     let result = node
         .broker
         .run(crate::broker::Task::Backup {
@@ -348,32 +564,45 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
             data,
         })
         .await;
+    if restarting {
+        // Even a failed dump or lost reply can leave new Docker addresses
+        // or a pending publication. Invalidate before releasing the slot.
+        node.sync_instances
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if action != "backup-status" {
         let label = match action {
             "backup-create" => "Создание копии",
             "backup-verify" => "Тестовое восстановление",
             "backup-discard" => "Удаление тестового инстанса",
+            "backup-trim" => "Повтор очистки старых снимков",
             "backup-save" => "Подключение хранилища",
             _ => "Чтение хранилища",
         };
-        node.db
+        let (state, description) = match &result {
+            Ok(_) => ("done", "Готово"),
+            Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
+                "unknown",
+                "Нужна сверка результата. Проверьте снимки и состояние инстанса.",
+            ),
+            Err(_) => ("failed", "Ошибка"),
+        };
+        // Failure to append a secondary event must never change the executor
+        // receipt or turn a completed backup into an invitation to repeat it.
+        if node
+            .db
             .record(
                 "backup",
-                Some((
-                    &id,
-                    "backup",
-                    if result.is_ok() { "done" } else { "failed" },
-                )),
-                format!(
-                    "{label} · {id} · {}",
-                    if result.is_ok() {
-                        "Готово"
-                    } else {
-                        "Ошибка"
-                    }
-                ),
+                Some((&id, "backup", state)),
+                format!("{label} · {id} · {description}"),
             )
-            .await?;
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "Arivo: не удалось записать событие резервного копирования · {action} · {state}"
+            );
+        }
     }
     result
 }
@@ -396,14 +625,48 @@ mod tests {
     }
 
     #[test]
+    fn backup_compatibility_distinguishes_the_first_preview_and_unknown_agents() {
+        for version in [
+            "",
+            "unknown",
+            "0.17.1",
+            "0.18.0-beta.3",
+            "0.18.0-rc.1",
+            "0.18.0-rc.1+local",
+        ] {
+            assert!(!supports_retention(version), "{version}");
+        }
+        for version in [
+            "0.18.0-rc.2",
+            "0.18.0-rc.12",
+            "0.18.0",
+            "0.19.0-alpha.1",
+            "1.0.0",
+        ] {
+            assert!(supports_retention(version), "{version}");
+        }
+        assert!(crate::permission::lookup("node", "backup-trim").is_none());
+    }
+
+    #[test]
     fn backup_approval_binds_destination_release_and_downtime_together() -> Result<()> {
         let deployment = item()?;
         let endpoint = "d".repeat(64);
-        let status = json!({"installed":true,"data_verification":true,"destination":endpoint});
-        let runtime = serde_json::to_value(&deployment.runtime)?;
+        let status = json!({"installed":true,"data_verification":true,"backup_protocol":2,"destination":endpoint});
+        let runtime = deployment.exposed()["runtime"].clone();
         let approved = Approval::from_status(&status, &runtime)?;
         let request = serde_json::to_value(&approved)?;
         Approval::check(&request, &endpoint, &deployment)?;
+        for invalid in [Value::Null, json!("e".repeat(32)), json!("bad")] {
+            let mut other = request.clone();
+            other["lineage"] = invalid;
+            assert!(Approval::check(&other, &endpoint, &deployment).is_err());
+        }
+        let mut direct = request.clone();
+        direct.as_object_mut().unwrap().remove("lineage");
+        Approval::check(&direct, &endpoint, &deployment)?;
+        direct["start_before"] = json!(now() + 100);
+        assert!(Approval::check(&direct, &endpoint, &deployment).is_err());
         let legacy = json!({"id":deployment.config.id(),"release":deployment.runtime.release,
             "confirm":true,"request_id":uuid::Uuid::new_v4()});
         assert_eq!(
@@ -460,6 +723,7 @@ mod tests {
             archive: 180,
             services: 190,
             data: 0,
+            ..Default::default()
         });
         assert!(!row.verified());
         row.verification.as_mut().unwrap().data = 200;

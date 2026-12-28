@@ -226,6 +226,60 @@ async fn fleet_partial_failure_keeps_success_and_does_not_stop_any_source() -> R
 }
 
 #[tokio::test]
+async fn lost_stop_reply_keeps_destination_done_without_offering_a_second_stop() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let source = c.first.id.clone();
+    let original = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"deploy","targets":[source],"config":draft()}),
+    )
+    .await?;
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":original["id"],"config":draft()}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &original["id"]).await?["state"], "done");
+    let migration=invoke(&c,&store,"placement-review",json!({"mode":"move","source":source,"targets":[c.second.id],"instance":"site:prod","data_ready":true})).await?;
+    let id = &migration["id"];
+    invoke(&c, &store, "placement-start", json!({"id":id})).await?;
+    assert_eq!(done(&c, &store, id).await?["state"], "done");
+    let gate = &c.first.machine.gate;
+    gate.lose_stop.store(true, O::SeqCst);
+    let request = json!({"id":id,"confirm_stop":true});
+    let lost = invoke(&c, &store, "placement-stop", request.clone())
+        .await
+        .unwrap_err();
+    assert!(lost.is::<crate::broker::MissingMutationReply>(), "{lost}");
+    for _ in 0..2 {
+        let seen = invoke(&c, &store, "placements", json!({"id":id})).await?;
+        assert_eq!(seen["state"], "unknown");
+        assert_eq!(seen["targets"][0]["state"], "done");
+        assert!(
+            invoke(&c, &store, "placement-stop", request.clone())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(gate.stops.load(O::SeqCst), 1);
+    assert!(
+        c.second
+            .machine
+            .node
+            .deployment("site:prod")
+            .await?
+            .runtime
+            .running
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn move_between_agents_never_returns_variables_and_requires_confirmed_healthy_destination()
 -> Result<()> {
     let c = Cluster::new(false, false).await?;
@@ -321,6 +375,16 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
             .is_err()
     );
     assert!(first.deployment(key).await?.runtime.running);
+    // rc.1 accepted a worker by name only. The source must stay available
+    // when an old or downgraded agent cannot prove the current image.
+    *c.second.machine.gate.publication.lock().unwrap() = Some(json!({"verified":true}));
+    second.db.save("instance:site:prod", &dest).await?;
+    let refusal = invoke(&c, &store, "placement-stop", stop.clone())
+        .await
+        .unwrap_err();
+    assert!(refusal.to_string().contains("0.18.0-rc.2"));
+    assert!(first.deployment(key).await?.runtime.running);
+    *c.second.machine.gate.publication.lock().unwrap() = None;
     // Same release and a live process are insufficient after a failed
     // publication. The mTLS destination must refuse before calling Stop.
     let mut pending = dest.clone();
@@ -360,6 +424,111 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
     assert!(!first.deployment(key).await?.runtime.running);
     assert!(second.deployment(key).await?.runtime.running);
     assert!(invoke(&c, &store, "placement-stop", stop).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_move_refuses_an_old_destination_before_preview_and_after_reconnect() -> Result<()>
+{
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let mut config = draft();
+    config["port"] = json!(0);
+    let initial = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"deploy","targets":[c.first.id],"config":config}),
+    )
+    .await?;
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":initial["id"],"config":config}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &initial["id"]).await?["state"], "done");
+    let review = json!({"source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"move","data_ready":true});
+    let plan = invoke(&c, &store, "placement-review", review.clone()).await?;
+    let start = json!({"id":plan["id"],"confirm_parallel":true});
+    let (tx, mut rx) = mpsc::channel(2);
+    let old = Arc::new(Link {
+        tx,
+        id: AtomicU64::new(1),
+        replies: Default::default(),
+        last: watch::channel(Arc::new(Snapshot::default())).0,
+        services: watch::channel(()).0,
+        stop: watch::channel(false).0,
+        logs: Default::default(),
+        version: "0.18.0-rc.1".into(),
+    });
+    let target = &c.second.id;
+    let saved = c
+        .fleet
+        .links
+        .write()
+        .await
+        .insert(target.clone(), old.clone())
+        .unwrap();
+    for (op, data) in [
+        ("placement-review", review.clone()),
+        ("placement-start", start.clone()),
+    ] {
+        let failure = tokio::time::timeout(Duration::from_secs(2), invoke(&c, &store, op, data))
+            .await?
+            .unwrap_err();
+        assert!(failure.to_string().contains("0.18.0-rc.2"), "{failure:#}");
+        assert!(rx.try_recv().is_err());
+    }
+    assert!(
+        c.first
+            .machine
+            .node
+            .deployment("site:prod")
+            .await?
+            .runtime
+            .running
+    );
+    assert_eq!(c.second.machine.gate.calls.load(O::SeqCst), 0);
+    let late = tokio::time::timeout(
+        Duration::from_secs(2),
+        c.fleet
+            .call_guarded(target, "deploy", &json!({"config":config}), true),
+    )
+    .await?
+    .unwrap_err();
+    assert!(late.to_string().contains("0.18.0-rc.2") && rx.try_recv().is_err());
+    // Copy does not offer a cutover, so the verified-image gate must not
+    // prevent an independent deployment on a previous agent.
+    let mut copy = review;
+    copy["mode"] = json!("copy");
+    let inspect = invoke(&c, &store, "placement-review", copy);
+    tokio::pin!(inspect);
+    let frame = tokio::select! {
+        sent=rx.recv()=>sent.unwrap().unwrap(),
+        reply=&mut inspect=>panic!("copy failed before preflight: {reply:?}"),
+        _=tokio::time::sleep(Duration::from_secs(5))=>panic!("missing copy preflight"),
+    };
+    assert_eq!(frame.kind, "preview");
+    let response = json!({"hash":"a".repeat(64),"missing":[],"changes":[]});
+    old.replies
+        .lock()
+        .await
+        .remove(&frame.id)
+        .unwrap()
+        .send_replace(Frame {
+            id: frame.id,
+            kind: "result".into(),
+            payload: serde_json::to_vec(&response)?,
+            ..Default::default()
+        });
+    let independent = inspect.await?;
+    assert_eq!(independent["mode"], "copy");
+    assert_eq!(independent["parallel_required"], true);
+    c.fleet.links.write().await.insert(target.clone(), saved);
+    invoke(&c, &store, "placement-start", start).await?;
+    assert_eq!(done(&c, &store, &plan["id"]).await?["state"], "done");
     Ok(())
 }
 
@@ -411,6 +580,38 @@ async fn configuration_only_background_copy_requires_explicit_parallel_consent()
         "source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"copy","data_ready":true
     })).await?;
     assert_eq!(plan["parallel_required"], true);
+    let original = c.first.machine.node.deployment("site:prod").await?;
+    let transfer = json!({"source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"move","data_ready":true});
+    for running in [false, true] {
+        let mut uncertain = original.clone();
+        uncertain.runtime.running = running;
+        uncertain.runtime.publication_pending = true;
+        uncertain.runtime.recovery = "start".into();
+        c.first
+            .machine
+            .node
+            .db
+            .save("instance:site:prod", &uncertain)
+            .await?;
+        assert!(
+            invoke(&c, &store, "placement-review", transfer.clone())
+                .await
+                .is_err()
+        );
+        let approved = json!({"id":plan["id"], "confirm_parallel":true});
+        assert!(
+            invoke(&c, &store, "placement-start", approved)
+                .await
+                .is_err()
+        );
+        assert_eq!(c.second.machine.gate.calls.load(O::SeqCst), 0);
+    }
+    c.first
+        .machine
+        .node
+        .db
+        .save("instance:site:prod", &original)
+        .await?;
     assert!(
         invoke(&c, &store, "placement-start", json!({"id":plan["id"]}))
             .await

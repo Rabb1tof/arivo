@@ -49,8 +49,18 @@ pub fn text<'v>(v: &'v Value, key: &str) -> Result<&'v str> {
         .with_context(|| format!("Укажите {key}"))
 }
 pub fn ident(name: &str) -> Result<&str> {
+    checked_name(name, 64)
+}
+
+// A Compose container includes a project prefix and a replica number in
+// addition to the service name. Keep the 64-byte limit for Arivo inputs.
+pub(crate) fn docker_name(name: &str) -> Result<&str> {
+    checked_name(name, 128)
+}
+
+fn checked_name(name: &str, max: usize) -> Result<&str> {
     ensure!(
-        (1..=64).contains(&name.len())
+        (1..=max).contains(&name.len())
             && name.as_bytes()[0].is_ascii_alphanumeric()
             && name
                 .bytes()
@@ -92,6 +102,26 @@ pub fn safe_file(path: &str) -> Result<&str> {
 }
 pub fn field<'v>(v: &'v Value, k: &str) -> &'v str {
     v.get(k).and_then(Value::as_str).unwrap_or_default()
+}
+
+pub(crate) fn format_size(n: u64) -> String {
+    if n < 1024 {
+        return format!("{n} Б");
+    }
+    let mut value = n as f64;
+    let mut unit = "Б";
+    for next in ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"] {
+        if value < 1024. {
+            break;
+        }
+        value /= 1024.;
+        unit = next;
+    }
+    let number = format!("{value:.2}").replace('.', ",");
+    format!(
+        "{} {unit}",
+        number.trim_end_matches('0').trim_end_matches(',')
+    )
 }
 
 pub fn moscow_time(ts: i64) -> Option<time::OffsetDateTime> {

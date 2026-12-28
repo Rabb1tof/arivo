@@ -421,7 +421,66 @@ def private_repository(panel, server, ca):
         server.access = None
 
 
-def main():
+def checked_first_deploy(panel, url, path):
+    """The branch changes after review, without changing either launch file."""
+    project = "pinned" + uuid.uuid4().hex[:8]
+    branch = "check-" + uuid.uuid4().hex[:8]
+    run(path, "git", "switch", "-c", branch)
+    # A named volume guarantees a retained-data marker after removal.
+    recipe = path / "compose.yaml"
+    recipe.write_text(recipe.read_text() + "    volumes: [records:/data]\nvolumes:\n  records: {}\n")
+    run(path, "git", "add", "compose.yaml")
+    run(path, "git", "commit", "-m", "preserve application data on removal")
+    cfg = dict(project=project, repo=url, branch=branch)
+    specs = [dict(cfg, instance="api", method="compose", service="api", source="compose.yaml"),
+             dict(cfg, instance="image", method="docker", source="Dockerfile"),
+             dict(cfg, instance="worker", method="systemd", directory="manual", source="app.sh",
+                  build="touch build-was-run && chmod +x app.sh")]
+
+    def review(config):
+        before = mutate(panel, "preview", config=config)
+        data = dict(config=config, manual_create=True, edit=False, placement_revision=before["revision"])
+        if before.get("hash"):
+            data["preview"] = before["hash"]
+        if before.get("build_review"):
+            data["reviewed_builds"] = before["build_review"]
+        return data
+
+    try:
+        prepared = [review(spec) for spec in specs]
+        sha = commit(path, "documentation without recipe changes")
+        for plan in prepared:
+            config = plan["config"]
+            assert plan["placement_revision"] != sha
+            problem = mutate(panel, "deploy", expected=400, **plan)
+            assert "Ветка Git изменилась" in problem["error"], problem.get("error")
+            key = "arivo-" + hashlib.sha256((project + ":" + config["instance"]).encode()).hexdigest()[:16]
+            assert not root("docker", "ps", "-aq", "--filter", "label=io.arivo.instance=" + key)
+            if config["method"] == "docker":
+                assert not root("docker", "image", "ls", "-q", key)
+            if config["method"] == "systemd":
+                assert not root("find", "/var/lib/arivo-apps/" + key, "-name", "build-was-run", "-print")
+        assert not any(app["project"]==project for app in panel.node("projects"))
+        # A fresh owner review can still reinstall over deliberately retained
+        # data. Group placement must continue to reject the same reserved name.
+        current = review(specs[0])
+        assert current["placement_revision"] == sha
+        live = mutate(panel, "deploy", **current)
+        assert live["runtime"]["revision"] == sha
+        remove(panel, live, False)
+        blocked = mutate(panel, "deploy", expected=400, config=specs[0],
+                         placement_revision=sha, preview=current["preview"])
+        assert "сохранены данные" in blocked["error"]
+        again = mutate(panel, "deploy", **review(specs[0]))
+        assert again["runtime"]["revision"] == sha
+        remove(panel, again, True)
+        print("ok  a moved Git branch refuses first Docker, Compose and systemd launch before build")
+        print("ok  only reviewed owner reinstall can recover retained Git data")
+    finally:
+        run(path, "git", "switch", "main")
+
+
+def main(*, review_only=False):
     panel = connect()
     with tempfile.TemporaryDirectory() as folder:
         repo = Path(folder) / "team" / "sample.git"
@@ -461,6 +520,9 @@ def main():
                 worker.start()
                 try:
                     server.repo = f"https://localhost:{server.server_port}/team/sample.git"
+                    checked_first_deploy(panel, server.repo, repo)
+                    if review_only:
+                        return
                     private_repository(panel, server, (Path(folder) / "cert.pem").read_text())
                     polling(panel, server.repo, repo, run, commit)
                     compose(panel)

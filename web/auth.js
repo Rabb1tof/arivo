@@ -158,6 +158,9 @@ export async function showLogin() {
   $('#side').replaceChildren();
   $('#head').replaceChildren();
   $('#modal').close();
+  $('#modal').replaceChildren();
+  $('#view').replaceChildren();
+  $('#view').removeAttribute('aria-busy');
   document.title = 'Вход · Arivo';
   setup = null;
   try {

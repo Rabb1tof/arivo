@@ -15,6 +15,7 @@ pub struct Plan {
     pub changes: Vec<Value>,
     pub builds: Vec<(String, String, String)>,
     pub pull: BTreeMap<String, Pull>,
+    pub declared_logs: BTreeSet<String>,
 }
 fn named_volume(mount: &str) -> Result<&str> {
     let mut parts = mount.split(':');
@@ -524,6 +525,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         );
     }
     let mut pull = BTreeMap::new();
+    let mut declared_logs = BTreeSet::new();
     let mut changes = vec![];
     let mut builds = vec![];
     let mut volumes = BTreeSet::new();
@@ -559,6 +561,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                     key.as_str(),
                     "image"
                         | "pull_policy"
+                        | "logging"
                         | "build"
                         | "container_name"
                         | "ports"
@@ -662,10 +665,13 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             obj.insert("image".into(), json!(actual));
         }
         obj.insert("security_opt".into(), json!(["no-new-privileges:true"]));
-        obj.insert(
-            "logging".into(),
-            json!({"driver":"json-file","options":{"max-size":"10m","max-file":"3"}}),
-        );
+        let explicit = obj.get("logging");
+        if explicit.is_some() {
+            declared_logs.insert(name.clone());
+        }
+        let logging = crate::containers::logs::compose(explicit, cfg.log_rotation.unwrap_or_default())
+            .with_context(|| format!("Проверьте logging сервиса {name}. Разрешены локальные драйверы json-file и local с ротацией"))?;
+        obj.insert("logging".into(), logging);
         if cfg.memory > 0 {
             obj.insert("mem_limit".into(), json!(format!("{}m", cfg.memory)));
         }
@@ -718,6 +724,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
     Ok(Plan {
         selected,
         pull,
+        declared_logs,
         missing,
         model,
         changes,

@@ -95,11 +95,7 @@ pub async fn router(
     tokio::spawn(maintenance::run(state.clone()));
     let monitor = state.clone();
     tokio::spawn(async move {
-        loop {
-            let _ =
-                crate::ssh_protection::tick(&monitor.node, &monitor.fleet, &monitor.notify).await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }
+        crate::ssh_protection::monitor(&monitor.node, &monitor.fleet, &monitor.notify).await;
     });
     let app = routes(state.clone());
     if lan.is_some() {
@@ -259,7 +255,17 @@ async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
         req.uri().path(),
         req.extensions().get::<TlsListener>().is_some(),
     );
-    event.user_agent = crate::requests::claimed(
+    // A single page loads many static files. Only name assets that are
+    // actually in this build. Never expose an arbitrary URI or query string.
+    if event.path == "/…"
+        && matches!(event.method.as_str(), "GET" | "HEAD")
+        && let Some(file) = req.uri().path().strip_prefix('/')
+        && asset(file).is_some()
+    {
+        event.asset = file.to_owned();
+    }
+    s.node.requests.describe_agent(
+        &mut event,
         req.headers()
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
@@ -446,6 +452,13 @@ fn error(status: StatusCode, message: &str) -> Response {
 fn json_result(result: Result<Value>) -> Response {
     match result {
         Ok(v) => Json(v).into_response(),
+        Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"state":"unknown","error":crate::broker::MissingMutationReply.to_string()}),
+            ),
+        )
+            .into_response(),
         Err(e) => error(
             StatusCode::BAD_REQUEST,
             &e.to_string().chars().take(400).collect::<String>(),
@@ -808,7 +821,7 @@ async fn call(
     } else {
         None
     };
-    let response = if node != "local" {
+    let mut response = if node != "local" {
         s.fleet.call(&node, &action, &data).await
     } else if action == "project-result" {
         s.node.project_result(&data).await
@@ -833,6 +846,18 @@ async fn call(
     } else {
         s.node.call(&action, data).await
     };
+    if action == "ssh-config"
+        && let Ok(view) = &mut response
+        && let Some(fields) = view.as_object_mut()
+    {
+        // Only the hub sees the authenticated browser. Ignore any address
+        // offered by a remote agent or supplied in the request payload.
+        let ip = crate::trace::Trace::current()
+            .ip
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast());
+        fields.insert("client_ip".into(), json!(ip));
+    }
     if assignment.is_some()
         && let Err(e) =
             crate::ssh_identity::finish(&s.node.db, assignment, response.as_ref().ok()).await

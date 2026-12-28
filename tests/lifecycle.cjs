@@ -60,6 +60,11 @@ module.exports = async function lifecycle(browser) {
     });
     status = 'running';
     if (mode === 'drop') return r.abort('connectionclosed');
+    if (mode === 'unknown')
+      return r.fulfill({
+        status: 400,
+        json: { state: 'unknown', error: 'Нет подтверждения операции' },
+      });
     if (mode === 'duplicate')
       return r.fulfill({
         status: 400,
@@ -173,6 +178,25 @@ module.exports = async function lifecycle(browser) {
     await button('start').waitFor();
     assert.equal(sent.length, 7);
     assert.equal(await page.evaluate(() => sessionStorage.getItem('arivo-pending-jobs')), null);
+    const orphan = await send('start', 'ack', 'Запускаем');
+    status = 'unknown';
+    await by('[data-job="' + orphan + '"][data-state=unknown]')
+      .filter({ hasText: 'Требует проверки' })
+      .waitFor();
+    assert.equal(sent.length, 8);
+    await by('.nodeSelect').selectOption('edge', { force: true });
+    await by('.hero').waitFor();
+    await go(open);
+    mode = 'unknown';
+    await button('start').click();
+    const [remote] = await Promise.all([
+      page.waitForRequest(path + 'edge/lifecycle'),
+      by('#modal [data-action=confirm]').click(),
+    ]);
+    await by('[data-job="' + remote.postDataJSON().request_id + '"][data-state=unknown]')
+      .filter({ hasText: 'Нет подтверждения операции' })
+      .waitFor();
+    assert.equal(sent.length, 9);
     api.check();
     await hits();
     console.log('ok  lifecycle_survives_reload_and_restores_only_identifiers');

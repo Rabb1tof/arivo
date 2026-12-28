@@ -87,6 +87,22 @@ export function automationEntry() {
 
 const contexts = new WeakMap();
 const context = () => contexts.get($('#delegation'));
+// A later login can have the same account name and server. Invalidate
+// pending grants synchronously with the session, before any status fetch.
+let grantSession = 0;
+window.addEventListener('session-ended', () => grantSession++);
+function grantWindow(source) {
+  const session = grantSession,
+    owner = state.owner,
+    member = state.member;
+  return () =>
+    signedIn() &&
+    grantSession === session &&
+    owner === state.owner &&
+    member === state.member &&
+    source?.isConnected &&
+    !!source.closest('#modal[open]');
+}
 const labelFor = (row) =>
   row.role
     ? (row.pending
@@ -102,13 +118,15 @@ const labelFor = (row) =>
 
 async function directory(type) {
   const api = type === 'api-keys';
-  const identity = state.owner,
+  const session = grantSession,
+    identity = state.owner,
     current = state.node;
   const [result, definitions] = await Promise.all([
     panel(type, { action: 'list' }),
     api ? null : panel('operations'),
   ]);
-  if (state.owner !== identity || current !== state.node) return;
+  if (!signedIn() || session !== grantSession || state.owner !== identity || current !== state.node)
+    return;
   const list = api ? result.keys : result.members;
   const groups = result.groups || [];
   const rows = list.map(
@@ -373,6 +391,7 @@ function editGrant(ctx, row) {
               ? html`
                   ${field('expires', 'Ключ действует до', row?.expires === 0 ? '' : localExpiry(row?.expires || ctx.defaultExpires), { type: 'datetime-local' })}
                   <small data-expiry></small>
+                  ${row ? html`<div data-new-operations hidden></div>` : ''}
                   ${toggle('full_spec', 'Передать полную спецификацию через MCP и API', p.full_spec)}
                   <small
                     >Клиент сможет прочитать описание всех функций. Права на операции выдаются
@@ -412,6 +431,7 @@ function editGrant(ctx, row) {
   contexts.set(f, { ...ctx, row, mixed, initial: policyFields(f) });
   f.oninput = () => summarize(f);
   summarize(f);
+  if (api && row) contexts.get(f).original = new FormData(f);
   f.elements.name.focus();
 }
 const policyFields = (f) =>
@@ -453,6 +473,38 @@ function summarize(f) {
   const zonesChosen = data.getAll('zones');
   const actions = viewer ? ['read'] : data.getAll('rights');
   if (ctx.api) {
+    if (ctx.row) {
+      // Old keys keep their issued set. Endpoints added to existing zones
+      // require a separate, named opt-in.
+      const previous = ctx.row.policy;
+      const offered = ctx.ops.filter(
+        (op) =>
+          previous.zones.includes(op.zone) &&
+          previous.rights.includes(op.right) &&
+          zonesChosen.includes(op.zone) &&
+          actions.includes(op.right) &&
+          !previous.operations?.includes(op.scope + '.' + op.name),
+      );
+      const ids = offered.map((op) => op.scope + '.' + op.name);
+      if (JSON.stringify(ctx.additional) !== JSON.stringify(ids)) {
+        ctx.additional = ids;
+        const box = f.querySelector('[data-new-operations]');
+        box.hidden = !ids.length;
+        paint(
+          box,
+          ids.length
+            ? html`<div class="grant-review">
+                <b>Новые действия в выбранных зонах</b>
+                <ul>
+                  ${offered.map((op) => html`<li class="break">${op.title}</li>`)}
+                </ul>
+                ${toggle('add_operations', 'Добавить эти действия ключу', false)}
+                <small>Без этой отметки ключ сохранит прежний набор действий в этих зонах.</small>
+              </div>`
+            : html``,
+        );
+      }
+    }
     const expires = f.elements.expires;
     const required = actions.some((r) => r !== 'read') && !ctx.unlimitedWrites;
     if (required && !expires.required && !expires.value)
@@ -522,7 +574,8 @@ on('add-rule', (_, b) => {
 });
 on('drop-rule', (_, b) => b.closest('[data-rule]').remove());
 
-function secretResult(type, result) {
+function secretResult(type, result, visible) {
+  if (!visible()) return;
   const api = type === 'api-keys';
   dialog(
     api ? 'Ключ создан' : 'Приглашение готово',
@@ -614,14 +667,41 @@ onForm('access-policy', async (d, f) => {
     body.groups = d.role === 'owner' ? [] : values.getAll('groups');
     body.group_versions = Object.fromEntries(ctx.groups.map((g) => [g.id, g.version]));
   }
+  if (row && api) {
+    body.version = row.version;
+    const changed = (key) =>
+      JSON.stringify(ctx.original.getAll(key)) !== JSON.stringify(values.getAll(key));
+    if (!changed('expires')) delete body.expires;
+    if (d.add_operations) body.add_operations = ctx.additional;
+    // Keep unedited restrictions, including mixed targets which a single
+    // project input cannot represent.
+    const fields = {
+      targets: ['nodes', 'project', 'instance'],
+      zones: ['zones'],
+      rights: ['rights'],
+      mode: ['mode'],
+      full_spec: ['full_spec'],
+      packages: ['packages'],
+      templates: ['template_ids'],
+      rules: ['rule_node', 'rule_operation', 'rule_target', 'rule_mode'],
+    };
+    const edits = Object.entries(fields).filter(([, keys]) => keys.some(changed));
+    if (edits.length) {
+      body.policy = { ...row.policy };
+      delete body.policy.operations;
+      for (const [key] of edits) body.policy[key] = policy[key];
+    } else delete body.policy;
+  }
   if (row && !api) {
     if (ctx.mixed && d.role !== row.role)
       throw Error('Для смены роли с разными целями используйте отдельные группы.');
     if (ctx.initial === policyFields(f)) delete body.policy;
     return reviewTeam(ctx, body, f, directory);
   }
+  const visible = grantWindow(f);
+  if (!visible()) return;
   const result = await panel(type, body);
-  if (!f.isConnected) return;
+  if (!visible()) return;
   if (row || group || draft) {
     toast(
       group
@@ -631,7 +711,7 @@ onForm('access-policy', async (d, f) => {
           : 'Права сохранены',
     );
     await directory(type);
-  } else secretResult(type, result);
+  } else secretResult(type, result, visible);
 });
 on('grant-rotate', (id) => {
   const { type, list, api, unlimitedWrites } = context(),
@@ -642,13 +722,16 @@ on('grant-rotate', (id) => {
       ${api && row.writes && !row.expires && !unlimitedWrites ? html`<p>Новый ключ с записью будет действовать 90 дней.</p>` : ''}`,
     'Заменить',
     async () => {
+      const visible = grantWindow($('#modal[open] [data-action=confirm]'));
+      if (!visible()) return;
       secretResult(
         type,
         await panel(type, {
           id: row.id,
-          version: api ? undefined : row.version,
+          version: row.version,
           action: api ? 'rotate' : 'reinvite',
         }),
+        visible,
       );
     },
   );
@@ -662,7 +745,7 @@ on('grant-revoke', (id, b) => {
     html`<p class="break">${row.name} · Ключ перестанет работать.</p>`,
     'Отозвать',
     async () => {
-      await panel(type, { id: row.id, action: 'revoke' });
+      await panel(type, { id: row.id, version: row.version, action: 'revoke' });
       await directory(type);
     },
   );
@@ -829,7 +912,11 @@ onChange('member-target', (id) => go('project-metrics', state.id, id));
 function afterAction(reply) {
   if (reply.state === 'pending')
     toast('Запрос отправлен владельцу. Решение появится в уведомлениях.');
-  else toast('Операция выполнена');
+  else if (reply.state === 'unknown')
+    toast('Результат не подтверждён. Сверьте состояние приложения и журнал перед повтором.');
+  else if (reply.state === 'running') toast('Операция выполняется. Дождитесь результата.');
+  else if (reply.state === 'done') toast('Операция выполнена');
+  else toast('Операция не подтверждена. Проверьте уведомления.');
   refreshBell();
   refresh();
 }
@@ -909,19 +996,43 @@ function remember(result) {
   decisionCount = result.decisions;
   updateBadges();
 }
+const bellInterval = (reply) => (reply?.poll_after_seconds === 5 ? 5000 : 60000);
 export async function refreshBell() {
+  // The pending list owns its refresh timer. A focus/visibility event
+  // must not supersede that request with a count-only response.
+  if ($('#modal[open] #inbox[aria-busy=true]')) return;
   clearTimeout(timer);
   const seq = ++generation;
   if (!signedIn() || !state.accessVersion) return;
+  let result;
   try {
     if (!document.hidden) {
-      const result = await panel('inbox', { action: 'list', summary: true });
-      if (seq === generation) remember(result);
+      result = await panel('inbox', { action: 'list', summary: true });
+      if (seq !== generation || !signedIn()) return;
+      remember(result);
+      const list = $('#notice-list');
+      if (
+        list &&
+        $('#modal').open &&
+        result.latest_event &&
+        lastInbox?.latest_event !== result.latest_event
+      ) {
+        if (
+          !list.scrollTop &&
+          !list.querySelector('details[open]') &&
+          !list.contains(document.activeElement) &&
+          activeInboxFilter === 'all'
+        ) {
+          return inbox('all');
+        }
+        const update = $('#inbox [data-new-notices]');
+        if (update) update.hidden = false;
+      }
     }
   } catch {
     /* The inbox is also available on demand. */
   }
-  if (seq === generation && signedIn()) timer = setTimeout(refreshBell, 60000);
+  if (seq === generation && signedIn()) timer = setTimeout(refreshBell, bellInterval(result));
 }
 window.addEventListener('workflow-request', refreshBell);
 window.addEventListener('signed-out', () => {
@@ -980,8 +1091,36 @@ function destination(row) {
     return ['updates', 'system', 'К пакетам'];
   return ['updates', '', 'К обновлениям'];
 }
+// Older notifications included both the node name and a UTC minute
+// inside the title. Keep all events but display each in the browser's zone.
+function noticeContent(row) {
+  const messages = row.title.split('\n').filter(Boolean);
+  if (row.destination !== 'ssh-users' || row.kind !== 'security') return { messages };
+  let happened;
+  const lines = messages.map((line, i) => {
+    const part = line.match(
+      /^(?:SSH · (?:[^·\n]+ · )?)?(\d{4}-\d\d-\d\d) (\d\d:\d\d(?::\d\d)?) UTC · (.+)$/,
+    );
+    if (!part) return line;
+    const at = Date.parse(part[1] + 'T' + part[2] + 'Z') / 1000;
+    if (!Number.isFinite(at)) return line;
+    // Key reminders carry the expiration date, not the time of a login.
+    if (!i && !part[3].startsWith('Срок ключа')) {
+      happened = at;
+      return part[3];
+    }
+    return part[3] + ' · ' + stamp(at);
+  });
+  return { messages: lines, happened };
+}
+function placementReview(row) {
+  return row.operation === 'panel.placement-start' || row.operation === 'panel.placement-stop'
+    ? row.summary
+    : null;
+}
 function notice(row) {
-  const [main, ...lines] = row.title.split('\n').filter(Boolean);
+  const { messages, happened } = noticeContent(row);
+  const [main, ...lines] = messages;
   const titleText = abbreviate(main),
     detail = lines.slice(0, 2).map(abbreviate);
   const long =
@@ -994,10 +1133,13 @@ function notice(row) {
   const missing = action && row.node && !server && action[1] !== 'panel';
   const label = row.can_decide
     ? 'Требует решения'
-    : category[row.kind] || messageState[row.state] || 'Операция';
+    : row.destination === 'ssh-users'
+      ? 'SSH'
+      : category[row.kind] || messageState[row.state] || 'Операция';
   const meta = [
     row.actor,
-    missing ? 'Сервер недоступен · ' + row.node : server && title(row.node),
+    placementReview(row)?.['Инстанс'] ||
+      (missing ? 'Сервер недоступен · ' + row.node : server && title(row.node)),
     row.resolved_by && 'Решение · ' + row.resolved_by,
   ]
     .filter(Boolean)
@@ -1010,7 +1152,10 @@ function notice(row) {
           class="${row.can_decide ? 'gold' : row.kind === 'error' || row.state === 'failed' ? 'bad' : ''}"
           >${label}</small
         >
-        <time>${stamp(row.created).replace(/:\d\d$/, '')}</time>
+        <time
+          title="${happened ? 'Время события в вашем часовом поясе. Получено ' + stamp(row.created) : 'Время на устройстве'}"
+          >${happened ? stamp(happened) : stamp(row.created).replace(/:\d\d$/, '')}</time
+        >
       </div>
       <b class="break">${titleText}</b>
       ${detail.map((line) => html`<span class="notice-line break">${line}</span>`)}
@@ -1021,7 +1166,7 @@ function notice(row) {
           ? html`<details>
               <summary>Подробности</summary>
               <div class="notice-full break">
-                ${row.title}${row.resource ? html`<br /><code>${row.resource}</code>` : ''}
+                ${row.kind === 'security' && row.destination === 'ssh-users' ? messages.join('\n') : row.title}${row.resource ? html`<br /><code>${row.resource}</code>` : ''}
               </div>
             </details>`
           : ''
@@ -1062,8 +1207,8 @@ async function inbox(filter = 'all', change = {}) {
     }
     return;
   } finally {
-    marker.removeAttribute('aria-busy');
-    if (seq === generation && signedIn()) timer = setTimeout(refreshBell, 60000);
+    if (seq === generation) marker.removeAttribute('aria-busy');
+    if (seq === generation && signedIn()) timer = setTimeout(refreshBell, bellInterval(r));
   }
   if (!alive()) return;
   remember(r);
@@ -1097,6 +1242,9 @@ async function inbox(filter = 'all', change = {}) {
         </div>
         ${r.unread ? button('read-all', 'Прочитать всё', { id: filter, kind: 'ghost' }) : ''}
       </div>
+      <button type="button" class="btn" data-action="inbox" data-id="all" data-new-notices hidden>
+        Показать новые уведомления
+      </button>
       <div id="notice-list" role="region" aria-label="Список уведомлений" tabindex="0">
         ${list.length ? list.map(notice) : empty(filter === 'pending' ? 'Нет запросов на подтверждение.' : filter === 'update' ? 'Нет уведомлений об обновлениях.' : 'Здесь пока нет уведомлений.')}
       </div>
@@ -1147,7 +1295,40 @@ on('review-op', (id) => {
   if (row.operation === 'node.dependency-branch') {
     return reviewDependencyBranch(row, title(row.node), refreshBell);
   }
-  const values = Object.entries(row.summary || {}).map(([k, v]) => {
+  const placement = placementReview(row);
+  const parallel = placement?.['Параллельный запуск'];
+  const summary = { ...row.summary };
+  const main = [['Запросил', row.actor]];
+  if (!placement) {
+    main.push(['Сервер', title(row.node)]);
+    if (row.resource && !summary['Инстанс']) main.push(['Объект', row.resource]);
+  }
+  main.push(['Подтвердить до', stamp(row.expires)]);
+  let approve =
+    row.operation === 'node.save-cleanup' ? 'Сохранить правила' : 'Подтвердить один раз';
+  if (placement) {
+    // The hub receives the request. The source and destinations belong to the plan.
+    for (const key of [
+      'Инстанс',
+      'Сценарий',
+      'Исходный сервер',
+      'Источник при проверке',
+      'Серверы назначения',
+      'Последствия',
+    ]) {
+      if (summary[key]) main.push([key, summary[key]]);
+      delete summary[key];
+    }
+    delete summary['Параллельный запуск'];
+    approve =
+      row.operation === 'panel.placement-stop'
+        ? 'Остановить источник'
+        : parallel
+          ? 'Разрешить параллельный запуск'
+          : 'Разрешить запуск';
+  }
+  const values = Object.entries(summary).map(([k, v]) => {
+    if (placement) return [html`<span class="break">${k}</span>`, v];
     if (row.operation === 'node.access-log-save' && Array.isArray(v)) {
       const list = v.join(', ');
       return [
@@ -1160,16 +1341,20 @@ on('review-op', (id) => {
           : list,
       ];
     }
+    if (row.operation === 'node.save-cleanup' && typeof v === 'string') {
+      return [k, html`<span class="clean-review break">${v}</span>`];
+    }
     return [names[k.replace('config.', '')] || k, typeof v === 'string' ? v : JSON.stringify(v)];
   });
   dialog(
     'Проверить план',
     html`<div class="col">
       <b>${row.title}</b>
-      ${facts([['Запросил', row.actor], ['Сервер', title(row.node)], ...(row.resource && !row.summary?.['Инстанс'] ? [['Объект', row.resource]] : []), ['Подтвердить до', stamp(row.expires)], ...values])}
+      ${parallel ? html`<strong class="warn">${parallel}</strong>` : ''}
+      ${facts([...main, ...values])}
       <small>${impact(row)}</small>
       <div class="actions">
-        ${button('decide-no', 'Отклонить', { id })}${primary('decide-yes', 'Подтвердить один раз', 'check', id)}
+        ${button('decide-no', 'Отклонить', { id })}${primary('decide-yes', approve, 'check', id)}
       </div>
     </div>`,
   );
@@ -1189,6 +1374,12 @@ function impact(row) {
     return 'Ключ увидите только вы, один раз. В запросивший клиент вернётся только статус.';
   if (row.operation === 'node.client-revoke')
     return 'Проверьте получателя. Изменение может прервать доступ к серверу.';
+  if (row.operation === 'panel.placement-start')
+    return row.summary?.['Параллельный запуск']
+      ? 'Сначала убедитесь, что повторная обработка задач безопасна.'
+      : 'Проверьте параметры на каждом сервере назначения. Запуск не переносит данные томов и баз данных.';
+  if (row.operation === 'panel.placement-stop')
+    return 'Проверьте, что трафик и задачи уже направлены на новый сервер. Обращения к прежнему адресу могут прерваться.';
   if (row.operation === 'panel.migration-start')
     return 'Приложение может быть временно недоступно. Проверьте серверы, режим переноса и необходимость второго запуска.';
   if (row.operation === 'panel.care-start' || row.operation === 'panel.care-resume')
@@ -1203,6 +1394,10 @@ function impact(row) {
     return 'Ключ даёт системный доступ. Проверьте отпечаток, срок и независимый способ входа. Отзыв не завершает открытый сеанс.';
   if (row.operation === 'panel.infrastructure-link')
     return 'Изменится только ручная запись на карте. Настройки служб и сети сохранятся.';
+  if (row.operation === 'node.save-cleanup')
+    return row.summary?.['После сохранения']?.startsWith('Автоочистка')
+      ? 'Внимание! При каждом запуске будут удаляться все подходящие файлы без нового запроса. Для журнала systemd это затрагивает все службы.'
+      : 'Меняются настройки очистки на этом сервере. Сохранение не запускает удаление.';
   if (row.operation === 'node.cleanup-run')
     return 'Удаление необратимо. Изменение состава или правил отменит этот план.';
   if (row.operation === 'node.disk-mount')
@@ -1234,6 +1429,8 @@ async function decide(id, approve) {
   buttons.forEach((b) => (b.disabled = true));
   try {
     const result = await panel('decision', { id, approve });
+    if (result?.state === 'unknown')
+      toast(result.result?.error || 'Проверьте фактический результат. Не повторяйте команду.');
     const reveal = track?.(result?.node === plan?.node ? result.one_time : null);
     if (result?.one_time) {
       if (approve && plan?.operation === 'panel.invite' && result.one_time.kind === 'agent') {

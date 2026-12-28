@@ -378,7 +378,7 @@ function reset() {
   hideTip();
   document.body.classList.remove('open');
 }
-async function render({ nodesChecked = false } = {}) {
+async function render({ nodesChecked = false, refreshAccess = false } = {}) {
   // A tab can become visible before startup reads finish. Let start() render
   // the latest hash once, without invalidating the in-flight node request.
   if (!signedIn() || !bootstrapped) return;
@@ -431,9 +431,12 @@ async function render({ nodesChecked = false } = {}) {
   // Keep the old page visible, but never let it accept another decision.
   // paint() replaces these children on both success and failure.
   for (const section of target.children) section.inert = true;
-  // A retry or navigation after an outage needs fresh membership and grants.
-  // Refresh only an explicitly offline selection, never on a late metric.
-  if (!nodesChecked && state.nodes.some((n) => n.id === state.node && n.online === false))
+  // Refresh owner privileges from nodes and member grants from my-access
+  // on an explicit retry, never from a late metric.
+  if (
+    !nodesChecked &&
+    (refreshAccess || state.nodes.some((n) => n.id === state.node && n.online === false))
+  )
     return start();
   try {
     const result = await (
@@ -575,6 +578,7 @@ async function start() {
   }
 }
 function openNode(id, hash = '#overview') {
+  if (state.node !== id) window.dispatchEvent(new Event('server-changing'));
   const fromServers = state.route === 'nodes' && hash !== '#nodes';
   reset();
   if ($('#modal').open) close();
@@ -626,7 +630,9 @@ window.addEventListener('task-open', ({ detail }) =>
 window.addEventListener('server-list-changed', () => {
   if (signedIn() && state.route === 'nodes') navigation();
 });
-on('retry', refresh);
+const reloadAccess = () => render({ refreshAccess: true });
+on('retry', reloadAccess);
+on('ssh-reload', reloadAccess);
 on('retry-start', start);
 on('go', (page) => go(page));
 on('menu', () => document.body.classList.toggle('open'));

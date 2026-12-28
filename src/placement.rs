@@ -91,6 +91,8 @@ struct Plan {
     mode: Mode,
     method: Method,
     source: Option<String>,
+    #[serde(skip)]
+    source_running: bool,
     created: i64,
     targets: Vec<Step>,
     state: &'static str,
@@ -164,6 +166,29 @@ fn validate_placement(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+const UNCERTAIN_SOURCE: &str =
+    "Состояние источника не подтверждено. Сначала сверьте исходный инстанс или остановите его";
+
+pub(crate) async fn checked_source(node: &Node, id: &str) -> Result<Deployment> {
+    let item = node.deployment(id).await?;
+    ensure!(
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+        UNCERTAIN_SOURCE
+    );
+    if item.config.port == 0 {
+        let _slot = node.write_slot().await?;
+        let verified = node
+            .broker
+            .run(crate::broker::Task::CheckWorkerSource {
+                id: id.into(),
+                identity: identity(&item)?,
+            })
+            .await?;
+        ensure!(verified == true, UNCERTAIN_SOURCE);
+    }
+    Ok(item)
+}
+
 async fn config_for(
     node: &Node,
     fleet: &Fleet,
@@ -178,10 +203,15 @@ async fn config_for(
         );
         let instance = id.context("Выберите исходный инстанс")?;
         let item = if server == "local" {
-            node.deployment(instance).await?
+            checked_source(node, instance).await?
         } else {
             fleet.transfer_source(server, instance).await?
         };
+        // A legacy agent may have sent a pending manifest without checking it.
+        ensure!(
+            !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+            UNCERTAIN_SOURCE
+        );
         let mark = identity(&item)?;
         let mut cfg = item.config;
         cfg.automatic = false;
@@ -245,7 +275,60 @@ fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
     Ok(release.to_owned())
 }
 
+fn private_containers(
+    method: Method,
+    domains: &[String],
+    publish: u16,
+    ports: &[crate::deploy::ContainerPort],
+) -> bool {
+    method != Method::Systemd
+        && domains.is_empty()
+        && publish == 0
+        && !ports.iter().any(|port| port.public)
+}
+
+pub(crate) fn require_image_proof(version: &str) -> Result<()> {
+    let required = semver::Version::parse("0.18.0-rc.2")?;
+    ensure!(
+        semver::Version::parse(version).is_ok_and(|v| v >= required),
+        "Для переноса контейнеров без публичных адресов обновите агент назначения до 0.18.0-rc.2 или новее. Для независимого запуска выберите копирование"
+    );
+    Ok(())
+}
+
+fn check_move_destination(nodes: &Value, id: &str) -> Result<()> {
+    if id != "local" {
+        let row = nodes
+            .as_array()
+            .and_then(|list| list.iter().find(|r| r["id"] == id))
+            .context("Сервер не подключён")?;
+        require_image_proof(field(row, "version"))?;
+    }
+    Ok(())
+}
+
 impl Plan {
+    fn confirm(&self, op: &str, data: &Value) -> Result<()> {
+        ensure!(
+            self.migration.is_none(),
+            "Подтвердите перенос данных через его собственный план"
+        );
+        match op {
+            "placement-start" => ensure!(
+                self.state != "review"
+                    || !self.parallel_required
+                    || data["confirm_parallel"] == true,
+                "Подтвердите второй запуск фонового процесса"
+            ),
+            "placement-stop" => ensure!(
+                data["confirm_stop"] == true,
+                "Подтвердите остановку исходного инстанса"
+            ),
+            _ => bail!("Неизвестная операция"),
+        }
+        Ok(())
+    }
+
     async fn verify_destination(
         &self,
         node: &Node,
@@ -264,14 +347,27 @@ impl Plan {
             current || !public,
             "Для проверки публикации обновите агент назначения до версии 0.18 или новее. Источник продолжает работать"
         );
+        let needs_image_proof =
+            private_containers(self.method, &self.domains, self.publish, &self.ports);
+        let upgrade = "Обновите агент назначения до 0.18.0-rc.2 или новее для проверки образов. Источник продолжает работать";
+        ensure!(current || !needs_image_proof, upgrade);
         let mut query = json!({"id":self.instance,"release":release});
         if current {
             query["expected_publication"] = json!([self.domains, self.publish, self.ports]);
-            if !self.domains.is_empty() {
+            if !self.domains.is_empty() || needs_image_proof {
                 query["review_external"] = json!(true);
             }
         }
         let verified = command(node, fleet, &step.node, "verify-instance", query).await?;
+        if needs_image_proof {
+            // Previous agents only confirmed the process name for private
+            // workers. Never stop the source on such an acknowledgement.
+            ensure!(
+                verified["verified"] == true && verified["images_verified"] == true,
+                upgrade
+            );
+            return Ok(None);
+        }
         if self.domains.is_empty() {
             ensure!(
                 verified == true,
@@ -453,6 +549,16 @@ impl Placements {
             input.config,
         )
         .await?;
+        if input.mode == Mode::Move
+            && private_containers(
+                config.method,
+                &config.domains,
+                config.publish,
+                &config.ports,
+            )
+        {
+            check_move_destination(&nodes, &steps[0].node)?;
+        }
         let mut failures = Vec::new();
         let mut ready = Vec::new();
         for step in &mut steps {
@@ -528,6 +634,7 @@ impl Placements {
             id: Uuid::new_v4().to_string(),
             instance: config.id(),
             source: input.source,
+            source_running: running,
             mode: input.mode,
             method: config.method,
             created: now(),
@@ -574,16 +681,81 @@ impl Placements {
             .context("План недоступен. Проверьте инстансы на серверах")
     }
 
-    pub(crate) fn launch_summary(&self, id: &str) -> Result<(Value, i64)> {
-        let plan = self.get(id)?;
+    /// Only the reviewed plan determines where the instance runs. A delegated
+    /// request cannot describe a different source or hide a parallel launch.
+    pub(crate) fn approval_summary(
+        &self,
+        nodes: &Value,
+        op: &str,
+        data: &Value,
+    ) -> Result<(Value, Option<i64>)> {
+        let plan = self.get(text(data, "id")?)?;
+        plan.confirm(op, data)?;
+        let stop = op == "placement-stop";
         let expires = plan.created + 600;
-        ensure!(
-            plan.migration.is_none() && plan.state == "review" && expires > now(),
-            "План размещения изменился или устарел"
-        );
-        let mut details = json!({"Инстанс":plan.instance,"Сценарий":plan.mode,"Серверы":plan.targets.iter().map(|t|t.name.as_str()).collect::<Vec<_>>().join(", ")});
-        if let Some(source) = plan.source {
-            details["Исходный сервер"] = json!(source);
+        if stop {
+            ensure!(
+                plan.mode == Mode::Move && plan.state == "done" && plan.targets.len() == 1,
+                "Сначала дождитесь успешного переноса"
+            );
+        } else {
+            ensure!(
+                plan.state == "review" && expires > now(),
+                "План размещения изменился или устарел"
+            );
+        }
+        let label = |id: &str| -> Result<String> {
+            let name = server_name(nodes, id)?;
+            Ok(if name.is_empty() || name == id {
+                id.to_owned()
+            } else {
+                format!("{name} ({id})")
+            })
+        };
+        let targets = plan
+            .targets
+            .iter()
+            .map(|step| label(&step.node))
+            .collect::<Result<Vec<_>>>()?;
+        let mut details = json!({
+            "Инстанс":plan.instance,
+            "Серверы назначения":targets.join(", "),
+            "Сценарий":match plan.mode {
+                Mode::Deploy => "Новый запуск",
+                Mode::Copy => "Копирование настроек",
+                Mode::Move if stop => "Остановка источника после переноса",
+                Mode::Move => "Перенос без остановки источника",
+            }
+        });
+        if let Some(source) = &plan.source {
+            details["Исходный сервер"] = json!(label(source)?);
+            details["Источник при проверке"] = json!(if plan.source_running {
+                "Работает"
+            } else {
+                "Остановлен"
+            });
+        }
+        if stop {
+            details["Релиз назначения"] = json!(plan.targets[0].release);
+            details["Последствия"] = json!(if plan.source_running {
+                "После проверки назначения остановится только исходный инстанс. Копия продолжит работать, данные на источнике сохранятся."
+            } else {
+                "Исходный инстанс останется остановленным. Копия продолжит работать, данные на источнике сохранятся."
+            });
+            return Ok((details, None));
+        }
+        details["Последствия"] = json!(if plan.source_running && plan.mode == Mode::Move {
+            "Исходный инстанс продолжит работать. Его остановку нужно подтвердить отдельно."
+        } else if plan.source_running {
+            "После запуска копии исходный инстанс продолжит работать."
+        } else if plan.source.is_some() {
+            "Инстанс запустится на серверах назначения. Исходный инстанс останется остановленным."
+        } else {
+            "Инстанс запустится на каждом из выбранных серверов."
+        });
+        if plan.parallel_required {
+            details["Параллельный запуск"] =
+                json!("Несколько фоновых процессов могут дважды обработать одну и ту же задачу.");
         }
         if !plan.revision.is_empty() {
             details["Коммит"] = json!(plan.revision);
@@ -599,14 +771,14 @@ impl Placements {
                     value.is_string() && name.len() <= 256,
                     "Уточните описание условий запуска"
                 );
-                details[format!("{} · {} · {name}", index + 1, target.name)] = value.clone();
+                details[format!("{} · {} · {name}", index + 1, targets[index])] = value.clone();
             }
         }
         ensure!(
             serde_json::to_vec(&details)?.len() <= 128 * 1024,
             "Разделите размещение для согласования"
         );
-        Ok((details, expires))
+        Ok((details, Some(expires)))
     }
 
     async fn start(
@@ -624,8 +796,13 @@ impl Placements {
             "Проверка устарела. Проверьте серверы заново"
         );
         let nodes = fleet.nodes(node).await?;
+        let private_move = plan.mode == Mode::Move
+            && private_containers(plan.method, &plan.domains, plan.publish, &plan.ports);
         for dest in &plan.targets {
             server_name(&nodes, &dest.node)?;
+            if private_move {
+                check_move_destination(&nodes, &dest.node)?;
+            }
         }
         if let Some(src) = &plan.source {
             server_name(&nodes, src)?;
@@ -678,10 +855,18 @@ impl Placements {
                 let mut receipt = None;
                 let result = async {
                     let fingerprint = Node::operation_hash("deploy", &data)?;
-                    let answer = command(&node, &fleet, &target.node, "deploy", data).await;
+                    let answer = if private_move && target.node != "local" {
+                        // This last check is bound to the exact link carrying
+                        // the deployment, not to an earlier inventory.
+                        fleet
+                            .call_guarded(&target.node, "deploy", &data, true)
+                            .await
+                    } else {
+                        command(&node, &fleet, &target.node, "deploy", data).await
+                    };
                     if answer
                         .as_ref()
-                        .is_err_and(|e| e.is::<crate::fleet::MissingDeployReply>())
+                        .is_err_and(|e| e.is::<crate::broker::MissingMutationReply>())
                     {
                         receipt = Some(fingerprint);
                     }
@@ -821,7 +1006,13 @@ impl Placements {
                 .iter_mut()
                 .find(|p| p.id == plan.id)
                 .context("Проверьте исходный инстанс")?;
-            saved.state = if result.is_ok() { "stopped" } else { "done" };
+            // The destination is still verified. Do not turn a lost
+            // acknowledgement into a fresh offer to stop the source.
+            saved.state = match &result {
+                Ok(_) => "stopped",
+                Err(e) if e.is::<crate::broker::MissingMutationReply>() => "unknown",
+                Err(_) => "done",
+            };
             result?;
             Ok::<_, anyhow::Error>(serde_json::to_value(saved)?)
         }))
@@ -870,29 +1061,14 @@ impl Placements {
         if op == "migration-start" {
             return self.migration_start(node, fleet, plan, data).await;
         }
-        ensure!(
-            plan.migration.is_none(),
-            "Подтвердите перенос данных через его собственный план"
-        );
+        plan.confirm(op, &data)?;
         match op {
             "placement-start" => {
-                ensure!(
-                    plan.state != "review"
-                        || !plan.parallel_required
-                        || data["confirm_parallel"] == true,
-                    "Подтвердите второй запуск фонового процесса"
-                );
                 let draft = serde_json::from_value(data["config"].clone())
                     .context("Проверьте настройки проекта")?;
                 self.start(node, fleet, plan, draft).await
             }
-            "placement-stop" => {
-                ensure!(
-                    data["confirm_stop"] == true,
-                    "Подтвердите остановку исходного инстанса"
-                );
-                self.stop(node, fleet, plan, &data, false).await
-            }
+            "placement-stop" => self.stop(node, fleet, plan, &data, false).await,
             _ => bail!("Неизвестная операция"),
         }
     }

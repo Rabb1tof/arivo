@@ -7,6 +7,38 @@ use axum::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
+#[test]
+fn projects_distinguish_recovery_unknown_and_confirmed_state() {
+    let runtimes = [
+        json!({"running":true}),
+        json!({"running":false}),
+        json!({"running":true,"unknown":true}),
+        json!({}),
+        json!({"running":true,"publication_pending":true}),
+        json!({"running":false,"unknown":true,"recovery":"replace"}),
+    ];
+    let entries = runtimes
+        .iter()
+        .enumerate()
+        .map(|(i, runtime)| json!({"id":format!("service-{i}"),"runtime":runtime}))
+        .collect::<Vec<_>>();
+    let msg = project_summary("lab", &entries);
+    assert!(msg.contains("Работают 1 из 6"));
+    for (i, label) in [
+        "Работает",
+        "Остановлен",
+        "Нет свежих данных",
+        "Нет свежих данных",
+        "Нужна сверка состояния",
+        "Нужна сверка состояния",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(msg.contains(&format!("service-{i}\n{label}")), "{msg}");
+    }
+}
+
 #[tokio::test]
 async fn server_picker_paginates_without_losing_scope_or_showing_local_data_on_disconnect()
 -> Result<()> {
@@ -348,18 +380,30 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
     rules
         .routes
         .insert("summary".into(), vec!["telegram".into()]);
-    send_messages(&db, &rules, "local", vec![("summary", "Сводка".into())]).await?;
+    queue_periodic(
+        &db,
+        &rules,
+        "local",
+        "summary",
+        "sample".into(),
+        json!(1),
+        "Сводка".into(),
+    )
+    .await?;
     n.drain(&node, &fleet, "telegram").await?;
     let (op, data) = rx.try_recv()?;
     assert_eq!(op, "sendPhoto");
     assert!(!String::from_utf8_lossy(&data).contains("reply_markup"));
     assert_eq!(db.load::<i64>("tg-menu").await?, Some(34));
     reject.store(true, std::sync::atomic::Ordering::SeqCst);
-    send_messages(
+    queue_periodic(
         &db,
         &rules,
         "local",
-        vec![("summary", "Следующая сводка".into())],
+        "summary",
+        "sample".into(),
+        json!(2),
+        "Следующая сводка".into(),
     )
     .await?;
     n.drain(&node, &fleet, "telegram").await?;

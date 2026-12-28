@@ -218,6 +218,8 @@ module.exports = async function deploymentReview(browser) {
     });
     for (const [width, reason, description] of [
       [360, 'start', 'Первый запуск прерван'],
+      [360, 'replace', 'Смена релиза прервана'],
+      [1280, 'replace', 'Смена релиза прервана'],
       [1280, 'stop', 'Публикация снята, остановка не подтверждена'],
     ]) {
       await page.setViewportSize({ width, height: 800 });
@@ -226,7 +228,7 @@ module.exports = async function deploymentReview(browser) {
         publication_pending: true,
         running: true,
         recovery: reason,
-        unknown: reason === 'start',
+        unknown: reason === 'start' || reason === 'replace',
       });
       const count = reconciles.length;
       const dismiss = by('#deploy-dock [data-action=dismiss-task]:visible').first();
@@ -236,6 +238,11 @@ module.exports = async function deploymentReview(browser) {
       await page.goto(origin + '/#project/site%3Aprod');
       await by('#view [role=status]').filter({ hasText: description }).waitFor();
       assert.equal(await by('#view [data-action=stop]').count(), 1);
+      assert.equal(await by('#view [data-action=transfer]').count(), 0);
+      if (reason === 'replace') {
+        await by('#view').filter({ hasText: 'Версия не подтверждена' }).waitFor();
+        assert.doesNotMatch(await by('#view').innerText(), /release-a/);
+      }
       assert.equal(
         await by(
           '#view [data-action=start], #view [data-action=restart], #view .service-link, #view a[href="https://app.example.test"]',
@@ -554,6 +561,316 @@ module.exports = async function deploymentReview(browser) {
       console.log(
         'ok  external proxy addresses require fresh owner confirmation before stopping the source',
       );
+    }
+    {
+      const url = origin + '/api/v1/nodes/local/';
+      const single = {
+        ...app('rotation', '', []),
+        repo: '',
+        source: 'image:stable',
+        branch: '',
+        service: '',
+        method: 'docker',
+        config_version: 'a'.repeat(64),
+        log_rotation: { size_mib: 7, files: 4 },
+      };
+      const stack = {
+        ...app('stack', '', []),
+        runtime: { running: true, primary: 'docker:web', targets: ['docker:web', 'docker:helper'] },
+      };
+      const unit = {
+        ...single,
+        project: 'weather',
+        id: 'weather:direct',
+        instance: 'direct',
+        method: 'systemd',
+        runtime: {
+          running: true,
+          primary: 'systemd:weather.service',
+          targets: ['systemd:weather.service'],
+        },
+      };
+      await page.route(url + 'projects', (r) => r.fulfill({ json: [single, stack, unit] }));
+      await page.route(url + 'services', (r) =>
+        r.fulfill({
+          json: {
+            control: true,
+            items: [
+              {
+                id: 'docker:external',
+                name: 'external',
+                kind: 'docker',
+                state: 'running',
+                running: true,
+                manage: false,
+              },
+              {
+                id: 'docker:arivo-0000000000001234-api-1',
+                kind: 'docker',
+                name: 'arivo-0000000000001234-api-1',
+                stack: 'arivo-0000000000001234',
+                managed_by: stack.id,
+                state: 'running',
+                running: true,
+              },
+            ],
+            version: 200,
+            warning: '',
+          },
+        }),
+      );
+      const reads = [],
+        previews = [],
+        deployments = [];
+      await page.route(url + 'docker-logs', (r) => {
+        const { id } = r.request().postDataJSON();
+        reads.push(id);
+        const info = {
+          id,
+          driver: 'json-file',
+          files: 4,
+          size_bytes: 7 * 1024 ** 2,
+          instance: single.id,
+          source: 'arivo',
+        };
+        if (id === 'docker:helper')
+          Object.assign(info, { driver: 'local', instance: stack.id, source: 'compose' });
+        if (id === 'docker:external')
+          Object.assign(info, { driver: 'journald', instance: null, source: 'external' });
+        return r.fulfill({ json: info });
+      });
+      await page.route(url + 'preview', (r) => {
+        const args = r.request().postDataJSON();
+        previews.push(args);
+        return r.fulfill({
+          json: {
+            changes: [],
+            deployment_review: { 'Ротация логов Docker': '7 МиБ × 4 → 12 МиБ × 2' },
+          },
+        });
+      });
+      await page.route(url + 'deploy', (r) => {
+        deployments.push(r.request().postDataJSON());
+        return r.fulfill({ json: single });
+      });
+      const slot = by('dialog [data-log-limits]');
+      await page.setViewportSize({ width: 360, height: 800 });
+      await page.goto(origin + '/#services/docker');
+      const search = by('#service-query');
+      await search.fill('stack:prod');
+      const service = by('[data-service="docker:arivo-0000000000001234-api-1"]');
+      await service.waitFor();
+      assert.equal(await by('[data-service]').count(), 1);
+      assert.match(await service.locator('.svcName b').innerText(), /stack:prod.*api-1/);
+      assert.match(await service.innerText(), /arivo-0000000000001234-api-1/);
+      await search.clear();
+      await page.goto(origin + '/#project/weather%3Adirect');
+      await by('#view:not([aria-busy]) .projectHeader').filter({ hasText: 'weather' }).waitFor();
+      await click('system-log-storage');
+      const native = by('dialog[open]');
+      assert.match(await native.innerText(), /всех служб/);
+      assert.match(await native.innerText(), /Папки приложений/);
+      assert.equal(await native.locator('[data-action=go][data-id=cleanup]').count(), 1);
+      assert.equal(await native.locator('form,[data-action=confirm]').count(), 0);
+      assert(await native.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await page.keyboard.press('Escape');
+      assert.deepEqual(reads, []);
+      console.log(
+        'ok  search linked containers by project and explain shared systemd retention before any action',
+      );
+      await page.goto(origin + '/#workload/docker%3Aexternal');
+      await click('docker-storage');
+      await slot.filter({ hasText: 'системный журнал' }).waitFor();
+      assert.equal(await by('dialog [data-action=edit-log-rotation]').count(), 0);
+      assert.equal(await slot.locator('[data-action=go][data-id=cleanup]').count(), 1);
+      await page.keyboard.press('Escape');
+      await page.setViewportSize({ width: 360, height: 800 });
+      await page.goto(origin + '/#project/stack%3Aprod');
+      await by('#view:not([aria-busy]) .projectHeader').filter({ hasText: 'stack' }).waitFor();
+      await click('docker-storage');
+      const picker = by('dialog [name=log-container]');
+      await picker.waitFor({ state: 'attached' });
+      await slot.filter({ hasText: 'json-file' }).waitFor();
+      await picker.selectOption('docker:helper', { force: true });
+      await slot.filter({ hasText: 'из Compose' }).waitFor();
+      assert.match(await slot.innerText(), /local/);
+      assert.ok(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await page.keyboard.press('Escape');
+      await page.goto(origin + '/#project/rotation%3Aprod');
+      await by('#view:not([aria-busy]) .projectHeader').filter({ hasText: 'rotation' }).waitFor();
+      await click('docker-storage');
+      await slot.filter({ hasText: 'json-file' }).waitFor();
+      assert.match(await slot.innerText(), /28/);
+      assert.match(await slot.innerText(), /rotation:prod/);
+      await click('edit-log-rotation');
+      const size = by('#deploy-form [name=log_size_mib]');
+      const amount = by('#deploy-form [name=log_files]');
+      await size.waitFor();
+      assert.equal(await size.inputValue(), '7');
+      assert.equal(await amount.inputValue(), '4');
+      await size.fill('12');
+      await amount.fill('2');
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      const deploy = by('#deploy-form [type=submit]');
+      await deploy.click();
+      await deploy.filter({ hasText: 'Подтвердить запуск' }).waitFor();
+      assert.equal(deployments.length, 0);
+      assert.deepEqual(previews.at(-1).config.log_rotation, { size_mib: 12, files: 2 });
+      assert.match(await by('#map-preview').innerText(), /Старые логи/);
+      await page.setViewportSize({ width: 1280, height: 840 });
+      await amount.fill('3');
+      await deploy.click();
+      await deploy.filter({ hasText: 'Подтвердить запуск' }).waitFor();
+      assert.equal(deployments.length, 0);
+      await Promise.all([page.waitForRequest(url + 'deploy'), deploy.click()]);
+      await by('#deploy-form').waitFor({ state: 'detached' });
+      await by('#view:not([aria-busy]) .projectHeader').waitFor();
+      assert.equal(deployments.length, 1);
+      assert.deepEqual(deployments[0].config.log_rotation, { size_mib: 12, files: 3 });
+      await page.route(
+        origin + '/api/v1/panel/nodes',
+        (r) =>
+          r.fulfill({
+            json: [
+              { id: 'local', name: 'Local', local: true, control: true, online: true },
+              { id: 'edge', name: 'Edge', control: true, online: true, version: '0.18.0-rc.1' },
+            ],
+          }),
+        { times: 1 },
+      );
+      await click('transfer');
+      const transfer = by('[data-form=transfer]');
+      await transfer.locator('[name=additional][value=edge]').check();
+      const copy = transfer.locator('[name=copy_only]');
+      await copy.waitFor();
+      assert.equal(await copy.isChecked(), false);
+      await copy.check();
+      await transfer.locator('[name=data_ready]').check();
+      await transfer.locator('[type=submit]').click();
+      await by('[data-form=start-placement]').filter({ hasText: 'Независимая копия' }).waitFor();
+      assert.equal(api.commands('panel/placement-review').at(-1).mode, 'copy');
+      await page.keyboard.press('Escape');
+      console.log(
+        'ok  a private app on an earlier agent can be copied without offering a source stop',
+      );
+      assert.deepEqual(reads, ['docker:external', 'docker:web', 'docker:helper', 'docker:front']);
+      console.log(
+        'ok  Docker and Compose retention displays actual settings and applies only a fresh reviewed deployment',
+      );
+    }
+    {
+      const commits = [],
+        launches = [];
+      const url = origin + '/api/v1/nodes/local/';
+      await page.route(url + 'preview', (r) => {
+        const revision =
+          commits.length === 0 ? '' : commits.length === 1 ? 'a'.repeat(40) : 'b'.repeat(64);
+        commits.push(revision);
+        return r.fulfill({
+          json: {
+            revision,
+            changes: [],
+            service: 'Dockerfile',
+            build_review: '7'.repeat(64),
+            deployment_review: { Сборка: 'Dockerfile' },
+          },
+        });
+      });
+      await page.route(url + 'deploy', (r) => {
+        launches.push(r.request().postDataJSON());
+        return r.fulfill({
+          json: {
+            id: 'fresh:prod',
+            version: 'fresh',
+            publish: 0,
+            domains: [],
+            runtime: { running: true },
+          },
+        });
+      });
+      await page.goto(origin + '/#deploy');
+      await by('[data-action=source-kind][data-id=git]').click();
+      const f = by('#deploy-form');
+      await f.locator('[name=project]').fill('fresh');
+      await f.locator('[name=repo]').fill('https://code.example.test/team/worker.git');
+      await f.locator('[name=method]').selectOption('docker', { force: true });
+      await f.locator('[name=source]').fill('Dockerfile');
+      const launch = f.locator('[type=submit]');
+      await launch.click();
+      await f.locator('[role=alert]').filter({ hasText: 'не подтвердил коммит' }).waitFor();
+      assert.equal(launches.length, 0);
+      assert.equal(await f.getAttribute('data-preview'), null);
+      await launch.click();
+      const revision = by('#map-preview [data-reviewed-commit]');
+      await revision.locator('summary').waitFor();
+      await revision.locator('summary').click();
+      assert.equal(await revision.locator('code').textContent(), commits[1]);
+      await by('[data-action=editor-mode][data-id=pro]').click();
+      await f.locator('[name=branch]').fill('stable');
+      assert.equal(await revision.count(), 0);
+      await launch.click();
+      await revision.locator('summary').waitFor();
+      assert.equal(launches.length, 0);
+      await Promise.all([page.waitForRequest(url + 'deploy'), launch.click()]);
+      await f.waitFor({ state: 'detached' });
+      assert.equal(launches.length, 1);
+      assert.equal(launches[0].placement_revision, 'b'.repeat(64));
+      assert.equal(launches[0].manual_create, true);
+      assert.equal(launches[0].reviewed_builds, '7'.repeat(64));
+      assert.equal(launches[0].reviewed_revision, undefined);
+      console.log('ok  a new Git deployment shows and sends only the latest reviewed SHA');
+    }
+    {
+      // The owner can inspect Docker retention on an observation-only
+      // connection. Do not offer redeployment or server-wide cleanup.
+      await page.route(origin + '/api/v1/panel/nodes', (r) =>
+        r.fulfill({
+          json: [
+            { id: 'local', name: 'Local', local: true, control: true, online: true },
+            {
+              id: 'watch',
+              name: 'Read only',
+              control: false,
+              online: true,
+              version: '0.18.0-rc.2',
+            },
+          ],
+        }),
+      );
+      await page.goto(origin + '/#services/docker');
+      await by('#view:not([aria-busy]) #service-query').waitFor();
+      await page.evaluate(() => window.dispatchEvent(new Event('signed-in')));
+      await by('.nodeSelect option[value=watch]')
+        .filter({ hasText: 'Read only' })
+        .waitFor({ state: 'attached' });
+      await by('.nodeSelect').selectOption('watch', { force: true });
+      const prefix = origin + '/api/v1/nodes/watch/';
+      for (const driver of ['json-file', 'journald']) {
+        await page.route(
+          prefix + 'docker-logs',
+          (r) =>
+            r.fulfill({
+              json: {
+                id: 'docker:weather',
+                driver,
+                source: 'arivo',
+                instance: 'weather:prod',
+                size_bytes: 7 * 1024 ** 2,
+                files: 4,
+              },
+            }),
+          { times: 1 },
+        );
+        await page.goto(origin + '/#workload/docker%3Aweather');
+        await by('#view:not([aria-busy]) [data-action=docker-storage]').click();
+        await by('dialog [data-log-limits]').filter({ hasText: driver }).waitFor();
+        assert.equal(
+          await by('dialog [data-action=edit-log-rotation],dialog [data-id=cleanup]').count(),
+          0,
+        );
+        await page.keyboard.press('Escape');
+      }
+      console.log('ok  observer-mode owner reads container limits without being offered changes');
     }
     api.check();
     await hits();

@@ -285,6 +285,9 @@ class Workflow(PanelCase):
         self.assertEqual(cancelled["state"],"cancelled")
 
 
+DROP_REPLY = object()
+
+
 class FakeExecutor:
     """Only deterministic inventory and receipts. No Docker or system calls."""
 
@@ -347,7 +350,7 @@ class FakeExecutor:
         if op == "backup":
             action=msg["action"]
             if action=="backup-status":
-                return dict(installed=True, data_verification=True, destination=self.destination,
+                return dict(installed=True, data_verification=True, backup_protocol=2, destination=self.destination,
                             settings=dict(kind="local",namespace="private-value"))
             self.actions.append(action)
             if action=="backup-create":
@@ -383,7 +386,10 @@ class FakeExecutor:
                     return
                 msg=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
                 try:
-                    value=dict(data=target.response(msg))
+                    answer=target.response(msg)
+                    if answer is DROP_REPLY:
+                        return
+                    value=dict(data=answer)
                 except ValueError as exc:
                     value=dict(error=str(exc))
                 response=json.dumps(value).encode()
@@ -417,6 +423,50 @@ class Controlled(PanelCase):
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+
+    def test_log_rotation_is_read_only_scoped_and_excluded_from_old_grants(self):
+        requests = []
+        prior = self.engine.response
+        self.engine.features.append("logs")
+        def respond(msg):
+            if msg["op"] == "docker_logs":
+                requests.append(msg)
+                return dict(id=msg["target"], driver="json-file", size_bytes=5*1024**2, files=2,
+                            source="arivo" if msg.get("instance") else "external", instance=msg.get("instance"))
+            return prior(msg)
+        self.engine.response = respond
+        self.owner.node("docker-logs", {"id":"systemd:fixture.service"}, expected=400)
+        self.owner.node("docker-logs", {"id":"docker:missing"}, expected=400)
+        path="control/nodes/local/docker-logs"
+        query=dict(id="docker:fixture")
+        key_id,key=self.issue(["services"])
+        _,app=self.issue(["services"], targets=[dict(node="local",project="shop")])
+        _,other=self.issue(["applications"])
+        for secret in (app,other):
+            machine(self.owner,secret,path,query,403)
+        self.assertEqual(requests,[])
+        actual=machine(self.owner,key,path,query)
+        self.assertEqual(actual["driver"],"json-file")
+        self.assertEqual(actual["source"],"external")
+        self.assertEqual(actual["files"],2)
+        op=dict(name="node_docker_logs",arguments=dict(node="local",id="docker:shop"))
+        rpc=dict(jsonrpc="2.0",id=2,method="tools/call",params=op)
+        result=machine(self.owner,key,"mcp",rpc)["result"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(json.loads(result["content"][0]["text"])["instance"],"shop:prod")
+        self.assertEqual([x.get("instance") for x in requests],[None,"shop:prod"])
+        self.assertTrue(all(set(x)<= {"op","target","instance"} for x in requests))
+        # Simulate the policy of a key issued before docker-logs existed.
+        with sqlite3.connect(self.db) as db:
+            slot="api-key:"+key_id
+            ops=json.loads(db.execute("SELECT json_extract(v,'$.policy.operations') FROM kv WHERE k=?", (slot,)).fetchone()[0])
+            ops.remove("node.docker-logs")
+            db.execute("UPDATE kv SET v=json_set(v,'$.policy.operations',json(?)) WHERE k=?", (json.dumps(ops),slot))
+        self.assertTrue(machine(self.owner,key,"control/nodes/local/services",{})["items"])
+        machine(self.owner,key,path,query,403)
+        self.assertTrue(machine(self.owner,key,"mcp",rpc)["result"]["isError"])
+        self.assertEqual(len(requests),2)
+        self.assertEqual(self.engine.actions,[])
 
     def test_direct_port_restarts_discard_inventory_taken_while_container_was_down(self):
         self.engine.features.extend(["apps","network"])
@@ -793,7 +843,9 @@ class Controlled(PanelCase):
                   cron="0 3 * * *",zone="UTC",notify=True,window_minutes=7)
         self.panel("job-save",400,job=spec)
         spec["backup"] = dict(destination=self.engine.destination, running=True, release=self.engine.release)
-        for stale in [dict(running=False),dict(destination="e"*64),dict(release="c"*32)]:
+        self.panel("job-save",400,job=spec)
+        spec["backup"]["lineage"] = self.engine.release
+        for stale in [dict(running=False),dict(destination="e"*64),dict(release="c"*32),dict(lineage="b"*32)]:
             self.panel("job-save",400,job=spec | {"backup": spec["backup"] | stale})
         saved=self.panel("job-save",job=spec)
         self.assertEqual(saved["revision"],1)
@@ -847,6 +899,24 @@ class Controlled(PanelCase):
         self.assertEqual(row["last"]["status"],"done")
         self.check_rule(row)
         self.assertEqual(self.engine.restarts,1)
+
+    def test_unconfirmed_automatic_restart_never_rearms_without_recovery(self):
+        previous=self.engine.response
+        def respond(msg):
+            if msg["op"]=="auto_restart":
+                self.engine.restarts+=1
+                return DROP_REPLY
+            return previous(msg)
+        self.engine.response=respond
+        row=self.check_rule(self.restart())
+        self.assertEqual(row["last"]["status"],"unknown")
+        self.assertIn("Сверьте",row["last"]["message"])
+        self.check_rule(row)
+        self.assertEqual(self.engine.restarts,1)
+        with sqlite3.connect(self.db) as con:
+            events=con.execute("SELECT outcome,message FROM events WHERE kind='alert' AND message LIKE '%Worker%'").fetchall()
+        self.assertEqual([x[0] for x in events],["unknown"])
+        self.assertIn("Сверьте",events[0][1])
 
     def test_failed_action_notifies_once_and_latches_until_recovery(self):
         self.engine.failing=True
@@ -1104,6 +1174,167 @@ class Controlled(PanelCase):
         self.wait_plan("done")
         self.assertEqual(self.engine.actions,["package-upgrade"])
         self.assertNotEqual(sent[0],rejected[0])
+
+    def test_remote_backup_and_automatic_restart_keep_unconfirmed_state_over_mtls(self):
+        import socket
+        from agent_scenarios import agent, join
+        remote,sock=self.executor("uncertain.sock")
+        remote.features.extend(["backups","apps"])
+        original=remote.response
+        def respond(msg):
+            if msg["op"]=="auto_restart":
+                remote.restarts+=1
+                return DROP_REPLY
+            if msg["op"]=="backup":
+                result=original(msg)
+                if msg["action"]=="backup-status":
+                    return dict(result,backup_window=True)
+                return DROP_REPLY
+            return original(msg)
+        remote.response=respond
+        with socket.socket() as available:
+            available.bind(("127.0.0.1",0))
+            address=f"127.0.0.1:{available.getsockname()[1]}"
+        invite=self.panel("invite",name="unconfirmed",address=address,local=True,control=True,updates=False)
+        join(self.home,invite["code"],"--control")
+        with agent(self.home,"--broker",sock):
+            for _ in range(150):
+                peer=next((v for v in self.panel("nodes") if v["id"]!="local" and v["online"] and v["snapshot"]["ts"]),None)
+                if peer:
+                    break
+                time.sleep(.1)
+            self.assertTrue(peer)
+            node=peer["id"]
+            prefix="nodes/"+node+"/"
+            with sqlite3.connect(self.db) as source, sqlite3.connect(self.home/"arivo.sqlite") as db:
+                row=source.execute("SELECT k,v FROM kv WHERE k='instance:shop:prod'").fetchone()
+                db.execute("INSERT INTO kv(k,v) VALUES(?,?)",row)
+            self.owner.send(prefix+"services",{"refresh":True})
+            self.owner.send(prefix+"service-config",operation(id="docker:fixture",restart=True,monitor=True))
+            remote.online=False
+            rule=dict(name="Remote",signal="service",service="docker:fixture",action="restart",
+                      delay=0,cooldown=1,dry_run=False,ask=False)
+            saved=self.panel("trigger-save",rule=rule,node=node,confirm=True)
+            for _ in range(2):
+                saved=self.panel("trigger-check",id=saved["id"],node=node,generation=saved["generation"])
+                self.assertEqual(saved["last"]["status"],"unknown",saved)
+            self.assertEqual(remote.restarts,1)
+            job=dict(title="Remote copy",action="backup",instance="shop:prod",targets=[node],
+                     cron="0 3 * * *",zone="UTC",notify=True,window_minutes=7,
+                     backup=dict(destination=remote.destination,running=True,
+                                 release=remote.release,lineage=remote.release))
+            saved=self.panel("job-save",job=job)
+            self.panel("job-run",id=saved["id"],revision=saved["revision"])
+            for _ in range(150):
+                current=self.panel("jobs")["jobs"][0]
+                if not current["running"]:
+                    break
+                time.sleep(.1)
+            self.assertEqual(current["last"]["state"],"unknown",current)
+            self.assertIn("сверьте последний снимок",current["last"]["targets"][0]["message"])
+            self.assertEqual(remote.actions,["backup-create"])
+            with sqlite3.connect(self.home/"arivo.sqlite") as db:
+                row=db.execute("SELECT outcome FROM events WHERE kind='backup' ORDER BY id DESC LIMIT 1").fetchone()
+                self.assertEqual(row,("unknown",))
+            with sqlite3.connect(self.db) as db:
+                for kind in ["schedule","alert"]:
+                    row=db.execute("SELECT outcome FROM events WHERE kind=? AND message LIKE 'Remote%' ORDER BY id DESC LIMIT 1",(kind,)).fetchone()
+                    self.assertEqual(row,("unknown",))
+
+    def test_sent_delegated_deploy_loses_reply_without_repeating_the_request(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import socket
+        from agent_scenarios import agent, join
+        remote, sock = self.executor("decision.sock")
+        remote.features.append("apps")
+        with socket.socket() as available:
+            available.bind(("127.0.0.1",0))
+            address=f"127.0.0.1:{available.getsockname()[1]}"
+        invite=self.panel("invite",name="workbench",address=address,local=True,control=True,updates=False)
+        join(self.home,invite["code"],"--control")
+        started,release=threading.Event(),threading.Event()
+        previous=remote.response
+        sent=[]
+        def intercept(msg):
+            if msg["op"]=="preview":
+                return dict(deployment_review={"Образ":"demo:stable"},changes=[],service="demo")
+            if msg["op"]=="deploy":
+                sent.append(msg["config"]["project"])
+                started.set()
+                if not release.wait(25):
+                    raise ValueError("fixture wait exceeded")
+                return DROP_REPLY
+            return previous(msg)
+        remote.response=intercept
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with agent(self.home,"--broker",sock):
+                    for _ in range(150):
+                        peer=next((v for v in self.panel("nodes") if v["id"]!="local" and v["online"] and v["snapshot"]["ts"]),None)
+                        if peer: break
+                        time.sleep(.1)
+                    self.assertTrue(peer)
+                    rights=policy(zones=["applications"],rights=["read","install"],mode="ask",
+                                  targets=[dict(node=peer["id"])])
+                    key=self.panel("api-keys",action="create",name="worker",policy=rights)["token"]
+                    path="control/nodes/"+peer["id"]+"/deploy"
+                    data=operation(config=dict(project="worker",instance="prod",method="docker",
+                                   source="demo:stable",env={"TOKEN":"not-in-receipt"}))
+                    proposal=machine(self.owner,key,path,data,202)
+                    identifier=proposal["operation_id"]
+                    decision=dict(id=identifier,approve=True)
+                    pending=pool.submit(self.owner.send,"panel/decision",decision)
+                    self.assertTrue(started.wait(10))
+                # The agent is now offline. Its executor already accepted the
+                # only command, and no completion can reach this connection.
+            finally:
+                release.set()
+            result=pending.result(timeout=12)
+        self.assertEqual(result["state"],"unknown")
+        self.assertEqual(machine(self.owner,key,"control/operations/"+identifier)["state"],"unknown")
+        self.assertEqual(machine(self.owner,key,path,data)["state"],"unknown")
+        self.panel("decision",400,**decision)
+        inbox=self.panel("inbox")
+        row=next(i for i in inbox["items"] if i.get("operation_id")==identifier)
+        self.assertEqual(row["state"],"unknown")
+        self.assertFalse(row["can_decide"])
+        self.assertEqual(sent,["worker"])
+        with sqlite3.connect(self.db) as db:
+            audit=db.execute("SELECT outcome,message FROM events WHERE kind='operation' ORDER BY id DESC LIMIT 1").fetchone()
+            saved=db.execute("SELECT v FROM kv WHERE k=?",("receipt:"+identifier,)).fetchone()[0]
+        self.assertEqual(audit[0],"unknown")
+        self.assertIn("свер",audit[1])
+        self.assertNotIn("not-in-receipt",saved+json.dumps(row))
+
+    def test_unconfirmed_restart_is_distinct_from_an_explicit_executor_error(self):
+        original=self.engine.response
+        def uncertain(msg):
+            if msg["op"]=="auto_restart":
+                self.engine.restarts+=1
+                return DROP_REPLY
+            if msg["op"]=="preview":
+                return dict(deployment_review={"Образ":"demo:stable"},changes=[],service="demo")
+            if msg["op"]=="deploy":
+                raise ValueError("explicit refusal")
+            return original(msg)
+        self.engine.response=uncertain
+        row=self.check_rule(self.restart(ask=True))
+        decision=self.panel("decision",id=row["pending"],approve=True)
+        self.assertEqual(decision["state"],"unknown")
+        current=self.panel("trigger-list",node="local")["items"][0]
+        self.assertEqual(current["last"]["status"],"unknown")
+        self.assertIn("Сверьте",current["last"]["message"])
+        self.assertNotIn("не выполнено",current["last"]["message"])
+        self.check_rule(current)
+        self.panel("decision",400,id=row["pending"],approve=True)
+        self.assertEqual(self.engine.restarts,1)
+        rights=policy(zones=["applications"],rights=["read","install"],mode="ask")
+        key=self.panel("api-keys",action="create",name="denied",policy=rights)["token"]
+        path="control/nodes/local/deploy"
+        data=operation(config=dict(project="trial",instance="prod",method="docker",source="demo:stable"))
+        proposal=machine(self.owner,key,path,data,202)
+        self.panel("decision",400,id=proposal["operation_id"],approve=True)
+        self.assertEqual(machine(self.owner,key,path,data)["state"],"failed")
 
     def test_unknown_broker_outcome_never_reissues_a_write(self):
         server=dict(node="local",packages=["tree:amd64"])

@@ -639,6 +639,7 @@ async function fixture(page) {
       truncated: false,
     }),
     preview: ({ config }) => ({
+      ...(config.repo ? { revision: '3'.repeat(40) } : {}),
       hash: 'file-fingerprint',
       service: 'web',
       port: 8080,

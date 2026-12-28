@@ -51,13 +51,17 @@ struct Group {
     members: BTreeSet<String>,
 }
 
-// Kept outside the panel's data directory. IDs and old names are never
-// recycled by Arivo, even if a command fails or the worker is interrupted.
-#[derive(Clone, Serialize, Deserialize, Default)]
+// Kept outside the panel's data directory. Numeric IDs, renamed groups
+// and user names are never recycled, including after an interrupted command.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 struct Registry {
     users: BTreeMap<String, User>,
     groups: BTreeMap<String, Group>,
     names: BTreeSet<String>,
+    // Only the verified deletion of an empty managed group can mark a name
+    // for a new group. A legacy name alone cannot prove what was deleted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    removed_groups: BTreeMap<String, u32>,
     // Only the expected state is recorded. Passwords and verifiers stay in Linux.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     password_set: BTreeSet<String>,
@@ -98,6 +102,19 @@ fn check_root(path: &Path) -> Result<()> {
 }
 
 impl Registry {
+    fn reservation(&self, desired: &Self) -> Self {
+        let mut reserved = self.clone();
+        reserved.names.clone_from(&desired.names);
+        reserved.last_uid = desired.last_uid;
+        reserved.last_gid = desired.last_gid;
+        // Consume an approval before groupadd can run, but never issue a
+        // deletion marker until groupdel and the postcondition both succeed.
+        reserved
+            .removed_groups
+            .retain(|name, id| desired.removed_groups.get(name) == Some(id));
+        reserved
+    }
+
     fn load(dir: &Path) -> Result<Self> {
         if !dir.try_exists()? {
             return Ok(Self::default());
@@ -156,6 +173,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
         serde_json::from_value(data.clone()).context("Проверьте поля операции Linux")?;
     let change = live.plan(&managed, &request)?;
     crate::ssh_config::guard_linux(data)?;
+    change.guard_reuse()?;
     change.check_nss(&request).await?;
     let review = change.review(&managed, &live, &request)?;
     if !writing {
@@ -171,12 +189,11 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     confirm(op, data, &fresh)?;
     // Repeat after the final OS inventory, under deployment.lock.
     crate::ssh_config::guard_linux(data)?;
+    change.guard_reuse()?;
+    ensure!(Registry::load(dir)? == managed, DRIFT);
     // Reserve new names and IDs before modifying the OS. There is no
     // automatic reverse userdel or recursive clean-up on an uncertain result.
-    let mut reservation = managed.clone();
-    reservation.names.clone_from(&change.desired.names);
-    reservation.last_uid = change.desired.last_uid;
-    reservation.last_gid = change.desired.last_gid;
+    let reservation = managed.reservation(&change.desired);
     ensure!(
         serde_json::to_vec(&change.desired)?.len() <= 2 * 1024 * 1024,
         "Достигнут предел локального реестра Linux"
@@ -220,6 +237,11 @@ pub(crate) fn confirm(op: &str, data: &Value, review: &Value) -> Result<()> {
         ensure!(
             text(data, "confirm_name")? == text(review, "name")?,
             "Для удаления повторите имя записи Linux"
+        );
+    } else if !review["previous_gid"].is_null() {
+        ensure!(
+            data["confirm_name"] == review["name"] && review["name"].is_string(),
+            "Чтобы создать новую группу с прежним именем, проверьте правила доступа и повторите имя группы"
         );
     }
     Ok(())

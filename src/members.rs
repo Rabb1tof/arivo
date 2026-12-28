@@ -86,6 +86,36 @@ impl Member {
         }
         Value::Array(visible)
     }
+
+    pub(crate) fn visible_for_ui(&self, nodes: &Value) -> Value {
+        let grants = self
+            .assignments()
+            .map(|(_, grant)| grant)
+            .collect::<Vec<_>>();
+        let mut visible = Self::visible(nodes, grants.iter().copied());
+        for row in visible.as_array_mut().into_iter().flatten() {
+            if row.get("snapshot").is_some() || row["control"] == false || row["online"] == false {
+                continue;
+            }
+            let id = field(row, "id");
+            let Some(node) = nodes
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|n| n["id"] == id)
+            else {
+                continue;
+            };
+            let access = &node["snapshot"]["privileges"];
+            if access["enabled"].is_array() && grants.iter().any(|p| p.shows_clients(id, &grants)) {
+                row["clients_enabled"] = json!(crate::local_policy::allowed(
+                    access,
+                    crate::local_policy::Feature::Clients
+                ));
+            }
+        }
+        visible
+    }
 }
 
 impl State {

@@ -1,6 +1,6 @@
 //! The HTTP process can submit typed operations, never a shell or a filepath
 //! to execute as root. systemd starts one helper per connected Unix socket.
-use crate::util::{digest, ident, write_atomic};
+use crate::util::{digest, docker_name, ident, write_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -104,6 +104,8 @@ pub enum Task {
         settings: Option<bool>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         user_agent: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_agent_raw: bool,
     },
     Software,
     Inventory {
@@ -159,6 +161,7 @@ pub enum Task {
     AutoCleanup {
         rules: crate::cleanup::Policy,
         confirm: String,
+        deadline: i64,
     },
     AutoRestart {
         target: String,
@@ -189,6 +192,8 @@ pub enum Task {
         check: Option<String>,
         #[serde(default)]
         create: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        manual_create: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         automatic_from: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -207,6 +212,10 @@ pub enum Task {
     ProjectVersion {
         id: String,
     },
+    DockerLogs {
+        target: String,
+        instance: Option<String>,
+    },
     ServiceControl {
         target: String,
         operation: crate::external::Operation,
@@ -222,6 +231,10 @@ pub enum Task {
         id: String,
         release: String,
         expected_config: String,
+    },
+    CheckWorkerSource {
+        id: String,
+        identity: String,
     },
     Lifecycle {
         id: String,
@@ -275,6 +288,66 @@ pub enum Task {
     },
     Security,
 }
+/// A command went out, but the reply channel did not confirm its outcome.
+/// An explicit refusal from the executor is deliberately not this error.
+#[derive(Debug)]
+pub(crate) struct MissingMutationReply;
+
+impl std::fmt::Display for MissingMutationReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ответ на команду не получен. Сверьте фактическое состояние перед повтором")
+    }
+}
+impl std::error::Error for MissingMutationReply {}
+
+impl Task {
+    fn needs_outcome(&self) -> bool {
+        match self {
+            Task::Deploy { .. }
+            | Task::Lifecycle { .. }
+            | Task::Bind { .. }
+            | Task::RemoveInstance { .. }
+            | Task::FinishRemoval { .. }
+            | Task::Restart { .. }
+            | Task::AllowRestart { .. }
+            | Task::AutoRestart { .. }
+            | Task::AutoCleanup { .. }
+            | Task::PrivateAccess { .. }
+            | Task::PanelDomain { .. }
+            | Task::RetryHttps { .. } => true,
+            Task::ServiceControl { operation, .. } => {
+                *operation != crate::external::Operation::Check
+            }
+            Task::Cleanup { confirm, .. } | Task::SelectedCleanup { confirm, .. } => {
+                confirm.is_some()
+            }
+            Task::Observe { settings, .. } => settings.is_some(),
+            Task::DependencyEdit { publish, .. } => *publish,
+            Task::DependencyUpdate { request } => request.confirm,
+            Task::RouteFirewall { confirmation, .. } => confirmation.is_some(),
+            Task::SourceAccess { action, .. } => matches!(
+                action.as_str(),
+                "save" | "revoke" | "confirm-host" | "expire"
+            ),
+            Task::RecipeUpdate { request } => request.approval.is_some(),
+            Task::Update { action, .. } => {
+                !matches!(action, crate::update::Op::Status | crate::update::Op::Check)
+            }
+            // Owner-only backup-trim is intentionally absent from the API registry.
+            Task::Backup { action, .. } => action != "backup-status",
+            Task::Packages { action, .. }
+            | Task::Network { action, .. }
+            | Task::Disks { action, .. }
+            | Task::Systemd { action, .. }
+            | Task::ClientAccess { action, .. }
+            | Task::SshAccess { action, .. }
+            | Task::LinuxAccounts { action, .. } => {
+                crate::permission::lookup("node", action).is_some_and(|op| op.right != "read")
+            }
+            _ => false,
+        }
+    }
+}
 // Scoped to a single node operation. Mark before the first byte goes on
 // the wire, so even a partial write counts as an uncertain delivery.
 tokio::task_local! {pub(crate) static SENT: std::cell::Cell<bool>;}
@@ -293,17 +366,30 @@ impl Client {
             .await
             .context("Нет связи с локальным исполнителем Arivo")?;
         let data = serde_json::to_vec(&task)?;
+        ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
         let _ = SENT.try_with(|sent| sent.set(true));
         write_packet(&mut sock, &data).await?;
+        // A complete, length-prefixed command was sent. Connection or
+        // validation failures before this point remain ordinary errors.
+        let mutation = task.needs_outcome();
         let idle = if matches!(task, Task::Migration { .. }) {
             7500
         } else {
             900
         };
-        let mut reply = read_reply(&mut sock, Duration::from_secs(idle)).await?;
+        let received = read_reply(&mut sock, Duration::from_secs(idle)).await;
+        let mut reply = if mutation {
+            received.context(MissingMutationReply)?
+        } else {
+            received?
+        };
         if let Some(e) = reply["error"].as_str() {
             bail!("{e}")
         }
+        ensure!(
+            !mutation || reply.get("data").is_some(),
+            MissingMutationReply
+        );
         Ok((reply["data"].take(), sock))
     }
     pub async fn run(&self, task: Task) -> Result<Value> {
@@ -471,7 +557,7 @@ pub(crate) fn unit(target: &str) -> Result<(&str, &str)> {
             "Некорректное имя службы"
         ),
         "docker" => {
-            ident(id)?;
+            docker_name(id)?;
         }
         _ => bail!("Недопустимый тип объекта"),
     }
@@ -490,7 +576,11 @@ pub(crate) fn restart_target(target: &str) -> Result<(&str, &str)> {
     Ok((kind, id))
 }
 fn log_source(target: &str, snapshot: Option<u32>) -> Result<Command> {
-    let lines = snapshot.unwrap_or(100).to_string();
+    // Older installations can have hundreds of lifecycle lines for
+    // short-lived broker units. Keep useful context after UI filtering.
+    let lines = snapshot
+        .unwrap_or(if target == "server:journal" { 500 } else { 100 })
+        .to_string();
     let mut cmd = if matches!(target, "server:journal" | "panel:arivo") {
         let mut c = program("/usr/bin/journalctl");
         c.args(["--no-pager", "--output=short-iso", "--lines", &lines]);
@@ -557,7 +647,7 @@ async fn inventory(root: &Path, priority: &[String]) -> Result<Value> {
     );
     let mut names = std::collections::BTreeSet::new();
     for name in priority {
-        names.insert(ident(name)?);
+        names.insert(docker_name(name)?);
     }
     if !Path::new("/var/run/docker.sock").exists() {
         return Ok(if names.is_empty() {
@@ -605,7 +695,7 @@ fn docker_inventory(
         }
         let cols: Vec<_> = line.split('|').collect();
         if cols.len() != 6
-            || ident(cols[1]).is_err()
+            || docker_name(cols[1]).is_err()
             || cols[0].len() != 64
             || !cols[0].bytes().all(|b| b.is_ascii_hexdigit())
             || cols[2].is_empty()
@@ -638,10 +728,14 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory { priority } => inventory(root, &priority).await,
+        Task::DockerLogs { target, instance } => {
+            crate::containers::logs::inspect(root, &target, instance.as_deref()).await
+        }
         Task::Observe {
             settings,
             user_agent,
-        } => crate::requests::proxy::handle(root, settings, user_agent).await,
+            user_agent_raw,
+        } => crate::requests::proxy::handle(root, settings, user_agent, user_agent_raw).await,
         Task::ApplicationUpdate {
             id,
             refresh,
@@ -711,9 +805,17 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             confirm,
             only,
         } => crate::cleanup::selected(root, rules, confirm, Some(only)).await,
-        Task::AutoCleanup { rules, confirm } => {
+        Task::AutoCleanup {
+            rules,
+            confirm,
+            deadline,
+        } => {
             ensure!(rules.automatic(), "Автоматическая очистка отключена");
-            crate::cleanup::execute(root, rules, Some(confirm)).await
+            ensure!(
+                deadline <= crate::now().saturating_add(60),
+                "Неверное время окончания очистки"
+            );
+            crate::cleanup::before_deadline(root, rules, Some(confirm), None, Some(deadline)).await
         }
         Task::AutoRestart { target } => crate::services::automatic_restart(root, &target).await,
         Task::HostSpace => {
@@ -787,6 +889,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             preview,
             check,
             create,
+            manual_create,
             automatic_from,
             guard_launch,
             reviewed_builds,
@@ -800,6 +903,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                 check.as_deref(),
                 create.as_deref(),
                 crate::runtime::Launch {
+                    manual_create,
                     automatic_from: automatic_from.as_deref(),
                     guard_launch,
                     reviewed_builds: reviewed_builds.as_deref(),
@@ -813,6 +917,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             release,
             expected_config,
         } => crate::runtime::verify_release(root, &id, &release, &expected_config).await,
+        Task::CheckWorkerSource { id, identity } => {
+            crate::runtime::check_worker_source(root, &id, &identity).await
+        }
         Task::Preview { mut config, create } => {
             crate::runtime::configure_access(root, &mut config)?;
             if create {
@@ -1010,6 +1117,13 @@ mod tests {
         assert_eq!(reduced["items"][1]["name"], "svc1025");
         assert_eq!(reduced["items"][1]["state"], "running");
         assert_eq!(reduced["items"].as_array().unwrap().len(), 1024);
+        let generated = format!("arivo-{}-{}-1", "f".repeat(16), "s".repeat(64));
+        let raw = format!("{hash}|{generated}|running|example||\n");
+        let listed = docker_inventory(d.path(), &raw, &priority)?;
+        assert_eq!(listed[0]["name"], generated);
+        assert!(crate::util::ident(&generated).is_err());
+        assert!(docker_name(&"a".repeat(129)).is_err());
+        assert!(docker_name(&format!("{generated}/invalid")).is_err());
         let malformed = docker_inventory(d.path(), "partial\n", &priority)?;
         assert_eq!(malformed["partial"], true);
         assert!(crate::services::unknown(

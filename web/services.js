@@ -35,6 +35,7 @@ import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
+import { logStorage } from './logs.js';
 import { controlButtons, unknownService } from './versions.js';
 import { submitTask } from './deployments.js';
 import { removeButton } from './instance-removal.js';
@@ -77,13 +78,20 @@ const settingsButton = (s, label) => {
 };
 const fmtCpu = (v) => (v == null ? '—' : number(v, 2) + '%');
 const fmtRate = (v) => (v == null ? '—' : bytes(v) + '/с');
+function serviceLabel(svc) {
+  if (!svc.managed_by) return svc.name;
+  const prefix = svc.stack && svc.stack + '-';
+  return prefix && svc.name.startsWith(prefix)
+    ? svc.managed_by + ' · ' + svc.name.slice(prefix.length)
+    : svc.managed_by;
+}
 const rowButton = (svc) =>
   html`<button class="row svcName" data-action="service-view" data-id="${svc.id}">
     ${badge(svc.kind === 'docker' ? 'layers' : 'terminal', svc.kind === 'docker' ? 'blue' : 'violet')}
     <span class="grow"
-      ><b class="break">${svc.name}</b
+      ><b class="break">${serviceLabel(svc)}</b
       ><small class="trunc"
-        >${svc.kind === 'systemd' && filter === 'systemd' && svc.autostart ? startup(svc) : svc.stack || svc.description || svc.kind}</small
+        >${svc.kind === 'systemd' && filter === 'systemd' && svc.autostart ? startup(svc) : svc.managed_by ? svc.name : svc.stack || svc.description || svc.kind}</small
       ></span
     >
   </button>`;
@@ -101,7 +109,10 @@ function renderList() {
         filter === s.kind ||
         (filter === 'selected' && s.monitor) ||
         (filter === 'running' && s.running)) &&
-      [s.name, s.description, s.stack].join(' ').toLowerCase().includes(query.toLowerCase()),
+      [s.managed_by, s.name, s.description, s.stack]
+        .join(' ')
+        .toLowerCase()
+        .includes(query.toLowerCase()),
   );
   paint(
     '#service-list',
@@ -116,7 +127,7 @@ function renderList() {
               )}
               <div class="svcActions">
                 ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${serviceStatus(s)}
-                ${iconButton('service-menu', 'Действия · ' + s.name, 'more', s.id, 'ghost')}
+                ${iconButton('service-menu', 'Действия · ' + serviceLabel(s), 'more', s.id, 'ghost')}
               </div>
             </article>`,
         )}`
@@ -290,12 +301,16 @@ on('service-menu', async (id, el) => {
   const open = await openManaged(s);
   if (!el.isConnected) return;
   dialog(
-    s.name,
+    serviceLabel(s),
     html`<div class="col">
-      <div class="spread"><small>${s.kind} · ${s.state}</small>${serviceStatus(s)}</div>
+      <div class="spread wrap">
+        <small class="break">${s.managed_by ? s.name : s.kind + ' · ' + s.state}</small
+        >${serviceStatus(s)}
+      </div>
       ${open}
       ${button('service-view', s.kind === 'systemd' && state.accessVersion >= 6 ? 'Состояние, автозапуск и метрики' : 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
+      ${inventory.control ? logStorage([s.id]) : ''}
       ${state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
       ${state.serverTools ? button('map-service', 'Связи', { id, symbol: 'projects' }) : ''}
       ${button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control })}
@@ -429,7 +444,8 @@ export async function workload(signal) {
     inspectUnit(svc, signal),
   ]);
   const isLive = svc.running;
-  const view = html`${heading(svc.name, html`<div class="actions">${open}${inventory.control && !isObserver() ? controlButtons(svc) : ''}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}${svc.managed_by ? removeButton(svc.managed_by, { service: true }) : ''}</div>`)}
+  const view = html`${heading(serviceLabel(svc), html`<div class="actions">${open}${inventory.control && !isObserver() ? controlButtons(svc) : ''}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${inventory.control ? logStorage([svc.id]) : ''}${settingsButton(svc, 'Настройки')}${svc.managed_by ? removeButton(svc.managed_by, { service: true }) : ''}</div>`)}
+    ${svc.managed_by ? html`<small class="break">${svc.name}</small>` : ''}
     ${unitPanel(svc, unit, inventory.control && !isObserver())}
     <section class="card pad">
       ${heading(series[currentMetric][0], rangePicker())}

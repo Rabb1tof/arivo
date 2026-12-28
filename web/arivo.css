@@ -68,7 +68,6 @@ a.btn {
 }
 .onHelp,
 #networkNote,
-.cleanRow .grow small,
 .field > small:not(.gold):not(.error):not(.caution),
 #scheduleNote:empty,
 #artStatus:empty,

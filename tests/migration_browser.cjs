@@ -75,6 +75,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     if (op === 'backup-status')
       return send({
         executor: true,
+        data_verification: true,
+        backup_protocol: 2,
         installed: installed.includes(node),
         settings: null,
         items: [],

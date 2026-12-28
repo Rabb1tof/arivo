@@ -11,6 +11,25 @@ const STACK: &str = "# vendor\n@include common-auth\n@include common-account\n@i
 const AUTH: &str = "auth [success=1 default=ignore] pam_unix.so nullok\nauth requisite pam_deny.so\nauth required pam_permit.so\n";
 const PASSWORD: &str = "/etc/pam.d/common-auth";
 
+#[test]
+fn offer_only_ips_of_this_server_preferring_the_outbound_interface() {
+    let devices = [
+        json!({"ifname":"docker0","addr_info":[{"scope":"global","local":"172.17.0.1"}]}),
+        json!({"ifname":"ens3","addr_info":[{"scope":"global","local":"2001:db8::2"},{"scope":"link","local":"fe80::a"},{"scope":"global","local":"127.0.0.1"},{"scope":"global","local":"not-a-domain"}]}),
+        json!({"ifname":"eth0","addr_info":[{"scope":"global","local":"10.12.0.2"},{"scope":"global","local":"192.0.2.10"},{"scope":"global","local":"192.0.2.10"}]}),
+    ];
+    let route = Some("192.0.2.10".parse().unwrap());
+    assert_eq!(
+        json!(host::usable_addresses(&devices, route)),
+        json!(["192.0.2.10", "10.12.0.2", "2001:db8::2"])
+    );
+    assert!(host::usable_addresses(&[], None).is_empty());
+    assert_eq!(
+        json!(host::usable_addresses(&[], route)),
+        json!(["192.0.2.10"])
+    );
+}
+
 #[derive(Default)]
 struct Sim {
     port: u16,
@@ -267,6 +286,164 @@ async fn apply(fake: &Fake, mut request: Value, mfa: bool) -> Result<Value> {
     request["confirm"] = json!(true);
     request["plan"] = review["plan"].clone();
     executor(&fake.root(), &format!("{base}-apply"), &request).await
+}
+
+#[tokio::test]
+async fn root_bootstrap_is_limited_to_adding_a_key_source_and_needs_a_fresh_root_connection()
+-> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let main = host::path(host::MAIN);
+        fs::write(
+            host::path("/etc/passwd"),
+            "root:x:0:0::/root:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
+        )?;
+        let body = format!("AuthenticationMethods publickey\n{BASE}");
+        fs::write(&main, &body)?;
+        let input = json!({"verify_user":"root","changes":{"managed_keys":true}});
+        let status = async || executor(root, "ssh-config", &json!({})).await;
+        assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        fake.connect("root", "otp");
+        assert_ne!(status().await?["prepare_root"], true);
+        fake.connect("root", "ED25519");
+        for value in ["no", "forced-commands-only"] {
+            fs::write(&main, format!("PermitRootLogin {value}\n{body}"))?;
+            assert_ne!(status().await?["prepare_root"], true);
+            assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        }
+        fs::write(&main, &body)?;
+        let ready = status().await?;
+        assert_eq!(ready["prepare_root"], true, "{ready}");
+        assert_eq!(ready["editable"], false);
+        for changes in [
+            json!({"root":"no"}),
+            json!({"managed_keys":true,"port":22}),
+            json!({"managed_keys":true,"allow_users":["root"]}),
+            json!({"managed_keys":true,"password":false}),
+        ] {
+            let denied = json!({"verify_user":"root","changes":changes});
+            assert!(executor(root, "ssh-config-plan", &denied).await.is_err());
+        }
+        assert!(
+            executor(
+                root,
+                "ssh-mfa-plan",
+                &json!({"verify_user":"root","user":"bob","method":"totp"})
+            )
+            .await
+            .is_err()
+        );
+        let first = apply(&fake, input.clone(), false).await?;
+        let ticket = first["pending"]["ticket"].as_str().unwrap();
+        assert_eq!(first["pending"]["verified"], false);
+        assert_eq!(first["pending"]["verify_user"], "root");
+        fake.clock.fetch_add(181_000_000, Ordering::SeqCst);
+        recover(root, Some(ticket), false).await?;
+        assert_eq!(fs::read_to_string(&main)?, body);
+        let trial = apply(&fake, input.clone(), false).await?;
+        let confirm = json!({"ticket":trial["pending"]["ticket"],"confirm":true});
+        assert!(
+            executor(root, "ssh-config-confirm", &confirm)
+                .await
+                .is_err()
+        );
+        fake.connect("bob", "ED25519");
+        assert!(
+            executor(root, "ssh-config-confirm", &confirm)
+                .await
+                .is_err()
+        );
+        fake.connect("root", "ED25519");
+        let done = executor(root, "ssh-config-confirm", &confirm).await?;
+        assert_eq!(done["editable"], false);
+        assert_eq!(done["prepare_root"], false);
+        assert_eq!(done["settings"]["managed_keys"], true);
+        assert_eq!(done["settings"]["root"], "prohibit-password");
+        assert_eq!(done["settings"]["key_only"], true);
+        assert!(fs::read_to_string(main)?.ends_with(&body));
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, STACK);
+        assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn key_only_source_preserves_original_methods_and_rejects_changes_to_authentication()
+-> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let main = host::path(host::MAIN);
+        let body = format!("AuthenticationMethods publickey\nPasswordAuthentication yes\n{BASE}");
+        fs::write(&main, &body)?;
+        let current = executor(root, "ssh-config", &json!({})).await?;
+        assert_eq!(current["editable"], true, "{current}");
+        assert_eq!(current["settings"]["key_only"], true);
+        assert_eq!(current["settings"]["password"], false);
+        assert!(
+            current["users"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|u| u["password"] == false)
+        );
+        for changes in [
+            json!({"password":true}),
+            json!({"password_users":{"bob":true}}),
+        ] {
+            let request = json!({"verify_user":"alice","changes":changes});
+            assert!(executor(root, "ssh-config-plan", &request).await.is_err());
+        }
+        let factor = json!({"user":"bob","verify_user":"alice","method":"totp"});
+        assert!(executor(root, "ssh-mfa-plan", &factor).await.is_err());
+        let request = json!({"verify_user":"alice","changes":{"managed_keys":true}});
+        let trial = apply(&fake, request, false).await?;
+        let proposed = fs::read_to_string(&main)?;
+        assert!(proposed.ends_with(&body));
+        assert_eq!(proposed.matches("AuthenticationMethods").count(), 1);
+        assert_eq!(trial["settings"]["managed_keys"], true);
+        assert_eq!(trial["settings"]["key_only"], true);
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, STACK);
+        executor(
+            root,
+            "ssh-config-revert",
+            &json!({"ticket":trial["pending"]["ticket"]}),
+        )
+        .await?;
+        assert_eq!(fs::read_to_string(main)?, body);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn custom_methods_report_verified_directives_without_exposing_files_or_allowing_changes()
+-> Result<()> {
+    context(async |fake| {
+        let root=&fake.root();
+        let main=host::path(host::MAIN);
+        let original=format!("Port 2233\nAuthenticationMethods publickey,keyboard-interactive:pam\nKbdInteractiveAuthentication yes\nBanner /private/admin-banner\n{BASE}");
+        fs::write(&main, &original)?;
+        let state=executor(root,"ssh-config",&json!({})).await?;
+        assert_eq!(state["editable"],false);
+        assert!(state["settings"].is_null());
+        assert_eq!(state["observed"]["ports"],json!([2233]));
+        assert_eq!(state["observed"]["methods"],"publickey,keyboard-interactive:pam");
+        assert_eq!(state["observed"]["interactive"],true);
+        assert_eq!(state["observed"]["publickey"],true);
+        assert_eq!(state["observed"]["root"],"prohibit-password");
+        assert!(!state.to_string().contains("admin-banner"));
+        assert!(state["reason"].as_str().unwrap().contains("AuthenticationMethods"));
+        let request=json!({"verify_user":"alice","changes":{"managed_keys":true}});
+        assert!(executor(root,"ssh-config-plan",&request).await.is_err());
+        assert_eq!(fs::read_to_string(&main)?,original);
+        assert!(fake.state.lock().unwrap().actions.is_empty());
+        fs::write(&main, format!("Include /tmp/unknown/*\n{original}"))?;
+        let unsafe_source=executor(root,"ssh-config",&json!({})).await?;
+        assert!(unsafe_source["observed"].is_null());
+        assert_eq!(unsafe_source["editable"],false);
+        Ok(())
+    }).await
 }
 
 #[tokio::test]
@@ -618,6 +795,23 @@ async fn linux_deletion_rename_and_shell_changes_preserve_approved_ssh_principal
         let file = host::path(host::MAIN);
         let expected = fs::read(&file)?;
         let _hold = runtime::lock(&fake.root())?;
+        assert!(guard_group_reuse("guests").is_err());
+        assert!(guard_group_reuse("ops").is_err());
+        guard_group_reuse("other")?;
+        let included = host::path("/etc/ssh/sshd_config.d/site.conf");
+        for rule in [
+            "AllowGroups ops other",
+            "DenyGroups oth*",
+            "Match Group other\n    PasswordAuthentication yes",
+        ] {
+            fs::write(&included, rule)?;
+            assert!(guard_group_reuse("other").is_err());
+        }
+        fs::write(
+            &included,
+            "DenyGroups guests\nAuthenticationMethods publickey,password",
+        )?;
+        guard_group_reuse("other")?;
         for blocked in [
             drop_group,
             json!({"action":"group-rename","name":"ops","next_name":"operators"}),

@@ -1,9 +1,53 @@
-import { $, html, paint, heading, button, icon, on, toast, select, empty } from './components.js';
-import { state, call, go, stream } from './client.js';
+import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
+import { state, call, stream } from './client.js';
 import { downloadDialog } from './downloads.js';
+import { dockerStorage } from './docker-logs.js';
+
+export function logStorage(sources, node = state.node) {
+  if (node !== state.node || (state.member && state.access?.role !== 'owner')) return '';
+  if (sources.some((id) => id.startsWith('systemd:'))) {
+    if (state.nodes.find((n) => n.id === node)?.control === false) return '';
+    return button('system-log-storage', 'Хранение логов', { symbol: 'disk' });
+  }
+  return dockerStorage(sources);
+}
+
+on('system-log-storage', () => {
+  dialog(
+    'Хранение логов службы',
+    html`<div class="col">
+      <div class="col tight">
+        <b>Вывод в журнал systemd</b>
+        <span
+          >В «Настроить очистку» выберите «Системный журнал». Срок хранения общий для всех служб
+          сервера, включая SSH. Удалить из него записи только одной программы нельзя.</span
+        >
+      </div>
+      <div class="col tight">
+        <b>Приложение пишет в файл</b>
+        <span
+          >Для старых логов в /var/log выберите «Журналы служб». Если у программы своя папка, в
+          разделе «Папки приложений» укажите её путь, например /srv/shop/logs. Открытые файлы
+          пропускаются.</span
+        >
+      </div>
+      <small>Начните с отчёта. Переход к настройкам ничего не удаляет.</small>
+      <div>
+        ${button('go', 'Диски и очистка', { id: 'cleanup', symbol: 'disk', kind: 'primary' })}
+      </div>
+    </div>`,
+  );
+});
+
+// Exact short-iso messages from PID 1 only. A failed operation, a worker's
+// own output, extra diagnostic text and similar unit names remain visible.
+const routineBroker =
+  /^(?:[\w.-]+\s+)?systemd\[1\]: (?:(?:Starting|Started) arivo-broker@\d+(?:-\d+-\d+)?\.service - Arivo single operation(?: \(PID \d+\/UID \d+\))?(?:\.\.\.|…|\.)|arivo-broker@\d+(?:-\d+-\d+)?\.service: Deactivated successfully\.)\r?$/;
 
 export function logView(name, sources, header = '', node = state.node) {
+  const journal = sources.length === 1 && sources[0] === 'server:journal';
   let paused = false,
+    showRoutine = false,
     stops = [],
     rows = [],
     follow = true,
@@ -16,6 +60,7 @@ export function logView(name, sources, header = '', node = state.node) {
           <span id="live" class="good">Подключение…</span><small id="line-count"></small>
         </div>
         <div class="actions">
+          ${logStorage(sources, node)}
           <button type="button" class="btn" id="save-logs">
             ${icon('download', 16)} Скачать логи
           </button>
@@ -44,6 +89,27 @@ export function logView(name, sources, header = '', node = state.node) {
           ${sources.map((s) => html`<option value="${s}">${s.split(':')[1]}</option>`)}
         </select>
       </div>
+      ${
+        journal
+          ? html`<div class="spread wrap">
+                <label class="row"
+                  ><input
+                    class="switch"
+                    type="checkbox"
+                    id="log-routine"
+                    aria-controls="log-window"
+                    aria-describedby="journal-filter-hint"
+                  />
+                  <span>Показать служебные · <span id="log-routine-count">0</span></span>
+                </label>
+                ${button('go', 'Диски и очистка', { id: 'cleanup', title: 'Обслуживание → Диски и очистка' })}
+              </div>
+              <small id="journal-filter-hint"
+                >Скрыты штатные сообщения systemd о работе исполнителя Arivo. Поиск и скачивание
+                включают их. Фильтр не меняет хранение журнала.</small
+              >`
+          : ''
+      }
       <div class="console" id="log-window" role="log" tabindex="0" aria-label="Журнал"></div>
     </section>`;
   function show() {
@@ -53,18 +119,34 @@ export function logView(name, sources, header = '', node = state.node) {
     const q = $('#log-search').value.toLowerCase(),
       level = $('#log-level').value,
       source = $('#log-source').value;
-    const shown = rows.filter(
+    const matches = rows.filter(
       (r) =>
         (!source || r.source === source) &&
         (!level || level === r.level) &&
         r.text.toLowerCase().includes(q),
     );
+    const searching = !!q;
+    if (journal) {
+      const toggle = $('#log-routine');
+      toggle.disabled = searching;
+      toggle.checked = searching || showRoutine;
+      $('#log-routine-count').textContent = String(matches.filter((r) => r.routine).length);
+      $('#journal-filter-hint').textContent =
+        (searching
+          ? 'Поиск включает служебные строки. '
+          : showRoutine
+            ? 'Показаны служебные строки исполнителя Arivo. '
+            : 'Скрыты штатные сообщения systemd о работе исполнителя Arivo. ') +
+        'Фильтр не меняет хранение журнала и содержимое выгрузки.';
+    }
+    const shown =
+      journal && !searching && !showRoutine ? matches.filter((r) => !r.routine) : matches;
     const last = shown.slice(-500);
     $('#line-count').textContent = last.length + ' / ' + rows.length;
     const previous = box.scrollTop;
     paint(
       box,
-      html`${last.map((r) => html`<div class="line"><time>${r.time}</time><b class="level${r.level}">${r.level}</b><span>${sources.length > 1 ? html`<em>${r.source.split(':')[1]}</em>` : ''}${r.text}</span></div>`)}`,
+      html`${!last.length && matches.length && journal ? html`<small>Только служебные сообщения. Включите «Показать служебные» для просмотра.</small>` : ''}${last.map((r) => html`<div class="line"><time>${r.time}</time><b class="level${r.level}">${r.level}</b><span>${sources.length > 1 ? html`<em>${r.source.split(':')[1]}</em>` : ''}${r.text}</span></div>`)}`,
     );
     box.scrollTop = follow ? box.scrollHeight : previous;
   }
@@ -73,6 +155,7 @@ export function logView(name, sources, header = '', node = state.node) {
     const level = line.match(/\b(error|fatal|warn(?:ing)?|debug|info)\b/i)?.[1].toUpperCase() || '';
     rows.push({
       source,
+      routine: journal && !level && routineBroker.test(line.slice(time?.[0].length || 0)),
       time: time?.[1] || '',
       level: level === 'FATAL' ? 'ERROR' : level === 'WARNING' ? 'WARN' : level,
       text: line
@@ -185,6 +268,11 @@ export function logView(name, sources, header = '', node = state.node) {
         box.scrollTop = box.scrollHeight;
       };
       $('#log-search').oninput = show;
+      if (journal)
+        $('#log-routine').onchange = (e) => {
+          showRoutine = e.currentTarget.checked;
+          show();
+        };
       $('#log-level').onchange = show;
       $('#log-source').onchange = start;
       document.addEventListener('visibilitychange', visibility);

@@ -18,6 +18,7 @@ import {
 import { call, mutate, refresh, go } from './client.js';
 import { identityOptions, inviteButton } from './ssh-identity.js';
 import { generateKeyPair, downloadKey } from './ssh-keygen.js';
+import { editSsh } from './ssh-policy.js';
 import {
   active,
   current,
@@ -52,26 +53,35 @@ export function credentials(ctx) {
   if (!info || !ctx.owner || !login(info)) return '';
   const writable = secure() && !config?.pending;
   const showKeys = Array.isArray(info.keys);
-  const allowPasswords = permitted(ctx, 'ssh-password') && permitted(ctx, 'linux-users');
+  const allowPasswords =
+    permitted(ctx, 'ssh-password') &&
+    permitted(ctx, 'linux-users') &&
+    info.terminal?.managed !== false;
   const account = config?.users?.find((v) => v.name === user);
   const methods = html`<div class="col">
-    ${connection(ctx)}
-    ${!secure() ? html`<p class="warn">Для новых ключей и настройки входа откройте Arivo по HTTPS.</p>` : ''}
-    ${!info.key_management && permitted(ctx, 'ssh-admin') && info.key_reason ? html`<p class="small">${info.key_reason}</p>` : ''}
+    ${!secure() ? html`<p class="warn">Для изменения доступа откройте Arivo по HTTPS.</p>` : ''}
+    ${ctx.accessError ? html`<p role="status" class="warn break">${ctx.accessError}</p>` : ''}
     <div class="actions">
-      ${writable && info.key_management ? primary('ssh-new-key', 'Выдать доступ', 'plus') : ''}
+      ${!config?.pending ? primary('ssh-new-key', 'Добавить SSH-ключ', 'plus') : ''}
       ${writable && info.key_management ? inviteButton(user) : ''}
-      ${permitted(ctx, 'ssh-admin') ? button('ssh-diagnose', 'Проверить вход') : ''}
-      ${writable && permitted(ctx, 'ssh-terminal') ? button('ssh-terminal', 'Терминал', { symbol: 'terminal' }) : ''}
+      ${permitted(ctx, 'ssh-admin') ? button('ssh-diagnose', 'Проверить правила SSH') : ''}
+      ${!config?.pending ? button('ssh-terminal', 'Веб-терминал', { symbol: 'terminal' }) : ''}
     </div>
+    ${config?.pending ? '' : connection(ctx)}
+    ${!config?.pending && !info.key_management && config?.settings && !config.settings.managed_keys ? html`<small>При добавлении первого ключа поможем один раз подключить папку ключей Arivo. Действующие ключи сохранятся.</small>` : ''}
     ${
       account || (writable && allowPasswords)
         ? html`<div class="ssh-access-options">
             ${
               writable && allowPasswords
                 ? html`<div>
-                    <div><b>Пароль Linux</b><small>Для системной учётной записи</small></div>
-                    ${button('ssh-password', 'Задать или сменить')}
+                    <div>
+                      <b>Пароль Linux</b
+                      ><small
+                        >${info.terminal?.password === false ? 'Ещё не задан' : 'Для системной учётной записи'}</small
+                      >
+                    </div>
+                    ${button('ssh-password', info.terminal?.password === false ? 'Задать пароль' : 'Задать или сменить')}
                   </div>`
                 : ''
             }
@@ -81,10 +91,10 @@ export function credentials(ctx) {
                     <div>
                       <b>Вход по паролю</b
                       ><small
-                        >${!account.allowed ? 'Вход ограничен правилами' : account.password ? 'Разрешён в SSH' : 'Запрещён в SSH'}</small
+                        >${!account.allowed ? 'Вход ограничен правилами' : config.settings?.key_only ? 'SSH требует ключ' : account.password ? 'Разрешён в SSH' : 'Запрещён в SSH'}</small
                       >
                     </div>
-                    ${writable && config.editable ? button('ssh-user-policy', 'Изменить', { title: 'Изменить вход по паролю' }) : ''}
+                    ${writable && config.editable && !config.settings?.key_only ? button('ssh-user-policy', 'Изменить', { title: 'Изменить вход по паролю' }) : ''}
                   </div>`
                 : ''
             }
@@ -94,10 +104,10 @@ export function credentials(ctx) {
                     <div>
                       <b>Второй фактор</b
                       ><small
-                        >${account.mfa === 'totp' ? 'Код из приложения' : account.mfa ? 'Аппаратный ключ' : 'Не подключён'}</small
+                        >${config.settings?.key_only ? 'Задаётся на сервере' : account.mfa === 'totp' ? 'Код из приложения' : account.mfa ? 'Аппаратный ключ' : 'Не подключён'}</small
                       >
                     </div>
-                    ${writable && permitted(ctx, 'ssh-mfa') ? button('ssh-factor', account.mfa ? 'Изменить' : 'Настроить', { title: 'Настроить второй фактор' }) : ''}
+                    ${writable && !config.settings?.key_only && permitted(ctx, 'ssh-mfa') ? button('ssh-factor', account.mfa ? 'Изменить' : 'Настроить', { title: 'Настроить второй фактор' }) : ''}
                   </div>`
                 : ''
             }
@@ -130,10 +140,10 @@ export function credentials(ctx) {
                 </div>`,
             )}
           </div>`
-        : showKeys
+        : showKeys && info.key_management && !config?.pending
           ? html`<small
-              >Ключей с названием ещё нет. Выдайте доступ по публичному ключу или отправьте
-              приглашение.</small
+              >Можно вставить публичный ключ или выбрать файл .pub. Закрытый ключ остаётся у
+              вас.</small
             >`
           : ''
     }
@@ -229,17 +239,60 @@ function inputKey() {
     <label class="field"
       ><span>Или загрузите файл .pub</span><input type="file" accept=".pub" data-pub-file
     /></label>
-    <small>Выберите открытый ключ. Закрытая часть остаётся у получателя.</small>`;
+    <small
+      >На своём устройстве откройте файл <code>~/.ssh/id_ed25519.pub</code> или другой ключ с
+      окончанием .pub. Файл без .pub оставьте у себя.</small
+    >`;
 }
 
-async function newKey(replacing) {
+export async function newKey(replacing) {
   const ctx = current();
-  requireHttps();
-  if (!ctx.info?.key_management) throw Error('Проверьте источник ключей SSH.');
+  if (!ctx.owner || !ctx.info || !login(ctx.info)) return;
+  if (!secure() || !ctx.info.key_management || ctx.config?.pending) {
+    const c = ctx.config;
+    const prepare =
+      secure() &&
+      !c?.pending &&
+      c?.settings &&
+      !c.settings.managed_keys &&
+      (c.editable || c.prepare_root);
+    if (prepare) return editSsh('prepare');
+    dialog(
+      'Добавить SSH-ключ',
+      html`<div class="col" data-key-setup>
+        <b class="break">${ctx.user} · ${ctx.server}</b>
+        ${
+          !secure()
+            ? html`<p>
+                Откройте Arivo по HTTPS. Через защищённое соединение можно вставить свой публичный
+                ключ или загрузить .pub.
+              </p>`
+            : c?.pending
+              ? html`<p>Сначала подтвердите или отмените текущее изменение SSH.</p>`
+              : !permitted(ctx, 'ssh-admin')
+                ? html`<p>
+                    Для добавления ключей нужен доступ к настройкам SSH на этом сервере. Локальный
+                    администратор может открыть <code>sudo arivo settings</code> и выбрать
+                    «Настройки SSH».
+                  </p>`
+                : html`<p class="break">
+                      ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || 'Проверьте настройки OpenSSH на сервере.'}
+                    </p>
+                    <p>
+                      Убедитесь, что у администратора есть активный вход по постоянному ключу. Затем
+                      обновите проверку.
+                    </p>
+                    <div>${button('ssh-reload', 'Проверить снова', { symbol: 'rotate' })}</div>`
+        }
+        ${secure() && ctx.info.managed && permitted(ctx, 'ssh') && !c?.pending ? html`<div>${button('ssh-grant', 'Выдать временный ключ')}</div>` : ''}
+      </div>`,
+    );
+    return;
+  }
   const prior = replacing && ctx.info.keys.find((k) => k.id === replacing);
   if (replacing && !prior) throw Error('Список ключей изменился.');
   dialog(
-    'Выдать доступ',
+    'Добавить SSH-ключ',
     html`<p role="status" id="load-ssh-keys">Проверяем сохранённые ключи…</p>`,
   );
   const anchor = $('#load-ssh-keys');
@@ -259,30 +312,34 @@ async function newKey(replacing) {
   let generated;
   const el = step(
     ctx,
-    prior ? 'Заменить ключ SSH' : 'Выдать доступ SSH',
+    prior ? 'Заменить ключ SSH' : 'Добавить SSH-ключ',
     html`
       ${prior ? html`<p>Прежний ключ «${prior.name}» останется активным, пока вы не проверите новый вход и не отзовёте его.</p>` : ''}
-      ${field('name', 'Название ключа', prior?.name || '', { required: true, maxLength: 64, placeholder: 'Рабочий ноутбук' })}
-      ${select('method', 'Способ', options, identities.some((v) => v.invited) ? 'profile' : 'paste')}
+      <div class="ssh-key-meta">
+        ${field('name', 'Название ключа в Arivo', prior?.name || '', { required: true, maxLength: 64, placeholder: 'Рабочий ноутбук' })}
+        ${select('method', 'Способ', options, identities.some((v) => v.invited) ? 'profile' : 'paste')}
+      </div>
       <div class="col" data-input-key></div>
       ${issue ? html`<small class="warn">Не удалось загрузить сохранённые ключи. ${issue}</small>` : ''}
-      ${select(
-        'time',
-        'Разрешить новые входы',
-        [
-          ['15', '15 минут'],
-          ['60', '1 час'],
-          ['120', '2 часа'],
-          ['1440', 'Сутки'],
-          ['date', 'До даты и времени'],
-          ['permanent', 'Бессрочно'],
-        ],
-        '120',
-      )}
+      <div class="ssh-key-meta">
+        ${select(
+          'time',
+          'Разрешить новые входы',
+          [
+            ['15', '15 минут'],
+            ['60', '1 час'],
+            ['120', '2 часа'],
+            ['1440', 'Сутки'],
+            ['date', 'До даты и времени'],
+            ['permanent', 'Бессрочно'],
+          ],
+          '120',
+        )}
+        ${field('sources', 'Разрешённые IP или подсети', prior?.sources?.join(', ') || '', { placeholder: '192.0.2.1, 2001:db8::/64', maxLength: 1024 })}
+      </div>
       <div data-expiry hidden>
         ${field('end', 'Дата и время на этом устройстве', '', { type: 'datetime-local' })}
       </div>
-      ${field('sources', 'Разрешённые IP или подсети', prior?.sources?.join(', ') || '', { placeholder: '192.0.2.1, 2001:db8::/64', maxLength: 1024 })}
       <small
         >Пустое поле разрешает вход с любого адреса. Укажите до 16 адресов через запятую.</small
       >

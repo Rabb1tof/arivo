@@ -258,6 +258,7 @@ impl Placements {
             mode: q.mode,
             method: Method::Compose,
             source: Some(q.source),
+            source_running: source.running,
             created: now(),
             targets: vec![Step {
                 node: q.node,

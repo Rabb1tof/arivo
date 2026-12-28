@@ -1,6 +1,7 @@
 //! Outbound agents, live commands only. Each connection owns its pending
 //! requests. Disconnecting fails them instead of replaying them on another VM.
 use crate::{
+    broker::MissingMutationReply,
     logs::Frame as LogFrame,
     metrics::Snapshot,
     node::Node,
@@ -134,17 +135,6 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
-/// The request was accepted by the transport, but no authoritative agent
-/// outcome arrived. A reply containing an explicit error remains an error.
-#[derive(Debug)]
-pub(crate) struct MissingDeployReply;
-
-impl std::fmt::Display for MissingDeployReply {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Ответ о запуске потерян. Сверьте инстанс после подключения агента")
-    }
-}
-impl std::error::Error for MissingDeployReply {}
 
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
@@ -211,8 +201,14 @@ impl Link {
         let received = response
             .context("Нет ответа агента. Перед повтором проверьте состояние")
             .and_then(|result| result.context("Связь с агентом потеряна"));
-        if op == "deploy" {
-            received.context(MissingDeployReply)?;
+        // A pre-flight read can fail normally. Only a command accepted by
+        // the transport may have changed state without a usable reply.
+        let mutation = op == "backup-trim"
+            || !matches!(op, "preview" | "detect" | "source-files")
+                && !(op == "service-control" && data["action"] == "check")
+                && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
+        if mutation {
+            received.context(MissingMutationReply)?;
         } else {
             received?;
         }
@@ -220,9 +216,9 @@ impl Link {
         if frame.kind == "error" {
             bail!("{}", String::from_utf8_lossy(&frame.payload))
         }
-        if op == "deploy" {
-            ensure!(frame.kind == "result", MissingDeployReply);
-            return serde_json::from_slice(&frame.payload).context(MissingDeployReply);
+        if mutation || frame.kind == "unknown" {
+            ensure!(frame.kind == "result", MissingMutationReply);
+            return serde_json::from_slice(&frame.payload).context(MissingMutationReply);
         }
         Ok(serde_json::from_slice(&frame.payload)?)
     }
@@ -342,9 +338,18 @@ impl Fleet {
         let value = link
             .request("transfer-source", &json!({"id":instance}))
             .await?;
+        Self::decode_transfer_source(value, instance)
+    }
+
+    fn decode_transfer_source(value: Value, instance: &str) -> Result<crate::deploy::Deployment> {
+        let worker_checked = value["worker_checked"] == true;
         let item: crate::deploy::Deployment =
             serde_json::from_value(value).context("Не удалось прочитать конфигурацию инстанса")?;
         ensure!(item.config.id() == instance, "Изменился исходный инстанс");
+        ensure!(
+            item.config.port != 0 || worker_checked,
+            "Для проверки фоновой задачи обновите исходный агент до 0.18.0-rc.2 или новее"
+        );
         Ok(item)
     }
 
@@ -358,6 +363,16 @@ impl Fleet {
         link.request("care-receipt", query).await
     }
     pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
+        self.call_guarded(id, op, data, false).await
+    }
+
+    pub(crate) async fn call_guarded(
+        &self,
+        id: &str,
+        op: &str,
+        data: &Value,
+        private_move: bool,
+    ) -> Result<Value> {
         ensure!(
             !matches!(op, "transfer-source" | "transfer-data" | "care-receipt"),
             "Недоступная операция"
@@ -368,6 +383,9 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if private_move {
+            crate::placement::require_image_proof(&link.version)?;
+        }
         // Check the actual connection again after an approval. A legacy
         // owner UI can still use the old contract without either guard,
         // but an old agent would silently ignore a supplied running state.
@@ -382,9 +400,18 @@ impl Fleet {
                 "Обновите агент до 0.18.0 для сверки инстанса и его адресов"
             );
         }
-        if !Self::at_least(&link.version, (0, 18, 0)) {
+        if op == "docker-logs"
+            || matches!(op, "deploy" | "preview") && data["config"].get("log_rotation").is_some()
+        {
+            ensure!(
+                crate::containers::logs::supported(&link.version),
+                "Для настройки ротации логов Docker обновите агент до 0.18.0-rc.2 или новее"
+            );
+        }
+        if !crate::backups::supports_retention(&link.version) {
             match op {
-                "backup-create" | "backup-verify" => bail!(crate::backups::UPGRADE),
+                "backup-create" | "backup-verify" | "backup-trim" | "backup-refresh"
+                | "backup-save" => bail!(crate::backups::UPGRADE),
                 "backup-status" => {
                     let mut status = link.request(op, data).await?;
                     crate::backups::mark_legacy(&mut status);
@@ -522,6 +549,17 @@ impl Fleet {
                 "Обновите агент до 0.11.0 для проверки аккаунта и ключей Git"
             );
         }
+        if op == "access-log-save"
+            && (data["settings"]["user_agent_raw"] == true || data["clear_agent_headers"] == true)
+            || matches!(op, "access-log" | "access-log-full")
+                && data["include_user_agent_raw"] == true
+        {
+            let required = semver::Version::parse("0.18.0-rc.2")?;
+            ensure!(
+                semver::Version::parse(&link.version).is_ok_and(|v| v >= required),
+                "Обновите агент до 0.18.0-rc.2 или новее для работы со строками User-Agent"
+            );
+        }
         if op == "access-log-save" && data["settings"]["user_agent"] == true {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 0)),
@@ -532,6 +570,18 @@ impl Fleet {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 0)),
                 "Выбор канала требует агента 0.11.0 или новее"
+            );
+        }
+        // A reconnect may replace the agent between preview and approval.
+        // Old agents ignore the draft, server paths and policy revision.
+        if (op == "save-cleanup"
+            && (data.get("expected_revision").is_some() || !data["policy"]["server"].is_null()))
+            || (op == "cleanup-preview" && data.get("policy").is_some())
+        {
+            let required = semver::Version::parse("0.18.0-rc.2")?;
+            ensure!(
+                semver::Version::parse(&link.version).is_ok_and(|v| v >= required),
+                "Обновите агент до 0.18.0-rc.2 или новее для проверки правил очистки"
             );
         }
         // Older agents ignore unrecognized JSON fields on cleanup-run.
@@ -595,7 +645,25 @@ impl Fleet {
                 json!(crate::trace::Trace::current()),
             );
         }
-        link.request(op, &payload).await
+        let reply = link.request(op, &payload).await?;
+        if matches!(op, "remove-instance" | "lifecycle")
+            && reply["removed"] == true
+            && let Some(lineage) = reply["lineage"].as_str()
+        {
+            let node = id.to_owned();
+            let instance = crate::util::field(data, "id").to_owned();
+            let lineage = lineage.to_owned();
+            if let Err(error) = self
+                .db
+                .finish_write(move |db| crate::backups::detach_jobs(db, &node, &instance, &lineage))
+                .await
+            {
+                // Removal has already committed. The scheduler checks this
+                // identity independently, even after a lost removal reply.
+                crate::trace::Trace::failure("backup-schedule", &error);
+            }
+        }
+        Ok(reply)
     }
     fn needs_git_verification(data: &Value) -> bool {
         match data["action"].as_str() {
@@ -847,6 +915,7 @@ impl Fleet {
                             )? == 1,
                             "Доступ агента уже отозван"
                         );
+                        crate::notify::retire_node(&tx,&device.id)?;
                         let count = Self::deactivate_rules(&tx, &device.id, &device.name)?;
                         let probes = tx.execute(
                             "UPDATE kv SET v=json_set(v,'$.paused',json('true'),'$.worker',NULL,
@@ -1325,8 +1394,11 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                                 trace.scope(tunnel.dispatch(&node,data)).await
                             }else if f.kind=="transfer-source" {
                                 // This frame is checked against the agent's own control grant above.
-                                match node.deployment(crate::util::field(&data,"id")).await {
-                                    Ok(item)=>serde_json::to_value(item).map_err(Into::into),
+                                match crate::placement::checked_source(&node,crate::util::field(&data,"id")).await {
+                                    Ok(item)=>serde_json::to_value(&item).map(|mut value| {
+                                        if item.config.port == 0 { value["worker_checked"]=json!(true); }
+                                        value
+                                    }).map_err(Into::into),
                                     Err(e)=>Err(e)
                                 }
                             }else if f.kind=="care-receipt"{
@@ -1348,6 +1420,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     };
                     let (kind,payload)=match result{
                         Ok(v)=>("result",serde_json::to_vec(&v).unwrap_or_default()),
+                        Err(e) if e.is::<MissingMutationReply>()=>("unknown", Vec::new()),
                         Err(e)=>("error",e.to_string().into_bytes()),
                     };
                     let _=tx.send(Frame{id,kind:kind.into(),payload,..Default::default()}).await;
@@ -1361,6 +1434,28 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_transfer_source_may_only_copy_settings_without_worker_verification_for_web_apps()
+    -> Result<()> {
+        let item = crate::deploy::Deployment {
+            config: serde_json::from_value(
+                json!({"method":"docker","project":"site","instance":"prod","source":"app:stable"}),
+            )?,
+            runtime: Default::default(),
+        };
+        let mut input = json!(item);
+        for running in [false, true] {
+            input["runtime"]["running"] = json!(running);
+            assert!(Fleet::decode_transfer_source(input.clone(), "site:prod").is_err());
+        }
+        input["worker_checked"] = json!(true);
+        Fleet::decode_transfer_source(input.clone(), "site:prod")?;
+        input["worker_checked"] = Value::Null;
+        input["config"]["port"] = json!(8080);
+        Fleet::decode_transfer_source(input, "site:prod")?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn direct_binding_flags_never_reach_a_legacy_link_but_owner_ui_stays_compatible()
     -> Result<()> {
@@ -1397,6 +1492,50 @@ mod tests {
                 .await
                 .insert(server.into(), link.clone());
             let mut query = json!({"id":"shop:prod","publish":0,"request_id":uuid::Uuid::new_v4()});
+            for action in [
+                "backup-create",
+                "backup-verify",
+                "backup-trim",
+                "backup-refresh",
+                "backup-save",
+            ] {
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &query),
+                )
+                .await?
+                .unwrap_err();
+                assert_eq!(refusal.to_string(), crate::backups::UPGRADE);
+                assert!(
+                    requests.try_recv().is_err(),
+                    "an old agent received {action}"
+                );
+            }
+            for (action, input) in [
+                ("save-cleanup", json!({"expected_revision":"","policy":{}})),
+                ("save-cleanup", json!({"policy":{"server":{"journal":14}}})),
+                ("cleanup-preview", json!({"policy":{"mode":"report"}})),
+            ] {
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &input),
+                )
+                .await?
+                .unwrap_err();
+                assert!(refusal.to_string().contains("правил очистки"));
+                assert!(requests.try_recv().is_err());
+            }
+            for action in ["docker-logs", "preview", "deploy"] {
+                let input = json!({"id":"docker:worker","config":{"log_rotation":{"size_mib":7,"files":4}}});
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &input),
+                )
+                .await?
+                .unwrap_err();
+                assert!(refusal.to_string().contains("0.18.0-rc.2"));
+                assert!(requests.try_recv().is_err());
+            }
             if version != "0.18.0-rc.1" {
                 for (field, input) in [
                     ("direct_running", json!(false)),
@@ -1450,6 +1589,74 @@ mod tests {
                 true
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_lost_mutation_replies_are_uncertain() -> Result<()> {
+        let (tx, mut requests) = mpsc::channel(2);
+        let link = Link {
+            tx,
+            id: AtomicU64::new(1),
+            replies: Default::default(),
+            last: watch::channel(Arc::new(Snapshot::default())).0,
+            services: watch::channel(()).0,
+            stop: watch::channel(false).0,
+            logs: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        for (operation, kind, unknown) in [
+            ("deploy", "drop", true),
+            ("lifecycle", "drop", true),
+            ("service-restart", "unknown", true),
+            ("backup-create", "unknown", true),
+            ("backup-verify", "drop", true),
+            ("backup-trim", "drop", true),
+            ("backup-status", "drop", false),
+            ("bind-domains", "result", true),
+            ("preview", "drop", false),
+            ("projects", "drop", false),
+            ("deploy", "error", false),
+            ("service-control", "drop", false),
+        ] {
+            let body = json!({"action":"check"});
+            let work = link.request(operation, &body);
+            tokio::pin!(work);
+            let accepted = tokio::select! {
+                sent=requests.recv()=>sent.unwrap().unwrap(),
+                result=&mut work=>panic!("completed before send: {result:?}"),
+            };
+            let answer = link.replies.lock().await.remove(&accepted.id).unwrap();
+            if kind != "drop" {
+                answer.send_replace(Frame {
+                    id: accepted.id,
+                    kind: kind.into(),
+                    payload: b"explicit refusal".to_vec(),
+                    ..Default::default()
+                });
+            }
+            drop(answer);
+            let result = tokio::time::timeout(Duration::from_secs(2), work)
+                .await?
+                .unwrap_err();
+            assert_eq!(
+                result.is::<MissingMutationReply>(),
+                unknown,
+                "{operation} {kind}"
+            );
+            if kind == "error" {
+                assert_eq!(result.to_string(), "explicit refusal");
+            }
+            assert!(requests.try_recv().is_err());
+        }
+        drop(requests);
+        assert!(
+            !link
+                .request("deploy", &json!({}))
+                .await
+                .unwrap_err()
+                .is::<MissingMutationReply>()
+        );
         Ok(())
     }
 

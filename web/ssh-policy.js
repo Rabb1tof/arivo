@@ -15,7 +15,8 @@ import {
   stamp,
   dialog,
 } from './components.js';
-import { call, mutate, refresh } from './client.js';
+import { call, mutate, refresh, go } from './client.js';
+let continueKey;
 import {
   active,
   current,
@@ -25,6 +26,8 @@ import {
   requireHttps,
   open,
   connection,
+  ipAddress,
+  localPort,
 } from './ssh-screen.js';
 
 const rootModes = {
@@ -90,6 +93,32 @@ function pending(ctx, p) {
   </section>`;
 }
 
+function observation(o) {
+  const flag = (v) => (v == null ? 'Нет данных' : v ? 'Включено' : 'Выключено');
+  return html`<div class="col" data-ssh-observed>
+    ${facts([
+      ['Порт по конфигурации', o.ports?.join(', ') || 'Нет данных'],
+      ['Ключи', flag(o.publickey)],
+      ['Пароли', flag(o.password)],
+      ['Запросы с клавиатуры', flag(o.interactive)],
+      ['Вход root', rootModes[o.root] || 'Нет данных'],
+    ])}
+    ${
+      o.methods && o.methods !== 'any'
+        ? html`<div class="col">
+            <strong>Условия входа</strong>
+            <code class="break">${o.methods}</code>
+            <small>Запятая связывает обязательные шаги. Пробел разделяет варианты входа.</small>
+          </div>`
+        : ''
+    }
+    <small
+      >Это общие параметры из sshd -T. Для конкретного адреса и пользователя могут действовать
+      дополнительные условия. Выберите пользователя и нажмите «Проверить правила SSH».</small
+    >
+  </div>`;
+}
+
 export function policyCard(ctx) {
   if (!ctx.owner) return '';
   const c = ctx.config;
@@ -112,10 +141,9 @@ export function policyCard(ctx) {
   if (!c?.settings)
     return html`<div role="status" class="card pad col">
       ${c?.last?.notice ? html`<p class="warn">${c.last.notice}</p>` : ''}
-      <b>Не удалось проверить все настройки SSH</b
-      ><span class="break"
-        >${ctx.error || c?.reason || 'Проверьте службу OpenSSH на сервере.'}</span
-      >
+      <b>${c?.observed ? 'OpenSSH · только просмотр' : 'Настройки OpenSSH недоступны'}</b>
+      <span class="break">${c?.reason || ctx.error || 'Проверьте службу OpenSSH на сервере.'}</span>
+      ${c?.observed ? observation(c.observed) : ''}
       <div class="actions">${button('ssh-reload', 'Повторить проверку')}</div>
     </div>`;
   const s = c.settings;
@@ -128,7 +156,10 @@ export function policyCard(ctx) {
             ${[
               ['Порт', s.port],
               ['По ключу', 'Разрешено'],
-              ['Пароль по умолчанию', s.password ? 'Разрешён' : 'Запрещён'],
+              [
+                'Пароль по умолчанию',
+                s.key_only ? 'Только ключ' : s.password ? 'Разрешён' : 'Запрещён',
+              ],
               ['Вход root', rootModes[s.root] || s.root],
             ].map(([label, v]) => html`<div><small>${label}</small><b>${v}</b></div>`)}
           </div>`
@@ -137,13 +168,14 @@ export function policyCard(ctx) {
     ${recent ? html`<p class="small break" role="status">${c.last.state === 'confirmed' ? 'Сохранено' : c.last.state === 'expired' ? 'Время истекло. Прежние настройки восстановлены' : 'Изменения отменены'} · ${stamp(c.last.at)} · ${c.last.summary}</p>` : ''}
     ${recent && c.last.notice ? html`<p class="warn">${c.last.notice}</p>` : ''}
     ${ctx.error ? html`<p class="warn">${ctx.error}</p>` : ''}
+    ${s.key_only ? html`<p class="small break">Сервер требует ключ (AuthenticationMethods publickey). Правила паролей SSH и второго фактора задаются на сервере. Пароль Linux можно изменить отдельно.</p>` : ''}
     ${!secure() ? html`<small class="warn">Для изменения настроек SSH откройте Arivo по HTTPS.</small>` : ''}
     ${!s.managed_keys ? html`<p>Чтобы выдавать ключи через Arivo, подключите отдельный источник. Ключи, установленные вручную, сохранятся.</p>` : ''}
     ${!c.editable ? html`<small>${c.reason || notice}</small>` : ''}
     <div class="actions">
-      ${!s.managed_keys && canWrite ? primary('ssh-policy', 'Подготовить SSH', 'terminal', 'prepare') : ''}
+      ${!s.managed_keys && (canWrite || (c.prepare_root && secure())) ? primary('ssh-policy', 'Подготовить SSH', 'terminal', 'prepare') : ''}
       ${canWrite ? button('ssh-policy', 'Настроить SSH') : ''}
-      ${button('ssh-reload', 'Проверить конфигурацию', { symbol: 'rotate' })}
+      ${button('ssh-reload', 'Проверить конфигурацию', { symbol: 'rotate', title: 'Проверить конфигурацию и разрешения SSH' })}
     </div>
     <details>
       <summary>Как проверены настройки</summary>
@@ -154,7 +186,14 @@ export function policyCard(ctx) {
       >
     </details>
   </div>`;
-  if (ctx.user && s.managed_keys && c.editable && !ctx.error) return '';
+  if (
+    ctx.user &&
+    ((s.managed_keys && c.editable) || (!s.managed_keys && (c.editable || c.prepare_root))) &&
+    ctx.info?.login &&
+    ctx.info.uid >= 1000 &&
+    !ctx.error
+  )
+    return '';
   return card('OpenSSH', details);
 }
 
@@ -233,6 +272,14 @@ async function finish(confirm) {
     if (reply.pending || (confirm && reply.last?.state !== 'confirmed'))
       throw Error('Обновите сведения о состоянии сервера.');
     toast(confirm ? 'Настройки SSH сохранены' : 'Прежние настройки восстановлены');
+    const resume =
+      confirm &&
+      ctx.user &&
+      continueKey?.ticket === p.ticket &&
+      continueKey?.node === ctx.node &&
+      continueKey?.user === ctx.user;
+    continueKey = null;
+    if (resume) return go('ssh-users', ctx.user, 'add-key');
     refresh();
   } finally {
     ctx.saving = false;
@@ -285,6 +332,8 @@ async function review(ctx, f, payload, mfa = false) {
         );
         if (!active(ctx)) return;
         if (!res.pending) throw Error('Обновите сведения о сервере. Изменения не подтверждены.');
+        if (ctx.user && payload.changes?.managed_keys && res.pending.ticket)
+          continueKey = { node: ctx.node, user: ctx.user, ticket: res.pending.ticket };
         if (open(ctx, el)) close();
         refresh();
       } catch (e) {
@@ -307,11 +356,14 @@ const filters = [
   ['allow_groups', 'Разрешённые группы'],
   ['deny_groups', 'Запрещённые группы'],
 ];
-on('ssh-policy', (id) => {
+export function editSsh(id) {
   const ctx = current();
   requireHttps();
   const { settings: s, port_editable, port_reason } = ctx.config;
   const setup = id === 'prepare';
+  const bootstrap = setup && ctx.config.prepare_root && !s?.managed_keys;
+  if ((!ctx.config.editable && !bootstrap) || ctx.config.pending || !s)
+    throw Error('Обновите проверку SSH перед изменением.');
   const modes = [
     ['no', rootModes.no],
     ['prohibit-password', rootModes['prohibit-password']],
@@ -324,27 +376,38 @@ on('ssh-policy', (id) => {
     html` ${
       setup
         ? html`<p>
-            Подключим отдельный каталог для ключей Arivo. Уже настроенные файлы и ключи останутся на
-            месте.
+            Перед первым ключом подключите отдельную папку Arivo. Уже настроенные файлы и ключи
+            сохранятся. На проверку нового входа будет три минуты. После сохранения можно добавить
+            ключ.
           </p>`
         : html` ${!s.managed_keys ? toggle('managed', 'Подключить ключи Arivo', false) : ''}
-            ${select(
-              'password',
-              'Вход по паролю по умолчанию',
-              [
-                ['no', 'Запретить'],
-                ['yes', 'Разрешить'],
-              ],
-              s.password ? 'yes' : 'no',
-            )}
-            <small
-              >Действует для всех пользователей без отдельного правила. Чтобы открыть вход одному
-              человеку, выберите его карточку.</small
-            >
+            ${
+              s.key_only
+                ? html`<p>
+                    Для SSH требуется ключ. Ручное правило AuthenticationMethods сохранится.
+                  </p>`
+                : html`${select(
+                      'password',
+                      'Вход по паролю по умолчанию',
+                      [
+                        ['no', 'Запретить'],
+                        ['yes', 'Разрешить'],
+                      ],
+                      s.password ? 'yes' : 'no',
+                    )}
+                    <small
+                      >Действует для всех пользователей без отдельного правила. Чтобы открыть вход
+                      одному человеку, выберите его карточку.</small
+                    >`
+            }
             ${select(
               'root',
               'Вход root',
-              modes.filter(([k]) => s.root !== 'forced-commands-only' || k !== 'prohibit-password'),
+              modes.filter(
+                ([k]) =>
+                  (s.root !== 'forced-commands-only' && !(s.key_only && s.root === 'no')) ||
+                  k !== 'prohibit-password',
+              ),
               s.root,
             )}
             ${port_editable ? field('port', 'TCP-порт SSH', s.port, { type: 'number', min: 1, max: 65535, required: true }) : html`<small>Порт ${s.port} · ${port_reason}</small>`}
@@ -359,13 +422,21 @@ on('ssh-policy', (id) => {
               </div>
             </details>`
     }
-    ${admins(ctx)}`,
+    ${
+      bootstrap
+        ? html`<p>
+            Проверять доступ будет root. Оставьте текущий сеанс открытым и войдите тем же постоянным
+            ключом в новом окне после применения. Другие настройки SSH не меняются.
+          </p>`
+        : admins(ctx)
+    }`,
     'Проверить изменения',
     (d, f) => {
       const changes = {};
       if (setup || d.managed) changes.managed_keys = true;
       if (!setup) {
-        if (s.password !== (d.password === 'yes')) changes.password = d.password === 'yes';
+        if (!s.key_only && s.password !== (d.password === 'yes'))
+          changes.password = d.password === 'yes';
         if (s.root !== d.root) changes.root = d.root;
         if (port_editable && Number(d.port) !== s.port) changes.port = Number(d.port);
         for (const [key] of filters) {
@@ -374,10 +445,11 @@ on('ssh-policy', (id) => {
         }
       }
       if (!Object.keys(changes).length) throw Error('Настройки не изменились.');
-      return review(ctx, f, { verify_user: d.admin, changes });
+      return review(ctx, f, { verify_user: bootstrap ? 'root' : d.admin, changes });
     },
   );
-});
+}
+on('ssh-policy', editSsh);
 
 on('ssh-user-policy', () => {
   const ctx = current();
@@ -463,26 +535,57 @@ on('ssh-factor', () => {
   );
 });
 
-on('ssh-diagnose', () => {
+on('ssh-diagnose', (intent) => {
   const ctx = current();
-  step(
+  const client = ipAddress(ctx.config?.client_ip);
+  const number = localPort(ctx);
+  const origin = intent === 'terminal' || !client ? 'terminal' : 'mine';
+  const form = step(
     ctx,
-    'Проверить вход',
+    'Проверить правила SSH',
     html`
-      <p>Сверим правила на сервере и последние события. Пароль и попытка подключения не нужны.</p>
-      ${field('address', 'IP клиента', '', { required: true, placeholder: '192.0.2.12' })}
-      ${field('port', 'Порт на сервере', ctx.config?.settings?.port || 22, { type: 'number', min: 1, max: 65535, required: true })}
-      ${field('local', 'IP сервера, если известен', '', { placeholder: 'Для правил с адресом назначения' })}
+      <p>
+        Проверим, какие правила входа действуют для этого пользователя. Не подключаемся к серверу по
+        SSH и не запрашиваем пароль.
+      </p>
+      ${select(
+        'source',
+        'Откуда планируете войти',
+        [
+          ...(client ? [['mine', 'С моего адреса · ' + client]] : []),
+          ['terminal', 'Из веб-терминала Arivo'],
+          ['other', 'С другого IP'],
+        ],
+        origin,
+      )}
+      <small data-origin-help></small>
+      <div data-client-field>
+        ${field('address', 'IP устройства, с которого подключаетесь', '', { required: true, placeholder: '192.0.2.12' })}
+      </div>
+      ${field('port', 'Порт SSH на сервере', number, { type: 'number', min: 1, max: 65535, required: true, placeholder: 'Уточните порт SSH' })}
+      <details data-local-field>
+        <summary>Адрес назначения для особых правил</summary>
+        ${field('local', 'IP сервера, если известен', '', { placeholder: 'Для правил Match LocalAddress' })}
+        <small
+          >Обычно можно оставить пустым. При пробросе порта используйте адрес, который видит sshd на
+          сервере.</small
+        >
+      </details>
     `,
-    'Проверить',
+    'Проверить правила',
     async (d, f) => {
+      const address =
+        d.source === 'mine' ? client : d.source === 'terminal' ? '127.0.0.1' : ipAddress(d.address);
+      const local = d.source === 'terminal' ? '127.0.0.1' : d.local?.trim();
+      if (!address || (local && !ipAddress(local)))
+        throw Error('Проверьте IP. Подойдёт IPv4 или IPv6 без порта.');
       const reply = await call(
         'ssh-diagnose',
         {
           user: ctx.user,
-          address: d.address.trim(),
+          address,
           port: Number(d.port),
-          local_address: d.local.trim() || null,
+          local_address: local || null,
         },
         ctx.signal,
         ctx.node,
@@ -518,4 +621,21 @@ on('ssh-diagnose', () => {
       );
     },
   );
+  const choose = () => {
+    const source = form.elements.source.value;
+    form.querySelector('[data-origin-help]').textContent = {
+      mine: 'Этот IP видит панель. При VPN или прокси сервер SSH может видеть другой адрес.',
+      terminal: 'Веб-терминал подключается с самого сервера (127.0.0.1). Внешний IP не нужен.',
+      other:
+        'SSH может разрешать вход только из отдельных сетей. Адрес нужен для проверки этих правил и поиска событий.',
+    }[source];
+    form.querySelector('[data-client-field]').hidden = source !== 'other';
+    form.elements.address.disabled = source !== 'other';
+    form.querySelector('[data-local-field]').hidden = source === 'terminal';
+    form.elements.local.disabled = source === 'terminal';
+    if (source === 'terminal' && number) form.elements.port.value = number;
+    form.elements.port.readOnly = source === 'terminal' && !!number;
+  };
+  form.elements.source.onchange = choose;
+  choose();
 });

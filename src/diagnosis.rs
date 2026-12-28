@@ -77,7 +77,7 @@ async fn inspect_containers(
         let query=&query;
         let owner=&owner;
         async move{
-            let name=crate::util::ident(id.strip_prefix("docker:")?).ok()?;
+            let name=crate::util::docker_name(id.strip_prefix("docker:")?).ok()?;
             let row=query(&["container","inspect","--format",
                 r#"{{.Name}}|{{index .Config.Labels "io.arivo.instance"}}|{{index .Config.Labels "io.arivo.release"}}|{{.State.Status}}|{{.RestartCount}}|{{.State.OOMKilled}}"#,
                 "--",name],6).await.ok()?;
@@ -349,8 +349,8 @@ async fn recent_errors(item: &Deployment) -> Result<u32> {
         let Some((kind, name)) = target.split_once(':') else {
             continue;
         };
-        crate::util::ident(name)?;
         let mut cmd = if kind == "systemd" {
+            crate::util::ident(name)?;
             let mut c = program("/usr/bin/journalctl");
             c.args([
                 "--no-pager",
@@ -364,6 +364,7 @@ async fn recent_errors(item: &Deployment) -> Result<u32> {
             ]);
             c
         } else if kind == "docker" {
+            crate::util::docker_name(name)?;
             let mut c = program("/usr/bin/docker");
             c.args(["logs", "--since=15m", "--tail=100", name]);
             c

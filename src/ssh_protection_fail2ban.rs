@@ -5,6 +5,10 @@ use std::os::unix::fs::MetadataExt;
 
 const CLIENT: &str = "/usr/bin/fail2ban-client";
 const UNKNOWN: &str = "Не удалось безопасно распознать правила sshd. Доступна только диагностика";
+const CUSTOM: &str = "Действие sshd отличается от стандартного правила nftables или iptables для одного TCP-порта. Проверьте действия и порты в настройках Fail2ban на сервере.";
+const LIST: &str = "Не удалось получить полный список блокировок. Проверьте fail2ban-client get sshd banip на сервере.";
+const NO_TIMES: &str = "Список адресов получен без подтверждения сроков. Проверьте поддержку fail2ban-client get sshd banip --with-time.";
+const PARAMETERS: &str = "Не удалось проверить число попыток и интервалы sshd. Сверьте maxretry, findtime и bantime на сервере.";
 const UNCERTAIN: &str =
     "Fail2ban не подтвердил изменение. Обновите список и проверьте службу перед повтором";
 
@@ -31,8 +35,11 @@ struct Status {
     installed: bool,
     running: bool,
     jails: Vec<String>,
+    jails_known: bool,
     rules: Option<Rules>,
+    observed: Value,
     blocked: Vec<Ban>,
+    blocked_known: bool,
     writable: bool,
     reason: String,
 }
@@ -116,6 +123,24 @@ fn bans(raw: &str) -> Result<Vec<Ban>> {
     Ok(list.into_values().collect())
 }
 
+// Older clients can return the addresses without timestamps. This is a
+// complete list only if every entry was understood. It never allows writes.
+fn addresses(raw: &str) -> Result<Vec<Ban>> {
+    let mut seen = BTreeSet::new();
+    raw.split_ascii_whitespace()
+        .map(|value| {
+            let ip = parse_ip(value)?;
+            ensure!(seen.len() < 1024 && seen.insert(ip), LIST);
+            Ok(Ban {
+                ip,
+                since: None,
+                seconds: None,
+                until: None,
+            })
+        })
+        .collect()
+}
+
 fn network(raw: &str) -> Result<(IpAddr, u32)> {
     let (address, len) = raw
         .split_once('/')
@@ -163,7 +188,8 @@ fn ignore_list(raw: &str) -> Result<Vec<String>> {
         let item = line
             .strip_prefix("|- ")
             .or_else(|| line.strip_prefix("`- "))
-            .context(UNKNOWN)?;
+            .context(UNKNOWN)?
+            .trim();
         network(item)?;
         ensure!(values.len() < 256, UNKNOWN);
         values.insert(item.to_owned());
@@ -172,62 +198,140 @@ fn ignore_list(raw: &str) -> Result<Vec<String>> {
     Ok(values.into_iter().collect())
 }
 
+// On Debian/Ubuntu the current default is named "nftables". The *same*
+// action name, port, actionban and actionunban can also cover every port.
+// Compare the daemon's expanded templates as inert text, never run them.
+const NFT_START: &str = r"nft add table inet f2b-table
+nft -- add chain inet f2b-table f2b-chain \{ type filter hook input priority -1 \; \}
+nft add set inet f2b-table <addr_set> \{ type <addr_type>\; \}
+for proto in $(echo 'tcp' | sed 's/,/ /g'); do
+nft add rule inet f2b-table f2b-chain $proto dport \{ $(echo '<port>' | sed s/:/-/g) \} <addr_family> saddr @<addr_set> reject
+done";
+const NFT_CHECK: &str = r"nft list chain inet f2b-table f2b-chain | grep -q '@<addr_set>[ \t]'";
+const IPT_START: &str = r"{ <iptables> -C f2b-sshd -j RETURN >/dev/null 2>&1; } || { <iptables> -N f2b-sshd || true; <iptables> -A f2b-sshd -j RETURN; }
+for proto in $(echo 'tcp' | sed 's/,/ /g'); do
+{ <iptables> -C INPUT -p $proto <ports> -j f2b-sshd >/dev/null 2>&1; } || { <iptables> -I INPUT -p $proto <ports> -j f2b-sshd; }
+done";
+const IPT_CHECK: &str = r"for proto in $(echo 'tcp' | sed 's/,/ /g'); do
+<iptables> -C INPUT -p $proto <ports> -j f2b-sshd
+done";
+
+fn standard_scope(action: &str, port: &str, start: &str, check: &str) -> bool {
+    match action {
+        "nftables" | "nftables-multiport" => {
+            start == NFT_START.replace("<port>", port) && check == NFT_CHECK
+        }
+        "iptables" | "iptables-multiport" => {
+            ["--dport", "-m multiport --dports"].iter().any(|flag| {
+                let ports = format!("{flag} {port}");
+                start == IPT_START.replace("<ports>", &ports)
+                    && check == IPT_CHECK.replace("<ports>", &ports)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn action_name(raw: &str) -> Option<&str> {
+    let names = raw
+        .strip_prefix("The jail sshd has the following actions:")?
+        .trim();
+    (names.len() <= 80
+        && !names.is_empty()
+        && names
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    .then_some(names)
+}
+
 async fn read_rules(
     run: &impl AsyncFn(&[&str]) -> Result<String>,
     status: &mut Status,
 ) -> Result<()> {
     let get = async |field: &str| run(&["get", "sshd", field]).await;
-    let maxretry = get("maxretry").await?.parse::<i64>()?;
-    let findtime = get("findtime").await?.parse::<i64>()?;
-    let bantime = get("bantime").await?.parse::<i64>()?;
-    let ignored = ignore_list(&get("ignoreip").await?)?;
-    status.rules = Some(Rules {
-        maxretry,
-        findtime,
-        bantime,
-        ignored,
+    let number = async |field: &str| get(field).await.ok()?.trim().parse::<i64>().ok();
+    let maxretry = number("maxretry").await;
+    let findtime = number("findtime").await;
+    let bantime = number("bantime").await;
+    let ignored = get("ignoreip")
+        .await
+        .ok()
+        .and_then(|v| ignore_list(&v).ok());
+    let actions = get("actions").await.ok();
+    let action = actions.as_deref().and_then(action_name);
+    status.observed = json!({"maxretry":maxretry,"findtime":findtime,"bantime":bantime,
+        "ignored":ignored,"action":action});
+    let rules = Rules {
+        maxretry:maxretry.context(PARAMETERS)?,
+        findtime:findtime.context(PARAMETERS)?,
+        bantime:bantime.context(PARAMETERS)?,
+        ignored:ignored.context("Не удалось подтвердить доверенные сети. Проверьте ignoreip в правиле sshd. Нужны IP-адреса или подсети CIDR.")?,
+        action:action.unwrap_or_default().into(),
         ..Default::default()
-    });
-    ensure!(maxretry > 0 && findtime > 0 && bantime > 0, UNKNOWN);
-    let actions = get("actions").await?;
-    let action = actions
-        .strip_prefix("The jail sshd has the following actions:\n")
-        .context(UNKNOWN)?;
-    // Fail2ban resolves the jail name while loading the action. Its
-    // dynamic placeholders depend on the target family and remain literal.
+    };
+    status.rules = Some(rules);
+    let Some(action) = action else {
+        bail!(
+            "Нужно ровно одно стандартное действие. Сверьте список через fail2ban-client get sshd actions."
+        );
+    };
     let (ban, unban) = match action {
-        "iptables-multiport" => (
+        "iptables" | "iptables-multiport" => (
             "<iptables> -I f2b-sshd 1 -s <ip> -j <blocktype>",
             "<iptables> -D f2b-sshd -s <ip> -j <blocktype>",
         ),
-        "nftables-multiport" => (
+        "nftables" | "nftables-multiport" => (
             r"nft add element inet f2b-table <addr_set> \{ <ip> \}",
             r"nft delete element inet f2b-table <addr_set> \{ <ip> \}",
         ),
-        _ => bail!(UNKNOWN),
+        _ => bail!(CUSTOM),
     };
-    let attr = async |key: &str| run(&["get", "sshd", "action", action, key]).await;
-    ensure!(
-        attr("protocol").await? == "tcp"
-            && attr("name").await? == "sshd"
-            && attr("actionban").await? == ban
-            && attr("actionunban").await? == unban,
-        UNKNOWN
-    );
-    let port = match attr("port").await?.as_str() {
-        "ssh" => 22,
-        p => p.parse::<u16>()?,
+    // Only the four fixed action names above may reach the client.
+    let attr = async |key: &str| {
+        run(&["get", "sshd", "action", action, key])
+            .await
+            .context(CUSTOM)
     };
-    ensure!(port > 0, UNKNOWN);
+    let raw = attr("port").await?;
+    let port = if raw == "ssh" {
+        22
+    } else {
+        raw.parse::<u16>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == raw)
+            .context(
+                "Правило sshd должно защищать один порт SSH. Сверьте параметр port на сервере.",
+            )?
+    };
     let rules = status.rules.as_mut().context(UNKNOWN)?;
+    ensure!(
+        attr("protocol").await? == "tcp" && attr("name").await? == "sshd",
+        CUSTOM
+    );
+    ensure!(
+        attr("actionban").await? == ban
+            && attr("actionunban").await? == unban
+            && standard_scope(
+                action,
+                &raw,
+                &attr("actionstart").await?,
+                &attr("actioncheck").await?
+            ),
+        CUSTOM
+    );
+    // The port property alone is not evidence that the action uses it.
     rules.port = port;
-    rules.action = action.into();
+    ensure!(
+        rules.maxretry > 0 && rules.findtime > 0 && rules.bantime > 0,
+        "Для изменения через панель нужны положительные значения maxretry, findtime и конечный срок bantime."
+    );
+    let incremental = get("bantime.increment").await.ok();
     ensure!(
         matches!(
-            get("bantime.increment").await?.as_str(),
-            "False" | "false" | "None" | "" | "0"
+            incremental.as_deref(),
+            Some("False" | "false" | "None" | "" | "0")
         ),
-        UNKNOWN
+        "Не подтверждён постоянный срок блокировки. Сверьте параметр bantime.increment на сервере."
     );
     Ok(())
 }
@@ -247,40 +351,39 @@ async fn inspect(installed: bool, run: &impl AsyncFn(&[&str]) -> Result<String>)
     };
     status.running = true;
     let Ok(jails) = active_jails(&overall) else {
-        status.reason = UNKNOWN.into();
+        status.reason =
+            "Не удалось получить список правил. Проверьте fail2ban-client status на сервере."
+                .into();
         return status;
     };
     status.jails = jails;
+    status.jails_known = true;
     if !status.jails.iter().any(|name| name == "sshd") {
         status.reason =
             "Правило sshd не активно. Сначала проверьте настройки Fail2ban на сервере".into();
         return status;
     }
-    let blocked = run(&["get", "sshd", "banip", "--with-time"])
+    let timed = run(&["get", "sshd", "banip", "--with-time"])
         .await
         .and_then(|s| bans(&s));
-    let known = blocked.is_ok();
-    status.blocked = if let Ok(rows) = blocked {
-        rows
-    } else {
-        run(&["get", "sshd", "banip"])
+    let times_known = timed.is_ok();
+    let blocked = match timed {
+        Ok(rows) => Ok(rows),
+        Err(_) => run(&["get", "sshd", "banip"])
             .await
-            .unwrap_or_default()
-            .split_ascii_whitespace()
-            .filter_map(|s| parse_ip(s).ok())
-            .take(1024)
-            .map(|ip| Ban {
-                ip,
-                since: None,
-                seconds: None,
-                until: None,
-            })
-            .collect()
+            .and_then(|s| addresses(&s)),
     };
-    status.writable = read_rules(run, &mut status).await.is_ok() && known;
-    if !status.writable {
-        status.reason = UNKNOWN.into()
+    status.blocked_known = blocked.is_ok();
+    status.blocked = blocked.unwrap_or_default();
+    let mut reasons = Vec::new();
+    if let Err(error) = read_rules(run, &mut status).await {
+        reasons.push(error.to_string());
     }
+    if !times_known {
+        reasons.push(if status.blocked_known { NO_TIMES } else { LIST }.into());
+    }
+    status.writable = reasons.is_empty();
+    status.reason = reasons.join(" ");
     status
 }
 
@@ -348,7 +451,7 @@ fn review(
     peers: &BTreeSet<IpAddr>,
     local: &BTreeSet<IpAddr>,
 ) -> Result<(Change, Value)> {
-    ensure!(status.writable, UNKNOWN);
+    ensure!(status.writable, "{}", status.reason);
     let rules = status.rules.as_ref().context(UNKNOWN)?;
     let at = match request.get("prepared") {
         Some(v) => v.as_i64().context("Укажите время проверки")?,
@@ -534,7 +637,7 @@ pub(super) async fn execute(op: &str, data: &Value) -> Result<Value> {
     let status = inspect(installed, &client).await;
     if op == "ssh-protection" {
         let mut view = serde_json::to_value(&status)?;
-        let recent = journal(now() - 600).await.ok();
+        let recent = journal(now() - 600, false).await.ok();
         view["journal"] = json!(recent.is_some());
         view["partial"] = json!(recent.as_ref().is_some_and(|(_, part)| *part));
         if let Some((events, _)) = recent {
@@ -548,7 +651,7 @@ pub(super) async fn execute(op: &str, data: &Value) -> Result<Value> {
         }
         return Ok(view);
     }
-    ensure!(status.writable, UNKNOWN);
+    ensure!(status.writable, "{}", status.reason);
     let (peers, local) = if data["action"] == "unban" {
         (BTreeSet::new(), BTreeSet::new())
     } else {
@@ -573,6 +676,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ubuntu_nftables_and_partial_lists_are_distinguished_from_custom_jails() -> Result<()> {
+        let mode = Cell::new("standard");
+        let fixture = async |args: &[&str]| -> Result<String> {
+            let mode = mode.get();
+            Ok(match args {
+                ["status"] => "Status\n`- Jail list:\tsshd, recidive",
+                ["get","sshd","maxretry"] => "4",
+                ["get","sshd","findtime"] => "300",
+                ["get","sshd","bantime"] => "600",
+                ["get","sshd","bantime.increment"] => "False",
+                ["get","sshd","ignoreip"] => if mode=="ignored"{"These IP addresses/networks are ignored:\n`- not-an-address"}else{"No IP address/network is ignored"},
+                ["get","sshd","actions"] => if mode=="multiple"{"The jail sshd has the following actions:\nnftables, notify"}else{"The jail sshd has the following actions:\nnftables"},
+                ["get","sshd","action","nftables","protocol"] => "tcp",
+                ["get","sshd","action","nftables","name"] => "sshd",
+                ["get","sshd","action","nftables","port"] => "ssh",
+                ["get","sshd","action","nftables","actionban"] => r"nft add element inet f2b-table <addr_set> \{ <ip> \}",
+                ["get","sshd","action","nftables","actionunban"] => r"nft delete element inet f2b-table <addr_set> \{ <ip> \}",
+                ["get","sshd","action","nftables","actionstart"] => {
+                    let start = r"nft add table inet f2b-table
+nft -- add chain inet f2b-table f2b-chain \{ type filter hook input priority -1 \; \}
+nft add set inet f2b-table <addr_set> \{ type <addr_type>\; \}
+for proto in $(echo 'tcp' | sed 's/,/ /g'); do
+nft add rule inet f2b-table f2b-chain $proto dport \{ $(echo 'ssh' | sed s/:/-/g) \} <addr_family> saddr @<addr_set> reject
+done";
+                    return Ok(match mode{
+                        "custom"=> format!("{start}\nprivate-action"),
+                        "allports"=> start.replace("$proto dport", "meta l4proto"),
+                        "port"=> start.replace("'ssh'","'2323'"),
+                        _=> start.to_owned()
+                    })
+                }
+                ["get","sshd","action","nftables","actioncheck"] => r"nft list chain inet f2b-table f2b-chain | grep -q '@<addr_set>[ \t]'",
+                ["get","sshd","banip","--with-time"] => match mode {
+                    "addresses"|"bad"|"empty"=>bail!("unavailable"),
+                    "timed"=>"192.0.2.19 \t2026-12-28 09:00:01 + 600 = 2026-12-28 09:10:01",
+                    _=>""
+                },
+                ["get","sshd","banip"] => match mode{
+                    "addresses"=>"192.0.2.19 2001:db8::1",
+                    "empty"=>"",
+                    _=>"not-an-address"
+                },
+                _=>panic!("unexpected Fail2ban arguments: {args:?}")
+            }.into())
+        };
+        let status = inspect(true, &fixture).await;
+        assert!(status.writable, "{}", status.reason);
+        assert_eq!(status.rules.as_ref().unwrap().port, 22);
+        for scenario in [
+            "standard",
+            "timed",
+            "allports",
+            "custom",
+            "port",
+            "multiple",
+            "ignored",
+            "addresses",
+            "empty",
+            "bad",
+        ] {
+            mode.set(scenario);
+            let state = inspect(true, &fixture).await;
+            let view = serde_json::to_value(&state)?;
+            assert_eq!(
+                state.writable,
+                matches!(scenario, "standard" | "timed"),
+                "{scenario}"
+            );
+            assert_eq!(view["blocked_known"], scenario != "bad", "{scenario}");
+            assert_eq!(
+                state.blocked.len(),
+                match scenario {
+                    "addresses" => 2,
+                    "timed" => 1,
+                    _ => 0,
+                }
+            );
+            if !state.writable {
+                assert!(state.running && state.reason != UNKNOWN);
+                if matches!(scenario, "allports" | "custom" | "port") {
+                    assert_eq!(view["rules"]["port"], 0);
+                }
+                assert!(
+                    review(
+                        &state,
+                        &json!({"action":"unban","ip":"192.0.2.19"}),
+                        &BTreeSet::new(),
+                        &BTreeSet::new()
+                    )
+                    .is_err()
+                );
+            }
+            if scenario == "ignored" {
+                assert_eq!(view["observed"]["maxretry"], 4);
+                assert!(view["observed"]["ignored"].is_null());
+            }
+            assert!(!view.to_string().contains("private-action"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ssh_jail_changes_bind_the_operator_and_require_verified_consequences() -> Result<()> {
         let rules = Cell::new(5);
         let mode = Cell::new("standard");
@@ -590,6 +795,8 @@ mod tests {
                     if mode.get()=="unsupported"{"custom-script"}else{"iptables-multiport"}),
                 ["get","sshd","action","iptables-multiport",key]=>match *key{
                     "protocol"=>"tcp","port"=>"ssh","name"=>"sshd",
+                    "actionstart"=>return Ok(IPT_START.replace("<ports>","-m multiport --dports ssh")),
+                    "actioncheck"=>return Ok(IPT_CHECK.replace("<ports>","-m multiport --dports ssh")),
                     "actionban"=>"<iptables> -I f2b-sshd 1 -s <ip> -j <blocktype>",
                     "actionunban"=>"<iptables> -D f2b-sshd -s <ip> -j <blocktype>",
                     _=>panic!("Unexpected action property")
@@ -742,6 +949,36 @@ mod tests {
             } else {
                 assert!(view.blocked.is_empty());
             }
+        }
+        // The daemon above always uses the inert action. Check the real
+        // package's expanded defaults separately, without running a firewall.
+        for key in ["nftables", "iptables", "nftables-allports"] {
+            let action = key.trim_end_matches("-allports");
+            let read = async |args: &[&str]| -> Result<String> {
+                match args {
+                    ["get", "sshd", "actions"] => Ok(format!(
+                        "The jail sshd has the following actions:\n{action}"
+                    )),
+                    ["get", "sshd", "bantime.increment"] => Ok("False".into()),
+                    ["get", "sshd", "action", name, property] if *name == action => {
+                        Ok(payload["stock"][key][*property]
+                            .as_str()
+                            .context("missing stock property")?
+                            .to_owned())
+                    }
+                    _ => Ok(payload["released"][args.join(" ")]
+                        .as_str()
+                        .context("missing live response")?
+                        .to_owned()),
+                }
+            };
+            let status = inspect(true, &read).await;
+            assert_eq!(
+                status.writable,
+                key != "nftables-allports",
+                "{key}: {}",
+                status.reason
+            );
         }
         Ok(())
     }

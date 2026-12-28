@@ -99,10 +99,16 @@ module.exports = async function automationRegression(browser) {
       });
     });
     let jobReads = 0;
-    const approval = { release: 'a'.repeat(32), destination: 'd'.repeat(64), running: true };
+    const approval = {
+      release: 'a'.repeat(32),
+      lineage: 'b'.repeat(32),
+      destination: 'd'.repeat(64),
+      running: true,
+    };
     await reply('nodes/local/backup-status', () => ({
       installed: true,
       data_verification: true,
+      backup_protocol: 2,
       destination: approval.destination,
       settings: { location: '/fixture/night' },
     }));
@@ -113,6 +119,7 @@ module.exports = async function automationRegression(browser) {
         runtime: {
           running: approval.running,
           release: approval.release,
+          lineage: approval.lineage,
         },
       },
     ]);
@@ -257,7 +264,7 @@ module.exports = async function automationRegression(browser) {
     assert.equal(writes[0].window_minutes, 7);
     assert.deepEqual(writes[0].backup, approval);
     await close();
-    delete job.backup;
+    delete job.backup.lineage;
     await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
     await card.filter({ hasText: 'Нужна сверка' }).click();
     assert(await act('job-run').isDisabled());
@@ -265,7 +272,28 @@ module.exports = async function automationRegression(browser) {
     await by('dialog')
       .getByText(/В старом расписании/)
       .waitFor();
+    assert.match(await by('dialog').innerText(), /После сохранения нажмите «Продолжить»/);
+    await act('job-edit').click();
+    await by('dialog')
+      .getByText(/Задание останется на паузе/)
+      .waitFor();
     await close();
+    job.paused = false;
+    job.revision++;
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await card.filter({ hasText: 'После сверки' }).click();
+    assert(await act('job-run').isDisabled());
+    assert(await act('job-pause').isEnabled());
+    assert.match(await by('dialog').innerText(), /После сохранения расписание начнёт действовать/);
+    assert.doesNotMatch(await by('dialog').innerText(), /Продолжить/);
+    await act('job-edit').click();
+    await by('dialog')
+      .getByText(/После сохранения расписание начнёт действовать/)
+      .waitFor();
+    await mobile();
+    await close();
+    assert.equal(writes.length, 1);
+    assert.deepEqual(api.commands('panel/job-pause'), []);
     console.log('ok  jobs refresh after a modal closes and old drafts never send pause state');
 
     await act('trigger-new').click();

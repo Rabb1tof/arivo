@@ -3,7 +3,7 @@ use crate::{
     compose::Pull,
     deploy::{Deployment, Method},
     runtime::{compose_path, compose_source, control_dir, inside, read_limited, working_dir},
-    util::{ident, write_atomic},
+    util::{docker_name, ident, write_atomic},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -12,10 +12,12 @@ use std::fs;
 use std::path::Path;
 use tokio::process::Command;
 
+#[path = "container_logs.rs"]
+pub(crate) mod logs;
 #[path = "containers_recovery.rs"]
 pub(crate) mod recovery;
 
-fn docker() -> Command {
+pub(crate) fn docker() -> Command {
     #[cfg(test)]
     if let Ok(cmd) = crate::runtime::lifecycle_tests::SANDBOX.try_with(|dir| {
         let mut cmd = program("/bin/sh");
@@ -455,6 +457,8 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
         Method::Docker => {
             let image = fs::read_to_string(dir.join("image"))?;
             let mut cmd = docker();
+            let rotation = c.log_rotation.unwrap_or_default();
+            rotation.validate()?;
             let restart = match c.restart.as_str() {
                 "no" => "no",
                 "on-failure" => "on-failure",
@@ -481,9 +485,9 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
                 "--log-driver",
                 "json-file",
                 "--log-opt",
-                "max-size=10m",
+                &format!("max-size={}m", rotation.size_mib),
                 "--log-opt",
-                "max-file=3",
+                &format!("max-file={}", rotation.files),
                 "--env-file",
             ])
             .arg(dir.join("env"));
@@ -543,7 +547,7 @@ pub async fn resolve_endpoints(item: &mut Deployment) -> Result<()> {
     let mut cmd = docker();
     cmd.args(["container", "inspect", "--format", r#"{{.Name}}|{{index .Config.Labels "io.arivo.instance"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Running}}|{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}"#]);
     for target in &item.runtime.targets {
-        cmd.arg(ident(
+        cmd.arg(docker_name(
             target
                 .strip_prefix("docker:")
                 .context("Ожидался контейнер")?,
@@ -562,7 +566,7 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
         let [name, label, service, running, ips] = fields.as_slice() else {
             bail!("Некорректный ответ Docker");
         };
-        let name = ident(name.trim_start_matches('/'))?;
+        let name = docker_name(name.trim_start_matches('/'))?;
         ensure!(
             *label == owner && item.runtime.targets.contains(&format!("docker:{name}")),
             "Контейнер не принадлежит инстансу"
@@ -638,7 +642,7 @@ pub async fn running(item: &Deployment) -> Result<bool> {
         let name = target
             .strip_prefix("docker:")
             .context("Ожидался контейнер")?;
-        ident(name)?;
+        docker_name(name)?;
         let status = command(
             docker().args([
                 "ps",
@@ -711,7 +715,7 @@ async fn container_id(name: &str) -> Result<Option<String>> {
 }
 
 pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
-    if item.runtime.recovery == "start" {
+    if item.runtime.launch_unverified() {
         return recovery::stop(root, item).await;
     }
     let name = item.config.runtime();

@@ -578,18 +578,24 @@ class LoginMethods(unittest.TestCase):
                 self.assertEqual(401,r.status)
 
     def test_daily_summary_cannot_outlive_the_last_connected_destination(self):
-        with serve() as (p,code,_):
+        import sqlite3
+        with serve() as (p,code,cli):
             p.enroll(code)
+            second = uuid.uuid4().hex
+            with sqlite3.connect(Path(cli[2]) / "arivo.sqlite") as db:
+                db.execute("INSERT INTO kv(k,v) VALUES(?,?)", ("device:"+second,json.dumps(
+                    dict(id=second,name="Second",fingerprint="test",control=False,updates=False,created=int(time.time())))))
             p.send('panel/rules-set',{'rules':{'daily':True}},400)
             p.send('panel/rules-set',{'rules':{'daily':True,'routes':{'summary':['webhook']}}},400)
             p.send('panel/channel-set',{'channel':'webhook','config':{'enabled':True,'secret':'https://example.invalid/test-only'}})
             p.send('panel/rules-set',{'rules':{'daily':True,'routes':{'summary':[]}}},400)
-            for node in ['local','second']:
+            for node in ['local',second]:
                 p.send('panel/rules-set',{'node':node,'rules':{'daily':True,'routes':{'summary':['webhook']},
                     'hour': (time.gmtime().tm_hour+5)%24}})
                 self.assertTrue(p.send('panel/channels',{'node':node})['rules']['daily'])
+            p.send('panel/rules-set',{'node':uuid.uuid4().hex,'rules':{'daily':True,'routes':{'summary':['webhook']}}},400)
             p.send('panel/channel-set',{'channel':'webhook','config':{'enabled':False}})
-            for node in ['local','second']:
+            for node in ['local',second]:
                 rules=p.send('panel/channels',{'node':node})['rules']
                 self.assertFalse(rules['daily'])
                 self.assertEqual(rules['routes']['summary'],[])

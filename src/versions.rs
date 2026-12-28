@@ -2,7 +2,7 @@
 //! client receives only public identifiers, never Docker inspect documents.
 use crate::connections::registry::Auth;
 use crate::{
-    broker::{output, program},
+    broker::output,
     deploy::{Deployment, Method},
     runtime,
     util::digest,
@@ -14,7 +14,7 @@ use std::path::Path;
 
 pub async fn docker(args: &[&str], timeout: u64) -> Result<String> {
     let bytes = output(
-        program("/usr/bin/docker").args(args),
+        crate::containers::docker().args(args),
         timeout,
         4 * 1024 * 1024,
     )
@@ -368,8 +368,9 @@ pub(crate) fn preserve_images(
     }))
 }
 
-/// Compare the actual checkout after cloning. A branch name or the current
-/// contents of a writable working directory cannot stand in for the SHA.
+/// The checked-out commit identifies build inputs. For registry services
+/// the reviewed image selector and pull policy are the source of truth:
+/// a README-only push cannot silently replace a pinned digest by a local tag.
 pub(crate) fn retained_compose(
     root: &Path,
     old: &Deployment,
@@ -380,16 +381,17 @@ pub(crate) fn retained_compose(
     use crate::compose::Pull;
     let cfg = &next.config;
     let prior = &old.config;
+    // A new automatic sibling has no receipt of its own. Its validated
+    // baseline supplies only unchanged registry image ids, never variables.
+    let sibling = cfg.automatic && cfg.project == prior.project && !cfg.repo.is_empty();
     if cfg.method != Method::Compose
         || prior.method != Method::Compose
-        || cfg.id() != prior.id()
+        || (cfg.id() != prior.id() && !sibling)
         || cfg.source != prior.source
         || cfg.template != prior.template
         || cfg.repo != prior.repo
         || cfg.directory != prior.directory
         || cfg.compose_yaml != prior.compose_yaml
-        || !cfg.repo.is_empty()
-            && (next.runtime.revision != old.runtime.revision || old.runtime.revision.is_empty())
     {
         return Ok(Default::default());
     }
@@ -398,11 +400,12 @@ pub(crate) fn retained_compose(
     if old.runtime.registry_manifests.is_empty() && !path.try_exists()? {
         return Ok(Default::default());
     }
-    if runtime::frozen_compose(root, old)? != source {
+    let previous = runtime::frozen_compose(root, old)?;
+    if cfg.repo.is_empty() && previous != source {
         return Ok(Default::default());
     }
-    let before = crate::compose::plan(source, prior, "review")?;
-    let services = plan.model["services"]
+    let before = crate::compose::plan(&previous, prior, "review")?;
+    let services = before.model["services"]
         .as_object()
         .context("Нет сервисов Compose")?;
     let mut pins: std::collections::BTreeMap<String, String> =
@@ -415,9 +418,12 @@ pub(crate) fn retained_compose(
     // invalidates only its own pin; unrelated services keep their versions.
     pins.retain(|name, _| {
         let current = &plan.model["services"][name]["image"];
-        !plan.builds.iter().any(|(image, _, _)| current == image)
+        let policy = plan.pull.get(name).copied().unwrap_or_default();
+        policy != Pull::Always
+            && before.pull.get(name).copied().unwrap_or_default() == policy
             && before.model["services"][name]["image"] == *current
-            && !matches!(plan.pull.get(name), Some(Pull::Always))
+            && !before.builds.iter().any(|(image, _, _)| current == image)
+            && !plan.builds.iter().any(|(image, _, _)| current == image)
     });
     Ok(pins)
 }
@@ -529,23 +535,109 @@ pub(crate) async fn batch(
         }
         list.join(", ")
     };
-    let care_basis = digest(serde_json::to_vec(&(
-        item.fingerprint()?,
-        &status["check"],
-    ))?);
-    let basis = digest(serde_json::to_vec(&(
-        item.fingerprint()?,
-        &status["check"],
-        &backup,
-    ))?);
+    let (basis, care_basis) = batch_proofs(root, &item, &status["check"], &backup)?;
     Ok(
         json!({"release":item.runtime.release,"check":status["check"],"basis":basis,"care_basis":care_basis,"current":c.version,"next":label,"changed":changed,"backup":backup,"warning":warning}),
     )
 }
 
+fn batch_proofs(
+    root: &Path,
+    item: &Deployment,
+    check: &Value,
+    backup: &str,
+) -> Result<(String, Option<String>)> {
+    let basis = digest(serde_json::to_vec(&(item.fingerprint()?, check, backup))?);
+    let care_basis = crate::backups::care_update_basis(root, item, ("project", check))?;
+    Ok((basis, care_basis))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn care_accepts_renewed_compose_leases_but_rejects_changed_ports_images_and_settings()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let source = b"services: {web: {image: web:local, volumes: [data:/data]}, api: {image: api:local}}\nvolumes: {data: {}}";
+        let mut item: Deployment = serde_json::from_value(json!({
+            "config":{"project":"shop","instance":"prod","service":"web","method":"compose",
+                "source":"compose.yaml","port":8900,"paths":[{"prefix":"/api","service":"api","port":8989}]},
+            "runtime":{"release":"a".repeat(32),"lineage":"b".repeat(32),"running":true,"targets":["docker:web","docker:api"],
+                "changed":42,"revision":"","endpoint":"172.18.0.2:8900",
+                "path_targets":{"/api":"172.18.0.3:8989"},"tcp_targets":{"8443":"172.18.0.2:8443"}}
+        }))?;
+        let check = json!(digest("candidate"));
+        let proof = |current: &Deployment| batch_proofs(root, current, &check, "");
+        let (ordinary, missing) = proof(&item)?;
+        assert!(missing.is_none());
+        assert_eq!(
+            ordinary,
+            digest(serde_json::to_vec(&(item.fingerprint()?, &check, ""))?)
+        );
+        let control = runtime::control_dir(root, &item);
+        std::fs::create_dir_all(&control)?;
+        let model = crate::compose::plan(source, &item.config, &item.runtime.release[..12])?.model;
+        std::fs::write(control.join("compose-source.yaml"), source)?;
+        std::fs::write(control.join("compose.json"), serde_json::to_vec(&model)?)?;
+        let images = control.join("compose-images.json");
+        let mut installed = json!({"web":format!("sha256:{}","1".repeat(64)),"api":format!("sha256:{}","2".repeat(64))});
+        std::fs::write(&images, serde_json::to_vec(&installed)?)?;
+        let (strict, initial) = proof(&item)?;
+        assert!(initial.is_some() && strict == ordinary);
+        item.runtime.changed += 1;
+        item.runtime.endpoint = Some("172.18.0.3:8900".into());
+        item.runtime
+            .path_targets
+            .insert("/api".into(), "172.18.0.2:8989".into());
+        item.runtime
+            .tcp_targets
+            .insert(8443, "172.18.0.3:8443".into());
+        let (renewed, after) = proof(&item)?;
+        assert_ne!(ordinary, renewed);
+        assert_eq!(after, initial);
+        let (verified, linked) = batch_proofs(root, &item, &check, &"c".repeat(64))?;
+        assert_ne!(renewed, verified);
+        assert_eq!(linked, initial);
+        assert_ne!(
+            batch_proofs(root, &item, &json!("different-source"), "")?.1,
+            initial
+        );
+        let mut altered = item.clone();
+        altered.runtime.endpoint = Some("172.18.0.3:8901".into());
+        assert_ne!(proof(&altered)?.1, initial);
+        altered = item.clone();
+        altered
+            .runtime
+            .path_targets
+            .insert("/api".into(), "172.18.0.2:8990".into());
+        assert_ne!(proof(&altered)?.1, initial);
+        altered = item.clone();
+        altered
+            .runtime
+            .tcp_targets
+            .insert(8443, "172.18.0.3:8444".into());
+        assert_ne!(proof(&altered)?.1, initial);
+        altered = item.clone();
+        altered.runtime.endpoint = Some("127.0.0.1:8900".into());
+        assert_ne!(proof(&altered)?.1, initial);
+        altered = item.clone();
+        altered
+            .config
+            .env
+            .insert("APP_KEY".into(), "updated".into());
+        assert_ne!(proof(&altered)?.1, initial);
+        altered = item.clone();
+        altered.runtime.publication_pending = true;
+        assert!(proof(&altered)?.1.is_none());
+        installed["api"] = json!(format!("sha256:{}", "3".repeat(64)));
+        std::fs::write(&images, serde_json::to_vec(&installed)?)?;
+        assert_ne!(proof(&item)?.1, initial);
+        assert!(!root.join("recovery").exists());
+        Ok(())
+    }
+
     #[test]
     fn registry_manifest_selects_linux_architecture_and_skips_attestations() {
         let digest = format!("sha256:{}", "e".repeat(64));

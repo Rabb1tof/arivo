@@ -137,6 +137,7 @@ fn payload(dir: &Path, row: &Snapshot) -> Result<Restored> {
     ensure!(
         cfg.id() == row.id
             && item.runtime.release == row.release
+            && (row.lineage.is_empty() || row.lineage == item.runtime.lineage())
             && item.fingerprint()? == row.fingerprint
             && cfg.method == Method::Compose,
         "Не совпадают настройки инстанса в копии"
@@ -308,6 +309,7 @@ pub(super) async fn verify_saved(
     proof: &mut Verification,
 ) -> Result<Value> {
     let (item, mut model, mut images) = payload(dir, row)?;
+    proof.basis = data_state(&item, &regular(dir, "source.yaml", 512 * 1024)?, &images)?;
     let special = network::Check::for_template(&item.config.template)?;
     if let Some(kind) = &special {
         ensure!(
@@ -321,6 +323,14 @@ pub(super) async fn verify_saved(
     launch(dir, row, keep, (item, model, images), special, proof).await
 }
 
+pub(super) fn admit(base: &Path, keep: bool) -> Result<()> {
+    ensure!(
+        !keep || trials(base)?.len() < 5,
+        "Сначала удалите один из предыдущих тестовых инстансов"
+    );
+    Ok(())
+}
+
 async fn launch(
     dir: &Path,
     row: &Snapshot,
@@ -330,10 +340,7 @@ async fn launch(
     verified: &mut Verification,
 ) -> Result<Value> {
     let base = dir.parent().context("Нет временной папки")?;
-    ensure!(
-        !keep || trials(base)?.len() < 5,
-        "Сначала удалите один из предыдущих тестовых инстансов"
-    );
+    admit(base, keep)?;
     let mut trial = Trial::new(row, &images);
     let key = trial.key.clone();
     // Legacy archives may have omitted anonymous storage. Validate image

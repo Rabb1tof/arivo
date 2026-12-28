@@ -124,6 +124,7 @@ pub(crate) async fn execute(
         agent == (svc == "arivo-agent.service"),
         "На сервере уже установлена другая роль Arivo"
     );
+    switching::guard(Path::new(ROOT))?;
     let old_mode = crate::install::installed_mode()?;
     let same = same_binary(&std::env::current_exe()?, Path::new(BIN))?;
     separate(&old_mode, mode, same)?;
@@ -134,6 +135,7 @@ pub(crate) async fn execute(
     let root = Path::new(ROOT);
     let _hold =
         crate::runtime::lock(root).context("Дождитесь завершения операции перед переустановкой")?;
+    switching::guard(root)?;
     let docker = old_mode == "docker";
     let files = if agent { AGENT_FILES } else { PANEL_FILES };
     let rights_path = Path::new("/etc/arivo/permissions.json");

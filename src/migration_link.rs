@@ -64,6 +64,14 @@ impl Tunnel {
         // Check the actual connection used for this frame, including after
         // a reconnect during preflight. This path does not use Fleet::call.
         Self::require_version(&link.version)?;
+        if frame["data"]["custom_logging"] == true
+            || frame["data"]["source"]["custom_logging"] == true
+        {
+            ensure!(
+                crate::containers::logs::supported(&link.version),
+                "Для переноса с ротацией логов Docker обновите агент до 0.18.0-rc.2 или новее"
+            );
+        }
         frame["_arivo_request"] = json!(crate::trace::Trace::current());
         link.request("transfer-data", &frame).await
     }

@@ -202,6 +202,36 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     assert.equal(await by('[data-action=review-op]').count(), 0);
     await close();
     await action('manage-api').click();
+    // Simulate duplicating the owner's signed-in tab in this throwaway
+    // browser context. Neither the session nor the key is copied into logs.
+    const second = page.waitForEvent('popup');
+    await page.evaluate(() => {
+      window.open(location.href, '_blank');
+    });
+    const peer = await second;
+    peer.setDefaultTimeout(7500);
+    try {
+      await peer.locator('[data-action=manage-api]').first().click();
+      await peer.locator('[data-action=grant-edit]').first().click();
+      await peer.locator('dialog [name=name]').fill('Stale editor');
+      await action('grant-edit').click();
+      await by('dialog [name=zones][value=services]').uncheck();
+      await submit();
+      await by('#delegation').waitFor();
+      await peer.locator('dialog [type=submit]').click();
+      await peer.locator('dialog [role=alert]').filter({ hasText: 'Ключ изменён' }).waitFor();
+      const stale = await api.request.post(
+        new URL('/api/v1/control/nodes/local/services', url).href,
+        {
+          headers: { Authorization: 'Bearer ' + token },
+          data: {},
+        },
+      );
+      assert.equal(stale.status(), 403);
+      assert.equal(await by('#delegation').getByText('Stale editor').count(), 0);
+    } finally {
+      await peer.close();
+    }
     await action('grant-revoke').click();
     await action('confirm').click();
     await by('#delegation').waitFor();

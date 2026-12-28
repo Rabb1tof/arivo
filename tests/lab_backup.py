@@ -40,7 +40,7 @@ def blocked_uninstall(panel, trial):
     print("ok  both uninstall modes preserve recovery receipts and an unrelated stack")
 
 
-def rehearse(panel, app, sql=False):
+def rehearse(panel, app, sql=False, after_snapshot=None):
     key = app["id"]
     release = app["runtime"]["release"]
     running = app["runtime"]["running"]
@@ -50,6 +50,8 @@ def rehearse(panel, app, sql=False):
         mutate(panel, "backup-create", expected=400, **(proof | mismatch))
     assert panel.node("backup-status", {"id": key})["total"] == before["total"]
     saved = mutate(panel, "backup-create", **proof)
+    if after_snapshot:
+        after_snapshot()
     assert saved["created"] and not saved["checked"] and saved["bytes"] > 0
     assert len(saved["volumes"]) == (2 if sql else 1)
     if sql and not running:
@@ -100,6 +102,134 @@ def rehearse(panel, app, sql=False):
     assert current["runtime"]["running"] is running and current["runtime"]["release"] == release
 
 
+def routed_backup(panel, web, app):
+    """Optional offline .test round trip on a guest provisioned with the selected proxy."""
+    import socket
+    mode = os.environ.get("ARIVO_TEST_BACKUP_PROXY")
+    if not mode:
+        return rehearse(panel, app)
+    if (mode not in ("caddy", "traefik") or os.environ.get("ARIVO_LAB_VM") != "yes"
+            or not socket.gethostname().startswith("arivo-lab-") or os.getuid() == 0):
+        raise SystemExit("Use only an isolated Arivo guest with a cached proxy")
+    assert panel.node("proxy")["engine"] == mode and not app.get("domains")
+    base = "/var/lib/arivo-executor"
+    # Prevent an implicit download on the test guest.
+    try:
+        root("test", "-s", "/usr/local/lib/arivo/" + mode)
+    except subprocess.CalledProcessError:
+        root("test", "-s", base + "/" + mode + ".tar.gz")
+    owner = root("docker", "inspect", "-f", '{{index .Config.Labels "io.arivo.instance"}}', web)
+    assert owner.startswith("arivo-") and len(owner) == 22 and all(c in "0123456789abcdef" for c in owner[6:])
+    host = "copy-" + uuid.uuid4().hex[:12] + ".test"
+    key = app["id"]
+    container = root("docker", "inspect", "-f", "{{.Id}}", web)
+
+    def check():
+        # Inspect the executor's durable state first, before requesting a fresh inventory.
+        active = json.loads(root("cat", f"{base}/instances/{owner}/active.json"))["runtime"]
+        routes = json.loads(root("cat", base + "/routes.json"))
+        web_ip = root("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", container)
+        assert web_ip and active["endpoint"] == web_ip + ":8900" and not active.get("publication_pending")
+        route = routes.pop(host)
+        assert route["enabled"] and route["instance"] == key and route["target"] == active["endpoint"]
+        visible = next(p["runtime"] for p in panel.node("projects") if p["id"] == key)
+        assert visible["endpoint"] == active["endpoint"] and not visible.get("publication_pending")
+        probe = mutate(panel, "domain-check", domain=host)
+        assert probe["local"] and probe["tls"] and probe["http_status"] < 500
+        return routes
+
+    bound = mutate(panel, "bind-domains", id=key, domains=[host])
+    try:
+        foreign = check()
+
+        def verify_routes():
+            assert check() == foreign
+
+        rehearse(panel, bound, after_snapshot=verify_routes)
+        print("ok  live Compose backup restores a verified .test route and preserves adjacent routes")
+    finally:
+        mutate(panel, "bind-domains", id=key, domains=[])
+    care_after_new_leases(panel)
+
+
+def care_after_new_leases(panel):
+    """Offline guest only. Prime the two leases in the opposite order to Compose."""
+    import socket
+    import time
+    from lab_remove_instance import projects, state
+    if (os.environ.get("ARIVO_LAB_VM") != "yes"
+            or not socket.gethostname().startswith("arivo-lab-") or os.getuid() == 0):
+        raise SystemExit("Use only a disposable offline Arivo guest")
+
+    project = "lease" + uuid.uuid4().hex[:8]
+    ref = project + ":local"
+    host = project + ".test"
+    first = project + ":prod"
+    service = dict(image="arivo-test:local", pull_policy="never", init=True, stop_grace_period="1s")
+    web = dict(service, image=ref, depends_on=["api"], volumes=["data:/data"],
+               command=["/bin/sh", "-ec",
+                        "echo ready >/data/ready; exec /bin/busybox httpd -f -p 8900 -h /data"])
+    api = dict(service, command=["/bin/sh", "-ec",
+                                "echo api >/tmp/api; exec /bin/busybox httpd -f -p 8989 -h /tmp"])
+    source = json.dumps({"services": {"web": web, "api": api}, "volumes": {"data": {}}})
+    cfg = dict(project=project, instance="prod", method="compose", service="web",
+               port=8900, health="/ready", paths=[dict(prefix="/api", service="api", port=8989)],
+               source="compose.yaml", compose_yaml=source)
+    root("docker", "tag", "arivo-test:local", ref)
+    try:
+        preview = mutate(panel, "preview", config=cfg)
+        app = mutate(panel, "deploy", config=cfg, preview=preview["hash"])
+        targets = app["runtime"]["targets"]
+        front = next(t.split(":", 1)[1] for t in targets if "-web-" in t)
+        back = next(t.split(":", 1)[1] for t in targets if "-api-" in t)
+        # No routes are attached while preparing the temporary stack.
+        root("docker", "stop", "-t", "4", front, back)
+        root("docker", "start", front)
+        root("docker", "start", back)
+        mutate(panel, "lifecycle", id=first, action="start")
+        app = mutate(panel, "bind-domains", id=first, domains=[host])
+        before = app["runtime"]
+        root("docker", "exec", front, "/bin/sh", "-ec", "echo 42 >/data/proof")
+        # Make a distinct local image without a registry, Dockerfile or network access.
+        fixture = root("docker", "create", "--pull", "never", "--network", "none",
+                       "arivo-test:local", "/bin/busybox", "true")
+        try:
+            updated = root("docker", "commit", "--change", "LABEL arivo.care=updated", fixture, ref)
+        finally:
+            root("docker", "rm", fixture)
+        draft = panel.send("panel/care-plan", dict(
+            servers=[dict(node="local", backups=[first], apps=[first])], min_free_mib=1))
+        assert not draft["blocked"], draft["blocked"]
+        assert [s["kind"] for s in draft["steps"]] == ["check", "backup", "verify", "app"]
+        assert draft["steps"][-1]["planned"]["update"]
+        panel.send("panel/care-start", dict(id=draft["id"], confirm=True, impact=True, **draft["spec"]))
+        for _ in range(360):
+            plan = panel.send("panel/care-status")["plan"]
+            if plan["state"] not in ("waiting", "running"):
+                break
+            time.sleep(.5)
+        assert plan["state"] == "done", [(s["kind"],s["state"],s["message"]) for s in plan["steps"]]
+        assert all(s["applied"] and s["state"] == "done" for s in plan["steps"][1:])
+        # The previous release's manifest retains its addresses just before
+        # deployment. Compare it with the original approval, not the new image.
+        prior = json.loads(root("cat", state(app) + "/" + before["release"] + "/manifest.json"))["runtime"]
+        for a,b,port in [(before["endpoint"],prior["endpoint"],8900),
+                         (before["path_targets"]["/api"],prior["path_targets"]["/api"],8989)]:
+            assert a != b and a.endswith(":"+str(port)) and b.endswith(":"+str(port)), (a,b)
+        live = projects(panel)[first]["runtime"]
+        assert live["release"] != before["release"] and live["running"] and not live.get("publication_pending")
+        assert root("docker", "inspect", "-f", "{{.Image}}", front) == updated
+        assert root("docker", "exec", front, "/bin/busybox", "cat", "/data/proof") == "42"
+        assert panel.node("backup-status", {"id": first})["items"][0]["checked"] > 0
+        assert mutate(panel, "domain-check", domain=host)["tls"]
+        print("ok  care backup, verification and update across changed web and API leases, both ports preserved")
+    finally:
+        active = projects(panel).get(first)
+        if active:
+            remove(panel, active, True)
+        root("docker", "image", "rm", ref)
+
+
 def file_backup(panel, web, app):
     status = panel.node("backup-status")
     assert status["installed"] and status["executor"]
@@ -143,7 +273,7 @@ def file_backup(panel, web, app):
     finally:
         root("docker", "rm", "-f", foreign)
     print("ok  external volume writer blocks backup before downtime")
-    rehearse(panel, app)
+    routed_backup(panel, web, app)
     assert root("docker", "exec", web, "/bin/busybox", "cat", "/data/proof") == "persisted"
     assert password not in json.dumps(panel.node("backup-status"))
     print("ok  encrypted backup, isolated clone with SQLite, no traffic to the clone or live replacement")

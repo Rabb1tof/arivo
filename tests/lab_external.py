@@ -28,9 +28,41 @@ def info(name):
     return json.loads(root("docker", "container", "inspect", name))[0]
 
 
+def long_container_names(panel):
+    require_guest()
+    prefix = "external-" + uuid.uuid4().hex + "-"
+    for size in (64, 65, 89, 128):
+        name = prefix.ljust(size, "x")
+        target = "docker:" + name
+        cid = root("docker", "run", "-d", "--name", name, "--pull=never",
+                   "--network=none", "--read-only", "--cap-drop=ALL",
+                   "--security-opt=no-new-privileges:true", "arivo-test:local",
+                   "/bin/sh", "-ec", stoppable("/bin/busybox sleep 600"))
+        try:
+            def service():
+                return next(row for row in panel.node("services", {"refresh": True})["items"]
+                            if row["id"] == target)
+
+            initial = service()
+            assert initial["manageable"] and initial["running"] and not initial["manage"]
+            mutate(panel, "service-control", 400, id=target, action="stop")
+            mutate(panel, "service-config", id=target, manage=True)
+            assert service()["manage"] and info(cid)["State"]["Running"]
+            mutate(panel, "service-control", id=target, action="stop")
+            assert not info(cid)["State"]["Running"] and not service()["running"]
+            mutate(panel, "service-config", id=target, manage=False)
+            assert not service()["manage"]
+            mutate(panel, "service-control", 400, id=target, action="start")
+            assert not info(cid)["State"]["Running"]
+            print("ok  external_container_grant_stop_revoke_name_length", size)
+        finally:
+            root("docker", "rm", "-fv", cid)
+
+
 def run():
     require_guest()
     p = connect()
+    long_container_names(p)
     prefix = "external" + uuid.uuid4().hex[:6]
     name = prefix + "-demo"
     ref = prefix + ":local"

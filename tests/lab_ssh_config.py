@@ -451,6 +451,131 @@ def socket_only(active):
     print("ok  custom ssh.socket constrained to guest loopback and restored, port change refused")
 
 
+def bootstrap_only(work, port):
+    """Opt-in, fresh single-administrator VM. Never overwrite an existing key."""
+    guest_only()
+    assert os.environ.get("ARIVO_LAB_SSH_ROOT_ONLY") == "1"
+    assert root("id", "-u", "root") == "0"
+    assert not any(row.split()[0] in ("default", "0.0.0.0/0")
+                   for row in root("ip", "route").splitlines())
+    assert all(row.split(":")[0].strip() == "lo"
+               for row in Path("/proc/net/dev").read_text().splitlines()[2:])
+    config = root("/usr/sbin/sshd", "-T").splitlines()
+    assert "authenticationmethods any" in config
+    assert any(line in ("permitrootlogin prohibit-password", "permitrootlogin without-password")
+               for line in config), "Use a clean guest with key-only root login"
+    paths = next(line.split()[1:] for line in config if line.startswith("authorizedkeysfile "))
+    assert paths and all(s in (".ssh/authorized_keys", ".ssh/authorized_keys2") for s in paths)
+    ssh_public(work, "root")
+    pam = fingerprint(PAM)
+
+    def present(path):
+        return subprocess.run(["sudo", "-n", "test", "-e", path],
+                              capture_output=True, timeout=5).returncode == 0
+
+    # Create files exclusively by linking a new regular file, then remove
+    # the staging name. A racing or pre-existing target is never replaced.
+    def new_file(cleanup, source, target):
+        root("test", "!", "-L", str(target))
+        assert not present(target)
+        staged = root("mktemp", str(target.parent / ".arivo-guest.XXXXXXXX"))
+        try:
+            root("install", "-m", "0600", "--", str(source), staged)
+            expected = fingerprint(staged)
+            root("ln", "-T", "--", staged, str(target))
+        finally:
+            root("unlink", staged)
+        def remove():
+            root("test", "!", "-L", str(target))
+            assert fingerprint(str(target)) == expected
+            root("unlink", str(target))
+        cleanup.callback(remove)
+
+    with ExitStack() as cleanup:
+        folder = Path("/root/.ssh")
+        root("test", "!", "-L", str(folder))
+        if not present(folder):
+            root("mkdir", "-m", "0700", "--", str(folder))
+            cleanup.callback(root, "rmdir", str(folder))
+        assert root("stat", "-c", "%u:%g:%a", str(folder)) == "0:0:700"
+        for key in ["authorized_keys", "authorized_keys2"]:
+            root("test", "!", "-L", str(folder / key))
+            root("test", "!", "-s", str(folder / key))
+        target = next((Path("/root")/p for p in paths if not present(Path("/root")/p)), None)
+        assert target is not None, "A fresh guest with an unused default key file is required"
+        root("test", "!", "-e", "/etc/ssh/arivo-keys")
+        new_file(cleanup, work/"root.pub", target)
+        rule = work/"global"
+        rule.write_text("AuthenticationMethods publickey\n")
+        new_file(cleanup, rule, Path("/etc/ssh/sshd_config.d/00-arivo-guest.conf"))
+        root("/usr/sbin/sshd", "-t")
+        assert "authenticationmethods publickey" in root("/usr/sbin/sshd", "-T").splitlines()
+        root("systemctl", "reload", "ssh.service")
+        with https_panel() as panel:
+            args = dict(verify_user="root", changes=dict(managed_keys=True))
+            panel.node("ssh-config-plan", args, 400)
+            login(cleanup, work, "root", port)
+            view = wait_status(panel, lambda v:v.get("prepare_root"))
+            assert not view["editable"] and view["settings"]["key_only"]
+            for other in [{"port": port}, {"password": False}, {"root":"no"}]:
+                panel.node("ssh-config-plan", args | {"changes":args["changes"] | other}, 400)
+            ticket = trial(panel, args)
+            login(cleanup, work, "root", port)
+            done = confirm(panel, ticket)
+            assert done["settings"] == view["settings"] | {"managed_keys":True}
+            assert not done["prepare_root"] and not done["editable"] and fingerprint(PAM) == pam
+
+            name = "first" + uuid.uuid4().hex[:8]
+            group = name + "group"
+            def linux(action, kind, **kw):
+                req = dict(action=action, name=kind, **kw)
+                plan = panel.node("linux-account-plan", req)
+                if plan["operation"] == "linux-account-delete" or plan.get("previous_gid"):
+                    req["confirm_name"] = kind
+                assert mutate(panel, plan["operation"], **req, confirm=True,
+                              prepared=plan["prepared"], plan=plan["plan"])["applied"]
+                return plan["number"]
+
+            old = linux("group-create", group)
+            linux("group-delete", group)
+            assert linux("group-create", group) > old
+            uid = linux("user-create", name, group=group, login=True)
+            key = ssh_public(work, name)
+            def key_change(**params):
+                req = dict(user=name, recovery="root", **params)
+                plan = panel.node("ssh-key-plan", req)
+                result = mutate(panel, "ssh-key-apply", **req, confirm=True, verified_access=True,
+                                prepared=plan["prepared"], plan=plan["plan"])
+                assert result["applied"] and result["uid"] == uid
+                return result["id"]
+
+            issued = key_change(action="grant", name="First guest key", key=key,
+                                expires=int(time.time())+3600, sources=["127.0.0.1"])
+            state = panel.node("ssh-admin-access", {"user":name})
+            assert state["terminal"] == {"managed":True,"password":False}
+            alerts = panel.send("panel/ssh-alerts", {"node":"local"})
+            settings = dict(enabled=True, all_logins=True, new_ip=False, root=False, failures=False,
+                            expiry=False, external=False)
+            panel.send("panel/ssh-alerts-save", dict(node="local", confirm=True,
+                       revision=alerts["revision"], settings=settings))
+            assert panel.send("panel/inbox", {"summary":True})["poll_after_seconds"] == 5
+            started = time.monotonic()
+            with ExitStack() as user_session:
+                login(user_session, work, name, port)
+                while time.monotonic()-started < 25:
+                    events = [e for e in panel.send("panel/inbox")["items"]
+                              if e.get("destination")=="ssh-users" and "Успешный вход" in e["title"]]
+                    if events:
+                        break
+                    time.sleep(.5)
+                assert len(events)==1 and "127.0.0.1" in events[0]["title"] and name in events[0]["title"], "Expected one local SSH notice"
+                print("ok  SSH login appeared in the real inbox in",round(time.monotonic()-started,1),"s")
+            key_change(action="revoke", id=issued)
+            assert not panel.node("ssh-admin-access", {"user":name})["keys"]
+            assert fingerprint(str(target)) == fingerprint(work/"root.pub")
+            print("ok  first source with two root-key logins, new group GID, first user key and revocation")
+
+
 def main():
     guest_only()
     active = subprocess.run(["systemctl","is-active","--quiet","ssh.service"]).returncode == 0
@@ -478,6 +603,9 @@ def main():
         for file in (MAIN,PAM):
             root("cp","-p","--",file,str(work/Path(file).name))
         try:
+            if os.environ.get("ARIVO_LAB_SSH_ROOT_ONLY")=="1":
+                assert not stopped
+                return bootstrap_only(work,port)
             prepare_account(stack,work,admin,True,password)
             prepare_account(stack,work,user,False,password)
             sessions=stack.enter_context(ExitStack())

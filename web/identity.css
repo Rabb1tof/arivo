@@ -205,6 +205,15 @@
   min-height: 0;
   gap: 12px;
 }
+#inbox [data-new-notices][hidden] {
+  display: none;
+}
+#modal:has([data-form='request-settings']) {
+  width: min(700px, 94vw);
+}
+#modal [data-form='request-settings'] {
+  gap: 12px;
+}
 #inbox .notice-controls {
   gap: 6px;
   flex-shrink: 0;

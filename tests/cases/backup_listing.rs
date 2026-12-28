@@ -12,6 +12,7 @@ fn snapshot(id: &str, created: i64, checked: i64) -> Snapshot {
             archive: created,
             services: created,
             data: checked,
+            ..Default::default()
         }),
         snapshot: digest(format!("{id}-{created}")),
         ..Default::default()

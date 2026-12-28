@@ -157,9 +157,11 @@ impl Node {
         let project = item.config.project.clone();
         let instance = item.config.instance.clone();
         let id = item.config.id();
+        let lineage = item.runtime.lineage().to_owned();
         self.db.run(move |c| {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM kv WHERE k=?", [format!("instance:{id}")])?;
+            crate::backups::detach_jobs(&tx, "local", &id, &lineage)?;
             let hook_key = format!("hook:{project}");
             let git_remains: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM kv WHERE k GLOB 'instance:*'
@@ -335,4 +337,67 @@ impl Node {
         });
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn removing_instance_detaches_only_its_backup_history_in_the_same_transaction() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let db = store::Store::open(std::path::Path::new(":memory:"))?;
+    let node = Node::new(db.clone(), temp.path().to_owned(), None);
+    let item: Deployment = serde_json::from_value(json!({
+        "config":{"project":"demo","instance":"prod","service":"web","method":"compose","source":"compose.yaml"},
+        "runtime":{"release":"b".repeat(32),"lineage":"a".repeat(32),"running":true,"targets":["docker:web"],"revision":"","changed":42}
+    }))?;
+    let app_key = "instance:demo:prod";
+    db.save(app_key, &item).await?;
+    let current = json!({"action":"backup","targets":["local"],"instance":"demo:prod","revision":4,
+        "paused":false,"backup":{"lineage":"a".repeat(32),"release":"a".repeat(32),"destination":"d".repeat(64),"running":true}});
+    db.save("job:current", &current).await?;
+    for (name, key, value) in [
+        ("sibling", "instance", json!("demo:test")),
+        ("remote", "targets", json!(["agent"])),
+        ("other", "action", json!("inventory")),
+    ] {
+        let mut other = current.clone();
+        other[key] = value;
+        db.save(&format!("job:{name}"), &other).await?;
+    }
+    db.run(|c| {
+        c.execute_batch("CREATE TRIGGER reject_pause BEFORE UPDATE ON kv WHEN OLD.k='job:current' BEGIN SELECT RAISE(FAIL,'fixture'); END;")?;
+        Ok(())
+    }).await?;
+    assert!(node.forget_instance(&item).await.is_err());
+    assert!(db.load::<Deployment>(app_key).await?.is_some());
+    assert_eq!(db.load::<Value>("job:current").await?.unwrap(), current);
+    db.run(|c| {
+        c.execute_batch("DROP TRIGGER reject_pause")?;
+        Ok(())
+    })
+    .await?;
+    node.forget_instance(&item).await?;
+    assert!(db.load::<Deployment>(app_key).await?.is_none());
+    let paused = db.load::<Value>("job:current").await?.unwrap();
+    assert!(paused["paused"] == true && paused["revision"] == 5 && paused["backup"].is_null());
+    for name in ["sibling", "remote", "other"] {
+        assert_eq!(
+            db.load::<Value>(&format!("job:{name}")).await?.unwrap()["paused"],
+            false
+        );
+    }
+    let mut replacement = current.clone();
+    replacement["backup"]["lineage"] = json!("f".repeat(32));
+    db.save("job:current", &replacement).await?;
+    db.run(|c| {
+        crate::backups::detach_jobs(c, "local", "demo:prod", &"a".repeat(32))?;
+        crate::backups::detach_jobs(c, "agent", "demo:prod", &"a".repeat(32))
+    })
+    .await?;
+    assert_eq!(db.load::<Value>("job:current").await?.unwrap(), replacement);
+    assert_eq!(
+        db.load::<Value>("job:remote").await?.unwrap()["paused"],
+        true
+    );
+    Ok(())
 }

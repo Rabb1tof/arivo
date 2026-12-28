@@ -183,6 +183,7 @@ module.exports = async function operationsReview(browser) {
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
     await by('.hero').waitFor();
+    await require('./access_refresh_controls.cjs')(page, browser, node);
     await go('project/outline%3Aprod');
     await by('[data-client-block]').filter({ hasText: '--enable clients' }).waitFor();
     assert.equal(await act('client-open').count(), 0);
@@ -310,6 +311,100 @@ module.exports = async function operationsReview(browser) {
     await page.setViewportSize(previousSize);
     console.log('ok  proxy log approval shows the full list and unrestricted projects on mobile');
 
+    // A group approval belongs to the reviewed servers, not to the hub.
+    {
+      const source = 'West (7ad9beb7-dd7d-476b-a56a-0f7213871eb1)';
+      const destination = 'East (5eaab6fe-b50c-4cfa-bcf7-4226d3db3dbf)';
+      const details = {
+        Инстанс: 'worker:prod',
+        'Исходный сервер': source,
+        'Источник при проверке': 'Работает',
+        'Серверы назначения': destination,
+      };
+      let task;
+      const approved = [];
+      await intercept('panel/inbox', () => ({
+        unread: 0,
+        decisions: task ? 1 : 0,
+        items: task ? [task] : [],
+      }));
+      await intercept('panel/decision', (data) => {
+        assert.deepEqual(data, { id: task.operation_id, approve: true });
+        approved.push(data.id);
+        task = null;
+        return { state: 'done' };
+      });
+      for (const [action, label, title, summary] of [
+        [
+          'start',
+          'Разрешить параллельный запуск',
+          'Начать размещение',
+          {
+            ['1 · ' + destination + ' · Образ']: 'demo:stable',
+            ...details,
+            Сценарий: 'Перенос без остановки источника',
+            Последствия: 'Исходный инстанс продолжит работать.',
+            'Параллельный запуск':
+              'Несколько фоновых процессов могут дважды обработать одну и ту же задачу.',
+          },
+        ],
+        [
+          'stop',
+          'Остановить источник',
+          'Остановить исходный инстанс',
+          {
+            ...details,
+            Сценарий: 'Остановка источника после переноса',
+            Последствия: 'После проверки назначения остановится только исходный инстанс.',
+            'Релиз назначения': 'a'.repeat(32),
+          },
+        ],
+      ]) {
+        task = {
+          ...invitation,
+          id: action,
+          operation_id: action,
+          operation: 'panel.placement-' + action,
+          title,
+          summary,
+        };
+        await act('inbox').click();
+        await by('.notice-item').filter({ hasText: 'worker:prod' }).waitFor();
+        await act('review-op').press('Enter');
+        await by('dialog dd').filter({ hasText: 'worker:prod' }).waitFor();
+        const dialog = by('dialog[open]');
+        const text = await dialog.innerText();
+        assert(text.includes(source) && text.includes(destination) && text.includes('Работает'));
+        assert.equal(
+          await dialog
+            .locator('dt')
+            .filter({ hasText: /^Сервер$/ })
+            .count(),
+          0,
+        );
+        assert.equal(await act('decide-yes').innerText(), label);
+        if (action === 'start') {
+          assert.match(await dialog.locator('strong.warn').innerText(), /дважды/);
+          assert.match(text, /продолжит работать/);
+          assert(text.indexOf(source) < text.indexOf('demo:stable'));
+        } else {
+          assert.match(text, /остановится только исходный/);
+          assert.match(text, /прежнему адресу/);
+          assert.doesNotMatch(text, /дважды/);
+        }
+        await page.setViewportSize({ width: 360, height: 800 });
+        assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+        await act('decide-yes').press('Enter');
+        await by('#inbox').waitFor();
+        await close();
+        await page.setViewportSize(previousSize);
+      }
+      assert.deepEqual(approved, ['start', 'stop']);
+      console.log(
+        'ok  delegated placement shows parallel work and the exact source before stopping',
+      );
+    }
+
     // Both operations can finish after their dialog was closed. A late
     // reply must not dismiss a new draft or submit the old action again.
     {
@@ -379,6 +474,150 @@ module.exports = async function operationsReview(browser) {
       assert.deepEqual(sent, ['clear', 'save']);
       console.log(
         'ok  late journal replies preserve a replacement draft and reopening reads the saved policy',
+      );
+    }
+
+    {
+      const endpoint = 'nodes/local/access-log';
+      const device = {
+        kind: 'Браузер',
+        platform: 'Windows',
+        device: 'Компьютер',
+        version: '131.0.0.0',
+      };
+      const header =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+      const base = {
+        ts: now,
+        origin: 'panel',
+        method: 'GET',
+        path: '/…',
+        asset: 'app.js',
+        client: '192.0.2.×',
+        peer: '192.0.2.×',
+        peer_port: 51907,
+        host: 'mesh.example.test',
+        port: 443,
+        user_agent: 'Chrome',
+        agent_details: device,
+        instance: '@panel',
+        status: 200,
+        protocol: 'HTTP/2',
+        duration_ms: 3,
+      };
+      const items = [
+        base,
+        { ...base, status: 403 },
+        { ...base, asset: 'requests.js', duration_ms: 57, peer_port: 52000 },
+        { ...base, origin: 'caddy', asset: '', instance: 'notes:prod' },
+        { ...base, client: '192.0.3.×' },
+        { ...base, agent_details: undefined, user_agent: 'TelegramBot', asset: '' },
+      ];
+      let settings = {
+        enabled: true,
+        panel: true,
+        proxy: false,
+        identify: false,
+        user_agent: true,
+        network: false,
+        full_ip: false,
+        days: 7,
+        mib: 100,
+        projects: [],
+        domains: [],
+      };
+      const saves = [];
+      const reads = [];
+      await intercept(endpoint + '-settings', () => ({
+        settings,
+        revision: 'latest',
+        supports_user_agent_raw: true,
+      }));
+      await intercept(endpoint + '-save', (data) => {
+        saves.push(data);
+        settings = data.settings;
+        return { enabled: settings.enabled };
+      });
+      await intercept(endpoint, (query) => {
+        reads.push(query);
+        return {
+          items: items.map((e, i) =>
+            query.include_user_agent_raw && i === 2 ? { ...e, user_agent_raw: header } : e,
+          ),
+        };
+      });
+      await go('requests/domain/mesh.example.test');
+      const group = by('.request-group summary');
+      await group.waitFor();
+      assert.equal(reads.at(-1).include_user_agent_raw, undefined);
+      assert.equal(await by('.request-group').count(), 1);
+      assert.equal(await by('[data-action=request-detail]').count(), items.length);
+      assert.equal(await by('#request-entries button.component-entry').count(), 4);
+      assert.match(await group.innerText(), /Похожих · 2/);
+      assert.match(await group.innerText(), /Файлы интерфейса/);
+      assert.match(await by('#request-entries').innerText(), /разных клиентов/);
+      await act('request-settings').click();
+      const rawToggle = by('dialog [name=user_agent_raw]');
+      await rawToggle.waitFor();
+      assert(!(await rawToggle.isChecked()));
+      await rawToggle.check();
+      // The old group may still be visible while the saved policy reloads.
+      await Promise.all([
+        page.waitForResponse(root + endpoint),
+        by('[data-form=request-settings] [type=submit]').click(),
+      ]);
+      await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+      await group.waitFor();
+      assert.equal(saves.length, 1);
+      assert.equal(saves[0].settings.user_agent_raw, true);
+      assert.equal(reads.at(-1).include_user_agent_raw, true);
+      const oldSize = page.viewportSize();
+      for (const size of [{ width: 360, height: 800 }, oldSize]) {
+        await page.setViewportSize(size);
+        await group.press('Enter');
+        const events = by('.request-group[open] [data-action=request-detail]');
+        await events.first().waitFor();
+        assert.equal(await events.count(), 2);
+        assert.match(await events.nth(1).innerText(), /requests\.js/);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await events.nth(1).click();
+        const modal = by('dialog[open]');
+        await modal.waitFor();
+        const text = await modal.innerText();
+        for (const proof of [
+          '57 мс',
+          '/requests.js',
+          '52000',
+          'Chrome 131.0.0.0',
+          'Windows',
+          'Компьютер',
+        ])
+          assert(text.includes(proof));
+        assert(!text.includes(header));
+        await by('dialog .request-agent summary').press('Enter');
+        assert.equal(await by('dialog .request-agent code').textContent(), header);
+        assert(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+        await close();
+        await group.press('Enter');
+      }
+      await by('[data-action=request-detail][data-id="5"]').click();
+      assert.match(await by('dialog').innerText(), /TelegramBot/);
+      assert.equal(await by('dialog .request-agent').count(), 0);
+      await close();
+      await act('request-settings').click();
+      await rawToggle.uncheck();
+      const clear = by('dialog [name=clear_agent_headers]');
+      assert(await clear.evaluate((el) => el.required));
+      assert(await by('dialog [data-clear-note]').isHidden());
+      await by('[data-form=request-settings] [type=submit]').click();
+      assert.equal(saves.length, 1);
+      await clear.check();
+      await by('[data-form=request-settings] [type=submit]').click();
+      await by('#modal[open]').waitFor({ state: 'hidden' });
+      assert.equal(saves[1].clear_agent_headers, true);
+      assert.equal(saves[1].clear_history, false);
+      console.log(
+        'ok  grouped request entries, owner-only header opt-in and selective removal on phone and desktop',
       );
     }
 
@@ -533,17 +772,17 @@ module.exports = async function operationsReview(browser) {
       member: 'viewer',
       token: 'v'.repeat(43),
     }));
-    await intercept('panel/my-access', () => ({
-      role: 'operator',
-      groups: [],
-      nodes: [node],
-      policy: {
-        targets: [{ node: 'local', project: 'outline' }],
-        operations: ['node.projects', 'node.lifecycle'],
-        rules: [],
-        mode: 'allow',
-      },
-    }));
+    let accessReads = 0;
+    let policy = {
+      targets: [{ node: 'local', project: 'outline' }],
+      operations: ['node.projects', 'node.lifecycle'],
+      rules: [],
+      mode: 'allow',
+    };
+    await intercept('panel/my-access', () => {
+      accessReads++;
+      return { role: 'operator', groups: [], nodes: [node], policy };
+    });
     await go('overview');
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
@@ -564,6 +803,70 @@ module.exports = async function operationsReview(browser) {
       assert.equal(await by('[data-action=member-lifecycle]').count(), actions);
     }
     assert.deepEqual(api.commands('lifecycle'), []);
+    let unknownActions = 0;
+    await intercept('nodes/local/lifecycle', () => {
+      unknownActions++;
+      return { state: 'unknown', operation_id: 'lost-reply' };
+    });
+    await act('member-lifecycle').click();
+    await act('confirm').click();
+    await by('#toast').filter({ hasText: 'Результат не подтверждён' }).waitFor();
+    assert.doesNotMatch(await by('#toast').innerText(), /Операция выполнена/);
+    assert.equal(unknownActions, 1);
+    console.log('ok  member controls require verification after an unconfirmed action');
+    policy = {
+      ...policy,
+      targets: [{ node: 'local' }],
+      operations: ['node.projects', 'node.overview', 'node.client-list'],
+    };
+    node.snapshot.privileges.enabled = ['apps'];
+    await intercept('auth/status', () => ({
+      registered: true,
+      password: true,
+      handoff: true,
+      session: { owner: 'member', member: 'viewer' },
+      server_tools: true,
+      access_version: 6,
+    }));
+    await page.reload();
+    const retry = by('[data-client-block] [data-action=retry]');
+    await retry.waitFor();
+    assert.match(await by('[data-client-block]').innerText(), /отключено/);
+    const previousReads = accessReads;
+    node.snapshot.privileges.enabled.push('clients');
+    await retry.click();
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    assert.equal(accessReads, previousReads + 1);
+    await act('client-open').waitFor();
+    assert.equal(await act('member-lifecycle').count(), 0);
+    console.log('ok  operator explicitly reloads local permissions without refreshing the tab');
+    let enabled = false;
+    const callsBefore = statuses.length;
+    await intercept('panel/my-access', () => ({
+      role: 'operator',
+      groups: [],
+      policy: {
+        ...policy,
+        targets: [{ node: 'local', project: 'outline', instance: 'prod' }],
+        operations: ['node.projects', 'node.client-list'],
+      },
+      nodes: [{ id: 'local', local: true, online: true, control: true, clients_enabled: enabled }],
+    }));
+    await page.reload();
+    await retry.waitFor();
+    assert.match(await by('[data-client-block]').innerText(), /отключено/);
+    assert.equal(await act('client-open').count(), 0);
+    assert.equal(statuses.length, callsBefore);
+    enabled = true;
+    await retry.click();
+    await Promise.all([
+      page.waitForResponse(root + 'nodes/local/client-list'),
+      act('client-open').click(),
+    ]);
+    await by('#client-directory').waitFor();
+    assert.equal(statuses.length, callsBefore + 1);
+    await close();
+    console.log('ok  instance-only operator sees local client availability without server metrics');
     await act('account').click();
     await by('dialog [data-action=sign-out][data-id=all]').click();
     await by('dialog').filter({ hasText: 'сеансы аккаунта' }).waitFor();

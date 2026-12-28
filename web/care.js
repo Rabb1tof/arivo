@@ -38,7 +38,7 @@ const title = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const block = () => $('#care-flow');
 const ctx = () => contexts.get(block());
 
-export const planButton = () => button('care-open', 'Подготовить план', { symbol: 'list' });
+export const planButton = () => button('care-open', 'Разовое обслуживание', { symbol: 'list' });
 on('care-open', () => go(memberWorkflow() ? 'workflows' : 'jobs', 'care'));
 
 function stage(step) {

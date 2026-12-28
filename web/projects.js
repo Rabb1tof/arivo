@@ -39,7 +39,7 @@ import {
 import { state, call, mutate, go, refresh } from './client.js';
 import { stopMessage } from './infrastructure.js';
 import { nodeName, unavailable } from './targets.js';
-import { logView } from './logs.js';
+import { logView, logStorage } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
 import { deploying, pending, currentTask, taskBadge, submitTask } from './deployments.js';
@@ -53,6 +53,8 @@ export const methods = {
   systemd: 'Без Docker · systemd',
 };
 const symbols = { docker: 'projects', compose: 'layers', systemd: 'terminal' };
+const selectedVersion = (p) =>
+  p.runtime?.recovery === 'replace' ? 'Версия не подтверждена' : p.version;
 const route = (p) =>
   addresses(p)[0] ||
   (p.direct && p.local_port && !p.publish
@@ -108,8 +110,8 @@ export function projectTable(items) {
                   <button class="projectlink">
                     ${badge(symbols[p.method])}<span class="grow"
                       ><b class="trunc">${p.project}</b
-                      ><small class="trunc" title="${p.version}"
-                        >${shortReference(p.version)} · ${p.instance}</small
+                      ><small class="trunc" title="${selectedVersion(p)}"
+                        >${shortReference(selectedVersion(p))} · ${p.instance}</small
                       ></span
                     >
                   </button>
@@ -150,7 +152,7 @@ function instanceStatus(p) {
   if (current === 'unknown') return html`<span class="tag">Нет данных</span>`;
   if (current === 'recovery')
     return html`<span class="tag"
-      >${p.runtime.recovery === 'stop' ? 'Остановка не подтверждена' : p.runtime.recovery === 'start' ? 'Запуск прерван' : 'Проверьте публикацию'}</span
+      >${p.runtime.recovery === 'stop' ? 'Остановка не подтверждена' : p.runtime.recovery === 'start' ? 'Запуск прерван' : p.runtime.recovery === 'replace' ? 'Смена релиза прервана' : 'Проверьте публикацию'}</span
     >`;
   return status(current === 'running');
 }
@@ -164,8 +166,8 @@ function instanceRow(p, last) {
       <small class="break">${route(p)}</small>
     </button>
     <div>
-      ${instanceStatus(p)}<small class="break" title="${p.version}"
-        >${methods[p.method]} · ${shortReference(p.version)}</small
+      ${instanceStatus(p)}<small class="break" title="${selectedVersion(p)}"
+        >${methods[p.method]} · ${shortReference(selectedVersion(p))}</small
       >
     </div>
     <div class="actions">
@@ -283,7 +285,9 @@ function control(p, last) {
           ? 'Публикация снята, остановка не подтверждена. Сверьте инстанс, чтобы вернуть адреса работающему приложению, или повторите остановку.'
           : p.runtime.recovery === 'start'
             ? 'Первый запуск прерван. Часть контейнеров может работать. Сверьте инстанс или остановите оставшиеся контейнеры. Данные сохранятся.'
-            : 'Публикация не подтверждена. Сверьте инстанс или остановите приложение.';
+            : p.runtime.recovery === 'replace'
+              ? 'Смена релиза прервана. Сверьте инстанс, чтобы проверить запущенный образ и вернуть адреса. Если образ не подтвердится, остановите контейнеры этого релиза и проверьте журнал.'
+              : 'Публикация не подтверждена. Сверьте инстанс или остановите приложение.';
     return html`<div class="col" role="status">
       <small>${message}</small>
       ${current === 'recovery' && !supported ? html`<small>Для сверки обновите агент на этом сервере до версии 0.18 или новее.</small>` : ''}
@@ -353,7 +357,7 @@ export async function project(signal) {
           methods[p.method],
           html`${facts([
             ['Инстанс', p.instance],
-            ['Версия', reference(p.version)],
+            ['Версия', reference(selectedVersion(p))],
             [
               'Источник',
               p.template
@@ -406,7 +410,7 @@ export async function project(signal) {
             ],
           ])}${recovering ? '' : actions}
           ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
-          ${state.nodes.length > 1 && !unavailable(state.nodes.find((n) => n.id === state.node)) ? (['adguard-home', 'headscale'].includes(p.template) ? html`<small class="break">Для другого сервера выберите этот шаблон в каталоге и заново настройте адрес и сеть.</small>` : html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>`) : ''}`,
+          ${state.nodes.length > 1 && !recovering && instanceState(p) !== 'unknown' && !unavailable(state.nodes.find((n) => n.id === state.node)) ? (['adguard-home', 'headscale'].includes(p.template) ? html`<small class="break">Для другого сервера выберите этот шаблон в каталоге и заново настройте адрес и сеть.</small>` : html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>`) : ''}`,
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
         <div class="col">
@@ -425,7 +429,7 @@ export async function project(signal) {
               }
             </div>`,
           )}
-          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
+          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${p.method === 'systemd' || instanceState(p) === 'running' ? logStorage(p.runtime.targets || []) : ''}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
           ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}${personalButton(p)}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>
