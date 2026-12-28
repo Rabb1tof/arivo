@@ -8,6 +8,13 @@ else
 fi
 [[ ! -e /etc/arivo && ! -e /var/lib/arivo && $(id -u) != 0 ]]
 binary=$(realpath "$1")
+suite=${2:-all}
+case "$suite" in
+    all) ;;
+    apps|server|ssh|proxy-none|proxy-caddy|proxy-traefik)
+        [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]] ;;
+    *) echo "Unknown installer suite: $suite" >&2; exit 2 ;;
+esac
 umask 077
 installer=(sudo)
 if [[ -n "${ARIVO_CLI_PROFILE:-}" ]]; then
@@ -15,52 +22,64 @@ if [[ -n "${ARIVO_CLI_PROFILE:-}" ]]; then
 fi
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"; rm -f -- "$RUNNER_TEMP/.owner-fixture"' EXIT
+prepare_docker() {
+    sudo systemctl start docker
+    sudo docker compose version
+    export ARIVO_DOCKER_TIMINGS=yes
+    if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
+        (
+            cd "$scratch"
+            if ! apt-get download busybox-static; then
+                sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=2 update -qq
+                apt-get download busybox-static
+            fi
+            dpkg-deb -x busybox-static*.deb busy
+            mkdir -p image/bin image/tmp
+            cp "$(find busy -type f -name busybox -print -quit)" image/bin/busybox
+            ln -s busybox image/bin/sh
+            # Keep credentials private but make the fixture executable without CAP_DAC_OVERRIDE.
+            chmod 0755 image image/bin image/bin/busybox
+            chmod 1777 image/tmp
+            tar --owner=0 --group=0 -C image -cf - . | sudo docker import - arivo-test:local
+        )
+    fi
+    sudo docker run --rm --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges:true arivo-test:local /bin/busybox echo 'ok  fixture_runs_without_capabilities'
+}
+
+# The proxy runner also needs the local image, but always starts with a clean host.
+if [[ $suite == proxy-* ]]; then
+    prepare_docker
+    bash tests/ci_proxy.sh "$binary" "${suite#proxy-}"
+    exit 0
+fi
+
 openssl genpkey -algorithm ED25519 -out "$scratch/test.pem"
 channel="$scratch/channel"
 sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channel"
-(
-  cd "$channel"
-  sh -n install.sh
-  sha256sum -c SHA256SUMS
-  cp arivo-linux-x86_64.gz saved
-  printf broken > arivo-linux-x86_64.gz
-  if sudo sh install.sh panel --local --profile all > "$scratch/invalid" 2>&1; then
-    echo 'Corrupted download accepted'
-    exit 1
-  fi
-  test ! -f /usr/local/bin/arivo
-  mv saved arivo-linux-x86_64.gz
-)
-python3 -u tests/lab_bootstrap.py "$binary" "$scratch/test.pem"
-python3 -u tests/lab_lan.py
+if [[ $suite == apps || $suite == all ]]; then
+    (
+      cd "$channel"
+      sh -n install.sh
+      sha256sum -c SHA256SUMS
+      cp arivo-linux-x86_64.gz saved
+      printf broken > arivo-linux-x86_64.gz
+      if sudo sh install.sh panel --local --profile all >/dev/null 2>&1; then
+        echo 'Corrupted download accepted'
+        exit 1
+      fi
+      test ! -f /usr/local/bin/arivo
+      mv saved arivo-linux-x86_64.gz
+    )
+    python3 -u tests/lab_bootstrap.py "$binary" "$scratch/test.pem"
+    python3 -u tests/lab_lan.py
+fi
 "${installer[@]}" sh "$channel/install.sh" panel --local --profile all > "$scratch/setup"
 cmp "$binary" /usr/local/bin/arivo
 test "$(systemctl show arivo -p User --value)" = arivo
 curl -fsS http://127.0.0.1:8731/healthz
 "${installer[@]}" arivo update check
-sudo systemctl start docker
-sudo docker compose version
-export ARIVO_DOCKER_TIMINGS=yes
-if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
-(
-  cd "$scratch"
-  if ! apt-get download busybox-static; then
-    sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=2 update -qq
-    apt-get download busybox-static
-  fi
-  dpkg-deb -x busybox-static*.deb busy
-  mkdir -p image/bin image/tmp
-  cp "$(find busy -type f -name busybox -print -quit)" image/bin/busybox
-  ln -s busybox image/bin/sh
-  # The runner uses umask 077. Keep credentials private but make the
-  # fixture executable without CAP_DAC_OVERRIDE inside the container.
-  chmod 0755 image image/bin image/bin/busybox
-  chmod 1777 image/tmp
-  tar --owner=0 --group=0 -C image -cf - . | sudo docker import - arivo-test:local
-)
-fi
-sudo docker run --rm --network none --read-only --cap-drop ALL \
-    --security-opt no-new-privileges:true arivo-test:local /bin/busybox echo 'ok  fixture_runs_without_capabilities'
+if [[ $suite != ssh ]]; then prepare_docker; fi
 # Keep existing services on the hosted runner untouched. Simulate a gateway
 # forwarding public 80/443 to isolated local ports, then test both a busy and
 # a free socket with real TLS. The application still receives the normal Host.
@@ -69,38 +88,55 @@ sudo install -d /run/systemd/system/arivo-broker@.service.d
 printf '%s\n' '[Service]' 'Environment=ARIVO_PROXY_HTTP_PORT=19080 ARIVO_PROXY_HTTPS_PORT=19443' |
   sudo tee /run/systemd/system/arivo-broker@.service.d/listeners.conf >/dev/null
 sudo systemctl daemon-reload
-python3 -u tests/lab_services.py
-python3 -u tests/lab_ports.py
-python3 -u tests/lab_monitoring.py
-python3 -u tests/lab_stream.py
-python3 -u tests/lab_deploy.py
-if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
-    python3 -u tests/lab_catalog.py
-    python3 -u tests/lab_clients.py
-    python3 -u tests/lab_maintenance.py
-    python3 -u tests/lab_systemd.py
-    python3 -u tests/lab_os_access.py
-    python3 -u tests/lab_linux_accounts.py
-    python3 -u tests/lab_migration.py
+
+# Keep order for the full standalone lab. A split suite never shares systemd,
+# ports, /var/lib, the Docker daemon or the owner's credentials with another.
+run_lab() {
+    local group=$1
+    shift
+    if [[ $suite == all || $suite == "$group" ]]; then "$@"; fi
+}
+
+run_lab apps python3 -u tests/lab_services.py
+run_lab apps python3 -u tests/lab_ports.py
+run_lab apps python3 -u tests/lab_monitoring.py
+run_lab apps python3 -u tests/lab_stream.py
+run_lab apps python3 -u tests/lab_deploy.py
+if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    run_lab server python3 -u tests/lab_catalog.py
+    run_lab apps python3 -u tests/lab_clients.py
+    run_lab server python3 -u tests/lab_maintenance.py
+    run_lab server python3 -u tests/lab_systemd.py
+    run_lab ssh python3 -u tests/lab_os_access.py
+    run_lab ssh python3 -u tests/lab_linux_accounts.py
+    run_lab server python3 -u tests/lab_migration.py
+    if [[ ${ARIVO_CONTAINER_TEST:-} == yes ]]; then
+        run_lab apps python3 -u tests/lab_backup.py
+    fi
 fi
-if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${ARIVO_CONTAINER_TEST:-}" == yes ]]; then
-    python3 -u tests/lab_backup.py
+run_lab server python3 -u tests/lab_control.py
+run_lab apps python3 -u tests/lab_domains.py
+if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    run_lab apps python3 -u tests/lab_network_templates.py
 fi
-python3 -u tests/lab_control.py
-python3 -u tests/lab_domains.py
-if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
-    python3 -u tests/lab_network_templates.py
+run_lab apps python3 -u tests/lab_remove_instance.py
+run_lab apps python3 -u tests/lab_access.py
+run_lab server python3 -u tests/lab_git.py
+if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    run_lab server /usr/bin/python3 -u tests/lab_ssh_git.py
 fi
-python3 -u tests/lab_remove_instance.py
-python3 -u tests/lab_access.py
-python3 -u tests/lab_git.py
-if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
-    /usr/bin/python3 -u tests/lab_ssh_git.py
+run_lab server python3 -u tests/lab_cleanup.py
+run_lab apps python3 -u tests/lab_examples.py
+run_lab server python3 -u tests/lab_external.py
+run_lab server python3 -u tests/lab_registry.py
+
+if [[ $suite == server || $suite == ssh ]]; then
+    "${installer[@]}" arivo uninstall --yes >/dev/null
+    [[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
+    exit 0
 fi
-python3 -u tests/lab_cleanup.py
-python3 -u tests/lab_examples.py
-python3 -u tests/lab_external.py
-python3 -u tests/lab_registry.py
+# The rollback and uninstall assertions use weather-api and the backup state
+# created by lab_services and lab_deploy on the same machine.
 "${installer[@]}" sh "$channel/install.sh" panel --local --profile all > "$scratch/reinstall"
 grep -q 'Настройки владельца сохранены' "$scratch/reinstall"
 if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
@@ -121,7 +157,9 @@ if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     echo 'ok  installer_tools_preflight_skips_installed_packages_preserves_permissions'
 fi
 # Restic configuration and the index live outside the update snapshots.
-sudo find /var/lib/arivo-executor/recovery -maxdepth 1 -type f -name '*.json' -exec sha256sum {} + > "$scratch/backup-metadata" 2>/dev/null || sudo test ! -d /var/lib/arivo-executor/recovery
+if sudo test -d /var/lib/arivo-executor/recovery; then
+    { sudo find /var/lib/arivo-executor/recovery -maxdepth 1 -type f -name '*.json' -exec sha256sum {} +; } > "$scratch/backup-metadata"
+fi
 # Sign a test executable that fails its service health check.
 cat > "$scratch/bad" <<'STUB'
 #!/bin/sh

@@ -24,11 +24,14 @@ for unit in arivo-broker@.service arivo.service; do
     printf '%s\n' '[Service]' "ReadWritePaths=$cli" "Environment=LLVM_PROFILE_FILE=$cli/service-%%m-%%p.profraw" |
         sudo tee "$dropin/coverage.conf" >/dev/null
 done
-ARIVO_INSTALLED_UI=yes bash tests/ci_install.sh "$app"
-[[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
-for mode in none caddy traefik; do
-    bash tests/ci_proxy.sh "$app" "$mode"
-done
+suite=${3:-all}
+ARIVO_INSTALLED_UI=yes bash tests/ci_install.sh "$app" "$suite"
+if [[ $suite == all ]]; then
+    [[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
+    for mode in none caddy traefik; do
+        bash tests/ci_proxy.sh "$app" "$mode"
+    done
+fi
 [[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
 mkdir -p "$dest/services"
 sudo find "$cli" -maxdepth 1 -type f -name '*.profraw' -size +0 -print0 |
