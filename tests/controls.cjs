@@ -7,6 +7,7 @@ const { startCoverage } = require('./ui_coverage.cjs');
 
 async function run(browser) {
   await require('./deployment_review_controls.cjs')(browser);
+  await require('./cleanup_controls.cjs')(browser);
   await require('./automation_regression.cjs')(browser);
   await require('./ssh_identity_controls.cjs')(browser);
   await require('./ssh_admin_browser.cjs')(browser);
@@ -795,6 +796,7 @@ async function run(browser) {
       ['server:journal', 'panel:arivo'],
     );
     console.log('ok  browser_logs_download_snapshots_from_container_host_and_panel');
+    await require('./journal_controls.cjs')(page, nav);
     await nav('traffic');
     await by('.flowrow').filter({ hasText: 'weather' }).waitFor();
     await act('iface', 'eth1').click();

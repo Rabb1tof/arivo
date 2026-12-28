@@ -44,39 +44,100 @@ const address = (host, port) =>
 let policy,
   current = [],
   before,
+  appliedFilters,
   revision = 0;
 for (const name of ['project', 'domain', 'port'])
   on('incoming-' + name, (id) => go('requests', name, id));
+const claimedClient = (event) =>
+  [event.user_agent, event.agent_details?.version].filter(Boolean).join(' ');
+const device = (event) =>
+  [event.agent_details?.platform, event.agent_details?.device].filter(Boolean).join(' · ');
+const pageName = (event) => (event.asset ? 'Файлы интерфейса Arivo' : event.path);
+
+// Group this page only. Keep the unmodified rows and their indices so
+// opening one entry never substitutes the first or the most recent request.
 function list(rows) {
-  return html`<div class="component-grid">
-    ${rows.map(
-      (entry, i) =>
-        html`<button
+  const groups = new Map();
+  rows.forEach((entry, index) => {
+    const key = JSON.stringify([
+      entry.origin,
+      entry.peer,
+      entry.client,
+      entry.actor,
+      entry.network,
+      entry.trusted_proxy,
+      entry.host,
+      entry.address,
+      entry.port,
+      entry.instance,
+      entry.backend,
+      entry.protocol,
+      entry.method,
+      pageName(entry),
+      entry.status,
+      entry.upstream,
+      entry.reason,
+      entry.stage,
+      entry.user_agent,
+      entry.agent_details,
+    ]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(index);
+  });
+  const result = Array.from(groups.values());
+  return html`<div class="component-grid request-groups">
+    ${result.length < rows.length ? html`<small>Записей на этой странице · ${rows.length}. Похожие обращения можно раскрыть. Скрытые пути и частичные IP могут совпадать у разных клиентов.</small>` : ''}
+    ${result.map((indexes) => {
+      const entry = rows[indexes[0]];
+      const many = indexes.length > 1;
+      const client = claimedClient(entry);
+      const info = html` <span class="break">
+          <b>${entry.actor || entry.client || 'Адрес неизвестен'}</b>
+          <small
+            >${entry.actor && entry.client ? entry.client + ' · ' : ''}${client || entry.network || 'Клиент не определён'}${device(entry) ? ' · ' + device(entry) : ''}</small
+          >
+          <small>${stamp(entry.ts)}</small>
+        </span>
+        <span class="break">
+          <b>${address(entry.host || entry.address, entry.port)}</b>
+          <small>${entry.method} ${many ? pageName(entry) : entry.asset || entry.path}</small>
+          <small
+            >${[clients[entry.origin] || entry.origin, entry.instance === '@panel' ? '' : entry.instance].filter(Boolean).join(' · ')}</small
+          >
+        </span>
+        <span class="break">
+          <b class="${entry.status >= 400 ? 'warn' : 'good'}">HTTP ${entry.status}</b>
+          ${many ? html`<span class="request-count">Похожих · ${indexes.length}</span>` : ' · ' + entry.duration_ms + ' мс'}
+          ${entry.reason ? html`<small>${entry.stage ? entry.stage + ' · ' : ''}${entry.reason}</small>` : ''}
+        </span>`;
+      if (!many)
+        return html`<button
           type="button"
           class="component-entry"
           data-action="request-detail"
-          data-id="${i}"
+          data-id="${indexes[0]}"
         >
-          <span class="break">
-            <b>${entry.actor || entry.client || 'Адрес неизвестен'}</b>
-            <small
-              >${entry.actor && entry.client ? entry.client + ' · ' : ''}${entry.user_agent ? 'Представился как ' + entry.user_agent : entry.network || 'Клиент не определён'}</small
+          ${info}
+        </button>`;
+      return html`<details class="request-group">
+        <summary class="component-entry">${info}</summary>
+        <div class="request-events">
+          ${indexes.map((index, pos) => {
+            const row = rows[index];
+            return html`<button
+              type="button"
+              class="request-event"
+              data-action="request-detail"
+              data-id="${index}"
             >
-            <small>${stamp(entry.ts)}</small>
-          </span>
-          <span class="break">
-            <b>${address(entry.host || entry.address, entry.port)}</b>
-            <small
-              >${entry.method} ${entry.path} ·
-              ${entry.instance === '@panel' ? 'Arivo' : entry.instance || clients[entry.origin] || entry.origin}</small
-            >
-          </span>
-          <span class="break ${entry.status >= 400 ? 'warn' : 'good'}">
-            HTTP ${entry.status} · ${entry.duration_ms} мс
-            ${entry.reason ? html`<small>${entry.stage ? entry.stage + ' · ' : ''}${entry.reason}</small>` : ''}
-          </span>
-        </button>`,
-    )}
+              <span>${pos + 1}. ${stamp(row.ts)}</span>
+              <span class="break">${row.asset || address(row.peer, row.peer_port)}</span>
+              <span>${row.duration_ms} мс · Открыть</span>
+            </button>`;
+          })}
+        </div>
+      </details>`;
+    })}
   </div>`;
 }
 async function load(f, older = false) {
@@ -89,20 +150,29 @@ async function load(f, older = false) {
     agent: values.agent?.trim() || '',
     denied: !!values.denied,
   };
+  if (policy.user_agent_raw && (!state.member || state.access?.role === 'owner'))
+    options.include_user_agent_raw = true;
   for (const key of ['port', 'status']) if (values[key]) options[key] = Number(values[key]);
   for (const key of ['from', 'to'])
     if (values[key]) options[key] = Math.floor(new Date(values[key]).getTime() / 1000);
-  if (older) options.before = before;
+  // A cursor belongs to one node, visibility mode and normalized filter.
+  const filters = JSON.stringify([state.node, !!values.full, options]);
+  const changed = older && filters !== appliedFilters;
+  const paging = older && !changed && !!before;
+  if (paging) options.before = before;
   const stamp = ++revision;
   const r = await call(values.full ? 'access-log-full' : 'access-log', options);
   if (!f.isConnected || stamp !== revision) return;
+  appliedFilters = filters;
   current = r.items;
   before = r.before;
   paint(
     '#request-entries',
-    html`${current.length ? list(current) : empty(policy.enabled ? 'Пока нет обращений по выбранным условиям.' : 'Сбор обращений отключён. Включите его в настройках журнала.')}
+    html`${changed ? html`<small role="status">Фильтры изменились. Показываем свежие записи.</small>` : ''}
+      ${current.length ? list(current) : empty(policy.enabled ? 'Пока нет обращений по выбранным условиям.' : 'Сбор обращений отключён. Включите его в настройках журнала.')}
+      ${before ? html`<small>Показано записей · ${current.length}. Есть более ранние обращения.</small>` : ''}
       <div class="actions end">
-        ${older ? button('request-newest', 'К свежим записям') : ''}${before ? button('request-older', 'Более ранние') : ''}
+        ${paging ? button('request-newest', 'К свежим записям') : ''}${before ? button('request-older', 'Более ранние') : ''}
       </div>`,
   );
 }
@@ -180,6 +250,12 @@ export async function requests(signal) {
         <div id="request-entries" class="col"><small>Получаем записи…</small></div>
       </div>
     </div>`,
+    dispose() {
+      ++revision;
+      current = [];
+      before = null;
+      appliedFilters = null;
+    },
     mount() {
       const f = $('[data-form=request-filters]');
       load(f).catch((e) => {
@@ -215,8 +291,11 @@ on('request-detail', (idx) => {
         ['Клиент', r.client || 'Не определено'],
         [
           'Представился как',
-          r.user_agent || (policy.user_agent === false ? 'Сбор User-Agent выключен' : 'Нет данных'),
+          claimedClient(r) ||
+            (policy.user_agent === false ? 'Сбор User-Agent выключен' : 'Нет данных'),
         ],
+        ...(r.agent_details?.kind ? [['Тип клиента', r.agent_details.kind]] : []),
+        ...(device(r) ? [['Платформа и устройство', device(r)]] : []),
         ['Учётная запись Arivo', r.actor || 'Не определено'],
         ['Соединение', address(r.peer, r.peer_port)],
         [
@@ -225,11 +304,25 @@ on('request-detail', (idx) => {
         ],
         ['Сеть', r.network || '—'],
       ])}
+      ${
+        r.user_agent_raw
+          ? html`<details class="request-agent">
+              <summary>Заголовок User-Agent</summary>
+              <code class="break">${r.user_agent_raw}</code>
+            </details>`
+          : r.user_agent_hidden
+            ? html`<small
+                >Строка User-Agent не сохранена. Длинные или нестандартные заголовки могут содержать
+                личные данные.</small
+              >`
+            : ''
+      }
       <h3>Куда</h3>
       ${facts([
         ['Адрес запроса', address(r.host || r.address, r.port)],
         ['Приложение', r.instance === '@panel' ? 'Панель Arivo' : r.instance || '—'],
-        ['Запрос', r.protocol + ' · ' + r.method + ' ' + r.path],
+        ['Запрос', r.protocol + ' · ' + r.method + ' ' + (r.asset ? '/' + r.asset : r.path)],
+        ...(r.asset ? [['Тип запроса', 'Файл интерфейса Arivo']] : []),
         [
           'Адрес приёма',
           r.address && r.address !== '0.0.0.0' && r.address !== '::' ? r.address : 'Нет данных',
@@ -237,8 +330,8 @@ on('request-detail', (idx) => {
         ['Сервис', r.backend || 'Нет данных'],
         ['Ответ приложения', r.upstream ? 'HTTP ' + r.upstream : 'Нет данных'],
       ])}
-      ${r.user_agent ? html`<small>Имя получено из User-Agent. Клиент может указать чужое имя.</small>` : ''}
-      ${r.path?.includes('…') ? html`<small>Часть пути скрыта, чтобы не сохранять токены и личные данные.</small>` : ''}
+      ${r.user_agent ? html`<small>Данные из User-Agent указал сам клиент. Название, версия и устройство могут быть подменены.</small>` : ''}
+      ${!r.asset && r.path?.includes('…') ? html`<small>Часть пути скрыта, чтобы не сохранять токены и личные данные.</small>` : ''}
       <small
         >IP может принадлежать NAT, VPN или прокси. Определённый адрес сам по себе не подтверждает
         личность.</small
@@ -284,10 +377,34 @@ on('request-settings', async (_, source) => {
           Object.hasOwn(policy, 'user_agent')
             ? html`${toggle('user_agent', 'Распознавать User-Agent', policy.user_agent)}
                 <small
-                  >Сохраняем название программы или бота, которым представился клиент. В режиме
-                  Traefik заголовок временно попадает в закрытый журнал прокси. В историю Arivo
-                  попадает только распознанное имя.</small
+                  >Клиент сам сообщает название программы, версию и устройство. Traefik временно
+                  пишет заголовок в закрытый журнал прокси.</small
                 >`
+            : ''
+        }
+        ${
+          latest.supports_user_agent_raw && latest.revision
+            ? html` <div
+                  class="col"
+                  data-agent-settings
+                  ${policy.enabled && policy.user_agent ? '' : 'hidden'}
+                >
+                  ${toggle('user_agent_raw', 'Хранить строку User-Agent', !!policy.user_agent_raw)}
+                  <small
+                    >В карточке обращения владелец увидит строку заголовка, полученную сервером. В
+                    ней могут быть сведения об устройстве. Сохраняем только стандартные строки до
+                    512 символов. При отключении удалим сохранённые строки после
+                    подтверждения.</small
+                  >
+                </div>
+                <div class="warn col" hidden data-agent-reset>
+                  <b>Удалить строки User-Agent для всех приложений на ${selectedServer(node)}?</b>
+                  <span>Записи обращений и краткая расшифровка сохранятся.</span>
+                  <label class="row"
+                    ><input type="checkbox" name="clear_agent_headers" disabled />Удалить
+                    сохранённые строки без возможности восстановления</label
+                  >
+                </div>`
             : ''
         }
         ${toggle('network', 'Показывать тип сети без сторонних сервисов', policy.network)}
@@ -318,8 +435,20 @@ on('request-settings', async (_, source) => {
   const previous = policy;
   settingsDrafts.set(el, { node, source, previous, revision: latest.revision });
   el.addEventListener('change', (e) => {
-    if (e.target === check) return;
+    const removeHeaders = el.elements.clear_agent_headers;
+    if (e.target === check || e.target === removeHeaders) return;
     const lost = Object.keys(resetOptions).filter((k) => previous[k] && !el.elements[k]?.checked);
+    if (removeHeaders) {
+      const field = el.elements.user_agent_raw;
+      const available = el.elements.enabled.checked && el.elements.user_agent.checked;
+      el.querySelector('[data-agent-settings]').hidden = !available;
+      if (!available) field.checked = false;
+      const scrub = !lost.length && previous.user_agent_raw && !field.checked;
+      removeHeaders.checked = false;
+      removeHeaders.disabled = !scrub;
+      removeHeaders.required = !!scrub;
+      el.querySelector('[data-agent-reset]').hidden = !scrub;
+    }
     check.checked = false;
     note.hidden = !lost.length;
     check.disabled = !lost.length;
@@ -328,7 +457,9 @@ on('request-settings', async (_, source) => {
       'Перестанем сохранять эти сведения · ' + lost.map((k) => resetOptions[k]).join(', ');
     el.querySelector('[type=submit]').textContent = lost.length
       ? 'Сохранить и очистить историю'
-      : 'Сохранить';
+      : removeHeaders?.required
+        ? 'Сохранить и удалить строки'
+        : 'Сохранить';
   });
 });
 onForm('request-settings', async (d, el) => {
@@ -344,13 +475,18 @@ onForm('request-settings', async (d, el) => {
   for (const k of ['enabled', 'panel', 'proxy', 'identify', 'full_ip', 'network'])
     settings[k] = !!d[k];
   if (Object.hasOwn(draft.previous, 'user_agent')) settings.user_agent = !!d.user_agent;
+  if (el.elements.user_agent_raw && settings.enabled && settings.user_agent && d.user_agent_raw)
+    settings.user_agent_raw = true;
   const reset = Object.keys(resetOptions).some((k) => draft.previous[k] && !settings[k]);
   if (reset && !d.clear_history) throw Error('Подтвердите удаление истории обращений.');
+  const scrub = !reset && draft.previous.user_agent_raw && !settings.user_agent_raw;
+  if (scrub && !d.clear_agent_headers) throw Error('Подтвердите удаление строк User-Agent.');
   await mutate(
     'access-log-save',
     {
       settings,
       confirm: true,
+      ...(scrub ? { clear_agent_headers: true } : {}),
       ...(draft.revision ? { revision: draft.revision, clear_history: reset } : {}),
     },
     draft.node,

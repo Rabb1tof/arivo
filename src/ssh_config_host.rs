@@ -82,6 +82,72 @@ pub(super) async fn run(binary: &str, args: &[&str], seconds: u64, cap: usize) -
     }
 }
 
+// Suggestions for a desktop SSH client only. Never resolve a display
+// name through DNS, probe external services, or change the web PTY target.
+pub(super) async fn addresses() -> Vec<IpAddr> {
+    let raw = run(
+        "/usr/sbin/ip",
+        &["-j", "address", "show", "up", "scope", "global"],
+        3,
+        256 * 1024,
+    )
+    .await
+    .unwrap_or_default();
+    let interfaces = serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default();
+    #[cfg(not(test))]
+    let route = crate::install::local_ip();
+    #[cfg(test)]
+    let route = None;
+    usable_addresses(&interfaces, route)
+}
+pub(super) fn usable_addresses(devices: &[Value], route: Option<IpAddr>) -> Vec<IpAddr> {
+    let mut list = BTreeSet::new();
+    for nic in devices {
+        let interface = nic["ifname"].as_str().unwrap_or_default();
+        if interface.is_empty()
+            || interface == "lo"
+            || ["veth", "br-", "docker", "virbr", "cni", "flannel", "podman"]
+                .iter()
+                .any(|p| interface.starts_with(p))
+        {
+            continue;
+        }
+        for info in nic["addr_info"].as_array().into_iter().flatten() {
+            if info["scope"] != "global" || info["tentative"] == true || info["deprecated"] == true
+            {
+                continue;
+            }
+            if let Some(ip) = info["local"]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+            {
+                list.insert(ip.to_canonical());
+            }
+        }
+    }
+    if list.is_empty()
+        && devices.is_empty()
+        && let Some(ip) = route
+    {
+        list.insert(ip.to_canonical());
+    }
+    let mut choices = list
+        .into_iter()
+        .filter(|ip| {
+            if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+                return false;
+            }
+            match ip {
+                IpAddr::V4(v) => !v.is_link_local() && !v.is_broadcast() && v.octets()[0] != 0,
+                IpAddr::V6(v) => !v.is_unicast_link_local(),
+            }
+        })
+        .collect::<Vec<_>>();
+    choices.sort_by_key(|ip| (Some(*ip) != route, ip.is_ipv6()));
+    choices.truncate(16);
+    choices
+}
+
 pub(super) async fn check_host() -> Result<()> {
     let release = read(&path("/usr/lib/os-release"))?;
     ensure!(
@@ -141,8 +207,13 @@ pub(super) fn monotonic() -> Result<u64> {
     }
 }
 
-pub(super) fn includes(base: &str) -> Result<(String, bool)> {
-    let (include, mut pinned_port) = policy::inspect_base(base, true)?;
+pub(super) fn includes(
+    base: &str,
+    reused_group: Option<&str>,
+) -> Result<(String, bool, Option<&'static str>)> {
+    let mut restriction = None;
+    let (include, mut pinned_port) =
+        policy::inspect_base(base, true, &mut restriction, reused_group)?;
     let mut files = BTreeMap::new();
     if include {
         let dir = path("/etc/ssh/sshd_config.d");
@@ -162,12 +233,17 @@ pub(super) fn includes(base: &str) -> Result<(String, bool)> {
                     "Проверьте дополнительные файлы SSH"
                 );
                 let doc = read(&entry.path())?;
-                pinned_port |= policy::inspect_base(&doc.text, false)?.1;
+                pinned_port |=
+                    policy::inspect_base(&doc.text, false, &mut restriction, reused_group)?.1;
                 files.insert(name, digest(doc.text));
             }
         }
     }
-    Ok((digest(serde_json::to_vec(&files)?), pinned_port))
+    Ok((
+        digest(serde_json::to_vec(&files)?),
+        pinned_port,
+        restriction,
+    ))
 }
 
 pub(super) async fn syntax(file: &Path) -> Result<()> {

@@ -28,6 +28,26 @@ use tokio::sync::{Mutex, Notify};
 
 const IDS: [&str; 4] = ["telegram", "discord", "mail", "webhook"];
 const TOPICS: [&str; 5] = ["urgent", "load", "deploy", "summary", "updates"];
+// A channel edit may have been prepared before a simultaneous revocation.
+// Filter on the connection that reads or commits the config in both cases.
+fn active_rules(db: &rusqlite::Connection, cfg: &mut Config) -> Result<()> {
+    let ids = db
+        .prepare("SELECT substr(k,8) FROM kv WHERE k GLOB 'device:*'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    cfg.rules.retain(|id, _| id == "local" || ids.contains(id));
+    Ok(())
+}
+
+pub(crate) fn retire_node(db: &rusqlite::Connection, node: &str) -> Result<()> {
+    if let Some(mut cfg) = crate::store::get::<Config>(db, "channels")?
+        && cfg.rules.remove(node).is_some()
+    {
+        crate::store::put(db, "channels", &cfg)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Channel {
@@ -216,7 +236,7 @@ impl Config {
             })
     }
 }
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Threshold {
     since: Option<i64>,
     last: Option<i64>,
@@ -496,7 +516,13 @@ impl Notifications {
     }
 
     pub(crate) async fn daily_schedules(&self, db: &Store) -> Result<Vec<Value>> {
-        let cfg = db.load::<Config>("channels").await?.unwrap_or_default();
+        let cfg = db
+            .run(|db| {
+                let mut cfg = crate::store::get::<Config>(db, "channels")?.unwrap_or_default();
+                active_rules(db, &mut cfg)?;
+                Ok(cfg)
+            })
+            .await?;
         Ok(cfg.rules.into_iter().filter(|(_,r)|r.daily).map(|(node,r)|
             json!({"action":"summary","id":format!("summary-{node}"),"targets":[node],"title":"Ежедневная сводка","cron":format!("{} {} * * *",r.minute,r.hour),"zone":"Europe/Moscow","builtin":"alerts"})).collect())
     }
@@ -593,9 +619,12 @@ impl Notifications {
             _=>bail!("Неизвестное действие")
         }
         let key = k.to_owned();
-        let value = cfg.clone();
+        let mut value = cfg.clone();
+        let editing = (action == "rules-set").then(|| target.to_string());
         db.run(move|c|{
             let tx=c.transaction()?;
+            active_rules(&tx,&mut value)?;
+            ensure!(editing.is_none_or(|id|value.rules.contains_key(&id)),"Доступ к серверу отозван. Обновите список серверов");
             if old_hours != value.channels.get("telegram").map(Channel::hours) {
                 tx.execute("UPDATE kv SET v=json_remove(v,'$.hours') WHERE k='tg-choice'", [])?;
             }
@@ -609,17 +638,21 @@ impl Notifications {
                 }
             }
             let previous=crate::store::get::<Config>(&tx,"channels")?.unwrap_or_default();
-            for(server,rules) in &previous.rules{
-                for channel in rules.routes.get("urgent").into_iter().flatten(){
-                    if !value.rules.get(server).and_then(|r|r.routes.get("urgent")).is_some_and(|targets|targets.contains(channel)){
-                        tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel=?1 AND node=?2 AND state='deferred'",
-                            rusqlite::params![channel,server])?;
-                        tx.execute("DELETE FROM kv WHERE k GLOB ?1",[format!("incident:{channel}:{server}:*")])?;
+            for (server,rules) in &previous.rules {
+                for topic in ["load","urgent"] {
+                    for channel in rules.routes.get(topic).into_iter().flatten() {
+                        let same=value.rules.get(server).is_some_and(|r| r.routes.get(topic).is_some_and(|v|v.contains(channel)) && (topic!="load" || (rules.minutes==r.minutes && rules.thresholds==r.thresholds)));
+                        if same {continue;}
+                        tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel=?1 AND node=?2 AND state='deferred'
+                            AND coalesce((SELECT json_extract(v,'$') FROM kv WHERE k='incident-topic:'||deliveries.id),'urgent')=?3",
+                            rusqlite::params![channel,server,topic])?;
+                        tx.execute("DELETE FROM kv WHERE k GLOB ?1 AND (k GLOB ?2)=?3",
+                            rusqlite::params![format!("incident:{channel}:{server}:*"),format!("incident:{channel}:{server}:load-*"),topic=="load"])?;
                     }
                 }
             }
-            tx.execute("DELETE FROM kv WHERE k GLOB 'incident-parent:*' AND NOT EXISTS(
-                SELECT 1 FROM deliveries WHERE state='deferred' AND k='incident-parent:'||id)",[])?;
+            tx.execute("DELETE FROM kv WHERE (k GLOB 'incident-parent:*' OR k GLOB 'incident-topic:*') AND NOT EXISTS(
+                SELECT 1 FROM deliveries WHERE state='deferred' AND k IN ('incident-parent:'||id,'incident-topic:'||id))",[])?;
             crate::store::put(&tx,"channels",&value)?;
             tx.commit()?;Ok(())
         }).await?;
@@ -1009,8 +1042,8 @@ impl Notifications {
                                     .observe(self, &node.db, &id, &name, live.is_some(), now())
                                     .await;
                             }
-                            let messages = if let Some(s) = live {
-                                evaluate_node(
+                            if let Some(s) = live {
+                                let _ = evaluate_node(
                                     &node.db,
                                     r,
                                     thresholds.entry(id.clone()).or_default(),
@@ -1019,12 +1052,8 @@ impl Notifications {
                                     &s,
                                     now(),
                                 )
-                                .await
-                                .unwrap_or_default()
-                            } else {
-                                vec![]
-                            };
-                            let _ = send_messages(&node.db, r, &id, messages).await;
+                                .await;
+                            }
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1049,21 +1078,18 @@ impl Notifications {
         if snap.ts == 0 {
             return Ok(());
         }
-        let mut messages = vec![];
         let current = now();
         if let Some(r) = cfg.rules.get("local") {
-            messages.extend(
-                evaluate_node(
-                    &node.db,
-                    r,
-                    states.entry("local".into()).or_default(),
-                    "local",
-                    &snap.host.name,
-                    &snap,
-                    current,
-                )
-                .await?,
-            );
+            evaluate_node(
+                &node.db,
+                r,
+                states.entry("local".into()).or_default(),
+                "local",
+                &snap.host.name,
+                &snap,
+                current,
+            )
+            .await?;
             if r.traffic_gb > 0 && r.has_route("load") {
                 let day = time::OffsetDateTime::now_utc().day() as i64;
                 let data = node
@@ -1072,13 +1098,11 @@ impl Notifications {
                     .await?;
                 traffic_alert(&node.db, "local", &snap.host.name, r, &data).await?;
             }
-            let alerts = send_messages(&node.db, r, "local", messages).await;
             for after in last.offsets() {
                 let page = node.db.event_list(None, None, 100, Some(after)).await?;
                 last.deliver(&node.db, r, "local", &snap.host.name, after, &page)
                     .await?;
             }
-            alerts?;
         }
         Ok(())
     }
@@ -1225,7 +1249,7 @@ async fn queue_periodic(
     };
     let server = server.to_string();
     let audit = db
-        .run(move |c| {
+        .finish_write(move |c| {
             let tx = c.transaction()?;
             // Also honor the single receipt saved by earlier versions.
             if crate::store::get::<Value>(&tx, &key)?.as_ref() == Some(&period) {
@@ -1240,11 +1264,14 @@ async fn queue_periodic(
                     first = false;
                     continue;
                 }
-                if !queue_has_room(&tx, &channel)? {
+                if queue_has_room(&tx, &channel)? {
+                    enqueue(&tx, &channel, &server, &message, false)?;
+                } else if topic == "urgent" {
+                    incidents::defer_once(&tx, &channel, &server, &message)?;
+                } else {
                     complete = false;
                     continue;
                 }
-                enqueue(&tx, &channel, &server, &message, false)?;
                 if topic == "summary" {
                     report_metadata(&tx, &channel, &server, false)?;
                 }
@@ -1382,34 +1409,6 @@ async fn queue_report(
     .await
 }
 
-async fn send_messages(
-    db: &Store,
-    r: &Rules,
-    id: &str,
-    messages: Vec<(&str, String)>,
-) -> Result<()> {
-    let mut first_error = None;
-    for (topic, msg) in messages {
-        if topic == "load" {
-            db.audit("alert", msg.clone()).await?;
-        }
-        if let Some(routes) = r.routes.get(topic) {
-            for ch in routes {
-                let result = if matches!(ch.as_str(), "telegram" | "discord") && topic == "summary"
-                {
-                    queue_report(db, ch, id, msg.clone(), false).await
-                } else {
-                    queue(db, ch, id, msg.clone()).await
-                };
-                if let Err(e) = result {
-                    first_error.get_or_insert(e);
-                }
-            }
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
 async fn evaluate_node(
     db: &Store,
     r: &Rules,
@@ -1418,8 +1417,7 @@ async fn evaluate_node(
     name: &str,
     s: &Snapshot,
     current: i64,
-) -> Result<Vec<(&'static str, String)>> {
-    let mut messages = vec![];
+) -> Result<()> {
     let ratio = |n: Option<u64>, tot: u64| {
         if tot > 0 {
             n.map(|v| v as f64 * 100. / tot as f64)
@@ -1433,24 +1431,38 @@ async fn evaluate_node(
         ratio(s.usage.disk, s.host.capacity),
     ];
     if current - s.ts < 60 {
+        if let Some(routes) = r.routes.get("load").filter(|routes| !routes.is_empty())
+            && limits.iter().all(|l| l.last.is_none())
+            && r.thresholds.iter().any(|t| *t > 0)
+        {
+            for (limit, alarm) in limits
+                .iter_mut()
+                .zip(incidents::load_state(db, id, routes).await?)
+            {
+                limit.alarm = alarm;
+            }
+        }
         for i in 0..3 {
-            if let Some(firing) = limits[i].evaluate(s.ts, values[i], r.thresholds[i], r.minutes) {
+            let mut next = limits[i];
+            if let Some(firing) = next.evaluate(s.ts, values[i], r.thresholds[i], r.minutes) {
                 let label = ["CPU", "Память", "Диск"][i];
                 let msg = if firing {
                     "Порог превышен"
                 } else {
                     "Нагрузка в норме"
                 };
-                messages.push((
-                    "load",
-                    format!(
-                        "{msg} · {}\n\n{label}  {}\nПорог  {}%\n\n{}",
-                        name,
-                        percent(values[i]),
-                        r.thresholds[i],
-                        clock_label(s.ts)
-                    ),
-                ));
+                let message = format!(
+                    "{msg} · {}\n\n{label}  {}\nПорог  {}%\n\n{}",
+                    name,
+                    percent(values[i]),
+                    r.thresholds[i],
+                    clock_label(s.ts)
+                );
+                incidents::load_transition(db, id, r, i, firing, message.clone()).await?;
+                limits[i] = next;
+                db.audit("alert", message).await?;
+            } else {
+                limits[i] = next;
             }
         }
     }
@@ -1471,7 +1483,7 @@ async fn evaluate_node(
         )
         .await?;
     }
-    Ok(messages)
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -1787,11 +1799,9 @@ mod delivery_regressions {
                 ..Default::default()
             };
             s.usage.cpu = Some(95.);
-            let msgs = evaluate_node(&db, &r, &mut limits, "edge", "box", &s, ts).await?;
-            assert!(
-                msgs.is_empty(),
-                "no samples between 1000 and 4600, got {msgs:?}"
-            );
+            evaluate_node(&db, &r, &mut limits, "edge", "box", &s, ts).await?;
+            assert!(!limits[0].alarm);
+            assert!(db.events(Some("alert".into()), 1).await?.is_empty());
         }
         Ok(())
     }

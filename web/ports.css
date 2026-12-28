@@ -17,9 +17,12 @@
   border-bottom: 0;
   padding-bottom: 0;
 }
-.port-row > .btn,
 .port-row > .actions {
   justify-self: end;
+  justify-content: flex-end;
+}
+.port-row > .actions:empty {
+  display: none;
 }
 .port-detail {
   display: grid;
@@ -58,9 +61,10 @@
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 12px;
   }
-  .port-row > :nth-child(3) {
+  .port-row > .actions {
     grid-column: 1 / -1;
     justify-self: start;
+    justify-content: flex-start;
   }
   .port-panel #port-query {
     max-width: none;

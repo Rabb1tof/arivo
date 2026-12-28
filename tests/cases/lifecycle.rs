@@ -112,6 +112,70 @@ fn prepare(root: &Path, running: bool) -> Result<Deployment> {
 }
 
 #[tokio::test]
+async fn rotation_waits_for_deployment_and_requires_a_matching_controlled_image() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    SANDBOX
+        .scope(root.into(), async {
+            let old = prepare(root, false)?;
+            let mut item = old.clone();
+            let rotation = crate::containers::logs::Rotation {
+                size_mib: 7,
+                files: 4,
+            };
+            item.config.log_rotation = Some(rotation);
+            let id = item.config.id();
+            let target = item.runtime.targets[0].clone();
+            assert!(deploy_review::require_unchanged(&old, &item.config, false).is_err());
+            let (fields, _) = deploy_review::describe(root, &item.config, None, None)?;
+            assert!(
+                fields["Ротация логов Docker"]
+                    .as_str()
+                    .unwrap()
+                    .contains("7 МиБ × 4")
+            );
+            assert!(!root.join("calls").exists());
+            save(root, &item)?;
+            let probe = r#"  "container inspect "*"LogConfig.Type"*) cat rotation ;;"#;
+            fs::write(
+                root.join("docker.sh"),
+                DOCKER.replace("case \"$*\" in", &format!("case \"$*\" in\n{probe}")),
+            )?;
+            lifecycle(root, &id, Change::Start).await?;
+            let calls = fs::read_to_string(root.join("calls"))?;
+            assert!(
+                calls.contains("--log-driver json-file --log-opt max-size=7m --log-opt max-file=4")
+            );
+            let response = json!([
+                "c".repeat(64),
+                format!("/{}", item.config.runtime()),
+                "json-file",
+                "7m",
+                "4",
+                "",
+                false
+            ]);
+            fs::write(root.join("rotation"), response.to_string())?;
+            let view = crate::containers::logs::inspect(root, &target, Some(&id)).await?;
+            assert_eq!(view["source"], "arivo");
+            assert_eq!(view["instance"], id);
+            assert_eq!(view["size_bytes"], 7 * 1024 * 1024);
+            fs::write(root.join("stale-image"), "")?;
+            assert!(
+                crate::containers::logs::inspect(root, &target, Some(&id))
+                    .await
+                    .is_err()
+            );
+            let calls = fs::read_to_string(root.join("calls"))?;
+            assert_eq!(calls.lines().filter(|l| l.starts_with("run ")).count(), 1);
+            assert!(!calls.contains("stop --time"));
+            assert!(root.join("alive").is_file());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn docker_stop_requires_proof_even_after_a_stale_stopped_manifest() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
@@ -315,7 +379,7 @@ fn template_domains_distinguish_fixed_primary_local_panel_and_allowed_aliases() 
 }
 
 #[tokio::test]
-async fn git_compose_env_edit_uses_the_installed_image_at_the_same_commit_only() -> Result<()> {
+async fn git_compose_keeps_installed_image_after_env_edit_and_readme_only_push() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let mut old = Deployment {
@@ -356,6 +420,7 @@ async fn git_compose_env_edit_uses_the_installed_image_at_the_same_commit_only()
 cd "$FIXTURE"
 echo "$*" >> calls
 case "$*" in
+  "image inspect "*) cat cached-tag ;;
   "tag "*) echo "$2" > selected ;;
   "compose "*"config -q") exit 0 ;;
   *) exit 1 ;;
@@ -380,20 +445,36 @@ esac
             let mut preview = json!({"revision":next.runtime.revision});
             deploy_review::attach(&mut preview, root, &next.config, Some(source), None)?;
             assert!(preview["deployment_review"]["Образы Compose"].is_null());
+            // A push changes the checkout's SHA, not the explicitly selected
+            // registry image. The mutable local tag still resolves to A.
+            next.config = old.config.clone();
             next.runtime.revision = "e".repeat(40);
-            assert!(
-                crate::versions::retained_compose(root, &old, &next, source, &plan)?.is_empty()
+            fs::write(checkout.join("README.md"), "docs only")?;
+            deploy_review::require_unchanged(&old, &next.config, false)?;
+            let files = deploy_review::git_files(&next.config, &checkout)?;
+            let reviewed = deploy_review::verify_files(root, Some(&old), &files)?;
+            crate::containers::prepare(root, &mut next, reviewed.as_deref(), None, Some(&old))
+                .await?;
+            assert_eq!(fs::read_to_string(root.join("selected"))?.trim(), live);
+            assert_eq!(next.runtime.registry_manifests["web"], manifest);
+            assert_eq!(
+                crate::versions::retained_compose(root, &old, &next, source, &plan)?["web"],
+                live
             );
             preview["revision"] = json!(next.runtime.revision);
             deploy_review::attach(&mut preview, root, &next.config, Some(source), None)?;
-            assert!(
-                preview["deployment_review"]["Образы Compose"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Новый коммит")
-            );
+            assert!(preview["deployment_review"]["Образы Compose"].is_null());
+            fs::remove_file(control.join("compose-images.json"))?;
+            assert!(deploy_review::verify_files(root, Some(&old), &files).is_err());
+            fs::write(
+                control.join("compose-images.json"),
+                serde_json::to_vec(&json!({"web":live}))?,
+            )?;
             next.runtime.revision.clone_from(&old.runtime.revision);
             let changed = String::from_utf8_lossy(source).replace("stable", "new");
+            fs::write(checkout.join("compose.yaml"), changed.as_bytes())?;
+            let changed_files = deploy_review::git_files(&next.config, &checkout)?;
+            assert!(deploy_review::verify_files(root, Some(&old), &changed_files).is_err());
             let other = crate::compose::plan(changed.as_bytes(), &next.config, "test")?;
             assert!(
                 crate::versions::retained_compose(root, &old, &next, changed.as_bytes(), &other)?
@@ -423,6 +504,83 @@ esac
             Ok::<(), anyhow::Error>(())
         })
         .await
+}
+
+#[tokio::test]
+async fn lost_reply_when_replacing_a_release_never_reports_the_previous_image_as_active()
+-> Result<()> {
+    for refusal in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        SANDBOX.scope(root.into(), async {
+            let old = prepare(root, true)?;
+            let id = old.config.id();
+            let next = Deployment {
+                config: old.config.clone(),
+                runtime: Runtime {release: "b".repeat(32), previous: Some(old.runtime.release.clone()), ..Default::default()},
+            };
+            let dir = control_dir(root, &next);
+            fs::create_dir_all(&dir)?;
+            let image = format!("sha256:{}", "e".repeat(64));
+            fs::write(dir.join("image"), &image)?;
+            fs::write(dir.join("env"), "")?;
+            // Capture exactly what a newly started executor would see at the
+            // instant Docker accepted B, before Arivo received any response.
+            fs::write(root.join("next"), &next.runtime.release)?;
+            fs::write(root.join("docker.sh"), DOCKER.replace(
+                "if [ -e lost-run ]; then",
+                r#"if [ -e lost-run ]; then
+      rm lost-run
+      cp "instances/$owner/active.json" at-launch
+      cp next tag
+      cp "instances/$owner/$(cat tag)/image" image
+      if [ -e refusal ]; then touch blocked-stop; fi
+    "#).replace("    touch alive ;;","    cp previous tag\n    cp \"instances/$owner/$(cat tag)/image\" image\n    touch alive ;;"))?;
+            fs::write(root.join("previous"), &old.runtime.release)?;
+            fs::write(root.join("lost-run"), "")?;
+            if refusal { fs::write(root.join("refusal"), "")?; }
+            assert!(switch(root, next.clone(), Some(old.clone())).await.is_err());
+            assert!(root.join("alive").exists());
+            let saved = active(root,&id)?;
+            if refusal {
+                assert_eq!(saved.runtime.release, next.runtime.release);
+                assert!(saved.runtime.publication_pending);
+                assert_eq!(saved.runtime.previous.as_ref(), Some(&old.runtime.release));
+                assert_eq!(saved.runtime.recovery, "replace");
+                assert_eq!(saved.exposed()["runtime"]["unknown"], true);
+                assert_eq!(saved.exposed()["runtime"]["running"], false);
+                assert!(!root.join("published").exists());
+                assert!(lifecycle(root,&id,Change::Start).await.is_err());
+                fs::remove_file(root.join("blocked-stop"))?;
+                for marker in ["stale-image", "stale-release", "foreign", "unavailable"] {
+                    fs::write(root.join(marker),"")?;
+                    assert!(lifecycle(root,&id,Change::Reconcile).await.is_err());
+                    assert!(lifecycle(root,&id,Change::Stop).await.is_err());
+                    assert!(root.join("alive").exists() && !root.join("published").exists());
+                    fs::remove_file(root.join(marker))?;
+                }
+                let recovered = lifecycle(root,&id,Change::Reconcile).await?;
+                assert_eq!(recovered["runtime"]["release"], next.runtime.release);
+                assert!(!active(root, &id)?.runtime.publication_pending);
+                assert!(root.join("published").exists());
+            } else {
+                assert!(saved.runtime.running && !saved.runtime.publication_pending);
+                assert_eq!(saved.runtime.release, old.runtime.release);
+                assert!(root.join("published").exists());
+            }
+            verify_release(root, &id, &saved.runtime.release, &saved.config_version()).await?;
+            let receipt: Deployment = serde_json::from_slice(&fs::read(root.join("at-launch"))?)?;
+            assert_eq!(receipt.runtime.release, next.runtime.release);
+            assert!(receipt.runtime.publication_pending && receipt.runtime.targets.is_empty());
+            assert_eq!(receipt.runtime.previous.as_ref(), Some(&old.runtime.release));
+            let previous: Deployment = serde_json::from_slice(&fs::read(control_dir(root, &old).join("manifest.json"))?)?;
+            assert_eq!(previous.runtime.release, old.runtime.release);
+            lifecycle(root, &id, Change::Stop).await?;
+            assert!(!root.join("alive").exists());
+            Ok::<_,anyhow::Error>(())
+        }).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -518,8 +676,8 @@ async fn first_launch_receipt_handles_crash_before_run_and_successful_compensati
             assert!(switch(root, item.clone(), None).await.is_err());
             assert!(!root.join("alive").exists() && !file.exists());
             assert!(!deployment_index(root)?.contains_key(&id));
-            record_first_launch(root, &item)?;
-            assert!(record_first_launch(root, &item).is_err());
+            record_launch(root, &item, None)?;
+            assert!(record_launch(root, &item, None).is_err());
             assert!(deployment_index(root)?.contains_key(&id));
             assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
             assert!(active(root, &id)?.runtime.publication_pending);
@@ -708,6 +866,168 @@ async fn direct_publication_never_uses_an_old_stop_decision_or_a_partial_docker_
 }
 
 #[tokio::test]
+async fn long_compose_names_survive_launch_verification_recovery_and_stop() -> Result<()> {
+    for size in [39, 40, 64] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        SANDBOX.scope(root.into(), async {
+            let main = "a".repeat(size);
+            let worker = "b".repeat(size);
+            let yaml = format!("services:\n  {main}:\n    image: site:stable\n    pull_policy: never\n  {worker}:\n    image: jobs:stable\n    pull_policy: never\n");
+            let mut item = Deployment {
+                config: serde_json::from_value(json!({"project":"foo","instance":"prod","method":"compose","service":main,"source":"compose.yaml","compose_yaml":yaml}))?,
+                runtime: Runtime { release:"d".repeat(32), ..Default::default() },
+            };
+            item.config.validate()?;
+            let id = item.config.id();
+            let key = item.config.runtime();
+            fs::create_dir_all(control_dir(root, &item))?;
+            for (file, value) in [("key", &key),("main", &main),("worker", &worker)] {
+                fs::write(root.join(file), value)?;
+            }
+            fs::write(root.join("ids"), format!("{}\n{}\n", "a".repeat(64), "b".repeat(64)))?;
+            fs::write(root.join("image"), format!("sha256:{}", "e".repeat(64)))?;
+            fs::write(root.join("docker.sh"), r#"set -eu
+cd "$FIXTURE"
+key=$(cat key)
+image=$(cat image)
+case "$*" in
+  "image inspect "*) echo "$image" ;;
+  "tag "*|"compose "*"config -q") : ;;
+  "compose "*" up "*) touch alive ;;
+  "compose "*" ps --all --format "*)
+    for service in $(cat main) $(cat worker); do echo "$key-$service-1"; done ;;
+  "container inspect "*".State.Status"*)
+    case "$5" in a*) service=$(cat main) ;; b*) service=$(cat worker) ;; *) exit 2 ;; esac
+    [ ! -e stale-image ] || image=other
+    echo "$5|/$key-$service-1|$key|dddddddddddd|$key|$service|$image|running" ;;
+  "container inspect "*)
+    for service in $(cat main) $(cat worker); do echo "/$key-$service-1|$key|$service|true|172.18.0.4"; done ;;
+  "inspect --format "*".State.Status"*) echo 'running 0 healthy' ;;
+  "inspect --format "*) echo "$key" ;;
+  "ps --all --quiet "*|"compose "*" ps --all --quiet")
+    if [ -e alive ]; then cat ids; fi ;;
+  "compose "*" down "*) rm alive ;;
+  *) exit 2 ;;
+esac
+"#)?;
+            crate::containers::prepare(root, &mut item, Some(&digest(&yaml)), None, None).await?;
+            let mut live = switch(root, item, None).await?;
+            assert_eq!(live.runtime.targets.len(), 2);
+            for name in [&main,&worker] {
+                let target = format!("docker:{key}-{name}-1");
+                assert!(live.runtime.targets.contains(&target));
+                assert_eq!(crate::broker::unit(&target)?.1.len(), size + 25);
+                assert!(crate::broker::restart_target(&target).is_err());
+            }
+            verify_release(root, &id, &live.runtime.release, &live.config_version()).await?;
+            if size == 64 {
+                fs::write(root.join("stale-image"), "")?;
+                assert!(verify_release(root, &id, &live.runtime.release, &live.config_version()).await.is_err());
+                fs::remove_file(root.join("stale-image"))?;
+            }
+            live.runtime.publication_pending = true;
+            live.runtime.recovery = "start".into();
+            live.runtime.targets.clear();
+            save(root, &live)?;
+            let recovered = lifecycle(root, &id, Change::Reconcile).await?;
+            assert_eq!(recovered["runtime"]["running"],true);
+            assert_eq!(recovered["runtime"]["targets"].as_array().unwrap().len(),2);
+            lifecycle(root, &id, Change::Stop).await?;
+            assert!(!root.join("alive").exists() && !active(root, &id)?.runtime.running);
+            Ok::<_,anyhow::Error>(())
+        }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_source_requires_confirmed_stopped_processes_or_a_current_running_release()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    SANDBOX
+        .scope(root.into(), async {
+            let mut item = prepare(root, false)?;
+            item.config.domains.clear();
+            item.config.port = 0;
+            item.runtime.endpoint = None;
+            save(root, &item)?;
+            let id = item.config.id();
+            let stopped = crate::placement::identity(&item)?;
+            assert_eq!(check_worker_source(root, &id, &stopped).await?, true);
+            for marker in ["unavailable", "alive"] {
+                fs::write(root.join(marker), "")?;
+                assert!(
+                    check_worker_source(root, &id, &stopped).await.is_err(),
+                    "{marker}"
+                );
+                fs::remove_file(root.join(marker))?;
+            }
+            let mut pending = item.clone();
+            mark_launch(&mut pending, false);
+            save(root, &pending)?;
+            assert!(
+                check_worker_source(root, &id, &crate::placement::identity(&pending)?)
+                    .await
+                    .is_err()
+            );
+            item.runtime.running = true;
+            save(root, &item)?;
+            let live = crate::placement::identity(&item)?;
+            assert!(check_worker_source(root, &id, &live).await.is_err());
+            fs::write(root.join("alive"), "")?;
+            assert!(check_worker_source(root, &id, &stopped).await.is_err());
+            assert_eq!(check_worker_source(root, &id, &live).await?, true);
+            fs::write(root.join("stale-image"), "")?;
+            assert!(check_worker_source(root, &id, &live).await.is_err());
+            assert!(!fs::read_to_string(root.join("calls"))?.contains("stop --time"));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn worker_and_published_destination_both_require_the_installed_image() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    SANDBOX
+        .scope(root.into(), async {
+            let mut item = prepare(root, true)?;
+            for worker in [true, false] {
+                item.config.domains = if worker {
+                    vec![]
+                } else {
+                    vec!["app.example.test".into()]
+                };
+                item.config.port = if worker { 0 } else { 8080 };
+                item.runtime.endpoint = (!worker).then(|| "172.18.0.4:8080".into());
+                if !worker {
+                    let mut routes = routes::list(root)?;
+                    routes.get_mut("app.example.test").unwrap().target = "172.18.0.4:8080".into();
+                    fs::write(root.join("routes.json"), serde_json::to_vec(&routes)?)?;
+                }
+                save(root, &item)?;
+                let id = item.config.id();
+                let expected = item.config_version();
+                verify_release(root, &id, &item.runtime.release, &expected).await?;
+                for flag in ["stale-image", "foreign", "stale-release", "unavailable"] {
+                    fs::write(root.join(flag), "")?;
+                    assert!(
+                        verify_release(root, &id, &item.runtime.release, &expected)
+                            .await
+                            .is_err(),
+                        "{flag}, worker={worker}"
+                    );
+                    fs::remove_file(root.join(flag))?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn destination_requires_live_docker_bindings_for_public_http_and_udp() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -785,7 +1105,24 @@ fn mixed_compose_keeps_only_the_unchanged_registry_image_during_a_git_env_edit()
     let plan = crate::compose::plan(source, &next.config, "review")?;
     assert_eq!(plan.builds.len(), 1);
     let retained = crate::versions::retained_compose(root, &old, &next, source, &plan)?;
-    assert_eq!(retained, BTreeMap::from([("db".to_owned(), installed)]));
+    assert_eq!(
+        retained,
+        BTreeMap::from([("db".to_owned(), installed.clone())])
+    );
+    // Editing a different service must not re-resolve db. An explicit
+    // change of db's pull policy must invalidate just its own pin.
+    let revised = String::from_utf8_lossy(source).replace("agent:", "changed:");
+    next.runtime.revision = "d".repeat(40);
+    let revised_plan = crate::compose::plan(revised.as_bytes(), &next.config, "review")?;
+    let kept =
+        crate::versions::retained_compose(root, &old, &next, revised.as_bytes(), &revised_plan)?;
+    assert_eq!(kept, BTreeMap::from([("db".to_owned(), installed)]));
+    let revised = revised.replace("missing", "never");
+    let revised_plan = crate::compose::plan(revised.as_bytes(), &next.config, "review")?;
+    assert!(
+        crate::versions::retained_compose(root, &old, &next, revised.as_bytes(), &revised_plan)?
+            .is_empty()
+    );
     let mut preview = json!({"revision":next.runtime.revision});
     deploy_review::attach(&mut preview, root, &next.config, Some(source), None)?;
     let notice = preview["deployment_review"]["Образы Compose"]

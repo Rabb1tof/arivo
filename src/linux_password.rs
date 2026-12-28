@@ -48,6 +48,21 @@ fn review(
     )
 }
 
+// A UI hint, never a proof of eligibility: terminal_account still
+// verifies actual system ownership, UID, shell and login on every start.
+pub(crate) fn terminal_hint(user: &str, uid: u32) -> Option<Value> {
+    let reg = Registry::load(Path::new(HOMES)).ok()?;
+    Some(terminal_state(&reg, user, uid))
+}
+
+fn terminal_state(reg: &Registry, user: &str, uid: u32) -> Value {
+    let managed = reg
+        .users
+        .get(user)
+        .is_some_and(|u| u.uid == uid && u.shell == SHELL);
+    json!({"managed":managed,"password":managed && reg.password_set.contains(user)})
+}
+
 pub(crate) async fn terminal_account(user: &str, uid: u32) -> Result<()> {
     ensure!(
         directory::allowed(user) && (20000..60000).contains(&uid),
@@ -176,6 +191,8 @@ mod tests {
     #[test]
     fn managed_password_change_is_bound_to_login_state_and_shadow_revision() -> Result<()> {
         let (mut live, mut reg) = directory::tests::setup()?;
+        let uid = reg.users["lena"].uid;
+        assert_eq!(terminal_state(&reg, "lena", uid)["password"], false);
         let initial = review(&live, &reg, "lena", 10, 10, (2, 3, 4))?;
         assert_eq!(initial["changing"], false);
         assert!(review(&live, &reg, "lena", 10, 311, (2, 3, 4)).is_err());
@@ -186,6 +203,8 @@ mod tests {
         live.passwords.insert("lena".into(), "P".into());
         assert!(review(&live, &reg, "lena", 10, 12, (2, 3, 5)).is_err());
         reg.password_set.insert("lena".into());
+        assert_eq!(terminal_state(&reg, "lena", uid)["password"], true);
+        assert_eq!(terminal_state(&reg, "lena", uid + 1)["managed"], false);
         assert_eq!(
             review(&live, &reg, "lena", 10, 12, (2, 3, 5))?["changing"],
             true

@@ -243,6 +243,44 @@ def compose_cases(panel, project, source, native_source):
     return restored, rebound
 
 
+def long_compose_names(panel, prefix):
+    # Compose adds the project name, separators and replica number. Exercise
+    # both the primary and secondary targets on either side of 64 bytes.
+    removed = []
+    for size in (39, 40, 64):
+        services = ["a" * size, "b" * size]
+        yaml = "services:\n" + "".join(f"""  {service}:
+    image: arivo-test:local
+    pull_policy: never
+    init: true
+    command: ["/bin/busybox", "sleep", "600"]
+    stop_grace_period: 1s
+""" for service in services)
+        config = dict(project=f"{prefix}-long{size}", instance="prod", method="compose",
+                      service=services[0], source="compose.yaml", compose_yaml=yaml)
+        preview = mutate(panel, "preview", config=config)
+        app = mutate(panel, "deploy", config=config, preview=preview["hash"])
+        targets = app["runtime"]["targets"]
+        assert len(targets) == 2 and app["runtime"]["primary"] in targets
+        for target in targets:
+            name = target.removeprefix("docker:")
+            assert len(name) == size + 25
+            assert root("docker", "inspect", "-f", '{{index .Config.Labels "io.arivo.instance"}}', name) == key(app)
+        actual = projects(panel)[app["id"]]["runtime"]
+        assert actual["running"] and not actual.get("unknown")
+        assert mutate(panel, "verify-instance", id=app["id"], release=actual["release"]) is True
+        stopped = mutate(panel, "lifecycle", id=app["id"], action="stop")
+        assert not stopped["runtime"]["running"]
+        assert not root("docker", "ps", "-aq", "--filter", "label=io.arivo.instance=" + key(app))
+        restarted = mutate(panel, "lifecycle", id=app["id"], action="start")
+        assert restarted["runtime"]["running"]
+        remove(panel, restarted, True)
+        assert not root("docker", "ps", "-aq", "--filter", "label=io.arivo.instance=" + key(app))
+        removed.append(app)
+    print("ok  compose_primary_and_worker_names_of_39_40_64_bytes_are_manageable")
+    return tuple(removed)
+
+
 def restart_panel(panel, path):
     # Keep the existing CI owner. Never request a recovery code after restart.
     owner = json.loads(path.read_text())
@@ -282,6 +320,9 @@ def main():
         removed = native_cases(panel, prefix + "-native", native)
         removed += docker_cases(panel, prefix + "-docker")
         removed += compose_cases(panel, prefix + "-stack", stack, native)
+        removed += long_compose_names(panel, prefix)
+        from lab_docker_logs import main as verify_docker_logs
+        verify_docker_logs(panel)
         restart_panel(panel, fixture)
         assert set(projects(panel)) == before
         assert json.loads(root("arivo", "removals")) == panel.send("panel/removal-pending") == pending

@@ -75,6 +75,8 @@ module.exports = async function sshControls(browser) {
     password_users: {},
   };
   const config = {
+    addresses: ['192.0.2.10', '2001:db8::8'],
+    client_ip: '198.51.100.27',
     available: true,
     editable: true,
     settings,
@@ -94,6 +96,7 @@ module.exports = async function sshControls(browser) {
   };
   const account = {
     ...users[1],
+    terminal: { managed: true, password: false },
     key_management: true,
     keys: [],
     original: [],
@@ -228,6 +231,7 @@ module.exports = async function sshControls(browser) {
         case 'ssh-password-plan':
           return send(r, { user: d.user, plan: 'password-change', prepared: now, login: true });
         case 'ssh-password-apply':
+          account.terminal.password = true;
           return send(r, { applied: true });
         case 'ssh-diagnose':
           return send(r, {
@@ -279,11 +283,34 @@ module.exports = async function sshControls(browser) {
     await click('ssh-check-now');
     await click('ssh-accept');
     await by('#ssh-pending').waitFor({ state: 'hidden' });
-    assert.equal(writes[1].d.ticket, 'test');
+    await click('ssh-terminal-picker');
+    await field('user').selectOption('maria');
+    await submit();
+    await by('dialog [data-terminal-help]').filter({ hasText: 'ещё нет пароля Linux' }).waitFor();
+    assert.equal(await by('dialog [data-control]').count(), 0);
+    assert.equal(calls.filter((v) => v.op === 'ssh-terminal-open').length, 0);
+    await shot('ssh-terminal-needed');
+    await page.keyboard.press('Escape');
+    await page.goto(origin + '/#ssh-users');
     await click('ssh-access-start');
     await field('user').selectOption('maria');
     await submit();
     await by('#ssh-access').waitFor();
+    const cmd = by('#ssh-page [data-ssh-command]').first();
+    assert.equal(await cmd.innerText(), 'ssh maria@192.0.2.10');
+    assert(!(await cmd.innerText()).includes(host.name));
+    await by('#ssh-page .ssh-connect summary').first().click();
+    await by('#ssh-page [data-action=ssh-ip][data-id="2001:db8::8"]').click();
+    await by('#ssh-page [name=ssh-port]').fill('2200');
+    assert.equal(await cmd.innerText(), 'ssh -p 2200 maria@2001:db8::8');
+    const address = by('#ssh-page [name=ssh-ip]');
+    await address.fill('lab.example; command');
+    assert.ok(await by('#ssh-page [data-action=ssh-command]').isDisabled());
+    await address.fill('999.1.1.1');
+    assert.ok(await by('#ssh-page [data-action=ssh-command]').isDisabled());
+    await address.fill('192.0.2.50');
+    assert.equal(await cmd.innerText(), 'ssh -p 2200 maria@192.0.2.50');
+    await by('#ssh-page .ssh-connect summary').first().click();
     await shot('ssh-user');
     await click('ssh-new-key');
     assert.equal(await field('recovery').locator('option[value=boris]').count(), 0);
@@ -346,6 +373,24 @@ module.exports = async function sshControls(browser) {
     assert.equal(calls.find((c) => c.op === 'ssh-mfa-plan').d.verify_user, 'alex');
     await page.keyboard.press('Escape');
     await click('ssh-diagnose');
+    assert.equal(await field('source').inputValue(), 'mine');
+    assert(await field('address').isHidden());
+    await submit();
+    await by('dialog').getByText('Вход по паролю запрещён', { exact: true }).waitFor();
+    assert.equal(calls.filter((c) => c.op === 'ssh-diagnose').at(-1).d.address, config.client_ip);
+    await by('dialog [data-action=ssh-diagnose]').click();
+    await field('source').selectOption('terminal');
+    await shot('ssh-diagnosis');
+    await submit();
+    await by('dialog').getByText('Вход по паролю запрещён', { exact: true }).waitFor();
+    assert.deepEqual(calls.filter((c) => c.op === 'ssh-diagnose').at(-1).d, {
+      user: 'maria',
+      address: '127.0.0.1',
+      local_address: '127.0.0.1',
+      port: 22,
+    });
+    await by('dialog [data-action=ssh-diagnose]').click();
+    await field('source').selectOption('other');
     await field('address').fill('192.0.2.30');
     await submit();
     await by('dialog').getByText('Вход по паролю запрещён', { exact: true }).waitFor();
@@ -358,6 +403,13 @@ module.exports = async function sshControls(browser) {
     await submit();
     await by('[data-action=ssh-session-end]').waitFor({ state: 'hidden' });
     assert.equal(writes.at(-1).d.identity, 'test-identity');
+    await click('ssh-terminal');
+    await by('dialog [data-terminal-help]')
+      .filter({ hasText: 'по паролю в SSH выключен' })
+      .waitFor();
+    await page.keyboard.press('Escape');
+    config.users[1].password = true;
+    await page.reload();
     await click('ssh-terminal');
     await field('confirmed').check();
     await submit();
@@ -390,6 +442,95 @@ module.exports = async function sshControls(browser) {
     await by('dialog').getByText('Результат отзыва', { exact: true }).waitFor();
     assert.equal(writes.at(-1).d.action, 'revoke');
     assert.equal(writes.at(-1).d.id, key.id);
+    await page.keyboard.press('Escape');
+    const saved = writes.length;
+    const savedUsers = config.users;
+    Object.assign(config, {
+      settings: null,
+      editable: false,
+      users: [],
+      reason: 'На сервере задана собственная схема AuthenticationMethods.',
+      observed: {
+        ports: [2233],
+        methods: 'publickey,keyboard-interactive:pam',
+        interactive: true,
+        publickey: true,
+        password: false,
+        root: 'no',
+      },
+    });
+    await page.goto(origin + '/#ssh-users/maria');
+    const observed = by('[data-ssh-observed]');
+    await observed.waitFor();
+    assert.equal(
+      await by('[data-ssh-command]').first().innerText(),
+      'ssh -p 2233 maria@192.0.2.10',
+    );
+    assert.match(await observed.innerText(), /2233/);
+    assert.match(await observed.innerText(), /publickey,keyboard-interactive:pam/);
+    assert.equal(await by('[data-action=ssh-policy]').count(), 0);
+    assert.equal(await by('[data-action=ssh-user-policy]').count(), 0);
+    await by('[data-action=ssh-password]').waitFor();
+    await assertFit();
+    await shot('ssh-policy-readonly');
+    Object.assign(config, {
+      settings: { ...settings, key_only: true },
+      editable: true,
+      users: savedUsers,
+      reason: '',
+    });
+    await page.goto(origin + '/#ssh-users');
+    await click('ssh-policy');
+    await field('port').waitFor();
+    assert.equal(await field('password').count(), 0);
+    await page.keyboard.press('Escape');
+    await page.goto(origin + '/#ssh-users/maria');
+    await by('#ssh-access').waitFor();
+    await by('[data-action=ssh-password]').waitFor();
+    await by('[data-action=ssh-new-key]').waitFor();
+    assert.equal(await by('[data-action=ssh-user-policy],[data-action=ssh-factor]').count(), 0);
+    Object.assign(settings, { managed_keys: false, key_only: true });
+    Object.assign(config, {
+      settings,
+      editable: false,
+      prepare_root: true,
+      users: [],
+      reason: 'Подтверждён постоянный вход root.',
+    });
+    account.key_management = false;
+    await page.goto(origin + '/#ssh-users/maria/add-key');
+    await by('dialog').filter({ hasText: 'Перед первым ключом' }).waitFor();
+    await by('dialog').filter({ hasText: 'Проверять доступ будет root' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.goto(origin + '/#ssh-users');
+    await by('[data-action=ssh-policy][data-id=prepare]').first().click();
+    assert.equal(await field('admin').count(), 0);
+    assert.equal(await field('root').count(), 0);
+    await submit();
+    await field('keep').waitFor();
+    const setup = calls.filter((v) => v.op === 'ssh-config-plan').at(-1).d;
+    assert.equal(setup.verify_user, 'root');
+    assert.deepEqual(setup.changes, { managed_keys: true });
+    await page.keyboard.press('Escape');
+    assert.equal(writes.length, saved);
+    await assertFit();
+    await page.goto(origin + '/#ssh-users/maria/add-key');
+    await submit();
+    await field('keep').check();
+    await submit();
+    await by('#ssh-pending').waitFor();
+    config.pending.verified = true;
+    settings.managed_keys = true;
+    account.key_management = true;
+    await click('ssh-check-now');
+    await click('ssh-accept');
+    await field('key').waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(writes.filter((w) => w.op === 'ssh-key-apply').at(-1).d.action, 'revoke');
+    console.log(
+      'ok  a verified first SSH setup returns directly to the key editor without applying a key',
+    );
+    await require('./ssh_bulk_controls.cjs')(page, assertFit);
     assert.deepEqual(errors, []);
     api.check();
     await hits();

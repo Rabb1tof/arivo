@@ -218,6 +218,8 @@ module.exports = async function deploymentReview(browser) {
     });
     for (const [width, reason, description] of [
       [360, 'start', 'Первый запуск прерван'],
+      [360, 'replace', 'Смена релиза прервана'],
+      [1280, 'replace', 'Смена релиза прервана'],
       [1280, 'stop', 'Публикация снята, остановка не подтверждена'],
     ]) {
       await page.setViewportSize({ width, height: 800 });
@@ -226,7 +228,7 @@ module.exports = async function deploymentReview(browser) {
         publication_pending: true,
         running: true,
         recovery: reason,
-        unknown: reason === 'start',
+        unknown: reason === 'start' || reason === 'replace',
       });
       const count = reconciles.length;
       const dismiss = by('#deploy-dock [data-action=dismiss-task]:visible').first();
@@ -236,6 +238,11 @@ module.exports = async function deploymentReview(browser) {
       await page.goto(origin + '/#project/site%3Aprod');
       await by('#view [role=status]').filter({ hasText: description }).waitFor();
       assert.equal(await by('#view [data-action=stop]').count(), 1);
+      assert.equal(await by('#view [data-action=transfer]').count(), 0);
+      if (reason === 'replace') {
+        await by('#view').filter({ hasText: 'Версия не подтверждена' }).waitFor();
+        assert.doesNotMatch(await by('#view').innerText(), /release-a/);
+      }
       assert.equal(
         await by(
           '#view [data-action=start], #view [data-action=restart], #view .service-link, #view a[href="https://app.example.test"]',
@@ -553,6 +560,130 @@ module.exports = async function deploymentReview(browser) {
       ]);
       console.log(
         'ok  external proxy addresses require fresh owner confirmation before stopping the source',
+      );
+    }
+    {
+      const url = origin + '/api/v1/nodes/local/';
+      const single = {
+        ...app('rotation', '', []),
+        repo: '',
+        source: 'image:stable',
+        branch: '',
+        service: '',
+        method: 'docker',
+        config_version: 'a'.repeat(64),
+        log_rotation: { size_mib: 7, files: 4 },
+      };
+      const stack = {
+        ...app('stack', '', []),
+        runtime: { running: true, primary: 'docker:web', targets: ['docker:web', 'docker:helper'] },
+      };
+      await page.route(url + 'projects', (r) => r.fulfill({ json: [single, stack] }));
+      await page.route(url + 'services', (r) =>
+        r.fulfill({
+          json: {
+            control: true,
+            items: [
+              {
+                id: 'docker:external',
+                name: 'external',
+                kind: 'docker',
+                state: 'running',
+                running: true,
+                manage: false,
+              },
+            ],
+            version: 200,
+            warning: '',
+          },
+        }),
+      );
+      const reads = [],
+        previews = [],
+        deployments = [];
+      await page.route(url + 'docker-logs', (r) => {
+        const { id } = r.request().postDataJSON();
+        reads.push(id);
+        const info = {
+          id,
+          driver: 'json-file',
+          files: 4,
+          size_bytes: 7 * 1024 ** 2,
+          instance: single.id,
+          source: 'arivo',
+        };
+        if (id === 'docker:helper')
+          Object.assign(info, { driver: 'local', instance: stack.id, source: 'compose' });
+        if (id === 'docker:external')
+          Object.assign(info, { driver: 'journald', instance: null, source: 'external' });
+        return r.fulfill({ json: info });
+      });
+      await page.route(url + 'preview', (r) => {
+        const args = r.request().postDataJSON();
+        previews.push(args);
+        return r.fulfill({
+          json: {
+            changes: [],
+            deployment_review: { 'Ротация логов Docker': '7 МиБ × 4 → 12 МиБ × 2' },
+          },
+        });
+      });
+      await page.route(url + 'deploy', (r) => {
+        deployments.push(r.request().postDataJSON());
+        return r.fulfill({ json: single });
+      });
+      const slot = by('dialog [data-log-limits]');
+      await page.goto(origin + '/#workload/docker%3Aexternal');
+      await click('docker-storage');
+      await slot.filter({ hasText: 'системный журнал' }).waitFor();
+      assert.equal(await by('dialog [data-action=edit-log-rotation]').count(), 0);
+      assert.equal(await slot.locator('[data-action=go][data-id=cleanup]').count(), 1);
+      await page.keyboard.press('Escape');
+      await page.setViewportSize({ width: 360, height: 800 });
+      await page.goto(origin + '/#project/stack%3Aprod');
+      await by('#view:not([aria-busy]) .projectHeader').filter({ hasText: 'stack' }).waitFor();
+      await click('docker-storage');
+      const picker = by('dialog [name=log-container]');
+      await picker.waitFor({ state: 'attached' });
+      await slot.filter({ hasText: 'json-file' }).waitFor();
+      await picker.selectOption('docker:helper', { force: true });
+      await slot.filter({ hasText: 'из Compose' }).waitFor();
+      assert.match(await slot.innerText(), /local/);
+      assert.ok(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await page.keyboard.press('Escape');
+      await page.goto(origin + '/#project/rotation%3Aprod');
+      await by('#view:not([aria-busy]) .projectHeader').filter({ hasText: 'rotation' }).waitFor();
+      await click('docker-storage');
+      await slot.filter({ hasText: 'json-file' }).waitFor();
+      assert.match(await slot.innerText(), /28/);
+      await click('edit-log-rotation');
+      const size = by('#deploy-form [name=log_size_mib]');
+      const amount = by('#deploy-form [name=log_files]');
+      await size.waitFor();
+      assert.equal(await size.inputValue(), '7');
+      assert.equal(await amount.inputValue(), '4');
+      await size.fill('12');
+      await amount.fill('2');
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      const deploy = by('#deploy-form [type=submit]');
+      await deploy.click();
+      await deploy.filter({ hasText: 'Подтвердить запуск' }).waitFor();
+      assert.equal(deployments.length, 0);
+      assert.deepEqual(previews.at(-1).config.log_rotation, { size_mib: 12, files: 2 });
+      assert.match(await by('#map-preview').innerText(), /Старые логи/);
+      await page.setViewportSize({ width: 1280, height: 840 });
+      await amount.fill('3');
+      await deploy.click();
+      await deploy.filter({ hasText: 'Подтвердить запуск' }).waitFor();
+      assert.equal(deployments.length, 0);
+      await Promise.all([page.waitForRequest(url + 'deploy'), deploy.click()]);
+      await by('#deploy-form').waitFor({ state: 'detached' });
+      await by('#view:not([aria-busy]) .projectHeader').waitFor();
+      assert.equal(deployments.length, 1);
+      assert.deepEqual(deployments[0].config.log_rotation, { size_mib: 12, files: 3 });
+      assert.deepEqual(reads, ['docker:external', 'docker:web', 'docker:helper', 'docker:front']);
+      console.log(
+        'ok  Docker and Compose retention displays actual settings and applies only a fresh reviewed deployment',
       );
     }
     api.check();

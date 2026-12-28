@@ -139,6 +139,8 @@ pub(crate) struct Source {
     pub bytes: u64,
     pub free: u64,
     pub databases: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_logging: bool,
     pub release: String,
     pub identity: String,
     pub stamp: String,
@@ -247,6 +249,7 @@ impl Source {
                 && self.identity == other.identity
                 && self.request.target == other.request.target
                 && self.running == other.running
+                && self.custom_logging == other.custom_logging
                 && self.arch == other.arch
                 && self.compose == other.compose
                 && self.docker == other.docker
@@ -643,6 +646,7 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
         bytes,
         free,
         databases,
+        custom_logging: cfg.log_rotation.is_some() || !plan.declared_logs.is_empty(),
         images: pins,
     };
     info.validate()?;
@@ -960,6 +964,13 @@ mod tests {
         assert_eq!(candidate.mappings(), ["127.0.0.1:12444:8080"]);
         assert!(candidate.repo.is_empty() && candidate.connections.is_empty());
         assert_eq!(candidate.env, cfg.env);
+        let mut with_logs = cfg.clone();
+        with_logs.log_rotation = Some(crate::containers::logs::Rotation {
+            size_mib: 5,
+            files: 7,
+        });
+        let moved = req.private_config(&with_logs, source)?;
+        assert!(moved.log_rotation == with_logs.log_rotation);
         assert!(
             req.private_config(&cfg, b"services:\n  web:\n    build: .\n")
                 .is_err()

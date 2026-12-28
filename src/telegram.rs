@@ -104,6 +104,44 @@ async fn projects_for(
     Ok(serde_json::from_value(value)?)
 }
 
+// Keep the same precedence as web/instance-state.js. A running process
+// with an unconfirmed cutover is not a confirmed working publication.
+fn project_summary(host: &str, deployments: &[Value]) -> String {
+    let mut active = 0;
+    let rows = deployments
+        .iter()
+        .map(|d| {
+            let runtime = &d["runtime"];
+            let (mark, state) = if !field(runtime, "recovery").is_empty()
+                || runtime["publication_pending"] == true
+            {
+                ("🟠", "Нужна сверка состояния")
+            } else if runtime["unknown"] == true || !runtime["running"].is_boolean() {
+                ("❔", "Нет свежих данных")
+            } else if runtime["running"] == true {
+                active += 1;
+                ("🟢", "Работает")
+            } else {
+                ("⚪", "Остановлен")
+            };
+            let version = field(d, "version");
+            let id = field(d, "id");
+            if version.is_empty() {
+                format!("{mark} {id}\n{state}")
+            } else {
+                format!("{mark} {id}\n{state} · {version}")
+            }
+        })
+        .collect();
+    list(
+        &format!(
+            "📦 Инстансы · {host}\nРаботают {active} из {}",
+            deployments.len()
+        ),
+        rows,
+    )
+}
+
 async fn answer_for(
     node: &Node,
     fleet: &crate::fleet::Fleet,
@@ -191,31 +229,7 @@ async fn answer_for(
         ),
         "/projects" => {
             let deployments = projects_for(node, fleet, server).await?;
-            let active = deployments
-                .iter()
-                .filter(|d| d["runtime"]["running"] == true && d["runtime"]["unknown"] != true)
-                .count();
-            let title = format!(
-                "📦 Инстансы · {host}\nРаботают {active} из {}",
-                deployments.len()
-            );
-            let rows = deployments.iter().map(|d| {
-                let (mark, state) = if d["runtime"]["unknown"] == true {
-                    ("❔", "Нет свежих данных")
-                } else if d["runtime"]["running"] == true {
-                    ("🟢", "Работает")
-                } else {
-                    ("⚪", "Остановлен")
-                };
-                let version = field(d, "version");
-                let id = field(d, "id");
-                if version.is_empty() {
-                    format!("{mark} {id}\n{state}")
-                } else {
-                    format!("{mark} {id}\n{state} · {version}")
-                }
-            });
-            list(&title, rows.collect())
+            project_summary(host, &deployments)
         }
         "/top" => {
             let mut rows = s

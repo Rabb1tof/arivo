@@ -83,6 +83,12 @@ fn parameters(op: &Op, tool: bool) -> Value {
                     "clients":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Частные IPv4 и подсети CIDR клиентов без пересечений"},
                     "confirm":{"const":true}}});
             fields["config"]["properties"]["template"] = json!({"type":"string","description":"headscale требует один домен HTTPS и порт 8080. adguard-home требует bind, dns, порт 3000 и ADMIN_PASSWORD для первой установки"});
+            fields["config"]["properties"]["log_rotation"] = json!({
+                "type":"object","additionalProperties":false,"required":["size_mib","files"],
+                "description":"Docker и Compose. Размер и число файлов на контейнер при подтверждённом развёртывании. По умолчанию 10 МиБ × 3. Явные параметры logging в Compose имеют приоритет.",
+                "properties":{"size_mib":{"type":"integer","minimum":1,"maximum":1024},
+                "files":{"type":"integer","minimum":1,"maximum":100}}
+            });
             fields["edit"] = json!({"type":"boolean"});
             fields["update_id"] = json!({"type":"string","description":"Вместо config для обновления ранее проверенной версии. Передайте check из project-version. Для новых настроек нужен config и подтверждение владельца."});
             fields["check"] = json!({"type":"string","description":"Обязателен с update_id. Используйте точный результат project-version, если условия запуска не изменились."});
@@ -255,6 +261,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "git-rule" => &[("project", "string", true)],
         "save-rule" => &[("project", "string", true), ("rule", "object", true)],
         "services" => &[("refresh", "boolean", false)],
+        "docker-logs" => &[("id", "string", true)],
         "service-config" => &[
             ("monitor", "boolean", false),
             ("restart", "boolean", false),
@@ -437,6 +444,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "backup-create" => &[
             ("id", "string", true),
             ("release", "string", true),
+            ("lineage", "string", false),
             ("destination", "string", true),
             ("running", "boolean", true),
             ("confirm", "boolean", true),
@@ -566,8 +574,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("plan", "string", true),
             ("confirm", "boolean", true),
         ],
-        "save-cleanup" => &[("policy", "object", true)],
-        "cleanup-preview" => &[("only", "strings", false)],
+        "save-cleanup" => &[("policy", "object", true), ("expected", "object", false)],
+        "cleanup-preview" => &[("only", "strings", false), ("policy", "object", false)],
         "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
         "release-track" => &[("track", "string", true)],
         "start-release" => &[
@@ -736,6 +744,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
             if op.right == "delete" {
                 fields["confirm_name"] =
                     json!({"type":"string","description":"Повторите имя удаляемой записи"});
+            } else if op.right == "change" {
+                fields["confirm_name"] = json!({"type":"string","description":"Для повторного group-create при наличии previous_gid в плане проверьте правила доступа по имени и повторите имя группы"});
             }
         }
         "ssh-plan" | "ssh-apply" => {
@@ -886,7 +896,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "backup-status" => {
             fields["instances_offset"] = json!({"type":"integer","minimum":0,"description":"Список instances с id, count, latest, checked, protected. Перейдите к next_instances_offset, пока значение не равно null."});
             fields["id"] = json!({"type":"string","description":"Инстанс для списка копий в формате проект:инстанс. В instances перечислены доступные инстансы с архивами, в том числе удалённые."});
-            fields["offset"] = json!({"type":"integer","minimum":0,"description":"Ответ содержит items, offset, total и next_offset. Последняя страница возвращает null в next_offset."});
+            fields["offset"] = json!({"type":"integer","minimum":0,"description":"Ответ содержит items, offset, total и next_offset. Последняя страница возвращает null в next_offset. При backup_protocol=2 поле items[].lineage различает одноимённые установки. retention_pending означает сбой очистки, он не отменяет результат восстановления."});
             fields["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
         }
         "backup-create" | "backup-verify" => {
@@ -894,6 +904,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             if op.name == "backup-create" {
                 fields["running"] = json!({"type":"boolean","description":"Точное значение projects.runtime.running. true подтверждает временную остановку записи, false требует уже остановленный инстанс."});
                 fields["release"] = json!({"type":"string","description":"Текущий projects.runtime.release выбранного инстанса."});
+                fields["lineage"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"Идентификатор установки из projects.runtime.lineage. Для задания по расписанию обязателен."});
             }
         }
         "backup-save" => {
@@ -947,8 +958,8 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 "id":{"type":"string","description":"Идентификатор существующего задания. Для создания пропустите."},
                 "revision":{"type":"integer","minimum":0,"description":"При редактировании обязательна текущая версия из jobs. Для старого задания 0. Паузу меняет только job-pause."},
                 "window_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"Допустимое опоздание начала резервного копирования относительно слота. По умолчанию пять минут."},
-                "backup":{"type":"object","description":"Обязательно для action=backup. При сохранении сверяются release, running и destination. Для каждого запуска берётся свежий релиз, назначение и разрешение на простой сохраняются.","required":["release","running","destination"],"additionalProperties":false,
-                    "properties":{"release":{"type":"string"},"running":{"type":"boolean"},"destination":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
+                "backup":{"type":"object","description":"Обязательно для action=backup. Сверяются release и lineage из projects.runtime, running и destination. При обновлении релиза расписание сохраняется, при замене инстанса требуется новая сверка.","required":["release","lineage","running","destination"],"additionalProperties":false,
+                    "properties":{"release":{"type":"string"},"lineage":{"type":"string","pattern":"^[0-9a-f]{32}$"},"running":{"type":"boolean"},"destination":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
                 "action":{"enum":["updates","inventory","catalog","disks","cleanup","summary","backup"]},"instance":{"type":"string"},
                 "verify":{"type":"boolean"},"targets":{"type":"array","items":{"type":"string"}},"zone":{"type":"string"},"cron":{"type":"string"},"title":{"type":"string"}}});
         }

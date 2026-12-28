@@ -350,6 +350,7 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
             && job["paused"] == false
             && job["verify"] == goal.verify
             && job["backup"]["destination"] == target.destination
+            && job["backup"]["lineage"] == target.lineage
             && job["backup"]["running"] == target.running
         {
             row.state = "matched";

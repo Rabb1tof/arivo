@@ -179,7 +179,16 @@ async function run(browser) {
     await load('edge');
     assert.equal(await by('.port-row').count(), 4);
     assert.match(await by('#port-rows').textContent(), /Docker.*media/);
-    await screen('ports');
+    for (const width of [2560, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      const row = by('.port-row').first();
+      const incoming = await row.locator('[data-action=incoming-port]').boundingBox();
+      const settings = await row.locator('[data-action=port-bind]').boundingBox();
+      assert.equal(settings.y, incoming.y, 'TCP actions must stay in the same row');
+      assert.ok(settings.x > incoming.x);
+      await screen(width === 2560 ? 'ports-wide' : 'ports');
+    }
+    await page.setViewportSize({ width: 1280, height: 840 });
 
     const start = calls.length;
     await click('port-open');

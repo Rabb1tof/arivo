@@ -35,6 +35,7 @@ import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
+import { dockerStorage } from './docker-logs.js';
 import { controlButtons, unknownService } from './versions.js';
 import { submitTask } from './deployments.js';
 import { removeButton } from './instance-removal.js';
@@ -296,6 +297,7 @@ on('service-menu', async (id, el) => {
       ${open}
       ${button('service-view', s.kind === 'systemd' && state.accessVersion >= 6 ? 'Состояние, автозапуск и метрики' : 'Метрики', { id, symbol: 'monitor' })}
       ${button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control })}
+      ${inventory.control ? dockerStorage([s.id]) : ''}
       ${state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
       ${state.serverTools ? button('map-service', 'Связи', { id, symbol: 'projects' }) : ''}
       ${button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control })}
@@ -429,7 +431,7 @@ export async function workload(signal) {
     inspectUnit(svc, signal),
   ]);
   const isLive = svc.running;
-  const view = html`${heading(svc.name, html`<div class="actions">${open}${inventory.control && !isObserver() ? controlButtons(svc) : ''}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${settingsButton(svc, 'Настройки')}${svc.managed_by ? removeButton(svc.managed_by, { service: true }) : ''}</div>`)}
+  const view = html`${heading(svc.name, html`<div class="actions">${open}${inventory.control && !isObserver() ? controlButtons(svc) : ''}${button('show-logs', 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control })}${inventory.control ? dockerStorage([svc.id]) : ''}${settingsButton(svc, 'Настройки')}${svc.managed_by ? removeButton(svc.managed_by, { service: true }) : ''}</div>`)}
     ${unitPanel(svc, unit, inventory.control && !isObserver())}
     <section class="card pad">
       ${heading(series[currentMetric][0], rangePicker())}

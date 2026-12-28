@@ -136,7 +136,170 @@
 }
 
 .keep-days {
-  width: 90px;
+  width: 106px;
+  flex-shrink: 0;
+}
+.cleanChoice .row {
+  color: var(--text);
+  font-weight: 550;
+  line-height: 1.35;
+}
+.cleanChoice .switch {
+  flex: none;
+}
+.cleanChoice [hidden],
+#schedule-fields[hidden],
+#schedule-warning[hidden],
+#clean-stale:empty,
+[data-draft]:empty {
+  display: none;
+}
+.clean-scope {
+  display: block;
+  padding-top: 12px;
+}
+.clean-folders,
+.clean-last {
+  padding-top: 14px;
+}
+.clean-last {
+  border-top: 1px solid var(--rule);
+}
+.clean-folder {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+}
+.clean-folder-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  gap: 12px;
+}
+.clean-folder input,
+.clean-folder select {
+  min-width: 0;
+}
+#modal:has([data-form='clean']),
+#modal:has([data-clean-preview]) {
+  width: min(720px, 94vw);
+}
+#modal[open]:has([data-form='clean']) {
+  width: min(930px, 94vw);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+#modal [data-form='clean'] {
+  min-height: 0;
+  gap: 0;
+  display: flex;
+  flex-direction: column;
+}
+.clean-sources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 26px;
+}
+.clean-settings-body {
+  overflow: auto;
+  min-height: 0;
+  padding: 4px 12px 12px 2px;
+}
+.clean-controls {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.clean-controls [hidden] {
+  display: none;
+}
+.cleanChoice .keep-days {
+  width: 78px;
+}
+.cleanChoice .keep-days input {
+  padding-inline: 8px;
+}
+.cleanChoice .grow .row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+.cleanChoice .row .switch {
+  margin-top: 0;
+}
+.cleanChoice .grow {
+  min-width: 0;
+}
+.cleanChoice small {
+  margin-top: 7px;
+  line-height: 1.45;
+}
+.cleanRow.cleanChoice {
+  padding-block: 14px;
+}
+.clean-folder-top {
+  grid-template-columns: minmax(0, 1fr) 68px;
+}
+@media (max-width: 850px) {
+  .clean-sources {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+}
+@media (max-width: 560px) {
+  #schedule-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  #modal:has([data-form='clean']) .mb {
+    margin-bottom: 10px;
+  }
+  .clean-settings-body {
+    padding-right: 2px;
+  }
+  .cleanChoice .keep-days {
+    width: 64px;
+  }
+  .cleanChoice .grow .row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 7px;
+    overflow-wrap: anywhere;
+  }
+  .cleanChoice .grow .switch {
+    height: 20px;
+    width: 36px;
+  }
+  .clean-controls {
+    padding: 10px 0;
+  }
+}
+[data-draft]:not(:empty) {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+.cleanFile > :last-child {
+  text-align: right;
+  max-width: 35%;
+}
+@media (max-width: 520px) {
+  .keep-days {
+    width: 82px;
+  }
+  .cleanChoice .row {
+    font-size: 0.875rem;
+  }
+  .clean-folder-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .clean-controls .btn {
+    flex-grow: 1;
+  }
+  .cleanFile > :last-child {
+    font-size: 0.8rem;
+  }
 }
 .cleanRow > .grow > label {
   flex-wrap: wrap;

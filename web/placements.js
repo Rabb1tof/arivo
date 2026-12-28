@@ -22,6 +22,7 @@ import {
 } from './components.js';
 import { state, panel, call, go, refresh, requestId } from './client.js';
 import { nodeName, unavailable } from './targets.js';
+import { instanceState } from './instance-state.js';
 import { observePlacement } from './deployments.js';
 import { bindingLabel } from './container-ports.js';
 import { withData, migrationForm, migrationResult, rememberConfiguration } from './migration.js';
@@ -183,6 +184,8 @@ on('transfer', async (id, el) => {
   if (!el.isConnected || source !== state.node) return;
   const app = items.find((p) => p.id === id);
   if (!app) throw Error('Инстанс не найден');
+  if (['unknown', 'recovery'].includes(instanceState(app)))
+    throw Error('Состояние источника не подтверждено. Сначала сверьте исходный инстанс.');
   state.nodes = nodes;
   const from = nodes.find((n) => n.id === source);
   if (block(from)) throw Error(block(from));

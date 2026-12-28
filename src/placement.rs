@@ -164,6 +164,29 @@ fn validate_placement(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+const UNCERTAIN_SOURCE: &str =
+    "Состояние источника не подтверждено. Сначала сверьте исходный инстанс или остановите его";
+
+pub(crate) async fn checked_source(node: &Node, id: &str) -> Result<Deployment> {
+    let item = node.deployment(id).await?;
+    ensure!(
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+        UNCERTAIN_SOURCE
+    );
+    if item.config.port == 0 {
+        let _slot = node.write_slot().await?;
+        let verified = node
+            .broker
+            .run(crate::broker::Task::CheckWorkerSource {
+                id: id.into(),
+                identity: identity(&item)?,
+            })
+            .await?;
+        ensure!(verified == true, UNCERTAIN_SOURCE);
+    }
+    Ok(item)
+}
+
 async fn config_for(
     node: &Node,
     fleet: &Fleet,
@@ -178,10 +201,15 @@ async fn config_for(
         );
         let instance = id.context("Выберите исходный инстанс")?;
         let item = if server == "local" {
-            node.deployment(instance).await?
+            checked_source(node, instance).await?
         } else {
             fleet.transfer_source(server, instance).await?
         };
+        // A legacy agent may have sent a pending manifest without checking it.
+        ensure!(
+            !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+            UNCERTAIN_SOURCE
+        );
         let mark = identity(&item)?;
         let mut cfg = item.config;
         cfg.automatic = false;
@@ -264,14 +292,26 @@ impl Plan {
             current || !public,
             "Для проверки публикации обновите агент назначения до версии 0.18 или новее. Источник продолжает работать"
         );
+        let needs_image_proof = !public && self.method != Method::Systemd;
+        let upgrade = "Обновите агент назначения до 0.18.0-rc.2 или новее для проверки образов. Источник продолжает работать";
+        ensure!(current || !needs_image_proof, upgrade);
         let mut query = json!({"id":self.instance,"release":release});
         if current {
             query["expected_publication"] = json!([self.domains, self.publish, self.ports]);
-            if !self.domains.is_empty() {
+            if !self.domains.is_empty() || needs_image_proof {
                 query["review_external"] = json!(true);
             }
         }
         let verified = command(node, fleet, &step.node, "verify-instance", query).await?;
+        if needs_image_proof {
+            // Previous agents only confirmed the process name for private
+            // workers. Never stop the source on such an acknowledgement.
+            ensure!(
+                verified["verified"] == true && verified["images_verified"] == true,
+                upgrade
+            );
+            return Ok(None);
+        }
         if self.domains.is_empty() {
             ensure!(
                 verified == true,

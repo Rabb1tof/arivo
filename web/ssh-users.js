@@ -22,11 +22,11 @@ import { state, go, call, mutate, refresh } from './client.js';
 import { nodeName } from './targets.js';
 import { canListLinux } from './linux-accounts.js';
 import { attach, inspect, permitted, recoveryUsers, secure } from './ssh-screen.js';
-import { credentials, connections } from './ssh-credentials.js';
+import { credentials, connections, newKey } from './ssh-credentials.js';
 import { policyCard, watchPolicy } from './ssh-policy.js';
 import { protection } from './ssh-protection.js';
 import './ssh-bulk.js';
-import './ssh-terminal.js';
+import { terminal } from './ssh-terminal.js';
 
 const screens = new WeakMap();
 const plans = new WeakMap();
@@ -85,7 +85,7 @@ function sessions(list) {
         ${list.map(
           (v) =>
             html`<div class="list-row">
-              <div class="grow break">
+              <div class="grow break ssh-session-label">
                 <b>${v.user} · ${v.tty}</b><small>${v.time} · время сервера</small>
               </div>
               <span class="break">${v.ip || 'Адрес неизвестен'}</span>
@@ -150,7 +150,12 @@ on('ssh-copy-source', async () => {
 function access(info, ctx) {
   const legacy = !ctx.limitsKnown || permitted(ctx, 'ssh') || !ctx.owner;
   const extended = secure() && info.key_management;
-  const showTemporary = info.grants?.length || !extended;
+  const showTemporary =
+    info.grants?.length ||
+    (!extended &&
+      (!ctx.owner ||
+        !permitted(ctx, 'ssh-admin') ||
+        (!ctx.config?.editable && !ctx.config?.prepare_root)));
   return html`<div class="col" id="ssh-access">
     ${credentials(ctx)}
     ${
@@ -271,7 +276,8 @@ export async function sshUsers(signal) {
   const top = heading(
     info ? userTitle(info) + ' · ' + server(node) : server(node),
     html`<div class="actions">
-      ${!user && !ctx.config?.pending && writeAllowed() && (permitted(ctx, 'ssh-admin') || permitted(ctx, 'ssh') || !ctx.limitsKnown || !ctx.owner) ? primary('ssh-access-start', 'Выдать доступ', 'plus') : ''}
+      ${!user && !ctx.config?.pending && writeAllowed() && (permitted(ctx, 'ssh-admin') || permitted(ctx, 'ssh') || !ctx.limitsKnown || !ctx.owner) ? primary('ssh-access-start', 'Добавить ключ или выдать доступ', 'plus') : ''}
+      ${!user && ctx.owner ? button('ssh-terminal-picker', 'Веб-терминал', { symbol: 'terminal' }) : ''}
       ${!user && ctx.owner && secure() ? button('ssh-assignments', 'Выданные ключи') : ''}
       ${canListLinux() ? button('go', 'Пользователи и группы Linux', { id: 'linux-users' }) : ''}
       ${info ? button('go', 'Все пользователи SSH', { id: 'ssh-users' }) : ''}
@@ -288,6 +294,18 @@ export async function sshUsers(signal) {
       mount() {
         mount();
         screens.set($('#ssh-access'), ctx);
+        if (
+          ctx.owner &&
+          ctx.user === info.user &&
+          ['add-key', 'terminal'].includes(state.tab) &&
+          !ctx.config?.pending
+        ) {
+          const next = state.tab;
+          history.replaceState({ arivoNode: node }, '', '#ssh-users/' + encodeURIComponent(user));
+          state.tab = '';
+          if (next === 'add-key') newKey().catch((e) => toast(e.message));
+          else terminal();
+        }
       },
       dispose,
     };

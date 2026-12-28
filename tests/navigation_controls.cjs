@@ -237,9 +237,89 @@ module.exports = async function navigationControls(browser) {
     await submit();
     await by('[data-action=linux-user][data-id=reader]').waitFor();
     assert.deepEqual(applied, ['group-create', 'user-create']);
+    await by('[data-action=linux-key][data-id=reader]').waitFor();
+    await by('[data-action=linux-user][data-id=reader]').click();
+    await by('dialog [data-action=linux-key][data-id=reader]').waitFor();
+    await noOverflow();
+    await shot('linux-ssh-key');
+    await reply('nodes/local/ssh-users', () => ({ users: data.users, sessions: [] }));
+    await reply('nodes/local/ssh-access', () => ({
+      ...data.users[0],
+      grants: [],
+      sessions: [],
+      original: [],
+      audit: [],
+      history: [],
+    }));
+    await by('dialog [data-action=linux-key]').click();
+    await by('dialog [data-key-setup]').filter({ hasText: 'sudo arivo settings' }).waitFor();
+    assert.equal(new URL(page.url()).hash, '#ssh-users/reader');
+    await close();
     await page.goto(origin + '/#ssh-users/%40linux/groups');
     await by('[data-action=linux-group][data-id=readers]').waitFor();
     await noOverflow();
+    // An old reservation has no deletion proof. Show one inline reason,
+    // then offer a separate, server-checked name without applying it.
+    const old = 'Имя Linux занято или уже использовалось. Выберите другое.';
+    const groupPlan = base + 'nodes/local/linux-account-plan';
+    const groupApply = base + 'nodes/local/linux-account-apply';
+    const planned = [];
+    const planGroup = async (r) => {
+      const { action, name } = r.request().postDataJSON();
+      assert.equal(action, 'group-create');
+      planned.push(name);
+      if (name === 'legacy') return r.fulfill({ status: 400, json: { error: old } });
+      return r.fulfill({
+        json: {
+          operation: 'linux-account-apply',
+          name,
+          plan: 'group-choice',
+          prepared: 1234501,
+          summary: 'Создать группу ' + name + ' · новый GID 25004',
+          previous_gid: name === 'retired' ? 25003 : null,
+          number: 25004,
+          notice: 'Проверьте правила по имени группы.',
+        },
+      });
+    };
+    const updates = [];
+    const applyGroup = async (r) => {
+      const body = r.request().postDataJSON();
+      updates.push(body);
+      return r.fulfill({ json: { ok: true, applied: true, object: body.name } });
+    };
+    await page.route(groupPlan, planGroup);
+    await page.route(groupApply, applyGroup);
+    await by('[data-id=group-create]').first().click();
+    await field('name').fill('legacy');
+    await submit();
+    await by('.linux-field-warning').filter({ hasText: old }).waitFor();
+    await by('dialog [data-action=linux-other-name]').waitFor();
+    assert.equal((await by('dialog').innerText()).split(old).length, 2);
+    assert.equal(await field('name').inputValue(), 'legacy');
+    await action('linux-other-name').click();
+    assert.equal(await field('name').inputValue(), 'legacy-2');
+    assert.deepEqual(planned, ['legacy', 'legacy-2']);
+    assert.equal(await by('.linux-field-warning:visible').count(), 0);
+    assert.equal(updates.length, 0);
+    await field('name').fill('retired');
+    await submit();
+    await field('confirm_name').waitFor();
+    await field('confirm_name').fill('wrong');
+    await submit();
+    await by('dialog [role=alert]').filter({ hasText: 'имя' }).waitFor();
+    assert.equal(updates.length, 0);
+    await noOverflow();
+    await field('confirm_name').fill('retired');
+    await submit();
+    await by('#modal[open]').waitFor({ state: 'hidden' });
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].confirm_name, 'retired');
+    assert.equal(updates[0].plan, 'group-choice');
+    assert.equal(updates[0].gid, undefined);
+    await page.unroute(groupPlan, planGroup);
+    await page.unroute(groupApply, applyGroup);
+    await ready();
     await page.goto(origin + '/#linux-users/create-ssh');
     await field('to_ssh').waitFor();
     assert((await field('login').isChecked()) && (await field('to_ssh').isChecked()));
@@ -368,6 +448,19 @@ module.exports = async function navigationControls(browser) {
     assert.equal(api.commands('template-plan').length, 0);
     await action('inbox').click();
     const missing = by('[data-notice=event-1]');
+    await missing.waitFor();
+    const dialog = by('#modal[open]');
+    const box = await dialog.boundingBox();
+    await page.mouse.click(box.x + 12, box.y + 14);
+    await page.mouse.move(box.x + 30, box.y + 32);
+    await page.mouse.down();
+    await page.mouse.move(7, 7);
+    await page.mouse.up();
+    assert.ok(await dialog.isVisible());
+    await page.mouse.click(7, 7);
+    await dialog.waitFor({ state: 'hidden', timeout: 1500 });
+    assert.equal(new URL(page.url()).hash, '#overview');
+    await action('inbox').click();
     await missing.getByText(/Сервер недоступен/).waitFor();
     assert.equal(await missing.locator('[data-action=notice-open]').count(), 0);
     assert.equal(await by('[data-notice=event-2] [data-action=notice-open]').count(), 1);
@@ -378,6 +471,43 @@ module.exports = async function navigationControls(browser) {
     await menu.selectOption('local');
     await ready();
     console.log('ok  a late job or Git reply cannot discard a new draft or check the wrong server');
+    const historyQueries = [];
+    await reply('nodes/local/access-log-settings', () => ({
+      settings: { enabled: true, full_ip: true, user_agent: true },
+    }));
+    await reply('nodes/local/access-log*', (body) => {
+      if (!Object.hasOwn(body, 'host'))
+        return { settings: { enabled: true, full_ip: true, user_agent: true } };
+      historyQueries.push(body);
+      return { items: [], before: historyQueries.length * 100 };
+    });
+    await page.goto(origin + '/#requests/domain/one.example.test');
+    const earlier = action('request-older');
+    await earlier.waitFor();
+    await earlier.click();
+    await action('request-newest').waitFor();
+    assert.equal(historyQueries.at(-1).before, 100);
+    const filters = by('[data-form=request-filters]');
+    await filters.locator('[name=host]').fill('two.example.test');
+    await earlier.click();
+    await by('#request-entries .actions [data-action=request-newest]').waitFor({
+      state: 'hidden',
+      timeout: 1500,
+    });
+    assert.equal(historyQueries.at(-1).host, 'two.example.test');
+    assert.ok(!Object.hasOwn(historyQueries.at(-1), 'before'));
+    await filters.locator('summary').click();
+    for (const [name, value] of [
+      ['instance', 'svc:staging'],
+      ['from', '2026-03-10T12:15'],
+    ]) {
+      await filters.locator('[name=' + name + ']').fill(value);
+      const old = await earlier.elementHandle();
+      await earlier.click();
+      await page.waitForFunction((el) => !el.isConnected, old);
+      assert.ok(!Object.hasOwn(historyQueries.at(-1), 'before'));
+    }
+    console.log('ok  a changed filter restarts paging and outside click dismisses just the dialog');
     await page.goto(origin + '/#deploy');
     const project = by('#deploy-form [name=project]');
     await project.fill('pending-work');

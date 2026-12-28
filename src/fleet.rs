@@ -342,9 +342,18 @@ impl Fleet {
         let value = link
             .request("transfer-source", &json!({"id":instance}))
             .await?;
+        Self::decode_transfer_source(value, instance)
+    }
+
+    fn decode_transfer_source(value: Value, instance: &str) -> Result<crate::deploy::Deployment> {
+        let worker_checked = value["worker_checked"] == true;
         let item: crate::deploy::Deployment =
             serde_json::from_value(value).context("Не удалось прочитать конфигурацию инстанса")?;
         ensure!(item.config.id() == instance, "Изменился исходный инстанс");
+        ensure!(
+            item.config.port != 0 || worker_checked,
+            "Для проверки фоновой задачи обновите исходный агент до 0.18.0-rc.2 или новее"
+        );
         Ok(item)
     }
 
@@ -382,9 +391,18 @@ impl Fleet {
                 "Обновите агент до 0.18.0 для сверки инстанса и его адресов"
             );
         }
-        if !Self::at_least(&link.version, (0, 18, 0)) {
+        if op == "docker-logs"
+            || matches!(op, "deploy" | "preview") && data["config"].get("log_rotation").is_some()
+        {
+            ensure!(
+                crate::containers::logs::supported(&link.version),
+                "Для настройки ротации логов Docker обновите агент до 0.18.0-rc.2 или новее"
+            );
+        }
+        if !crate::backups::supports_retention(&link.version) {
             match op {
-                "backup-create" | "backup-verify" => bail!(crate::backups::UPGRADE),
+                "backup-create" | "backup-verify" | "backup-trim" | "backup-refresh"
+                | "backup-save" => bail!(crate::backups::UPGRADE),
                 "backup-status" => {
                     let mut status = link.request(op, data).await?;
                     crate::backups::mark_legacy(&mut status);
@@ -522,6 +540,17 @@ impl Fleet {
                 "Обновите агент до 0.11.0 для проверки аккаунта и ключей Git"
             );
         }
+        if op == "access-log-save"
+            && (data["settings"]["user_agent_raw"] == true || data["clear_agent_headers"] == true)
+            || matches!(op, "access-log" | "access-log-full")
+                && data["include_user_agent_raw"] == true
+        {
+            let required = semver::Version::parse("0.18.0-rc.2")?;
+            ensure!(
+                semver::Version::parse(&link.version).is_ok_and(|v| v >= required),
+                "Обновите агент до 0.18.0-rc.2 или новее для работы со строками User-Agent"
+            );
+        }
         if op == "access-log-save" && data["settings"]["user_agent"] == true {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 0)),
@@ -595,7 +624,25 @@ impl Fleet {
                 json!(crate::trace::Trace::current()),
             );
         }
-        link.request(op, &payload).await
+        let reply = link.request(op, &payload).await?;
+        if matches!(op, "remove-instance" | "lifecycle")
+            && reply["removed"] == true
+            && let Some(lineage) = reply["lineage"].as_str()
+        {
+            let node = id.to_owned();
+            let instance = crate::util::field(data, "id").to_owned();
+            let lineage = lineage.to_owned();
+            if let Err(error) = self
+                .db
+                .finish_write(move |db| crate::backups::detach_jobs(db, &node, &instance, &lineage))
+                .await
+            {
+                // Removal has already committed. The scheduler checks this
+                // identity independently, even after a lost removal reply.
+                crate::trace::Trace::failure("backup-schedule", &error);
+            }
+        }
+        Ok(reply)
     }
     fn needs_git_verification(data: &Value) -> bool {
         match data["action"].as_str() {
@@ -847,6 +894,7 @@ impl Fleet {
                             )? == 1,
                             "Доступ агента уже отозван"
                         );
+                        crate::notify::retire_node(&tx,&device.id)?;
                         let count = Self::deactivate_rules(&tx, &device.id, &device.name)?;
                         let probes = tx.execute(
                             "UPDATE kv SET v=json_set(v,'$.paused',json('true'),'$.worker',NULL,
@@ -1325,8 +1373,11 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                                 trace.scope(tunnel.dispatch(&node,data)).await
                             }else if f.kind=="transfer-source" {
                                 // This frame is checked against the agent's own control grant above.
-                                match node.deployment(crate::util::field(&data,"id")).await {
-                                    Ok(item)=>serde_json::to_value(item).map_err(Into::into),
+                                match crate::placement::checked_source(&node,crate::util::field(&data,"id")).await {
+                                    Ok(item)=>serde_json::to_value(&item).map(|mut value| {
+                                        if item.config.port == 0 { value["worker_checked"]=json!(true); }
+                                        value
+                                    }).map_err(Into::into),
                                     Err(e)=>Err(e)
                                 }
                             }else if f.kind=="care-receipt"{
@@ -1361,6 +1412,28 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_transfer_source_may_only_copy_settings_without_worker_verification_for_web_apps()
+    -> Result<()> {
+        let item = crate::deploy::Deployment {
+            config: serde_json::from_value(
+                json!({"method":"docker","project":"site","instance":"prod","source":"app:stable"}),
+            )?,
+            runtime: Default::default(),
+        };
+        let mut input = json!(item);
+        for running in [false, true] {
+            input["runtime"]["running"] = json!(running);
+            assert!(Fleet::decode_transfer_source(input.clone(), "site:prod").is_err());
+        }
+        input["worker_checked"] = json!(true);
+        Fleet::decode_transfer_source(input.clone(), "site:prod")?;
+        input["worker_checked"] = Value::Null;
+        input["config"]["port"] = json!(8080);
+        Fleet::decode_transfer_source(input, "site:prod")?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn direct_binding_flags_never_reach_a_legacy_link_but_owner_ui_stays_compatible()
     -> Result<()> {
@@ -1397,6 +1470,36 @@ mod tests {
                 .await
                 .insert(server.into(), link.clone());
             let mut query = json!({"id":"shop:prod","publish":0,"request_id":uuid::Uuid::new_v4()});
+            for action in [
+                "backup-create",
+                "backup-verify",
+                "backup-trim",
+                "backup-refresh",
+                "backup-save",
+            ] {
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &query),
+                )
+                .await?
+                .unwrap_err();
+                assert_eq!(refusal.to_string(), crate::backups::UPGRADE);
+                assert!(
+                    requests.try_recv().is_err(),
+                    "an old agent received {action}"
+                );
+            }
+            for action in ["docker-logs", "preview", "deploy"] {
+                let input = json!({"id":"docker:worker","config":{"log_rotation":{"size_mib":7,"files":4}}});
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &input),
+                )
+                .await?
+                .unwrap_err();
+                assert!(refusal.to_string().contains("0.18.0-rc.2"));
+                assert!(requests.try_recv().is_err());
+            }
             if version != "0.18.0-rc.1" {
                 for (field, input) in [
                     ("direct_running", json!(false)),

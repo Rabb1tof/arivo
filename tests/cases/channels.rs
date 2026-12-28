@@ -278,7 +278,16 @@ async fn discord_daily_summary_sends_one_confirmed_png_only_when_enabled() -> Re
         }}))?;
         db.save("channels", &cfg).await?;
         let message = summary(&sample(now()));
-        send_messages(&db, &rules, "local", vec![(topic, message.clone())]).await?;
+        queue_periodic(
+            &db,
+            &rules,
+            "local",
+            topic,
+            format!("test:{topic}"),
+            json!(charts),
+            message.clone(),
+        )
+        .await?;
         assert!(n.drain(&node, &fleet, "discord").await?);
         let (uri, headers, bytes) = rx.try_recv()?;
         assert_eq!(uri.query(), Some("wait=true"));
@@ -415,16 +424,17 @@ async fn one_full_queue_still_allows_other_recipients() -> Result<()> {
         .into(),
         ..Default::default()
     };
-    assert!(
-        send_messages(
-            &db,
-            &rules,
-            "local",
-            vec![("urgent", "deploy failed".into())]
-        )
-        .await
-        .is_err()
-    );
+    queue_periodic(
+        &db,
+        &rules,
+        "local",
+        "urgent",
+        "deploy-error".into(),
+        json!(1),
+        "deploy failed".into(),
+    )
+    .await?;
+    assert_eq!(db.run(|c|Ok(c.query_row("SELECT count(*) FROM deliveries WHERE message='deploy failed' AND channel='webhook' AND state='deferred'",[],|r|r.get::<_,i64>(0))?)).await?,1);
     let count=db.run(|c|Ok(c.query_row("SELECT count(*) FROM deliveries WHERE message='deploy failed' AND channel IN ('telegram','mail')",[],|r|r.get::<_,i64>(0))?)).await?;
     assert_eq!(count, 2);
     Ok(())

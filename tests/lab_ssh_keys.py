@@ -303,6 +303,7 @@ PidFile /etc/ssh/test.pid
 UsePAM yes
 UseDNS no
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 PermitRootLogin no
 AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/arivo-keys/%u-%U
 PasswordAuthentication no

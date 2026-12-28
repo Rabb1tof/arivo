@@ -17,12 +17,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "cleanup_schedule.rs"]
+mod schedule;
+#[path = "cleanup_server.rs"]
+mod server;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Policy {
     mode: String,
     days: [i64; 4],
     selected: [bool; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<server::Sources>,
     weekday: u8,
     hour: u8,
     minute: u8,
@@ -33,6 +40,7 @@ impl Default for Policy {
             mode: "off".into(),
             days: [14, 30, 7, 30],
             selected: [true, false, true, false],
+            server: None,
             weekday: 7,
             hour: 4,
             minute: 0,
@@ -40,6 +48,9 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    pub(crate) fn host_files(&self) -> bool {
+        self.server.is_some()
+    }
     pub(crate) fn automatic(&self) -> bool {
         self.mode == "auto"
     }
@@ -55,22 +66,17 @@ impl Policy {
             self.days.iter().all(|d| (1..=3650).contains(d)),
             "Срок хранения от 1 до 3650 дней"
         );
+        if let Some(server) = &self.server {
+            server.validate()?;
+        }
         ensure!(
-            self.mode != "auto" || self.selected.iter().any(|b| *b),
+            self.mode == "off" || self.host_files() || self.selected.iter().any(|b| *b),
             "Выберите категории для очистки"
         );
         Ok(())
     }
     fn due(&self, t: i64) -> bool {
-        if self.mode == "off" {
-            return false;
-        }
-        let Some(local) = crate::util::moscow_time(t) else {
-            return false;
-        };
-        (self.weekday == 0 || self.weekday == local.weekday().number_from_monday())
-            && self.hour == local.hour()
-            && self.minute == local.minute()
+        self.slot(t).is_some_and(|slot| t - slot < 60)
     }
 }
 #[derive(Serialize)]
@@ -106,9 +112,12 @@ impl Candidate {
                 paths.push(p);
             }
         }
-        let bytes = paths.iter().try_fold(0u64, |sum, path| {
-            total(path, 0, &mut 100_000, &mut signature).map(|size| sum.saturating_add(size))
-        })?;
+        let bytes = paths
+            .iter()
+            .try_fold(0u64, |sum, path| {
+                total(path, 0, &mut 100_000, &mut signature).map(|size| sum.saturating_add(size))
+            })
+            .map_err(|e| anyhow::anyhow!("{owner} · {name}. {e}"))?;
         let id = data_encoding::HEXLOWER.encode(&signature.finalize());
         let kind = if version.is_some() { 3 } else { 2 };
         let mut name = format!(
@@ -208,6 +217,9 @@ fn discover_files(
         (0, "archives", &[".log.gz", ".log.old"][..]),
         (2, "cache", &[".part", ".tmp"][..]),
     ] {
+        if !rules.selected[kind] {
+            continue;
+        }
         let dir = root.join(folder);
         if !dir.is_dir() {
             continue;
@@ -243,6 +255,9 @@ fn discover_files(
                 tags: BTreeMap::new(),
             });
         }
+    }
+    if !rules.selected[2] && !rules.selected[3] {
+        return Ok(out);
     }
     for dir in directories(&root.join("instances"))? {
         // A missing active.json is not evidence that a transfer failed
@@ -337,7 +352,7 @@ fn discover_files(
             }
             let manifest = rel.join("manifest.json");
             if manifest.try_exists()? {
-                if !activated {
+                if !rules.selected[3] || !activated {
                     continue;
                 }
                 let item: Deployment =
@@ -351,7 +366,8 @@ fn discover_files(
                     name.to_owned(),
                     item.config.version.clone(),
                 ));
-            } else if !protected.contains(name)
+            } else if rules.selected[2]
+                && !protected.contains(name)
                 && age(&fs::symlink_metadata(&rel)?) >= rules.days[2]
             {
                 out.push(Candidate::release(
@@ -507,7 +523,17 @@ pub(crate) async fn selected(
         items.extend(images(&rules, root).await?);
     }
     items.retain(|v| rules.selected[v.kind]);
-    items.sort_by(|a, b| a.id.cmp(&b.id));
+    #[cfg(test)]
+    let base = &root.join("host");
+    #[cfg(not(test))]
+    let base = Path::new("/");
+    let inspection = rules
+        .server
+        .as_ref()
+        .map(|settings| server::scan(base, settings, &mut items))
+        .transpose()?;
+    // The single journal action must remain visible even on a large host.
+    items.sort_by_key(|item| (item.kind != server::JOURNAL, item.id.clone()));
     let remaining = items.len().saturating_sub(1000);
     let all = digest(serde_json::to_vec(&(&rules, &items))?);
     items.truncate(1000);
@@ -529,6 +555,7 @@ pub(crate) async fn selected(
     } else {
         all.clone()
     };
+    let journal = items.iter().find(|c| c.kind == server::JOURNAL);
     let bytes = items
         .iter()
         .map(|c| c.bytes)
@@ -549,7 +576,8 @@ pub(crate) async fn selected(
                 );
             }
         }
-        for candidate in &items {
+        server::remove(base, &items)?;
+        for candidate in items.iter().filter(|c| c.kind < server::JOURNAL) {
             if candidate.kind == 1 {
                 output(
                     program("/usr/bin/docker").args(["image", "rm", &candidate.id]),
@@ -569,10 +597,17 @@ pub(crate) async fn selected(
                 }
             }
         }
-        return Ok(json!({"count":items.len(),"bytes":bytes,"remaining":remaining}));
+        let journal_freed = if let Some(action) = journal {
+            server::rotate(base, action.age).await?
+        } else {
+            None
+        };
+        return Ok(
+            json!({"count":items.len(),"bytes":bytes,"remaining":remaining,"journal_done":journal.is_some(),"journal_freed":journal_freed}),
+        );
     }
     Ok(
-        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"selectable":true,"protected":protected}),
+        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"selectable":true,"protected":protected,"server":inspection,"journal":journal.is_some()}),
     )
 }
 impl Node {
@@ -596,12 +631,20 @@ impl Node {
         };
         let policy: Policy = self.db.load("cleanup").await?.unwrap_or_default();
         match op {
-            "cleanup-policy" => Ok(
-                json!({"policy":policy,"events":self.db.events(Some("cleanup".into()),12).await?}),
-            ),
+            "cleanup-policy" => self.cleanup_status(now()).await,
             "save-cleanup" => {
+                if let Some(expected) = data.get("expected") {
+                    ensure!(
+                        serde_json::from_value::<Policy>(expected.clone())? == policy,
+                        "Настройки уже изменились. Обновите страницу и сверьте правила"
+                    );
+                }
                 let policy: Policy = serde_json::from_value(data["policy"].clone())?;
                 policy.validate()?;
+                if policy.host_files() && policy.mode != "off" {
+                    self.require_feature(crate::local_policy::Feature::HostCleanup)
+                        .await?;
+                }
                 if policy.automatic() {
                     ensure!(
                         self.broker.enabled(),
@@ -617,6 +660,7 @@ impl Node {
                         let tx = db.transaction()?;
                         crate::store::put(&tx, "cleanup", &next)?;
                         crate::store::put(&tx, "cleanup-revision", &revision)?;
+                        crate::store::put(&tx, "cleanup-since", &now())?;
                         tx.commit()?;
                         Ok(())
                     })
@@ -637,6 +681,18 @@ impl Node {
                 Ok(json!(true))
             }
             "cleanup-preview" | "cleanup-run" => {
+                let draft = data.get("policy");
+                ensure!(
+                    draft.is_none() || op == "cleanup-preview" && data.get("only").is_none(),
+                    "Из черновика можно получить только список без удаления"
+                );
+                let policy = if let Some(value) = draft {
+                    let p: Policy = serde_json::from_value(value.clone())?;
+                    p.validate()?;
+                    p
+                } else {
+                    policy
+                };
                 let _slot = self.jobs.try_acquire().context("Задание уже выполняется")?;
                 let confirm = if op == "cleanup-run" {
                     Some(field(&data, "confirmed").to_owned())
@@ -661,7 +717,16 @@ impl Node {
                         confirm,
                     }
                 };
-                let r = self.broker.run(task).await?;
+                let mut r = self.broker.run(task).await?;
+                if draft.is_some() {
+                    let obj = r
+                        .as_object_mut()
+                        .context("Не удалось получить предпросмотр")?;
+                    obj.remove("confirmed");
+                    obj.remove("snapshot");
+                    obj.insert("selectable".into(), json!(false));
+                    obj.insert("draft".into(), json!(true));
+                }
                 if op == "cleanup-run" {
                     self.db
                         .audit("cleanup", format!("Удалено объектов: {}", r["count"]))
@@ -671,59 +736,6 @@ impl Node {
             }
             _ => bail!("Недоступно"),
         }
-    }
-    pub async fn cleanup_tick(&self) -> Result<()> {
-        self.cleanup_at(now()).await
-    }
-    async fn cleanup_at(&self, ts: i64) -> Result<()> {
-        let (rules, revision) = self.cleanup_settings().await?;
-        if !rules.due(ts) || self.db.load::<i64>("last_cleanup").await? == Some(ts / 60) {
-            return Ok(());
-        }
-        let _slot = self.jobs.try_acquire().context("Узел занят")?;
-        self.db.save("last_cleanup", &(ts / 60)).await?;
-        let r = self
-            .broker
-            .run(Task::Cleanup {
-                rules: rules.clone(),
-                confirm: None,
-            })
-            .await?;
-        if rules.automatic() {
-            let _admission = self.cleanup_gate.lock().await;
-            let (current, current_revision) = self.cleanup_settings().await?;
-            if !current.automatic() || current != rules || current_revision != revision {
-                self.db
-                    .audit(
-                        "cleanup",
-                        "Автоочистка отменена. Во время проверки изменились правила.",
-                    )
-                    .await?;
-                return Ok(());
-            }
-            let result = self
-                .broker
-                .run(Task::AutoCleanup {
-                    rules: current,
-                    confirm: crate::util::text(&r, "confirmed")?.into(),
-                })
-                .await?;
-            drop(_admission);
-            self.db
-                .audit(
-                    "cleanup",
-                    format!("Автоочистка · удалено объектов: {}", result["count"]),
-                )
-                .await?;
-        } else {
-            self.db
-                .audit(
-                    "cleanup",
-                    format!("Отчёт · объектов: {}, байт: {}", r["count"], r["bytes"]),
-                )
-                .await?
-        }
-        Ok(())
     }
 }
 

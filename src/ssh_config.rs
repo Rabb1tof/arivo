@@ -16,8 +16,8 @@ use std::{
 
 #[path = "ssh_config_policy.rs"]
 mod policy;
-pub(crate) use policy::guard_linux;
 use policy::{Account, Binding, Effective, Factor, Overlay};
+pub(crate) use policy::{guard_group_reuse, guard_linux};
 #[path = "ssh_config_host.rs"]
 mod host;
 #[path = "ssh_config_mfa.rs"]
@@ -81,15 +81,42 @@ impl Snapshot {
             .context("Оставьте открытым SSH-подключение по постоянному ключу и повторите проверку")
     }
 
-    fn public(&self) -> Value {
-        let eligible = self
-            .users
+    fn has_admin(&self) -> bool {
+        self.users
             .iter()
-            .any(|u| u.admin && u.key && u.verified && u.allowed && u.mfa.is_none());
+            .any(|u| u.admin && u.key && u.verified && u.allowed && u.mfa.is_none())
+    }
+
+    // A brand new machine may have a single permanent root key. It is
+    // acceptable evidence for appending the separate source once, never for
+    // replacing any authentication policy or changing root's own access.
+    fn prepare_root(&self) -> bool {
+        !self.has_admin()
+            && !self.effective.settings.managed_keys
+            && matches!(
+                self.effective.settings.root.as_str(),
+                "yes" | "prohibit-password"
+            )
+            && self.users.iter().any(|u| {
+                u.uid == 0
+                    && u.name == "root"
+                    && u.home == Path::new("/root")
+                    && u.allowed
+                    && u.key
+                    && u.verified
+                    && u.mfa.is_none()
+            })
+    }
+
+    fn public(&self) -> Value {
+        let eligible = self.has_admin();
+        let prepare_root = self.prepare_root();
         let reason = if eligible {
             ""
+        } else if prepare_root {
+            "Подтверждён постоянный вход root. Сейчас можно только подключить ключи Arivo. Для других настроек нужен обычный администратор sudo."
         } else {
-            "Откройте и не закрывайте SSH-сеанс обычного администратора sudo с постоянным ключом. Затем обновите проверку."
+            "Войдите по постоянному ключу обычного администратора sudo и оставьте сеанс открытым. Затем обновите проверку."
         };
         let mut diagnostics = vec![
             "Служба ssh.service запущена. Конфигурация проверена через sshd -t и sshd -T."
@@ -100,8 +127,18 @@ impl Snapshot {
         }
         if !self.effective.settings.managed_keys {
             diagnostics.push("Основные файлы SSH остаются на месте. Для выдачи ключей Arivo можно подключить отдельный источник.".into())
+            ;
+            if !eligible
+                && !prepare_root
+                && matches!(
+                    self.effective.settings.root.as_str(),
+                    "yes" | "prohibit-password"
+                )
+            {
+                diagnostics.push("Если на новом сервере есть только root, для подготовки источника подходит открытый сеанс root по уже установленному постоянному ключу. Парольного входа недостаточно.".into())
+            }
         }
-        json!({"available":true,"editable":eligible,"reason":reason,"diagnostics":diagnostics,
+        json!({"available":true,"editable":eligible,"prepare_root":prepare_root,"reason":reason,"diagnostics":diagnostics,
             "settings":self.effective.settings,"users":self.users,"groups":self.groups,
             "socket":self.service.socket,"port_editable":self.service.port_reason.is_empty(),"port_reason":self.service.port_reason,
             "totp_available":self.pam.reason.is_empty(),"totp_reason":self.pam.reason,
@@ -166,22 +203,41 @@ async fn validate_effective(
 }
 
 async fn inspect(root: &Path, details: bool) -> Result<Snapshot> {
+    inspect_with(root, details, None).await
+}
+
+async fn inspect_with(
+    root: &Path,
+    details: bool,
+    observed: Option<&mut Value>,
+) -> Result<Snapshot> {
     host::check_host().await?;
     let file = host::path(host::MAIN);
     let main = host::read(&file)?;
     let (overlay, body) = Overlay::extract(&main.text)?;
     let base = body.to_owned();
-    let (includes, pinned) = host::includes(&base)?;
+    let (includes, pinned, restriction) = host::includes(&base, None)?;
+    host::syntax(&file).await?;
+    let global = host::options(&file, None, 0).await?;
+    if let Some(view) = observed {
+        *view = policy::observed(&global);
+    }
+    if let Some(reason) = restriction {
+        bail!(reason);
+    }
     let mut service = host::service().await?;
     if pinned && service.port_reason.is_empty() {
         service.port_reason =
             "Port или ListenAddress заданы вручную. Проверьте их на сервере перед сменой порта."
                 .into();
     }
-    host::syntax(&file).await?;
-    let global = host::options(&file, None, 0).await?;
     let mut effective = policy::effective(&global, None)?;
     effective.settings.password_users = overlay.overrides();
+    ensure!(
+        !effective.settings.key_only
+            || (overlay.factors.is_empty() && effective.settings.password_users.is_empty()),
+        "Общее требование ключа пересекается с индивидуальными условиями входа. Проверьте AuthenticationMethods и Match на сервере"
+    );
     host::listeners(&service, effective.settings.port, None).await?;
     let passwd = runtime::read_limited(&host::path("/etc/passwd"), 1024 * 1024)?;
     let group = runtime::read_limited(&host::path("/etc/group"), 1024 * 1024)?;
@@ -208,7 +264,7 @@ async fn inspect(root: &Path, details: bool) -> Result<Snapshot> {
     for user in &mut users {
         user.allowed = effective.settings.allows(user);
         user.password = effective.settings.password_for(user);
-        if user.uid == 0 || !user.allowed {
+        if !user.allowed || (user.uid == 0 && effective.settings.root == "forced-commands-only") {
             continue;
         }
         if history.iter().any(|login| login.user == user.name) {
@@ -236,7 +292,7 @@ async fn inspect(root: &Path, details: bool) -> Result<Snapshot> {
                 user.login_reason = host::login_reason(user, &sessions, &history).into();
             }
             user.mfa_reason = user.login_reason.clone();
-        } else if details && user.mfa.is_none() && pam.reason.is_empty() {
+        } else if user.uid != 0 && details && user.mfa.is_none() && pam.reason.is_empty() {
             match mfa::prepared(user).await {
                 Ok(()) => user.totp_ready = true,
                 Err(error) => user.mfa_reason = error.to_string(),
@@ -300,7 +356,19 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         "Не закрывайте текущий сеанс. После применения откройте второе SSH-соединение без повторного использования предыдущего.".to_owned(),
         "Подтвердите новый вход за 180 секунд. Если не успеете, сервер автоматически вернёт исходные настройки.".to_owned(),
     ];
+    let bootstrap = backup.uid == 0;
+    if bootstrap {
+        ensure!(
+            !mfa_op && current.prepare_root() && data["changes"] == json!({"managed_keys":true}),
+            "Вход root подходит только для первой подготовки ключей Arivo. Для других настроек войдите по постоянному ключу обычного администратора sudo"
+        );
+        warnings.push("Подтверждение через root добавит только отдельный источник ключей. Права root, способы входа и пароли не изменятся.".into());
+    }
     let (candidate, desired, changes, user, method) = if mfa_op {
+        ensure!(
+            !current.effective.settings.key_only,
+            "На сервере задано AuthenticationMethods publickey. Arivo не заменяет ручную схему входа"
+        );
         let target = text(data, "user")?;
         let method = text(data, "method")?;
         let (overlay, steps) = mfa::change(current, target, method, verify_user)?;
@@ -319,18 +387,25 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
                 .apply(&current.base, &current.effective, &data["changes"])?;
         (config, desired, steps, "", "")
     };
-    desired.settings.require_recovery(backup)?;
+    if !bootstrap {
+        desired.settings.require_recovery(backup)?;
+    }
     let admin = current.session(backup)?;
-    let sudo = host::run("/usr/bin/sudo", &["-n", "-l", "-U", verify_user], 5, 32768)
-        .await
-        .context("Не удалось подтвердить права резервного администратора sudo")?;
-    ensure!(
-        sudo.lines().any(|s| matches!(
-            s.split_ascii_whitespace().collect::<String>().as_str(),
-            "(ALL:ALL)ALL" | "(ALL)ALL" | "(ALL:ALL)NOPASSWD:ALL" | "(ALL)NOPASSWD:ALL"
-        )),
-        "У резервного пользователя нет подтверждённых прав администратора sudo"
-    );
+    let sudo = if bootstrap {
+        None
+    } else {
+        let privileges = host::run("/usr/bin/sudo", &["-n", "-l", "-U", verify_user], 5, 32768)
+            .await
+            .context("Не удалось подтвердить права резервного администратора sudo")?;
+        ensure!(
+            privileges.lines().any(|s| matches!(
+                s.split_ascii_whitespace().collect::<String>().as_str(),
+                "(ALL:ALL)ALL" | "(ALL)ALL" | "(ALL:ALL)NOPASSWD:ALL" | "(ALL)NOPASSWD:ALL"
+            )),
+            "У резервного пользователя нет подтверждённых прав администратора sudo"
+        );
+        Some(digest(privileges))
+    };
     let (overlay, _) = Overlay::extract(&candidate)?;
     let mut users = current.users.clone();
     bind_factors(&mut users, &overlay)?;
@@ -345,6 +420,14 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         "Изменение заблокирует пользователя с настроенным вторым фактором"
     );
     let pam = mfa::candidate(&current.pam, &overlay)?;
+    if bootstrap {
+        let mut allowed = current.effective.settings.clone();
+        allowed.managed_keys = true;
+        ensure!(
+            desired.settings == allowed && pam == current.pam.data,
+            DRIFT
+        );
+    }
     if desired.settings.managed_keys && !current.effective.settings.managed_keys {
         host::check_managed()?;
     }
@@ -393,7 +476,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         method,
         user,
         primary.map(|u| (&u.fingerprints, u.uid)),
-        digest(sudo),
+        sudo,
     ))?);
     let summary = changes.join(". ").chars().take(640).collect();
     Ok(Draft {
@@ -442,12 +525,13 @@ fn validate_request(op: &str, data: &Value) -> Result<()> {
 
 async fn status(root: &Path) -> Result<Value> {
     let pending = recovery::pending(root)?;
-    let snapshot = inspect(root, pending.is_none()).await;
+    let mut observed = Value::Null;
+    let snapshot = inspect_with(root, pending.is_none(), Some(&mut observed)).await;
     let mut view = match &snapshot {
         Ok(state) => state.public(),
         Err(error) => {
             json!({"available":host::path("/usr/sbin/sshd").is_file(),"editable":false,"reason":error.to_string(),
-            "diagnostics":[error.to_string()],"users":[],"groups":[],"settings":Value::Null,
+            "diagnostics":[error.to_string()],"users":[],"groups":[],"settings":Value::Null,"observed":observed,
             "socket":false,"port_editable":false,"port_reason":"Проверьте службу OpenSSH","totp_available":false,
             "totp_reason":"Сначала проверьте условия входа по SSH","mfa_setup":mfa::setup()})
         }
@@ -459,6 +543,7 @@ async fn status(root: &Path) -> Result<Value> {
         Value::Null
     };
     view["last"] = recovery::last(root);
+    view["addresses"] = json!(host::addresses().await);
     Ok(view)
 }
 

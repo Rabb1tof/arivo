@@ -13,6 +13,7 @@ const controlled = [
   'ssh-protection-controls',
   'deployment-review-controls',
   'automation-regression',
+  'cleanup-controls',
   'update-review-controls',
   'backup-placement-controls',
   'ports',

@@ -38,6 +38,58 @@ fn rollback_rejects_unproven_versions_and_keeps_current_policies_and_agent() -> 
 }
 
 #[test]
+fn interrupted_switch_never_offers_a_two_version_rollback() -> Result<()> {
+    for step in 0..=3 {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let working = tempfile::Builder::new()
+            .prefix("update-")
+            .tempdir_in(root)?;
+        let saved = working.path().join("before");
+        let binary = root.join("installed");
+        let previous = root.join("previous");
+        let next = working.path().join("new");
+        fs::write(root.join("arivo.sqlite"), b"before")?;
+        fs::write(&binary, b"A")?;
+        snapshot(&previous, &binary, root)?;
+        mark_compatible(&previous)?;
+        fs::write(&binary, b"B")?;
+        snapshot(&saved, &binary, root)?;
+        mark_compatible(&saved)?;
+        fs::write(&next, b"C")?;
+        let id = Uuid::new_v4();
+        report(root, id, "switching", "switch")?;
+        switching::begin(root, working.path(), id, &next, false)?;
+        copy_binary(&next, &binary)?;
+        fs::write(root.join("arivo.sqlite"), b"new rights")?;
+        if step >= 1 {
+            fs::rename(&previous, working.path().join("older"))?;
+        }
+        if step >= 2 {
+            fs::rename(&saved, &previous)?;
+        }
+        assert!(status(root)?["rollback"] == false);
+        assert!(check_target(&previous, None).is_err());
+        // A later CLI call can change the progress message but cannot
+        // invalidate the durable switch guard.
+        report(root, Uuid::new_v4(), "failed", "busy")?;
+        assert!(check_target(&previous, None).is_err());
+        if step == 3 {
+            fs::write(previous.join("arivo.sqlite"), b"mixed")?;
+            assert!(switching::finish(root, &binary).is_err());
+            assert!(status(root)?["rollback"] == false);
+        } else {
+            switching::finish(root, &binary)?;
+            assert_eq!(fs::read(previous.join("arivo"))?, b"B");
+            assert!(check_target(&previous, None).is_ok());
+            assert_eq!(status(root)?["last"]["request_id"], json!(id));
+        }
+        assert_eq!(fs::read(root.join("arivo.sqlite"))?, b"new rights");
+    }
+    Ok(())
+}
+
+#[test]
 fn terminal_status_keeps_the_attempt_and_does_not_hide_the_next_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

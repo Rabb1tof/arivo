@@ -321,6 +321,16 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
             .is_err()
     );
     assert!(first.deployment(key).await?.runtime.running);
+    // rc.1 accepted a worker by name only. The source must stay available
+    // when an old or downgraded agent cannot prove the current image.
+    *c.second.machine.gate.publication.lock().unwrap() = Some(json!({"verified":true}));
+    second.db.save("instance:site:prod", &dest).await?;
+    let refusal = invoke(&c, &store, "placement-stop", stop.clone())
+        .await
+        .unwrap_err();
+    assert!(refusal.to_string().contains("0.18.0-rc.2"));
+    assert!(first.deployment(key).await?.runtime.running);
+    *c.second.machine.gate.publication.lock().unwrap() = None;
     // Same release and a live process are insufficient after a failed
     // publication. The mTLS destination must refuse before calling Stop.
     let mut pending = dest.clone();
@@ -411,6 +421,38 @@ async fn configuration_only_background_copy_requires_explicit_parallel_consent()
         "source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"copy","data_ready":true
     })).await?;
     assert_eq!(plan["parallel_required"], true);
+    let original = c.first.machine.node.deployment("site:prod").await?;
+    let transfer = json!({"source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"move","data_ready":true});
+    for running in [false, true] {
+        let mut uncertain = original.clone();
+        uncertain.runtime.running = running;
+        uncertain.runtime.publication_pending = true;
+        uncertain.runtime.recovery = "start".into();
+        c.first
+            .machine
+            .node
+            .db
+            .save("instance:site:prod", &uncertain)
+            .await?;
+        assert!(
+            invoke(&c, &store, "placement-review", transfer.clone())
+                .await
+                .is_err()
+        );
+        let approved = json!({"id":plan["id"], "confirm_parallel":true});
+        assert!(
+            invoke(&c, &store, "placement-start", approved)
+                .await
+                .is_err()
+        );
+        assert_eq!(c.second.machine.gate.calls.load(O::SeqCst), 0);
+    }
+    c.first
+        .machine
+        .node
+        .db
+        .save("instance:site:prod", &original)
+        .await?;
     assert!(
         invoke(&c, &store, "placement-start", json!({"id":plan["id"]}))
             .await

@@ -39,6 +39,80 @@ async fn block_deletion(db: &Store) -> Result<()> {
 }
 
 #[tokio::test]
+async fn headers_only_purge_preserves_events_through_rollback_and_delayed_proxy_records()
+-> Result<()> {
+    let (log, db, _) = loaded().await?;
+    let client = Client(None);
+    let status = log
+        .call(&db, &client, "access-log-settings", json!({}))
+        .await?;
+    let mut policy: Settings = serde_json::from_value(status["settings"].clone())?;
+    policy.user_agent_raw = true;
+    policy.proxy = true;
+    let journal = log.clone();
+    let next = policy.clone();
+    db.run(move |tx| journal.persist(tx, Some(&next), false))
+        .await?;
+    let boundary = log.active.read().unwrap().header_since;
+    assert!(boundary > 0);
+    for ts in [boundary, boundary + 1] {
+        let mut row = sample();
+        row.ts = ts;
+        row.origin = "traefik".into();
+        row.read_agent("curl/8.5.0", true);
+        log.accept(row);
+    }
+    let include = json!({"include_user_agent_raw":true});
+    let view = log
+        .call(&db, &client, "access-log", include.clone())
+        .await?;
+    let rows = view["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["user_agent_raw"], "curl/8.5.0");
+    assert!(rows[1].get("user_agent_raw").is_none());
+    assert_eq!(rows[1]["agent_details"]["version"], "8.5.0");
+    let mut pending = sample();
+    pending.read_agent("Wget/1.2", true);
+    log.accept(pending);
+    let first = log.active.read().unwrap().settings.clone();
+    policy.user_agent_raw = false;
+    db.run(|db| {
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_scrub BEFORE UPDATE ON requests
+            BEGIN SELECT RAISE(FAIL,'controlled'); END;",
+        )?;
+        Ok(())
+    })
+    .await?;
+    let journal = log.clone();
+    let next = policy.clone();
+    assert!(
+        db.run(move |tx| journal.persist(tx, Some(&next), false))
+            .await
+            .is_err()
+    );
+    assert_eq!(log.buffer.lock().unwrap()[0].user_agent_raw, "Wget/1.2");
+    assert!(log.active.read().unwrap().settings == first);
+    db.run(|db| {
+        db.execute_batch("DROP TRIGGER fail_scrub")?;
+        Ok(())
+    })
+    .await?;
+    let journal = log.clone();
+    db.run(move |tx| journal.persist(tx, Some(&policy), false))
+        .await?;
+    let list = log.call(&db, &client, "access-log", include).await?;
+    assert_eq!(list["items"].as_array().unwrap().len(), 5);
+    assert_eq!(list["items"][0]["user_agent"], "Wget");
+    db.run(|db|{
+        let n:i64=db.query_row("SELECT COUNT(*) FROM requests WHERE body LIKE '%user_agent_raw%' OR body LIKE '%user_agent_hidden%'",[],|r|r.get(0))?;
+        assert_eq!(n,0);
+        Ok(())
+    }).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn privacy_reset_rolls_back_policy_and_buffer_together_on_failed_delete() -> Result<()> {
     let (log, db, reset) = loaded().await?;
     let client = Client(None);
@@ -359,6 +433,7 @@ async fn failed_reset_compensates_a_proxy_switch_even_if_the_http_client_leaves(
                 let Task::Observe {
                     settings,
                     user_agent,
+                    user_agent_raw: false,
                 } = task
                 else {
                     panic!("unexpected task")

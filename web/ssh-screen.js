@@ -1,4 +1,4 @@
-import { $, button, dialog, form, html, on, onForm, toast } from './components.js';
+import { $, button, field, dialog, form, html, on, onForm, toast } from './components.js';
 import { state, signedIn, go, refresh, call } from './client.js';
 import { nodeName } from './targets.js';
 
@@ -45,7 +45,6 @@ export async function inspect(node, user, signal, directory) {
     enabled,
     limitsKnown: Array.isArray(target?.snapshot?.privileges?.enabled),
     server: nodeName(target || { id: node }),
-    host: target?.snapshot?.host?.name || (node === 'local' ? location.hostname : ''),
     info: null,
     config: null,
     error: '',
@@ -54,11 +53,19 @@ export async function inspect(node, user, signal, directory) {
   if (permitted(ctx, 'ssh-admin')) {
     try {
       ctx.config = await call('ssh-config', {}, signal, node);
-      if (user) ctx.info = await call('ssh-admin-access', { user }, signal, node);
     } catch (e) {
       if (signal.aborted) throw e;
       ctx.error = e.message;
     }
+    // A nonstandard global authentication policy need not block an
+    // independent check of the selected user's managed key source.
+    if (user)
+      try {
+        ctx.info = await call('ssh-admin-access', { user }, signal, node);
+      } catch (e) {
+        if (signal.aborted) throw e;
+        ctx.accessError = e.message;
+      }
   }
   if (user && !ctx.info) ctx.info = await call('ssh-access', { user }, signal, node);
   return ctx;
@@ -144,26 +151,92 @@ export function backupSelector(ctx, selected) {
     >`;
 }
 
-export function connection(ctx, user = ctx.user, port = ctx.config?.settings?.port) {
-  const address = /^[a-zA-Z0-9][a-zA-Z0-9.:-]*$/.test(ctx.host) ? ctx.host : '';
-  if (!user || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(user)) return '';
-  const cmd =
-    (ctx.config?.pending ? 'ssh -o ControlMaster=no -o ControlPath=none ' : 'ssh ') +
-    (port && port !== 22 ? '-p ' + Number(port) + ' ' : '') +
+// An OS hostname is just a label. Only numerical destinations belong in
+// copyable commands. The web terminal always uses the agent's own loopback.
+export function ipAddress(v) {
+  const value = typeof v === 'string' ? v.trim() : '';
+  if (
+    /^(?:\d{1,3}\.){3}\d{1,3}$/.test(value) &&
+    value.split('.').every((p) => Number(p) <= 255 && String(Number(p)) === p)
+  )
+    return Number(value.split('.')[0]) > 0 && Number(value.split('.')[0]) < 224 ? value : '';
+  if (value.includes(':') && /^[\da-fA-F.:]{2,45}$/.test(value)) {
+    try {
+      const normalized = new URL('http://[' + value + ']/').hostname.slice(1, -1);
+      return normalized === '::' || normalized.startsWith('ff') ? '' : normalized;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+export function localPort(ctx) {
+  const ports = ctx.config?.observed?.ports;
+  const n = ctx.config?.settings?.port ?? (ports?.length === 1 ? ports[0] : null);
+  return Number.isInteger(n) && n > 0 && n <= 65535 ? n : '';
+}
+function connectCommand(user, address, port, pending) {
+  if (
+    !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(user) ||
+    !ipAddress(address) ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  )
+    return '';
+  return (
+    (pending ? 'ssh -o ControlMaster=no -o ControlPath=none ' : 'ssh ') +
+    (port === 22 ? '' : '-p ' + port + ' ') +
     user +
     '@' +
-    (address || 'SERVER_IP');
-  return html`<div class="ssh-connect">
+    ipAddress(address)
+  );
+}
+export function connection(ctx, user = ctx.user) {
+  if (!user || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(user)) return '';
+  const suggestions = (ctx.config?.addresses || []).map(ipAddress).filter(Boolean);
+  const address = ctx.destination?.address || suggestions[0] || '';
+  const port = ctx.destination?.port || localPort(ctx);
+  const pending = !!ctx.config?.pending;
+  const cmd = connectCommand(user, address, port, pending);
+  return html`<div class="ssh-connect" data-login="${user}">
     <div class="actions">
-      <code class="break" data-ssh-command>${cmd}</code>
-      ${button('ssh-command', 'Скопировать', { title: 'Скопировать команду подключения' })}
+      <code class="break" data-ssh-command>${cmd || 'Укажите IP и порт SSH для команды'}</code>
+      ${button('ssh-command', 'Скопировать', { title: 'Скопировать команду подключения', disabled: !cmd })}
     </div>
-    <small
-      >${address ? 'Проверьте, что имя сервера доступно с вашего устройства.' : 'Замените SERVER_IP на адрес сервера.'}
-      ${!port ? 'Порт не определён. Уточните его у администратора.' : ''}</small
-    >
+    <details ${cmd ? '' : 'open'}>
+      <summary>${cmd ? 'Изменить IP или порт' : 'Адрес для подключения'}</summary>
+      <div class="ssh-address">
+        ${field('ssh-ip', 'IP сервера', address, { placeholder: '192.0.2.10', maxLength: 45 })}
+        ${field('ssh-port', 'Порт SSH', port, { type: 'number', min: 1, max: 65535, placeholder: '22' })}
+      </div>
+      ${suggestions.length ? html`<div class="actions">${suggestions.map((v) => button('ssh-ip', v, { id: v }))}</div>` : ''}
+      <small
+        >${port ? '' : 'Порт не определён. Уточните его у администратора. '}Укажите адрес, доступный
+        с вашего устройства. При NAT это может быть внешний IP и проброшенный порт. Меняется только
+        команда для вашего SSH-клиента.</small
+      >
+    </details>
   </div>`;
 }
+function setCommand(box) {
+  const ctx = current();
+  const address = box.querySelector('[name=ssh-ip]').value.trim();
+  const port = Number(box.querySelector('[name=ssh-port]').value);
+  const cmd = connectCommand(box.dataset.login, address, port, ctx.config?.pending);
+  box.querySelector('[data-ssh-command]').textContent = cmd || 'Проверьте IP и порт от 1 до 65535';
+  box.querySelector('[data-action=ssh-command]').disabled = !cmd;
+  ctx.destination = cmd ? { address, port } : null;
+}
+document.addEventListener('input', (e) => {
+  const box = e.target.closest('.ssh-connect');
+  if (box) setCommand(box);
+});
+on('ssh-ip', (address, b) => {
+  const box = b.closest('.ssh-connect');
+  box.querySelector('[name=ssh-ip]').value = address;
+  setCommand(box);
+});
 on('ssh-command', async (_, b) => {
   const el = b.closest('.ssh-connect').querySelector('[data-ssh-command]');
   try {

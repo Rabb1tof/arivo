@@ -237,6 +237,7 @@ export function dialog(title, content, hint = '') {
       ${content}`,
   );
   if (!d.open) d.showModal();
+  d.scrollTop = 0;
 }
 export const close = () => $('#modal').close();
 let confirmed;
@@ -382,8 +383,40 @@ function initHelp() {
   window.addEventListener('resize', positionHelp);
   window.visualViewport?.addEventListener('resize', positionHelp);
 }
+// A native dialog reports backdrop clicks on the dialog itself. Compare
+// both ends of a press so selecting text or dragging outside never cancels.
+function backdrop(e) {
+  const d = e.target;
+  if (e.button !== 0 || !d.matches?.('dialog[open]')) return;
+  const r = d.getBoundingClientRect();
+  if (e.clientX < r.left || e.clientX >= r.right || e.clientY < r.top || e.clientY >= r.bottom)
+    return d;
+}
 export function initActions() {
   initHelp();
+  let pressed;
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      pressed = backdrop(e)?.firstElementChild;
+    },
+    true,
+  );
+  document.addEventListener(
+    'pointercancel',
+    () => {
+      pressed = undefined;
+    },
+    true,
+  );
+  document.addEventListener('click', (e) => {
+    const d = backdrop(e);
+    const start = pressed;
+    pressed = undefined;
+    if (!d || !start || start !== d.firstElementChild) return;
+    if (d.requestClose) d.requestClose();
+    else if (d.dispatchEvent(new Event('cancel', { cancelable: true }))) d.close();
+  });
   async function invoke(fn, el, ...args) {
     if (!fn || el.dataset.pending) return;
     const message = el.querySelector('[role=alert]');

@@ -101,13 +101,16 @@ function row(entry, group) {
   const subtitle = group
     ? 'GID ' + entry.gid + ' · Участников ' + new Set([...entry.primary, ...entry.members]).size
     : 'UID ' + entry.uid + ' · ' + loginState(entry);
-  return html`<div class="list-row">
+  return html`<div class="list-row wrap">
     <div class="grow break">
       <b>${name}</b>
       <small>${subtitle}</small>
       ${entry.writable ? '' : html`<small>Только просмотр</small>`}
     </div>
-    ${button(group ? 'linux-group' : 'linux-user', 'Открыть', { id: name, title: (group ? 'Открыть группу ' : 'Открыть пользователя ') + name })}
+    <div class="actions">
+      ${!group && entry.managed && entry.login && !limited() && canOpenSsh() ? button('linux-key', 'Добавить SSH-ключ', { id: name, title: 'Добавить SSH-ключ · ' + name }) : ''}
+      ${button(group ? 'linux-group' : 'linux-user', 'Открыть', { id: name, title: (group ? 'Открыть группу ' : 'Открыть пользователя ') + name })}
+    </div>
   </div>`;
 }
 
@@ -276,6 +279,8 @@ function openEntry(name, group) {
       ${!group ? html`<small>Состояние пароля и оболочки не учитывает все правила доступа SSH.</small>` : ''}
       ${group && entry.writable ? html`<small>Чтобы добавить или исключить участника, откройте его в списке пользователей.</small>` : ''}
       <div class="actions">
+        ${!group && entry.login && entry.uid >= 1000 && entry.uid < 60000 && !limited() && canOpenSsh() ? button('linux-key', 'Добавить SSH-ключ', { kind: 'primary', id: name }) : ''}
+        ${!group && !entry.login && writable && canChange(false) ? html`<small>Чтобы добавить SSH-ключ, нажмите «Изменить пользователя» и разрешите оболочку Bash.</small>` : ''}
         ${writable && canChange(false) ? changeButton(group ? 'group-rename' : 'user-edit', name) : ''}
         ${!group && writable && canChange(false) && memberGroups(ctx, entry, true).length ? changeButton('join', name) : ''}
         ${!group && writable && canChange(false) && memberGroups(ctx, entry, false).length ? changeButton('leave', name) : ''}
@@ -287,6 +292,18 @@ function openEntry(name, group) {
   drafts.set($('#linux-profile'), { ctx, entry });
 }
 on('linux-user', (name) => openEntry(name, false));
+on('linux-key', (name) => {
+  const ctx = current();
+  if (
+    !ctx ||
+    ctx.node !== state.node ||
+    limited() ||
+    !ctx.data.users.some((u) => u.user === name && u.login)
+  )
+    return;
+  close();
+  go('ssh-users', name, 'add-key');
+});
 on('linux-group', (name) => openEntry(name, true));
 
 function check(ctx) {
@@ -338,6 +355,7 @@ function fieldError(input, reason) {
 
 function validateEditor(f) {
   const { ctx, parent, action } = drafts.get(f);
+  f.querySelector('[data-name-suggestion]')?.remove();
   const el = f.elements;
   const name = f.querySelector('[name=name],[name=next_name]');
   const invalid = checkName(ctx, name?.value, parent?.name);
@@ -408,13 +426,13 @@ function editAction(ctx, action, entry, initial = {}, parent = null) {
           user
             ? html`
                 ${field('label', 'Описание по желанию', initial.label ?? entry?.label ?? '', { maxLength: 64, placeholder: 'Команда сайта' })}
-                ${toggle('login', 'Разрешить интерактивную оболочку Bash', initial.login ?? entry?.login ?? false)}
+                ${toggle('login', 'Разрешить оболочку Bash для SSH', initial.login ?? entry?.login ?? false)}
                 <small
-                  >Без Bash у пользователя будет оболочка nologin. Для интерактивного входа по SSH
-                  разрешите Bash и отдельно настройте способ входа.</small
+                  >Включите, если пользователь будет входить на сервер. Ключ или пароль задаётся
+                  отдельно.</small
                 >
                 ${create ? html`<small>Arivo создаст домашний каталог в ${ctx.data.homes}. Пароль не задаётся.</small>` : ''}
-                ${createUser && canOpenSsh() ? toggle('to_ssh', 'После создания перейти к выдаче доступа SSH', !!initial.to_ssh) : ''}
+                ${createUser && canOpenSsh() ? toggle('to_ssh', 'После создания добавить SSH-ключ', !!initial.to_ssh) : ''}
               `
             : ''
         }
@@ -451,6 +469,66 @@ on('linux-back', (_, b) => {
   else openEntry(request.name, request.action === 'group-delete');
 });
 
+// A local inventory can omit previously used names and external NSS
+// entries. Offer only a separate name for which the agent returned a new
+// group plan. The user must still select it, review and approve normally.
+async function suggestGroup(f, input, original) {
+  const { ctx, parent } = drafts.get(f);
+  const visible = () =>
+    input.isConnected &&
+    input.closest('dialog[open]') &&
+    input.value === original &&
+    current() === ctx &&
+    state.node === ctx.node &&
+    !ctx.signal?.aborted;
+  let attempts = 0;
+  for (let n = 2; n <= 20 && attempts < 3 && visible(); n++) {
+    const suffix = '-' + n;
+    const name = original.slice(0, 31 - suffix.length) + suffix;
+    if (name === original || checkName(ctx, name, parent?.name)) continue;
+    attempts++;
+    try {
+      const preview = await call(
+        'linux-account-plan',
+        { action: 'group-create', name },
+        ctx.signal,
+        ctx.node,
+      );
+      if (!visible()) return;
+      if (
+        preview.name !== name ||
+        preview.operation !== 'linux-account-apply' ||
+        !preview.prepared ||
+        !preview.plan ||
+        preview.previous_gid != null
+      )
+        continue;
+      const hint = document.createElement('div');
+      hint.dataset.nameSuggestion = original;
+      paint(hint, html`${button('linux-other-name', 'Использовать «' + name + '»', { id: name })}`);
+      input.closest('label').after(hint);
+      return;
+    } catch (error) {
+      if (!error.apiError || error.status !== 400) return;
+    }
+  }
+}
+
+on('linux-other-name', (name, b) => {
+  const f = b.form;
+  const { ctx, action } = drafts.get(f);
+  check(ctx);
+  const input = f.elements.name;
+  if (
+    action !== 'group-create' ||
+    b.closest('[data-name-suggestion]').dataset.nameSuggestion !== input.value
+  )
+    return;
+  input.value = name;
+  validateEditor(f);
+  input.focus();
+});
+
 onForm('linux-editor', async (d, f) => {
   const { ctx, action, name, entry, parent } = drafts.get(f);
   check(ctx);
@@ -466,10 +544,25 @@ onForm('linux-editor', async (d, f) => {
   try {
     await review(ctx, request, f, editor);
   } catch (e) {
-    if (f.isConnected && e.apiError) {
+    if (
+      !f.isConnected ||
+      !f.closest('dialog[open]') ||
+      current() !== ctx ||
+      ctx.node !== state.node
+    )
+      return;
+    if (e.apiError) {
       const input = f.querySelector('[name=next_name],[name=name]');
-      if (input && /имя|логин|названи|занят|зарезерв|системная запись/i.test(e.message))
+      if (input && input.value !== (request.next_name || request.name)) return;
+      if (input && /имя|логин|названи|занят|зарезерв|системная запись/i.test(e.message)) {
         fieldError(input, e.message);
+        if (
+          action === 'group-create' &&
+          /зарезерв|использовал|занят|другое имя|новое имя/i.test(e.message)
+        )
+          await suggestGroup(f, input, request.name);
+        return;
+      }
     }
     throw e;
   }
@@ -482,12 +575,20 @@ async function review(ctx, request, anchor, editor) {
   if (editor && JSON.stringify(values(anchor)) !== JSON.stringify(editor.fields))
     throw Error('Поля изменились во время проверки. Проверьте их ещё раз.');
   const remove = isDelete(request.action);
+  const reuse = preview.previous_gid != null;
   const op = remove ? 'linux-account-delete' : 'linux-account-apply';
   if (
     preview.operation !== op ||
     !preview.plan ||
     !preview.prepared ||
-    preview.name !== request.name
+    preview.name !== request.name ||
+    (reuse &&
+      (request.action !== 'group-create' ||
+        !Number.isInteger(preview.previous_gid) ||
+        preview.previous_gid < 20000 ||
+        !Number.isInteger(preview.number) ||
+        preview.number <= preview.previous_gid ||
+        preview.number >= 60000))
   )
     throw Error('Сервер вернул неполный план. Обновите список.');
   dialog(
@@ -506,15 +607,22 @@ async function review(ctx, request, anchor, editor) {
           повторно.</small
         >
         ${remove ? field('confirm_name', 'Для удаления введите «' + request.name + '»', '', { required: true, autocomplete: 'off' }) : ''}
+        ${reuse ? field('confirm_name', 'Для создания новой группы с прежним именем введите «' + request.name + '»', '', { required: true, autocomplete: 'off' }) : ''}
         <div>${button('linux-back', editor ? 'Изменить параметры' : 'К записи')}</div>
         ${limited() ? html`<small>Запрос получит владелец панели. Изменения произойдут только после его подтверждения.</small>` : ''}
       `,
-      limited() ? 'Отправить владельцу' : remove ? commands[request.action] : 'Применить изменения',
+      limited()
+        ? 'Отправить владельцу'
+        : reuse
+          ? 'Создать группу заново'
+          : remove
+            ? commands[request.action]
+            : 'Применить изменения',
     ),
   );
   const f = $('[data-form=linux-apply]');
   drafts.set(f, { ctx, request, preview, op, editor });
-  if (remove) {
+  if (remove || reuse) {
     f.elements.confirm_name.focus();
     f.elements.confirm_name.oninput = () => {
       if (f.elements.confirm_name.value === request.name)
@@ -526,7 +634,7 @@ async function review(ctx, request, anchor, editor) {
 onForm('linux-apply', async (d, f) => {
   const { ctx, request, preview, op, editor } = drafts.get(f);
   check(ctx);
-  if (isDelete(request.action) && d.confirm_name !== request.name)
+  if ((isDelete(request.action) || preview.previous_gid != null) && d.confirm_name !== request.name)
     throw Error('Введите имя записи точно как показано выше.');
   const result = await mutate(
     op,
@@ -584,8 +692,8 @@ onForm('linux-apply', async (d, f) => {
       )
     ) {
       close();
-      toast('Пользователь создан. Выберите способ входа по SSH.');
-      go('ssh-users', request.name);
+      toast('Пользователь создан. Настройте доступ по SSH.');
+      go('ssh-users', request.name, limited() ? '' : 'add-key');
       return;
     }
     close();

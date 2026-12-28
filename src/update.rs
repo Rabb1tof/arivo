@@ -25,6 +25,8 @@ const HOME: &str = "/var/lib/arivo";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[path = "reinstall.rs"]
 pub(crate) mod reinstall;
+#[path = "update_switch.rs"]
+mod switching;
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -455,7 +457,12 @@ fn status(root: &Path) -> Result<Value> {
     };
     let base = fs::read_to_string("/etc/arivo/channel").unwrap_or_default();
     let base = base.trim().trim_end_matches('/');
-    let previous = compatible(&root.join("previous"), false).ok();
+    let pending = switching::guard(root).is_err();
+    let previous = if pending {
+        None
+    } else {
+        compatible(&root.join("previous"), false).ok()
+    };
     let mut result = json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":!base.is_empty(),
         "checked_track":cached.get("track").and_then(Value::as_str).unwrap_or("installed"),
         "pinned":official_pin(base).is_some(),"pinned_version":official_pin(base),
@@ -465,7 +472,10 @@ fn status(root: &Path) -> Result<Value> {
     result["legacy_emergency_copy"] = json!(
         root.join("recovery/arivo.sqlite").is_file() || root.join("recovery/arivo").is_file()
     );
-    if result["rollback"] != true && root.join("previous/arivo").is_file() {
+    if pending {
+        result["rollback_reason"] = json!(switching::PENDING);
+        result["switch_pending"] = json!(true);
+    } else if result["rollback"] != true && root.join("previous/arivo").is_file() {
         result["rollback_reason"] = json!(INCOMPATIBLE);
     }
     annotate(&mut result, Track::parse(&cached).unwrap_or_default());
@@ -497,7 +507,7 @@ const INCOMPATIBLE: &str = "Ручной откат недоступен. Сов
 // rollback. Change the epoch for incompatible formats outside the SQL schema.
 fn data_format() -> String {
     crate::util::digest(concat!(
-        "arivo-grants-jobs-and-instances-v2-ssh-permissions\n",
+        "arivo-grants-jobs-and-instances-v3-lineage-cleanup\n",
         include_str!("../schema.sql"),
         include_str!("../migrations/002-deliveries.sql"),
         include_str!("../migrations/003-project-events.sql"),
@@ -559,6 +569,7 @@ fn compatible(dir: &Path, verify: bool) -> Result<String> {
 }
 
 fn check_target(dir: &Path, expected: Option<&str>) -> Result<String> {
+    switching::guard(dir.parent().context(INCOMPATIBLE)?)?;
     let target = compatible(dir, true)?;
     ensure!(
         expected.is_none_or(|v| v == target),
@@ -716,21 +727,22 @@ async fn recover(
     })?;
     restore(&emergency)
 }
+async fn healthy_now(svc: &str) -> bool {
+    if control("is-active", svc).await.is_err() {
+        return false;
+    }
+    if svc == "arivo.service" {
+        crate::install::health(Path::new("/etc/arivo/panel.env"))
+            .await
+            .is_ok()
+    } else {
+        fs::metadata("/run/arivo/connected").is_ok()
+    }
+}
 async fn healthy(svc: &str) -> Result<()> {
-    let panel = svc == "arivo.service";
-    for _ in 0..if panel { 20 } else { 60 } {
+    for _ in 0..if svc == "arivo.service" { 20 } else { 60 } {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if control("is-active", svc).await.is_err() {
-            continue;
-        }
-        if panel {
-            if crate::install::health(Path::new("/etc/arivo/panel.env"))
-                .await
-                .is_ok()
-            {
-                return Ok(());
-            }
-        } else if fs::metadata("/run/arivo/connected").is_ok() {
+        if healthy_now(svc).await {
             return Ok(());
         }
     }
@@ -747,6 +759,11 @@ pub async fn perform(
         "Запустите локальное обновление через sudo"
     );
     let root = Path::new(ROOT);
+    if matches!(op, Op::Status | Op::Check) {
+        // Leave the marker in place if the worker is live, or the state is
+        // too uncertain to rotate. status() will explain the disabled control.
+        let _ = switching::reconcile(root).await;
+    }
     if op == Op::Status {
         return status(root);
     }
@@ -778,6 +795,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         .open(root.join("deployment.lock"))?;
     lock.try_lock().context("Уже выполняется задание на узле")?;
     if matches!(op, Op::Apply | Op::Rollback) {
+        switching::guard(root)?;
         crate::netchange::guard(root)?;
         crate::ssh_config::guard(root)?;
     }
@@ -836,7 +854,22 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     let svc = service()?;
     let docker = svc == "arivo.service" && crate::install::installed_mode()? == "docker";
     report(root, id, "switching", "Переключение версии")?;
-    prepare_switch(stop(svc, docker), || backup(&saved), control("start", svc)).await?;
+    prepare_switch(
+        stop(svc, docker),
+        || {
+            backup(&saved)?;
+            let prior = previous.join("arivo");
+            switching::begin(
+                root,
+                tmp.path(),
+                id,
+                new.as_deref().unwrap_or(&prior),
+                op == Op::Rollback,
+            )
+        },
+        control("start", svc),
+    )
+    .await?;
     let switch = async {
         if let Some(bin) = new {
             copy_binary(&bin, Path::new(BIN))?
@@ -866,21 +899,13 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
             "reverted",
             "Сбой обновления. Восстановлены предыдущая версия и данные",
         )?;
+        switching::clear(root)?;
         bail!("Новая версия не прошла проверку: {e}. Выполнен откат")
     }
-    if previous.exists() {
-        fs::rename(&previous, tmp.path().join("older"))?;
-    }
-    fs::rename(saved, previous)?;
-    if op == Op::Rollback {
-        report(
-            root,
-            id,
-            "rolled_back",
-            "Возвращена предыдущая версия. Права, задания и настройки сохранены",
-        )?;
-    } else {
-        report(root, id, "done", "Проверка службы пройдена")?;
+    if let Err(e) = switching::finish(root, Path::new(BIN)) {
+        // Keep both snapshots when rename or fsync cannot be confirmed.
+        let _ = tmp.keep();
+        return Err(e.context(switching::PENDING));
     }
     Ok(json!({"state":"done"}))
 }
@@ -895,6 +920,7 @@ pub async fn broker(
     }
     let root = Path::new(ROOT);
     let id = request_id.unwrap_or_else(Uuid::new_v4);
+    switching::guard(root)?;
     let mut run = program("/usr/bin/systemd-run");
     run.args([
         "--quiet",

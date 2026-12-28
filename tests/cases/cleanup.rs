@@ -56,7 +56,10 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400))?;
     let data = root.join("database.sqlite");
     fs::write(&data, "must stay")?;
-    let rules = Policy::default();
+    let rules = Policy {
+        selected: [true; 4],
+        ..Default::default()
+    };
     let items = file_candidates(root, &applications, &rules)?;
     assert_eq!(items.len(), 2);
     let release = items.iter().find(|r| r.kind == 3).unwrap();
@@ -70,6 +73,41 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
     );
     assert!(total(&store, 0, &mut 1, &mut Sha256::new()).is_err());
     assert_eq!(fs::read_to_string(data)?, "must stay");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deep_build_is_visited_only_when_its_category_is_selected() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let owner = "deep:prod";
+    let project = root
+        .join("instances")
+        .join(crate::runtime::workload_id(owner));
+    let rel = project.join(uuid::Uuid::new_v4().simple().to_string());
+    let mut deepest = rel.clone();
+    for _ in 0..40 {
+        deepest.push("d");
+    }
+    fs::create_dir_all(deepest)?;
+    fs::write(project.join("owner"), "deep:prod\ndocker")?;
+    fs::create_dir(root.join("archives"))?;
+    let log = root.join("archives/a.log.old");
+    fs::write(&log, b"saved")?;
+    for path in [&rel, &log] {
+        fs::File::open(path)?.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400),
+        )?;
+    }
+    let mut rules = Policy {
+        selected: [true, false, false, false],
+        ..Default::default()
+    };
+    assert_eq!(execute(root, rules.clone(), None).await?["count"], 1);
+    rules.selected[2] = true;
+    let message = execute(root, rules, None).await.unwrap_err().to_string();
+    assert!(message.contains(owner) && message.contains("Слишком большой"));
+    assert!(rel.is_dir() && log.is_file());
     Ok(())
 }
 
@@ -134,6 +172,8 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
     node()
         .maintenance("save-cleanup", json!({"policy":rules}))
         .await?;
+    // Keep the activation time on the same simulated clock as the ticks.
+    store.save("cleanup-since", &(ts - 90)).await?;
     node().cleanup_at(ts - 60).await?;
     node().cleanup_at(ts).await?;
     node().cleanup_at(ts + 10).await?;
@@ -149,6 +189,7 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
     node()
         .maintenance("save-cleanup", json!({"policy":rules}))
         .await?;
+    store.save("cleanup-since", &(ts + 120)).await?;
     node().cleanup_at(ts + 86400).await?;
     node().cleanup_at(ts + 86401).await?;
     assert!(!file.exists());
@@ -303,6 +344,7 @@ async fn saving_report_off_or_the_same_settings_retires_an_inflight_preview() ->
             "off"
         );
         save_during_preview(&node, &listener, &policy, true).await?;
+        db.save("cleanup-since", &89900).await?;
         let worker = node.clone();
         let task = tokio::spawn(async move { worker.cleanup_at(90000).await });
         let (mut preview, _) = listener.accept().await?;
@@ -329,6 +371,8 @@ async fn saving_report_off_or_the_same_settings_retires_an_inflight_preview() ->
             result=task=>result??,
             _=listener.accept()=>panic!("old approval survived a policy change"),
         }
+        let saved = node.maintenance("cleanup-policy", json!({})).await?;
+        assert_eq!(saved["schedule"]["last"]["state"], "cancelled");
         let guard = node.cleanup_gate.lock().await;
         assert!(
             node.maintenance("save-cleanup", json!({"policy":next}))

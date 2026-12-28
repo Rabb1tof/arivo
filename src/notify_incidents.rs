@@ -66,6 +66,9 @@ fn push(
                 ],
             )?;
             let id = db.last_insert_rowid();
+            if source.starts_with("load-") {
+                crate::store::put(db, &format!("incident-topic:{id}"), &"load")?;
+            }
             if blocked {
                 crate::store::put(db, &format!("incident-parent:{id}"), &cursor.last)?;
             }
@@ -76,6 +79,83 @@ fn push(
         db.last_insert_rowid()
     };
     crate::store::put(db, &key, &Cursor { down, last: id })
+}
+
+// One-off alerts cannot rely on another tick for the same period. Give
+// each recipient bounded durable overflow, independent of probe transitions.
+pub(super) fn defer_once(db: &Connection, channel: &str, node: &str, message: &str) -> Result<()> {
+    let (n,last)=db.query_row("SELECT count(*),coalesce(max(d.id),0) FROM deliveries d JOIN kv k ON k.k='incident-topic:'||d.id
+        WHERE channel=?1 AND node=?2 AND state='deferred' AND json_extract(k.v,'$')='urgent'",params![channel,node],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
+    if n >= 64 {
+        db.execute("UPDATE deliveries SET message=substr(?1,1,1500),ts=?2 WHERE id=?3 AND state='deferred'",params![format!("Очередь перегружена. Часть предупреждений объединена. Последнее событие · {message}"),now(),last])?;
+    } else {
+        db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,substr(?4,1,1500),'deferred',?1,0)",params![now(),channel,node,message])?;
+        crate::store::put(
+            db,
+            &format!("incident-topic:{}", db.last_insert_rowid()),
+            &"urgent",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) async fn load_state(db: &Store, node: &str, routes: &[String]) -> Result<[bool; 3]> {
+    let node = node.to_owned();
+    let routes = routes.to_vec();
+    db.run(move |c| {
+        let mut alarms = [false; 3];
+        for ch in routes {
+            for (i, alarm) in alarms.iter_mut().enumerate() {
+                *alarm |=
+                    crate::store::get::<Cursor>(c, &format!("incident:{ch}:{node}:load-{i}"))?
+                        .is_some_and(|s| s.down);
+            }
+        }
+        Ok(alarms)
+    })
+    .await
+}
+
+pub(super) async fn load_transition(
+    db: &Store,
+    node: &str,
+    rule: &Rules,
+    index: usize,
+    alarm: bool,
+    message: String,
+) -> Result<()> {
+    let node = node.to_owned();
+    let rule = rule.clone();
+    db.finish_write(move |c| {
+        let tx = c.transaction()?;
+        let cfg = crate::store::get::<Config>(&tx, "channels")?.unwrap_or_default();
+        let routes = rule.routes.get("load");
+        if routes.is_some_and(|r| !r.is_empty()) {
+            ensure!(
+                cfg.rules
+                    .get(&node)
+                    .is_some_and(|r| r.routes.get("load") == routes
+                        && r.thresholds == rule.thresholds
+                        && r.minutes == rule.minutes),
+                "Правила оповещений изменились"
+            );
+            for channel in routes.into_iter().flatten() {
+                if cfg.channels.get(channel).is_some_and(|c| c.enabled) {
+                    push(
+                        &tx,
+                        channel,
+                        &node,
+                        &format!("load-{index}"),
+                        alarm,
+                        &message,
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await
 }
 
 // Called by each existing delivery consumer. No extra timers, sockets, or
@@ -102,8 +182,8 @@ pub(super) fn promote(db: &Connection, channel: &str) -> Result<()> {
             params![now(), prefix, id],
         )?;
         db.execute(
-            "DELETE FROM kv WHERE k=?1",
-            [format!("incident-parent:{id}")],
+            "DELETE FROM kv WHERE k='incident-parent:'||?1 OR k='incident-topic:'||?1",
+            [id],
         )?;
     }
     Ok(())

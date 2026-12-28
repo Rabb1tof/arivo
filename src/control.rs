@@ -28,6 +28,7 @@ pub(super) use queue::{ask_rule, cancel_trigger};
 #[derive(Clone, Default)]
 pub(super) struct Control {
     gate: Arc<Mutex<HashMap<Uuid, queue::Pending>>>,
+    active: queue::Active,
     administration: Arc<Mutex<()>>,
     boot: UuidSeed,
 }
@@ -280,6 +281,9 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     if op.scope == "panel" || server["local"] == true {
         return true;
     }
+    if op.name == "docker-logs" {
+        return crate::containers::logs::supported(field(server, "version"));
+    }
     if op.name == "bind-domains" {
         return server["control"] == true
             && crate::fleet::Fleet::at_least(field(server, "version"), (0, 18, 0));
@@ -504,7 +508,11 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                     && (revision.is_none() && op.name != "job-save"
                         || revision.is_some_and(
                             |v| v.as_u64() == Some(saved["revision"].as_u64().unwrap_or(0))
-                        )),
+                        )
+                        // Pausing advances the revision. An exact replay only
+                        // reads this caller's previous receipt. All current
+                        // nested permissions must still pass below.
+                        || op.name == "job-pause" && queue::replay(s, a, op, node, data).await?),
                 "Задание изменилось. Откройте актуальные настройки"
             );
         }
@@ -620,7 +628,15 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             );
         }
     }
+    // A full-IP grant does not grant access to owner-only header text.
+    if matches!(op.name, "access-log" | "access-log-full") {
+        ensure!(data["include_user_agent_raw"] != true, Denied);
+    }
     if op.name == "access-log-save" {
+        ensure!(
+            data["settings"]["user_agent_raw"] != true && data["clear_agent_headers"] != true,
+            Denied
+        );
         ensure!(
             permission::lookup("node", "access-log-settings")
                 .is_some_and(|read| p.mode_for(read, node, "") == Mode::Allow),
@@ -884,7 +900,11 @@ async fn execute(
             let records = value["items"]
                 .as_array_mut()
                 .context("Нет записей журнала")?;
-            records.retain(|row| {
+            records.retain_mut(|row| {
+                if let Some(event) = row.as_object_mut() {
+                    event.remove("user_agent_raw");
+                    event.remove("user_agent_hidden");
+                }
                 let instance = field(row, "instance");
                 readers().any(|grant| {
                     let mode = grant.mode_for(op, node, instance);

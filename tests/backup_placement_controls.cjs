@@ -12,7 +12,8 @@ module.exports = async function backupAndPlacement(browser) {
   const go = (route) => page.goto(origin + '/#' + route);
   const writes = [];
   const id = 'site:prod';
-  const runtime = { running: false, release: 'a'.repeat(32) };
+  const runtime = { running: false, release: 'a'.repeat(32), lineage: '8'.repeat(32) };
+  let protocol = 2;
   let destination = 'd'.repeat(64),
     location = '/fixture/local';
   await page.route(origin + '/api/v1/nodes/local/projects', (route) =>
@@ -29,6 +30,7 @@ module.exports = async function backupAndPlacement(browser) {
     exports: [],
     bytes: 1024,
     snapshot: 'b'.repeat(64),
+    lineage: runtime.lineage,
   };
   const plan = {
     id: 'lost-launch',
@@ -58,6 +60,7 @@ module.exports = async function backupAndPlacement(browser) {
           installed: true,
           executor: true,
           data_verification: true,
+          backup_protocol: protocol,
           destination,
           local: '/fixture/' + node,
           settings: {
@@ -75,7 +78,15 @@ module.exports = async function backupAndPlacement(browser) {
             },
           ],
           items: [snapshot],
-          instances: [{ id, count: 1, latest: snapshot.created, checked: snapshot.checked }],
+          instances: [
+            {
+              id,
+              count: 1,
+              lineage: snapshot.lineage,
+              latest: snapshot.created,
+              checked: snapshot.checked,
+            },
+          ],
           total: 1,
           offset: 0,
           next_offset: null,
@@ -86,12 +97,24 @@ module.exports = async function backupAndPlacement(browser) {
     if (op === 'backup-create') {
       const body = route.request().postDataJSON();
       assert.equal(body.release, runtime.release);
+      assert.equal(body.lineage, runtime.lineage);
       assert.equal(body.destination, destination);
       assert.equal(body.running, runtime.running);
       assert(body.confirm);
+      snapshot.retention_pending = true;
+    }
+    if (op === 'backup-trim') {
+      const body = route.request().postDataJSON();
+      assert.equal(body.destination, destination);
+      assert.equal(body.id, id);
+      assert.equal(body.snapshot, snapshot.snapshot);
+      assert(body.confirm && body.request_id);
+      snapshot.retention_pending = false;
     }
     writes.push({ node, op });
-    return route.fulfill({ json: {} });
+    return route.fulfill({
+      json: op === 'backup-trim' ? { trimmed: true, item: snapshot } : snapshot,
+    });
   });
   await page.route(origin + '/api/v1/panel/placements', (route) => route.fulfill({ json: plan }));
   const fields = async () => {
@@ -185,6 +208,47 @@ module.exports = async function backupAndPlacement(browser) {
     assert.deepEqual(writes, [{ node: 'local', op: 'backup-create' }]);
 
     await page.setViewportSize({ width: 320, height: 740 });
+    await act('backup-trim').waitFor();
+    assert.match(await by('#view').innerText(), /Данные проверены/);
+    await act('backup-trim').click();
+    await act('confirm').waitFor();
+    assert.match(await by('dialog').innerText(), /fixture\/replacement/);
+    assert.match(await by('dialog').innerText(), /этой установки/);
+    assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await page.keyboard.press('Escape');
+    assert.equal(writes.length, 1);
+    await act('backup-trim').click();
+    await act('confirm').click();
+    await act('backup-trim').waitFor({ state: 'hidden' });
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', 'backup-trim'],
+    );
+    runtime.lineage = 'f'.repeat(32);
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await by('#view')
+      .getByText(/Другая установка/)
+      .waitFor();
+    protocol = undefined;
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await by('#view')
+      .getByText(/0\.18\.0-rc\.2/)
+      .waitFor();
+    for (const action of [
+      'backup-setup',
+      'backup-start',
+      'backup-restore',
+      'backup-read',
+      'backup-trim',
+    ])
+      assert.equal(await act(action).count(), 0);
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', 'backup-trim'],
+    );
+    console.log(
+      'ok  a retention warning does not repeat the backup; legacy agents keep read-only history',
+    );
     await go('placement/lost-launch');
     await by('#placement-state [data-state=running]').waitFor();
     plan.state = plan.targets[0].state = 'unknown';

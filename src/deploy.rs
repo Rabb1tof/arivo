@@ -137,6 +137,8 @@ pub struct Config {
     pub direct_public: bool,
     #[serde(default)]
     pub memory: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_rotation: Option<crate::containers::logs::Rotation>,
     #[serde(default)]
     pub cpu: f32,
     #[serde(default)]
@@ -290,6 +292,13 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.connections.validate(self)?;
+        if let Some(rotation) = self.log_rotation {
+            ensure!(
+                self.method != Method::Systemd,
+                "Для служб systemd используйте настройки системного журнала"
+            );
+            rotation.validate()?;
+        }
         ensure!(
             !self.template.is_empty() || (self.recipe.is_none() && self.template_hash.is_empty()),
             "Описание доступно только для шаблона"
@@ -534,6 +543,10 @@ pub struct Runtime {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub outline_fingerprint: String,
     pub release: String,
+    /// The first release of a Compose instance. Absent on the initial
+    /// deployment and on older manifests, where release is the identity.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lineage: String,
     pub previous: Option<String>,
     pub targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -554,6 +567,21 @@ pub struct Runtime {
     pub changed: i64,
     pub revision: String,
 }
+
+impl Runtime {
+    pub(crate) fn launch_unverified(&self) -> bool {
+        matches!(self.recovery.as_str(), "start" | "replace")
+    }
+
+    pub(crate) fn lineage(&self) -> &str {
+        if self.lineage.is_empty() {
+            &self.release
+        } else {
+            &self.lineage
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Deployment {
     pub config: Config,
@@ -566,21 +594,36 @@ impl Deployment {
     /// edited in place, even within a single second. Do not expose a digest
     /// of secrets or invalidate valid edits when a Docker lease changes.
     pub(crate) fn config_version(&self) -> String {
-        digest(
-            json!([
-                self.config.id(),
-                self.runtime.release,
-                self.config.method,
-                self.config.direct,
-                self.config.publication()
-            ])
-            .to_string(),
-        )
+        let mut state = json!([
+            self.config.id(),
+            self.runtime.release,
+            self.config.method,
+            self.config.direct,
+            self.config.publication()
+        ]);
+        if let Some(rotation) = self.config.log_rotation {
+            // Keep the previous digest for existing manifests and approvals.
+            state.as_array_mut().unwrap().push(json!(rotation));
+        }
+        digest(state.to_string())
     }
 
     fn edit_publication(&self, desired: &mut Config, data: &Value) -> Result<()> {
         let raw = &data["config"];
         let old = &self.config;
+        if let Some(value) = raw.get("log_rotation") {
+            ensure!(
+                value.is_object(),
+                "Проверьте параметры ротации логов Docker"
+            );
+            ensure!(
+                desired.log_rotation == old.log_rotation
+                    || data["expected_config"] == self.config_version(),
+                "Для изменения лимитов логов обновите настройки запуска и передайте текущую config_version в expected_config"
+            );
+        } else {
+            desired.log_rotation = old.log_rotation;
+        }
         if raw.get("ports").is_none() {
             desired.ports.clone_from(&old.ports);
         }
@@ -648,6 +691,15 @@ impl Deployment {
         v["id"] = Value::String(self.config.id());
         v["config_version"] = json!(self.config_version());
         v["runtime"] = json!(self.runtime);
+        if self.runtime.recovery == "replace" {
+            // The release identifies the candidate to reconcile. A matching
+            // name in a service inventory is not proof of its active image.
+            v["runtime"]["unknown"] = json!(true);
+            v["runtime"]["running"] = json!(false);
+        }
+        if self.config.method == Method::Compose {
+            v["runtime"]["lineage"] = json!(self.runtime.lineage());
+        }
         v["runtime"].as_object_mut().unwrap().remove("build_inputs");
         if self.config.direct {
             v["local_port"] = json!(self.config.host_port());
@@ -1497,6 +1549,7 @@ impl Node {
                         .await;
                 }
                 Ok(json!({"removed":true,"id":id,"delete_data":delete_data,
+                    "lineage":item.runtime.lineage(),
                     "cleanup_pending":pending,"message":message}))
             }
             "lifecycle" => {
@@ -1559,7 +1612,7 @@ impl Node {
                     self.forget_instance(&item).await?;
                     self.sync_instances.store(false, Ordering::Release);
                     self.refresh_services().await?;
-                    json!({"removed":true})
+                    json!({"removed":true,"lineage":item.runtime.lineage()})
                 } else {
                     let item: Deployment = serde_json::from_value(result)?;
                     self.persist_deploy(&item).await?;
@@ -1851,6 +1904,42 @@ mod tests {
         serde_json::from_value(json!({"project":"api","instance":instance,"method":method,"source":source,
             "service":"web","repo":"https://example.org/team/project.git","branch":"dev","start":"./run","port":8080})).unwrap()
     }
+    #[test]
+    fn log_edits_preserve_legacy_fingerprints_and_need_a_current_review() -> Result<()> {
+        let mut item = Deployment {
+            config: config("prod", "docker", "Dockerfile"),
+            runtime: Runtime::default(),
+        };
+        let old = digest(
+            json!([
+                item.config.id(),
+                item.runtime.release,
+                item.config.method,
+                item.config.direct,
+                item.config.publication()
+            ])
+            .to_string(),
+        );
+        assert_eq!(old, item.config_version());
+        let mut desired = item.config.clone();
+        let proposal = crate::containers::logs::Rotation {
+            size_mib: 9,
+            files: 4,
+        };
+        desired.log_rotation = Some(proposal);
+        let mut data = json!({"config":desired});
+        assert!(item.edit_publication(&mut desired, &data).is_err());
+        data["expected_config"] = json!(old);
+        item.edit_publication(&mut desired, &data)?;
+        let mut legacy = item.config.clone();
+        item.config = desired;
+        assert_ne!(old, item.config_version());
+        item.edit_publication(&mut legacy, &json!({"config":{}}))?;
+        assert!(legacy.log_rotation == Some(proposal));
+        assert!(item.edit_publication(&mut legacy, &data).is_err());
+        Ok(())
+    }
+
     #[test]
     fn inline_file_is_private_self_contained_and_validated() -> Result<()> {
         let mut cfg = config("prod", "compose", "compose.yaml");

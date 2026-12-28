@@ -55,7 +55,7 @@ pub(crate) async fn fixture() -> Result<(tempfile::TempDir, Web, UnixListener)> 
             });
         db.save(&format!("instance:{project}:prod"),&json!({
             "config":{"project":project,"instance":"prod","service":"web","method":"compose","source":"compose.yaml"},
-            "runtime":{"release":"a".repeat(32),"running":true,"targets":[format!("docker:{project}")],"revision":"","changed":1}
+            "runtime":{"release":"a".repeat(32),"lineage":"b".repeat(32),"running":true,"targets":[format!("docker:{project}")],"revision":"","changed":1}
         })).await?;
     }
     Ok((dir, web, listener))
@@ -68,13 +68,14 @@ async fn queue(s: &Web, project: &str, due: i64, window: u16) -> Result<Job> {
         backup: Some(crate::backups::Approval {
             destination: "d".repeat(64),
             release: "b".repeat(32),
+            lineage: "b".repeat(32),
             running: true,
         }),
         targets: vec!["local".into()],
         instance: format!("{project}:prod"),
         zone: "UTC".into(),
         cron: "0 3 * * *".into(),
-        next: vec![due],
+        next: vec![due, due + 86400, due + 2 * 86400],
         window_minutes: Some(window),
         notify: true,
         ..Job::default()
@@ -109,6 +110,7 @@ async fn next(listener: &UnixListener, project: &str) -> Result<UnixStream> {
     assert_eq!(cmd["action"], "backup-create");
     assert_eq!(cmd["data"]["id"], format!("{project}:prod"));
     assert_eq!(cmd["data"]["release"], "a".repeat(32));
+    assert_eq!(cmd["data"]["lineage"], "b".repeat(32));
     assert_eq!(cmd["data"]["destination"], "d".repeat(64));
     assert_eq!(cmd["data"]["running"], true);
     assert!(
@@ -330,7 +332,7 @@ async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_e
             assert_eq!(request["action"], "backup-status");
             result(
                 client,
-                json!({"data":{"installed":true,"data_verification":true,
+                json!({"data":{"installed":true,"data_verification":true,"backup_protocol":2,
                 "destination":"d".repeat(64)}}),
             )
             .await
@@ -352,8 +354,11 @@ async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_e
             .is_err()
     );
     stale["backup"] = json!({"release":"a".repeat(32),"destination":"d".repeat(64),"running":true});
+    assert!(manage(&s, "job-save", json!({"job":stale})).await.is_err());
+    stale["backup"]["lineage"] = json!("b".repeat(32));
     for (field, wrong) in [
         ("release", json!("b".repeat(32))),
+        ("lineage", json!("e".repeat(32))),
         ("destination", json!("e".repeat(64))),
         ("running", json!(false)),
     ] {
@@ -430,6 +435,184 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let at = now() / 60 * 60;
+    let due = at - 60;
+    let clock = jiff::Timestamp::from_second(due)?.to_zoned(jiff::tz::TimeZone::UTC);
+    let cron = format!("{} {} * * *", clock.minute(), clock.hour());
+    let old = due - 2 * 86400;
+    let job = Job {
+        id: Uuid::new_v4().to_string(),
+        title: "Night".into(),
+        action: "backup".into(),
+        targets: vec!["local".into()],
+        instance: "first:prod".into(),
+        cron: cron.clone(),
+        zone: "UTC".into(),
+        backup: Some(crate::backups::Approval {
+            destination: "d".repeat(64),
+            release: "b".repeat(32),
+            lineage: "b".repeat(32),
+            running: true,
+        }),
+        next: Schedule::parse(&cron, "UTC")?.next(old - 60)?,
+        ..Job::default()
+    };
+    s.node.db.save(&job.key(), &job).await?;
+    start(&s, &job.id, at, false, None).await?;
+    result(
+        next(&socket, "first").await?,
+        json!({"data":{"snapshot":"verified"}}),
+    )
+    .await?;
+    let saved = complete(&s, &job).await?;
+    assert_eq!(saved.last["state"], "done");
+    assert_eq!(saved.skipped, 2);
+    assert_eq!(saved.next[0], due + 86400);
+    assert_eq!(
+        start(&s, &job.id, at, false, None).await?["state"],
+        "skipped"
+    );
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn old_windows_are_counted_without_stealing_todays_upcoming_or_closed_slot() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let at = now() / 60 * 60;
+    for (delta, missed, offset) in [(-60, 2, 0), (300, 3, 86400)] {
+        let due = at - delta;
+        let clock = jiff::Timestamp::from_second(due)?.to_zoned(jiff::tz::TimeZone::UTC);
+        let cron = format!("{} {} * * *", clock.minute(), clock.hour());
+        let job = Job {
+            id: Uuid::new_v4().to_string(),
+            title: "Night".into(),
+            action: "backup".into(),
+            targets: vec!["local".into()],
+            instance: "first:prod".into(),
+            cron: cron.clone(),
+            zone: "UTC".into(),
+            backup: Some(crate::backups::Approval {
+                destination: "d".repeat(64),
+                release: "b".repeat(32),
+                lineage: "b".repeat(32),
+                running: true,
+            }),
+            next: Schedule::parse(&cron, "UTC")?.next(due - 2 * 86400 - 60)?,
+            ..Job::default()
+        };
+        s.node.db.save(&job.key(), &job).await?;
+        start(&s, &job.id, at, false, None).await?;
+        let saved = complete(&s, &job).await?;
+        assert_eq!(saved.last["state"], "skipped");
+        assert_eq!(saved.skipped, missed);
+        assert_eq!(saved.next[0], due + offset);
+        assert!(
+            timeout(Duration::from_millis(100), socket.accept())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_a_backup_target_cannot_be_undone_by_an_inflight_edit_or_claim() -> Result<()> {
+    let (_dir, s, _) = fixture().await?;
+    let db = &s.node.db;
+    let mut stale = Job {
+        id: Uuid::new_v4().to_string(),
+        action: "backup".into(),
+        targets: vec!["local".into()],
+        instance: "first:prod".into(),
+        revision: 1,
+        backup: Some(crate::backups::Approval {
+            destination: "d".repeat(64),
+            release: "a".repeat(32),
+            lineage: "b".repeat(32),
+            running: true,
+        }),
+        ..Default::default()
+    };
+    stale.save(db, None).await?;
+    db.run(|db| {
+        let tx = db.transaction()?;
+        crate::backups::detach_jobs(&tx, "local", "first:prod", &"b".repeat(32))?;
+        tx.execute("DELETE FROM kv WHERE k='instance:first:prod'", [])?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    stale.running = Some(Uuid::new_v4());
+    assert!(stale.save(db, Some(1)).await.is_err());
+    stale.running = None;
+    stale.revision += 1;
+    assert!(stale.save(db, Some(1)).await.is_err());
+    let current = db.load::<Job>(&stale.key()).await?.unwrap();
+    assert!(current.paused && current.backup.is_none() && current.running.is_none());
+    assert_eq!(current.revision, 2);
+    stale.id = Uuid::new_v4().to_string();
+    assert!(stale.save(db, None).await.is_err());
+    assert!(db.load::<Job>(&stale.key()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_journal_report_does_not_promise_space_before_rotation() -> Result<()> {
+    let (_dir, s, server) = fixture().await?;
+    let job = Job {
+        action: "cleanup".into(),
+        ..Default::default()
+    };
+    let worker = async {
+        let (mut client, _) = server.accept().await?;
+        let request = crate::broker::read_packet(&mut client).await?;
+        assert!(matches!(
+            serde_json::from_slice::<crate::broker::Task>(&request)?,
+            crate::broker::Task::Cleanup { confirm: None, .. }
+        ));
+        result(
+            client,
+            json!({"data":{"journal":true,"count":2,"bytes":42}}),
+        )
+        .await
+    };
+    let (message, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(one(&s, &job, "local", now() / 60, None), worker)
+    })
+    .await??;
+    assert!(message.contains("42 байт") && message.contains("заранее неизвестен"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_recreated_name_does_not_inherit_the_previous_backup_schedule() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let key = "instance:first:prod";
+    let mut app = s.node.db.load::<Value>(key).await?.unwrap();
+    s.node.db.delete(key).await?;
+    app["runtime"]["release"] = json!("c".repeat(32));
+    app["runtime"].as_object_mut().unwrap().remove("lineage");
+    app["config"]["source"] = json!("new.yaml");
+    s.node.db.save(key, &app).await?;
+    let job = queue(&s, "first", now(), 5).await?;
+    assert!(
+        timeout(Duration::from_millis(150), socket.accept())
+            .await
+            .is_err()
+    );
+    let ended = complete(&s, &job).await?;
+    assert!(ended.paused && ended.backup.is_none());
     Ok(())
 }
 

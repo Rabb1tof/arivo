@@ -30,6 +30,9 @@ class LinuxFixture:
                                  summary="Remove group" if delete else "Create group",
                                  notice="Confirmed action", prepared=self.server.prepared,
                                  plan="reviewed", operation="linux-account-delete" if delete else "linux-account-apply")
+                    if data.get("name") == "retired":
+                        reply.update(object="retired", name="retired", previous_gid=20000,
+                                     summary="Recreate retired · 20000 → 20001", notice="Check name-based rules")
                     if action == "linux-accounts":
                         result = {"data": {"users": [], "groups": [{"group": "sample", "gid": 20001}]}}
                     elif action == "linux-account-plan":
@@ -103,6 +106,20 @@ class LinuxFixture:
             self.assertIn("/nodes/{node}/linux-account-delete", schema)
             self.assertNotIn("/nodes/{node}/linux-account-apply", schema)
             self.assertIn("confirm_name", json.dumps(schema["/nodes/{node}/linux-account-delete"]))
+
+            restored = dict(action="group-create", name="retired")
+            fresh = machine(self.panel, view, path+"-plan", restored)
+            self.assertEqual(fresh["previous_gid"], 20000)
+            for wrong in ({}, {"confirm_name":"other"}):
+                refused = operation(**restored, **req, **wrong)
+                machine(self.panel, change, path+"-apply", refused, 400)
+                self.assertTrue(mcp(change, "_apply", **refused)["isError"])
+            self.assertEqual(listener.writes, 2)
+            accepted = operation(**restored, **req, confirm_name="retired")
+            self.assertFalse(mcp(change, "_apply", **accepted)["isError"])
+            self.assertEqual(listener.writes, 2)
+            self.panel.send("panel/decision", dict(id=accepted["request_id"], approve=True))
+            self.assertEqual(listener.writes, 3)
 
             # The installer and the wizard must show exactly the packages
             # readable via complete grants on this server, in either order.

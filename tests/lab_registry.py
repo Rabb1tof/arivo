@@ -18,7 +18,7 @@ from lab_domains import free_port
 from lab_services import connect, mutate, require_guest, root, stoppable
 from lab_remove_instance import projects, remove
 from lab_dependency_update import confirm, registry_update
-from lab_git import GitEndpoint, commit, run as git
+from lab_git import GitEndpoint, commit, notify, run as git
 
 
 def digest(blob):
@@ -163,12 +163,46 @@ def private_stack(panel, folder, context, registry, tag, access, name, server, v
             assert edited["runtime"]["registry_manifests"] == updated["runtime"]["registry_manifests"]
             assert running_id(edited) == updated_id
             assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == old_tag
-            changed = commit(project_dir, "review a different commit")
+            hook = mutate(panel, "save-rule", project=name, rule=dict(mode="existing", watch=["pin"]))
+            (project_dir / "README.md").write_text("Documentation change\n")
+            git(project_dir, "git", "add", "README.md")
+            git(project_dir, "git", "commit", "-m", "docs only")
+            changed = git(project_dir, "git", "rev-parse", "HEAD")
             preview = mutate(panel, "preview", **(edit | dict(expected_config=edited["config_version"])))
-            assert preview["revision"] == changed and "Новый коммит" in preview["deployment_review"]["Образы Compose"]
-            assert running_id(edited) == updated_id
-            remove(panel, edited, True)
-            print("ok  private_git_compose_env_edit_kept_digest_with_old_local_tag_and_reviewed_new_sha")
+            assert preview["revision"] == changed and "Образы Compose" not in preview["deployment_review"]
+            assert notify(panel, hook, remote.repo, "main", changed)["updated"] == 1
+            pushed = projects(panel)[live["id"]]
+            assert pushed["runtime"]["revision"] == changed and running_id(pushed) == updated_id
+            assert pushed["runtime"]["registry_manifests"] == edited["runtime"]["registry_manifests"]
+            assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == old_tag
+
+            # A new selector must wait for a fresh manual deployment review.
+            selected = registry + "/check@" + digest(versions[2])
+            (project_dir / "compose.yaml").write_text(
+                f"services:\n  web:\n    image: {selected}\n    pull_policy: missing\n")
+            proposed = commit(project_dir, "review an explicit image change")
+            notify(panel, hook, remote.repo, "main", proposed, expected=409, blocked_id=live["id"])
+            assert running_id(pushed) == updated_id
+            manual = edit | dict(expected_config=pushed["config_version"])
+            preview = mutate(panel, "preview", **manual)
+            assert preview["revision"] == proposed and "web" in preview["deployment_review"]["Образы Compose"]
+            accepted = mutate(panel, "deploy", **manual, preview=preview["hash"], reviewed_revision=proposed)
+            # The daemon may report the manifest id rather than the config
+            # digest. Match the exact reviewed reference in the same store.
+            actual = running_id(accepted)
+            selected_id = root("docker", "image", "inspect", "-f", "{{.Id}}", selected)
+            label = root("docker", "inspect", "-f", '{{index .Config.Labels "test.release"}}',
+                         accepted["runtime"]["primary"].removeprefix("docker:"))
+            assert actual == selected_id and actual not in (old_tag, updated_id) and label == "2", dict(
+                selected=actual == selected_id, original=actual == old_tag, prior=actual == updated_id,
+                manifest=actual == digest(versions[2]), config=actual == json.loads(versions[2])["config"]["digest"],
+                correct_label=label == "2")
+            assert root("docker", "image", "inspect", "-f", "{{.Id}}", tag) == old_tag
+            assert live["runtime"]["release"] != accepted["runtime"]["release"]
+            assert all(row["runtime"]["lineage"] == live["runtime"]["release"]
+                       for row in (live, updated, edited, pushed, accepted))
+            remove(panel, accepted, True)
+            print("ok  private_git_compose_keeps_digest_on_push_and_requires_review_for_changed_image")
         finally:
             server.version = versions[0]
             remote.shutdown()

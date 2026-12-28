@@ -23,6 +23,7 @@ const labels = {
   clients: 'Клиенты VPN и прокси',
   mount: 'Монтирование',
   cleanup: 'Очистка',
+  'host-cleanup': 'Журналы и файлы сервера',
   reboot: 'Перезагрузка',
   updates: 'Установка обновлений Arivo',
   rollback: 'Откат Arivo',

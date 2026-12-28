@@ -12,6 +12,25 @@ import tempfile
 import time
 
 
+def stock_actions(payload):
+    """Render the distribution's templates without activating any of them."""
+    sys.path.insert(0, str(payload / "usr/lib/python3/dist-packages"))
+    from fail2ban.client.actionreader import ActionReader
+
+    actions = {}
+    for action, scope in [("nftables", None), ("iptables", None), ("nftables", "allports")]:
+        reader = ActionReader(action, "sshd", {"type": scope} if scope else {},
+                              basedir=str(payload / "etc/fail2ban"))
+        assert reader.read()
+        reader.getOptions({})
+        fields = dict(reader.convert()[1][-1])
+        key = action if not scope else action + "-" + scope
+        actions[key] = {field: fields[field] for field in (
+            "actionstart", "actioncheck", "actionban", "actionunban", "port", "protocol", "name"
+        )}
+    return actions
+
+
 def sample(payload):
     if not __debug__ or os.getuid() == 0:
         raise SystemExit("Use a non-privileged isolated test user")
@@ -83,7 +102,7 @@ action = fixture
             before = read()
             assert call("set sshd unbanip 192.0.2.19") == "1"
             assert call("set sshd maxretry 4") == "4"
-            return {"blocked": before, "released": read()}
+            return {"blocked": before, "released": read(), "stock": stock_actions(payload)}
         finally:
             if server.poll() is None:
                 server.terminate()

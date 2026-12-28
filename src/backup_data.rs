@@ -313,6 +313,10 @@ pub(super) fn frozen(
         cfg.method == Method::Compose,
         "Выберите приложение Compose или приложение из шаблона"
     );
+    ensure!(
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+        "Сначала сверьте исходный инстанс. До подтверждения релиза копирование недоступно"
+    );
     let frozen = runtime::control_dir(root, item);
     let file = if cfg.template.is_empty() {
         "compose-source.yaml"
@@ -602,6 +606,26 @@ pub(super) async fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_and_transfer_do_not_capture_an_unconfirmed_release() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let item = Deployment {
+            config: serde_json::from_value(
+                json!({"project":"foo","instance":"prod","method":"compose","source":"compose.yaml","service":"web"}),
+            )?,
+            runtime: crate::deploy::Runtime {
+                publication_pending: true,
+                recovery: "replace".into(),
+                ..Default::default()
+            },
+        };
+        let reason = frozen(temp.path(), &item)
+            .err()
+            .context("unexpected snapshot")?;
+        assert!(reason.to_string().contains("сверьте исходный инстанс"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stale_volume_filter_requires_exact_stop_and_a_fresh_empty_result() -> Result<()> {
         let own = "1".repeat(64);

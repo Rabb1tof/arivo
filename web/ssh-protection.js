@@ -67,8 +67,11 @@ async function load(ctx, el) {
 function show(view, offset) {
   const { ctx, status: s, alerts: a } = view;
   if (!active(ctx)) return;
-  const r = s.rules;
-  const canWrite = s.writable && secure();
+  const r = s.rules || s.observed;
+  const known = s.blocked_known ?? s.writable;
+  const canWrite = known && s.writable && s.rules && secure();
+  const unknown = 'Нет данных';
+  const seconds = (value) => (value == null ? unknown : value + ' с');
   const blocked = s.blocked || [];
   const page = blocked.slice(offset, offset + pageSize);
   dialog(
@@ -76,7 +79,7 @@ function show(view, offset) {
     html`<div class="col" data-ssh-protection>
       ${facts([
         ['Fail2ban', !s.installed ? 'Не установлен' : s.running ? 'Работает' : 'Не отвечает'],
-        ['Правила', s.jails?.join(', ') || 'Нет активных'],
+        ['Правила', s.jails?.join(', ') || (s.jails_known ? 'Нет активных' : unknown)],
         [
           'Журнал SSH',
           s.journal ? (s.partial ? 'Доступна часть записей' : 'Доступен') : 'Недоступен',
@@ -94,6 +97,8 @@ function show(view, offset) {
         a.settings.enabled
           ? html`<small
               >${a.unavailable ? 'Сервер не ответил при последней проверке.' : a.checked ? 'Проверено ' + stamp(a.checked) : 'Ожидаем первую проверку.'}
+              ${a.journal === false ? 'Не удалось прочитать журнал входов.' : a.partial ? 'Получена только часть журнала входов.' : ''}
+              ${a.gap && Date.now() / 1000 - a.gap < 86400 ? 'Возможен пропуск событий около ' + stamp(a.gap) + '. Сверьте журнал на сервере.' : ''}
               ${a.keys === false ? 'Не удалось проверить сроки ключей.' : ''}</small
             >`
           : ''
@@ -103,19 +108,19 @@ function show(view, offset) {
         ${button('ssh-protection-reload', 'Обновить', { symbol: 'rotate' })}
         ${secure() ? button('ssh-alert-edit', 'Уведомления SSH', { symbol: 'settings' }) : ''}
       </div>
-      ${s.reason ? html`<p class="gold">${s.reason}</p>` : ''}
+      ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? 'Только просмотр. ' : ''}${s.reason}</p>` : ''}
       ${!s.installed && secure() && permitted(ctx, 'packages') ? button('ssh-install-component', 'Установить Fail2ban…', { id: 'fail2ban' }) : ''}
       ${
         r
           ? html`<details>
               <summary>Параметры правила sshd</summary>
               ${facts([
-                ['Отказов до блокировки', r.maxretry],
-                ['За период', r.findtime + ' с'],
-                ['Срок блокировки', r.bantime < 0 ? 'Без срока' : r.bantime + ' с'],
+                ['Отказов до блокировки', r.maxretry ?? unknown],
+                ['За период', seconds(r.findtime)],
+                ['Срок блокировки', r.bantime < 0 ? 'Без срока' : seconds(r.bantime)],
                 ['Действие', r.action || 'Не подтверждено'],
                 ['TCP-порт', r.port || 'Не подтверждён'],
-                ['Исключения', r.ignored.join(', ') || 'Нет'],
+                ['Исключения', r.ignored ? r.ignored.join(', ') || 'Нет' : unknown],
               ])}
               ${canWrite ? button('ssh-rule-edit', 'Усилить правило') : ''}
             </details>`
@@ -124,10 +129,11 @@ function show(view, offset) {
       ${
         s.jails?.includes('sshd')
           ? html`<div class="spread wrap">
-                <h3>Блокировки SSH · ${blocked.length}</h3>
+                <h3>Блокировки SSH${known ? ' · ' + blocked.length : ''}</h3>
                 ${canWrite ? button('ssh-ban-edit', 'Заблокировать IP') : ''}
               </div>
-              ${page.length ? html`<small>Срок показан по времени сервера. Fail2ban не указывает причину. Число отказов за последние 10 минут помогает проверить адрес.</small>` : html`<small>${s.writable ? 'В правиле sshd сейчас нет заблокированных адресов.' : 'Список не подтверждён.'}</small>`}
+              ${!known ? html`<small>Полный список блокировок недоступен.</small>` : ''}
+              ${page.length ? html`<small>Срок показан по времени сервера. Fail2ban не указывает причину. Число отказов за последние 10 минут помогает проверить адрес.</small>` : known ? html`<small>В правиле sshd сейчас нет заблокированных адресов.</small>` : ''}
               ${page.map(
                 (row) =>
                   html`<div class="spread wrap">
@@ -166,23 +172,31 @@ on('ssh-alert-edit', (_, el) => {
     html`
       ${toggle('enabled', 'Проверять события на этом сервере', a.enabled)}
       <small
-        >Примерно раз в минуту. При включении учтём уже известные адреса за сутки и не отправим
-        старые события.</small
+        >Входы проверяем примерно каждые 10 секунд. Если выбраны только сроки ключей, проверяем их
+        раз в минуту. При включении учтём уже известные адреса за сутки и не отправим старые
+        события.</small
       >
-      ${toggle('new_ip', 'Успешный вход с нового IP', a.new_ip)}
+      ${toggle('all_logins', 'Каждый успешный вход с именем пользователя', a.all_logins)}
+      <small
+        >Повторные входы с одного IP тоже будут видны. Несколько входов за одну проверку придут
+        вместе. Старые агенты могут не передавать имя.</small
+      >
+      ${toggle('new_ip', 'Отмечать вход с нового IP', a.new_ip)}
       ${toggle('root', 'Вход под root', a.root)}
       ${toggle('failures', 'Пять отказов с одного IP за 10 минут', a.failures)}
       ${toggle('expiry', 'Ключ Arivo истекает в течение суток или уже истёк', a.expiry)}
       <small
-        >Уведомления появятся в колокольчике владельца. Повторные отказы группируются по адресу.
-        Отметки об известных адресах хранятся до 30 дней.</small
+        >Без опции «Каждый успешный вход» повторные входы root с того же IP группируются за 10
+        минут. Отказы также группируются по адресу. Отметки об известных адресах хранятся до 30
+        дней.</small
       >
       ${toggle('external', 'Отправлять получателям срочных сообщений', a.external && !!alerts.routes, '', '', !alerts.routes)}
       ${
         alerts.routes
           ? html`<small
-              >Получателей · ${alerts.routes}. Им будут видны время, сервер, IP и имя учётной записи
-              для истекающего ключа.</small
+              >Получателей · ${alerts.routes}. Им будут видны время, сервер и IP. Имя пользователя
+              отправляется для всех успешных входов при выборе этой опции и для истекающих
+              ключей.</small
             >`
           : html`<small
               >Для внешней отправки выберите получателей срочных сообщений в интеграциях.</small
@@ -193,7 +207,10 @@ on('ssh-alert-edit', (_, el) => {
     async (data, f) => {
       if (!open(ctx, f)) return;
       const settings = Object.fromEntries(
-        ['enabled', 'new_ip', 'root', 'failures', 'expiry', 'external'].map((k) => [k, !!data[k]]),
+        ['enabled', 'all_logins', 'new_ip', 'root', 'failures', 'expiry', 'external'].map((k) => [
+          k,
+          !!data[k],
+        ]),
       );
       await panel('ssh-alerts-save', {
         node: ctx.node,
@@ -201,6 +218,7 @@ on('ssh-alert-edit', (_, el) => {
         settings,
         confirm: true,
       });
+      window.dispatchEvent(new Event('workflow-request'));
       if (!open(ctx, f)) return;
       toast(settings.enabled ? 'Уведомления SSH настроены' : 'Уведомления SSH отключены');
       await load(ctx, f);

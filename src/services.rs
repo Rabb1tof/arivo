@@ -308,7 +308,7 @@ impl Node {
                 .keys()
                 .chain(policies.keys())
                 .filter_map(|id| id.strip_prefix("docker:"))
-                .filter(|name| crate::util::ident(name).is_ok())
+                .filter(|name| crate::util::docker_name(name).is_ok())
                 .take(1024)
                 .map(str::to_owned)
                 .collect();
@@ -589,6 +589,26 @@ impl Node {
             );
         }
         let id = text(&data, "id")?.to_owned();
+        if action == "docker-logs" {
+            ensure!(
+                broker::unit(&id)?.0 == "docker",
+                "Выберите контейнер Docker"
+            );
+            if self.services.needs_refresh()
+                || self.metrics.inventory_version.load(Ordering::Acquire) == 0
+            {
+                self.refresh_services().await?;
+            }
+            let service = self.service(&id).await?;
+            ensure!(service.kind == "docker", "Контейнер не найден");
+            return self
+                .broker
+                .run(Task::DockerLogs {
+                    target: id,
+                    instance: service.managed_by,
+                })
+                .await;
+        }
         let service = self.service(&id).await?;
         ensure!(
             service.managed_by.is_none(),

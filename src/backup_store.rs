@@ -188,17 +188,21 @@ pub(super) struct Repository {
 }
 // The index is newest first. Protect the newest restorable snapshot even
 // when it falls outside the configured limit. Never prune by tag alone.
-fn expired<'a>(rows: &'a [Snapshot], id: &str, keep: usize) -> BTreeSet<&'a str> {
-    let own = rows.iter().filter(|r| r.id == id);
-    let protected = own
-        .clone()
-        .find(|r| r.verified())
-        .or_else(|| own.clone().find(|r| r.checked_before()))
-        .map(|r| &r.snapshot);
-    own.skip(keep)
-        .filter(|r| Some(&r.snapshot) != protected)
-        .map(|r| r.snapshot.as_str())
-        .collect()
+fn expired<'a>(rows: &'a [Snapshot], saved: &Snapshot, keep: usize) -> BTreeSet<&'a str> {
+    // Older indexes do not prove that equal names are the same instance.
+    // Never infer that relationship from a name, timestamp or filesystem path.
+    let mut group = Retention::default();
+    let mut old = BTreeSet::new();
+    for row in rows
+        .iter()
+        .filter(|r| !saved.lineage.is_empty() && r.id == saved.id && r.lineage == saved.lineage)
+    {
+        let protected = group.protected(row, keep);
+        if group.count > keep && !protected && row.snapshot != saved.snapshot {
+            old.insert(row.snapshot.as_str());
+        }
+    }
+    old
 }
 
 impl Repository {
@@ -424,11 +428,13 @@ impl Repository {
                     row.snapshot = hash.to_owned();
                     row.checked = 0;
                     row.verification = None;
+                    row.retention_pending = false;
                     if let Some((index, known)) =
                         previous.filter(|(_, known)| known.same_archive(&row))
                     {
                         row.checked = known.checked;
                         row.verification = known.verification;
+                        row.retention_pending = known.retention_pending;
                         (index, row)
                     } else {
                         (usize::MAX, row)
@@ -486,14 +492,56 @@ impl Repository {
         ensure!(valid_hash(&row.snapshot), "Неверный номер созданной копии");
         let mut entries = self.entries()?;
         entries.insert(0, row.clone());
-        self.save(&entries)?;
-        self.trim(&entries, &row).await?;
+        self.commit(entries, &mut row).await?;
         Ok(row)
+    }
+
+    // Publish the backup or verification result before starting maintenance.
+    // If the process stops or restic fails, the receipt remains visible.
+    async fn commit(&self, mut entries: Vec<Snapshot>, saved: &mut Snapshot) -> Result<()> {
+        saved.retention_pending = !expired(&entries, saved, self.settings.keep as usize).is_empty();
+        for item in &mut entries {
+            if item.id == saved.id && item.lineage == saved.lineage {
+                item.retention_pending = false;
+            }
+        }
+        *entries
+            .iter_mut()
+            .find(|v| v.snapshot == saved.snapshot)
+            .context("Копия больше недоступна")? = saved.clone();
+        self.save(&entries)?;
+        if saved.retention_pending {
+            // The committed result must not turn into a failed verification
+            // or trigger an automatic repeat of the backup.
+            let _ = self.finish_retention(&entries, saved).await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn retry_retention(&self, saved: &mut Snapshot) -> Result<()> {
+        ensure!(
+            saved.retention_pending && valid_lineage(&saved.lineage),
+            "Нет незавершённой очистки. Обновите список копий"
+        );
+        self.finish_retention(&self.entries()?, saved).await
+    }
+
+    async fn finish_retention(&self, entries: &[Snapshot], saved: &mut Snapshot) -> Result<()> {
+        self.trim(entries, saved).await?;
+        let mut current = self.select(&saved.id, &saved.snapshot)?;
+        ensure!(
+            current.same_archive(saved),
+            "Данные снимка изменились. Сверьте хранилище"
+        );
+        current.retention_pending = false;
+        self.record(&current)?;
+        *saved = current;
+        Ok(())
     }
 
     async fn trim(&self, entries: &[Snapshot], saved: &Snapshot) -> Result<()> {
         let keep = self.settings.keep as usize;
-        let old = expired(entries, &saved.id, keep);
+        let old = expired(entries, saved, keep);
         if old.is_empty() {
             return Ok(());
         }
@@ -506,7 +554,7 @@ impl Repository {
                 .any(|r| r.id == saved.id && r.snapshot == saved.snapshot),
             "Новая копия недоступна, очистка отменена"
         );
-        let eligible = expired(&current, &saved.id, keep);
+        let eligible = expired(&current, saved, keep);
         let ids: Vec<_> = eligible
             .intersection(&old)
             .copied()
@@ -580,7 +628,7 @@ impl Repository {
         self.save(&all)?;
         Ok(all)
     }
-    pub async fn verified(&self, row: &mut Snapshot) -> Result<()> {
+    pub async fn verified(&self, row: &mut Snapshot, maintain: bool) -> Result<()> {
         row.checked = now();
         row.verification
             .as_mut()
@@ -590,8 +638,15 @@ impl Repository {
             row.verified(),
             "Проверьте время сервера и повторите восстановление"
         );
-        let all = self.record(row)?;
-        self.trim(&all, row).await
+        let mut all = self.entries()?;
+        *all.iter_mut()
+            .find(|v| v.snapshot == row.snapshot)
+            .context("Копия больше недоступна")? = row.clone();
+        if maintain {
+            self.commit(all, row).await
+        } else {
+            self.save(&all)
+        }
     }
 }
 fn invalid_index(error: &anyhow::Error) -> bool {
@@ -604,7 +659,7 @@ pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
     let mut repo = None;
     let mut keep = 0;
     let s = work(root)?.join(SETTINGS);
-    let mut result = json!({"executor":true,"backup_window":true,"data_verification":true,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
+    let mut result = json!({"executor":true,"backup_window":true,"data_verification":true,"backup_protocol":2,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
     result["trials"] = json!(recovery::trials(&work(root)?)?);
     if s.try_exists()? {
         let settings = Settings::load(root)?;
@@ -645,6 +700,10 @@ pub(super) async fn configure(root: &Path, data: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
+#[path = "../tests/cases/backup_retention.rs"]
+mod retention_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -682,6 +741,7 @@ mod tests {
                     archive: 7000,
                     services: 7100,
                     data: 8000,
+                    ..Default::default()
                 }),
                 exports: exports.clone(),
                 ..Default::default()
@@ -720,6 +780,7 @@ mod tests {
             .rev()
             .map(|n| Snapshot {
                 id: "one:dev".into(),
+                lineage: "a".repeat(32),
                 snapshot: digest(format!("row-{n}")),
                 created: n,
                 checked: if n == 1 { 2 } else { 0 },
@@ -729,20 +790,21 @@ mod tests {
         rows[1].id = "two:prod".into();
         let old = rows[3].snapshot.clone();
         let failed = rows[2].snapshot.clone();
-        assert!(expired(&rows[2..], "one:dev", 1).is_empty());
+        assert!(expired(&rows[2..], &rows[2], 1).is_empty());
         assert_eq!(
-            expired(&rows, "one:dev", 1),
+            expired(&rows, &rows[0], 1),
             BTreeSet::from([failed.as_str()])
         );
-        assert!(expired(&rows, "one:dev", 2).is_empty());
+        assert!(expired(&rows, &rows[0], 2).is_empty());
         rows[0].checked = 5;
         rows[0].verification = Some(Verification {
             archive: 4,
             services: 5,
             data: 5,
+            ..Default::default()
         });
         assert_eq!(
-            expired(&rows, "one:dev", 1),
+            expired(&rows, &rows[0], 1),
             BTreeSet::from([old.as_str(), failed.as_str()])
         );
     }
@@ -877,6 +939,7 @@ mod tests {
             write_atomic(&stage.path().join("proof"), format!("data-{n}"), 0o600)?;
             let info = Snapshot {
                 id: id.to_string(),
+                lineage: "a".repeat(32),
                 fingerprint: digest(format!("release-{n}")),
                 release: "a".repeat(32),
                 created: now(),
@@ -894,13 +957,14 @@ mod tests {
         repo.unpack(&restored, dest.path()).await?;
         assert_eq!(regular(dest.path(), "proof", 256)?, b"data-2");
         assert_eq!(restored.checked, 0);
-        assert!(repo.verified(&mut restored).await.is_err());
+        assert!(repo.verified(&mut restored, true).await.is_err());
         restored.verification = Some(Verification {
             archive: now(),
             services: now(),
             data: 0,
+            ..Default::default()
         });
-        repo.verified(&mut restored).await?;
+        repo.verified(&mut restored, true).await?;
         assert!(repo.select("one:dev", &latest.snapshot)?.checked > 0);
         // A failed check never enters verified(). Both the failed snapshot
         // and a later replacement must leave the known-good copy available.
@@ -912,6 +976,7 @@ mod tests {
                     stage.path(),
                     Snapshot {
                         id: "one:dev".into(),
+                        lineage: "a".repeat(32),
                         fingerprint: digest(format!("release-{n}")),
                         release: "b".repeat(32),
                         created: now(),
@@ -929,8 +994,9 @@ mod tests {
                     archive: now(),
                     services: now(),
                     data: 0,
+                    ..Default::default()
                 });
-                repo.verified(&mut next).await?;
+                repo.verified(&mut next, true).await?;
                 assert!(repo.select("one:dev", &next.snapshot)?.verified());
                 assert!(repo.select("one:dev", &latest.snapshot).is_err());
                 assert_eq!(repo.sync().await?.len(), 2);

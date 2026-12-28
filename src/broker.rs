@@ -1,6 +1,6 @@
 //! The HTTP process can submit typed operations, never a shell or a filepath
 //! to execute as root. systemd starts one helper per connected Unix socket.
-use crate::util::{digest, ident, write_atomic};
+use crate::util::{digest, docker_name, ident, write_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -104,6 +104,8 @@ pub enum Task {
         settings: Option<bool>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         user_agent: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_agent_raw: bool,
     },
     Software,
     Inventory {
@@ -207,6 +209,10 @@ pub enum Task {
     ProjectVersion {
         id: String,
     },
+    DockerLogs {
+        target: String,
+        instance: Option<String>,
+    },
     ServiceControl {
         target: String,
         operation: crate::external::Operation,
@@ -222,6 +228,10 @@ pub enum Task {
         id: String,
         release: String,
         expected_config: String,
+    },
+    CheckWorkerSource {
+        id: String,
+        identity: String,
     },
     Lifecycle {
         id: String,
@@ -471,7 +481,7 @@ pub(crate) fn unit(target: &str) -> Result<(&str, &str)> {
             "Некорректное имя службы"
         ),
         "docker" => {
-            ident(id)?;
+            docker_name(id)?;
         }
         _ => bail!("Недопустимый тип объекта"),
     }
@@ -490,7 +500,11 @@ pub(crate) fn restart_target(target: &str) -> Result<(&str, &str)> {
     Ok((kind, id))
 }
 fn log_source(target: &str, snapshot: Option<u32>) -> Result<Command> {
-    let lines = snapshot.unwrap_or(100).to_string();
+    // Older installations can have hundreds of lifecycle lines for
+    // short-lived broker units. Keep useful context after UI filtering.
+    let lines = snapshot
+        .unwrap_or(if target == "server:journal" { 500 } else { 100 })
+        .to_string();
     let mut cmd = if matches!(target, "server:journal" | "panel:arivo") {
         let mut c = program("/usr/bin/journalctl");
         c.args(["--no-pager", "--output=short-iso", "--lines", &lines]);
@@ -557,7 +571,7 @@ async fn inventory(root: &Path, priority: &[String]) -> Result<Value> {
     );
     let mut names = std::collections::BTreeSet::new();
     for name in priority {
-        names.insert(ident(name)?);
+        names.insert(docker_name(name)?);
     }
     if !Path::new("/var/run/docker.sock").exists() {
         return Ok(if names.is_empty() {
@@ -605,7 +619,7 @@ fn docker_inventory(
         }
         let cols: Vec<_> = line.split('|').collect();
         if cols.len() != 6
-            || ident(cols[1]).is_err()
+            || docker_name(cols[1]).is_err()
             || cols[0].len() != 64
             || !cols[0].bytes().all(|b| b.is_ascii_hexdigit())
             || cols[2].is_empty()
@@ -638,10 +652,14 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory { priority } => inventory(root, &priority).await,
+        Task::DockerLogs { target, instance } => {
+            crate::containers::logs::inspect(root, &target, instance.as_deref()).await
+        }
         Task::Observe {
             settings,
             user_agent,
-        } => crate::requests::proxy::handle(root, settings, user_agent).await,
+            user_agent_raw,
+        } => crate::requests::proxy::handle(root, settings, user_agent, user_agent_raw).await,
         Task::ApplicationUpdate {
             id,
             refresh,
@@ -813,6 +831,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             release,
             expected_config,
         } => crate::runtime::verify_release(root, &id, &release, &expected_config).await,
+        Task::CheckWorkerSource { id, identity } => {
+            crate::runtime::check_worker_source(root, &id, &identity).await
+        }
         Task::Preview { mut config, create } => {
             crate::runtime::configure_access(root, &mut config)?;
             if create {
@@ -1010,6 +1031,13 @@ mod tests {
         assert_eq!(reduced["items"][1]["name"], "svc1025");
         assert_eq!(reduced["items"][1]["state"], "running");
         assert_eq!(reduced["items"].as_array().unwrap().len(), 1024);
+        let generated = format!("arivo-{}-{}-1", "f".repeat(16), "s".repeat(64));
+        let raw = format!("{hash}|{generated}|running|example||\n");
+        let listed = docker_inventory(d.path(), &raw, &priority)?;
+        assert_eq!(listed[0]["name"], generated);
+        assert!(crate::util::ident(&generated).is_err());
+        assert!(docker_name(&"a".repeat(129)).is_err());
+        assert!(docker_name(&format!("{generated}/invalid")).is_err());
         let malformed = docker_inventory(d.path(), "partial\n", &priority)?;
         assert_eq!(malformed["partial"], true);
         assert!(crate::services::unknown(

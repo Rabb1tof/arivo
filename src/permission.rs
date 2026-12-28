@@ -1169,6 +1169,13 @@ pub static OPS: &[Op] = &[
     ),
     Op::new(
         "node",
+        "docker-logs",
+        "services",
+        "read",
+        "Проверить драйвер и ротацию логов контейнера",
+    ),
+    Op::new(
+        "node",
         "service-config",
         "services",
         "change",
@@ -1872,6 +1879,21 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn docker_log_limits_are_not_granted_by_an_old_services_snapshot() -> Result<()> {
+        let nodes = serde_json::json!([{"id":"local"}]);
+        let mut grant: Policy = serde_json::from_value(serde_json::json!({
+            "targets":[{"node":"local"}],"rights":["read"],"zones":["services"],
+            "operations":["node.services"],"mode":"allow"
+        }))?;
+        let op = lookup("node", "docker-logs").unwrap();
+        assert!(grant.mode_for(op, "local", "") == Mode::Deny);
+        grant.prepare(&nodes)?;
+        assert!(grant.mode_for(op, "local", "") == Mode::Allow);
+        assert!(!op.applicable(false));
+        Ok(())
+    }
+
     #[test]
     fn client_read_rules_deny_legacy_ask_and_reject_new_ask() -> Result<()> {
         let nodes = serde_json::json!([{"id":"local"}]);

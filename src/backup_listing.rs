@@ -66,8 +66,8 @@ struct Summary {
     count: usize,
     latest: i64,
     checked: i64,
-    protected: Option<String>,
-    previous: bool,
+    protected: bool,
+    histories: BTreeMap<String, Retention>,
 }
 
 pub(crate) struct Query {
@@ -151,14 +151,14 @@ impl Query {
             let group = groups.entry(row.id.clone()).or_default();
             group.count += 1;
             group.latest = group.latest.max(row.created);
+            let protected = group
+                .histories
+                .entry(row.lineage.clone())
+                .or_default()
+                .protected(row, keep);
+            group.protected |= protected;
             if row.verified() {
-                if group.checked == 0 {
-                    group.protected = (group.count > keep).then(|| row.snapshot.clone());
-                }
                 group.checked = group.checked.max(row.checked);
-            } else if row.checked_before() && group.checked == 0 && !group.previous {
-                group.previous = true;
-                group.protected = (group.count > keep).then(|| row.snapshot.clone());
             }
             if self.id.as_ref().is_some_and(|wanted| wanted != &row.id) {
                 return Ok(());
@@ -167,8 +167,9 @@ impl Query {
             if total <= self.offset || items.len() == self.limit || bytes >= ITEM_BYTES {
                 return Ok(());
             }
-            let item = row.public();
-            bytes += serde_json::to_vec(&item)?.len() + 20;
+            let mut item = row.public();
+            item["protected"] = json!(protected);
+            bytes += serde_json::to_vec(&item)?.len() + 1;
             if bytes <= ITEM_BYTES {
                 items.push(item)
             }
@@ -179,16 +180,15 @@ impl Query {
         } else {
             rows.iter().try_for_each(add)?;
         }
-        for item in &mut items {
-            item["protected"] = json!(
-                groups
-                    .get(field(item, "id"))
-                    .is_some_and(|g| g.protected.as_deref() == item["snapshot"].as_str())
-            );
-        }
         let count = groups.len();
         let summaries:Vec<_> = groups.into_iter().skip(self.instances_offset).take(SUMMARY_PAGE)
-            .map(|(id,g)|json!({"id":id,"count":g.count,"latest":g.latest,"checked":g.checked,"protected":g.protected.is_some()}))
+            .map(|(id,g)|{
+                let mut summary=json!({"id":id,"count":g.count,"latest":g.latest,"checked":g.checked,"protected":g.protected});
+                if g.histories.len()==1 && let Some(key)=g.histories.keys().next().filter(|k|!k.is_empty()){
+                    summary["lineage"]=json!(key);
+                }
+                summary
+            })
             .collect();
         let next = self.offset.saturating_add(items.len());
         let next_group = self.instances_offset.saturating_add(summaries.len());
@@ -236,6 +236,7 @@ impl Query {
                 if let Some(obj) = row.as_object_mut() {
                     obj.remove("protected");
                     obj.remove("recheck");
+                    obj.remove("warning");
                 }
                 rows.push(serde_json::from_value(row)?);
             }

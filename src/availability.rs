@@ -37,6 +37,10 @@ struct Check {
     down_since: Option<i64>,
     last_restored: Option<i64>,
     last_duration: i64,
+    #[serde(default)]
+    interrupted: bool,
+    #[serde(default)]
+    last_interrupted: bool,
     history: VecDeque<Sample>,
     last_run: i64,
     worker: Option<Uuid>,
@@ -72,6 +76,8 @@ impl Check {
             down_since: None,
             last_restored: None,
             last_duration: 0,
+            interrupted: false,
+            last_interrupted: false,
             history: VecDeque::new(),
             last_run: 0,
             worker: None,
@@ -106,18 +112,34 @@ impl Check {
             self.site.kind.to_uppercase()
         )
     }
+    fn stale(&self, at: i64) -> bool {
+        self.history.front().is_some_and(|s| {
+            at < s.at || at.saturating_sub(s.at) > i64::from(self.interval) * 120 + 90
+        })
+    }
+    fn gap(&mut self, at: i64, detail: &str) {
+        self.failures = 0;
+        self.interrupted |= self.down_since.is_some();
+        // Keep the original reason for an already unknown interval. A pause
+        // does not constitute a measurement if none has ever been made.
+        if self.history.front().is_none_or(|v| v.ok.is_none()) {
+            return;
+        }
+        self.history.push_front(Sample {
+            at,
+            detail: detail.into(),
+            ..Default::default()
+        });
+        self.history.truncate(60);
+    }
     fn current(&self) -> &'static str {
         if self.paused {
             "paused"
         } else if self.history.is_empty() {
             "waiting"
-        } else if self
-            .history
-            .front()
-            .is_none_or(|s| s.ok.is_none() || now() - s.at > i64::from(self.interval) * 120 + 90)
-        {
+        } else if self.stale(now()) || self.history.front().is_none_or(|s| s.ok.is_none()) {
             "unknown"
-        } else if self.down_since.is_some() {
+        } else if self.down_since.is_some() && self.failures >= self.threshold {
             "down"
         } else if self.failures > 0 {
             "warning"
@@ -126,10 +148,12 @@ impl Check {
         }
     }
     fn public(&self, full: bool) -> Value {
+        let stale = self.stale(now());
         let mut row = json!({"id":self.id,"node":self.node,"observer":self.observer,"site":self.site,
             "detached":self.detached(),"former_target":self.former_target,"former_observer":self.former_observer,
             "interval":self.interval,"threshold":self.threshold,"paused":self.paused,"next":self.next,
-            "failures":self.failures,"down_since":self.down_since,"last_restored":self.last_restored,
+            "failures":if stale{0}else{self.failures},"down_since":self.down_since,"last_restored":self.last_restored,
+            "interrupted":self.interrupted || (self.down_since.is_some() && stale),"last_interrupted":self.last_interrupted,
             "last_duration":self.last_duration,"last":self.history.front(),"state":self.current()});
         if full {
             row["history"] = json!(self.history);
@@ -137,6 +161,17 @@ impl Check {
         row
     }
     fn observe(&mut self, point: Sample) -> Option<&'static str> {
+        if self.stale(point.at) {
+            let at = self.history[0]
+                .at
+                .saturating_add(i64::from(self.interval) * 60)
+                .min(point.at);
+            self.gap(at, "Перерыв в измерениях");
+        }
+        if self.history.front().is_some_and(|s| s.ok.is_none()) {
+            self.failures = 0;
+            self.interrupted |= self.down_since.is_some();
+        }
         let transition = match point.ok {
             Some(false) => {
                 self.failures = self.failures.saturating_add(1);
@@ -156,12 +191,18 @@ impl Check {
             Some(true) => {
                 self.failures = 0;
                 self.down_since.take().map(|t| {
-                    self.last_duration = (point.at - t).max(0);
+                    self.last_interrupted = std::mem::take(&mut self.interrupted);
+                    self.last_duration = if self.last_interrupted {
+                        0
+                    } else {
+                        point.at.saturating_sub(t).max(0)
+                    };
                     self.last_restored = Some(point.at);
                     "up"
                 })
             }
             None => {
+                self.interrupted |= self.down_since.is_some();
                 self.failures = 0;
                 None
             }
@@ -310,7 +351,10 @@ async fn notify(
 ) -> Result<()> {
     let id = check.id;
     if let Some(state) = transition {
-        let details = if state == "up" {
+        let details = if state == "up" && check.last_interrupted {
+            "Связь восстановлена. В измерениях были пропуски, длительность простоя неизвестна"
+                .to_owned()
+        } else if state == "up" {
             format!("Связь восстановлена, простой {} с", check.last_duration)
         } else {
             format!("Нет доступа · {}", point.detail)
@@ -480,9 +524,22 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                 !existing.detached(),
                 "Сервер отключён. Создайте проверку заново"
             );
-            existing.paused = data["paused"]
+            let paused = data["paused"]
                 .as_bool()
                 .context("Укажите состояние расписания")?;
+            if existing.paused != paused {
+                existing.paused = paused;
+                // Discard a sample that was started before the pause.
+                existing.worker = None;
+                existing.gap(
+                    now(),
+                    if paused {
+                        "Проверка приостановлена"
+                    } else {
+                        "Проверка возобновлена, ждём новый замер"
+                    },
+                );
+            }
             if !existing.paused {
                 existing.next = now() + 60;
             }
@@ -672,8 +729,44 @@ mod tests {
             .await?,
             2
         );
-        assert_eq!(c.last_duration, 120);
+        assert_eq!(c.last_duration, 0);
+        assert!(c.public(true)["last_interrupted"] == true);
+        assert!(
+            alarm
+                .iter()
+                .any(|e| field(e, "message").contains("пропуски"))
+        );
         assert!(c.public(true)["history"].is_array());
+        Ok(())
+    }
+    #[test]
+    fn offline_day_breaks_a_streak_even_before_the_next_observation() -> Result<()> {
+        let mut c = Check::new(&config(), Uuid::new_v4())?;
+        let point = |at, ok| Sample {
+            at,
+            ok: Some(ok),
+            ..Default::default()
+        };
+        let t = now();
+        assert_eq!(c.observe(point(t - 86400, false)), None);
+        assert_eq!(c.public(false)["failures"], 0);
+        assert_eq!(c.observe(point(t, false)), None);
+        assert_eq!(c.failures, 1);
+        assert!(c.history[1].ok.is_none());
+        assert_eq!(c.observe(point(t + 300, false)), Some("down"));
+        assert_eq!(c.down_since, Some(t));
+        assert_eq!(c.observe(point(t + 86400, true)), Some("up"));
+        assert!(c.public(false)["last_interrupted"] == true);
+        assert_eq!(c.last_duration, 0);
+        assert_eq!(c.observe(point(t + 86700, false)), None);
+        assert_eq!(c.observe(point(t + 87000, false)), Some("down"));
+        assert_eq!(c.observe(point(t + 87300, true)), Some("up"));
+        assert_eq!(c.last_duration, 600);
+        assert!(c.observe(point(t + 87600, false)).is_none());
+        c.gap(t + 87610, "Пауза");
+        assert!(c.observe(point(t + 87620, false)).is_none());
+        assert_eq!(c.failures, 1);
+        assert!(c.public(false)["last_interrupted"] == false);
         Ok(())
     }
     #[test]

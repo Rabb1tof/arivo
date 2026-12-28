@@ -27,9 +27,18 @@ pub fn enabled(root: &Path) -> bool {
     root.join(FLAG).is_file()
 }
 pub fn agents(root: &Path) -> bool {
-    fs::read_to_string(root.join(FLAG)).is_ok_and(|v| v.trim() == "client-labels")
+    fs::read_to_string(root.join(FLAG))
+        .is_ok_and(|v| matches!(v.trim(), "client-labels" | "client-headers"))
 }
-pub fn caddy(conf: &mut String, all: &BTreeMap<String, Route>, with_agent: bool) {
+pub fn headers(root: &Path) -> bool {
+    fs::read_to_string(root.join(FLAG)).is_ok_and(|v| v.trim() == "client-headers")
+}
+pub fn caddy(
+    conf: &mut String,
+    all: &BTreeMap<String, Route>,
+    with_agent: bool,
+    with_header: bool,
+) {
     let mut fields = String::from(
         "  log_append arivo_local {http.request.local}\n  log_append arivo_scheme {http.request.scheme}\n  log_append arivo_backend {http.reverse_proxy.upstream.hostport}\n  log_append arivo_status {http.reverse_proxy.status_code}\n",
     );
@@ -55,9 +64,48 @@ pub fn caddy(conf: &mut String, all: &BTreeMap<String, Route>, with_agent: bool)
     if with_agent {
         fields.push_str("  map {http.request.header.User-Agent} {arivo_product} {\n");
         for (marker, label) in super::CLIENTS {
-            fields.push_str(&format!("    ~(?i){marker} {label}\n"));
+            fields.push_str(&format!("    ~(?i){marker} \"{label}\"\n"));
         }
         fields.push_str("    default other\n  }\n  log_append arivo_agent {arivo_product}\n");
+        fields.push_str("  map {http.request.header.User-Agent} {arivo_version} {\n");
+        for (marker, label) in super::CLIENTS {
+            let name = if *label == "Safari" {
+                "version"
+            } else {
+                marker.trim_end_matches('/')
+            };
+            fields.push_str(&format!("    ~(?i){name}/([0-9._]+) $1\n"));
+        }
+        fields
+            .push_str("    default none\n  }\n  log_append arivo_agent_version {arivo_version}\n");
+        for (key, values) in [
+            ("platform", super::agent::PLATFORMS),
+            ("device", super::agent::DEVICES),
+        ] {
+            fields.push_str(&format!(
+                "  map {{http.request.header.User-Agent}} {{arivo_{key}}} {{\n"
+            ));
+            for (marker, label) in values {
+                fields.push_str(&format!("    ~(?i){marker} \"{label}\"\n"));
+            }
+            fields.push_str(&format!(
+                "    default none\n  }}\n  log_append arivo_agent_{key} {{arivo_{key}}}\n"
+            ));
+        }
+        if with_header {
+            // Do not turn on request headers in Caddy. Append this one
+            // allowlisted product line only, then validate again in Arivo.
+            let products = super::CLIENTS
+                .iter()
+                .map(|(m, _)| m.trim_end_matches('/'))
+                .chain(super::agent::EXTRA_PRODUCTS.iter().copied())
+                .collect::<Vec<_>>()
+                .join("|");
+            let words = super::agent::WORDS.join("|");
+            fields.push_str(&format!(
+                "  map {{http.request.header.User-Agent}} {{arivo_short}} {{\n    `~^(.{{1,512}})$` $1\n    default withheld\n  }}\n  map {{arivo_short}} {{arivo_safe}} {{\n    `~(?i)^((({products})/[0-9._]+|Mobile/15E148|rv:[0-9.]+|{words}|[0-9._]+|[ ;(),])+)$` $1\n    default withheld\n  }}\n  log_append arivo_agent_raw {{arivo_safe}}\n"
+            ));
+        }
     }
     let block = format!(
         r#"  log {{
@@ -116,7 +164,7 @@ pub fn traefik(config: &mut Value, with_agent: bool) {
         config["accessLog"]["fields"]["headers"]["names"] = json!({"User-Agent":"keep"});
     }
 }
-fn parse(input: &str, all: &BTreeMap<String, Route>) -> Option<Event> {
+fn parse(input: &str, all: &BTreeMap<String, Route>, with_header: bool) -> Option<Event> {
     let raw: Value = serde_json::from_str(input).ok()?;
     let request = &raw["request"];
     let mut event = if request.is_object() {
@@ -177,6 +225,14 @@ fn parse(input: &str, all: &BTreeMap<String, Route>) -> Option<Event> {
         } else if product == "other" {
             event.user_agent = "Другой клиент".into();
         }
+        event.set_claims(
+            field(&raw, "arivo_agent_version"),
+            field(&raw, "arivo_agent_platform"),
+            field(&raw, "arivo_agent_device"),
+        );
+        if with_header {
+            event.check_header(field(&raw, "arivo_agent_raw"));
+        }
         if let Ok(local) = field(&raw, "arivo_local").parse::<SocketAddr>() {
             event.address = local.ip().to_string();
             event.port = Some(local.port());
@@ -190,7 +246,7 @@ fn parse(input: &str, all: &BTreeMap<String, Route>) -> Option<Event> {
             event.backend = target.to_string();
         }
     } else {
-        event.user_agent = super::claimed(field(&raw, "request_User-Agent"));
+        event.read_agent(field(&raw, "request_User-Agent"), with_header);
     }
     if event.port.is_none() {
         event.port = match field(
@@ -294,6 +350,7 @@ fn read(root: &Path, mode: Engine) -> Result<Value> {
     let mut buf = Vec::new();
     (&mut file).take(1024 * 1024).read_to_end(&mut buf)?;
     let mut events = vec![];
+    let with_header = headers(root);
     for line in buf.split_inclusive(|v| *v == b'\n') {
         if !line.ends_with(b"\n") {
             break;
@@ -301,7 +358,7 @@ fn read(root: &Path, mode: Engine) -> Result<Value> {
         pos += line.len() as u64;
         if let Some(event) = std::str::from_utf8(line)
             .ok()
-            .and_then(|line| parse(line, &all))
+            .and_then(|line| parse(line, &all, with_header))
         {
             if events.len() < 400 {
                 events.push(event)
@@ -326,7 +383,16 @@ fn read(root: &Path, mode: Engine) -> Result<Value> {
     Ok(json!({"events":events,"missing":missing}))
 }
 
-pub async fn handle(root: &Path, change: Option<bool>, with_agent: bool) -> Result<Value> {
+pub async fn handle(
+    root: &Path,
+    change: Option<bool>,
+    with_agent: bool,
+    with_header: bool,
+) -> Result<Value> {
+    ensure!(
+        !with_header || with_agent && change == Some(true),
+        "Включите распознавание User-Agent"
+    );
     let mode = gateway::engine(root)?;
     let Some(want) = change else {
         return read(root, mode);
@@ -335,7 +401,8 @@ pub async fn handle(root: &Path, change: Option<bool>, with_agent: bool) -> Resu
     let original = enabled(root);
     let file = root.join(FLAG);
     let original_ua = agents(root);
-    if want == original && (!want || original_ua == with_agent) {
+    let original_header = headers(root);
+    if want == original && (!want || original_ua == with_agent && original_header == with_header) {
         return Ok(json!(true));
     }
     ensure!(
@@ -343,19 +410,29 @@ pub async fn handle(root: &Path, change: Option<bool>, with_agent: bool) -> Resu
         "Сначала включите управляемый прокси или оставьте только журнал панели"
     );
     let routes = routes::list(root)?;
-    let set = |flag: bool, ua: bool| -> Result<()> {
+    let set = |flag: bool, ua: bool, header: bool| -> Result<()> {
         if flag {
-            write_atomic(&file, if ua { "client-labels" } else { "1" }, 0o600)?;
+            write_atomic(
+                &file,
+                if header {
+                    "client-headers"
+                } else if ua {
+                    "client-labels"
+                } else {
+                    "1"
+                },
+                0o600,
+            )?;
         } else if file.exists() {
             fs::remove_file(&file)?;
         }
         Ok(())
     };
-    set(want, with_agent)?;
+    set(want, with_agent, with_header)?;
     if routes.values().any(|r| r.enabled && !r.external)
         && let Err(e) = gateway::apply(root, mode, &routes).await
     {
-        set(original, original_ua)?;
+        set(original, original_ua, original_header)?;
         gateway::apply(root, mode, &routes)
             .await
             .context("Не удалось восстановить параметры прокси")?;
@@ -384,19 +461,38 @@ mod tests {
     #[test]
     fn both_gateways_retain_only_observed_metadata_and_drop_header_claims() {
         let mut routes = routes();
-        let event=parse(&json!({"request":{"proto":"HTTP/2","method":"GET","host":"app.example.org:443","remote_ip":"192.0.2.31","remote_port":"9123","uri":"/secret?x=sample","client_ip":"203.0.113.12"},"status":502,"duration":0.012}).to_string(),&routes).unwrap();
+        let event=parse(&json!({"request":{"proto":"HTTP/2","method":"GET","host":"app.example.org:443","remote_ip":"192.0.2.31","remote_port":"9123","uri":"/secret?x=sample","client_ip":"203.0.113.12"},"status":502,"duration":0.012}).to_string(),&routes,false).unwrap();
         assert_eq!(event.client, "192.0.2.31");
         assert_eq!(event.status, 502);
         assert!(event.upstream.is_none());
         assert_eq!(event.instance, "shop:prod");
         assert!(!json!(event).to_string().contains("secret"));
         let row = json!({"RequestHost":"app.example.org","RequestMethod":"HEAD","ClientAddr":"192.0.2.42:1500","ClientHost":"malicious","OriginStatus":404,"DownstreamStatus":404,"ServiceAddr":"127.0.0.1:8080","Duration":1_000_000});
-        let event = parse(&row.to_string(), &routes).unwrap();
+        let event = parse(&row.to_string(), &routes, false).unwrap();
         assert_eq!(event.peer, "192.0.2.42");
         assert_eq!(event.upstream, Some(404));
+        let mut source = row.clone();
+        source["request_User-Agent"] = json!("TelegramBot/1.3");
+        let labels = parse(&source.to_string(), &routes, false).unwrap();
+        assert_eq!(labels.user_agent, "TelegramBot");
+        assert!(labels.user_agent_raw.is_empty());
+        assert_eq!(json!(labels)["agent_details"]["kind"], "Бот");
+        assert_eq!(
+            parse(&source.to_string(), &routes, true)
+                .unwrap()
+                .user_agent_raw,
+            "TelegramBot/1.3"
+        );
+        source["request_User-Agent"] = json!("curl/8.1 token=private-value");
+        let hidden = parse(&source.to_string(), &routes, true).unwrap();
+        assert!(hidden.user_agent_hidden && hidden.user_agent_raw.is_empty());
+        assert!(!json!(hidden).to_string().contains("private-value"));
         let mut conf = crate::routes::render(&routes).unwrap();
-        caddy(&mut conf, &routes, false);
+        caddy(&mut conf, &routes, false, false);
         assert!(conf.contains("request>headers delete") && conf.contains("request>uri delete"));
+        let mut names = crate::routes::render(&routes).unwrap();
+        caddy(&mut names, &routes, true, false);
+        assert!(names.contains("arivo_agent_version") && !names.contains("arivo_agent_raw"));
         let mut config = json!({});
         traefik(&mut config, false);
         assert_eq!(config["accessLog"]["fields"]["defaultMode"], "drop");
@@ -406,13 +502,16 @@ mod tests {
                 .is_none()
         );
         routes.get_mut("app.example.org").unwrap().tcp = true;
-        assert!(parse(&row.to_string(), &routes).is_none());
+        assert!(parse(&row.to_string(), &routes, false).is_none());
     }
     #[tokio::test]
     async fn disabled_reader_needs_no_proxy_service() -> Result<()> {
         let d = tempfile::tempdir()?;
-        assert_eq!(handle(d.path(), None, false).await?["events"], json!([]));
-        assert_eq!(handle(d.path(), Some(false), false).await?, true);
+        assert_eq!(
+            handle(d.path(), None, false, false).await?["events"],
+            json!([])
+        );
+        assert_eq!(handle(d.path(), Some(false), false, false).await?, true);
         Ok(())
     }
 
@@ -441,7 +540,7 @@ mod tests {
             "{{\n admin off\n auto_https off\n}}\n\nhttp://:{} {{\n bind 127.0.0.1\n reverse_proxy {upstream}\n}}\n",
             addr.port()
         );
-        caddy(&mut conf, &all, true);
+        caddy(&mut conf, &all, true, true);
         fs::write(
             temp.path().join("Caddyfile"),
             conf.replace(CADDY, log.to_str().unwrap()),
@@ -473,6 +572,13 @@ mod tests {
         })
         .await?;
         assert_eq!(reply.status(), 403);
+        let browser = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let reply = client
+            .get(format!("http://{addr}/hello?marker=do-not-log"))
+            .header("User-Agent", browser)
+            .send()
+            .await?;
+        assert_eq!(reply.status(), 403);
         sleep(std::time::Duration::from_millis(100)).await;
         process.kill().await?;
         let data = fs::read_to_string(log)?;
@@ -480,9 +586,21 @@ mod tests {
             !data.contains("do-not-log") && !data.contains("private") && !data.contains("headers")
         );
         let event =
-            parse(data.lines().next().unwrap(), &all).context("Не получено событие Caddy")?;
+            parse(data.lines().next().unwrap(), &all, true).context("Не получено событие Caddy")?;
         assert_eq!(event.status, 403);
         assert_eq!(event.user_agent, "Googlebot");
+        assert!(event.user_agent_raw.is_empty() && event.user_agent_hidden);
+        let line = data
+            .lines()
+            .nth(1)
+            .context("Не получен User-Agent браузера")?;
+        let browser_event = parse(line, &all, true).context("Не разобран запрос браузера")?;
+        assert_eq!(browser_event.user_agent_raw, browser);
+        assert!(parse(line, &all, false).unwrap().user_agent_raw.is_empty());
+        assert_eq!(
+            json!(browser_event)["agent_details"]["version"],
+            "131.0.0.0"
+        );
         assert_eq!(event.address, "127.0.0.1");
         assert_eq!(event.port, Some(addr.port()));
         assert_eq!(event.upstream, Some(403));

@@ -67,6 +67,7 @@ import {
   serverTitle,
 } from './sources.js';
 import { destinations, syncDestinations, selected, reviewPlacement } from './placements.js';
+import { rotationFields, syncRotation, rotation } from './docker-logs.js';
 import { instanceState } from './instance-state.js';
 import {
   suggestedPort,
@@ -167,6 +168,7 @@ function model(f) {
     memory: Number(data.memory),
     cpu: Number(data.cpu),
     restart: data.restart,
+    ...rotation(f, method, data),
     ...publication,
     health: background(f) ? '' : data.health.trim(),
   };
@@ -248,6 +250,7 @@ function sync(f) {
         : git
           ? 'target/release/app'
           : 'my-app';
+  syncRotation(f, method);
   syncSources(f);
   syncConnections(f);
   checkDraft(f);
@@ -720,6 +723,7 @@ export async function editor(signal) {
         p.restart,
       )}
       ${field('health', 'Путь проверки HTTP', p.health, { placeholder: '/health' })}
+      ${rotationFields(p, edit && state.tab === 'logs')}
       ${recipe ? '' : containerPorts(edit ? p.ports : [])} `,
     '',
     'Пустые лимиты отключают дополнительное ограничение. Для Compose лимит применяется к каждому сервису.',
@@ -839,6 +843,7 @@ export async function editor(signal) {
         'invalid',
         (e) => {
           if (e.target.closest('[data-pro]')) setMode(f, 'pro');
+          if (e.target.closest('[data-rotation]')) e.target.closest('[data-rotation]').open = true;
         },
         true,
       );
@@ -854,6 +859,7 @@ export async function editor(signal) {
         }
       }
       if (edit && state.tab === 'variables') $('#variables')?.focus();
+      if (edit && state.tab === 'logs' && p.method !== 'systemd') f.elements.log_size_mib.focus();
     },
   };
 }
@@ -968,7 +974,8 @@ async function preview(f) {
     html`<div class="domainExample">
       <b>${f.recipe ? f.recipe.name + ' · ' + f.recipe.version : 'Изменения при деплое'}</b>
       ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
-      ${(f.existing || result.build_review) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
+      ${(f.existing || result.build_review || resolved.log_rotation || Object.keys(result.deployment_review || {}).some((key) => key.startsWith('Логи Compose'))) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
+      ${f.existing && resolved.log_rotation && JSON.stringify(f.initial?.log_rotation) !== JSON.stringify(resolved.log_rotation) ? html`<small class="warn">После подтверждения приложение перезапустится. Старые логи контейнеров могут стать недоступны.</small>` : ''}
       ${telegram}
       ${usesYaml(f) ? html`<small>${serverTitle(target)} · После запуска проверенный файл Compose сохранится для обновлений.</small>` : ''}
       ${connectionPreview(resolved)} ${dnsReview(resolved.dns)}
@@ -1000,6 +1007,8 @@ async function preview(f) {
   return (
     !!f.personal ||
     !!result.build_review ||
+    !!resolved.log_rotation ||
+    Object.keys(result.deployment_review || {}).some((key) => key.startsWith('Логи Compose')) ||
     (f.existing && !!result.deployment_review) ||
     usesYaml(f) ||
     !!f.recipe ||
@@ -1100,6 +1109,7 @@ onForm('deploy', async (data, f) => {
     if (
       (draft.method === 'compose' ||
         draft.ports?.length ||
+        draft.log_rotation ||
         ((f.existing || draft.method === 'docker') && draft.repo)) &&
       f.dataset.preview !== 'confirmed'
     ) {

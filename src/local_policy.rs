@@ -52,6 +52,7 @@ features! {
     Clients, "clients", "Доступ клиентов VPN и прокси", (0,17,0);
     Mount, "mount", "Монтирование подготовленных разделов", (0,10,0);
     Cleanup, "cleanup", "Удаление выбранных данных при очистке", (0,1,0);
+    HostCleanup, "host-cleanup", "Обслуживание журнала systemd, файлов журналов и кэша сервера", (0,18,0);
     Reboot, "reboot", "Перезагрузка сервера", (0,8,0);
     Updates, "updates", "Установка версий панели и агента", (0,1,0);
     Rollback, "rollback", "Ручной возврат версии панели и агента", (0,1,0);
@@ -145,7 +146,7 @@ impl Choice {
 impl Limits {
     fn observe() -> Self {
         Self {
-            schema: 2,
+            schema: 3,
             enabled: BTreeSet::new(),
             review: false,
             previous: None,
@@ -184,9 +185,18 @@ impl Limits {
 
     fn gate(&self, task: &Task) -> Result<()> {
         use Feature::*;
+        if let Task::Cleanup { rules, .. }
+        | Task::SelectedCleanup { rules, .. }
+        | Task::AutoCleanup { rules, .. } = task
+            && rules.host_files()
+        {
+            self.require(HostCleanup)?;
+        }
         match task {
             Task::Migration { .. } => self.require(Migration),
-            Task::Logs { .. } | Task::ExportLogs { .. } => self.require(Logs),
+            Task::Logs { .. } | Task::ExportLogs { .. } | Task::DockerLogs { .. } => {
+                self.require(Logs)
+            }
             Task::Deploy {
                 config,
                 automatic_from,
@@ -345,6 +355,7 @@ impl Limits {
             | Task::ServiceControl { .. }
             | Task::Preview { .. }
             | Task::CheckInstance { .. }
+            | Task::CheckWorkerSource { .. }
             | Task::SourceFiles { .. }
             | Task::Detect { .. }
             | Task::Security
@@ -372,7 +383,7 @@ pub fn advertised(node: &Value, op: &crate::permission::Op) -> bool {
         | "dependency-apply" => Apps,
         "dependency-branch" => return allowed(access, Connections) && allowed(access, GitWrite),
         "bind-domains" => return allowed(access, Apps) && allowed(access, Network),
-        "log-export" | "service-log-export" => Logs,
+        "log-export" | "service-log-export" | "docker-logs" => Logs,
         "migration-start" => Migration,
         "backup-create" | "backup-save" | "backup-refresh" | "backup-verify" | "backup-discard" => {
             Backups
@@ -442,8 +453,8 @@ fn read(dir: &Path) -> Result<Option<Limits>> {
     Ok(Some(upgrade_schema(policy)?))
 }
 
-// Keep the original file byte-for-byte until a local administrator saves
-// settings. Even a hand-edited v1 list cannot implicitly opt into v2 rights.
+// Keep the file byte-for-byte until a local administrator saves settings.
+// A file from an older release must never grant newer rights implicitly.
 fn upgrade_schema(mut policy: Limits) -> Result<Limits> {
     match policy.schema {
         1 => {
@@ -452,9 +463,17 @@ fn upgrade_schema(mut policy: Limits) -> Result<Limits> {
                 policy.previous = Some("0.17.x".into());
             }
             policy.review = true;
-            policy.schema = 2;
+            policy.schema = 3;
         }
-        2 => {}
+        2 => {
+            policy.enabled.remove(&Feature::HostCleanup);
+            if !policy.review {
+                policy.previous = Some("0.18.0-rc.1".into());
+            }
+            policy.review = true;
+            policy.schema = 3;
+        }
+        3 => {}
         _ => anyhow::bail!("Неподдерживаемый формат локальных разрешений"),
     }
     Ok(policy)
@@ -783,6 +802,27 @@ mod tests {
     }
 
     #[test]
+    fn host_cleanup_needs_an_explicit_grant_in_addition_to_removal_rights() -> Result<()> {
+        let mut old = Limits::observe();
+        old.schema = 2;
+        old.enabled = Profile::All.selected();
+        let upgraded = upgrade_schema(old)?;
+        assert!(upgraded.review && upgraded.enabled.contains(&Cleanup));
+        assert!(upgraded.require(HostCleanup).is_err());
+        let task = |confirm| Task::Cleanup {
+            rules: serde_json::from_value(json!({"server":{"journal":14}})).unwrap(),
+            confirm,
+        };
+        assert!(upgraded.gate(&task(None)).is_err());
+        let mut chosen = Limits::observe();
+        chosen.enabled.insert(HostCleanup);
+        chosen.gate(&task(None))?;
+        assert!(chosen.gate(&task(Some("checked".into()))).is_err());
+        chosen.enabled.insert(Cleanup);
+        chosen.gate(&task(Some("checked".into())))?;
+        Ok(())
+    }
+    #[test]
     fn upgrades_preserve_known_permissions_and_do_not_grant_new_actions() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let fake = scratch.path().join("not-a-trusted-program");
@@ -898,6 +938,7 @@ mod tests {
             Task::Observe {
                 settings: Some(false),
                 user_agent: false,
+                user_agent_raw: false,
             },
             Task::Update {
                 action: crate::update::Op::Check,
@@ -1037,6 +1078,7 @@ mod tests {
                 Task::Observe {
                     settings: Some(true),
                     user_agent: true,
+                    user_agent_raw: false,
                 },
                 Requests,
             ),

@@ -43,7 +43,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     return r.fulfill({ json: plan() });
   });
   try {
-    await nav('cleanup');
+    await nav('jobs');
     await click('care-open');
     await by('[data-care-recovery]').filter({ hasText: 'Результат не подтверждён' }).waitFor();
     await page.setViewportSize({ width: 360, height: 800 });
@@ -67,7 +67,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       ['not_started', 'Команда не отправлялась исполнителю'],
       ['applied', 'только проверка результата'],
     ]) {
-      await nav('cleanup');
+      await nav('jobs');
       recovery = type;
       await click('care-open');
       await by('[data-care-recovery]').filter({ hasText: notice }).waitFor();

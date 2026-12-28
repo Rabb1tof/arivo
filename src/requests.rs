@@ -1,5 +1,5 @@
 //! Optional incoming HTTP history. Keep query strings, cookies, arbitrary paths,
-//! headers and request bodies out of the structured store.
+//! credentials and request bodies out of the structured store.
 use crate::{
     broker::{Client, Task},
     now,
@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "request_agent.rs"]
+mod agent;
 #[path = "proxy_requests.rs"]
 pub mod proxy;
 
@@ -30,6 +32,9 @@ pub struct Settings {
     pub proxy: bool,
     pub identify: bool,
     pub user_agent: bool,
+    // Preserve the revision of policies from agents predating this switch.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub user_agent_raw: bool,
     pub network: bool,
     pub full_ip: bool,
     pub days: i64,
@@ -45,6 +50,7 @@ impl Default for Settings {
             proxy: false,
             identify: false,
             user_agent: false,
+            user_agent_raw: false,
             network: false,
             full_ip: false,
             days: 7,
@@ -70,7 +76,16 @@ impl Settings {
             || (self.identify && !next.identify)
             || (self.network && !next.network)
             || (self.user_agent && !next.user_agent);
-        if reset || delegated || data.get("revision").is_some() {
+        let remove_headers = self.user_agent_raw && !next.user_agent_raw;
+        ensure!(
+            !delegated || (!self.user_agent_raw && !next.user_agent_raw),
+            "Хранение строк User-Agent настраивает только владелец панели"
+        );
+        if reset
+            || delegated
+            || data.get("revision").is_some()
+            || self.user_agent_raw != next.user_agent_raw
+        {
             ensure!(
                 data["revision"] == self.revision()?,
                 "Обновите параметры сбора и подтвердите изменения на этом сервере заново"
@@ -79,6 +94,10 @@ impl Settings {
         ensure!(
             !reset || data["clear_history"] == true,
             "Подтвердите удаление всей истории обращений на выбранном сервере"
+        );
+        ensure!(
+            !remove_headers || reset || data["clear_agent_headers"] == true,
+            "Подтвердите удаление сохранённых строк User-Agent"
         );
         Ok((next, reset))
     }
@@ -91,6 +110,10 @@ impl Settings {
         ensure!(
             !self.enabled || self.panel || self.proxy,
             "Выберите хотя бы один источник"
+        );
+        ensure!(
+            !self.user_agent_raw || self.enabled && self.user_agent,
+            "Для заголовков User-Agent включите сбор обращений и распознавание клиентов"
         );
         ensure!(
             self.projects.len() <= 128 && self.projects.iter().all(|v| crate::deploy::slug(v)),
@@ -141,12 +164,19 @@ pub struct Event {
     pub duration_ms: u64,
     pub actor: String,
     pub user_agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_details: Option<agent::Details>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    user_agent_raw: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    user_agent_hidden: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub asset: String,
     pub stage: String,
     pub reason: String,
     pub network: String,
 }
-// Do not persist the header itself. It is controlled by the caller and can
-// include arbitrary URLs, IPs, API credentials or identifying free text.
+// Basic recognition never stores arbitrary text, URLs or header values.
 // The order matters: a crawler can also include browser compatibility tokens.
 const CLIENTS: &[(&str, &str)] = &[
     ("googlebot", "Googlebot"),
@@ -193,7 +223,13 @@ const CLIENTS: &[(&str, &str)] = &[
     ("headlesschrome", "HeadlessChrome"),
     ("firefox", "Firefox"),
     ("fxios", "Firefox"),
+    ("edgios/", "Edge"),
+    ("edga/", "Edge"),
     ("edg/", "Edge"),
+    ("samsungbrowser/", "Samsung Internet"),
+    ("yabrowser/", "Яндекс Браузер"),
+    ("vivaldi/", "Vivaldi"),
+    ("chromium/", "Chromium"),
     ("opr/", "Opera"),
     ("chrome", "Chrome"),
     ("crios", "Chrome"),
@@ -280,9 +316,7 @@ fn mask(ip: &str) -> String {
 }
 impl Event {
     fn clean(&mut self, options: &Settings) {
-        if !options.user_agent {
-            self.user_agent.clear();
-        }
+        self.limit_agent(options.user_agent, options.user_agent_raw);
         if !options.identify {
             self.actor.clear();
         }
@@ -419,6 +453,7 @@ struct Active {
     settings: Settings,
     generation: u64,
     proxy_through: i64,
+    header_since: i64,
 }
 
 #[derive(Clone, Default)]
@@ -434,6 +469,12 @@ impl Journal {
         let s = self.active.read().unwrap();
         s.settings.enabled && s.settings.panel
     }
+    pub(crate) fn describe_agent(&self, event: &mut Event, raw: &str) {
+        let active = self.active.read().unwrap();
+        if active.settings.user_agent && active.settings.accepts(event) {
+            event.read_agent(raw, active.settings.user_agent_raw);
+        }
+    }
     fn accept(&self, event: Event) {
         self.accept_since(event, None)
     }
@@ -446,6 +487,11 @@ impl Journal {
             return;
         }
         event.clean(&active.settings);
+        if event.origin != "panel" && event.ts <= active.header_since {
+            // A legacy proxy batch may predate the opt-in. Keep the
+            // request and summary, never a header from that batch.
+            event.clear_header();
+        }
         let mut buffer = self.buffer.lock().unwrap();
         if buffer.len() >= 1024 {
             self.missing.fetch_add(1, Ordering::Relaxed);
@@ -456,9 +502,11 @@ impl Journal {
     pub async fn start(&self, db: Store, broker: Client) -> Result<()> {
         let settings = db.load("request-policy").await?.unwrap_or_default();
         let proxy_through = db.load("request-proxy-through").await?.unwrap_or_default();
+        let header_since = db.load("request-header-since").await?.unwrap_or_default();
         *self.active.write().unwrap() = Active {
             settings,
             proxy_through,
+            header_since,
             ..Default::default()
         };
         let log = self.clone();
@@ -472,7 +520,7 @@ impl Journal {
                     && broker.enabled()
                     && tick % 15 == 1
                     && let Ok(access) = broker.run(Task::Permissions).await
-                    && matches!(access["schema"].as_u64(), Some(1 | 2))
+                    && matches!(access["schema"].as_u64(), Some(1..=3))
                     && (access["review"] == false || access["previous"].is_string())
                     && !crate::local_policy::allowed(
                         &access,
@@ -484,12 +532,13 @@ impl Journal {
                     // broker or an upgrade in progress must not erase the policy.
                     let mut disabled = options.clone();
                     disabled.enabled = false;
+                    disabled.user_agent_raw = false;
                     let result = log
                         .call(
                             &db,
                             &broker,
                             "access-log-save",
-                            json!({"settings":disabled,"confirm":true,"revision":options.revision().ok()}),
+                            json!({"settings":disabled,"confirm":true,"clear_agent_headers":true,"revision":options.revision().ok()}),
                         )
                         .await;
                     *log.warning.lock().unwrap()=match result{
@@ -523,6 +572,7 @@ impl Journal {
             .run(Task::Observe {
                 settings: None,
                 user_agent: false,
+                user_agent_raw: false,
             })
             .await?;
         self.missing.fetch_add(
@@ -554,6 +604,15 @@ impl Journal {
                 "Настройки уже изменились. Откройте их заново"
             );
         }
+        let strip_headers = previous.user_agent_raw && !next.user_agent_raw;
+        let header_since = (next.enabled
+            && next.proxy
+            && next.user_agent_raw
+            && (!previous.user_agent_raw || !previous.proxy))
+            .then(now);
+        if let Some(at) = header_since {
+            crate::store::put(&tx, "request-header-since", &at)?;
+        }
         if change.is_some() {
             crate::store::put(&tx, "request-policy", next)?;
         }
@@ -569,6 +628,9 @@ impl Journal {
             active.settings = next.clone();
             active.generation = active.generation.wrapping_add(1);
             active.proxy_through = through;
+            if let Some(at) = header_since {
+                active.header_since = at;
+            }
             self.buffer.lock().unwrap().clear();
             self.missing.store(0, Ordering::Relaxed);
             return Ok(());
@@ -588,6 +650,14 @@ impl Journal {
                     rusqlite::params![offset, row.ts, size, data],
                 )?;
                 offset += size;
+            }
+            if strip_headers {
+                // Preserve stable, byte-based page cursors and every other
+                // field. The reservation for an older row stays conservative.
+                tx.execute(
+                    "UPDATE requests SET body=json_remove(body,'$.user_agent_raw','$.user_agent_hidden')
+                     WHERE json_type(body,'$.user_agent_raw') IS NOT NULL
+                        OR json_type(body,'$.user_agent_hidden') IS NOT NULL", [])?;
             }
             tx.execute(
                 "DELETE FROM requests WHERE id<?1",
@@ -613,6 +683,14 @@ impl Journal {
         }
         if *next != previous {
             let mut active = self.active.write().unwrap();
+            if strip_headers {
+                for event in self.buffer.lock().unwrap().iter_mut() {
+                    event.clear_header();
+                }
+            }
+            if let Some(at) = header_since {
+                active.header_since = at;
+            }
             active.settings = next.clone();
             active.generation = active.generation.wrapping_add(1);
         }
@@ -636,6 +714,7 @@ impl Journal {
             .run(Task::Observe {
                 settings: Some(policy.enabled && policy.proxy),
                 user_agent: policy.user_agent,
+                user_agent_raw: policy.enabled && policy.proxy && policy.user_agent_raw,
             })
             .await?;
         ensure!(reply == true, "Прокси не подтвердил режим сбора обращений");
@@ -662,14 +741,17 @@ impl Journal {
             let _hold = hold;
             let next = change.as_ref().unwrap_or(&previous);
             let proxy_change = (previous.enabled && previous.proxy) != (next.enabled && next.proxy)
-                || next.enabled && next.proxy && previous.user_agent != next.user_agent;
+                || next.enabled
+                    && next.proxy
+                    && (previous.user_agent != next.user_agent
+                        || previous.user_agent_raw != next.user_agent_raw);
             if proxy_change {
                 ensure!(
                     broker.enabled(),
                     "Для журналов прокси нужен установленный исполнитель"
                 );
             }
-            if reset
+            if (reset || previous.user_agent_raw && !next.user_agent_raw)
                 && previous.enabled
                 && previous.proxy
                 && (change.is_none() || next.enabled && next.proxy)
@@ -730,7 +812,7 @@ impl Journal {
         let prev = self.active.read().unwrap().settings.clone();
         match action {
             "access-log-settings" => Ok(
-                json!({"settings":prev,"revision":prev.revision()?,"missing":self.missing.load(Ordering::Relaxed),"warning":self.warning.lock().unwrap().clone()}),
+                json!({"settings":prev,"supports_user_agent_raw":true,"revision":prev.revision()?,"missing":self.missing.load(Ordering::Relaxed),"warning":self.warning.lock().unwrap().clone()}),
             ),
             "access-log-save" => {
                 let (next, reset) = prev.check_save(&data, false)?;
@@ -764,6 +846,7 @@ async fn query(db: &Store, data: Value, full: bool, settings: &Settings) -> Resu
     let limit = data["limit"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
     let identify = settings.identify;
     let show_agent = settings.user_agent;
+    let include_header = settings.user_agent_raw && data["include_user_agent_raw"] == true;
     let network = settings.network;
     db.run(move|c|{
         let mut stmt=c.prepare_cached("SELECT id,body FROM requests WHERE id<? AND ts>=? AND ts<=? ORDER BY id DESC LIMIT 5000")?;
@@ -778,7 +861,7 @@ async fn query(db: &Store, data: Value, full: bool, settings: &Settings) -> Resu
             let mut item:Event=serde_json::from_str(&record.get::<_,String>(1)?)?;
             if !full{item.client=mask(&item.client);item.peer=mask(&item.peer);}
             if !identify{item.actor.clear()}
-            if !show_agent{item.user_agent.clear()}
+            item.limit_agent(show_agent, include_header);
             describe_result(&mut item);
             if !network{item.network.clear()}
             if let Some(allowed)=data["allowed_targets"].as_array() && !allowed.iter().any(|t|{

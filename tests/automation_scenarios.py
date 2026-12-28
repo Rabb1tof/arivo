@@ -347,7 +347,7 @@ class FakeExecutor:
         if op == "backup":
             action=msg["action"]
             if action=="backup-status":
-                return dict(installed=True, data_verification=True, destination=self.destination,
+                return dict(installed=True, data_verification=True, backup_protocol=2, destination=self.destination,
                             settings=dict(kind="local",namespace="private-value"))
             self.actions.append(action)
             if action=="backup-create":
@@ -417,6 +417,50 @@ class Controlled(PanelCase):
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+
+    def test_log_rotation_is_read_only_scoped_and_excluded_from_old_grants(self):
+        requests = []
+        prior = self.engine.response
+        self.engine.features.append("logs")
+        def respond(msg):
+            if msg["op"] == "docker_logs":
+                requests.append(msg)
+                return dict(id=msg["target"], driver="json-file", size_bytes=5*1024**2, files=2,
+                            source="arivo" if msg.get("instance") else "external", instance=msg.get("instance"))
+            return prior(msg)
+        self.engine.response = respond
+        self.owner.node("docker-logs", {"id":"systemd:fixture.service"}, expected=400)
+        self.owner.node("docker-logs", {"id":"docker:missing"}, expected=400)
+        path="control/nodes/local/docker-logs"
+        query=dict(id="docker:fixture")
+        key_id,key=self.issue(["services"])
+        _,app=self.issue(["services"], targets=[dict(node="local",project="shop")])
+        _,other=self.issue(["applications"])
+        for secret in (app,other):
+            machine(self.owner,secret,path,query,403)
+        self.assertEqual(requests,[])
+        actual=machine(self.owner,key,path,query)
+        self.assertEqual(actual["driver"],"json-file")
+        self.assertEqual(actual["source"],"external")
+        self.assertEqual(actual["files"],2)
+        op=dict(name="node_docker_logs",arguments=dict(node="local",id="docker:shop"))
+        rpc=dict(jsonrpc="2.0",id=2,method="tools/call",params=op)
+        result=machine(self.owner,key,"mcp",rpc)["result"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(json.loads(result["content"][0]["text"])["instance"],"shop:prod")
+        self.assertEqual([x.get("instance") for x in requests],[None,"shop:prod"])
+        self.assertTrue(all(set(x)<= {"op","target","instance"} for x in requests))
+        # Simulate the policy of a key issued before docker-logs existed.
+        with sqlite3.connect(self.db) as db:
+            slot="api-key:"+key_id
+            ops=json.loads(db.execute("SELECT json_extract(v,'$.policy.operations') FROM kv WHERE k=?", (slot,)).fetchone()[0])
+            ops.remove("node.docker-logs")
+            db.execute("UPDATE kv SET v=json_set(v,'$.policy.operations',json(?)) WHERE k=?", (json.dumps(ops),slot))
+        self.assertTrue(machine(self.owner,key,"control/nodes/local/services",{})["items"])
+        machine(self.owner,key,path,query,403)
+        self.assertTrue(machine(self.owner,key,"mcp",rpc)["result"]["isError"])
+        self.assertEqual(len(requests),2)
+        self.assertEqual(self.engine.actions,[])
 
     def test_direct_port_restarts_discard_inventory_taken_while_container_was_down(self):
         self.engine.features.extend(["apps","network"])
@@ -793,7 +837,9 @@ class Controlled(PanelCase):
                   cron="0 3 * * *",zone="UTC",notify=True,window_minutes=7)
         self.panel("job-save",400,job=spec)
         spec["backup"] = dict(destination=self.engine.destination, running=True, release=self.engine.release)
-        for stale in [dict(running=False),dict(destination="e"*64),dict(release="c"*32)]:
+        self.panel("job-save",400,job=spec)
+        spec["backup"]["lineage"] = self.engine.release
+        for stale in [dict(running=False),dict(destination="e"*64),dict(release="c"*32),dict(lineage="b"*32)]:
             self.panel("job-save",400,job=spec | {"backup": spec["backup"] | stale})
         saved=self.panel("job-save",job=spec)
         self.assertEqual(saved["revision"],1)

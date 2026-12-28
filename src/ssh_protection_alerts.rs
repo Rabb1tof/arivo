@@ -2,20 +2,27 @@
 //! bounded cooldowns and remembered IP digests. Never persist journal lines.
 use super::*;
 use crate::store::Store;
-use tokio::sync::Mutex;
+use futures_util::StreamExt;
+use std::collections::VecDeque;
+use tokio::sync::{Mutex, Notify};
 
 const PREFIX: &str = "ssh-watch:";
 const DAY: i64 = 86400;
 const WINDOW: i64 = 600;
 const HISTORY: usize = 4096;
+const CHECK: i64 = 10;
+const IDLE: i64 = 60;
 static COMMIT: Mutex<()> = Mutex::const_new(());
 static TICK: Mutex<()> = Mutex::const_new(());
+static WAKE: Notify = Notify::const_new();
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     enabled: bool,
     external: bool,
+    #[serde(default)]
+    all_logins: bool,
     new_ip: bool,
     root: bool,
     failures: bool,
@@ -27,6 +34,7 @@ impl Default for Settings {
         Self {
             enabled: false,
             external: false,
+            all_logins: false,
             new_ip: true,
             root: true,
             failures: true,
@@ -41,6 +49,16 @@ struct Watch {
     revision: Uuid,
     settings: Settings,
     checked: i64,
+    // Agent clocks and successful source reads are independent. Retain the
+    // old checked value as a compatibility cursor on the first rc.2 read.
+    #[serde(default)]
+    journal_through: Option<i64>,
+    #[serde(default)]
+    keys_through: Option<i64>,
+    #[serde(default)]
+    polled: i64,
+    #[serde(default)]
+    gap: i64,
     unavailable: bool,
     journal: Option<bool>,
     keys: Option<bool>,
@@ -54,12 +72,13 @@ fn timestamp(at: i64) -> String {
         return "Время неизвестно".into();
     };
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
         t.year(),
         u8::from(t.month()),
         t.day(),
         t.hour(),
-        t.minute()
+        t.minute(),
+        t.second()
     )
 }
 
@@ -77,11 +96,43 @@ fn bound(values: &mut BTreeMap<String, i64>, cutoff: i64) {
     }
 }
 
+impl Settings {
+    fn logins(&self) -> bool {
+        self.all_logins || self.new_ip || self.root || self.failures
+    }
+}
+
 impl Watch {
+    fn interval(&self) -> i64 {
+        if self.settings.enabled && self.settings.logins() && !self.unavailable {
+            CHECK
+        } else {
+            IDLE
+        }
+    }
+
+    fn since(&self) -> i64 {
+        let latest = self.checked;
+        // Include the failure window before the earliest unread login,
+        // including a burst that began shortly before a journal outage.
+        let journal = if self.settings.logins() {
+            self.journal_through
+                .unwrap_or(latest)
+                .saturating_sub(WINDOW)
+        } else {
+            latest
+        };
+        if self.settings.expiry {
+            journal.min(self.keys_through.unwrap_or(latest))
+        } else {
+            journal
+        }
+    }
+
     fn visible(&self, routes: usize) -> Value {
         json!({"node":self.node,"settings":self.settings,"revision":self.revision,"routes":routes,
             "checked":self.checked,"unavailable":self.unavailable,"journal":self.journal,
-            "keys":self.keys,"partial":self.partial})
+            "keys":self.keys,"partial":self.partial,"gap":self.gap})
     }
 
     fn emit(&mut self, id: String, at: i64, cooldown: i64) -> bool {
@@ -99,10 +150,36 @@ impl Watch {
     fn collect(&mut self, mut sample: Snapshot, baseline: bool) -> Vec<String> {
         let mut notices = Vec::new();
         let clock = sample.at;
-        let since = self.checked.min(clock);
+        let logins = self.settings.logins();
+        let start = if baseline || self.checked == 0 {
+            clock
+        } else {
+            self.checked.min(clock)
+        };
+        let since = self.journal_through.unwrap_or(start).min(clock);
+        let keys_since = self.keys_through.unwrap_or(start).min(clock);
+        let floor = clock - DAY;
+        let lost = (logins && sample.journal.is_some() && since < floor)
+            || (self.settings.expiry && sample.keys.is_some() && keys_since < floor);
+        if !baseline && lost {
+            self.gap = clock;
+            notices.push(format!("{} · Доступны только последние сутки. Более ранние события SSH за время сбоя могли быть пропущены",timestamp(clock)));
+        }
+        if !baseline && logins && sample.partial && !self.partial {
+            self.gap = clock;
+            notices.push(format!(
+                "{} · Получена только часть журнала SSH. Сверьте события на сервере",
+                timestamp(clock)
+            ));
+        }
         self.unavailable = false;
-        if let Some(ref mut events) = sample.journal {
+        if logins && let Some(ref mut events) = sample.journal {
             let mut denied = BTreeMap::<IpAddr, (usize, i64)>::new();
+            let mut windows = BTreeMap::<IpAddr, VecDeque<i64>>::new();
+            // Old agents send second-granularity observations, never raw
+            // usernames or journal lines. Keep distinct simultaneous logins
+            // by ordinal, including when a poll repeats the boundary second.
+            let mut same_second = BTreeMap::<(i64, IpAddr, bool), u16>::new();
             events.sort_by_key(|e| e.at);
             for e in events
                 .iter()
@@ -110,60 +187,102 @@ impl Watch {
             {
                 if e.accepted {
                     let addr = digest(e.ip.to_canonical().to_string());
-                    let fresh = self.seen.insert(addr.clone(), e.at).is_none();
-                    if baseline || e.at < since {
+                    let fresh = !self.seen.contains_key(&addr);
+                    let last = self.seen.entry(addr.clone()).or_default();
+                    *last = (*last).max(e.at);
+                    if e.at < since {
+                        continue;
+                    }
+                    if self.settings.all_logins {
+                        let n = same_second.entry((e.at, e.ip, e.root)).or_default();
+                        *n = n.saturating_add(1);
+                        if !self.emit(
+                            digest(format!("login:{addr}:{}:{}:{}", e.at, e.root, n)),
+                            e.at,
+                            2 * DAY,
+                        ) {
+                            continue;
+                        }
+                    }
+                    if baseline {
                         continue;
                     }
                     let root = e.root
-                        && self.settings.root
-                        && self.emit(format!("root:{addr}"), e.at, WINDOW);
+                        && (self.settings.all_logins
+                            || self.settings.root
+                                && self.emit(format!("root:{addr}"), e.at, WINDOW));
                     let new = fresh && self.settings.new_ip;
-                    if new || root {
+                    if new || root || self.settings.all_logins {
                         let why = match (root, new) {
                             (true, true) => "Вход root с нового адреса",
                             (true, false) => "Вход root",
-                            _ => "Вход с нового адреса",
+                            (false, true) => "Вход с нового адреса",
+                            (false, false) => "Успешный вход",
                         };
-                        notices.push(format!("{} · {why} · {}", timestamp(e.at), e.ip));
+                        let account = e
+                            .login
+                            .as_deref()
+                            .filter(|name| {
+                                self.settings.all_logins
+                                    && !e.root
+                                    && crate::ssh_access::valid_login(name)
+                            })
+                            .map(|name| format!(" · {name}"))
+                            .unwrap_or_default();
+                        notices.push(format!("{} · {why}{account} · {}", timestamp(e.at), e.ip));
                     }
-                } else if e.at >= clock - WINDOW {
-                    let group = denied.entry(e.ip).or_default();
-                    group.0 += 1;
-                    group.1 = e.at;
+                } else if self.settings.failures
+                    && !baseline
+                    && e.at >= since.saturating_sub(WINDOW)
+                {
+                    let window = windows.entry(e.ip).or_default();
+                    while window.front().is_some_and(|at| *at < e.at - WINDOW) {
+                        window.pop_front();
+                    }
+                    window.push_back(e.at);
+                    if window.len() >= 5 && e.at >= since {
+                        denied.insert(e.ip, (window.len(), e.at));
+                    }
                 }
             }
-            if self.settings.failures && !baseline {
-                for (ip, (count, last)) in denied {
-                    if count >= 5
-                        && last >= since
-                        && self.emit(format!("failed:{}", digest(ip.to_string())), last, WINDOW)
-                    {
-                        notices.push(format!(
-                            "{} · Отказов за 10 мин · {count} · {ip}",
-                            timestamp(last)
-                        ));
-                    }
+            for (ip, (count, last)) in denied {
+                if self.emit(format!("failed:{}", digest(ip.to_string())), last, WINDOW) {
+                    notices.push(format!(
+                        "{} · Отказов за 10 мин · {count} · {ip}",
+                        timestamp(last)
+                    ));
                 }
             }
-        } else if !baseline
-            && self.journal != Some(false)
-            && (self.settings.new_ip || self.settings.root || self.settings.failures)
-        {
+        } else if !baseline && self.journal != Some(false) && logins {
             notices.push(format!(
                 "{} · Журнал SSH недоступен. Входы пока не проверяются",
                 timestamp(clock)
             ));
         }
-        self.partial = sample.partial;
-        self.journal = Some(sample.journal.is_some());
+        self.partial = logins && sample.partial;
+        self.journal = logins.then_some(sample.journal.is_some());
+        // Never advance the failed side simply because the other side
+        // responded. Re-reading the overlap is safe through seen and sent.
+        self.journal_through = Some(
+            if baseline || (sample.journal.is_some() && (!sample.partial || since < floor)) {
+                clock
+            } else {
+                since
+            },
+        );
         if self.settings.expiry {
             self.keys = Some(sample.keys.is_some());
+            self.keys_through = Some(if baseline || sample.keys.is_some() {
+                clock
+            } else {
+                keys_since
+            });
             if !baseline && let Some(entries) = sample.keys {
                 for (user, id, expires) in entries {
                     if !crate::ssh_access::valid_login(&user)
                         || expires == 0
                         || expires > clock + DAY
-                        || expires < since
+                        || expires < keys_since.max(floor)
                     {
                         continue;
                     }
@@ -194,9 +313,9 @@ async fn read_sample(
     fleet: &Fleet,
     id: &str,
     since: i64,
-    keys: bool,
+    settings: &Settings,
 ) -> Result<Snapshot> {
-    let query = json!({"since":since,"keys":keys});
+    let query = json!({"since":since,"journal":settings.logins(),"keys":settings.expiry,"login_names":settings.all_logins});
     let raw = if id == "local" {
         node.call("ssh-protection-sample", query).await?
     } else {
@@ -256,14 +375,14 @@ pub(crate) async fn alerts(
         .context("Проверьте параметры уведомлений SSH")?;
     let baseline = if settings.enabled {
         ensure!(
-            settings.new_ip || settings.root || settings.failures || settings.expiry,
+            settings.logins() || settings.expiry,
             "Выберите хотя бы одно событие SSH"
         );
         ensure!(
             !settings.external || count > 0,
             "Для внешней отправки выберите получателя срочных сообщений в интеграциях"
         );
-        Some(read_sample(node, fleet, id, now() - DAY, settings.expiry).await?)
+        Some(read_sample(node, fleet, id, now() - DAY, &settings).await?)
     } else {
         None
     };
@@ -283,8 +402,10 @@ pub(crate) async fn alerts(
         watch.seen = old.seen;
         watch.sent = old.sent;
         watch.collect(snapshot, true);
+        watch.polled = now();
     }
     node.db.save(&key, &watch).await?;
+    WAKE.notify_one();
     node.db
         .record(
             "ssh-admin",
@@ -314,9 +435,10 @@ async fn commit(
     if live.revision != watch.revision || !live.settings.enabled {
         return Ok(());
     }
+    live.polled = now();
     let snapshot = match reading {
         Ok(value) if value.at > live.checked => value,
-        Ok(_) => return Ok(()),
+        Ok(_) => return db.save(&key, &live).await,
         Err(_) => {
             live.unavailable = true;
             return db.save(&key, &live).await;
@@ -324,81 +446,105 @@ async fn commit(
     };
     let rows = live.collect(snapshot, false);
     if !rows.is_empty() {
-        let mut message = format!(
-            "SSH · {} · {}",
-            name.chars()
-                .filter(|c| !c.is_control())
-                .take(72)
-                .collect::<String>(),
-            rows.iter().take(6).cloned().collect::<Vec<_>>().join("\n")
-        );
+        let mut message = rows.iter().take(6).cloned().collect::<Vec<_>>().join("\n");
         if rows.len() > 6 {
             message.push_str(&format!("\nЕщё событий · {}", rows.len() - 6));
         }
         if live.settings.external {
+            let server = name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(72)
+                .collect::<String>();
+            let external = format!("SSH · {server} · {message}");
             notify
                 .scheduled(
                     db,
                     &watch.node,
                     "urgent",
                     format!("ssh-report:{}", watch.node),
-                    json!(digest(&message)),
-                    message.clone(),
+                    json!(digest(&external)),
+                    external,
                 )
                 .await?;
         }
-        db.record("security", Some((&watch.node, "ssh", "done")), message)
-            .await?;
+        db.record(
+            "security",
+            Some((&watch.node, "ssh", "done")),
+            format!("SSH · {message}"),
+        )
+        .await?;
     }
     db.save(&key, &live).await
 }
 
-pub(crate) async fn tick(node: &Node, fleet: &Fleet, notify: &Notifications) -> Result<()> {
+async fn tick(node: &Node, fleet: &Fleet, notify: &Notifications) -> Result<i64> {
     let Ok(_hold) = TICK.try_lock() else {
-        return Ok(());
+        return Ok(CHECK);
     };
+    let clock = now();
+    let mut pause = IDLE;
     let work = node
         .db
         .list::<Watch>(PREFIX)
         .await?
         .into_iter()
-        .filter(|w| w.settings.enabled && w.checked <= now() - 45)
+        .filter(|w| w.settings.enabled)
+        .filter(|w| {
+            let delay = w.interval();
+            let elapsed = clock.saturating_sub(w.polled);
+            let due = elapsed < 0 || elapsed >= delay;
+            pause = pause.min(if due { delay } else { delay - elapsed });
+            due
+        })
         .collect::<Vec<_>>();
     if work.is_empty() {
-        return Ok(());
+        return Ok(pause);
     }
     let servers = fleet.nodes(node).await?;
-    for watch in work {
-        let Some(server) = servers
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|v| v["id"] == watch.node)
-        else {
-            continue;
-        };
-        let name = server["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| server["snapshot"]["host"]["name"].as_str())
-            .unwrap_or(&watch.node);
-        let sample = tokio::time::timeout(
-            Duration::from_secs(12),
-            read_sample(
-                node,
-                fleet,
-                &watch.node,
-                watch.checked.min(now() - WINDOW),
-                watch.settings.expiry,
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("Проверка SSH задерживается")));
-        if let Err(e) = commit(&node.db, notify, &watch, sample, name).await {
-            crate::trace::Trace::failure("ssh-alerts", &e);
+    let servers = &servers;
+    // A disconnected remote must not queue every healthy server behind
+    // its timeout. Keep the existing limit on one sample per active watch.
+    futures_util::stream::iter(work)
+        .for_each_concurrent(4, |watch| async move {
+            let Some(server) = servers
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|v| v["id"] == watch.node)
+            else {
+                return;
+            };
+            let name = server["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| server["snapshot"]["host"]["name"].as_str())
+                .unwrap_or(&watch.node);
+            let sample = tokio::time::timeout(
+                Duration::from_secs(12),
+                read_sample(node, fleet, &watch.node, watch.since(), &watch.settings),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Проверка SSH задерживается")));
+            if let Err(e) = commit(&node.db, notify, &watch, sample, name).await {
+                crate::trace::Trace::failure("ssh-alerts", &e);
+            }
+        })
+        .await;
+    Ok(pause)
+}
+
+pub(crate) async fn monitor(node: &Node, fleet: &Fleet, notify: &Notifications) {
+    // Let the local executor and agent links become ready on startup.
+    // An owner enabling a watch always wakes a previously idle monitor.
+    let mut pause = 5;
+    loop {
+        tokio::select! {
+            _=WAKE.notified()=>{},
+            _=tokio::time::sleep(Duration::from_secs(pause))=>{},
         }
+        pause = tick(node, fleet, notify).await.unwrap_or(IDLE) as u64;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -423,6 +569,7 @@ mod tests {
             ip: ip.parse().unwrap(),
             accepted,
             root,
+            login: None,
         };
         Snapshot {
             at,
@@ -430,6 +577,205 @@ mod tests {
             partial: false,
             keys: Some(vec![]),
         }
+    }
+
+    #[test]
+    fn every_login_is_opt_in_and_counts_two_sessions_within_a_second() -> Result<()> {
+        let at = now();
+        let mut state = watch();
+        state.settings.all_logins = true;
+        state.settings.root = false;
+        state.settings.new_ip = false;
+        state.settings.failures = false;
+        assert!(state.settings.logins());
+        let mut baseline = sample(at, "192.0.2.1", true, false);
+        baseline.journal.as_mut().unwrap().truncate(1);
+        assert!(state.collect(baseline, true).is_empty());
+        let mut another = sample(at, "192.0.2.1", true, false);
+        another.at += 1;
+        another.journal.as_mut().unwrap().truncate(3);
+        assert_eq!(state.collect(another, false).len(), 2);
+        let mut resumed: Watch = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
+        let mut next = sample(at + 2, "192.0.2.1", true, true);
+        next.journal.as_mut().unwrap().truncate(1);
+        assert!(resumed.collect(next, false)[0].contains("root"));
+        let mut duplicate = sample(at + 2, "192.0.2.1", true, true);
+        duplicate.at += 1;
+        duplicate.journal.as_mut().unwrap().truncate(1);
+        assert!(resumed.collect(duplicate, false).is_empty());
+        assert!(!serde_json::to_string(&resumed)?.contains("192.0.2"));
+        Ok(())
+    }
+
+    #[test]
+    fn polling_keeps_idle_servers_quiet_and_restores_old_watch_cursors() -> Result<()> {
+        let at = now();
+        let mut state = watch();
+        state.checked = at;
+        assert_eq!(state.interval(), CHECK);
+        assert_eq!(state.since(), at - WINDOW);
+        state.settings.root = false;
+        state.settings.new_ip = false;
+        state.settings.failures = false;
+        assert_eq!(state.interval(), IDLE);
+        assert_eq!(state.since(), at);
+        // A v0.18 rc.1 watch uses the last poll as a conservative starting
+        // point. It must not be discarded during an upgrade.
+        let mut old = serde_json::to_value(watch())?;
+        let obj = old.as_object_mut().unwrap();
+        for field in ["journal_through", "keys_through", "polled", "gap"] {
+            obj.remove(field);
+        }
+        old["checked"] = json!(at);
+        let mut upgraded: Watch = serde_json::from_value(old)?;
+        assert_eq!(upgraded.since(), at - WINDOW);
+        upgraded.collect(
+            Snapshot {
+                at: at + 750,
+                journal: None,
+                keys: Some(vec![]),
+                partial: false,
+            },
+            false,
+        );
+        assert_eq!(upgraded.since(), at - WINDOW);
+        upgraded.collect(
+            Snapshot {
+                at: at + 1500,
+                journal: Some(vec![]),
+                keys: None,
+                partial: false,
+            },
+            false,
+        );
+        assert_eq!(upgraded.since(), at + 750);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_watch_never_samples_a_disabled_node_or_waits_a_minute_after_enable() -> Result<()>
+    {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let dir = tempfile::tempdir()?;
+        let node = Node::new(db.clone(), dir.path().to_owned(), None);
+        let fleet = Fleet::new(db.clone());
+        let notify = Notifications::default();
+        let mut state = watch();
+        state.settings.enabled = false;
+        db.save("ssh-watch:local", &state).await?;
+        assert_eq!(tick(&node, &fleet, &notify).await?, IDLE);
+        assert!(
+            !db.load::<Watch>("ssh-watch:local")
+                .await?
+                .unwrap()
+                .unavailable
+        );
+        state.settings.enabled = true;
+        state.polled = now();
+        db.save("ssh-watch:local", &state).await?;
+        assert!(tick(&node, &fleet, &notify).await? <= CHECK);
+        assert!(db.events(None, 10).await?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_reads_each_source_from_its_own_last_good_observation() {
+        let at = now();
+        let key = Uuid::new_v4();
+        for (miss_log, miss_keys) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut state = watch();
+            let event = Event {
+                at: at + 30,
+                ip: "192.0.2.31".parse().unwrap(),
+                accepted: true,
+                root: false,
+                login: None,
+            };
+            let expired = ("testuser".to_owned(), key, at + 30);
+            let base = Snapshot {
+                at,
+                journal: Some(vec![]),
+                keys: Some(vec![]),
+                partial: false,
+            };
+            assert!(state.collect(base, true).is_empty());
+            let during = Snapshot {
+                at: at + 60,
+                journal: (!miss_log).then(|| vec![event.clone()]),
+                keys: (!miss_keys).then(|| vec![expired.clone()]),
+                partial: false,
+            };
+            let mut notices = state.collect(during, false);
+            let mut restored: Watch =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            let late = |n| Snapshot {
+                at: at + n,
+                journal: Some(vec![event.clone()]),
+                keys: Some(vec![expired.clone()]),
+                partial: false,
+            };
+            notices.extend(restored.collect(late(120), false));
+            assert!(restored.collect(late(180), false).is_empty());
+            assert_eq!(
+                notices.iter().filter(|s| s.contains("192.0.2.31")).count(),
+                1,
+                "{miss_log}/{miss_keys}: {notices:?}"
+            );
+            assert_eq!(
+                notices.iter().filter(|s| s.contains("истёк")).count(),
+                1,
+                "{miss_log}/{miss_keys}: {notices:?}"
+            );
+            assert!(
+                restored
+                    .collect(sample(at + 240, "192.0.2.31", true, false), false)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn old_delayed_records_are_counted_once_and_a_lost_window_is_visible() {
+        let at = now() - 2 * DAY;
+        let mut state = watch();
+        let empty = |at| Snapshot {
+            at,
+            journal: Some(vec![]),
+            keys: Some(vec![]),
+            partial: false,
+        };
+        assert!(state.collect(empty(at), true).is_empty());
+        let broken = Snapshot {
+            at: at + 2 * WINDOW,
+            ..Default::default()
+        };
+        assert_eq!(state.collect(broken, false).len(), 1);
+        let mut old = sample(at + 80, "192.0.2.4", false, false);
+        old.at = at + 3 * WINDOW;
+        let events = state.collect(old, false);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].contains("Отказов") && events[0].contains(&timestamp(at + 80)));
+        let mut part = sample(at + 3 * WINDOW + 5, "192.0.2.3", true, true);
+        part.partial = true;
+        let partial = state.collect(part, false);
+        assert!(partial.iter().any(|s| s.contains("часть")));
+        assert_eq!(partial.iter().filter(|s| s.contains("root")).count(), 1);
+        let mut full = sample(at + 3 * WINDOW + 5, "192.0.2.3", true, true);
+        full.journal.as_mut().unwrap().push(Event {
+            at: at + 3 * WINDOW + 1,
+            ip: "192.0.2.7".parse().unwrap(),
+            accepted: true,
+            root: false,
+            login: None,
+        });
+        full.at += 5;
+        let recovered = state.collect(full, false);
+        assert_eq!(recovered.len(), 1, "{recovered:?}");
+        assert!(recovered[0].contains("192.0.2.7"));
+        let lost = state.collect(empty(at + 2 * DAY), false);
+        assert_eq!(lost.len(), 1);
+        assert!(lost[0].contains("сутки"));
+        assert!(state.collect(empty(at + 2 * DAY + 5), false).is_empty());
     }
 
     #[test]
@@ -553,6 +899,16 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["target"], "local");
         assert_eq!(events[0]["actor"], "ssh");
+        let line = events[0]["message"].as_str().unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "SSH · {} · Вход root с нового адреса · 192.0.2.8",
+                timestamp(at)
+            )
+        );
+        assert!(!line.contains("test-node"));
+        assert_eq!(timestamp(1730012345).len(), 23);
         let mut disabled = watch();
         disabled.settings.enabled = false;
         db.save(&key, &disabled).await?;

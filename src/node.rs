@@ -83,6 +83,10 @@ impl Node {
     }
 
     pub async fn maintenance_loop(self) {
+        // A slow package transaction or SSH sync must not hide a cleanup slot.
+        tokio::join!(self.cleanup_scheduler(), self.background_maintenance());
+    }
+    async fn background_maintenance(&self) {
         loop {
             if self.resume_pushes().await.is_err() {
                 eprintln!("Arivo: очередь автодеплоя временно недоступна");
@@ -103,14 +107,11 @@ impl Node {
                     })
                     .await;
             }
-            if let Err(e) = crate::packages::tick(&self).await {
+            if let Err(e) = crate::packages::tick(self).await {
                 let _ = self
                     .db
                     .audit("error", format!("Обслуживание пакетов · {e}"))
                     .await;
-            }
-            if let Err(e) = self.cleanup_tick().await {
-                let _ = self.db.audit("error", format!("Обслуживание · {e}")).await;
             }
         }
     }
@@ -172,6 +173,7 @@ impl Node {
                 | "timeline"
                 | "health"
                 | "services"
+                | "docker-logs"
                 | "security"
                 | "security-summary"
                 | "logs"
@@ -456,10 +458,19 @@ impl Node {
         let v = &record["ok"];
         let result = match action {
             "backup-create" => {
-                json!({"id":v["id"],"release":v["release"],"snapshot":v["snapshot"]})
+                let mut out = json!({"id":v["id"],"release":v["release"],"snapshot":v["snapshot"]});
+                if v["retention_pending"] == true {
+                    out["retention_pending"] = json!(true);
+                }
+                out
             }
             "backup-verify" => {
-                json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"]}})
+                let mut out =
+                    json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"]}});
+                if v["item"]["retention_pending"] == true {
+                    out["item"]["retention_pending"] = json!(true);
+                }
+                out
             }
             "package-upgrade" => {
                 json!({"scheduled":v["scheduled"],"applied":v["applied"],"unchanged":v["unchanged"],
@@ -763,9 +774,8 @@ impl Node {
                 }
                 Ok(result)
             }
-            "services" | "service-config" | "service-restart" | "service-control" => {
-                self.service_call(action, data).await
-            }
+            "services" | "service-config" | "service-restart" | "service-control"
+            | "docker-logs" => self.service_call(action, data).await,
             "security" => self.security().await,
             "security-summary" => self.db.security_summary().await,
             "deployment-tasks" => Ok(json!(self.tasks.list())),
@@ -920,7 +930,9 @@ impl Node {
             | "system-boot"
             | "server-reboot" => crate::packages::call(self, action, data).await,
             "backup-status" | "backup-save" | "backup-refresh" | "backup-create"
-            | "backup-verify" | "backup-discard" => crate::backups::call(self, action, data).await,
+            | "backup-verify" | "backup-discard" | "backup-trim" => {
+                crate::backups::call(self, action, data).await
+            }
             "advisories" | "advisory-check" | "advisory-defer" => {
                 crate::advisories::call(self, action, &data).await
             }

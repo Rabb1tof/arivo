@@ -65,7 +65,7 @@ const targetsLabel = (j) =>
   j.builtin === 'availability'
     ? [j.former_observer || name(j.targets[1]), j.former_target || name(j.targets[0])].join(' → ')
     : j.targets.map(name).join(', ');
-const needsReview = (job) => job.action === 'backup' && !job.backup;
+const needsReview = (job) => job.action === 'backup' && !job.backup?.lineage;
 const jobState = (j) =>
   needsReview(j)
     ? 'Нужна сверка'
@@ -241,7 +241,7 @@ on('job-detail', (id, b) => {
       ])}
       ${j.last?.targets?.map((r) => html`<div class="grant-row"><b>${name(r.node)}</b><small class="${r.success ? '' : 'warn'}">${r.message}</small></div>`)}
       ${j.last?.message ? html`<small>${j.last.message}</small>` : ''}
-      ${needsReview(j) ? html`<p class="gold">В старом расписании не записаны хранилище и разрешение на остановку. Новые копии не будут создаваться, пока вы не нажмёте «Изменить», не проверите условия и не сохраните задание.</p>` : ''}
+      ${needsReview(j) ? html`<p class="gold">В старом расписании нет подтверждения для этой установки приложения. Если инстанс создан заново, проверьте его имя, хранилище и допустимый простой через «Изменить». Сохраните задание и снимите его с паузы. Если копии больше не нужны, удалите задание.</p>` : ''}
       <div class="actions">
         ${
           j.builtin
@@ -285,7 +285,7 @@ on('job-run', async (id, opener) => {
   if (!stillOpen(opener, node) || selectedJob(id) !== job) return;
   if (!target || !sameBackupTarget(job.backup, target.approval))
     throw Error(
-      'Назначение или режим запуска изменились. Нажмите «Изменить» и подтвердите условия заново.',
+      'Инстанс, назначение или режим запуска изменились. Нажмите «Изменить» и подтвердите условия заново.',
     );
   confirmAction(
     'Запустить копирование сейчас?',
@@ -446,8 +446,8 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
                   ${backupNotice(target, job && !sameBackupTarget(job.backup, target.approval))}
                 </div>
                 <small
-                  >Берём актуальный релиз. После смены хранилища или состояния запуска понадобится
-                  снова подтвердить расписание.</small
+                  >Обновление релиза сохраняет задание. При удалении инстанса, смене хранилища или
+                  режима работы потребуется новая сверка.</small
                 >
                 ${field('window_minutes', 'Окно запуска, мин', job?.window_minutes ?? 5, { type: 'number', min: 1, max: 60, required: true })}
                 <small

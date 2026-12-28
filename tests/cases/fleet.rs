@@ -158,6 +158,11 @@ impl Machine {
                             "state":if running{"running"}else{"exited"}}])
                     }
                     Task::Inventory { .. } | Task::SystemUnits => json!([]),
+                    Task::CheckWorkerSource { id, identity } => {
+                        let item = &active[&id];
+                        assert_eq!(item.config.port, 0);
+                        json!(crate::placement::identity(item).unwrap() == identity)
+                    }
                     Task::CheckInstance {
                         id,
                         release,
@@ -170,7 +175,10 @@ impl Machine {
                             .lock()
                             .unwrap()
                             .clone()
-                            .unwrap_or_else(|| json!(active[&id].runtime.running))
+                            .unwrap_or_else(|| {
+                                json!({"verified":active[&id].runtime.running,
+                                "images_verified":true})
+                            })
                     }
                     Task::Lifecycle {
                         id,

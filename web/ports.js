@@ -187,8 +187,10 @@ function list(ctx, query) {
                     : html`<span>UFW · ${verdict[data.default].toLowerCase()} по умолчанию</span>`
             }
           </div>
-          ${l.protocol === 'tcp' && write ? button('incoming-port', 'Обращения', { id: l.port }) : ''}
-          ${write && (!l.family || data.ipv6) ? button('port-bind', 'Настроить', { id: String(index), title: 'Настроить доступ к порту ' + l.port + ' ' + family(l) }) : ''}
+          <div class="actions">
+            ${l.protocol === 'tcp' && write ? button('incoming-port', 'Обращения', { id: l.port }) : ''}
+            ${write && (!l.family || data.ipv6) ? button('port-bind', 'Настроить', { id: String(index), title: 'Настроить доступ к порту ' + l.port + ' ' + family(l) }) : ''}
+          </div>
         </article>`,
       );
     }

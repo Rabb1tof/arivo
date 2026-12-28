@@ -909,19 +909,40 @@ function remember(result) {
   decisionCount = result.decisions;
   updateBadges();
 }
+const bellInterval = (reply) => (reply?.poll_after_seconds === 5 ? 5000 : 60000);
 export async function refreshBell() {
   clearTimeout(timer);
   const seq = ++generation;
   if (!signedIn() || !state.accessVersion) return;
+  let result;
   try {
     if (!document.hidden) {
-      const result = await panel('inbox', { action: 'list', summary: true });
-      if (seq === generation) remember(result);
+      result = await panel('inbox', { action: 'list', summary: true });
+      if (seq !== generation || !signedIn()) return;
+      remember(result);
+      const list = $('#notice-list');
+      if (
+        list &&
+        $('#modal').open &&
+        result.latest_event &&
+        lastInbox?.latest_event !== result.latest_event
+      ) {
+        if (
+          !list.scrollTop &&
+          !list.querySelector('details[open]') &&
+          !list.contains(document.activeElement) &&
+          activeInboxFilter === 'all'
+        ) {
+          return inbox('all');
+        }
+        const update = $('#inbox [data-new-notices]');
+        if (update) update.hidden = false;
+      }
     }
   } catch {
     /* The inbox is also available on demand. */
   }
-  if (seq === generation && signedIn()) timer = setTimeout(refreshBell, 60000);
+  if (seq === generation && signedIn()) timer = setTimeout(refreshBell, bellInterval(result));
 }
 window.addEventListener('workflow-request', refreshBell);
 window.addEventListener('signed-out', () => {
@@ -980,8 +1001,31 @@ function destination(row) {
     return ['updates', 'system', 'К пакетам'];
   return ['updates', '', 'К обновлениям'];
 }
+// Older notifications included both the node name and a UTC minute
+// inside the title. Keep all events but display each in the browser's zone.
+function noticeContent(row) {
+  const messages = row.title.split('\n').filter(Boolean);
+  if (row.destination !== 'ssh-users' || row.kind !== 'security') return { messages };
+  let happened;
+  const lines = messages.map((line, i) => {
+    const part = line.match(
+      /^(?:SSH · (?:[^·\n]+ · )?)?(\d{4}-\d\d-\d\d) (\d\d:\d\d(?::\d\d)?) UTC · (.+)$/,
+    );
+    if (!part) return line;
+    const at = Date.parse(part[1] + 'T' + part[2] + 'Z') / 1000;
+    if (!Number.isFinite(at)) return line;
+    // Key reminders carry the expiration date, not the time of a login.
+    if (!i && !part[3].startsWith('Срок ключа')) {
+      happened = at;
+      return part[3];
+    }
+    return part[3] + ' · ' + stamp(at);
+  });
+  return { messages: lines, happened };
+}
 function notice(row) {
-  const [main, ...lines] = row.title.split('\n').filter(Boolean);
+  const { messages, happened } = noticeContent(row);
+  const [main, ...lines] = messages;
   const titleText = abbreviate(main),
     detail = lines.slice(0, 2).map(abbreviate);
   const long =
@@ -994,7 +1038,9 @@ function notice(row) {
   const missing = action && row.node && !server && action[1] !== 'panel';
   const label = row.can_decide
     ? 'Требует решения'
-    : category[row.kind] || messageState[row.state] || 'Операция';
+    : row.destination === 'ssh-users'
+      ? 'SSH'
+      : category[row.kind] || messageState[row.state] || 'Операция';
   const meta = [
     row.actor,
     missing ? 'Сервер недоступен · ' + row.node : server && title(row.node),
@@ -1010,7 +1056,10 @@ function notice(row) {
           class="${row.can_decide ? 'gold' : row.kind === 'error' || row.state === 'failed' ? 'bad' : ''}"
           >${label}</small
         >
-        <time>${stamp(row.created).replace(/:\d\d$/, '')}</time>
+        <time
+          title="${happened ? 'Время события в вашем часовом поясе. Получено ' + stamp(row.created) : 'Время на устройстве'}"
+          >${happened ? stamp(happened) : stamp(row.created).replace(/:\d\d$/, '')}</time
+        >
       </div>
       <b class="break">${titleText}</b>
       ${detail.map((line) => html`<span class="notice-line break">${line}</span>`)}
@@ -1063,7 +1112,7 @@ async function inbox(filter = 'all', change = {}) {
     return;
   } finally {
     marker.removeAttribute('aria-busy');
-    if (seq === generation && signedIn()) timer = setTimeout(refreshBell, 60000);
+    if (seq === generation && signedIn()) timer = setTimeout(refreshBell, bellInterval(r));
   }
   if (!alive()) return;
   remember(r);
@@ -1097,6 +1146,9 @@ async function inbox(filter = 'all', change = {}) {
         </div>
         ${r.unread ? button('read-all', 'Прочитать всё', { id: filter, kind: 'ghost' }) : ''}
       </div>
+      <button type="button" class="btn" data-action="inbox" data-id="all" data-new-notices hidden>
+        Показать новые уведомления
+      </button>
       <div id="notice-list" role="region" aria-label="Список уведомлений" tabindex="0">
         ${list.length ? list.map(notice) : empty(filter === 'pending' ? 'Нет запросов на подтверждение.' : filter === 'update' ? 'Нет уведомлений об обновлениях.' : 'Здесь пока нет уведомлений.')}
       </div>
@@ -1234,6 +1286,8 @@ async function decide(id, approve) {
   buttons.forEach((b) => (b.disabled = true));
   try {
     const result = await panel('decision', { id, approve });
+    if (result?.state === 'unknown')
+      toast(result.result?.error || 'Проверьте фактический результат. Не повторяйте команду.');
     const reveal = track?.(result?.node === plan?.node ? result.one_time : null);
     if (result?.one_time) {
       if (approve && plan?.operation === 'panel.invite' && result.one_time.kind === 'agent') {

@@ -121,6 +121,27 @@ def run():
         apply("group-delete", renamed)
         apply("group-delete", team)
         assert not known("/etc/group", team) and not known("/etc/group", renamed)
+        # A previous holder of the name is not proof of a group deletion.
+        denied("group-create", extra)
+        denied("group-create", user)
+        prior = int(root("stat", "-c", "%g", str(home / "retained")))
+        repeat = dict(action="group-create", name=team)
+        plan = panel.node("linux-account-plan", repeat)
+        assert plan["previous_gid"] == prior and plan["number"] > prior
+        assert "имени" in plan["notice"] and str(prior) in plan["summary"]
+        repeat.update(confirm=True, prepared=plan["prepared"], plan=plan["plan"])
+        for invalid in [{}, {"confirm_name": extra}]:
+            mutate(panel, "linux-account-apply", expected=400, **(repeat | invalid))
+        assert not known("/etc/group", team)
+        result = mutate(panel, "linux-account-apply", confirm_name=team, **repeat)
+        assert result["applied"] and result["object"] == team
+        recreated = root("getent", "group", team).split(":")
+        assert int(recreated[2]) == plan["number"] and not recreated[3]
+        assert int(root("stat", "-c", "%g", str(home / "retained"))) == prior
+        denied("group-create", team)
+        apply("group-delete", team)
+        mutate(panel, "linux-account-apply", expected=400, confirm_name=team, **repeat)
+        assert not known("/etc/group", team)
         events = panel.node("linux-accounts")["audit"]
         assert any(row["login"] == prefix for row in events)
         assert "must-not-be-passed" not in json.dumps(events)

@@ -382,6 +382,146 @@ module.exports = async function operationsReview(browser) {
       );
     }
 
+    {
+      const endpoint = 'nodes/local/access-log';
+      const device = {
+        kind: 'Браузер',
+        platform: 'Windows',
+        device: 'Компьютер',
+        version: '131.0.0.0',
+      };
+      const header =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+      const base = {
+        ts: now,
+        origin: 'panel',
+        method: 'GET',
+        path: '/…',
+        asset: 'app.js',
+        client: '192.0.2.×',
+        peer: '192.0.2.×',
+        peer_port: 51907,
+        host: 'mesh.example.test',
+        port: 443,
+        user_agent: 'Chrome',
+        agent_details: device,
+        instance: '@panel',
+        status: 200,
+        protocol: 'HTTP/2',
+        duration_ms: 3,
+      };
+      const items = [
+        base,
+        { ...base, status: 403 },
+        { ...base, asset: 'requests.js', duration_ms: 57, peer_port: 52000 },
+        { ...base, origin: 'caddy', asset: '', instance: 'notes:prod' },
+        { ...base, client: '192.0.3.×' },
+        { ...base, agent_details: undefined, user_agent: 'TelegramBot', asset: '' },
+      ];
+      let settings = {
+        enabled: true,
+        panel: true,
+        proxy: false,
+        identify: false,
+        user_agent: true,
+        network: false,
+        full_ip: false,
+        days: 7,
+        mib: 100,
+        projects: [],
+        domains: [],
+      };
+      const saves = [];
+      const reads = [];
+      await intercept(endpoint + '-settings', () => ({
+        settings,
+        revision: 'latest',
+        supports_user_agent_raw: true,
+      }));
+      await intercept(endpoint + '-save', (data) => {
+        saves.push(data);
+        settings = data.settings;
+        return { enabled: settings.enabled };
+      });
+      await intercept(endpoint, (query) => {
+        reads.push(query);
+        return {
+          items: items.map((e, i) =>
+            query.include_user_agent_raw && i === 2 ? { ...e, user_agent_raw: header } : e,
+          ),
+        };
+      });
+      await go('requests/domain/mesh.example.test');
+      const group = by('.request-group summary');
+      await group.waitFor();
+      assert.equal(reads.at(-1).include_user_agent_raw, undefined);
+      assert.equal(await by('.request-group').count(), 1);
+      assert.equal(await by('[data-action=request-detail]').count(), items.length);
+      assert.equal(await by('#request-entries button.component-entry').count(), 4);
+      assert.match(await group.innerText(), /Похожих · 2/);
+      assert.match(await group.innerText(), /Файлы интерфейса/);
+      assert.match(await by('#request-entries').innerText(), /разных клиентов/);
+      await act('request-settings').click();
+      const rawToggle = by('dialog [name=user_agent_raw]');
+      await rawToggle.waitFor();
+      assert(!(await rawToggle.isChecked()));
+      await rawToggle.check();
+      await by('[data-form=request-settings] [type=submit]').click();
+      await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+      await group.waitFor();
+      assert.equal(saves.length, 1);
+      assert.equal(saves[0].settings.user_agent_raw, true);
+      assert.equal(reads.at(-1).include_user_agent_raw, true);
+      const oldSize = page.viewportSize();
+      for (const size of [{ width: 360, height: 800 }, oldSize]) {
+        await page.setViewportSize(size);
+        await group.press('Enter');
+        const events = by('.request-group[open] [data-action=request-detail]');
+        await events.first().waitFor();
+        assert.equal(await events.count(), 2);
+        assert.match(await events.nth(1).innerText(), /requests\.js/);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await events.nth(1).click();
+        const modal = by('dialog[open]');
+        await modal.waitFor();
+        const text = await modal.innerText();
+        for (const proof of [
+          '57 мс',
+          '/requests.js',
+          '52000',
+          'Chrome 131.0.0.0',
+          'Windows',
+          'Компьютер',
+        ])
+          assert(text.includes(proof));
+        assert(!text.includes(header));
+        await by('dialog .request-agent summary').press('Enter');
+        assert.equal(await by('dialog .request-agent code').textContent(), header);
+        assert(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+        await close();
+        await group.press('Enter');
+      }
+      await by('[data-action=request-detail][data-id="5"]').click();
+      assert.match(await by('dialog').innerText(), /TelegramBot/);
+      assert.equal(await by('dialog .request-agent').count(), 0);
+      await close();
+      await act('request-settings').click();
+      await rawToggle.uncheck();
+      const clear = by('dialog [name=clear_agent_headers]');
+      assert(await clear.evaluate((el) => el.required));
+      assert(await by('dialog [data-clear-note]').isHidden());
+      await by('[data-form=request-settings] [type=submit]').click();
+      assert.equal(saves.length, 1);
+      await clear.check();
+      await by('[data-form=request-settings] [type=submit]').click();
+      await by('#modal[open]').waitFor({ state: 'hidden' });
+      assert.equal(saves[1].clear_agent_headers, true);
+      assert.equal(saves[1].clear_history, false);
+      console.log(
+        'ok  grouped request entries, owner-only header opt-in and selective removal on phone and desktop',
+      );
+    }
+
     await go('jobs');
     await by('[data-action=job-detail][data-id=retired]').click();
     await by('[data-probe-history]').filter({ hasText: 'Last confirmed probe' }).waitFor();
@@ -533,17 +673,17 @@ module.exports = async function operationsReview(browser) {
       member: 'viewer',
       token: 'v'.repeat(43),
     }));
-    await intercept('panel/my-access', () => ({
-      role: 'operator',
-      groups: [],
-      nodes: [node],
-      policy: {
-        targets: [{ node: 'local', project: 'outline' }],
-        operations: ['node.projects', 'node.lifecycle'],
-        rules: [],
-        mode: 'allow',
-      },
-    }));
+    let accessReads = 0;
+    let policy = {
+      targets: [{ node: 'local', project: 'outline' }],
+      operations: ['node.projects', 'node.lifecycle'],
+      rules: [],
+      mode: 'allow',
+    };
+    await intercept('panel/my-access', () => {
+      accessReads++;
+      return { role: 'operator', groups: [], nodes: [node], policy };
+    });
     await go('overview');
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
@@ -564,6 +704,32 @@ module.exports = async function operationsReview(browser) {
       assert.equal(await by('[data-action=member-lifecycle]').count(), actions);
     }
     assert.deepEqual(api.commands('lifecycle'), []);
+    policy = {
+      ...policy,
+      targets: [{ node: 'local' }],
+      operations: ['node.projects', 'node.overview', 'node.client-list'],
+    };
+    node.snapshot.privileges.enabled = ['apps'];
+    await intercept('auth/status', () => ({
+      registered: true,
+      password: true,
+      handoff: true,
+      session: { owner: 'member', member: 'viewer' },
+      server_tools: true,
+      access_version: 6,
+    }));
+    await page.reload();
+    const retry = by('[data-client-block] [data-action=retry]');
+    await retry.waitFor();
+    assert.match(await by('[data-client-block]').innerText(), /отключено/);
+    const previousReads = accessReads;
+    node.snapshot.privileges.enabled.push('clients');
+    await retry.click();
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    assert.equal(accessReads, previousReads + 1);
+    await act('client-open').waitFor();
+    assert.equal(await act('member-lifecycle').count(), 0);
+    console.log('ok  operator explicitly reloads local permissions without refreshing the tab');
     await act('account').click();
     await by('dialog [data-action=sign-out][data-id=all]').click();
     await by('dialog').filter({ hasText: 'сеансы аккаунта' }).waitFor();

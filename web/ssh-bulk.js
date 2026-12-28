@@ -1,8 +1,8 @@
 // Deliberately group by immutable IDs. Matching names on different servers
 // do not establish that the grants belong to the same person.
-import { $, html, dialog, button, on, select, facts, empty, stamp } from './components.js';
-import { current, open, recoveryUsers, requireHttps, step } from './ssh-screen.js';
-import { call, mutate, panel, state, refresh } from './client.js';
+import { $, html, dialog, button, on, select, facts, empty, stamp, toast } from './components.js';
+import { current, open, recoveryUsers, requireHttps, step, isOwner } from './ssh-screen.js';
+import { call, mutate, panel, state, refresh, requestId, signedIn } from './client.js';
 import { nodeName } from './targets.js';
 import { pendingAssignments, trackAssignments } from './ssh-identity.js';
 
@@ -28,10 +28,33 @@ const confirmed = ({ assignments, pending = [] }) => {
   return assignments.filter((row) => !unknown.has(identity(row)));
 };
 
+// Keep at most one batch in this signed-in tab. It belongs to the owner,
+// not the page or modal used to submit it. Never retain plans in storage.
+let batch;
+const ours = (job) =>
+  job &&
+  job === batch &&
+  signedIn() &&
+  isOwner() &&
+  job.owner === state.owner &&
+  job.member === state.member;
+const viewing = (job) => ours(job) && job.marker?.isConnected && job.marker.closest('dialog[open]');
+window.addEventListener('session-ended', () => {
+  batch?.controller.abort();
+  batch = undefined;
+});
+window.addEventListener('beforeunload', (event) => {
+  if (ours(batch) && batch.running) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
+
 on('ssh-assignments', showAssignments);
 async function showAssignments() {
   const ctx = current();
   requireHttps();
+  if (ours(batch)) return display(batch);
   dialog(
     'Выданные ключи',
     html`<p id="ssh-assignment-loader" role="status">Получаем список назначений…</p>`,
@@ -204,69 +227,214 @@ function approve(ctx, entries) {
         Уже начатые подключения продолжат работу. Вход по паролю и права в Arivo сохранятся. Другие
         ключи не затрагиваются.
       </p>
+      <small
+        >После подтверждения закрытие окна не остановит отзыв. Результат останется в «Выданных
+        ключах» до обновления списка. Не закрывайте вкладку.</small
+      >
       ${count ? html`<label class="row ssh-check"><input name="verified" type="checkbox" required />Проверил вход резервным ключом на каждом сервере</label>` : button('ssh-assignments', 'Проверить заново')}
     `,
     count ? 'Отозвать ключи · ' + count : '',
-    async (d, f, status) => {
-      if (!d.verified || !open(ctx, f)) return;
-      const listed = new Set(confirmed(await read(ctx)).map(keyOf));
-      const changed = new Set();
-      for (const v of entries) {
-        if (!open(ctx, f)) return;
-        if (!v.plan) continue;
-        status.textContent = 'Отзываем ключ · ' + label(v.row);
-        try {
-          if (!listed.has(keyOf(v.row))) throw Error('Назначение уже изменено.');
-          const login = v.node + '/' + v.row.user;
-          // The previous removal changed the same managed file. Confirm the
-          // exact next fingerprint, never replay a write with an unknown result.
-          const plan = changed.has(login) ? await verify(ctx, v) : v.plan;
-          if (!open(ctx, f)) return;
-          const result = await mutate(
-            'ssh-key-apply',
-            {
-              ...v.request,
-              confirm: true,
-              verified_access: true,
-              plan: plan.plan,
-              prepared: plan.prepared,
-            },
-            v.node,
-          );
-          if (!result.applied || result.fingerprint !== v.row.fingerprint)
-            throw Error('Проверьте ключ на сервере.');
-          changed.add(login);
-          v.done = true;
-        } catch (e) {
-          v.error = e.message;
-        }
-      }
-      if (!open(ctx, f)) return;
-      const done = entries.filter((v) => v.done).length;
-      dialog(
-        'Результат отзыва',
-        html`<div class="col">
-          ${facts([
-            ['Подтверждён отзыв', done],
-            ['Требуется сверка', entries.length - done],
-          ])}
-          ${entries.map(
-            (v) =>
-              html`<div class="break">
-                <b>${label(v.row)}</b>
-                <small class="${v.done ? 'good' : 'warn'}">${v.done ? 'Отозван' : v.error}</small>
-              </div>`,
-          )}
-          ${button('ssh-assignments', 'Обновить список')}
-        </div>`,
-      );
-      $('#modal').addEventListener(
-        'close',
-        () => {
-          if (ctx.node === state.node && !ctx.signal.aborted) refresh();
-        },
-        { once: true },
-      );
+    async (d, f) => {
+      if (!d.verified || !open(ctx, f) || !isOwner()) return;
+      if (ours(batch)) return display(batch);
+      const controller = new AbortController();
+      batch = {
+        owner: state.owner,
+        member: state.member,
+        controller,
+        signal: controller.signal,
+        running: true,
+        items: entries.map((v) => ({ label: label(v.row), state: 'unsent', reason: v.error })),
+        status: 'Сверяем список назначений…',
+      };
+      display(batch);
+      await revoke(batch, entries);
     },
   );
+}
+
+function display(job) {
+  if (!ours(job)) return;
+  if (job.running) {
+    dialog(
+      'Отзыв ключей',
+      html`<div class="col" data-ssh-batch>
+        <p role="status">${job.status}</p>
+        <small
+          >Окно можно закрыть. Отзыв продолжится в этой вкладке. Для проверки откройте «Выданные
+          ключи».</small
+        >
+        ${button('ssh-batch-stop', 'Остановить после текущего ключа', { disabled: !!job.cancelled })}
+      </div>`,
+    );
+    job.marker = $('#modal [data-ssh-batch]');
+    return;
+  }
+  const count = (state) => job.items.filter((v) => v.state === state).length;
+  dialog(
+    'Результат отзыва',
+    html`<div class="col" data-ssh-batch>
+      ${facts([
+        ['Подтверждён отзыв', count('done')],
+        ['Нужна сверка', count('unknown')],
+        ['Не отправлено', count('unsent')],
+      ])}
+      ${job.note ? html`<p class="warn">${job.note}</p>` : ''}
+      ${job.items.map(
+        (v) =>
+          html`<div class="break">
+            <b>${v.label}</b>
+            <small class="${v.state === 'done' ? 'good' : 'warn'}"
+              >${v.state === 'done' ? 'Отозван' : v.state === 'unknown' ? 'Нужна сверка' : 'Не отправлено'}${v.reason ? ' · ' + v.reason : ''}</small
+            >
+          </div>`,
+      )}
+      ${button('ssh-batch-list', 'Обновить список')}
+    </div>`,
+  );
+  job.marker = $('#modal [data-ssh-batch]');
+  $('#modal').addEventListener(
+    'close',
+    () => {
+      if (ours(job) && state.route === 'ssh-users' && !$('#modal').open) refresh();
+    },
+    { once: true },
+  );
+}
+
+function progress(job, message) {
+  job.status = message;
+  if (viewing(job)) job.marker.querySelector('[role=status]').textContent = message;
+}
+
+on('ssh-batch-stop', (_, button) => {
+  if (!viewing(batch) || !batch.running) return;
+  button.disabled = true;
+  batch.cancelled = true;
+  batch.note = 'Остановлено по вашему выбору. Новые команды не отправлены.';
+  progress(batch, 'Ждём ответ на текущий запрос. Следующие ключи не будут отозваны.');
+});
+
+on('ssh-batch-list', () => {
+  if (!viewing(batch) || batch.running) return;
+  batch = undefined;
+  return showAssignments();
+});
+
+// A receipt can finish a missing reply through the hub's read-only check.
+// If the hub already committed the removal, require both a refreshed
+// assignment list and an unambiguous reading of the same Linux account.
+async function reconcile(job, v, id) {
+  const fresh = await read(job);
+  if (!ours(job)) return false;
+  const receipt = fresh.pending?.find((row) => row.request_id === id);
+  if (receipt) {
+    if (
+      receipt.action !== 'revoke' ||
+      keyOf(receipt) !== keyOf(v.row) ||
+      receipt.busy ||
+      receipt.node_missing
+    )
+      return false;
+    const result = await panel(
+      'ssh-identity-review',
+      { action: 'check', request_id: id },
+      job.signal,
+    );
+    return result.state === 'confirmed';
+  }
+  if (
+    !Array.isArray(fresh.assignments) ||
+    !Array.isArray(fresh.pending) ||
+    fresh.partial ||
+    [...fresh.assignments, ...fresh.pending].some(
+      (row) =>
+        row.node === v.node &&
+        row.user === v.row.user &&
+        (row.id === v.row.id || row.fingerprint === v.row.fingerprint),
+    )
+  )
+    return false;
+  const access = await call('ssh-admin-access', { user: v.row.user }, job.signal, v.node);
+  return (
+    access.user === v.row.user &&
+    access.uid > 0 &&
+    access.uid === v.row.uid &&
+    access.key_management === true &&
+    !access.partial &&
+    Array.isArray(access.keys) &&
+    access.keys.every(
+      (key) =>
+        key.id && key.fingerprint && key.id !== v.row.id && key.fingerprint !== v.row.fingerprint,
+    )
+  );
+}
+
+async function revoke(job, entries) {
+  try {
+    const listed = new Set(confirmed(await read(job)).map(keyOf));
+    const changed = new Set();
+    for (const [index, v] of entries.entries()) {
+      if (!ours(job) || job.cancelled) break;
+      if (!v.plan) continue;
+      const item = job.items[index];
+      if (!listed.has(keyOf(v.row))) {
+        item.reason = 'Назначение уже изменено.';
+        continue;
+      }
+      const login = v.node + '/' + v.row.user;
+      progress(job, `Ключ ${index + 1} из ${entries.length} · ${item.label}`);
+      let plan = v.plan;
+      if (changed.has(login)) {
+        try {
+          plan = await verify(job, v);
+        } catch (e) {
+          item.reason = e.message;
+          continue;
+        }
+      }
+      if (!ours(job) || job.cancelled) break;
+      const id = requestId();
+      item.state = 'unknown';
+      try {
+        const reply = await mutate(
+          'ssh-key-apply',
+          {
+            ...v.request,
+            confirm: true,
+            verified_access: true,
+            plan: plan.plan,
+            prepared: plan.prepared,
+          },
+          v.node,
+          { requestId: id },
+        );
+        if (
+          !reply.applied ||
+          reply.fingerprint !== v.row.fingerprint ||
+          (reply.id != null && reply.id !== v.row.id) ||
+          (reply.assignment != null && reply.assignment !== v.row.assignment)
+        )
+          throw Error('Ответ не соответствует назначению.');
+      } catch (e) {
+        if (!ours(job)) return;
+        progress(job, 'Сверяем результат без повторной команды…');
+        if (!(await reconcile(job, v, id).catch(() => false))) {
+          item.reason = e.message;
+          job.note =
+            'Отзыв приостановлен. Обновите список и сверьте назначения на сервере. Повторных команд не было.';
+          break;
+        }
+        item.reason = 'Подтверждено сверкой без повтора.';
+      }
+      item.state = 'done';
+      changed.add(login);
+    }
+  } catch (e) {
+    job.note = 'Не удалось сверить назначения. ' + e.message;
+  } finally {
+    job.running = false;
+    if (viewing(job)) display(job);
+    else if (ours(job)) toast('Итоги отзыва доступны в «Доступ SSH → Выданные ключи».');
+  }
 }

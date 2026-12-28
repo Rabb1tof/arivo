@@ -171,6 +171,119 @@ async fn summary_schedule_runs_once_per_server_across_restarts() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn durable_load_and_single_backup_failure_wait_for_the_congested_recipient() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("alarms");
+    let db = Store::open(&path)?;
+    let rules = Rules {
+        minutes: 1,
+        routes: ["urgent", "load"]
+            .into_iter()
+            .map(|topic| (topic.into(), vec!["webhook".to_owned(), "mail".to_owned()]))
+            .collect(),
+        ..Default::default()
+    };
+    db.save(
+        "channels",
+        &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+        "rules":{"local":rules}}),
+    )
+    .await?;
+    db.run(|c| {
+        for _ in 0..64 {
+            enqueue(c, "webhook", "local", "old", false)?;
+        }
+        Ok(())
+    })
+    .await?;
+    let mut limits = Default::default();
+    let mut snapshot = Snapshot::default();
+    for at in [0, 30, 60, 90, 120] {
+        snapshot.ts = at;
+        snapshot.usage.cpu = Some(if at == 120 { 15.0 } else { 97.0 });
+        if at == 120 {
+            limits = Default::default();
+        } // Recreate the monitor before recovery.
+        evaluate_node(&db, &rules, &mut limits, "local", "box", &snapshot, at).await?;
+        if at == 90 {
+            for _ in 0..2 {
+                Notifications::default()
+                    .scheduled(
+                        &db,
+                        "local",
+                        "urgent",
+                        "backup-failed:1".into(),
+                        json!(at),
+                        "Backup failure".into(),
+                    )
+                    .await?;
+            }
+        }
+    }
+    drop(db);
+    let db = Store::open(&path)?;
+    db.run(|c|{
+        assert_eq!(c.query_row("SELECT count(*) FROM deliveries WHERE state='waiting' AND channel='webhook'",[],|r|r.get::<_,u32>(0))?,64);
+        c.execute("UPDATE deliveries SET state='sent' WHERE message='old'",[])?;
+        for channel in ["webhook","mail"] {
+            for expected in ["Порог превышен","Backup failure","Нагрузка в норме"] {
+                incidents::promote(c,channel)?;
+                let (id, message) = c.query_row("SELECT id,message FROM deliveries WHERE channel=?1 AND state='waiting' ORDER BY id LIMIT 1",[channel],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?;
+                assert!(message.starts_with(expected),"{channel} got {message}");
+                c.execute("UPDATE deliveries SET state='sent' WHERE id=?1",[id])?;
+            }
+        }
+        assert_eq!(c.query_row("SELECT count(*) FROM deliveries WHERE message!='old'",[],|r|r.get::<_,u32>(0))?,6);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn revoking_a_server_retires_its_daily_summary_and_rejects_late_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("panel"))?;
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let notify = Notifications::default();
+    let rules = Rules {
+        daily: true,
+        routes: [("summary".to_owned(), vec!["webhook".to_owned()])].into(),
+        ..Default::default()
+    };
+    let old = uuid::Uuid::new_v4().simple().to_string();
+    let new = uuid::Uuid::new_v4().simple().to_string();
+    let device = |id: &str| json!({"id":id,"name":"same","fingerprint":"f","control":true,"updates":false,"created":now()});
+    db.save(&format!("device:{old}"), &device(&old)).await?;
+    db.save(
+        "channels",
+        &json!({"channels":{"webhook":{"enabled":true}},"rules":{"local":rules,old.clone():rules}}),
+    )
+    .await?;
+    assert_eq!(notify.daily_schedules(&db).await?.len(), 2);
+    fleet.manage("revoke", json!({"id":old})).await?;
+    db.save(&format!("device:{new}"), &device(&new)).await?;
+    let active = notify.daily_schedules(&db).await?;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["targets"], json!(["local"]));
+    let cfg = db.load::<Config>("channels").await?.unwrap();
+    assert!(!cfg.rules.get(&old).is_some_and(|r| r.daily));
+    assert!(!cfg.rules.contains_key(&new));
+    assert!(
+        notify
+            .call(&node, "rules-set", json!({"node":old,"rules":rules}))
+            .await
+            .is_err()
+    );
+    db.save(
+        "channels",
+        &json!({"channels":{"webhook":{"enabled":true}},"rules":{"local":rules,old:rules}}),
+    )
+    .await?;
+    assert_eq!(notify.daily_schedules(&db).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_delivery_can_be_retried_only_on_its_channel() -> Result<()> {
     let d = tempfile::tempdir()?;
     let db = Store::open(&d.path().join("d"))?;

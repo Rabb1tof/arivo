@@ -1,6 +1,7 @@
 import {
   $,
   html,
+  paint,
   button,
   card,
   stamp,
@@ -84,6 +85,36 @@ export async function diskPanel(signal) {
     );
   }
   if (node !== state.node || signal.aborted) return '';
+  return diskReport(report);
+}
+
+// Reading an existing measurement never starts a scan. Keep expanded groups
+// and leave a newer dialog or focused control intact until the next poll.
+export async function refreshDisks(signal, node) {
+  const panel = $('[data-disk-panel]');
+  if (!panel || $('#modal').open || panel.contains(document.activeElement)) return;
+  const report = await call('disk-overview', {}, signal, node);
+  if (
+    !report?.checked ||
+    String(report.checked) === panel.dataset.checked ||
+    signal.aborted ||
+    node !== state.node ||
+    !panel.isConnected ||
+    $('#modal').open ||
+    panel.contains(document.activeElement) ||
+    panel.querySelector('[data-pending]')
+  )
+    return;
+  const groups = new Map(
+    [...panel.querySelectorAll('details')].map((d) => [d.dataset.group, d.open]),
+  );
+  const box = panel.closest('#storage-report');
+  if (!box) return;
+  paint(box, diskReport(report));
+  for (const el of box.querySelectorAll('details'))
+    if (groups.has(el.dataset.group)) el.open = groups.get(el.dataset.group);
+}
+function diskReport(report) {
   latest.clear();
   for (const row of report.items || []) latest.set(row.key, row);
   const measured = !!report.checked;
@@ -96,7 +127,7 @@ export async function diskPanel(signal) {
     if (!rows.length) return '';
     if (id !== 'mount')
       rows.sort((a, b) => (b.change ?? 0) - (a.change ?? 0) || (b.used ?? 0) - (a.used ?? 0));
-    return html`<details class="disk-group" ${id === 'mount' ? 'open' : ''}>
+    return html`<details class="disk-group" data-group="${id}" ${id === 'mount' ? 'open' : ''}>
       <summary>${label} · ${rows.length}</summary>
       ${id === 'logs' ? html`<small>Общий размер системных журналов включает постоянный журнал systemd. Складывать их не нужно.</small>` : ''}
       ${id === 'project' ? html`<small>Размеры рабочих каталогов со всеми релизами. Тома показаны отдельно.</small>` : ''}
@@ -105,7 +136,7 @@ export async function diskPanel(signal) {
   });
   return card(
     'Что занимает место',
-    html`<div class="col" data-disk-panel>
+    html`<div class="col" data-disk-panel data-checked="${report.checked || 0}">
       ${
         measured
           ? html` <small
@@ -136,7 +167,7 @@ export async function diskPanel(signal) {
         >${
           observed()
             ? 'Узел работает только в режиме наблюдения. Доступны сохранённые замеры.'
-            : 'За проход проверяем до 12 каталогов с низким приоритетом. Для прогноза нужны минимум четыре замера за сутки или дольше и устойчивый рост.'
+            : 'Замер ничего не удаляет. За проход проверяем до 12 каталогов с низким приоритетом. Для прогноза нужны минимум четыре замера за сутки или дольше и устойчивый рост.'
         }</small
       >
       ${
@@ -144,7 +175,7 @@ export async function diskPanel(signal) {
           ? ''
           : html`<div class="actions">
                 ${button('disk-scan', measured ? 'Обновить замер' : 'Измерить', { symbol: 'rotate' })}
-                ${button('job-open', 'По расписанию', { id: 'disks' })}
+                ${button('job-open', 'Расписание замеров', { id: 'disks' })}
               </div>
               <details class="disk-group">
                 <summary>Расширенные настройки</summary>

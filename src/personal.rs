@@ -275,6 +275,7 @@ fn scrub_inline(
                     s.len() <= 12 && s.bytes().all(|c| c.is_ascii_digit() || b"hms".contains(&c))
                 }),
                 "cpus" => v.is_number(),
+                "logging" => crate::containers::logs::compose(Some(v), Default::default()).is_ok(),
                 _ => false,
             };
             ensure!(
@@ -376,6 +377,7 @@ fn proposal(item: &Deployment, source: Option<&[u8]>) -> Result<Draft> {
         "method":old.method,"project":project,"instance":"prod","repo":old.repo,
         "source":old.source,"port":old.port,"cpu":old.cpu,"memory":old.memory,"restart":old.restart,
     }))?;
+    cfg.log_rotation = old.log_rotation;
     if !old.repo.is_empty() {
         cfg.branch = old.branch.clone();
         cfg.directory = old.directory.clone();
@@ -694,6 +696,31 @@ mod tests {
                 ..Default::default()
             },
         })
+    }
+
+    #[test]
+    fn reusable_rotation_copies_only_validated_local_settings() -> Result<()> {
+        let mut old = item(Method::Compose)?;
+        let policy = crate::containers::logs::Rotation {
+            size_mib: 42,
+            files: 4,
+        };
+        old.config.log_rotation = Some(policy);
+        old.config.compose_yaml="services:\n  web:\n    image: site:stable\n    logging:\n      driver: local\n      options:\n        max-size: 4m\n".into();
+        let data = preview(&old, &old.runtime.release, None)?;
+        assert_eq!(data["recipe"]["config"]["log_rotation"], json!(policy));
+        let cfg: Config = serde_json::from_value(data["recipe"]["config"].clone())?;
+        let rendered = compose::plan(cfg.compose_yaml.as_bytes(), &cfg, "personal")?;
+        assert_eq!(
+            rendered.model["services"]["web"]["logging"],
+            json!({"driver":"local","options":{"max-size":"4m","max-file":"4"}})
+        );
+        old.config.compose_yaml = old
+            .config
+            .compose_yaml
+            .replace("max-size: 4m", "env: SECRET");
+        assert!(preview(&old, &old.runtime.release, None).is_err());
+        Ok(())
     }
 
     #[test]

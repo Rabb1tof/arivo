@@ -202,13 +202,25 @@ impl Store {
         message: impl Into<String>,
         changes: Value,
     ) -> Result<()> {
+        let write = Self::event_writer(category, subject, message.into(), changes);
+        self.run(move |c| write(c)).await
+    }
+
+    // Capture the same trace fields and retention policy for events added
+    // inside an existing transaction. No database lock crosses an await.
+    pub(crate) fn event_writer(
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: String,
+        changes: Value,
+    ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
         let change = (!changes.is_null())
             .then(|| changes.to_string())
             .filter(|s| s.len() <= 12 * 1024);
         let (target, actor, outcome) = subject.map_or((None, None, None), |(id, who, state)| {
             (Some(id.to_owned()), Some(who), Some(state))
         });
-        let (kind, what) = (category.to_owned(), message.into());
+        let (kind, what) = (category.to_owned(), message);
         let trace = if actor == Some("observed") {
             crate::trace::Trace::default()
         } else {
@@ -224,7 +236,7 @@ impl Store {
                 }
             })
         });
-        self.run(move |c| {
+        move |c| {
             c.execute(
                 "INSERT INTO events(ts,kind,message,target,actor,outcome,ip,login,client,method,reason,changes)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -239,8 +251,7 @@ impl Store {
                 )?;
             }
             Ok(())
-        })
-        .await
+        }
     }
 
     pub async fn events(&self, kind: Option<String>, count: u32) -> Result<Vec<Value>> {

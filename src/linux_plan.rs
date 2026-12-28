@@ -33,6 +33,7 @@ pub(super) struct Change {
     pub desired: Registry,
     target: String,
     number: u32,
+    previous_gid: Option<u32>,
     summary: String,
     notice: String,
 }
@@ -92,7 +93,7 @@ impl Live {
             .context("Нет свободного безопасного UID или GID. Проверьте диапазоны на сервере")
     }
 
-    fn reserve(&self, reg: &mut Registry, name: &str, id: u32) -> Result<()> {
+    fn reserve(&self, reg: &mut Registry, name: &str, id: u32, reuse: bool) -> Result<()> {
         self.check_name(name, id)?;
         ensure!(
             !self.occupied.contains(name)
@@ -100,11 +101,51 @@ impl Live {
                 && !self
                     .groups
                     .iter()
-                    .any(|g| g.group.eq_ignore_ascii_case(name) || g.members.contains(name))
-                && reg.names.insert(name.into()),
-            "Имя Linux занято или уже использовалось. Выберите другое, чтобы не передать доступ к старым файлам"
+                    .any(|g| g.group.eq_ignore_ascii_case(name) || g.members.contains(name)),
+            "Имя Linux занято записью, участником группы или каталогом. Выберите другое имя"
         );
+        if reuse {
+            ensure!(reg.names.contains(name), DRIFT);
+        } else {
+            ensure!(
+                reg.names.insert(name.into()),
+                "Имя уже использовалось. Выберите другое имя, чтобы не передать доступ от прежней записи"
+            );
+        }
         Ok(())
+    }
+
+    fn previous_group(&self, reg: &Registry, name: &str, gid: u32) -> Result<Option<u32>> {
+        let Some(&old) = reg.removed_groups.get(name) else {
+            ensure!(
+                !reg.names.contains(name),
+                "Имя зарезервировано. Реестр не подтверждает удаление именно группы. Выберите новое имя. Это возможно после переименования, прерванной операции или обновления старой версии"
+            );
+            return Ok(None);
+        };
+        self.check_name(name, old)?;
+        ensure!(
+            (20000..60000).contains(&old)
+                && old <= reg.last_gid
+                && old < gid
+                && !self.busy_groups.contains(&old)
+                && !self.passwords.contains_key(name)
+                && !self.keys.contains(name)
+                && !self.homes.contains_key(name)
+                && !reg.password_set.contains(name)
+                && !self
+                    .users
+                    .iter()
+                    .chain(reg.users.values())
+                    .any(|u| u.user.eq_ignore_ascii_case(name) || u.gid == old)
+                && !self.groups.iter().chain(reg.groups.values()).any(|g| g
+                    .group
+                    .eq_ignore_ascii_case(name)
+                    || g.gid == old
+                    || g.members.contains(name)),
+            "Прежнее имя или GID связаны с записью, процессом или правами. Выберите другое имя группы"
+        );
+        Ok(Some(old))
     }
 
     pub(super) fn plan(&self, reg: &Registry, r: &Request) -> Result<Change> {
@@ -121,11 +162,14 @@ impl Live {
         let group = r.group.as_deref().unwrap_or_default();
         let mut target = name.to_owned();
         let number;
+        let mut previous_gid = None;
         let home = home(name);
         let (binary, args, summary, notice) = match r.action.as_str() {
             "group-create" => {
                 let gid = self.number(reg, false)?;
-                self.reserve(&mut desired, name, gid)?;
+                previous_gid = self.previous_group(reg, name, gid)?;
+                self.reserve(&mut desired, name, gid, previous_gid.is_some())?;
+                desired.removed_groups.remove(name);
                 desired.groups.insert(
                     name.into(),
                     Group {
@@ -136,9 +180,19 @@ impl Live {
                 );
                 desired.last_gid = gid;
                 number = gid;
-                ("/usr/sbin/groupadd",vec!["--gid".into(),gid.to_string(),"--".into(),name.into()],
-                 format!("Создать группу {name} · GID {gid}"),
-                 "Появится пустая локальная группа Linux. Её можно назначить основной или дополнительной.".into())
+                let (summary, notice) = if let Some(old) = previous_gid {
+                    (format!("Создать группу {name} заново · прежний GID {old} · новый GID {gid}"),
+                     "Новая группа будет пустой. Старые файлы сохранят прежний GID. Проверьте программы и правила доступа по имени группы. Они могут дать права будущим участникам.".into())
+                } else {
+                    (format!("Создать группу {name} · GID {gid}"),
+                     "Появится пустая локальная группа Linux. Её можно назначить основной или дополнительной.".into())
+                };
+                (
+                    "/usr/sbin/groupadd",
+                    vec!["--gid".into(), gid.to_string(), "--".into(), name.into()],
+                    summary,
+                    notice,
+                )
             }
             "group-rename" | "group-delete" => {
                 let g = self.group(reg, name)?;
@@ -146,7 +200,7 @@ impl Live {
                 number = g.gid;
                 desired.groups.remove(name);
                 if let Some(new) = &r.next_name {
-                    self.reserve(&mut desired, new, g.gid)?;
+                    self.reserve(&mut desired, new, g.gid, false)?;
                     desired.groups.insert(
                         new.clone(),
                         Group {
@@ -159,6 +213,11 @@ impl Live {
                      format!("Переименовать группу {name} в {new} · GID {number}"),
                      "Числовой GID и права на файлы сохранятся. Обновите настройки программ, в которых указано старое имя.".into())
                 } else {
+                    ensure!(
+                        desired.names.contains(name) && !desired.removed_groups.contains_key(name),
+                        DRIFT
+                    );
+                    desired.removed_groups.insert(name.to_owned(), number);
                     ("/usr/sbin/groupdel",vec!["--".into(),name.into()],
                      format!("Удалить группу {name} · GID {number}"),
                      "Группа пуста. Файлы останутся со старым числовым GID. Не назначайте его другой группе вручную.".into())
@@ -167,7 +226,7 @@ impl Live {
             "user-create" => {
                 let g = self.group(reg, group)?;
                 let uid = self.number(reg, true)?;
-                self.reserve(&mut desired, name, uid)?;
+                self.reserve(&mut desired, name, uid, false)?;
                 desired.users.insert(
                     name.into(),
                     User {
@@ -310,6 +369,7 @@ impl Live {
             desired,
             target,
             number,
+            previous_gid,
             summary,
             notice,
         })
@@ -317,6 +377,13 @@ impl Live {
 }
 
 impl Change {
+    pub(super) fn guard_reuse(&self) -> Result<()> {
+        if self.previous_gid.is_some() {
+            crate::ssh_config::guard_group_reuse(&self.target)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_nss(&self, r: &Request) -> Result<()> {
         if !matches!(
             r.action.as_str(),
@@ -335,6 +402,9 @@ impl Change {
             ("passwd", self.target.clone()),
             ("group", self.target.clone()),
         ];
+        if let Some(old) = self.previous_gid {
+            checks.push(("group", old.to_string()));
+        }
         if r.action != "group-rename" {
             checks.push((
                 if r.action == "user-create" {
@@ -388,7 +458,7 @@ impl Change {
         ))?);
         Ok(
             json!({"plan":plan,"prepared":prepared,"operation":operation,"name":r.name,"label":label,
-            "object":self.target,"summary":self.summary,"notice":self.notice,"number":self.number}),
+            "object":self.target,"summary":self.summary,"notice":self.notice,"number":self.number,"previous_gid":self.previous_gid}),
         )
     }
 

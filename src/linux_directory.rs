@@ -545,6 +545,107 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn only_a_verified_deleted_group_can_get_a_fresh_gid_after_separate_consent() -> Result<()> {
+        let (before, reg) = setup()?;
+        let delete: Request =
+            serde_json::from_value(json!({"action":"group-delete","name":"testers"}))?;
+        let change = before.plan(&reg, &delete)?;
+        let mut after = setup()?.0;
+        after.groups.retain(|row| row.group != "testers");
+        change.verify(&before, &after, &delete)?;
+        let deleted = change.desired;
+        let create: Request =
+            serde_json::from_value(json!({"action":"group-create","name":"testers"}))?;
+        assert!(after.plan(&reg.reservation(&deleted), &create).is_err());
+        let mut legacy = serde_json::to_value(&deleted)?;
+        legacy.as_object_mut().unwrap().remove("removed_groups");
+        let old: Registry = serde_json::from_value(legacy)?;
+        let Err(error) = after.plan(&old, &create) else {
+            panic!("reused an untyped historical name")
+        };
+        assert!(error.to_string().contains("не подтверждает"));
+        let mut bad = deleted.clone();
+        bad.removed_groups.insert("testers".into(), 0);
+        assert!(after.plan(&bad, &create).is_err());
+        bad.removed_groups.insert("testers".into(), 20002);
+        assert!(after.plan(&bad, &create).is_err());
+        let new = after.plan(&deleted, &create)?;
+        let reservation = deleted.reservation(&new.desired);
+        assert!(reservation.removed_groups.is_empty() && reservation.names.contains("testers"));
+        assert_eq!(reservation.last_gid, 20002);
+        assert!(after.plan(&reservation, &create).is_err());
+        let preview = new.review(&deleted, &after, &create)?;
+        assert_eq!(preview["previous_gid"], 20001);
+        assert_eq!(preview["number"], 20002);
+        assert!(preview["notice"].as_str().unwrap().contains("имени"));
+        assert_eq!(new.args, ["--gid", "20002", "--", "testers"]);
+        assert!(new.desired.groups["testers"].members.is_empty());
+        let mut input =
+            json!({"confirm":true,"prepared":preview["prepared"],"plan":preview["plan"]});
+        assert!(confirm("linux-account-apply", &input, &preview).is_err());
+        input["confirm_name"] = json!("wrong");
+        assert!(confirm("linux-account-apply", &input, &preview).is_err());
+        input["confirm_name"] = json!("testers");
+        confirm("linux-account-apply", &input, &preview)?;
+        let mut reused = setup()?.0;
+        reused.groups.last_mut().unwrap().gid = 20002;
+        new.verify(&after, &reused, &create)?;
+        let removed_again = reused.plan(&new.desired, &delete)?;
+        removed_again.verify(&reused, &after, &delete)?;
+        let next = after.plan(&removed_again.desired, &create)?;
+        let reviewed_again = next.review(&removed_again.desired, &after, &create)?;
+        assert_eq!(reviewed_again["previous_gid"], 20002);
+        assert_eq!(reviewed_again["number"], 20003);
+        assert!(confirm("linux-account-apply", &input, &reviewed_again).is_err());
+        let renamed = before.plan(
+            &reg,
+            &serde_json::from_value(
+                json!({"action":"group-rename","name":"testers","next_name":"newteam"}),
+            )?,
+        )?;
+        assert!(after.plan(&renamed.desired, &create).is_err());
+        assert!(
+            after
+                .plan(
+                    &deleted,
+                    &serde_json::from_value(
+                        json!({"action":"group-rename","name":"dev","next_name":"testers"})
+                    )?
+                )
+                .is_err()
+        );
+        assert!(
+            after
+                .plan(
+                    &deleted,
+                    &serde_json::from_value(
+                        json!({"action":"user-create","name":"testers","group":"dev","login":true})
+                    )?
+                )
+                .is_err()
+        );
+        assert!(before.plan(&deleted, &create).is_err());
+        after.busy_groups.insert(20001);
+        assert!(after.plan(&deleted, &create).is_err());
+        after.busy_groups.clear();
+        after.protected.insert("testers".into());
+        assert!(after.plan(&deleted, &create).is_err());
+        after.protected.clear();
+        after.protected.insert("20001".into());
+        assert!(after.plan(&deleted, &create).is_err());
+        after.protected.clear();
+        after.groups[0].members.insert("testers".into());
+        assert!(after.plan(&deleted, &create).is_err());
+        after.groups[0].members.clear();
+        after.occupied.insert("testers".into());
+        assert!(after.plan(&deleted, &create).is_err());
+        after.occupied.clear();
+        after.users[1].gid = 20001;
+        assert!(after.plan(&deleted, &create).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn protected_identity_sources_and_catalogue_redaction() -> Result<()> {
         assert!(local_sources(
             "passwd: files systemd\ngroup: files\nshadow: files systemd\n"

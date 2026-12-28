@@ -49,8 +49,18 @@ pub fn text<'v>(v: &'v Value, key: &str) -> Result<&'v str> {
         .with_context(|| format!("Укажите {key}"))
 }
 pub fn ident(name: &str) -> Result<&str> {
+    checked_name(name, 64)
+}
+
+// A Compose container includes a project prefix and a replica number in
+// addition to the service name. Keep the 64-byte limit for Arivo inputs.
+pub(crate) fn docker_name(name: &str) -> Result<&str> {
+    checked_name(name, 128)
+}
+
+fn checked_name(name: &str, max: usize) -> Result<&str> {
     ensure!(
-        (1..=64).contains(&name.len())
+        (1..=max).contains(&name.len())
             && name.as_bytes()[0].is_ascii_alphanumeric()
             && name
                 .bytes()

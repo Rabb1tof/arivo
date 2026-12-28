@@ -717,10 +717,13 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
                 step.planned["backup"].clone(),
             )
             .context("План без подтверждённого хранилища. Создайте новый план обслуживания")?;
-            ensure!(step.proof == target.release, crate::backups::RECONFIRM);
+            ensure!(
+                target.scoped() && step.proof == target.release,
+                crate::backups::RECONFIRM
+            );
             (
                 "backup-create",
-                json!({"id":id,"release":target.release,"destination":target.destination,"running":target.running,"confirm":true}),
+                json!({"id":id,"release":target.release,"destination":target.destination,"running":target.running,"lineage":target.lineage,"confirm":true}),
             )
         }
         "verify" => {
@@ -857,7 +860,14 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
                 actual["id"] == step.object && actual["release"] == step.proof,
                 "Получена копия другого инстанса"
             );
-            (text(&actual, "snapshot")?, "Копия создана")
+            (
+                text(&actual, "snapshot")?,
+                if actual["retention_pending"] == true {
+                    "Копия создана. Проверьте очистку старых снимков"
+                } else {
+                    "Копия создана"
+                },
+            )
         }
         "backup-verify" => {
             ensure!(
@@ -867,7 +877,11 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
             );
             (
                 text(payload, "snapshot")?,
-                "Проверено тестовое восстановление",
+                if actual["item"]["retention_pending"] == true {
+                    "Восстановление проверено. Повторите очистку старых снимков"
+                } else {
+                    "Проверено тестовое восстановление"
+                },
             )
         }
         "package-upgrade" => {

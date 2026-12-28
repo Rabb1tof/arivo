@@ -53,7 +53,7 @@ function summary(c) {
     <div class="row wrap">
       ${status(c)}${v ? html`<small>${stamp(v.at)}${v.ok == null ? '' : ' · ' + v.elapsed_ms + ' мс'} · ${v.detail}</small>` : ''}
     </div>
-    ${c.down_since ? html`<small>Начало инцидента · ${stamp(c.down_since)}</small>` : ''}
+    ${c.interrupted ? html`<small>Есть пропуски измерений. Точная длительность простоя неизвестна.</small>` : c.down_since ? html`<small>Начало инцидента · ${stamp(c.down_since)}</small>` : ''}
   </div>`;
 }
 export function attention(projects, checks) {
@@ -153,7 +153,14 @@ export async function probeHistory(node, id, b, observer) {
         ['Интервал', interval(c)],
         ['Ошибок подряд', c.failures],
         ['Последнее восстановление', c.last_restored ? stamp(c.last_restored) : 'Нет записей'],
-        ['Последний простой', c.last_restored ? duration(c.last_duration) : 'Нет записей'],
+        [
+          'Последний простой',
+          c.last_restored
+            ? c.last_interrupted
+              ? 'Неизвестен из-за пропусков измерений'
+              : duration(c.last_duration)
+            : 'Нет записей',
+        ],
       ])}
       <div class="actions">
         ${button('probe-remove', 'Удалить проверку', { id, kind: 'danger' })}

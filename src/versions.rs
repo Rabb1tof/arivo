@@ -368,8 +368,9 @@ pub(crate) fn preserve_images(
     }))
 }
 
-/// Compare the actual checkout after cloning. A branch name or the current
-/// contents of a writable working directory cannot stand in for the SHA.
+/// The checked-out commit identifies build inputs. For registry services
+/// the reviewed image selector and pull policy are the source of truth:
+/// a README-only push cannot silently replace a pinned digest by a local tag.
 pub(crate) fn retained_compose(
     root: &Path,
     old: &Deployment,
@@ -388,8 +389,6 @@ pub(crate) fn retained_compose(
         || cfg.repo != prior.repo
         || cfg.directory != prior.directory
         || cfg.compose_yaml != prior.compose_yaml
-        || !cfg.repo.is_empty()
-            && (next.runtime.revision != old.runtime.revision || old.runtime.revision.is_empty())
     {
         return Ok(Default::default());
     }
@@ -398,11 +397,12 @@ pub(crate) fn retained_compose(
     if old.runtime.registry_manifests.is_empty() && !path.try_exists()? {
         return Ok(Default::default());
     }
-    if runtime::frozen_compose(root, old)? != source {
+    let previous = runtime::frozen_compose(root, old)?;
+    if cfg.repo.is_empty() && previous != source {
         return Ok(Default::default());
     }
-    let before = crate::compose::plan(source, prior, "review")?;
-    let services = plan.model["services"]
+    let before = crate::compose::plan(&previous, prior, "review")?;
+    let services = before.model["services"]
         .as_object()
         .context("Нет сервисов Compose")?;
     let mut pins: std::collections::BTreeMap<String, String> =
@@ -415,9 +415,12 @@ pub(crate) fn retained_compose(
     // invalidates only its own pin; unrelated services keep their versions.
     pins.retain(|name, _| {
         let current = &plan.model["services"][name]["image"];
-        !plan.builds.iter().any(|(image, _, _)| current == image)
+        let policy = plan.pull.get(name).copied().unwrap_or_default();
+        policy != Pull::Always
+            && before.pull.get(name).copied().unwrap_or_default() == policy
             && before.model["services"][name]["image"] == *current
-            && !matches!(plan.pull.get(name), Some(Pull::Always))
+            && !before.builds.iter().any(|(image, _, _)| current == image)
+            && !plan.builds.iter().any(|(image, _, _)| current == image)
     });
     Ok(pins)
 }

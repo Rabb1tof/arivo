@@ -57,7 +57,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   await nav('projects');
   await nav('events');
   await by('.section-links [data-id=requests]').click();
-  const first = by('[data-action=request-detail]').first();
+  await by('#request-entries .component-entry').first().waitFor();
+  const first = by('[data-action=request-detail]:visible').first();
+  if (!(await first.count())) await by('.request-group summary').first().click();
   await first.waitFor();
   await page.setViewportSize({ width: 360, height: 800 });
   await assertNoOverflow(page);

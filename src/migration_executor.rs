@@ -39,13 +39,21 @@ async fn receive(stream: &mut UnixStream) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+// The receiving server creates a new local installation. Its backup history
+// must never inherit the source identity. Keep temporary transfers compatible
+// with the rc.1 format, including its exact deployment fingerprint.
+fn transfer_copy(mut item: Deployment) -> Deployment {
+    item.runtime.lineage.clear();
+    item
+}
+
 async fn transmit(
     root: &Path,
     info: &Source,
     stream: &mut UnixStream,
     armed: &mut bool,
 ) -> Result<bool> {
-    let item = runtime::active(root, &info.request.id)?;
+    let item = transfer_copy(runtime::active(root, &info.request.id)?);
     let dir = stage(root)?;
     let row = data::capture(root, &item, dir.path(), None).await?;
     info.check_snapshot(dir.path(), &item).await?;

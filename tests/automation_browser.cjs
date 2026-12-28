@@ -88,7 +88,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('trigger-detail').waitFor({ state: 'detached' });
     await page.setViewportSize(wide);
 
-    await nav('cleanup');
+    await nav('jobs');
     await act('care-open').click();
     await submit('care-nodes');
     await by('[data-form=care-plan]').waitFor();

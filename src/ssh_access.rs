@@ -884,6 +884,9 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
             "grants":rows.as_ref().map(|rows|rows.iter().filter(|row|row.managed.is_none()).map(Entry::summary).collect::<Vec<_>>()),
             "sessions":sessions.map(|v|v.into_iter().filter(|s|s["user"]==u.user).collect::<Vec<_>>()),"history":recent,"server_time":now()});
         if op == "ssh-admin-access" {
+            response["terminal"] = json!(crate::linux_accounts::password::terminal_hint(
+                &u.user, u.uid
+            ));
             response["key_management"] = json!(allowed && settings.known_sources);
             response["key_revocable"] = json!(safe && settings.revocable && settings.known_sources);
             response["key_reason"] = json!(if allowed && !settings.known_sources {

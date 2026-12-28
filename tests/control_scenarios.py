@@ -456,6 +456,11 @@ class Delegation(unittest.TestCase):
             return machine(self.owner,key,"mcp",body)["result"]
         self.assertIn("Встроенный",api(token,"catalog-status")["active"]["label"])
         self.assertFalse(api(token,"backup-status")["executor"])
+        _,storage=self.issue(policy(zones=["backup-storage","backups"],
+                                    rights=["read","change","delete"],mode="allow",full_spec=True))
+        api(storage,"backup-trim",operation(id="shop:prod",snapshot="a"*64,destination="b"*64,confirm=True),403)
+        self.assertTrue(rpc(storage,"backup-trim")["isError"])
+        self.assertNotIn("/nodes/{node}/backup-trim",machine(self.owner,storage,"openapi.json")["paths"])
         for op in ["catalog-status","backup-status"]:
             self.assertFalse(rpc(token,op)["isError"])
             self.assertTrue(rpc(none,op)["isError"])
@@ -555,6 +560,11 @@ class Delegation(unittest.TestCase):
         spec = machine(self.owner, full, "openapi.json")
         self.assertEqual(spec["x-operation-count"], len(ops))
         schemas = tools(full)
+        self.assertIn("id", schemas["node_docker_logs"]["required"])
+        for name in ("node_preview", "node_deploy"):
+            rotation=schemas[name]["properties"]["config"]["properties"]["log_rotation"]
+            self.assertEqual(set(rotation["required"]),{"size_mib","files"})
+            self.assertFalse(rotation["additionalProperties"])
         for row in ops:
             node = row["scope"] == "node"
             name = row["scope"] + "_" + row["name"].replace("-", "_")
@@ -616,6 +626,83 @@ class Delegation(unittest.TestCase):
         machine(self.owner,changed["token"],"control/capabilities")
         self.owner.send("panel/api-keys",dict(action="revoke",id=identifier))
         machine(self.owner,changed["token"],"control/capabilities",expected=401)
+
+    def pause_plan(self, operation_kind="inventory"):
+        job = self.owner.send("panel/job-save", {"job": dict(title="Review", action=operation_kind,
+            cron=f"0 {(time.gmtime().tm_hour + 6) % 24} * * *", zone="UTC", targets=["local"])})
+        _, key = self.issue(policy(zones=["automation"], rights=["read", "change"], mode="ask"))
+        action = "control/panel/job-pause"
+        query = operation(id=job["id"], revision=job["revision"], paused=True)
+        proposal = machine(self.owner, key, action, query, 202)
+        self.assertEqual(proposal["state"], "pending")
+        return key, action, query, dict(id=proposal["operation_id"], approve=True)
+
+    def test_decision_audit_failure_never_consumes_or_starts_the_approval(self):
+        key, action, query, decision = self.pause_plan()
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER reject_review BEFORE INSERT ON events
+                WHEN NEW.kind='operation' AND (instr(NEW.message,'Одобрено') OR instr(NEW.message,'Отклонено'))
+                BEGIN SELECT RAISE(FAIL,'review unavailable'); END""")
+        try:
+            for approve in (True, False):
+                self.owner.send("panel/decision", decision | dict(approve=approve), 400)
+                self.assertFalse(self.owner.send("panel/jobs")["jobs"][0]["paused"])
+                self.assertEqual(machine(self.owner, key, action, query, 202)["state"], "pending")
+                self.assertEqual(self.owner.send("panel/inbox")["decisions"], 1)
+        finally:
+            with sqlite3.connect(self.db) as db:
+                db.execute("DROP TRIGGER reject_review")
+        completed = self.owner.send("panel/decision", decision)
+        self.assertEqual(completed["state"], "done")
+        self.assertEqual(machine(self.owner, key, action, query)["state"], "done")
+        self.assertTrue(self.owner.send("panel/jobs")["jobs"][0]["paused"])
+
+    def test_completion_retries_only_the_receipt_and_reports_unrecoverable_writes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                key, action, query, decision = self.pause_plan("updates" if persistent else "inventory")
+                status = "control/operations/" + decision["id"]
+                with sqlite3.connect(self.db) as db:
+                    db.execute("""CREATE TRIGGER block_receipt BEFORE UPDATE ON kv
+                        WHEN OLD.k GLOB 'receipt:*' AND json_extract(OLD.v,'$.state')='running'
+                        BEGIN SELECT RAISE(FAIL,'result unavailable'); END""")
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        request = pool.submit(self.owner.send, "panel/decision", decision)
+                        deadline = time.monotonic() + 6
+                        while time.monotonic() < deadline:
+                            with sqlite3.connect(self.db) as db:
+                                paused = db.execute("SELECT json_extract(v,'$.paused') FROM kv WHERE k=?",
+                                                    ("job:" + query["id"],)).fetchone()[0]
+                            if paused:
+                                break
+                            time.sleep(.015)
+                        self.assertTrue(paused)
+                        if not persistent:
+                            time.sleep(.1)
+                            self.assertEqual(machine(self.owner,key,status)["state"],"running")
+                            with sqlite3.connect(self.db) as db:
+                                db.execute("DROP TRIGGER block_receipt")
+                        reply = request.result(timeout=6)
+                finally:
+                    with sqlite3.connect(self.db) as db:
+                        db.execute("DROP TRIGGER IF EXISTS block_receipt")
+                expected = "unknown" if persistent else "done"
+                self.assertEqual(reply["state"], expected)
+                self.assertEqual(machine(self.owner,key,status)["state"],expected)
+                self.assertEqual(machine(self.owner,key,action,query)["state"],expected)
+                self.owner.send("panel/decision",decision,400)
+                inbox = self.owner.send("panel/inbox")
+                row = next(item for item in inbox["items"] if item.get("operation_id") == decision["id"])
+                self.assertEqual(row["state"],expected)
+                self.assertEqual(row["id"], decision["id"] + "-" + expected)
+                self.assertFalse(row["can_decide"])
+                if persistent:
+                    self.assertIn("Проверьте", row["result"]["error"])
+                with sqlite3.connect(self.db) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='schedule' AND message LIKE '%На паузе%'").fetchone()[0],
+                                     2 if persistent else 1)
 
     def test_read_receipt_never_approves_and_retries_are_idempotent(self):
         rights=policy(zones=["panel"],rights=["read","change"],mode="ask")

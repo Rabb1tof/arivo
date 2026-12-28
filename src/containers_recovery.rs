@@ -130,11 +130,11 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
         let [actual, name, label, tag, project, service, image, status] = fields.as_slice() else {
             bail!("Docker не подтвердил принадлежность контейнера")
         };
-        let name = ident(name.trim_start_matches('/'))?;
+        let name = docker_name(name.trim_start_matches('/'))?;
         let target = format!("docker:{name}");
         let legacy = single
             && tag.is_empty()
-            && item.runtime.recovery != "start"
+            && !item.runtime.launch_unverified()
             && item.runtime.targets == [target.clone()];
         let expected = if single {
             owner.as_str()
