@@ -20,7 +20,7 @@ import {
   empty,
   stamp,
 } from './components.js';
-import { state, panel, call, go, refresh } from './client.js';
+import { state, panel, call, go, refresh, requestId } from './client.js';
 import { nodeName, unavailable } from './targets.js';
 import { observePlacement } from './deployments.js';
 import { bindingLabel } from './container-ports.js';
@@ -318,28 +318,87 @@ on('open-placement', (node, button) => {
     }),
   );
 });
-on('stop-source', async (id) => {
-  const plan = await panel('placements', { id });
-  if (state.route !== 'placement' || state.id !== id) return;
-  if (plan.state !== 'done' || plan.migration) {
+on('stop-source', async (id, source) => {
+  const node = state.node;
+  const owner = !state.member || state.access?.role === 'owner';
+  const approval = owner ? {} : { request_id: requestId() };
+  const current = () =>
+    source.isConnected && state.route === 'placement' && state.id === id && state.node === node;
+  const plan = await panel('placements', owner ? { id, review_stop: true } : { id });
+  if (!current() || $('#modal').open) return;
+  if (
+    plan.id !== id ||
+    plan.state !== 'done' ||
+    plan.migration ||
+    plan.mode !== 'move' ||
+    plan.targets?.length !== 1
+  ) {
     refresh();
     return;
   }
+  const check = plan.stop_check;
+  if (owner && plan.domains.length && !Array.isArray(check?.external))
+    throw Error('Панель не подтвердила публикацию. Обновите Arivo и повторите проверку.');
+  const external = check?.external || [];
+  if (
+    external.length &&
+    (!owner ||
+      !check.ticket ||
+      !Number.isInteger(check.expires) ||
+      external.some((name) => !plan.domains.includes(name)))
+  )
+    throw Error('Проверка адресов не подтверждена. Откройте размещение заново.');
   confirmAction(
     'Остановить исходный инстанс?',
-    plan.instance +
-      ' на сервере ' +
-      label(plan.source) +
-      '. Arivo повторно проверит релиз, работу приложения и его публикацию на ' +
-      plan.targets[0].name +
-      '. Если проверка не пройдёт, источник продолжит работать. Его данные сохранятся.',
-    'Проверить и остановить',
+    html`<span class="col break">
+      <span
+        >${plan.instance} · ${label(plan.source)}. Перед остановкой Arivo проверит релиз и адреса на
+        ${plan.targets[0].name}.</span
+      >
+      ${
+        external.length
+          ? html` <span class="warn"
+                >Проверьте внешний прокси. Откройте каждый адрес и найдите свой запрос в журнале
+                сервера ${plan.targets[0].name}.</span
+              >
+              ${external.map((name) => html`<code class="break">${name}</code>`)}
+              <label class="migration-consent"
+                ><input type="checkbox" name="confirm_external" required />
+                <span>Проверил все адреса. Трафик идёт на новый сервер</span></label
+              >
+              <small>Подтвердите за 3 минуты, до ${stamp(check.expires, true)}.</small>`
+          : ''
+      }
+      <span>При ошибке проверки источник останется работать. Данные сохранятся.</span>
+    </span>`,
+    owner ? 'Проверить и остановить' : 'Передать владельцу',
     async () => {
-      await panel('placement-stop', { id, confirm_stop: true });
-      toast('Исходный инстанс остановлен');
+      if (!current() || !confirm.isConnected || !$('#modal').open) return;
+      if (external.length && !$('#modal [name=confirm_external]')?.checked)
+        throw Error(
+          'Сначала проверьте каждый адрес во внешнем прокси и подтвердите переключение трафика.',
+        );
+      const result = await panel('placement-stop', {
+        id,
+        confirm_stop: true,
+        ...approval,
+        ...(external.length ? { confirm_external: true, external_ticket: check.ticket } : {}),
+      });
+      if (!current() || !confirm.isConnected || !$('#modal').open) return;
+      if (result.state === 'pending') toast('Запрос передан владельцу.');
+      else if (result.state === 'stopped') toast('Исходный инстанс остановлен');
+      else throw Error('Остановка не подтверждена. Обновите размещение и проверьте источник.');
       refresh();
     },
   );
+  const confirm = $('#modal [data-action=confirm]');
+  if (external.length) {
+    const checked = $('#modal [name=confirm_external]');
+    confirm.disabled = true;
+    checked.addEventListener('change', () => {
+      confirm.disabled = !checked.checked;
+    });
+  }
 });
 on('placement-detail', (id) => go('placement', id));
 export async function placements(signal) {

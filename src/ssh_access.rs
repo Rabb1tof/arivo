@@ -32,6 +32,8 @@ use uuid::Uuid;
 
 #[path = "ssh_managed_keys.rs"]
 mod managed_keys;
+#[path = "ssh_recovery.rs"]
+mod recovery;
 #[path = "ssh_sessions.rs"]
 mod ssh_sessions;
 pub(crate) use managed_keys::{check_managed_source, expirations, permanent_keys};
@@ -46,6 +48,8 @@ const MAX_FILE: u64 = 256 * 1024;
 struct User {
     user: String,
     uid: u32,
+    #[serde(skip)]
+    gid: u32,
     shell: String,
     login: bool,
     #[serde(skip)]
@@ -78,7 +82,7 @@ fn users(raw: &str) -> Vec<User> {
         .lines()
         .filter_map(|line| {
             let p = line.split(':').collect::<Vec<_>>();
-            let [name, _, uid, _, _, home, shell] = p.as_slice() else {
+            let [name, _, uid, gid, _, home, shell] = p.as_slice() else {
                 return None;
             };
             if !valid_login(name) || shell.len() > 160 {
@@ -93,6 +97,7 @@ fn users(raw: &str) -> Vec<User> {
             Some(User {
                 user: name.to_string(),
                 uid,
+                gid: gid.parse().ok()?,
                 shell: shell.to_string(),
                 login,
                 home: PathBuf::from(home),
@@ -121,6 +126,8 @@ fn find<'a>(list: &'a [User], name: &str) -> Result<&'a User> {
 struct Policy {
     paths: Vec<String>,
     managed: bool,
+    revocable: bool,
+    recovery: recovery::Rules,
     enabled: bool,
     reason: String,
     known_sources: bool,
@@ -165,6 +172,8 @@ impl Policy {
         Self {
             paths,
             managed: reason.is_empty(),
+            revocable: managed && known && recent,
+            recovery: recovery::Rules::parse(raw),
             enabled,
             reason: reason.into(),
             known_sources,
@@ -192,18 +201,16 @@ async fn policy(user: Option<&User>) -> Result<Policy> {
         .and_then(|(_, part)| part.split_once('.'))
         .and_then(|(major, _)| major.parse::<u32>().ok())
         .is_some_and(|v| v >= 9);
-    let mut cmd = program(SSHD);
-    cmd.arg("-T");
-    if let Some(u) = user {
-        cmd.args([
-            "-C",
-            &format!(
-                "user={},host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22",
-                u.user
-            ),
-        ]);
-    }
-    let raw = output(&mut cmd, 4, 256 * 1024).await?;
+    // Match LocalPort makes even a global -T fail without a nonzero test
+    // port. Only Port and ListenAddress are read from this first pass. Both
+    // are global directives. Never use these provisional rules for a login.
+    let probe = output(program(SSHD).args(["-T", "-C", "lport=1"]), 4, 256 * 1024).await?;
+    let context = recovery::criteria(std::str::from_utf8(&probe)?, user)?;
+    let raw = output(program(SSHD).args(["-T", "-C", &context]), 4, 256 * 1024).await?;
+    ensure!(
+        context == recovery::criteria(std::str::from_utf8(&raw)?, user)?,
+        "Порт SSH изменился. Повторите проверку"
+    );
     Ok(Policy::from_effective(
         std::str::from_utf8(&raw)?,
         user,
@@ -340,6 +347,7 @@ async fn valid_keys(lines: &str) -> Result<BTreeSet<String>> {
 #[derive(Clone, Serialize, Deserialize)]
 struct Fingerprint {
     fingerprint: String,
+    algorithm: String,
     plain: bool,
     source: String,
 }
@@ -398,6 +406,12 @@ async fn original(home: &Path, uid: u32) -> Result<Vec<Fingerprint>> {
             lines.push('\n');
             records.push(Fingerprint {
                 source: file.into(),
+                algorithm: key
+                    .normalized
+                    .split_once(' ')
+                    .context("Проверьте тип ключа")?
+                    .0
+                    .into(),
                 fingerprint: key.fingerprint,
                 plain,
             });
@@ -635,7 +649,11 @@ impl Review<'_> {
         let keys = self
             .backup
             .iter()
-            .filter(|v| v.plain && v.fingerprint != exclude)
+            .filter(|v| {
+                v.plain
+                    && v.fingerprint != exclude
+                    && self.recovery_settings.recovery.accepts(&v.algorithm)
+            })
             .map(|k| k.fingerprint.as_str())
             .collect::<BTreeSet<_>>();
         ensure!(
@@ -662,7 +680,9 @@ impl Review<'_> {
             "Для именованных ключей откройте управление SSH владельца"
         );
         ensure!(
-            self.user.eligible() && self.settings.managed,
+            self.user.eligible()
+                && (self.settings.managed
+                    || (request["action"] == "revoke" && self.settings.revocable)),
             "Временный доступ для этого пользователя недоступен"
         );
         let account = &self.recovery.user;
@@ -726,6 +746,8 @@ impl Review<'_> {
             &self.user.home,
             &self.user.shell,
             &self.settings.paths,
+            &self.settings.stamp,
+            &self.recovery_settings.stamp,
             fingerprint.as_str(),
             at,
             expires,
@@ -819,10 +841,16 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let managed = Path::new(DIR);
     if op == "ssh-users" {
         let (settings, sessions) = tokio::join!(inspect_policy(None), logged_in());
+        let groups = runtime::read_limited(Path::new("/etc/group"), 1024 * 1024).ok();
+        let names = settings.recovery.candidates(
+            &list,
+            groups.as_deref().and_then(|b| std::str::from_utf8(b).ok()),
+        );
         let mut rows = Vec::new();
         for user in list.iter().take(2048) {
             let mut item = json!(user);
             item["managed"] = json!(settings.managed && user.eligible());
+            item["recovery"] = json!(settings.enabled && names.contains(user.user.as_str()));
             rows.push(item);
         }
         let ready = rows.iter().any(|v| v["managed"] == true);
@@ -836,7 +864,8 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
         let (baseline, sessions, recent) =
             tokio::join!(fingerprints(u, &settings), logged_in(), history(&u.user));
         let current = read_managed(managed, u, 0);
-        let allowed = u.eligible() && settings.managed && current.is_ok() && baseline.is_ok();
+        let safe = u.eligible() && current.is_ok() && baseline.is_ok();
+        let allowed = safe && settings.managed;
         let reason = if !u.eligible() {
             "Только просмотр. Выдавать временные ключи можно обычным пользователям Linux с оболочкой."
         } else if !settings.managed {
@@ -850,11 +879,13 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
         };
         let rows = current.ok().map(|(rows, _)| rows);
         let mut response = json!({"user":u.user,"uid":u.uid,"shell":u.shell,"login":u.login,"managed":allowed,"reason":reason,
+            "revocable":safe && settings.revocable,
             "original":baseline.ok(),"suggestion":if u.eligible() {settings.suggestion()}else{String::new()},
             "grants":rows.as_ref().map(|rows|rows.iter().filter(|row|row.managed.is_none()).map(Entry::summary).collect::<Vec<_>>()),
             "sessions":sessions.map(|v|v.into_iter().filter(|s|s["user"]==u.user).collect::<Vec<_>>()),"history":recent,"server_time":now()});
         if op == "ssh-admin-access" {
             response["key_management"] = json!(allowed && settings.known_sources);
+            response["key_revocable"] = json!(safe && settings.revocable && settings.known_sources);
             response["key_reason"] = json!(if allowed && !settings.known_sources {
                 "У пользователя есть дополнительные источники ключей. Проверьте их вручную."
             } else {
@@ -884,7 +915,8 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     );
     let session = matches!(op, "ssh-session-plan" | "ssh-session-apply");
     ensure!(
-        u.eligible() && (session || settings.managed),
+        u.eligible()
+            && (session || settings.managed || (data["action"] == "revoke" && settings.revocable)),
         "Проверьте доступность SSH для обычной учётной записи"
     );
     let recovery = find(&list, text(data, "recovery")?)?;
@@ -893,10 +925,20 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     } else {
         policy(Some(recovery)).await?
     };
-    ensure!(
-        prefs.enabled,
-        "Для резервной учётной записи выключен вход по ключу"
-    );
+    // Ask NSS for the effective membership including the primary group.
+    // Repeat on apply. The local directory used by the selector is only a hint.
+    let groups = if prefs.recovery.uses_groups() {
+        output(
+            program("/usr/bin/id").args(["-Gnz", "--", &recovery.user]),
+            4,
+            65536,
+        )
+        .await
+        .context("Не удалось подтвердить группы резервного пользователя")?
+    } else {
+        Vec::new()
+    };
+    prefs.recovery.check(recovery, &groups)?;
     let backup = fingerprints(recovery, &prefs)
         .await
         .context("Не удалось проверить резервный доступ")?;
@@ -1136,11 +1178,14 @@ mod tests {
         let backup_key = public(&test_key())?;
         let rescue = [Fingerprint {
             fingerprint: backup_key.fingerprint.clone(),
+            algorithm: "ssh-ed25519".into(),
             source: LEGACY[0].into(),
             plain: true,
         }];
         let options = Policy::from_effective(
-            &format!("pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys {SOURCE}"),
+            &format!(
+                "pubkeyauthentication yes\npubkeyacceptedalgorithms ssh-ed25519\nauthorizedkeysfile .ssh/authorized_keys {SOURCE}"
+            ),
             Some(worker),
             true,
         );

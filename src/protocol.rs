@@ -236,7 +236,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("keep_compose", "boolean", false),
         ],
         "bind-domains" => &[
-            ("expected_config", "string", false),
+            ("expected_config", "string", true),
             ("domains", "strings", false),
             ("previous_domains", "strings", false),
             ("publish", "integer", false),
@@ -415,7 +415,12 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("denied", "boolean", false),
             ("limit", "integer", false),
         ],
-        "access-log-save" => &[("settings", "object", true), ("confirm", "boolean", true)],
+        "access-log-save" => &[
+            ("settings", "object", true),
+            ("confirm", "boolean", true),
+            ("revision", "string", true),
+            ("clear_history", "boolean", false),
+        ],
         "access-log-clear" => &[("confirm", "boolean", true)],
         "backup-status" => &[
             ("id", "string", false),
@@ -640,6 +645,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("updates", "boolean", false),
         ],
         "revoke" => &[("id", "string", true)],
+        "rollback-panel" => &[("expected", "string", false)],
         "migration-review" => &[
             ("source", "string", true),
             ("node", "string", true),
@@ -793,6 +799,9 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "bind-domains" => {
             fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Текущая config_version инстанса из projects. Повторно получите настройки при конфликте."});
+        }
+        "placement-stop" => {
+            fields["confirm_stop"] = json!({"const":true,"description":"Подтвердите остановку источника. Внешний прокси требует отдельной проверки владельцем на странице размещения."});
         }
         "deploy" | "preview" => {
             fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"При edit передавайте исходную config_version из projects. Изменение адресов требует свежей версии."});

@@ -4,6 +4,7 @@ Only a fresh test account and a separate loopback sshd are used. BindPaths
 isolates /etc/ssh for the fixture daemon and the privileged test executor.
 No host sshd configuration, socket, or unit is replaced.
 """
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,24 @@ def exercise(panel, user, work, port, base, managed):
     def status():
         return panel.node("ssh-admin-access", {"user": user})
 
+    def candidate():
+        return next((v.get("recovery") for v in panel.node("ssh-users")["users"] if v["user"] == user), None)
+
+    @contextmanager
+    def denied(rule):
+        # The broker reads a private bind mount. Change only that fixture file,
+        # as if an admin edited it between plan and apply. No host reload.
+        original = work / "config"
+        changed = work / "changed"
+        changed.write_text(rule + "\n" + original.read_text())
+        path = managed.parents[1] / "sshd_config"
+        assert re.fullmatch(r"/opt/arivo-keys\.[A-Za-z0-9]{10}/sshd_config", str(path))
+        root("install", "-m", "0600", str(changed), str(path))
+        try:
+            yield
+        finally:
+            root("install", "-m", "0600", str(original), str(path))
+
     def command(alias, source="127.0.0.1"):
         return ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                 "-o", "IdentityAgent=none", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=3",
@@ -45,11 +64,40 @@ def exercise(panel, user, work, port, base, managed):
         return result.returncode == 0
 
     initial = status()
+    if not initial["key_management"] or initial["keys"] != []:
+        print("SSH fixture availability", {k: initial.get(k) for k in (
+            "managed", "key_management", "key_revocable", "reason", "key_reason", "login")},
+            "baseline read", isinstance(initial.get("original"), list),
+            "inventory read", isinstance(initial.get("keys"), list), "candidate", candidate())
+        # Compare only the non-secret options of this isolated daemon. Never
+        # emit key material, connection profiles, paths or arbitrary stderr.
+        context = f"user={user},host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport={port}"
+        for args in [[], ["-C", context]]:
+            read = subprocess.run(["sudo", "-n", "systemd-run", "--quiet", "--collect",
+                "--wait", "--pipe", "--property=BindReadOnlyPaths=" + str(managed.parents[1]) + ":/etc/ssh",
+                "--", "/usr/sbin/sshd", "-T", *args], capture_output=True, text=True, timeout=10)
+            print("SSH fixture effective", "account" if args else "global", read.returncode,
+                  [line for line in read.stdout.splitlines() if line.startswith((
+                    "port ", "listenaddress ", "pubkeyauthentication ", "permitrootlogin ",
+                    "authenticationmethods ", "pubkeyauthoptions ", "permittty "))])
     assert initial["key_management"] and initial["keys"] == []
     assert len(initial["original"]) == 1 and login("baseline") and not login("limited")
     assert not panel.node("ssh-admin-access", {"user": "root"})["key_management"]
     grant = common | dict(action="grant", name="Primary workstation", key=keys["limited"],
                           expires=int(time.time()) + 86400 * 45, sources=["127.0.0.1"])
+    short = common | dict(action="grant", key=keys["short"], minutes=30)
+    assert candidate()
+    before = panel.node("ssh-key-plan", grant)
+    temp = panel.node("ssh-plan", short)
+    for rule in ["DenyUsers " + user, "DenyGroups " + root("id", "-gn", user)]:
+        with denied(rule):
+            assert not candidate()
+            panel.node("ssh-key-plan", grant, 400)
+            panel.node("ssh-plan", short, 400)
+            mutate(panel, "ssh-key-apply", expected=400, **(grant | confirm(before)))
+            mutate(panel, "ssh-apply", expected=400, **(short | confirm(temp)))
+            assert not managed.exists()
+    assert candidate()
     for wrong in [
         {"key": base}, {"key": "-----BEGIN OPENSSH PRIVATE KEY-----"},
         {"sources": ["127.0.0.1/24"]}, {"sources": ["!127.0.0.1"]}, {"user": "root"},
@@ -74,6 +122,14 @@ def exercise(panel, user, work, port, base, managed):
     assert not managed.exists() and plan["expires"] == grant["expires"]
     assert plan["sources"] == grant["sources"] and not plan["permanent"]
     mutate(panel, "ssh-key-apply", expected=400, **(grant | confirm(plan) | {"sources": []}))
+    # A missing receipt never authorizes a second grant. The owner has
+    # independently confirmed that this failed preflight left no key.
+    pending = panel.send("panel/ssh-identities", {"action": "assignments"})["pending"]
+    attempt = next(v for v in pending if v["assignment"] == assignment)
+    assert attempt["user"] == user and attempt["node"] == "local" and attempt["fingerprint"] == fp
+    assert status()["keys"] == [] and not managed.exists()
+    panel.send("panel/ssh-identity-review", dict(action="dismiss", request_id=attempt["request_id"],
+                                               confirm=True, fingerprint=fp))
     first = mutate(panel, "ssh-key-apply", **(grant | confirm(plan)))
     assert first["applied"] and first["assignment"] == assignment
     assert login("limited") and not login("limited", "127.0.0.2")
@@ -82,7 +138,6 @@ def exercise(panel, user, work, port, base, managed):
     panel.node("ssh-plan", old, 400)
     assert not panel.node("ssh-access", {"user": user}).get("keys")
 
-    short = common | dict(action="grant", key=keys["short"], minutes=30)
     approval = panel.node("ssh-plan", short)
     mutate(panel, "ssh-apply", **(short | confirm(approval)))
     assert login("short") and login("limited")
@@ -165,6 +220,9 @@ def exercise(panel, user, work, port, base, managed):
                   r["identity"] == selected["identity"]) for r in rows])
             raise
         assert review["remote"] == selected["remote"]
+        with denied("DenyUsers " + user):
+            panel.node("ssh-session-plan", request, 400)
+            mutate(panel, "ssh-session-apply", expected=400, **(request | confirm(review)))
         mutate(panel, "ssh-session-apply", expected=400, **(request | confirm(review) | {"verified_access": False}))
         assert all(proc.poll() is None for proc in clients)
         result = mutate(panel, "ssh-session-apply", **(request | confirm(review)))
@@ -182,6 +240,15 @@ def exercise(panel, user, work, port, base, managed):
             proc.stdout.close()
     revoke = common | dict(action="revoke", id=second["id"], assignment=assignment)
     plan = panel.node("ssh-key-plan", revoke)
+    with denied("DenyUsers " + user):
+        panel.node("ssh-key-plan", revoke, 400)
+        mutate(panel, "ssh-key-apply", expected=400, **(revoke | confirm(plan)))
+        assert status()["keys"][0]["id"] == second["id"]
+    unresolved = panel.send("panel/ssh-identities", {"action": "assignments"})["pending"]
+    attempt = next(v for v in unresolved if v["action"] == "revoke" and v["assignment"] == assignment)
+    assert attempt["fingerprint"] == second["fingerprint"]
+    panel.send("panel/ssh-identity-review", dict(action="dismiss", request_id=attempt["request_id"],
+                                               confirm=True, fingerprint=attempt["fingerprint"]))
     mutate(panel, "ssh-key-apply", **(revoke | confirm(plan)))
     assert not login("replacement") and login("baseline") and login("short")
     assert not status()["keys"]
@@ -231,6 +298,7 @@ def run(panel):
 ListenAddress 127.0.0.1
 HostKey /etc/ssh/ssh_host_ed25519_key
 AllowUsers {name}
+AllowGroups {root("id", "-gn", name)}
 PidFile /etc/ssh/test.pid
 UsePAM yes
 UseDNS no
@@ -242,6 +310,8 @@ KbdInteractiveAuthentication no
 AllowTcpForwarding no
 AllowAgentForwarding no
 X11Forwarding no
+Match LocalPort 22
+    PubkeyAuthentication no
 """
             (work/"config").write_text(config)
             root("install", "-m", "0600", str(work/"config"), str(location/"sshd_config"))

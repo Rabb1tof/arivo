@@ -404,6 +404,21 @@ mod tests {
         let approved = Approval::from_status(&status, &runtime)?;
         let request = serde_json::to_value(&approved)?;
         Approval::check(&request, &endpoint, &deployment)?;
+        let legacy = json!({"id":deployment.config.id(),"release":deployment.runtime.release,
+            "confirm":true,"request_id":uuid::Uuid::new_v4()});
+        assert_eq!(
+            Approval::check(&legacy, &endpoint, &deployment)
+                .unwrap_err()
+                .to_string(),
+            RECONFIRM
+        );
+        assert_eq!(
+            Approval::from_status(&json!({"installed":true,"backup_window":true}), &runtime)
+                .err()
+                .unwrap()
+                .to_string(),
+            UPGRADE
+        );
         for drift in 1..8 {
             let mut next = deployment.clone();
             if drift & 1 != 0 {

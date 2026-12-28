@@ -7,7 +7,7 @@ import unittest
 from urllib import request, error
 import uuid
 
-from http_scenarios import serve, raw
+from http_scenarios import serve, raw, operation
 from http_smoke import Panel
 
 
@@ -44,6 +44,70 @@ class Delegation(unittest.TestCase):
         reply=self.owner.send("panel/api-keys",dict(action="create",name="operator",policy=access))
         self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
         return reply["key"]["id"],reply["token"]
+
+    def test_history_retention_and_nested_visibility_use_one_complete_policy(self):
+        self.owner.node("access-log-save",operation(settings=dict(enabled=True,panel=True,full_ip=True),confirm=True))
+        before=self.owner.node("access-log-settings")
+        with sqlite3.connect(self.db) as db:
+            for i, app in enumerate(["sample:one", "sample:two"], 1):
+                body=json.dumps(dict(ts=int(time.time()),instance=app,origin="proxy",status=200))
+                db.execute("INSERT INTO requests(id,ts,size,body) VALUES(?,?,?,?)",(i*1024,int(time.time()),len(body)+128,body))
+        path="control/nodes/local/access-log"
+        for mode in ("deny","ask"):
+            _,limited=self.issue(policy(zones=["requests","addresses"],rules=[
+                dict(node="local",resource="",operation="node.access-log",mode=mode)]))
+            machine(self.owner,limited,path+"-full",{},403)
+        for full in (False,True):
+            _,scoped=self.issue(policy(zones=["requests","addresses"],rules=[
+                dict(node="local",resource="sample:two",operation="node.access-log",mode="deny")]))
+            items=machine(self.owner,scoped,path+("-full" if full else ""),dict(origin="proxy"))["items"]
+            self.assertEqual([v["instance"] for v in items],["sample:one"])
+        _,writer=self.issue(policy(zones=["requests"],rights=["read","change"],mode="allow"))
+        body=dict(settings=dict(enabled=False),confirm=True,revision=before["revision"])
+        machine(self.owner,writer,path+"-save",operation(**body),400)
+        machine(self.owner,writer,path+"-save",operation(**body,clear_history=True),403)
+        self.assertEqual(len(self.owner.node("access-log",dict(origin="proxy"))["items"]),2)
+        _,manager=self.issue(policy(zones=["requests"],rights=["read","change","delete"],mode="allow"))
+        pending=machine(self.owner,manager,path+"-save",operation(**body,clear_history=True),202)
+        self.assertIn("Удалится вся история",json.dumps(pending["summary"],ensure_ascii=False))
+        self.owner.node("access-log-save",operation(settings=before["settings"]|dict(days=14),confirm=True))
+        self.owner.send("panel/decision",dict(id=pending["operation_id"],approve=True),400)
+        self.assertEqual(len(self.owner.node("access-log",dict(origin="proxy"))["items"]),2)
+        body["revision"]=self.owner.node("access-log-settings")["revision"]
+        pending=machine(self.owner,manager,path+"-save",operation(**body,clear_history=True),202)
+        self.owner.send("panel/decision",dict(id=pending["operation_id"],approve=True))
+        self.assertEqual(self.owner.node("access-log")["items"],[])
+
+    def test_fleet_invitation_revealed_to_approving_owner_once(self):
+        import socket
+        _,key=self.issue(policy(zones=["access"],rights=["install","delete"],mode="allow"))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0))
+            addr="127.0.0.1:"+str(sock.getsockname()[1])
+        request=operation(name="backup host",address=addr,control=True,updates=True,local=True)
+        path="control/panel/invite"
+        pending=machine(self.owner,key,path,request,202)
+        summary=json.dumps(pending["summary"],ensure_ascii=False)
+        for text in [addr,"backup host","Управление","Обновление агента","локальный туннель"]:
+            self.assertIn(text,summary)
+        self.assertNotIn("one_time",pending)
+        approved=self.owner.send("panel/decision",dict(id=pending["operation_id"],approve=True))
+        invite=approved["one_time"]
+        self.assertTrue(invite["code"] and invite["control"] and invite["updates"])
+        self.assertEqual(invite["kind"],"agent")
+        replay=machine(self.owner,key,path,request)
+        self.assertEqual(replay["state"],"done")
+        self.assertNotIn("one_time",replay)
+        self.assertNotIn(invite["code"],json.dumps(self.owner.send("panel/inbox")))
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM kv WHERE instr(v,?)>0",(invite["code"],)).fetchone()[0],0)
+        status=self.owner.send("panel/fleet-status")
+        self.assertEqual(status["invitations"],1)
+        close=machine(self.owner,key,"control/panel/disable-fleet",operation(),202)
+        self.owner.send("panel/invite",dict(name="another",local=True,address=addr))
+        self.owner.send("panel/decision",dict(id=close["operation_id"],approve=True),400)
+        self.assertTrue(self.owner.send("panel/fleet-status")["listening"])
+        self.owner.send("panel/disable-fleet",{})
 
     def test_api_and_mcp_bind_even_redacted_dockerfile_arguments_before_deploy(self):
         from automation_scenarios import FakeExecutor
@@ -135,6 +199,9 @@ class Delegation(unittest.TestCase):
                         port=8080, publish=18080,domains=["app.example.test"])
             old=panel.node("deploy",dict(config=config,preview="c"*64,request_id=str(uuid.uuid4())))
             original=old["config_version"]
+            missing=panel.node("bind-domains",dict(id=old["id"],publish=0,request_id=str(uuid.uuid4())),400)
+            self.assertIn("config_version",missing["error"])
+            self.assertEqual(executor.actions,[None])
             query=dict(config=config | dict(env={"DEBUG":"0"}),edit=True,merge_env=True,preview="c"*64,
                        expected_config=original,request_id=str(uuid.uuid4()))
             url="control/nodes/local/deploy"
@@ -142,6 +209,8 @@ class Delegation(unittest.TestCase):
             revoked=panel.node("bind-domains",dict(id=old["id"],domains=[],publish=0,
                                expected_config=original,request_id=str(uuid.uuid4())))
             self.assertNotEqual(revoked["config_version"],original)
+            panel.node("bind-domains",dict(id=old["id"],publish=18080,
+                       expected_config=original,request_id=str(uuid.uuid4())),400)
             self.assertEqual(revoked["runtime"]["release"],old["runtime"]["release"])
             panel.send("panel/decision",dict(id=query["request_id"],approve=True),400)
             query["request_id"]=str(uuid.uuid4())
@@ -153,6 +222,24 @@ class Delegation(unittest.TestCase):
             self.assertEqual(executor.actions,[None,original])
             self.assertEqual(executor.item["config"]["publish"],0)
             self.assertEqual(executor.item["config"]["domains"],[])
+
+    def test_external_proxy_owner_attestation_is_not_a_machine_permission(self):
+        _, token = self.issue(policy(zones=["applications"], rights=["read", "change"], mode="allow"))
+        ticket = str(uuid.uuid4())
+        for action, request in (
+            ("panel/placements", dict(id="fixture", review_stop=True)),
+            ("panel/placement-stop", dict(id="fixture", confirm_stop=True, confirm_external=True,
+                                          external_ticket=ticket, request_id=str(uuid.uuid4()))),
+            ("nodes/local/verify-instance", dict(id="site:prod",release="a"*32,
+                                                expected_publication=[[],0,[]],review_external=True)),
+        ):
+            machine(self.owner,token,"control/"+action,request,403)
+            method=action.replace("nodes/local/", "node/").replace("/","_").replace("-","_")
+            args=request if action.startswith("panel/") else request | dict(node="local")
+            answer=machine(self.owner,token,"mcp",dict(jsonrpc="2.0",id=4,method="tools/call",
+                       params=dict(name=method,arguments=args)))
+            self.assertTrue(answer["result"]["isError"])
+            self.assertNotIn(ticket,json.dumps(answer))
 
     def test_detached_instances_are_only_visible_to_the_local_owner(self):
         self.assertEqual(self.owner.send("panel/removal-pending"), {"items":[]})

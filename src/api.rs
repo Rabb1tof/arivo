@@ -753,35 +753,8 @@ async fn call(
         );
     }
     if action.starts_with("ssh-terminal-") {
-        let session = match crate::ssh_terminal::bind(&g.key, &node, &mut data) {
-            Ok(session) => session,
-            Err(e) => return json_result(Err(e)),
-        };
-        let response = if node == "local" {
-            s.node.call(&action, data).await
-        } else {
-            s.fleet.call(&node, &action, &data).await
-        };
-        if action == "ssh-terminal-open" && response.is_ok() {
-            // Expiration/revocation closes the remote SSH client even if the
-            // original tab was disconnected without sending its close event.
-            let guard = g.clone();
-            let node_state = s.node.clone();
-            let fleet = s.fleet.clone();
-            tokio::spawn(async move {
-                if tokio::time::timeout(crate::ssh_terminal::LIFETIME, guard.ended())
-                    .await
-                    .is_ok()
-                {
-                    let payload = json!({"session":session});
-                    if node == "local" {
-                        let _ = node_state.call("ssh-terminal-close", payload).await;
-                    } else {
-                        let _ = fleet.call(&node, "ssh-terminal-close", &payload).await;
-                    }
-                }
-            });
-        }
+        let response =
+            crate::ssh_terminal::request(&s.node, &s.fleet, &g, &node, &action, data).await;
         if *g.revoked.borrow() || g.expires <= crate::now() {
             return unauthorized();
         }
@@ -939,6 +912,16 @@ async fn panel(
     }
     // Detached instances stay local. These owner-only operations are never
     // advertised through delegated roles, API keys, MCP or fleet requests.
+    if action == "ssh-identity-review" {
+        if !g.origin.starts_with("https://") {
+            return error(StatusCode::FORBIDDEN, "Для сверки выдачи SSH нужен HTTPS");
+        }
+        let result = crate::ssh_identity::review(&s.node, &s.fleet, &g, data).await;
+        if *g.revoked.borrow() || g.expires <= crate::now() {
+            return unauthorized();
+        }
+        return json_result(result);
+    }
     if matches!(action.as_str(), "ssh-alerts" | "ssh-alerts-save") {
         if action == "ssh-alerts-save" && !g.origin.starts_with("https://") {
             return error(

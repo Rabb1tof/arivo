@@ -343,9 +343,14 @@ mod tests {
     async fn exact_logind_session_requires_fresh_identity_and_preserves_a_sibling() -> Result<()> {
         let dir = machine()?;
         let user = &users("anna:x:1040:1040::/home/anna:/bin/bash")[0];
-        let policy = Policy::from_effective("pubkeyauthentication yes", Some(user), true);
+        let policy = Policy::from_effective(
+            "pubkeyauthentication yes\npubkeyacceptedalgorithms ssh-ed25519",
+            Some(user),
+            true,
+        );
         let backup = [Fingerprint {
             fingerprint: "SHA256:fixture".into(),
+            algorithm: "ssh-ed25519".into(),
             plain: true,
             source: LEGACY[0].into(),
         }];

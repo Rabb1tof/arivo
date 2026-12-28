@@ -265,18 +265,24 @@ on('job-origin', (id) => {
       new CustomEvent('task-open', { detail: { node: j.targets[0], route: j.builtin, id: '' } }),
     );
 });
+const stillOpen = (source, node) =>
+  state.node === node && source?.isConnected && !!source.closest('dialog[open]');
 on('job-run', async (id, opener) => {
   const job = selectedJob(id);
+  const node = state.node;
   const run = async () => {
+    const source = job.action === 'backup' ? $('#modal [data-action=confirm]') : opener;
+    if (!stillOpen(source, node)) return;
     if (selectedJob(id) !== job) throw Error('Проверьте актуальную версию расписания.');
     await panel('job-run', { id, revision: job.revision ?? 0 });
+    if (!stillOpen(source, node)) return;
     close();
     toast('Задание запущено');
     refresh();
   };
   if (job.action !== 'backup') return run();
   const target = await inspectBackup(job.targets[0], job.instance);
-  if (!opener.isConnected || selectedJob(id) !== job) return;
+  if (!stillOpen(opener, node) || selectedJob(id) !== job) return;
   if (!target || !sameBackupTarget(job.backup, target.approval))
     throw Error(
       'Назначение или режим запуска изменились. Нажмите «Изменить» и подтвердите условия заново.',
@@ -295,23 +301,28 @@ on('job-run', async (id, opener) => {
     'primary',
   );
 });
-on('job-pause', async (id) => {
+on('job-pause', async (id, opener) => {
   const job = selectedJob(id);
+  const node = state.node;
   await panel('job-pause', { id, revision: job.revision ?? 0, paused: !job.paused });
+  if (!stillOpen(opener, node)) return;
   close();
   refresh();
 });
 on('job-delete', (id) => {
   const job = selectedJob(id);
+  const node = state.node;
   confirmAction(
     'Удалить расписание?',
     html`${job.title}. Установленные приложения сохранятся.`,
     'Удалить',
     async () => {
+      const source = $('#modal [data-action=confirm]');
+      if (!stillOpen(source, node)) return;
       if (selectedJob(id) !== job)
         throw Error('Задание изменилось. Откройте актуальные настройки.');
       await panel('job-delete', { id, revision: job.revision ?? 0 });
-      refresh();
+      if (stillOpen(source, node)) refresh();
     },
   );
 });
@@ -560,7 +571,7 @@ onForm('scheduled-job', async (data, f, id) => {
     throw Error('Сервер изменился. Проверьте адресатов задания заново.');
   if (action === 'backup') {
     const latest = await inspectBackup(targets[0], data.instance);
-    if (!f.isConnected || state.node !== f.originNode) return;
+    if (!stillOpen(f, f.originNode)) return;
     if (!latest) throw Error('Проверьте хранилище резервных копий.');
     if (
       !sameBackupTarget(f.backupTarget, latest.approval) ||
@@ -594,6 +605,7 @@ onForm('scheduled-job', async (data, f, id) => {
       notify: !!data.notify,
     },
   });
+  if (!stillOpen(f, f.originNode)) return;
   close();
   toast('Расписание сохранено');
   go('jobs');

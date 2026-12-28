@@ -1237,7 +1237,7 @@ pub(crate) async fn verify_release(
     id: &str,
     release: &str,
     expected: &str,
-) -> Result<()> {
+) -> Result<Value> {
     let _hold = lock(root)?;
     let item = active(root, id)?;
     ensure!(
@@ -1256,6 +1256,7 @@ pub(crate) async fn verify_release(
         "Нет подтверждённых контейнеров инстанса"
     );
     verify_running(&item).await?;
+    let mut external = Vec::new();
     let listener = (cfg.publish != 0 && !cfg.direct_public).then(|| format!(":{}", cfg.publish));
     if !cfg.domains.is_empty() || cfg.publish != 0 || cfg.ports.iter().any(|p| p.public) {
         if cfg.method == Method::Systemd {
@@ -1300,7 +1301,11 @@ pub(crate) async fn verify_release(
                     && (!key.starts_with(':') || !route.external),
                 "Маршрут назначения отключён или не соответствует приложению"
             );
-            managed |= !route.external;
+            if route.external {
+                external.push(key.as_str());
+            } else {
+                managed = true;
+            }
         }
         if managed {
             crate::gateway::verify(root, crate::gateway::engine(root)?, &table, false).await?;
@@ -1309,7 +1314,14 @@ pub(crate) async fn verify_release(
     if cfg.template == "headscale" {
         crate::network_templates::https(root, cfg).await?;
     }
-    Ok(())
+    let stamp = digest(serde_json::to_vec(&(
+        expected,
+        item.runtime.changed,
+        &item.runtime.endpoint,
+        &item.runtime.path_targets,
+        &external,
+    ))?);
+    Ok(json!({"verified":true,"external":external,"publication":stamp}))
 }
 
 pub async fn verify_running(item: &Deployment) -> Result<()> {

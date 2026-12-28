@@ -188,6 +188,30 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             });
         }
     }
+    if op.name == "access-log-save" {
+        let status = node_call(s, node, "access-log-settings", json!({})).await?;
+        ensure!(
+            status["revision"].is_string(),
+            "Для сверки журнала обновите агент до 0.18"
+        );
+        let policy: crate::requests::Settings = serde_json::from_value(status["settings"].clone())?;
+        let (next, reset) = policy.check_save(data, true)?;
+        state["access_policy"] = status["revision"].clone();
+        let choice = |flag: bool| {
+            if flag {
+                "Включено"
+            } else {
+                "Выключено"
+            }
+        };
+        state["launch"] = json!({
+            "История":if reset{"Удалится вся история обращений всех приложений на сервере"}else{"Сохраняется в пределах выбранных лимитов"},
+            "Сбор":choice(next.enabled),"Полные IP":choice(next.full_ip),
+            "Учётные записи":choice(next.identify),"Распознавание клиентов":choice(next.user_agent),
+            "Тип сети":choice(next.network),"Источники":format!("Панель · {}, прокси · {}",choice(next.panel),choice(next.proxy)),
+            "Хранение":format!("{} дн., до {} МиБ",next.days,next.mib)
+        });
+    }
     if op.name == "backup-create" {
         let status = node_call(s, node, "backup-status", json!({"id":resource,"limit":1})).await?;
         let target = crate::backups::Approval::from_status(&status, &state["current"])?;
@@ -253,6 +277,36 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             json!({"Обновление":"Только проверенная версия с прежними условиями запуска"});
     }
     if op.scope == "panel" {
+        if matches!(op.name, "invite" | "disable-fleet") {
+            let current = s.fleet.status().await?;
+            ensure!(
+                data["revision"] == current["revision"],
+                "Состав подключений изменился. Повторите проверку"
+            );
+            state["listener"] = current.clone();
+            state["launch"] = if op.name == "invite" {
+                let (name, address, port) = crate::fleet::Fleet::invitation(data)?;
+                let local = data["local"] == true;
+                let control = data["control"] == true;
+                json!({"Новое устройство":name,"Адрес":address,
+                    "Слушатель":format!("TCP {port} · {}",if local{"только через локальный туннель"}else{"все сетевые интерфейсы IPv4"}),
+                    "Управление":if control{"Разрешить"}else{"Только наблюдение"},
+                    "Обновление агента":if control && data["updates"]==true{"Разрешить"}else{"Выключено"},
+                    "Приглашение":"Одноразовое, действует 10 минут. Получит только владелец"})
+            } else {
+                json!({"Последствия":format!("Прервётся управление удалёнными серверами. В сети {} из {}. Активные приглашения будут отозваны · {}",current["online"],current["servers"],current["invitations"])})
+            };
+        }
+        if op.name == "rollback-panel" {
+            let current = s.rollout.status().await?;
+            ensure!(
+                current["rollback"] == true
+                    && current["rollback_version"].is_string()
+                    && current["rollback_version"] == data["expected"],
+                "Цель возврата изменилась. Обновите список версий"
+            );
+            state["launch"] = json!({"Текущая версия":current["current"],"Вернуть версию":current["rollback_version"]});
+        }
         if matches!(op.name, "job-save" | "job-pause" | "job-delete" | "job-run") {
             let id = if op.name == "job-save" {
                 field(&data["job"], "id")
@@ -408,6 +462,12 @@ async fn prepare(
         data.as_object_mut()
             .context("Ожидается объект")?
             .remove("request_id");
+        if matches!(op.name, "invite" | "disable-fleet") {
+            data["revision"] = s.fleet.status().await?["revision"].take();
+        }
+        if op.name == "rollback-panel" && data.get("expected").is_none() {
+            data["expected"] = s.rollout.status().await?["rollback_version"].take();
+        }
     }
     // Node receipts cannot collide with IDs supplied directly by other clients.
     else {
@@ -830,7 +890,7 @@ async fn run(
     // Finish and persist even if the caller drops the HTTP connection.
     let web = s.clone();
     tokio::spawn(Trace::current().scope(async move {
-        let issuing = request.operation.name == "client-issue";
+        let issuing = matches!(request.operation.name, "client-issue" | "invite");
         let result = async {
             let actor = request.actor.refresh(&web).await?;
             let current =
@@ -943,7 +1003,7 @@ async fn run(
                 .context("Требуется подтверждение владельца")?;
             ensure!(
                 !*g.revoked.borrow() && g.expires > now(),
-                "Сеанс завершён. Проверьте список клиентов"
+                "Сеанс завершён. Проверьте выданный доступ"
             );
             let mut value = result?;
             view["one_time"] = value["one_time"].take();

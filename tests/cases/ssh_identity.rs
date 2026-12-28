@@ -34,6 +34,12 @@ fn apply(identity: &Value) -> Value {
         "expires":now()+3600,"sources":[],"prepared":now(),"plan":"reviewed","verified_access":true,"confirm":true})
 }
 
+fn applied(request: &Value, key: &Value, id: Uuid) -> Value {
+    json!({"user":"deployer","uid":1501,"id":id,"action":request["action"],
+        "name":request["name"],"expires":request["expires"],"assignment":request["assignment"],
+        "fingerprint":key["fingerprint"],"applied":true})
+}
+
 #[tokio::test]
 async fn profile_keys_belong_to_one_member_but_assignments_outlive_profile_and_target() -> Result<()>
 {
@@ -74,8 +80,7 @@ async fn profile_keys_belong_to_one_member_but_assignments_outlive_profile_and_t
         assert_eq!(plan["key"], example(1)?.0);
         let attempt = prepare(&db, node, "ssh-key-apply", &mut data).await?;
         assert_eq!(data["assignment"], key["id"]);
-        let reply = json!({"user":"deployer","id":Uuid::new_v4(),"action":"grant",
-            "fingerprint":key["fingerprint"],"applied":true,"assignment":key["id"]});
+        let reply = applied(&data, &key, Uuid::new_v4());
         finish(&db, attempt, Some(&reply)).await?;
     }
     panel(&db, &actor, false, remove).await?;
@@ -125,9 +130,8 @@ async fn renaming_a_member_updates_labels_and_never_transfers_saved_keys_to_the_
     let key = add(&db, &previous, 9).await?;
     let mut request = apply(&key);
     let attempt = prepare(&db, "local", "ssh-key-apply", &mut request).await?;
-    let applied = json!({"user":"deployer","id":Uuid::new_v4(),"action":"grant",
-        "fingerprint":key["fingerprint"],"applied":true,"assignment":key["id"]});
-    finish(&db, attempt, Some(&applied)).await?;
+    let reply = applied(&request, &key, Uuid::new_v4());
+    finish(&db, attempt, Some(&reply)).await?;
     db.save(&member, &profile(id, "jane")).await?;
     let other = Uuid::new_v4();
     db.save(&format!("member:{other}"), &profile(other, "jules"))
@@ -198,13 +202,24 @@ async fn one_invite_accepts_only_one_submission_and_needs_a_separate_owner_decis
             .await
             .is_err()
     );
-    let attempt = prepare(&db, "local", "ssh-key-apply", &mut original).await?;
-    assert!(
-        prepare(&db, "local", "ssh-key-apply", &mut apply(choice))
-            .await
-            .is_err()
+    let mut second = apply(choice);
+    let (a, b) = tokio::join!(
+        prepare(&db, "local", "ssh-key-apply", &mut original),
+        prepare(&db, "local", "ssh-key-apply", &mut second)
     );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let attempt = a.or(b)?;
+    let pending = panel(&db, &owner, true, json!({"action":"assignments"})).await?;
+    assert_eq!(pending["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["pending"][0]["busy"], true);
+    assert!(pending["pending"][0]["invited"] == true);
+    assert!(!pending.to_string().contains(&key));
+    assert!(!pending.to_string().contains(text(&entry, "token")?));
     finish(&db, attempt, None).await?;
+    let after = panel(&db, &owner, true, json!({"action":"assignments"})).await?;
+    assert_eq!(after["pending"][0]["busy"], false);
+    assert_eq!(after["pending"][0]["assignment"], entry["id"]);
+    assert_eq!(after["assignments"], json!([]));
     let another = panel(&db, &owner, true, invite.clone()).await?;
     panel(
         &db,
@@ -254,27 +269,173 @@ async fn one_invite_accepts_only_one_submission_and_needs_a_separate_owner_decis
 async fn rotation_and_explicit_revoke_keep_the_binding_on_both_keys_until_revoked() -> Result<()> {
     let db = Store::open(std::path::Path::new(":memory:"))?;
     let owner = grant(None, "owner");
+    let prior = add(&db, &owner, 5).await?;
     let key = add(&db, &owner, 4).await?;
     let old_id = Uuid::new_v4();
     let new_id = Uuid::new_v4();
     let mut data = apply(&key);
     data["action"] = json!("rotate");
     data["id"] = json!(old_id);
+    // A hand-entered key cannot be retroactively assigned to a profile.
+    for op in ["ssh-key-plan", "ssh-key-apply"] {
+        assert!(prepare(&db, "local", op, &mut data.clone()).await.is_err());
+    }
+    let options = json!({"action":"options","node":"local","user":"deployer","previous":old_id});
+    assert_eq!(
+        panel(&db, &owner, true, options.clone()).await?["keys"],
+        json!([])
+    );
+    let mut initial = apply(&prior);
+    let attempt = prepare(&db, "local", "ssh-key-apply", &mut initial).await?;
+    let original = applied(&initial, &prior, old_id);
+    finish(&db, attempt, Some(&original)).await?;
+    let id = Uuid::new_v4();
+    db.save(
+        &format!("member:{id}"),
+        &json!({"id":id,"name":"other","role":"operator","password":"fixture"}),
+    )
+    .await?;
+    let other = add(&db, &grant(Some(id), "other"), 8).await?;
+    let mut mixed = data.clone();
+    mixed["identity_id"] = other["id"].clone();
+    mixed["identity_fingerprint"] = other["fingerprint"].clone();
+    assert!(
+        prepare(&db, "local", "ssh-key-apply", &mut mixed)
+            .await
+            .is_err()
+    );
+    let choices = panel(&db, &owner, true, options).await?;
+    assert_eq!(choices["keys"].as_array().unwrap().len(), 2);
+    assert!(!choices.to_string().contains("other"));
     let attempt = prepare(&db, "local", "ssh-key-apply", &mut data).await?;
-    let reply = json!({"action":"rotate","applied":true,"id":new_id,"user":"deployer","assignment":key["id"],
-        "fingerprint":key["fingerprint"],"previous":{"id":old_id,"fingerprint":example(5)?.1,"name":"Previous","expires":0}});
-    finish(&db, attempt, Some(&reply)).await?;
+    assert_eq!(data["assignment"], prior["id"]);
+    let mut replacement = applied(&data, &key, new_id);
+    replacement["replaces"] = json!(old_id);
+    replacement["previous"] = original.clone();
+    finish(&db, attempt, Some(&replacement)).await?;
     let rows = panel(&db, &owner, true, json!({"action":"assignments"})).await?;
     assert_eq!(rows["assignments"].as_array().unwrap().len(), 2);
+    assert!(
+        rows["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["assignment"] == prior["id"])
+    );
     let mut revoke = json!({"action":"revoke","id":old_id,"user":"deployer","plan":"checked",
         "prepared":now(),"confirm":true,"verified_access":true,"request_id":Uuid::new_v4()});
     let attempt = prepare(&db, "local", "ssh-key-apply", &mut revoke).await?;
-    let reply = json!({"action":"revoke","applied":true,"id":old_id,"user":"deployer","assignment":key["id"],
-        "fingerprint":example(5)?.1});
-    finish(&db, attempt, Some(&reply)).await?;
+    let mut removed = original;
+    removed["action"] = json!("revoke");
+    finish(&db, attempt, Some(&removed)).await?;
     let rows = panel(&db, &owner, true, json!({"action":"assignments"})).await?;
     assert_eq!(rows["assignments"].as_array().unwrap().len(), 1);
     assert_eq!(rows["assignments"][0]["id"], json!(new_id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_assignment_write_survives_restart_without_a_key_or_second_dispatch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("attempt.sqlite");
+    let db = Store::open(&file)?;
+    let owner = grant(None, "owner");
+    let key = add(&db, &owner, 14).await?;
+    let mut body = apply(&key);
+    let original = body.clone();
+    let request = body["request_id"].clone();
+    let attempt = prepare(&db, "local", "ssh-key-apply", &mut body).await?;
+    let review_request = json!({"action":"dismiss","request_id":request,
+        "confirm":true,"fingerprint":key["fingerprint"]});
+    let agent = crate::node::Node::new(db.clone(), dir.path().to_owned(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    assert!(
+        review(&agent, &fleet, &owner, review_request.clone())
+            .await
+            .is_err()
+    );
+    drop((agent, fleet));
+    let response = applied(&body, &key, Uuid::new_v4());
+    db.run(|db| {
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_binding BEFORE INSERT ON kv
+            WHEN NEW.k GLOB 'ssh-binding:*' BEGIN SELECT RAISE(FAIL,'controlled'); END;",
+        )?;
+        Ok(())
+    })
+    .await?;
+    assert!(finish(&db, attempt, Some(&response)).await.is_err());
+    drop(db);
+    let db = Store::open(&file)?;
+    assert!(
+        prepare(&db, "local", "ssh-key-apply", &mut original.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        prepare(&db, "local", "ssh-key-apply", &mut apply(&key))
+            .await
+            .is_err()
+    );
+    let pending = db
+        .load::<Value>(&format!("ssh-pending:{}", request.as_str().unwrap()))
+        .await?
+        .unwrap();
+    let stored = pending.to_string();
+    for field in [
+        text(&body, "key")?,
+        text(&body, "plan")?,
+        "verified_access",
+        "recovery",
+        "sources",
+    ] {
+        assert!(!stored.contains(field));
+    }
+    let agent = crate::node::Node::new(db.clone(), dir.path().to_owned(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let check = json!({"action":"check","request_id":request});
+    assert_eq!(
+        review(&agent, &fleet, &owner, check.clone()).await?["state"],
+        "unconfirmed"
+    );
+    let id = Uuid::new_v4();
+    db.save(
+        &format!("member:{id}"),
+        &json!({"id":id,"name":"alex","role":"operator","password":"fixture"}),
+    )
+    .await?;
+    let reader = grant(Some(id), "alex");
+    assert!(
+        review(&agent, &fleet, &reader, review_request.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        panel(&db, &reader, false, json!({"action":"list"})).await?["pending"],
+        json!([])
+    );
+    for (name, value) in [
+        ("fingerprint", json!("wrong")),
+        ("confirm", json!(false)),
+        ("user", json!("other")),
+    ] {
+        let mut wrong = review_request.clone();
+        wrong[name] = value;
+        assert!(review(&agent, &fleet, &owner, wrong).await.is_err());
+    }
+    assert_eq!(
+        review(&agent, &fleet, &owner, review_request).await?["state"],
+        "dismissed"
+    );
+    assert!(review(&agent, &fleet, &owner, check).await.is_err());
+    assert!(
+        prepare(&db, "local", "ssh-key-apply", &mut original.clone())
+            .await
+            .is_err()
+    );
+    let rows = panel(&db, &owner, true, json!({"action":"assignments"})).await?;
+    assert_eq!(rows["pending"], json!([]));
+    assert_eq!(rows["assignments"], json!([]));
     Ok(())
 }
 

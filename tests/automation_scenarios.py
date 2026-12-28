@@ -469,6 +469,21 @@ class Controlled(PanelCase):
         self.assertEqual(self.panel("inbox")["decisions"], 0)
         self.assertEqual(self.engine.actions, [])
 
+    def test_blocked_connection_stays_blocked_for_repository_detection(self):
+        self.engine.features.extend(["apps","connections"])
+        calls=[]
+        saved=self.engine.response
+        def track(msg):
+            if msg["op"]=="detect":calls.append("detect")
+            return saved(msg)
+        self.engine.response=track
+        for mode in ["deny","ask"]:
+            _,token=self.issue(["applications","integrations"],["read","install"],rules=[
+                dict(node="local",resource="",operation="node.source-access",mode=mode)])
+            machine(self.owner,token,"control/nodes/local/detect",dict(repo="https://fixture.invalid/review.git",
+                project="shop",branch="main",git_access="test-connection"),403)
+        self.assertEqual(calls,[])
+
     def test_workflow_options_and_nested_actions_exclude_explicitly_hidden_instances(self):
         zones=["profiles","maintenance","servers","applications","backups","automation","app-updates"]
         _,token=self.issue(zones,["read","change","install"],rules=[

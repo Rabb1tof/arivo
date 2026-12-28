@@ -1,4 +1,4 @@
-"""HTTPS on loopback only. No broker, system changes or remote destinations."""
+"""HTTPS loopback and an optional synthetic broker. No host configuration or remote targets."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -11,7 +11,9 @@ import sqlite3
 import ssl
 import subprocess
 import tempfile
+import time
 import unittest
+import uuid
 from urllib import request
 
 from control_scenarios import machine, policy
@@ -20,8 +22,20 @@ from http_smoke import Panel
 from lab_ssh_https import signed_in, trusted_loopback
 
 
+def public_key():
+    # Keep the client files separate from the server's private home.
+    with tempfile.TemporaryDirectory(prefix="arivo-public-client-") as directory:
+        keyfile = Path(directory) / "client"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-f", str(keyfile),
+                        "-C", "removed-comment", "-N", ""], check=True, timeout=15)
+        key = keyfile.with_suffix(".pub").read_text().strip()
+    fingerprint = "SHA256:" + base64.b64encode(
+        hashlib.sha256(base64.b64decode(key.split()[1])).digest()).decode().rstrip("=")
+    return dict(key=key, fingerprint=fingerprint)
+
+
 @contextmanager
-def local_https():
+def local_https(*extra):
     with tempfile.TemporaryDirectory(prefix="arivo-identity-") as home, \
             trusted_loopback(Path(home)) as (cert, key):
         with socket.socket() as sock:
@@ -31,7 +45,7 @@ def local_https():
         base = "https://" + listen
         code = subprocess.check_output(cmd + ["setup-code"], text=True).strip()
         app = subprocess.Popen(cmd + ["serve", "--listen", listen, "--origin", base,
-                                      "--cert", cert, "--key", key], stdin=subprocess.DEVNULL,
+                                      "--cert", cert, "--key", key, *extra], stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL)
         try:
             yield signed_in(base, code), Path(home)
@@ -58,15 +72,8 @@ class SshIdentity(unittest.TestCase):
             reader = Panel(owner.base)
             reader.token = reader.send("auth/join", dict(name="reader", code=invited["code"],
                                        password=secrets.token_urlsafe(24)))["token"]
-            # Keep the client files separate from the server's private home.
-            with tempfile.TemporaryDirectory(prefix="arivo-public-client-") as directory:
-                keyfile = Path(directory) / "client"
-                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-f", str(keyfile),
-                                "-C", "removed-comment", "-N", ""], check=True, timeout=15)
-                key = keyfile.with_suffix(".pub").read_text().strip()
-            fingerprint = "SHA256:" + base64.b64encode(
-                hashlib.sha256(base64.b64decode(key.split()[1])).digest()).decode().rstrip("=")
-            body = dict(key=key, fingerprint=fingerprint)
+            body = public_key()
+            key, fingerprint = body["key"], body["fingerprint"]
             own = reader.send(path, dict(action="save", name="client", **body))
             self.assertEqual(own["login"], "reader")
             self.assertEqual(own["member"], invited["member"]["id"])
@@ -111,11 +118,171 @@ class SshIdentity(unittest.TestCase):
             self.assertEqual(owner.send(path, options)["keys"], [])
         self.assertIs(request._opener, cached)
 
+    def test_lost_assignment_and_revoke_replies_use_only_exact_live_key_reads(self):
+        # The broker fixture records the effect then drops the affirmative
+        # reply. All later requests must be reads, never a repeated grant.
+        from automation_scenarios import FakeExecutor
+
+        directory = "panel/ssh-identities"
+        endpoint = "panel/ssh-identity-review"
+        with tempfile.TemporaryDirectory(prefix="arivo-ssh-review-") as folder:
+            engine = FakeExecutor()
+            ordinary = engine.response
+            calls = []
+            key_id = str(uuid.uuid4())
+            state = {"user": "reviewer", "uid": 1550, "key_management": True, "keys": []}
+            public = public_key()
+            replacement = public_key()
+            rotated_id = str(uuid.uuid4())
+
+            def response(msg):
+                if msg["op"] == "network" and msg.get("action") == "network-rollback-log":
+                    return []
+                if msg["op"] != "ssh_access":
+                    return ordinary(msg)
+                action, data = msg["action"], msg["data"]
+                calls.append(action)
+                if data["user"] != "reviewer":
+                    raise ValueError("unexpected account")
+                if action == "ssh-admin-access":
+                    return state
+                if action == "ssh-key-plan":
+                    return dict(user="reviewer", uid=1550, assignment=data["assignment"],
+                                fingerprint=public["fingerprint"], action=data["action"],
+                                prepared=int(time.time()), plan="read-only-check")
+                if action != "ssh-key-apply":
+                    raise ValueError("unexpected SSH operation")
+                if data["action"] == "grant":
+                    if not data["key"].startswith("ssh-ed25519 "):
+                        raise ValueError("missing public key")
+                    state["keys"] = [dict(id=key_id, name=data["name"], expires=data["expires"],
+                                          assignment=data["assignment"], replaces=None,
+                                          fingerprint=public["fingerprint"])]
+                elif data["action"] == "rotate":
+                    state["keys"].append(dict(id=rotated_id, name=data["name"], expires=data["expires"],
+                                              assignment=data["assignment"], replaces=data["id"],
+                                              fingerprint=replacement["fingerprint"]))
+                elif data["action"] == "revoke":
+                    state["keys"] = [row for row in state["keys"] if row["id"] != data["id"]]
+                raise ValueError("controlled missing receipt")
+
+            engine.response = response
+            socket_path = str(Path(folder) / "broker.socket")
+            server = engine.start(socket_path)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            with local_https("--broker", socket_path) as (owner, home):
+                offer = owner.send(directory, dict(action="invite", name="Notebook",
+                                                  node="local", user="reviewer"))
+                Panel(owner.base).send("auth/ssh-offer", dict(action="submit", token=offer["token"], **public))
+                grant = dict(action="grant", user="reviewer", recovery="backup",
+                             name=offer["name"], expires=int(time.time())+3600, sources=[],
+                             identity_id=offer["id"], identity_fingerprint=public["fingerprint"])
+
+                def lose(payload):
+                    plan = owner.node("ssh-key-plan", payload)
+                    operation_id = str(uuid.uuid4())
+                    approved = dict(**payload, request_id=operation_id, confirm=True,
+                                    verified_access=True, prepared=plan["prepared"], plan=plan["plan"])
+                    owner.node("ssh-key-apply", approved, 400)
+                    # Retry with a fresh UUID as well as a duplicate request.
+                    owner.node("ssh-key-apply", approved, 400)
+                    owner.node("ssh-key-apply", approved | {"request_id": str(uuid.uuid4())}, 400)
+                    return dict(action="check", request_id=operation_id)
+
+                def assignments():
+                    return owner.send(directory, {"action": "assignments"})
+
+                read = lose(grant)
+                self.assertEqual(calls, ["ssh-key-plan", "ssh-key-apply"])
+                stored = assignments()
+                self.assertEqual(stored["assignments"], [])
+                self.assertEqual(stored["pending"][0]["assignment"], offer["id"])
+                self.assertEqual(stored["pending"][0]["request_id"], read["request_id"])
+                links = owner.send(directory, {"action": "invitations"})
+                self.assertEqual(links["invitations"], [])
+                self.assertEqual(links["pending_invites"], stored["pending"])
+                self.assertEqual(owner.send(directory, {"action": "list"})["pending"], [])
+                limited = owner.send("panel/api-keys", dict(action="create", name="ssh-guest", policy=policy()))
+                machine(owner, limited["token"], "control/panel/ssh-identity-review", read, 403)
+                offered = owner.send("panel/team", dict(action="invite", name="reader",
+                                                        role="viewer", policy=policy()))
+                reader = Panel(owner.base)
+                reader.token = reader.send("auth/join", dict(name="reader", code=offered["code"],
+                                           password=secrets.token_urlsafe(24)))["token"]
+                reader.send(endpoint, read, 403)
+                reader.send(endpoint, read | dict(action="dismiss", fingerprint=public["fingerprint"], confirm=True), 403)
+                self.assertEqual(reader.send(directory, {"action": "list"})["pending"], [])
+                self.assertEqual(calls, ["ssh-key-plan", "ssh-key-apply"])
+                with sqlite3.connect(home / "arivo.sqlite") as db:
+                    receipt, = db.execute("SELECT v FROM kv WHERE k=?", ("ssh-pending:"+read["request_id"],)).fetchone()
+                    for value in (public["key"].split()[1], offer["token"], "read-only-check",
+                                  "verified_access", "sources"):
+                        self.assertNotIn(value, receipt)
+                owner.send(endpoint, read | {"node": "another"}, 400)
+                item, = state["keys"]
+                state["keys"] = None
+                self.assertEqual(owner.send(endpoint, read)["state"], "unconfirmed")
+                for invalid in ([], [item, item], [item | {"id": "invalid"}],
+                                [item | {"assignment": str(uuid.uuid4())}],
+                                [item | {"expires": 0}], [item | {"name": "other"}],
+                                [item | {"fingerprint": "another"}]):
+                    state["keys"] = invalid
+                    self.assertEqual(owner.send(endpoint, read)["state"], "unconfirmed")
+                state["keys"] = [item]
+                state["user"] = "other"
+                self.assertEqual(owner.send(endpoint, read)["state"], "unconfirmed")
+                state["user"] = "reviewer"
+                self.assertEqual(owner.send(endpoint, read)["state"], "confirmed")
+                owner.send(endpoint, read, 400)
+                active = assignments()
+                self.assertEqual(active["pending"], [])
+                self.assertEqual(active["assignments"][0]["id"], key_id)
+                self.assertTrue(active["assignments"][0]["invited"])
+                self.assertEqual(calls.count("ssh-key-apply"), 1)
+
+                rotate = lose(dict(action="rotate", user="reviewer", recovery="backup", id=key_id,
+                                   name="Exchange", expires=grant["expires"], sources=[], key=replacement["key"]))
+                other = state["keys"][1]
+                state["keys"] = [item, other | {"replaces": str(uuid.uuid4())}]
+                self.assertEqual(owner.send(endpoint, rotate)["state"], "unconfirmed")
+                state["keys"] = [item, other]
+                self.assertEqual(owner.send(endpoint, rotate)["state"], "confirmed")
+                self.assertEqual({row["id"] for row in assignments()["assignments"]}, {key_id, rotated_id})
+
+                revoke = lose(dict(action="revoke", user="reviewer", recovery="backup", id=key_id))
+                state["keys"] = [item]
+                self.assertEqual(owner.send(endpoint, revoke)["state"], "unconfirmed")
+                state["keys"] = None
+                self.assertEqual(owner.send(endpoint, revoke)["state"], "unconfirmed")
+                state["keys"] = [other]
+                state["partial"] = True
+                self.assertEqual(owner.send(endpoint, revoke)["state"], "unconfirmed")
+                state["partial"] = False
+                state["uid"] = 1551
+                self.assertEqual(owner.send(endpoint, revoke)["state"], "unconfirmed")
+                self.assertEqual(len(assignments()["assignments"]), 2)
+                state["uid"] = 1550
+                self.assertEqual(owner.send(endpoint, revoke)["state"], "confirmed")
+                final = assignments()
+                self.assertEqual([row["id"] for row in final["assignments"]], [rotated_id])
+                self.assertEqual(final["pending"], [])
+                self.assertEqual(calls.count("ssh-key-apply"), 3)
+                self.assertEqual(calls.count("ssh-key-plan"), 3)
+                self.assertTrue(set(calls) <= {"ssh-key-plan", "ssh-key-apply", "ssh-admin-access"})
+
     def test_http_does_not_accept_profile_keys_or_offers(self):
         with serve() as (owner, code, _):
             owner.enroll(code)
             owner.send("panel/ssh-identities", {"action": "list"}, 403)
+            owner.send("panel/ssh-identity-review", {"action": "check"}, 403)
             owner.send("auth/ssh-offer", {"action": "inspect"}, 403)
+            for op in ("ssh-password-plan", "ssh-password-apply", "ssh-key-plan", "ssh-key-apply",
+                       "ssh-config-apply", "ssh-mfa-apply", "ssh-terminal-open", "ssh-terminal-io",
+                       "ssh-protection-apply", "ssh-session-apply"):
+                denied = owner.node(op, {}, 403)
+                self.assertIn("HTTPS", denied["error"])
+            self.assertTrue(owner.node("overview").get("host"))
 
 
 if __name__ == "__main__":

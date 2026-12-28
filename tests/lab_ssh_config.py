@@ -275,6 +275,48 @@ def fingerprint(file):
     return root("sha256sum", file).split()[0]
 
 
+def wait_timer():
+    deadline=time.monotonic()+220
+    while time.monotonic()<deadline:
+        if subprocess.run(["sudo","-n","test","!","-e",STATE],capture_output=True).returncode == 0:
+            return
+        time.sleep(1)
+    raise AssertionError("Independent SSH rollback timer did not finish")
+
+
+def stopped_mfa(panel, sessions, prior, original, started):
+    """Only invoked after guest_only() has checked our isolated offline VM."""
+    assert fingerprint(MAIN)!=prior and fingerprint(PAM)!=original
+    root("test","-e",STATE+"/state.json")
+    sessions.close()
+    root("systemctl","stop",panel.test_unit)
+    units=["ssh.service"]
+    if root("systemctl","show","--property=LoadState","--value","ssh.socket")=="loaded":
+        units.append("ssh.socket")
+    root("systemctl","stop",*units)
+    def assert_down():
+        assert root("systemctl","show","--property=ActiveState","--value","ssh.service")=="inactive"
+        assert root("systemctl","show","--property=MainPID","--value","ssh.service")=="0"
+    assert_down()
+    # Emulate systemd cleaning up the privilege-separation runtime directory
+    # on stop. Never remove a non-empty or linked directory.
+    runtime=Path("/run/sshd")
+    if runtime.exists():
+        assert runtime.is_dir() and not runtime.is_symlink() and runtime.stat().st_uid==0
+        root("rmdir",str(runtime))
+    assert not runtime.exists()
+    print("ok  guest SSH and HTTPS panel stopped with a pending TOTP trial, waiting for independent timer",flush=True)
+    wait_timer()
+    assert time.monotonic()-started>=179
+    assert fingerprint(MAIN)==prior and fingerprint(PAM)==original
+    assert_down()
+    root("/usr/sbin/sshd","-t")
+    outcome=json.loads(root("cat","/var/lib/arivo-executor/ssh-config-outcome.json"))
+    assert outcome["state"]=="expired" and outcome["kind"]=="mfa"
+    assert outcome["service"]=="inactive" and outcome["notice"]
+    print("ok  guest timer restored SSH and PAM while keeping ssh.service stopped without manual recovery",flush=True)
+
+
 def exercise(panel, work, stack, admin, user, port):
     current = status(panel)
     assert current["available"] and current["editable"], current["reason"]
@@ -315,7 +357,11 @@ def exercise(panel, work, stack, admin, user, port):
     print("SSH TOTP preparation",[u.get("mfa_reason") for u in first["users"] if u["name"]==user],flush=True)
     ready = wait_status(panel,lambda v:any(u["name"]==user and u["totp_ready"] for u in v["users"]))
     assert all("credential" not in u and "secret" not in u for u in ready["users"])
+    prior=fingerprint(MAIN)
+    started=time.monotonic()
     ticket=trial(panel,check,True)
+    if os.environ.get("ARIVO_LAB_SSH_STOPPED")=="1":
+        return stopped_mfa(panel,stack,prior,original,started)
     login(stack,work,admin,port)
     mutate(panel,"ssh-mfa-confirm",ticket=ticket,confirm=True,expected=400)
     login(stack,work,user,port,key_only_blocked=True)
@@ -334,13 +380,7 @@ def exercise(panel, work, stack, admin, user, port):
     trial(panel,dict(verify_user=admin,changes=dict(deny_groups=["daemon"])))
     assert fingerprint(MAIN)!=previous
     root("systemctl","stop",panel.test_unit)
-    deadline=time.monotonic()+220
-    while time.monotonic()<deadline:
-        if subprocess.run(["sudo","-n","test","!","-e",STATE],capture_output=True).returncode == 0:
-            break
-        time.sleep(1)
-    else:
-        raise AssertionError("Independent SSH rollback timer did not finish")
+    wait_timer()
     assert fingerprint(MAIN)==previous and fingerprint(PAM)==original
     login(stack,work,admin,port)
     print("ok  guest SSH timer restored and reloaded the old configuration without the HTTPS panel")
@@ -416,6 +456,8 @@ def main():
     active = subprocess.run(["systemctl","is-active","--quiet","ssh.service"]).returncode == 0
     if os.environ.get("ARIVO_LAB_SOCKET")=="1":
         return socket_only(active)
+    stopped=os.environ.get("ARIVO_LAB_SSH_STOPPED")=="1"
+    socket_active=subprocess.run(["systemctl","is-active","--quiet","ssh.socket"]).returncode==0
     before_recovery = Path("/etc/systemd/system/"+UNIT).exists()
     assert not before_recovery, "Use a clean VM without a previous SSH recovery unit"
     root("systemctl","start","ssh.service")
@@ -438,17 +480,25 @@ def main():
         try:
             prepare_account(stack,work,admin,True,password)
             prepare_account(stack,work,user,False,password)
-            login(stack,work,admin,port)
-            login(stack,work,user,port)
+            sessions=stack.enter_context(ExitStack())
+            login(sessions,work,admin,port)
+            login(sessions,work,user,port)
             with https_panel() as panel:
-                exercise(panel,work,stack,admin,user,port)
+                exercise(panel,work,sessions,admin,user,port)
         finally:
-            # Release the trial lock before restoring only this VM's fixtures.
-            root("arivo","ssh-config-recover","--boot")
+            # The stopped-daemon regression must exercise systemd alone.
+            if not stopped:
+                root("arivo","ssh-config-recover","--boot")
             for file in (MAIN,PAM):
                 root("cp","-p","--",str(work/Path(file).name),file)
             root("/usr/sbin/sshd","-t")
-            root("systemctl","reload","ssh.service")
+            if stopped:
+                if socket_active:
+                    root("systemctl","start","ssh.socket")
+                if active:
+                    root("systemctl","start","ssh.service")
+            else:
+                root("systemctl","reload","ssh.service")
             if Path("/etc/systemd/system/"+UNIT).exists():
                 root("systemctl","disable",UNIT)
                 root("unlink","/etc/systemd/system/"+UNIT)

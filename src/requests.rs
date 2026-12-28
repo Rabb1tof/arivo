@@ -55,6 +55,31 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub(crate) fn check_save(&self, data: &Value, delegated: bool) -> Result<(Self, bool)> {
+        let next: Self = serde_json::from_value(data["settings"].clone())
+            .context("Проверьте параметры журнала")?;
+        next.validate()?;
+        ensure!(
+            data["confirm"] == true,
+            "Подтвердите выбранные источники и срок хранения"
+        );
+        let reset = (self.full_ip && !next.full_ip)
+            || (self.identify && !next.identify)
+            || (self.network && !next.network)
+            || (self.user_agent && !next.user_agent);
+        if reset || delegated || data.get("revision").is_some() {
+            ensure!(
+                data["revision"] == crate::util::digest(serde_json::to_vec(self)?),
+                "Обновите параметры сбора и подтвердите изменения на этом сервере заново"
+            );
+        }
+        ensure!(
+            !reset || data["clear_history"] == true,
+            "Подтвердите удаление всей истории обращений на выбранном сервере"
+        );
+        Ok((next, reset))
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             (1..=90).contains(&self.days) && (1..=1024).contains(&self.mib),
@@ -534,35 +559,12 @@ impl Journal {
                 json!({"settings":prev,"revision":crate::util::digest(serde_json::to_vec(&prev)?),"missing":self.missing.load(Ordering::Relaxed),"warning":self.warning.lock().unwrap().clone()}),
             ),
             "access-log-save" => {
-                let next: Settings = serde_json::from_value(data["settings"].clone())
-                    .context("Проверьте параметры журнала")?;
-                next.validate()?;
-                ensure!(
-                    data["confirm"] == true,
-                    "Подтвердите выбранные источники и срок хранения"
-                );
+                let (next, reset) = prev.check_save(&data, false)?;
                 let _hold = self.write.lock().await;
                 ensure!(
                     *self.active.read().unwrap() == prev,
                     "Настройки уже изменились. Откройте их заново"
                 );
-                let reset = (prev.full_ip && !next.full_ip)
-                    || (prev.identify && !next.identify)
-                    || (prev.network && !next.network)
-                    || (prev.user_agent && !next.user_agent);
-                // Old clients used a single explicit confirm for the whole
-                // operation. A reviewed form must bind the decision to what
-                // it displayed, including which switches trigger a purge.
-                if let Some(revision) = data.get("revision") {
-                    ensure!(
-                        revision == &crate::util::digest(serde_json::to_vec(&prev)?),
-                        "Настройки сбора изменились. Обновите журнал и проверьте параметры заново"
-                    );
-                    ensure!(
-                        !reset || data["clear_history"] == true,
-                        "Подтвердите удаление всей истории обращений на выбранном сервере"
-                    );
-                }
                 if (prev.enabled && prev.proxy) != (next.enabled && next.proxy)
                     || (next.enabled && next.proxy && prev.user_agent != next.user_agent)
                 {

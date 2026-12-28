@@ -806,10 +806,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             id,
             release,
             expected_config,
-        } => {
-            crate::runtime::verify_release(root, &id, &release, &expected_config).await?;
-            Ok(json!(true))
-        }
+        } => crate::runtime::verify_release(root, &id, &release, &expected_config).await,
         Task::Preview { mut config, create } => {
             crate::runtime::configure_access(root, &mut config)?;
             if create {

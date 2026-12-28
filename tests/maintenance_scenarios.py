@@ -162,7 +162,10 @@ class Maintenance(unittest.TestCase):
         self.assertTrue(all("×" in row["client"] for row in masked["items"]))
         limited=self.panel("api-keys",action="create",name="one-app",policy=policy(zones=["requests"],targets=[{"node":"local","project":"app"}]))["token"]
         self.assertEqual(machine(self.owner,limited,"control/nodes/local/access-log",{})["items"],[])
-        set_policy(enabled=False)
+        revision=self.owner.node("access-log-settings")["revision"]
+        self.owner.node("access-log-save",operation(settings=dict(enabled=False),confirm=True),400)
+        self.owner.node("access-log-save",operation(settings=dict(enabled=False),confirm=True,
+                                                   revision=revision,clear_history=True))
         self.owner.node("overview")
         self.assertEqual(self.owner.node("access-log")["items"],[])
         self.owner.node("access-log-clear",operation(confirm=True))

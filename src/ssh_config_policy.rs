@@ -10,6 +10,56 @@ const END: &str = "# End Arivo SSH policy\n";
 const MATCH: &str = "# Arivo SSH user passwords";
 pub(super) const INCLUDE: &str = "/etc/ssh/sshd_config.d/*.conf";
 
+/// Linux account changes can invalidate a previously approved Match block
+/// even without a key in /etc/ssh/arivo-keys. Only protect Arivo's own
+/// policy. Never rewrite sshd_config as a side effect of a Linux operation.
+pub(crate) fn guard_linux(data: &Value) -> Result<()> {
+    let group = match data["action"].as_str() {
+        Some("group-delete" | "group-rename") => true,
+        Some("user-delete") => false,
+        Some("user-edit") if data["login"] == false => false,
+        _ => return Ok(()),
+    };
+    let name = data["name"].as_str().context("Укажите запись Linux")?;
+    let path = host::path(host::MAIN);
+    if !path.is_symlink() && !path.try_exists()? {
+        return Ok(());
+    }
+    let doc = host::read(&path)
+        .context("Перед изменением записи Linux проверьте доступность sshd_config")?;
+    if !doc.text.contains(MARK) {
+        return Ok(());
+    }
+    ensure!(
+        doc.text.starts_with(MARK),
+        "Проверьте изменённый вручную блок правил SSH перед изменением записи Linux"
+    );
+    let (overlay, _) = Overlay::extract(&doc.text)?;
+    let policy = &overlay.policy;
+    let listed = |list: &Option<Vec<String>>| list.iter().flatten().any(|entry| entry == name);
+    if group {
+        ensure!(
+            !listed(&policy.allow_groups) && !listed(&policy.deny_groups),
+            "Группа {name} указана в правилах SSH. Сначала уберите её из списков групп в настройках SSH и подтвердите новый вход"
+        );
+    } else {
+        ensure!(
+            !overlay.factors.contains_key(name),
+            "Для {name} настроен второй фактор SSH. Сначала отключите его в карточке пользователя и подтвердите новый вход"
+        );
+        ensure!(
+            !listed(&policy.allow_users)
+                && !listed(&policy.deny_users)
+                && !policy
+                    .password_users
+                    .as_ref()
+                    .is_some_and(|rules| rules.contains_key(name)),
+            "Для {name} есть персональные правила SSH. Сначала уберите запись из списков доступа, верните общий режим пароля и подтвердите новый вход"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {

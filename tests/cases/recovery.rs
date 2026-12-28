@@ -105,7 +105,8 @@ async fn domain_change_waits_for_background_recovery_but_not_for_another_write()
     let id = item.config.id();
     let read = node.deployments();
     tokio::pin!(read);
-    let request = json!({"id":id, "domains":["new.example.org"]});
+    let request =
+        json!({"id":id, "domains":["new.example.org"],"expected_config":item.config_version()});
 
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let (index, task) = tokio::select! {
@@ -132,9 +133,15 @@ async fn domain_change_waits_for_background_recovery_but_not_for_another_write()
             result = &mut write => panic!("no bind request: {result:?}"),
             incoming = packet(&listener) => incoming?,
         };
-        let Task::Bind { domains, .. } = task else {
+        let Task::Bind {
+            domains,
+            expected_config,
+            ..
+        } = task
+        else {
             panic!("expected bind")
         };
+        assert_eq!(expected_config, item.config_version());
         assert_eq!(domains, ["new.example.org"]);
         let error = node
             .project_call("bind-domains", request)

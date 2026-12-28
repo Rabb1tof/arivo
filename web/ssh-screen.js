@@ -109,19 +109,38 @@ export const verified = (name) =>
     Проверил независимый вход по постоянному ключу · ${name}
   </label>`;
 
+// Older agents lack the recovery hint. A plan always checks the chosen account
+// again with its own effective SSH rules and independent permanent key.
+export function recoveryUsers(users, config) {
+  const known = new Map((config?.users || []).map((u) => [u.name, u]));
+  return users.filter((u) => {
+    const details = known.get(u.user);
+    return (
+      u.login &&
+      u.recovery !== false &&
+      details?.allowed !== false &&
+      !details?.mfa &&
+      !(u.uid === 0 && ['no', 'forced-commands-only'].includes(config?.settings?.root))
+    );
+  });
+}
+
 export function backupSelector(ctx, selected) {
-  const candidates = ctx.directory.users.filter((v) => v.login);
-  const preferred = ctx.config?.users?.find((v) => v.admin && v.key && v.verified)?.name;
+  const candidates = recoveryUsers(ctx.directory.users, ctx.config);
+  const preferred = ctx.config?.users?.find(
+    (v) => v.admin && v.key && v.verified && candidates.some((u) => u.user === v.name),
+  )?.name;
   return html`<label class="field"
       ><span>Кто сохранит резервный вход</span>
       <select name="recovery" required>
-        <option value="">Выберите пользователя с постоянным ключом</option>
+        <option value="">
+          ${candidates.length ? 'Выберите пользователя с постоянным ключом' : 'Нет подходящих пользователей'}
+        </option>
         ${candidates.map((u) => html`<option value="${u.user}" ${u.user === (selected || preferred) ? 'selected' : ''}>${u.user}</option>`)}
       </select></label
     >
     <small
-      >Перед подтверждением войдите этим ключом во втором окне. Не закрывайте резервное
-      подключение.</small
+      >${candidates.length ? 'Перед подтверждением войдите этим ключом во втором окне. Не закрывайте резервное подключение.' : 'Проверьте правила OpenSSH. Нужен отдельный вход по постоянному ключу без дополнительных условий.'}</small
     >`;
 }
 

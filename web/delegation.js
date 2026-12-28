@@ -968,12 +968,7 @@ const category = {
   alert: 'Оповещение',
 };
 function destination(row) {
-  if (
-    row.destination === 'ssh-users' &&
-    !isRestricted() &&
-    row.node &&
-    state.nodes.some((n) => n.id === row.node)
-  )
+  if (row.destination === 'ssh-users' && !isRestricted() && row.node)
     return ['ssh-users', '', 'К доступу SSH'];
   if (row.kind !== 'update' || isRestricted()) return null;
   if (row.destination === 'security' || row.title.startsWith('Проверено записей поддержки'))
@@ -996,12 +991,13 @@ function notice(row) {
     (!!row.resource && abbreviate(row.resource) !== row.resource);
   const action = destination(row);
   const server = row.node && state.nodes.find((n) => n.id === row.node);
+  const missing = action && row.node && !server && action[1] !== 'panel';
   const label = row.can_decide
     ? 'Требует решения'
     : category[row.kind] || messageState[row.state] || 'Операция';
   const meta = [
     row.actor,
-    server && title(row.node),
+    missing ? 'Сервер недоступен · ' + row.node : server && title(row.node),
     row.resolved_by && 'Решение · ' + row.resolved_by,
   ]
     .filter(Boolean)
@@ -1035,7 +1031,7 @@ function notice(row) {
       action || row.can_decide || !row.read
         ? html`<div class="actions notice-tools">
             ${row.can_decide ? button('review-op', 'Проверить план', { id: row.operation_id, kind: 'primary' }) : ''}
-            ${action ? button('notice-open', action[2], { id: row.id }) : ''}
+            ${missing ? button('go', 'К списку серверов', { id: 'nodes' }) : action ? button('notice-open', action[2], { id: row.id }) : ''}
             ${!row.can_decide && !row.read ? iconButton('read-notice', 'Отметить прочитанным', 'check', row.id, 'ghost') : ''}
           </div>`
         : ''
@@ -1119,16 +1115,23 @@ async function inbox(filter = 'all', change = {}) {
 on('inbox', (filter) => inbox(filter || 'all'));
 on('read-all', (filter) => inbox(filter, { action: 'read-all' }));
 on('read-notice', (id) => inbox(activeInboxFilter, { action: 'read', id }));
-on('notice-open', (id) => {
+on('notice-open', (id, opener) => {
+  if (!opener.isConnected || !opener.closest('dialog[open]')) return;
   const row = lastInbox?.items.find((i) => i.id === id);
   const action = row && destination(row);
   if (!action) return;
   const [route, tab] = action;
   const selected = row.node && state.nodes.find((n) => n.id === row.node);
+  if (row.node && !selected && tab !== 'panel') {
+    close();
+    go('nodes');
+    return;
+  }
+  const seq = generation;
   if (!row.read)
     panel('inbox', { action: 'read', id })
       .then((r) => {
-        if (signedIn()) remember(r);
+        if (signedIn() && seq === generation) remember(r);
       })
       .catch(() => {});
   close();
@@ -1163,6 +1166,14 @@ on('review-op', (id) => {
     expireApproval($('#modal [data-action=decide-yes]').closest('.col'), row.expires);
 });
 function impact(row) {
+  if (row.operation === 'panel.invite')
+    return 'Панель откроет порт приёма агентов. Только вы увидите одноразовый код в этом окне. Не закрывайте его до получения кода.';
+  if (row.operation === 'panel.disable-fleet')
+    return 'Работа приложений продолжится. Чтобы возобновить приём, создайте новое приглашение с тем же адресом и портом.';
+  if (row.operation === 'node.access-log-save')
+    return 'Сверьте состав данных и сохранность истории. При смене источника может перезапуститься прокси.';
+  if (row.operation === 'node.access-log-clear')
+    return 'Удалится вся история обращений выбранного сервера. Это действие нельзя отменить.';
   if (row.operation === 'node.client-issue')
     return 'Ключ увидите только вы, один раз. В запросивший клиент вернётся только статус.';
   if (row.operation === 'node.client-revoke')
@@ -1214,6 +1225,15 @@ async function decide(id, approve) {
     const result = await panel('decision', { id, approve });
     const reveal = track?.(result?.node === plan?.node ? result.one_time : null);
     if (result?.one_time) {
+      if (approve && plan?.operation === 'panel.invite' && result.one_time.kind === 'agent') {
+        const { showAgentInvitation } = await import('./fleet.js');
+        if (buttons[0]?.isConnected && $('#modal').open && signedIn())
+          showAgentInvitation(result.one_time, result.one_time);
+        else if (signedIn())
+          toast(
+            'Приглашение создано, но окно закрыто. Проверьте подключение агентов. Код истечёт через 10 минут.',
+          );
+      }
       if (reveal) showClientSecret(result.one_time, result.node);
       refreshBell();
       return;

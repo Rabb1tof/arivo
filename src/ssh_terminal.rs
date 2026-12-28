@@ -104,7 +104,18 @@ async fn destination(start: &Start) -> Result<u16> {
     ensure!(start.confirm, "Подтвердите открытие терминала");
     size(start.cols, start.rows)?;
     crate::linux_accounts::password::terminal_account(&start.user, start.uid).await?;
-    let raw = output(program("/usr/sbin/sshd").arg("-T"), 8, 256 * 1024).await?;
+    // Resolve only the configured global port here. A Match LocalPort rule
+    // needs a nonzero connection context even for this initial query.
+    let probe = format!(
+        "user={},host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=1",
+        start.user
+    );
+    let raw = output(
+        program("/usr/sbin/sshd").args(["-T", "-C", &probe]),
+        8,
+        256 * 1024,
+    )
+    .await?;
     let p = port(std::str::from_utf8(&raw)?)?;
     let criteria = format!(
         "user={},host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport={p}",
@@ -116,8 +127,9 @@ async fn destination(start: &Start) -> Result<u16> {
         256 * 1024,
     )
     .await?;
+    let policy = std::str::from_utf8(&effective)?;
     ensure!(
-        password_login(std::str::from_utf8(&effective)?),
+        port(policy)? == p && password_login(policy),
         "Правила SSH не позволяют этому пользователю войти одним паролем с локального адреса. Подключитесь из своего SSH-клиента. Правила входа не менялись."
     );
     Ok(p)
@@ -338,7 +350,67 @@ struct Exchange {
     tx: oneshot::Sender<Value>,
 }
 #[derive(Clone, Default)]
-pub(crate) struct Pool(Arc<Mutex<HashMap<String, mpsc::Sender<Exchange>>>>);
+pub(crate) struct Pool {
+    live: Arc<Mutex<HashMap<String, mpsc::Sender<Exchange>>>>,
+    watchers: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+}
+
+async fn forward(
+    local: &Node,
+    fleet: &crate::fleet::Fleet,
+    node: &str,
+    action: &str,
+    data: Value,
+) -> Result<Value> {
+    if node == "local" {
+        local.call(action, data).await
+    } else {
+        fleet.call(node, action, &data).await
+    }
+}
+
+// One cancellation task per active terminal, not per input packet. Closing
+// the tab releases the grant and the fleet handle without waiting for logout.
+pub(crate) async fn request(
+    local: &Node,
+    fleet: &crate::fleet::Fleet,
+    grant: &crate::auth::Grant,
+    node: &str,
+    action: &str,
+    mut data: Value,
+) -> Result<Value> {
+    let id = bind(&grant.key, node, &mut data)?;
+    let watches = local.terminals.watchers.clone();
+    let result = forward(local, fleet, node, action, data).await;
+    if action == "ssh-terminal-open" && result.is_ok() {
+        let (stop, closed) = oneshot::channel();
+        watches.lock().await.insert(id.clone(), stop);
+        let grant = grant.clone();
+        let local = local.clone();
+        let fleet = fleet.clone();
+        let node = node.to_owned();
+        tokio::spawn(async move {
+            tokio::select! {
+                _=closed=>return,
+                _=grant.ended()=>{},
+                _=tokio::time::sleep(LIFETIME)=>{},
+            }
+            if watches.lock().await.remove(&id).is_some() {
+                let _ = forward(
+                    &local,
+                    &fleet,
+                    &node,
+                    "ssh-terminal-close",
+                    json!({"session":id}),
+                )
+                .await;
+            }
+        });
+    } else if result.as_ref().is_ok_and(|v| v["closed"] == true) {
+        watches.lock().await.remove(&id);
+    }
+    result
+}
 
 impl Pool {
     pub async fn call(&self, node: &Node, op: &str, mut data: Value) -> Result<Value> {
@@ -354,19 +426,26 @@ impl Pool {
                     .context("Проверьте учётную запись и размер окна")?;
                 let user = start.user.clone();
                 let (sender, mut queue) = mpsc::channel::<Exchange>(1);
-                let mut live = self.0.lock().await;
+                let mut live = self.live.lock().await;
                 live.retain(|_, tx| !tx.is_closed());
                 ensure!(
                     live.len() < 3 && !live.contains_key(&session),
                     "Завершите одно из активных подключений и повторите вход"
                 );
+                let generation = sender.downgrade();
+                live.insert(session.clone(), sender);
+                // A slow login must never block closing a different session.
+                drop(live);
                 let (answer, mut socket) = timeout(
                     Duration::from_secs(24),
                     node.broker.open(Task::SshTerminal(start)),
                 )
                 .await
                 .context("Истекло время проверки SSH")??;
-                ensure!(answer["opened"] == true, CLOSED);
+                ensure!(
+                    answer["opened"] == true && generation.strong_count() > 0,
+                    CLOSED
+                );
                 node.db
                     .record(
                         "ssh-terminal",
@@ -374,8 +453,6 @@ impl Pool {
                         format!("Открыт клиент SSH · {user}"),
                     )
                     .await?;
-                live.insert(session.clone(), sender);
-                drop(live);
                 let sessions = self.clone();
                 let db = node.db.clone();
                 tokio::spawn(async move {
@@ -395,7 +472,13 @@ impl Pool {
                     };
                     let _ = timeout(LIFETIME, work).await;
                     drop(socket);
-                    sessions.0.lock().await.remove(&session);
+                    if let Some(sent) = generation.upgrade() {
+                        sessions
+                            .live
+                            .lock()
+                            .await
+                            .retain(|_, current| !current.same_channel(&sent));
+                    }
                     let _ = db
                         .record(
                             "ssh-terminal",
@@ -407,13 +490,19 @@ impl Pool {
                 Ok(answer)
             }
             "ssh-terminal-close" => {
-                self.0.lock().await.remove(&session);
+                self.live.lock().await.remove(&session);
                 Ok(json!({"closed":true}))
             }
             "ssh-terminal-io" => {
                 let frame: Frame = serde_json::from_value(data).context(CLOSED)?;
                 ensure!(frame.input.len() <= 11000, CLOSED);
-                let sender = self.0.lock().await.get(&session).cloned().context(CLOSED)?;
+                let sender = self
+                    .live
+                    .lock()
+                    .await
+                    .get(&session)
+                    .cloned()
+                    .context(CLOSED)?;
                 let (tx, rx) = oneshot::channel();
                 sender
                     .try_send(Exchange { frame, tx })

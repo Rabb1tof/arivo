@@ -120,9 +120,9 @@ export function credentials(ctx) {
                     ${k.replaces && info.keys.some((old) => old.id === k.replaces) ? html`<small class="warn">Проверьте вход новым ключом и отдельно отзовите прежний.</small>` : ''}
                   </div>
                   ${
-                    writable && info.key_management
+                    writable && (info.key_revocable ?? info.key_management)
                       ? html`<div class="actions">
-                          ${k.expired ? '' : button('ssh-replace', 'Заменить', { id: k.id })}
+                          ${k.expired || !info.key_management ? '' : button('ssh-replace', 'Заменить', { id: k.id })}
                           ${button('ssh-key-revoke', k.expired ? 'Убрать запись' : 'Отозвать', { id: k.id, kind: 'danger' })}
                         </div>`
                       : ''
@@ -246,7 +246,7 @@ async function newKey(replacing) {
   let identities = [],
     issue = '';
   try {
-    identities = await identityOptions(ctx.node, ctx.user, ctx.signal);
+    identities = await identityOptions(ctx.node, ctx.user, ctx.signal, prior?.id);
   } catch (e) {
     issue = e.message;
   }
@@ -487,7 +487,7 @@ async function review(ctx, f, prefix, request, holder) {
           ? [
               ['Откуда', plan.remote],
               ['Терминал', plan.tty],
-              ['Начало', stamp(plan.started)],
+              ['Начало', plan.started ? stamp(plan.started) : 'Начало неизвестно'],
             ]
           : [
               ...(holder
@@ -511,20 +511,41 @@ async function review(ctx, f, prefix, request, holder) {
       if (!d.verified || (plan.permanent && !revoke && !d.forever))
         throw Error('Подтвердите условия доступа.');
       status.textContent = 'Применяем и проверяем результат…';
-      const result = await mutate(
-        prefix + '-apply',
-        {
-          ...request,
-          plan: plan.plan,
-          prepared: plan.prepared,
-          confirm: true,
-          verified_access: true,
-          ...(d.forever ? { confirm_permanent: true } : {}),
-        },
-        ctx.node,
-      );
+      let result;
+      try {
+        result = await mutate(
+          prefix + '-apply',
+          {
+            ...request,
+            plan: plan.plan,
+            prepared: plan.prepared,
+            confirm: true,
+            verified_access: true,
+            ...(d.forever ? { confirm_permanent: true } : {}),
+          },
+          ctx.node,
+        );
+        if (!result.applied) throw Error('Результат не подтверждён.');
+      } catch (e) {
+        if (!open(ctx, el)) return;
+        dialog(
+          'Проверьте результат',
+          html`<div class="col">
+            <b class="break">${ctx.user} · ${ctx.server}</b>
+            <p role="alert" class="break">${e.message}</p>
+            <p>
+              ${end ? 'Обновите список подключений.' : 'Проверьте ключи пользователя. Для ключа из профиля или приглашения откройте «Выданные ключи» и сверьте ответ с сервером.'}
+              Повторная команда не отправлена.
+            </p>
+            <div class="actions">
+              ${!end ? button('ssh-assignments', 'Выданные ключи') : ''}
+              ${button('ssh-reload', 'Обновить состояние')}
+            </div>
+          </div>`,
+        );
+        return;
+      }
       if (!open(ctx, el)) return;
-      if (!result.applied) throw Error('Результат не подтверждён. Сверьте состояние на сервере.');
       if (revoke || end) {
         close();
         toast(end ? 'Сеанс завершён' : 'Ключ отозван');

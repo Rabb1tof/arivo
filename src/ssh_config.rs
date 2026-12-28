@@ -16,6 +16,7 @@ use std::{
 
 #[path = "ssh_config_policy.rs"]
 mod policy;
+pub(crate) use policy::guard_linux;
 use policy::{Account, Binding, Effective, Factor, Overlay};
 #[path = "ssh_config_host.rs"]
 mod host;

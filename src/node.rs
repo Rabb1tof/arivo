@@ -894,13 +894,20 @@ impl Node {
                         "Адреса назначения изменились после размещения. Сверьте домены и порты"
                     );
                 }
-                self.broker
+                let result = self
+                    .broker
                     .run(crate::broker::Task::CheckInstance {
                         id,
                         release,
                         expected_config: item.config_version(),
                     })
-                    .await
+                    .await?;
+                // Preserve the public boolean contract. Only an internal
+                // placement review needs the external-route proof.
+                if data["review_external"] == true && data.get("expected_publication").is_some() {
+                    return Ok(result);
+                }
+                Ok(json!(result == true || result["verified"] == true))
             }
             "package-requirements" => crate::deploy_tools::call(self, &data).await,
             "package-list"

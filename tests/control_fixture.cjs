@@ -271,7 +271,7 @@ async function fixture(page) {
       for (const row of lastPlacement.targets) row.state = 'running';
       return lastPlacement;
     },
-    'panel/placements': ({ id }) => {
+    'panel/placements': ({ id, review_stop }) => {
       if (!id) return lastPlacement ? [lastPlacement] : [];
       assert.equal(id, lastPlacement.id);
       if (lastPlacement.state === 'running' && polls++ > 0) {
@@ -282,7 +282,7 @@ async function fixture(page) {
           row.message = row.state === 'failed' ? 'Порт занят на Edge' : 'Запуск проверен';
         }
       }
-      return lastPlacement;
+      return review_stop ? { ...lastPlacement, stop_check: { external: [] } } : lastPlacement;
     },
     'panel/placement-stop': ({ id, confirm_stop }) => {
       assert.equal(id, lastPlacement.id);

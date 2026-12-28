@@ -69,6 +69,7 @@ import {
 import { destinations, syncDestinations, selected, reviewPlacement } from './placements.js';
 import {
   suggestedPort,
+  editRevision,
   publicationHint,
   directHint,
   directRisk,
@@ -104,25 +105,6 @@ function sourceKey(f) {
     linked(f),
     ...['repo', 'branch', 'directory'].map((k) => f.elements[k].value.trim()),
   ]);
-}
-function editRevision(project) {
-  // A pre-0.18 agent lacks the executor-side token. Recheck all displayed
-  // bindings before submission without sending unsupported fields to it.
-  return (
-    project.config_version ||
-    JSON.stringify([
-      project.runtime?.release,
-      project.domains,
-      project.redirect_aliases,
-      project.port,
-      project.bind,
-      project.publish,
-      project.direct_public,
-      project.paths,
-      project.ports,
-      project.dns,
-    ])
-  );
 }
 
 function payloadFor(f, config) {

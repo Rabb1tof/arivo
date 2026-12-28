@@ -101,13 +101,16 @@ async function check(id, external, project = false) {
   );
   const marker = $('#checking-version');
   try {
-    const app = external ? null : (await call('projects')).find((p) => p.id === id);
+    const app = external
+      ? null
+      : (await call('projects', {}, undefined, node)).find((p) => p.id === id);
+    if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
     if (!external && !app) throw Error('Инстанс не найден');
     if (app?.template && state.accessVersion >= 3 && app.template !== 'plainstats')
       return reviewTemplate(id);
     const result = external
-      ? await mutate('service-control', { id, action: 'check', project })
-      : await mutate('project-version', { id });
+      ? await mutate('service-control', { id, action: 'check', project }, node)
+      : await mutate('project-version', { id }, node);
     if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
     if (!external && result.kind === 'settings') return settings(result, app, node);
     const label =

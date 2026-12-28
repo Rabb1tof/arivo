@@ -388,7 +388,6 @@ pub(crate) fn retained_compose(
         || cfg.repo != prior.repo
         || cfg.directory != prior.directory
         || cfg.compose_yaml != prior.compose_yaml
-        || !plan.builds.is_empty()
         || !cfg.repo.is_empty()
             && (next.runtime.revision != old.runtime.revision || old.runtime.revision.is_empty())
     {
@@ -415,7 +414,9 @@ pub(crate) fn retained_compose(
     // Never defeat an explicit pull_policy: always. A changed image selector
     // invalidates only its own pin; unrelated services keep their versions.
     pins.retain(|name, _| {
-        before.model["services"][name]["image"] == plan.model["services"][name]["image"]
+        let current = &plan.model["services"][name]["image"];
+        !plan.builds.iter().any(|(image, _, _)| current == image)
+            && before.model["services"][name]["image"] == *current
             && !matches!(plan.pull.get(name), Some(Pull::Always))
     });
     Ok(pins)

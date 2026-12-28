@@ -15,7 +15,7 @@ import time
 from urllib import error, request
 import uuid
 
-from http_smoke import Panel
+from http_smoke import Panel, code_for
 from lab_domains import free_port
 from lab_services import require_guest, root
 
@@ -40,7 +40,7 @@ def trusted_loopback(work):
         request.install_opener(previous)
 
 
-def signed_in(base, code):
+def signed_in(base, code, with_peer=False):
     cause = "unexpected health response"
     for _ in range(80):
         try:
@@ -61,13 +61,17 @@ def signed_in(base, code):
     else:
         raise RuntimeError(f"The temporary HTTPS loopback panel did not start ({cause})")
     panel = Panel(base)
-    panel.enroll(code)
+    password, secret = panel.enroll(code)
+    if with_peer:
+        panel.peer = Panel(base)
+        login = {"name": "owner", "password": password, "otp": code_for(secret)}
+        panel.peer.token = panel.peer.send("auth/login", login)["token"]
     assert panel.send("auth/status")["session"]["owner"] == "owner"
     return panel
 
 
 @contextmanager
-def https_panel():
+def https_panel(*, with_peer=False):
     require_guest()
     hosted = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     guest = os.environ.get("ARIVO_LAB_VM") == "yes" and socket.gethostname().startswith("arivo-lab-")
@@ -101,7 +105,7 @@ def https_panel():
                  "serve", "--listen", addr, "--origin", base, "--cert", str(home/cert.name),
                  "--key", str(home/key.name), "--broker", "/run/arivo-executor.sock")
             started = True
-            panel = signed_in(base, code)
+            panel = signed_in(base, code, with_peer)
             panel.test_unit = unit
             panel.test_home = home
             yield panel

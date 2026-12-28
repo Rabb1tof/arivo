@@ -40,15 +40,15 @@ const current = (ctx) =>
 const available = (anchor, ctx) =>
   anchor?.isConnected && anchor.closest('dialog[open]') && current(ctx);
 
-export async function identityOptions(node, user, signal) {
+export async function identityOptions(node, user, signal, previous) {
   if (!secure() || !owner() || !user) return [];
   const ctx = guard();
   const review = invitationToReview;
   invitationToReview = undefined;
-  const data = await request('options', { node, user }, signal);
+  const data = await request('options', { node, user, previous }, signal);
   if (!current(ctx) || state.node !== node) return [];
   const keys = [...data.keys].sort((a, b) => Number(!!b.invited) - Number(!!a.invited));
-  if (review && current(review) && review.user === user) {
+  if (!previous && review && current(review) && review.user === user) {
     const index = keys.findIndex(
       (key) => key.invited && key.id === review.id && key.fingerprint === review.fingerprint,
     );
@@ -254,6 +254,127 @@ function binding(row) {
     ${owner() && node ? button('ssh-key-target', 'К доступу SSH', { id: row.id }) : ''}
   </div>`;
 }
+const pendingLabel = (row) => {
+  const operation = { grant: 'Выдача', rotate: 'Замена', revoke: 'Отзыв' }[row.action];
+  const server = nodeName(state.nodes.find((v) => v.id === row.node) || { id: row.node });
+  return html`<strong class="break">${operation} · ${row.name} · ${row.login}</strong>
+    <small class="break"
+      >${server} · ${row.user} ·
+      ${stamp(row.created)}${row.member_missing ? ' · Участник удалён' : ''}</small
+    >
+    <code class="break">${row.fingerprint}</code>`;
+};
+
+export function pendingAssignments(rows, back) {
+  if (!rows?.length) return '';
+  const writable = secure() && owner();
+  return html`<section class="col" data-ssh-unconfirmed>
+    <h3 class="warn">Нужна сверка · ${rows.length}</h3>
+    <small
+      >${
+        writable
+          ? 'Ответ сервера не подтверждён. Сверка только прочитает список ключей. Команда не повторится.'
+          : 'Результат действия с ключом не подтверждён. Попросите владельца панели сверить доступ на сервере.'
+      }</small
+    >
+    ${rows.map(
+      (row) =>
+        html`<div class="grant-review" data-ssh-attempt>
+          ${pendingLabel(row)}
+          <small role="status" data-ssh-result
+            >${row.busy ? 'Команда ещё выполняется.' : row.node_missing ? 'Сервер отключён. Проверьте ключ вручную.' : ''}</small
+          >
+          ${
+            writable && !row.busy
+              ? html`<div class="actions">
+                  ${row.node_missing ? '' : button('ssh-check-assignment', 'Сверить с сервером', { id: row.request_id, symbol: 'rotate' })}
+                  ${button('ssh-dismiss-assignment', 'Сверил вручную…', { id: row.request_id })}
+                </div>`
+              : ''
+          }
+        </div>`,
+    )}
+    <div>${button(back, 'Обновить список')}</div>
+  </section>`;
+}
+
+export function trackAssignments(rows, reopen, back) {
+  if (rows?.length)
+    records.set($('#modal [data-ssh-unconfirmed]'), { ...guard(), rows, reopen, back });
+}
+
+function selectedAttempt(id, b) {
+  const ctx = records.get(b.closest('[data-ssh-unconfirmed]'));
+  const row = ctx?.rows.find((v) => v.request_id === id);
+  if (!secure() || !owner() || !row || row.busy || !available(b, ctx))
+    throw Error('Откройте список назначений заново.');
+  return { ctx, row };
+}
+
+on('ssh-check-assignment', async (id, b) => {
+  const { ctx } = selectedAttempt(id, b);
+  const scope = b.closest('[data-ssh-attempt]');
+  const note = scope.querySelector('[data-ssh-result]');
+  const buttons = scope.querySelectorAll('button');
+  buttons.forEach((v) => (v.disabled = true));
+  note.textContent = 'Сверяем ключи…';
+  let result;
+  try {
+    result = await panel('ssh-identity-review', { action: 'check', request_id: id });
+  } catch (e) {
+    if (available(b, ctx)) note.textContent = e.message;
+    return;
+  } finally {
+    buttons.forEach((v) => (v.disabled = false));
+  }
+  if (!available(b, ctx)) return;
+  if (result.state !== 'confirmed') {
+    note.textContent = result.message || 'Результат не подтверждён. Проверьте доступ вручную.';
+    return;
+  }
+  toast(result.message);
+  await ctx.reopen();
+});
+
+on('ssh-dismiss-assignment', (id, b) => {
+  const { ctx, row } = selectedAttempt(id, b);
+  dialog(
+    'Завершить сверку вручную?',
+    form(
+      'ssh-review-dismiss',
+      html`
+        <div class="grant-review">${pendingLabel(row)}</div>
+        <p>
+          Панель уберёт только эту запись из списка сверки. Действующий доступ сохранится. Если ключ
+          всё ещё на сервере, отзовите его отдельно у пользователя Linux.
+        </p>
+        <label class="row ssh-check"
+          ><input type="checkbox" required name="verified" />
+          Сверил на сервере пользователя и отпечаток ключа
+        </label>
+        ${button(ctx.back, 'Вернуться к списку')}
+      `,
+      'Убрать из сверки',
+    ),
+  );
+  records.set($('#modal [data-form=ssh-review-dismiss]'), { ctx, row });
+});
+onForm('ssh-review-dismiss', async (d, f) => {
+  const { ctx, row } = records.get(f);
+  if (!secure() || !owner() || !available(f, ctx) || !d.verified)
+    throw Error('Проверьте назначение и откройте список заново.');
+  const result = await panel('ssh-identity-review', {
+    action: 'dismiss',
+    request_id: row.request_id,
+    fingerprint: row.fingerprint,
+    confirm: true,
+  });
+  if (!available(f, ctx)) return;
+  if (result.state !== 'dismissed') throw Error('Не удалось завершить сверку. Обновите список.');
+  toast(result.message);
+  await ctx.reopen();
+});
+
 async function profile() {
   if (!secure()) throw Error('Откройте панель по HTTPS.');
   const ctx = guard();
@@ -265,6 +386,7 @@ async function profile() {
       owner() ? request('invitations') : null,
     ]);
     if (!available(anchor, ctx)) return;
+    const pending = [...(data.pending || []), ...(links?.pending_invites || [])];
     dialog(
       'Мои ключи SSH',
       html`<div id="ssh-profile" class="col">
@@ -286,8 +408,9 @@ async function profile() {
               )
             : empty('Сохранённых ключей пока нет.')
         }
+        ${pendingAssignments(pending, 'ssh-profile')}
         <h3>Назначения на серверах</h3>
-        ${data.assignments.length ? data.assignments.map(binding) : empty('Нет зарегистрированных назначений.')}
+        ${data.assignments.length ? data.assignments.map(binding) : empty('Нет подтверждённых назначений.')}
         ${
           links?.invitations?.length
             ? html`<h3>Приглашения SSH</h3>
@@ -316,6 +439,7 @@ async function profile() {
       </div>`,
     );
     records.set($('#ssh-profile'), { ...ctx, ...data, ...links });
+    trackAssignments(pending, profile, 'ssh-profile');
   } catch (e) {
     if (!available(anchor, ctx)) return;
     dialog(

@@ -355,6 +355,16 @@ pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Optio
 async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Result<Mode> {
     let p = &a.policy;
     ensure!(p.operations.contains(&op.id()), Denied);
+    // The operator of the external proxy must check the actual destination
+    // from an owner session. Machine grants cannot attest on their behalf.
+    ensure!(
+        !(op.name == "placements" && data.get("review_stop").is_some()
+            || op.name == "placement-stop"
+                && (data.get("external_ticket").is_some()
+                    || data.get("confirm_external").is_some())
+            || op.name == "verify-instance" && data.get("review_external").is_some()),
+        Denied
+    );
     let resource = if matches!(op.name, "personal-template" | "personal-delete") {
         ensure!(p.templates.is_empty() && p.permits(node, ""), Denied);
         // Missing rows must still allow replay of the caller's own completed
@@ -606,11 +616,17 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             );
         }
     }
-    if op.name == "access-log-full" {
+    if op.name == "access-log-save" {
         ensure!(
-            p.operations.iter().any(|id| id == "node.access-log"),
-            "Нужно право просмотра обращений"
+            permission::lookup("node", "access-log-settings")
+                .is_some_and(|read| p.mode_for(read, node, "") == Mode::Allow),
+            "Для изменения настроек требуется просмотр параметров журнала"
         );
+        if data["clear_history"] == true {
+            let clear =
+                permission::lookup("node", "access-log-clear").context("Очистка недоступна")?;
+            p.check(clear, node, "", data)?;
+        }
     }
     if matches!(op.name, "dependency-branch-plan" | "dependency-branch") {
         // These reuse the installation's read grant on the selected server.
@@ -645,7 +661,9 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
         || data.get("git_access").is_some()
     {
         ensure!(
-            p.operations.iter().any(|v| v == "node.source-access"),
+            permission::lookup("node", "source-access")
+                .is_some_and(|read| p.mode_for(read, node, "") == Mode::Allow
+                    && p.mode_for(read, node, &resource) == Mode::Allow),
             "Требуется доступ к подключениям"
         );
     }
@@ -734,6 +752,7 @@ async fn dispatch(
                         | "probe-list"
                         | "diagnose"
                         | "access-log"
+                        | "access-log-full"
                         | "infrastructure"
                 ) {
                     break;
@@ -760,6 +779,11 @@ async fn dispatch(
             .map(|a| &a.policy)
             .collect::<Vec<_>>();
         return execute(s, a, op, node, data, None, &extra).await;
+    }
+    if op.name == "placement-stop" {
+        s.placements
+            .delegated_stop(&s.node, &s.fleet, text(&data, "id")?)
+            .await?;
     }
     queue::submit(s, a, op, node, data, mode).await
 }
@@ -794,7 +818,7 @@ async fn execute(
     extra: &[&Policy],
 ) -> Result<Value> {
     let p = &a.policy;
-    if op.name == "client-issue" {
+    if matches!(op.name, "client-issue" | "invite") {
         ensure!(human.is_some(), Denied);
     }
     let readers = || std::iter::once(p).chain(extra.iter().copied());
@@ -836,12 +860,38 @@ async fn execute(
         )
         .await;
     }
+    let invitation_rights = if op.name == "invite" {
+        Some((
+            data["control"] == true,
+            data["control"] == true && data["updates"] == true,
+        ))
+    } else {
+        None
+    };
     let mut value = if op.scope == "node" {
         node_call(s, node, op.name, data).await?
     } else {
         panel_call(s, human, op.name, data).await?
     };
     match op.name {
+        "access-log" | "access-log-full" => {
+            // Targets can overlap. Require one grant that covers the row
+            // and its effective rule, even for an otherwise whole-node read.
+            let records = value["items"]
+                .as_array_mut()
+                .context("Нет записей журнала")?;
+            records.retain(|row| {
+                let instance = field(row, "instance");
+                readers().any(|grant| {
+                    let mode = grant.mode_for(op, node, instance);
+                    grant.permits(node, instance)
+                        && (mode == Mode::Allow
+                            || (mode == Mode::Ask
+                                && human.is_some()
+                                && grant.mode_for(op, node, "") == Mode::Ask))
+                })
+            });
+        }
         "personal-templates" => {
             let projects = permission::lookup("node", "projects")
                 .context("Нет операции просмотра проектов")?;
@@ -987,7 +1037,15 @@ async fn execute(
                 }
             }
         }
-        "save-rule" | "invite" | "access-domain" | "access-stage" | "access-lan" | "access-ip"
+        "invite" => {
+            let (control, updates) =
+                invitation_rights.context("Проверьте параметры приглашения")?;
+            value["kind"] = json!("agent");
+            value["control"] = json!(control);
+            value["updates"] = json!(updates);
+            value = json!({"ok":true,"one_time":value});
+        }
+        "save-rule" | "access-domain" | "access-stage" | "access-lan" | "access-ip"
         | "access-mode" | "access-confirm" => {
             // Activation and handoff material stays in the human UI.
             value = json!({"ok":true});

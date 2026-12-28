@@ -1,9 +1,10 @@
 // Deliberately group by immutable IDs. Matching names on different servers
 // do not establish that the grants belong to the same person.
 import { $, html, dialog, button, on, select, facts, empty, stamp } from './components.js';
-import { current, open, requireHttps, step } from './ssh-screen.js';
+import { current, open, recoveryUsers, requireHttps, step } from './ssh-screen.js';
 import { call, mutate, panel, state, refresh } from './client.js';
 import { nodeName } from './targets.js';
+import { pendingAssignments, trackAssignments } from './ssh-identity.js';
 
 const nodeLabel = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const identity = (row) =>
@@ -21,10 +22,14 @@ const title = (row) =>
     : row.login + (row.member_missing ? ' · удалённый участник · ' + row.member.slice(0, 8) : '');
 const label = (row) => nodeLabel(row.node) + ' · ' + row.user + ' · ' + row.name;
 const keyOf = (row) => [row.node, row.user, row.id, row.fingerprint, row.assignment].join('|');
-const read = async (ctx) =>
-  (await panel('ssh-identities', { action: 'assignments' }, ctx.signal)).assignments;
+const read = (ctx) => panel('ssh-identities', { action: 'assignments' }, ctx.signal);
+const confirmed = ({ assignments, pending = [] }) => {
+  const unknown = new Set(pending.map(identity));
+  return assignments.filter((row) => !unknown.has(identity(row)));
+};
 
-on('ssh-assignments', async () => {
+on('ssh-assignments', showAssignments);
+async function showAssignments() {
   const ctx = current();
   requireHttps();
   dialog(
@@ -33,15 +38,19 @@ on('ssh-assignments', async () => {
   );
   const marker = $('#ssh-assignment-loader');
   try {
-    const rows = await read(ctx);
+    const status = await read(ctx);
     if (!open(ctx, marker)) return;
+    const rows = confirmed(status);
+    const review = pendingAssignments(status.pending, 'ssh-assignments');
     if (!rows.length) {
       dialog(
         'Выданные ключи',
-        empty(
-          'Ключей из профилей и приглашений пока нет. Ключи, добавленные вручную, показаны в карточках пользователей Linux.',
-        ),
+        review ||
+          empty(
+            'Ключей из профилей и приглашений пока нет. Ключи, добавленные вручную, показаны в карточках пользователей Linux.',
+          ),
       );
+      trackAssignments(status.pending, showAssignments, 'ssh-assignments');
       return;
     }
     const people = new Map(rows.map((row) => [identity(row), title(row)]));
@@ -49,6 +58,8 @@ on('ssh-assignments', async () => {
       ctx,
       'Чьи ключи проверить',
       html`
+        ${review}
+        ${review ? html`<small>Выбрать получателя для массового отзыва можно после сверки всех его назначений.</small>` : ''}
         <p>
           Показаны ключи, связанные с профилями и приглашениями на всех серверах. Ключи, добавленные
           вручную, проверяйте у конкретного пользователя Linux.
@@ -77,7 +88,7 @@ on('ssh-assignments', async () => {
           try {
             if (group.items.some((v) => v.node_missing)) throw Error('Сервер отключён от панели.');
             const dir = await call('ssh-users', {}, ctx.signal, node);
-            group.users = dir.users.filter((v) => v.login);
+            group.users = recoveryUsers(dir.users, node === ctx.node ? ctx.config : null);
             if (!group.users.length) throw Error('Резервная запись для входа не найдена.');
           } catch (e) {
             group.error = e.message;
@@ -86,10 +97,11 @@ on('ssh-assignments', async () => {
         if (open(ctx, f) && targets.length) choose(ctx, groups, title(targets[0]));
       },
     );
+    trackAssignments(status.pending, showAssignments, 'ssh-assignments');
   } catch (e) {
     if (open(ctx, marker)) marker.textContent = e.message;
   }
-});
+}
 
 function choose(ctx, groups, person) {
   step(
@@ -140,7 +152,13 @@ function choose(ctx, groups, person) {
         if (!open(ctx, f)) return;
         status.textContent = 'Сверяем ключ · ' + label(v.row);
         try {
-          v.request = { user: v.row.user, id: v.row.id, action: 'revoke', recovery: v.recovery };
+          v.request = {
+            user: v.row.user,
+            id: v.row.id,
+            assignment: v.row.assignment,
+            action: 'revoke',
+            recovery: v.recovery,
+          };
           v.plan = await verify(ctx, v);
         } catch (e) {
           v.error = e.message;
@@ -157,6 +175,9 @@ async function verify(ctx, v) {
     !plan.plan ||
     plan.action !== 'revoke' ||
     plan.user !== v.row.user ||
+    plan.id !== v.row.id ||
+    plan.assignment !== v.row.assignment ||
+    (v.row.uid != null && plan.uid !== v.row.uid) ||
     plan.fingerprint !== v.row.fingerprint ||
     plan.recovery !== v.recovery ||
     plan.name !== v.row.name
@@ -188,7 +209,7 @@ function approve(ctx, entries) {
     count ? 'Отозвать ключи · ' + count : '',
     async (d, f, status) => {
       if (!d.verified || !open(ctx, f)) return;
-      const listed = new Set((await read(ctx)).map(keyOf));
+      const listed = new Set(confirmed(await read(ctx)).map(keyOf));
       const changed = new Set();
       for (const v of entries) {
         if (!open(ctx, f)) return;

@@ -1132,9 +1132,9 @@ impl Node {
                 let previous = self.deployment(&id).await?;
                 let before = crate::timeline::instance(&previous);
                 let expected_config = previous.config_version();
-                if let Some(version) = data.get("expected_config") {
-                    ensure!(*version == expected_config, STALE_CONFIG);
-                }
+                let expected=text(&data,"expected_config")
+                    .context("Не указана версия адресов. Обновите страницу. Для API передайте config_version из projects в expected_config")?;
+                ensure!(expected == expected_config, STALE_CONFIG);
                 let mut config = previous.config;
                 ensure!(
                     data.get("domains").is_some()

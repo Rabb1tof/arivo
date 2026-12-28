@@ -389,6 +389,51 @@ async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_e
 }
 
 #[tokio::test]
+async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_target() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let id = Uuid::new_v4();
+    let key = format!("job:{id}");
+    let at = now();
+    let old = json!({"id":id,"title":"Night","action":"backup","targets":["local"],
+        "instance":"first:prod","zone":"UTC","cron":"0 3 * * *","next":[at]});
+    s.node.db.save(&key, &old).await?;
+    let job: Job = serde_json::from_value(old)?;
+    start(&s, &job.id, at, false, None).await?;
+    let ended = complete(&s, &job).await?;
+    assert_eq!(ended.last["state"], "failed");
+    assert_eq!(ended.last["targets"][0]["message"], UNREVIEWED);
+    assert!(ended.next[0] > at && ended.backup.is_none());
+    // Older clients may omit revision. Reading, pausing and removing remain
+    // possible, but neither a manual run nor a resume may infer consent.
+    let command = json!({"id":id});
+    assert_eq!(
+        manage(&s, "job-run", command.clone())
+            .await
+            .unwrap_err()
+            .to_string(),
+        UNREVIEWED
+    );
+    manage(&s, "job-pause", json!({"id":id,"paused":true})).await?;
+    assert_eq!(
+        manage(&s, "job-pause", json!({"id":id,"paused":false}))
+            .await
+            .unwrap_err()
+            .to_string(),
+        UNREVIEWED
+    );
+    let stored = s.node.db.load::<Job>(&key).await?.unwrap();
+    assert!(stored.paused && stored.backup.is_none());
+    manage(&s, "job-delete", command).await?;
+    assert!(s.node.db.load::<Job>(&key).await?.is_none());
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn target_state_drift_skips_the_backup_before_any_executor_call() -> Result<()> {
     let (_dir, s, socket) = fixture().await?;
     s.node.services.all.write().await[0].running = false;

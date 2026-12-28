@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 #[path = "ssh_identity_assignment.rs"]
 mod assignment;
-pub(crate) use assignment::{finish, prepare};
+pub(crate) use assignment::{finish, prepare, review};
 
 const INVALID: &str =
     "Приглашение недействительно, уже использовано или истекло. Попросите владельца создать новое.";
@@ -222,6 +222,7 @@ enum Request {
     Options {
         node: String,
         user: String,
+        previous: Option<Uuid>,
     },
     Assignments,
     Invite {
@@ -233,6 +234,24 @@ enum Request {
     Cancel {
         id: Uuid,
     },
+}
+
+fn authorize_session(db: &Connection, g: &Grant, owner: bool) -> Result<()> {
+    ensure!(
+        g.origin.starts_with("https://") && !*g.revoked.borrow() && g.expires > now(),
+        SESSION
+    );
+    if let Some(id) = g.member {
+        let authorized: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE k=?1 AND json_extract(v,'$.id')=?2
+             AND json_type(v,'$.password')='text' AND json_extract(v,'$.name')=?3
+             AND (?4=0 OR json_extract(v,'$.role')='owner'))",
+            params![format!("member:{id}"), id.to_string(), g.owner, owner],
+            |r| r.get(0),
+        )?;
+        ensure!(authorized, SESSION);
+    }
+    Ok(())
 }
 
 pub(crate) async fn panel(store: &Store, grant: &Grant, owner: bool, data: Value) -> Result<Value> {
@@ -250,17 +269,7 @@ pub(crate) async fn panel(store: &Store, grant: &Grant, owner: bool, data: Value
     store
         .run(move |db| {
             let tx = db.transaction()?;
-            ensure!(!*g.revoked.borrow() && g.expires > now(), SESSION);
-            if let Some(id) = g.member {
-                let authorized: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM kv WHERE k=?1 AND json_extract(v,'$.id')=?2
-                     AND json_type(v,'$.password')='text' AND json_extract(v,'$.name')=?3
-                     AND (?4=0 OR json_extract(v,'$.role')='owner'))",
-                    params![format!("member:{id}"), id.to_string(), g.owner, owner],
-                    |r| r.get(0),
-                )?;
-                ensure!(authorized, SESSION);
-            }
+            authorize_session(&tx, &g, owner)?;
             tx.execute(
                 "DELETE FROM kv WHERE k GLOB 'ssh-identity:*'
                  AND json_extract(v,'$.invitation.deadline')<=?1",
@@ -286,7 +295,9 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
                     row.public()
                 })
                 .collect::<Vec<_>>();
-            Ok(json!({"keys":keys,"assignments":assignment::list(db,Some(g))?}))
+            let mut list = assignment::list(db, Some(g))?;
+            list["keys"] = Value::Array(keys);
+            Ok(list)
         }
         Request::Save {
             name,
@@ -351,24 +362,24 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
             )?;
             Ok(json!({"removed":true}))
         }
-        Request::Options { node, user } => {
+        Request::Options {
+            node,
+            user,
+            previous,
+        } => {
             ensure!(node_available(db, &node)?, "Сервер отключён");
-            let mut keys = Vec::new();
-            for mut entry in identities()? {
-                if entry.usable(db, &node, &user)? {
-                    keys.push(entry.public());
-                }
-            }
-            Ok(json!({"keys":keys}))
+            assignment::options(db, &node, &user, previous, identities()?)
         }
-        Request::Assignments => Ok(json!({"assignments":assignment::list(db,None)?})),
+        Request::Assignments => assignment::list(db, None),
         Request::Invitations => {
             let pending = identities()?
                 .into_iter()
                 .filter(|r| r.invitation.is_some())
                 .map(|r| r.public())
                 .collect::<Vec<_>>();
-            Ok(json!({"invitations":pending}))
+            Ok(
+                json!({"invitations":pending,"pending_invites":assignment::pending_rows(db,None,true)?}),
+            )
         }
         Request::Invite { node, user, name } => {
             check_user(&user)?;

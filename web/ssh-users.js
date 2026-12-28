@@ -21,7 +21,7 @@ import {
 import { state, go, call, mutate, refresh } from './client.js';
 import { nodeName } from './targets.js';
 import { canListLinux } from './linux-accounts.js';
-import { attach, inspect, permitted, secure } from './ssh-screen.js';
+import { attach, inspect, permitted, recoveryUsers, secure } from './ssh-screen.js';
 import { credentials, connections } from './ssh-credentials.js';
 import { policyCard, watchPolicy } from './ssh-policy.js';
 import { protection } from './ssh-protection.js';
@@ -173,7 +173,7 @@ function access(info, ctx) {
                                 >${g.expired ? 'Истёк' : 'Действует до'} · ${time(g.expires)}</small
                               >
                             </div>
-                            ${legacy && !ctx.config?.pending && info.managed && writeAllowed() ? button('ssh-revoke', g.expired ? 'Убрать запись' : 'Отозвать', { id: g.id, kind: 'danger' }) : ''}
+                            ${legacy && !ctx.config?.pending && (info.revocable ?? info.managed) && writeAllowed() ? button('ssh-revoke', g.expired ? 'Убрать запись' : 'Отозвать', { id: g.id, kind: 'danger' }) : ''}
                           </div>`,
                       )
                     : html`<small>Выданных ключей нет.</small>`
@@ -341,8 +341,10 @@ on('ssh-open', (node) => {
 on('ssh-user', (id) => go('ssh-users', id));
 function editor(ctx, grant) {
   const { node, info, directory } = ctx;
-  const accounts = directory.users.filter((u) => u.login).map((u) => [u.user, userTitle(u)]);
-  const own = info.original?.some((k) => k.plain);
+  const accounts = recoveryUsers(directory.users, ctx.config).map((u) => [u.user, userTitle(u)]);
+  if (!accounts.length)
+    throw Error('Нет подходящей резервной записи. Проверьте правила входа OpenSSH.');
+  const own = accounts.some(([name]) => name === info.user) && info.original?.some((k) => k.plain);
   dialog(
     grant ? 'Отозвать ключ' : 'Временный доступ SSH',
     form(

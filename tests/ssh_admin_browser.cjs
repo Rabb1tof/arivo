@@ -57,6 +57,7 @@ module.exports = async function sshControls(browser) {
   };
   const users = ['alex', 'maria', 'boris'].map((user, i) => ({
     user,
+    recovery: user !== 'boris',
     uid: 20000 + i,
     login: true,
     shell: '/bin/bash',
@@ -103,7 +104,7 @@ module.exports = async function sshControls(browser) {
       {
         session: 'c4',
         identity: 'test-identity',
-        started: now - 120,
+        started: 0,
         tty: 'pts/2',
         remote: '192.0.2.21',
         terminable: true,
@@ -285,6 +286,7 @@ module.exports = async function sshControls(browser) {
     await by('#ssh-access').waitFor();
     await shot('ssh-user');
     await click('ssh-new-key');
+    assert.equal(await field('recovery').locator('option[value=boris]').count(), 0);
     await field('name').fill('Laptop');
     await field('key').fill('-----BEGIN OPENSSH PRIVATE KEY-----');
     await field('recovery').selectOption('alex');
@@ -349,7 +351,9 @@ module.exports = async function sshControls(browser) {
     await by('dialog').getByText('Вход по паролю запрещён', { exact: true }).waitFor();
     await page.keyboard.press('Escape');
     await click('ssh-session-end');
+    assert.equal(await field('recovery').locator('option[value=boris]').count(), 0);
     await submit();
+    await by('dialog').getByText('Начало неизвестно', { exact: true }).waitFor();
     await field('verified').check();
     await submit();
     await by('[data-action=ssh-session-end]').waitFor({ state: 'hidden' });
@@ -378,6 +382,7 @@ module.exports = async function sshControls(browser) {
     await click('ssh-assignments');
     await submit();
     await field('r0-0').check();
+    assert.equal(await field('r0').locator('option[value=boris]').count(), 0);
     await field('r0').selectOption('alex');
     await submit();
     await field('verified').check();

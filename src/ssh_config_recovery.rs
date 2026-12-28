@@ -205,7 +205,11 @@ impl Trial {
             return (
                 false,
                 false,
-                "Не удалось проверить SSH. Доступна отмена.".into(),
+                if self.remaining() == 0 {
+                    "Время вышло. Возврат настроек не подтверждён. Проверьте ssh.service и службу возврата SSH в локальной консоли.".into()
+                } else {
+                    "Не удалось проверить SSH. Доступна отмена.".into()
+                },
             );
         };
         if self.ready == 0 {
@@ -296,7 +300,7 @@ pub(super) fn last(root: &Path) -> Value {
         .filter(Value::is_object)
         .map_or(
             Value::Null,
-            |v| json!({"state":v["state"],"at":v["at"],"summary":v["summary"],"kind":v["kind"]}),
+            |v| json!({"state":v["state"],"at":v["at"],"summary":v["summary"],"kind":v["kind"],"service":v["service"],"notice":v["notice"]}),
         )
 }
 
@@ -369,9 +373,15 @@ async fn arm(ticket: &str) -> Result<()> {
     Ok(())
 }
 
-async fn clear(root: &Path, trial: &Trial, state: &str) -> Result<()> {
-    let record =
+async fn clear(root: &Path, trial: &Trial, state: &str, live: bool) -> Result<()> {
+    let mut record =
         json!({"at":crate::now(),"kind":trial.kind(),"state":state,"summary":trial.summary});
+    record["service"] = json!(if live { "active" } else { "inactive" });
+    if !live {
+        record["notice"] = json!(
+            "Прежние настройки SSH и PAM восстановлены. Во время отката служба SSH была остановлена. Arivo её не запускала."
+        );
+    }
     let closed = root.join(format!("closed-ssh-{}", uuid::Uuid::new_v4().simple()));
     fs::rename(root.join(PENDING), &closed)?;
     fs::File::open(root)?.sync_all()?;
@@ -396,12 +406,15 @@ async fn clear(root: &Path, trial: &Trial, state: &str) -> Result<()> {
     Ok(())
 }
 
-async fn restore(root: &Path, trial: &Trial, boot: bool, reason: &str) -> Result<()> {
+async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     let main = host::path(host::MAIN);
     let pam = host::path(host::PAM);
     trial.ssh.check(&main)?;
     if let Some(change) = &trial.pam {
         change.check(&pam)?;
+    }
+    if !host::live_for_restore().await? {
+        host::prepare_inactive_check()?;
     }
     let scratch = tempfile::Builder::new()
         .prefix("verify-ssh-")
@@ -419,22 +432,7 @@ async fn restore(root: &Path, trial: &Trial, boot: bool, reason: &str) -> Result
     }
     trial.ssh.restore(&main)?;
     host::syntax(&main).await?;
-    let service_live = if boot {
-        let state = host::run(
-            host::CTL,
-            &["show", "--property=ActiveState", "--value", "ssh.service"],
-            5,
-            4096,
-        )
-        .await?;
-        match state.trim() {
-            "active" => true,
-            "inactive" | "failed" => false,
-            _ => bail!("Ожидается стабильное состояние ssh.service"),
-        }
-    } else {
-        true
-    };
+    let service_live = host::live_for_restore().await?;
     if service_live {
         host::reload().await?;
         host::wait_ready(trial.port).await?;
@@ -454,7 +452,7 @@ async fn restore(root: &Path, trial: &Trial, boot: bool, reason: &str) -> Result
             "Не удалось подтвердить восстановление PAM"
         );
     }
-    clear(root, trial, reason).await
+    clear(root, trial, reason, service_live).await
 }
 
 pub(super) async fn apply(
@@ -536,7 +534,7 @@ pub(super) async fn apply(
     }
     .await;
     if let Err(failure) = result {
-        restore(root,&trial,false,"reverted").await.context("Откат SSH не подтверждён. Не закрывайте резервное подключение и проверьте службу восстановления")?;
+        restore(root,&trial,"reverted").await.context("Откат SSH не подтверждён. Не закрывайте резервное подключение и проверьте службу восстановления")?;
         bail!("{failure}. Исходные настройки SSH восстановлены");
     }
     Ok(())
@@ -549,7 +547,7 @@ pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -
         "Это другой план изменения SSH"
     );
     if !commit {
-        return restore(root, &trial, false, "reverted").await;
+        return restore(root, &trial, "reverted").await;
     }
     ensure!(
         trial.remaining() > 0 && trial.machine == host::machine(root)?,
@@ -559,7 +557,7 @@ pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -
     let (admin, target, reason) = trial.verify(Some(&snapshot));
     ensure!(admin && target, "{reason}");
     ensure!(trial.remaining() > 0, DRIFT);
-    clear(root, &trial, "confirmed").await
+    clear(root, &trial, "confirmed", true).await
 }
 
 pub(super) async fn expire(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()> {
@@ -569,5 +567,5 @@ pub(super) async fn expire(root: &Path, ticket: Option<&str>, boot: bool) -> Res
     if !boot && ticket != Some(&trial.ticket) {
         return Ok(());
     }
-    restore(root, &trial, boot, "expired").await
+    restore(root, &trial, "expired").await
 }

@@ -117,7 +117,7 @@ def exercise(panel, user, uid, port):
 
     def exchange(data="", columns=80, rows=24):
         nonlocal seq
-        reply = panel.node("ssh-terminal-io", dict(session=session, seq=seq, cols=columns, rows=rows,
+        reply = client.node("ssh-terminal-io", dict(session=session, seq=seq, cols=columns, rows=rows,
                            input=base64.b64encode(data.encode()).decode()))
         seq += 1
         if reply.get("closed"):
@@ -132,6 +132,7 @@ def exercise(panel, user, uid, port):
         assert fragment in received, "expected terminal output did not arrive"
         assert password.encode() not in received
 
+    client = panel
     try:
         until(b"assword:")
         until(b"$ ", password + "\r")
@@ -142,10 +143,37 @@ def exercise(panel, user, uid, port):
     finally:
         panel.node("ssh-terminal-close", {"session":session})
     panel.node("ssh-terminal-io", {"session":session,"seq":seq,"input":"","cols":80,"rows":24},400)
-    for _ in range(100):
-        if subprocess.run(["pgrep","-u",user], capture_output=True).returncode == 1:
-            break
-        time.sleep(.25)
+
+    def shell_running():
+        status = subprocess.run(["pgrep", "-x", "-u", str(uid), "bash"], capture_output=True)
+        assert status.returncode in (0, 1)
+        return status.returncode == 0
+
+    def wait_closed():
+        for _ in range(40):
+            if not shell_running():
+                return
+            time.sleep(.25)
+        raise AssertionError("SSH shell outlived its owner session")
+
+    wait_closed()
+    # No close frame on logout. The hub must end this shell before the
+    # transport's longer inactivity timeout, even with no more I/O.
+    client = panel.peer
+    session = str(uuid.uuid4())
+    seq = 0
+    assert client.node("ssh-terminal-open", start | {"session":session})["opened"]
+    until(b"assword:")
+    until(b"$ ", password + "\r")
+    until(str(uid).encode(), "id -u\r")
+    assert shell_running()
+    frame = {"session":session, "seq":seq, "input":"", "cols":80, "rows":24}
+    panel.node("ssh-terminal-io", frame, 400)
+    assert shell_running()
+    client.send("auth/logout")
+    client.node("ssh-terminal-io", frame, 401)
+    wait_closed()
+    print("ok  separate owner sessions are isolated and logout ends the SSH shell")
     public = json.dumps(panel.node("events", {}))
     for value in (password, base64.b64encode((password + "\r").encode()).decode(), "stty size"):
         assert value not in public
@@ -162,7 +190,7 @@ def run():
     group = name + "group"
     assert not any(line.startswith(name+":") for line in Path("/etc/passwd").read_text().splitlines())
     assert not any(line.startswith(group+":") for line in Path("/etc/group").read_text().splitlines())
-    with https_panel() as panel, tempfile.TemporaryDirectory() as work:
+    with https_panel(with_peer=True) as panel, tempfile.TemporaryDirectory() as work:
         account(panel, "group-create", group)
         try:
             account(panel, "user-create", name, group=group, label="Terminal", login=True)

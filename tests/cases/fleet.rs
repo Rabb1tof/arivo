@@ -16,6 +16,7 @@ mod placement;
 #[derive(Default)]
 struct DeploymentGate {
     armed: std::sync::atomic::AtomicBool,
+    publication: std::sync::Mutex<Option<Value>>,
     started: tokio::sync::Notify,
     resume: tokio::sync::Notify,
     calls: AtomicUsize,
@@ -164,7 +165,12 @@ impl Machine {
                     } => {
                         assert_eq!(active[&id].runtime.release, release);
                         assert_eq!(active[&id].config_version(), expected_config);
-                        json!(active[&id].runtime.running)
+                        deployment_gate
+                            .publication
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| json!(active[&id].runtime.running))
                     }
                     Task::Lifecycle {
                         id,

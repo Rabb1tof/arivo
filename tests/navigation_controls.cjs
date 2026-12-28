@@ -80,6 +80,29 @@ module.exports = async function navigationControls(browser) {
       handoff: true,
       session: { owner: 'qa' },
       server_tools: true,
+      access_version: 1,
+    }));
+    await reply('panel/inbox', () => ({
+      unread: 0,
+      decisions: 0,
+      items: [
+        {
+          id: 'event-1',
+          node: '368a52ae-2e5b-4345-8af7-415e262cfe65',
+          kind: 'update',
+          title: 'Доступен каталог шаблонов 120 · изменений 2',
+          created: snapshot.ts,
+          read: true,
+        },
+        {
+          id: 'event-2',
+          node: '',
+          kind: 'update',
+          title: 'Предрелиз Arivo · 0.18.0-rc.1',
+          created: snapshot.ts,
+          read: true,
+        },
+      ],
     }));
     await reply('panel/nodes', () => nodes);
     await reply('panel/fleet-status', () => listener);
@@ -130,7 +153,22 @@ module.exports = async function navigationControls(browser) {
         });
       return { ok: true, applied: true };
     });
-    await reply('panel/jobs', () => ({ jobs: [], builtin: [], events: [] }));
+    await reply('panel/jobs', () => ({
+      jobs: [
+        {
+          id: 'task-1',
+          revision: 3,
+          title: 'Обновления',
+          action: 'updates',
+          targets: ['local'],
+          cron: '0 9 * * *',
+          zone: 'UTC',
+        },
+      ],
+      builtin: [],
+      events: [],
+    }));
+    await reply('panel/job-preview', () => ({ next: [snapshot.ts + 1800] }));
     await page.goto(origin + '/#overview');
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
@@ -269,6 +307,77 @@ module.exports = async function navigationControls(browser) {
     assert.equal(await menu.inputValue(), 'edge');
     await menu.selectOption('local');
     await ready();
+    // Let an ordinary response arrive after its dialog has gone and the user
+    // has started a different task on a different node.
+    async function delay(path) {
+      let release;
+      const gate = new Promise((resolve) => (release = resolve));
+      const request = page.waitForRequest(base + path);
+      await page.route(
+        base + path,
+        async (r) => {
+          await gate;
+          if (path.endsWith('/projects')) return r.fallback();
+          return r.fulfill({ json: { state: 'running' } });
+        },
+        { times: 1 },
+      );
+      return { release, request };
+    }
+    for (const op of ['job-save', 'job-run', 'job-pause', 'job-delete']) {
+      const wait = await delay('panel/' + op);
+      await action(op === 'job-save' ? 'job-open' : 'job-detail').click();
+      if (op === 'job-delete') await action(op).click();
+      const button = action(op === 'job-delete' ? 'confirm' : op);
+      const source = await (
+        op === 'job-save' ? by('dialog [data-form=scheduled-job]') : button
+      ).elementHandle();
+      if (op === 'job-save') await submit();
+      else await button.click();
+      const sent = (await wait.request).postDataJSON();
+      if (op === 'job-save') assert.deepEqual(sent.job.targets, ['local']);
+      else assert.equal(sent.revision, 3);
+      await close();
+      await menu.selectOption('edge');
+      await ready();
+      await action('job-open').click();
+      const draft = 'Черновик Edge · ' + op;
+      await field('title').fill(draft);
+      wait.release();
+      await page.waitForFunction((el) => !el.dataset.pending, source);
+      assert.equal(await menu.inputValue(), 'edge');
+      assert.equal(await field('title').inputValue(), draft);
+      await close();
+      await menu.selectOption('local');
+      await ready();
+    }
+    await page.goto(origin + '/#project/site%3Aprod');
+    const check = action('check-project');
+    await check.waitFor();
+    const version = await delay('nodes/local/projects');
+    const original = await check.elementHandle();
+    await check.click();
+    await version.request;
+    await close();
+    await menu.selectOption('edge');
+    await by('.hero').waitFor();
+    assert.equal(await menu.inputValue(), 'edge');
+    version.release();
+    await page.waitForFunction((el) => !el.dataset.pending, original);
+    assert.equal(api.commands('project-version').length, 0);
+    assert.equal(api.commands('template-plan').length, 0);
+    await action('inbox').click();
+    const missing = by('[data-notice=event-1]');
+    await missing.getByText(/Сервер недоступен/).waitFor();
+    assert.equal(await missing.locator('[data-action=notice-open]').count(), 0);
+    assert.equal(await by('[data-notice=event-2] [data-action=notice-open]').count(), 1);
+    await missing.getByText('К списку серверов').click();
+    await by('.fleet-summary').waitFor();
+    assert.equal(new URL(page.url()).hash, '#nodes');
+    assert.equal(api.commands('catalog-status').length, 0);
+    await menu.selectOption('local');
+    await ready();
+    console.log('ok  a late job or Git reply cannot discard a new draft or check the wrong server');
     await page.goto(origin + '/#deploy');
     const project = by('#deploy-form [name=project]');
     await project.fill('pending-work');

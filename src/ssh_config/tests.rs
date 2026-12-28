@@ -23,6 +23,7 @@ struct Sim {
     bad_syntax: bool,
     broken_journal: bool,
     service_down: bool,
+    stopping: bool,
     disabled: bool,
     entries: Vec<Value>,
     connections: Vec<String>,
@@ -54,6 +55,7 @@ impl Fake {
             "usr/lib",
             "usr/sbin",
             "proc/sys/kernel/random",
+            "run",
             "executor",
         ] {
             let path = base.join(name);
@@ -198,6 +200,7 @@ impl Fake {
             ("/usr/sbin/sshd",["-V"])=>Ok("OpenSSH_9.6p1".into()),
             ("/usr/sbin/sshd",["-t","-f",file])=>{
                 ensure!(Path::new(file).starts_with(&self.base),"outside fixture");
+                ensure!(!state.service_down || self.base.join("run/sshd").is_dir(),"missing runtime directory");
                 ensure!(!(state.bad_syntax&&file.contains("ssh-check-")),"invalid candidate");
                 Ok(String::new())
             },
@@ -208,7 +211,10 @@ impl Fake {
                 Ok(value)
             },
             (host::CTL,["show",..,"ssh.socket"])=>Ok(if state.socket {"LoadState=loaded\nActiveState=active\nUnitFileState=enabled"}else{"LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled"}.into()),
-            (host::CTL,["show","--property=ActiveState","--value","ssh.service"])=>Ok(if state.service_down {"inactive"}else{"active"}.into()),
+            (host::CTL,["show","--no-pager","--property=Id,LoadState,ActiveState,MainPID","--","ssh.service"])=>{
+                let state=if state.stopping{"deactivating\nMainPID=101"}else if state.service_down{"inactive\nMainPID=0"}else{"active\nMainPID=101"};
+                Ok(format!("Id=ssh.service\nLoadState=loaded\nActiveState={state}\n"))
+            },
             (host::CTL,["show",..,"ssh.service"])=>{
                 ensure!(!state.service_down,"not running");
                 Ok("LoadState=loaded\nId=ssh.service\nActiveState=active\nMainPID=101\nCanReload=yes\nNeedDaemonReload=no\nKillMode=process\nFragmentPath=/usr/lib/systemd/system/ssh.service\nDropInPaths=\nExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; }\n".into())
@@ -216,6 +222,7 @@ impl Fake {
             (host::CTL,["show",..,"arivo-ssh-config-recover.service"])=>Ok("LoadState=loaded\nUnitFileState=enabled\nNeedDaemonReload=no\nFragmentPath=/etc/systemd/system/arivo-ssh-config-recover.service\n".into()),
             (host::CTL,["is-active",timer]) if timer.ends_with(".timer")=>Ok(if state.no_timer {"inactive"}else{"active"}.into()),
             (host::CTL,["reload","ssh.service"])=>{
+                ensure!(!state.service_down,"not running");
                 state.actions.push("reload".into());
                 if std::mem::take(&mut state.no_reload) {bail!("reload failure")}
                 let raw=self.ssh_options(self.base.join("etc/ssh/sshd_config").to_str().unwrap(),None)?;
@@ -540,6 +547,98 @@ async fn stale_plans_edited_files_insecure_sources_and_nonstandard_factors_are_r
         fs::write(&main, approved)?;
         recover(root, None, true).await?;
         assert_eq!(fs::read_to_string(main)?, BASE);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn timed_out_otp_trial_restores_ssh_and_pam_with_service_stopped_and_run_dir_missing()
+-> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let request = json!({"verify_user":"alice","user":"bob","method":"totp"});
+        let trial = apply(&fake, request, true).await?;
+        let ticket = trial["pending"]["ticket"].as_str();
+        let pam = host::path(host::PAM);
+        let ssh = host::path(host::MAIN);
+        assert!(fs::read_to_string(&pam)?.contains("pam_google_authenticator.so"));
+        assert!(guard_linux(&json!({"action":"user-delete","name":"bob"})).is_err());
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.service_down = true;
+            state.stopping = true;
+        }
+        fake.clock.fetch_add(181_000_000, Ordering::SeqCst);
+        assert!(recover(root, ticket, false).await.is_err());
+        assert!(guard(root).is_err());
+        assert!(fs::read_to_string(&pam)?.contains("pam_google_authenticator.so"));
+        assert!(!host::path("/run/sshd").exists());
+        fake.state.lock().unwrap().stopping = false;
+        recover(root, ticket, false).await?;
+        assert_eq!(fs::read_to_string(ssh)?, BASE);
+        assert_eq!(fs::read_to_string(&pam)?, STACK);
+        assert!(guard(root).is_ok() && host::path("/run/sshd").is_dir());
+        let reply = executor(root, "ssh-config", &json!({})).await?;
+        assert_eq!(reply["last"]["service"], "inactive");
+        assert_eq!(reply["last"]["state"], "expired");
+        assert!(
+            reply["last"]["notice"]
+                .as_str()
+                .unwrap()
+                .contains("не запускала")
+        );
+        assert!(reply["pending"].is_null() && reply["editable"] == false);
+        recover(root, ticket, false).await?;
+        assert_eq!(fake.state.lock().unwrap().actions, ["arm", "reload"]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn linux_deletion_rename_and_shell_changes_preserve_approved_ssh_principals() -> Result<()> {
+    context(async |fake| {
+        let drop_group = json!({"action":"group-delete","name":"guests"});
+        guard_linux(&drop_group)?;
+        let trial = apply(
+            &fake,
+            json!({"verify_user":"alice","changes":{"deny_groups":["guests"],
+            "allow_groups":["ops"],"deny_users":["eve"],"password_users":{"bob":true}}}),
+            false,
+        )
+        .await?;
+        fake.connect("alice", "ED25519");
+        executor(
+            &fake.root(),
+            "ssh-config-confirm",
+            &json!({"ticket":trial["pending"]["ticket"],"confirm":true}),
+        )
+        .await?;
+        let file = host::path(host::MAIN);
+        let expected = fs::read(&file)?;
+        let _hold = runtime::lock(&fake.root())?;
+        for blocked in [
+            drop_group,
+            json!({"action":"group-rename","name":"ops","next_name":"operators"}),
+            json!({"action":"user-edit","name":"bob","login":false}),
+            json!({"action":"user-delete","name":"eve"}),
+        ] {
+            assert!(
+                guard_linux(&blocked)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("SSH")
+            );
+        }
+        for allowed in [
+            json!({"action":"user-edit","name":"bob","login":true}),
+            json!({"action":"user-delete","name":"other"}),
+            json!({"action":"group-delete","name":"other"}),
+        ] {
+            guard_linux(&allowed)?;
+        }
+        assert_eq!(expected, fs::read(file)?);
         Ok(())
     })
     .await

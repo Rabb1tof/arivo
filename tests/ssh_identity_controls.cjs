@@ -234,6 +234,75 @@ module.exports = async function sshIdentityControls(browser) {
     assert(
       !(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).includes(token),
     );
+    await page.keyboard.press('Escape');
+    await page.goto(origin + '/#ssh-users');
+    const assigned = {
+      ...invitation,
+      created: Math.floor(Date.now() / 1000),
+      expires: 0,
+      member: null,
+      invited: false,
+      login: 'qa',
+      assignment: 'identity-id',
+      id: 'active',
+    };
+    const seen = [];
+    let pending = [
+      { ...assigned, action: 'grant', request_id: 'pending-1', state: 'unconfirmed', busy: true },
+    ];
+    await page.route(profile, (r) =>
+      r.fulfill({ json: { pending, assignments: [assigned], keys: [], invitations: [] } }),
+    );
+    await page.route(origin + '/api/v1/panel/ssh-identity-review', (r) => {
+      const body = r.request().postDataJSON();
+      seen.push(body);
+      if (body.action === 'check') {
+        assert.deepEqual(body, { action: 'check', request_id: 'pending-1' });
+        if (seen.length === 1)
+          return r.fulfill({
+            json: { state: 'unconfirmed', message: 'Нет подтверждения от сервера' },
+          });
+        pending = [];
+        return r.fulfill({ json: { state: 'confirmed', message: 'Назначения обновлены' } });
+      }
+      assert.deepEqual(body, {
+        action: 'dismiss',
+        request_id: 'pending-2',
+        confirm: true,
+        fingerprint: assigned.fingerprint,
+      });
+      pending = [];
+      return r.fulfill({ json: { state: 'dismissed', message: 'Сверка завершена вручную' } });
+    });
+    await action('ssh-assignments').click();
+    await by('[data-ssh-unconfirmed]').filter({ hasText: 'Команда ещё выполняется' }).waitFor();
+    assert.equal(await by('dialog [name=who]').count(), 0);
+    assert.equal(await by('dialog [data-action=ssh-dismiss-assignment]').count(), 0);
+    pending[0].busy = false;
+    await by('dialog [data-action=ssh-assignments]').click();
+    await action('ssh-check-assignment').click();
+    await by('[data-ssh-result]').filter({ hasText: 'Нет подтверждения' }).waitFor();
+    assert.equal(await by('dialog [name=who]').count(), 0);
+    assert(await by('dialog').evaluate((n) => n.scrollWidth <= n.clientWidth + 1));
+    await action('ssh-check-assignment').click();
+    await by('dialog [name=who]').waitFor();
+    assert.equal(await by('[data-ssh-unconfirmed]').count(), 0);
+    await page.keyboard.press('Escape');
+    pending = [{ ...assigned, action: 'revoke', request_id: 'pending-2', state: 'unconfirmed' }];
+    await page.goto(origin + '/#settings');
+    await by('#view [data-action=ssh-profile]').click();
+    await action('ssh-dismiss-assignment').click();
+    await by('dialog').filter({ hasText: 'Действующий доступ сохранится' }).waitFor();
+    const acknowledge = by('dialog [data-form=ssh-review-dismiss]');
+    await acknowledge.locator('[type=submit]').click();
+    assert.equal(seen.length, 2);
+    await acknowledge.locator('[name=verified]').check();
+    await acknowledge.locator('[type=submit]').click();
+    await by('#ssh-profile [data-action=ssh-key-target]').waitFor();
+    assert.equal(seen.length, 3);
+    assert.equal(await by('[data-ssh-unconfirmed]').count(), 0);
+    assert.deepEqual(api.commands('ssh-key-apply'), []);
+    assert(!JSON.stringify(seen).includes(token));
     assert.deepEqual(error, []);
     api.check();
     await hits();

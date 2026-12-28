@@ -227,6 +227,9 @@ onForm('invite', async (data, f) => {
   const result = await panel('invite', request);
   void loadConnection();
   if (!f.isConnected || !f.closest('dialog[open]')) return;
+  showAgentInvitation(result, request);
+});
+export function showAgentInvitation(result, request) {
   const flags = (request.control ? ' --control' : '') + (request.updates ? ' --updates' : '');
   const info = result.installer || {};
   const version = info.version || state.nodes.find((n) => n.local)?.version || '';
@@ -278,7 +281,7 @@ ${result.code}</textarea>
       <div class="actions end">${primary('retry', 'Проверить подключение')}</div>
     </div>`,
   );
-});
+}
 on('copy-invite', async (_, b) => {
   await navigator.clipboard.writeText($('#invitation').value);
   b.textContent = 'Скопировано';

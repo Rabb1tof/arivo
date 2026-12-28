@@ -314,6 +314,55 @@ pub(super) async fn service() -> Result<Service> {
     })
 }
 
+/// A stopped daemon does not need reload. Distinguish an intentional stop
+/// from an unavailable service manager or a daemon that is still shutting down.
+pub(super) async fn live_for_restore() -> Result<bool> {
+    let response = run(
+        CTL,
+        &[
+            "show",
+            "--no-pager",
+            "--property=Id,LoadState,ActiveState,MainPID",
+            "--",
+            SCOPE,
+        ],
+        12,
+        8192,
+    )
+    .await
+    .context("Не удалось проверить состояние ssh.service для возврата настроек")?;
+    let pid = property(&response, "MainPID").and_then(|v| v.parse::<u32>().ok());
+    ensure!(
+        property(&response, "Id") == Some(SCOPE)
+            && property(&response, "LoadState") == Some("loaded"),
+        "Не подтверждена служба ssh.service для возврата настроек"
+    );
+    match (property(&response, "ActiveState"), pid) {
+        (Some("active"), Some(2..)) => Ok(true),
+        (Some("inactive" | "failed"), Some(0)) => Ok(false),
+        _ => bail!(
+            "Ожидается стабильное состояние ssh.service. Проверьте службу в локальной консоли"
+        ),
+    }
+}
+
+/// Ubuntu and Debian can remove the privilege-separation directory on stop.
+/// sshd -t still needs it. Never alter an existing directory or start SSH.
+pub(super) fn prepare_inactive_check() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let run = path("/run");
+    trusted(&run, true)?;
+    let dir = run.join("sshd");
+    if !dir.is_symlink() && !dir.try_exists()? {
+        fs::DirBuilder::new().mode(0o755).create(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+    }
+    // The next service start can also take ownership of /run/sshd. Do not
+    // race it by removing the empty directory after the syntax check.
+    trusted(&dir, true).context("Проверьте права каталога /run/sshd перед возвратом настроек")?;
+    Ok(())
+}
+
 pub(super) async fn reload() -> Result<()> {
     run(CTL, &["reload", SCOPE], 15, 8192)
         .await

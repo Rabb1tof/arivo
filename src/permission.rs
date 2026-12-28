@@ -1699,6 +1699,12 @@ impl Policy {
     pub fn mode_for(&self, op: &Op, node: &str, resource: &str) -> Mode {
         // A plan can be copied from a second grant. The assignment authorizing
         // the change must independently allow reviewing the same server.
+        if op.name == "access-log-full"
+            && !lookup("node", "access-log")
+                .is_some_and(|read| self.mode_for(read, node, resource) == Mode::Allow)
+        {
+            return Mode::Deny;
+        }
         if op.name == "ssh-apply"
             && !lookup("node", "ssh-plan")
                 .is_some_and(|read| self.mode_for(read, node, "") == Mode::Allow)

@@ -111,6 +111,7 @@ export function policyCard(ctx) {
   }
   if (!c?.settings)
     return html`<div role="status" class="card pad col">
+      ${c?.last?.notice ? html`<p class="warn">${c.last.notice}</p>` : ''}
       <b>Не удалось проверить все настройки SSH</b
       ><span class="break"
         >${ctx.error || c?.reason || 'Проверьте службу OpenSSH на сервере.'}</span
@@ -134,6 +135,7 @@ export function policyCard(ctx) {
         : ''
     }
     ${recent ? html`<p class="small break" role="status">${c.last.state === 'confirmed' ? 'Сохранено' : c.last.state === 'expired' ? 'Время истекло. Прежние настройки восстановлены' : 'Изменения отменены'} · ${stamp(c.last.at)} · ${c.last.summary}</p>` : ''}
+    ${recent && c.last.notice ? html`<p class="warn">${c.last.notice}</p>` : ''}
     ${ctx.error ? html`<p class="warn">${ctx.error}</p>` : ''}
     ${!secure() ? html`<small class="warn">Для изменения настроек SSH откройте Arivo по HTTPS.</small>` : ''}
     ${!s.managed_keys ? html`<p>Чтобы выдавать ключи через Arivo, подключите отдельный источник. Ключи, установленные вручную, сохранятся.</p>` : ''}
@@ -199,7 +201,7 @@ export function watchPolicy(ctx) {
     const left = seconds((deadline - performance.now()) / 1000);
     box.querySelector('[data-timer]').textContent = left
       ? 'До отката · ' + countdown(left)
-      : 'Проверяем восстановление…';
+      : 'Время истекло. Проверьте результат возврата на сервере.';
     if (!left) box.querySelector('[data-action=ssh-accept]').disabled = true;
   }, 1000);
   const interval = setInterval(poll, 5000);

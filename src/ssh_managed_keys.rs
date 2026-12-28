@@ -264,7 +264,10 @@ impl Review<'_> {
         let clock = now();
         let at = prepared(request, clock)?;
         ensure!(
-            self.user.eligible() && self.settings.managed && self.settings.known_sources,
+            self.user.eligible()
+                && (self.settings.managed
+                    || (request["action"] == "revoke" && self.settings.revocable))
+                && self.settings.known_sources,
             "Проверьте источники ключей и доступность управления SSH"
         );
         let action = text(request, "action")?;
@@ -462,7 +465,7 @@ mod tests {
         scan(dir, uid, Some(accounts), |_, _| Ok(()))
     }
     const USERS: &str = "root:x:0:0::/root:/bin/bash\narivo-bot:x:1751:1751::/home/arivo-bot:/bin/bash\nanna:x:1051:1051::/home/anna:/bin/bash";
-    const EFFECTIVE: &str = "pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys /etc/ssh/arivo-keys/%u-%U\nauthorizedkeyscommand none";
+    const EFFECTIVE: &str = "pubkeyauthentication yes\npubkeyacceptedalgorithms ssh-ed25519\nauthorizedkeysfile .ssh/authorized_keys /etc/ssh/arivo-keys/%u-%U\nauthorizedkeyscommand none";
 
     fn account<'a>(
         list: &'a [User],
@@ -549,6 +552,7 @@ mod tests {
         let original = test_key();
         let backup = vec![Fingerprint {
             fingerprint: public(&original)?.fingerprint,
+            algorithm: "ssh-ed25519".into(),
             plain: true,
             source: LEGACY[0].into(),
         }];
@@ -660,6 +664,7 @@ mod tests {
         let external = test_key();
         let backup = [Fingerprint {
             fingerprint: public(&external)?.fingerprint,
+            algorithm: "ssh-ed25519".into(),
             plain: true,
             source: LEGACY[0].into(),
         }];

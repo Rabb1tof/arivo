@@ -482,7 +482,10 @@ async fn first_launch_survives_lost_docker_reply_and_partial_compose_without_cla
                 assert_eq!(reconciled["runtime"]["running"],true);
                 assert!(!active(root,&id)?.runtime.publication_pending);
                 assert!(root.join("published").exists());
-                verify_release(root,&id,&saved.runtime.release,&saved.config_version()).await?;
+                let evidence=verify_release(root,&id,&saved.runtime.release,&saved.config_version()).await?;
+                assert_eq!(evidence["external"],json!(["app.example.test"]));
+                assert_eq!(evidence["publication"].as_str().unwrap().len(),64);
+                assert!(!evidence.to_string().contains("172.18.0.4"));
                 let _hold=lock(root)?;
                 assert!(verify_release(root,&id,&saved.runtime.release,&saved.config_version()).await.is_err());
                 assert!(lifecycle(root,&id,Change::Stop).await.is_err());
@@ -648,4 +651,49 @@ async fn destination_requires_live_docker_bindings_for_public_http_and_udp() -> 
             Ok::<_, anyhow::Error>(())
         })
         .await
+}
+
+#[test]
+fn mixed_compose_keeps_only_the_unchanged_registry_image_during_a_git_env_edit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let old = Deployment {
+        config: serde_json::from_value(
+            json!({"project":"svc","instance":"prod","repo":"https://code.example.test/team/site.git",
+            "method":"compose","service":"web","source":"compose.yaml","branch":"main","env":{"IMAGE_TAG":"v1"}}),
+        )?,
+        runtime: Runtime {
+            release: "1".repeat(32),
+            revision: "c".repeat(40),
+            ..Default::default()
+        },
+    };
+    let source=b"services:\n  web:\n    build: .\n  db:\n    image: data:stable\n    pull_policy: missing\n  agent:\n    image: agent:${IMAGE_TAG}\n  refresh:\n    image: extra:latest\n    pull_policy: always\n";
+    let installed = format!("sha256:{}", "b".repeat(64));
+    let pins = json!({"web":format!("sha256:{}","1".repeat(64)),"db":installed,
+        "agent":format!("sha256:{}","2".repeat(64)),"refresh":format!("sha256:{}","3".repeat(64))});
+    let dir = control_dir(root, &old);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("compose-source.yaml"), source)?;
+    fs::write(dir.join("compose-images.json"), serde_json::to_vec(&pins)?)?;
+    save(root, &old)?;
+    let mut next = old.clone();
+    next.runtime.release = "2".repeat(32);
+    next.config.env.insert("IMAGE_TAG".into(), "v2".into());
+    let plan = crate::compose::plan(source, &next.config, "review")?;
+    assert_eq!(plan.builds.len(), 1);
+    let retained = crate::versions::retained_compose(root, &old, &next, source, &plan)?;
+    assert_eq!(retained, BTreeMap::from([("db".to_owned(), installed)]));
+    let mut preview = json!({"revision":next.runtime.revision});
+    deploy_review::attach(&mut preview, root, &next.config, Some(source), None)?;
+    let notice = preview["deployment_review"]["Образы Compose"]
+        .as_str()
+        .unwrap();
+    assert!(
+        notice.contains("agent")
+            && notice.contains("refresh")
+            && !notice.contains("db")
+            && !notice.contains("web")
+    );
+    Ok(())
 }

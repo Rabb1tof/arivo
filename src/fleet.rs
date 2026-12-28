@@ -755,27 +755,48 @@ impl Fleet {
         }))
     }
 
+    pub fn invitation(data: &Value) -> Result<(&str, &str, u16)> {
+        let name = text(data, "name")?.trim();
+        ensure!(
+            !name.is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
+            "Некорректное имя узла"
+        );
+        let address = text(data, "address")?;
+        ensure!(
+            address.len() <= 320
+                && !address.chars().any(char::is_whitespace)
+                && !address.contains(['@', '/', '\\', '#', '?']),
+            "Укажите адрес панели и порт агентов"
+        );
+        let parsed = url::Url::parse(&format!("https://{address}"))?;
+        ensure!(
+            parsed.host().is_some()
+                && parsed.path() == "/"
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "Укажите адрес панели и порт агентов"
+        );
+        let port = parsed
+            .port()
+            .context("Укажите фактический порт подключения агентов")?;
+        ensure!(port >= 1024, "Для агентов нужен непривилегированный порт");
+        Ok((name, address, port))
+    }
+
     pub async fn manage(&self, op: &str, data: Value) -> Result<Value> {
         match op {
             "invite" => {
                 let _guard = self.admission.lock().await;
-                let name = text(&data, "name")?.trim().to_owned();
-                ensure!(
-                    !name.is_empty() && name.len() <= 80 && !name.contains(['\r', '\n']),
-                    "Некорректное имя узла"
-                );
-                let address = text(&data, "address")?;
-                let parsed = url::Url::parse(&format!("https://{address}"))?;
-                ensure!(
-                    parsed.username().is_empty()
-                        && parsed.password().is_none()
-                        && parsed.host().is_some()
-                        && parsed.path() == "/"
-                        && parsed.query().is_none()
-                        && parsed.fragment().is_none(),
-                    "Укажите адрес панели и порт агентов"
-                );
-                let port = parsed.port_or_known_default().context("Не указан порт")?;
+                let (name, address, port) = Self::invitation(&data)?;
+                let name = name.to_owned();
+                if let Some(expected) = data.get("revision") {
+                    ensure!(
+                        expected == &self.listener_status().await?["revision"],
+                        "Состав подключений изменился. Проверьте приглашение заново"
+                    );
+                }
                 let ip = if data["local"] == true {
                     "127.0.0.1"
                 } else {

@@ -185,7 +185,7 @@ export async function infrastructure(signal) {
     view: html`<div class="col">
       <div class="spread wrap">
         <div class="actions">
-          ${button('go', limited() ? 'Обзор' : 'Все серверы', { id: limited() ? 'overview' : 'nodes' })}${button('retry', 'Обновить', { symbol: 'rotate' })}
+          ${button('go', limited() ? 'Обзор' : 'Серверы', { id: limited() ? 'overview' : 'nodes' })}${button('retry', 'Обновить', { symbol: 'rotate' })}
         </div>
         ${button('map-choose', 'Выбрать объект', { kind: 'primary', disabled: !list.length })}
       </div>

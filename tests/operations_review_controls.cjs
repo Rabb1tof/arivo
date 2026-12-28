@@ -227,6 +227,61 @@ module.exports = async function operationsReview(browser) {
       'ok  a late one-time reply or approval leaves a review warning without a secret or duplicate request',
     );
 
+    const agentCode = 'ephemeral-fixture-invitation';
+    const invitation = {
+      id: 'connect',
+      operation_id: 'connect',
+      kind: 'key',
+      actor: 'Access operator',
+      node: 'local',
+      operation: 'panel.invite',
+      created: now,
+      expires: now + 600,
+      state: 'pending',
+      can_decide: true,
+      title: 'Пригласить сервер',
+      summary: { Панель: 'example.test:8732' },
+    };
+    let sent = 0;
+    await intercept('panel/inbox', () => ({
+      unread: 0,
+      decisions: sent ? 0 : 1,
+      items: sent ? [] : [invitation],
+    }));
+    await intercept('panel/decision', (data) => {
+      assert.deepEqual(data, { id: 'connect', approve: true });
+      sent++;
+      return {
+        state: 'done',
+        node: 'local',
+        one_time: {
+          kind: 'agent',
+          code: agentCode,
+          expires: now + 600,
+          fingerprint: 'SHA256:fixture',
+          control: true,
+          updates: true,
+        },
+      };
+    });
+    await act('inbox').click();
+    await act('review-op').click();
+    assert.match(await by('dialog').innerText(), /example\.test:8732/);
+    await act('decide-yes').click();
+    await by('#invitation').waitFor();
+    assert.equal((await by('#invitation').inputValue()).trim(), agentCode);
+    assert.match(await by('dialog').innerText(), /arivo join --control --updates/);
+    await close();
+    assert.equal(sent, 1);
+    assert.ok(
+      !(
+        await page.evaluate(() =>
+          JSON.stringify([localStorage, sessionStorage, document.body.innerText]),
+        )
+      ).includes(agentCode),
+    );
+    console.log('ok  approving owner gets the exact invitation once and does not persist the code');
+
     await go('jobs');
     await by('[data-action=job-detail][data-id=retired]').click();
     await by('[data-probe-history]').filter({ hasText: 'Last confirmed probe' }).waitFor();
