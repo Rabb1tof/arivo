@@ -8,14 +8,14 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from http_smoke import Panel
+from http_smoke import Panel, code_for
 from ci_timing import measure
 
 
 def stoppable(command):
     """Run a fixed fixture command under a PID 1 that handles Docker's TERM."""
-    return (command + ' & child=$!; '
-            'trap \'kill -TERM "$child" 2>/dev/null || :; exit 0\' TERM; wait "$child"')
+    return ('trap \'kill -TERM "$!" 2>/dev/null || :; exit 0\' TERM; '
+            + command + ' & wait "$!"')
 
 
 def check_stop_signals():
@@ -73,6 +73,19 @@ def connect(base="http://127.0.0.1:8731"):
 
 def mutate(p, operation, expected=200, **args):
     return p.node(operation, dict(request_id=str(uuid.uuid4()), **args), expected=expected)
+
+
+def login_again(panel, path):
+    """Re-enter the disposable owner after a restart without replaying a code."""
+    owner = json.loads(path.read_text())
+    delay = (owner.get("otp_step", -1) + 1) * 30 + .1 - time.time()
+    if delay > 0:
+        time.sleep(delay)
+    owner["otp_step"] = int(time.time()) // 30
+    panel.token = panel.send("auth/login", dict(name="owner", password=owner["password"],
+                                               otp=code_for(owner["secret"])))["token"]
+    owner["token"] = panel.token
+    path.write_text(json.dumps(owner))
 
 
 def snapshot_log(p, target, lines=500):

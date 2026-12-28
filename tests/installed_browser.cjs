@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
-const { totp } = require('./otp.cjs');
+const { installedOtp } = require('./otp.cjs');
 async function run() {
   const hosted =
     process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_ENVIRONMENT === 'github-hosted';
@@ -85,7 +85,7 @@ async function run() {
     await page.goto(origin);
     await by('[data-form=login] [name=name]').fill('owner');
     await by('[name=password]').fill(cred.password);
-    await by('[name=otp]').fill(totp(cred.secret));
+    await by('[name=otp]').fill(await installedOtp(cred));
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
     await nav('settings');
@@ -711,10 +711,16 @@ async function run() {
     await shot('live-security');
     console.log('ok  browser_traffic_periods_and_security_source_filters');
     await nav('projects');
-    const gitProject = by('button[data-action=branches][data-id^="git"][data-id$=":prod"]').first();
+    // The split installation owns the Git project created and configured above.
+    // The separate, manually prepared lab still supplies its own Git project.
+    const gitProject = process.env.ARIVO_EXAMPLES
+      ? act('branches', 'single-' + project + ':prod')
+      : by('button[data-action=branches][data-id^="git"][data-id$=":prod"]').first();
     await gitProject.click();
     const rule = by('[data-form=rule]');
     await rule.waitFor();
+    if (process.env.ARIVO_EXAMPLES)
+      assert.equal(await rule.locator('select[name=mode]').inputValue(), 'existing');
     assert.equal(await rule.locator('input[name=rotate]').isChecked(), false);
     await rule.locator('select[name=mode]').selectOption('selected');
     await rule.locator('input[name=refs]').fill('dev');
@@ -738,6 +744,9 @@ async function run() {
     assert.deepEqual(errors, []);
     await saveCoverage();
     console.log('ok  browser_stop_and_remove_child_keep_parent');
+  } catch (error) {
+    await require('./ui_runner.cjs').failureEvidence(browser, 'installed');
+    throw error;
   } finally {
     await browser.close();
   }
