@@ -28,6 +28,7 @@ import {
   bytes,
   number,
   stamp,
+  reference,
   card,
   confirmAction,
   toast,
@@ -921,6 +922,7 @@ onChange('launch-method', (_, el) => {
   sync(el.form);
 });
 async function preview(f) {
+  invalidatePreview(f);
   const config = model(f);
   const payload = payloadFor(f, config);
   const [target] = selected(f);
@@ -969,10 +971,14 @@ async function preview(f) {
     throw Error('Заполните обязательные переменные · ' + result.missing.join(', '));
   }
   const resolved = model(f);
+  const revision = resolved.repo && !f.recipe ? result.revision : '';
+  if (resolved.repo && !f.recipe && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision || ''))
+    throw Error('Сервер не подтвердил коммит Git. Обновите агент и проверьте репозиторий заново.');
   paint(
     '#map-preview',
     html`<div class="domainExample">
       <b>${f.recipe ? f.recipe.name + ' · ' + f.recipe.version : 'Изменения при деплое'}</b>
+      ${revision ? html`<div data-reviewed-commit><span>Коммит Git</span>${reference(revision)}</div>` : ''}
       ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
       ${(f.existing || result.build_review || resolved.log_rotation || Object.keys(result.deployment_review || {}).some((key) => key.startsWith('Логи Compose'))) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
       ${f.existing && resolved.log_rotation && JSON.stringify(f.initial?.log_rotation) !== JSON.stringify(resolved.log_rotation) ? html`<small class="warn">После подтверждения приложение перезапустится. Старые логи контейнеров могут стать недоступны.</small>` : ''}
@@ -1003,8 +1009,9 @@ async function preview(f) {
   if (result.hash) f.dataset.hash = result.hash;
   if (result.build_review) f.dataset.buildReview = result.build_review;
   else delete f.dataset.buildReview;
-  if (result.revision && f.existing && config.repo) f.dataset.revision = result.revision;
+  if (revision) f.dataset.revision = revision;
   return (
+    !!revision ||
     !!f.personal ||
     !!result.build_review ||
     !!resolved.log_rotation ||
@@ -1107,10 +1114,7 @@ onForm('deploy', async (data, f) => {
         throw Error('Настройки изменились. Проверьте путь ещё раз.');
     }
     if (
-      (draft.method === 'compose' ||
-        draft.ports?.length ||
-        draft.log_rotation ||
-        ((f.existing || draft.method === 'docker') && draft.repo)) &&
+      (draft.method === 'compose' || draft.ports?.length || draft.log_rotation || draft.repo) &&
       f.dataset.preview !== 'confirmed'
     ) {
       note.textContent = 'Проверяем настройки. Запуск ещё не начался.';
@@ -1144,7 +1148,11 @@ onForm('deploy', async (data, f) => {
         ...payloadFor(f, config),
         preview: f.dataset.hash,
         ...(f.dataset.buildReview ? { reviewed_builds: f.dataset.buildReview } : {}),
-        ...(f.dataset.revision ? { reviewed_revision: f.dataset.revision } : {}),
+        ...(f.dataset.revision
+          ? f.existing
+            ? { reviewed_revision: f.dataset.revision }
+            : { placement_revision: f.dataset.revision, manual_create: true }
+          : {}),
       },
       config,
       targets[0],

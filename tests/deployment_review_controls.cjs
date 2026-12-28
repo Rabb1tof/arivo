@@ -681,10 +681,98 @@ module.exports = async function deploymentReview(browser) {
       await by('#view:not([aria-busy]) .projectHeader').waitFor();
       assert.equal(deployments.length, 1);
       assert.deepEqual(deployments[0].config.log_rotation, { size_mib: 12, files: 3 });
+      await page.route(
+        origin + '/api/v1/panel/nodes',
+        (r) =>
+          r.fulfill({
+            json: [
+              { id: 'local', name: 'Local', local: true, control: true, online: true },
+              { id: 'edge', name: 'Edge', control: true, online: true, version: '0.18.0-rc.1' },
+            ],
+          }),
+        { times: 1 },
+      );
+      await click('transfer');
+      const transfer = by('[data-form=transfer]');
+      await transfer.locator('[name=additional][value=edge]').check();
+      const copy = transfer.locator('[name=copy_only]');
+      await copy.waitFor();
+      assert.equal(await copy.isChecked(), false);
+      await copy.check();
+      await transfer.locator('[name=data_ready]').check();
+      await transfer.locator('[type=submit]').click();
+      await by('[data-form=start-placement]').filter({ hasText: 'Независимая копия' }).waitFor();
+      assert.equal(api.commands('panel/placement-review').at(-1).mode, 'copy');
+      await page.keyboard.press('Escape');
+      console.log(
+        'ok  a private app on an earlier agent can be copied without offering a source stop',
+      );
       assert.deepEqual(reads, ['docker:external', 'docker:web', 'docker:helper', 'docker:front']);
       console.log(
         'ok  Docker and Compose retention displays actual settings and applies only a fresh reviewed deployment',
       );
+    }
+    {
+      const commits = [],
+        launches = [];
+      const url = origin + '/api/v1/nodes/local/';
+      await page.route(url + 'preview', (r) => {
+        const revision =
+          commits.length === 0 ? '' : commits.length === 1 ? 'a'.repeat(40) : 'b'.repeat(64);
+        commits.push(revision);
+        return r.fulfill({
+          json: {
+            revision,
+            changes: [],
+            service: 'Dockerfile',
+            build_review: '7'.repeat(64),
+            deployment_review: { Сборка: 'Dockerfile' },
+          },
+        });
+      });
+      await page.route(url + 'deploy', (r) => {
+        launches.push(r.request().postDataJSON());
+        return r.fulfill({
+          json: {
+            id: 'fresh:prod',
+            version: 'fresh',
+            publish: 0,
+            domains: [],
+            runtime: { running: true },
+          },
+        });
+      });
+      await page.goto(origin + '/#deploy');
+      await by('[data-action=source-kind][data-id=git]').click();
+      const f = by('#deploy-form');
+      await f.locator('[name=project]').fill('fresh');
+      await f.locator('[name=repo]').fill('https://code.example.test/team/worker.git');
+      await f.locator('[name=method]').selectOption('docker', { force: true });
+      await f.locator('[name=source]').fill('Dockerfile');
+      const launch = f.locator('[type=submit]');
+      await launch.click();
+      await f.locator('[role=alert]').filter({ hasText: 'не подтвердил коммит' }).waitFor();
+      assert.equal(launches.length, 0);
+      assert.equal(await f.getAttribute('data-preview'), null);
+      await launch.click();
+      const revision = by('#map-preview [data-reviewed-commit]');
+      await revision.locator('summary').waitFor();
+      await revision.locator('summary').click();
+      assert.equal(await revision.locator('code').textContent(), commits[1]);
+      await by('[data-action=editor-mode][data-id=pro]').click();
+      await f.locator('[name=branch]').fill('stable');
+      assert.equal(await revision.count(), 0);
+      await launch.click();
+      await revision.locator('summary').waitFor();
+      assert.equal(launches.length, 0);
+      await Promise.all([page.waitForRequest(url + 'deploy'), launch.click()]);
+      await f.waitFor({ state: 'detached' });
+      assert.equal(launches.length, 1);
+      assert.equal(launches[0].placement_revision, 'b'.repeat(64));
+      assert.equal(launches[0].manual_create, true);
+      assert.equal(launches[0].reviewed_builds, '7'.repeat(64));
+      assert.equal(launches[0].reviewed_revision, undefined);
+      console.log('ok  a new Git deployment shows and sends only the latest reviewed SHA');
     }
     api.check();
     await hits();

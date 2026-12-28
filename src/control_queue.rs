@@ -110,7 +110,18 @@ impl Receipt {
         expected: Option<&'static str>,
         message: String,
     ) -> Result<()> {
-        let append = crate::store::Store::event_writer("operation", None, message, Value::Null);
+        let key = self.id.to_string();
+        let actor = match self.kind.as_str() {
+            "key" => "api",
+            "trigger" => "scheduler",
+            _ => "member",
+        };
+        let outcome = match self.state.as_str() {
+            "unknown" => Some((key.as_str(), actor, "unknown")),
+            "failed" => Some((key.as_str(), actor, "failed")),
+            _ => None,
+        };
+        let append = crate::store::Store::event_writer("operation", outcome, message, Value::Null);
         let next = self.clone();
         let key = format!("receipt:{}", self.id);
         s.node
@@ -144,10 +155,10 @@ impl Receipt {
             self.actor,
             self.node,
             self.title,
-            if self.state == "done" {
-                "выполнено"
-            } else {
-                "ошибка"
+            match self.state.as_str() {
+                "done" => "выполнено",
+                "unknown" => "не получено подтверждение, нужна сверка результата",
+                _ => "ошибка",
             }
         );
         for delay in [0, 100, 250, 600] {
@@ -282,6 +293,7 @@ fn summary(data: &Value) -> Value {
 struct Checked {
     stamp: String,
     revision: String,
+    cleanup_revision: Option<String>,
     review: Value,
     builds: Option<String>,
 }
@@ -416,6 +428,11 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         } else if op.name == "bind-domains" {
             bail!("Инстанс не найден. Обновите список проектов");
         }
+    }
+    if op.name == "save-cleanup" {
+        let current = node_call(s, node, "cleanup-policy", json!({})).await?;
+        state["launch"] = crate::cleanup::Policy::review(&current, data)?;
+        state["cleanup_revision"] = current["revision"].clone();
     }
     if op.name == "access-log-save" {
         let status = node_call(s, node, "access-log-settings", json!({})).await?;
@@ -575,6 +592,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
     Ok(Checked {
         stamp: digest(state.to_string()),
         revision: state["review"][1].as_str().unwrap_or_default().into(),
+        cleanup_revision: state["cleanup_revision"].as_str().map(str::to_owned),
         review: state["launch"].take(),
         builds: state["builds"].as_str().map(str::to_owned),
     })
@@ -735,6 +753,7 @@ async fn prepare(
             "reviewed_revision",
             "reviewed_builds",
             "placement_revision",
+            "manual_create",
             "guard_launch",
             "delegated",
         ] {
@@ -744,6 +763,7 @@ async fn prepare(
     let Checked {
         stamp,
         revision,
+        cleanup_revision,
         review,
         builds,
     } = if mode == Mode::Ask {
@@ -1078,7 +1098,12 @@ async fn prepare(
             details["Каталог"] = state["available"]["label"].clone();
         }
     }
-    if op.name == "access-log-save" {
+    if let Some(revision) = cleanup_revision {
+        // Compare again while committing on the executor. Another tab can
+        // change the policy after the approval snapshot was read.
+        data["expected_revision"] = json!(revision);
+        details = review;
+    } else if op.name == "access-log-save" {
         // Only the validated, complete policy describes the requested scope.
         // Generic summaries cap arrays at 32 items and call revision a commit.
         ensure!(review.is_object(), "Заново проверьте настройки журнала");
@@ -1226,7 +1251,12 @@ async fn run(
             Ok::<_, anyhow::Error>(value)
         }
         .await;
-        record.state = if result.is_ok() { "done" } else { "failed" }.into();
+        record.state = match &result {
+            Ok(_) => "done",
+            Err(e) if e.is::<crate::broker::MissingMutationReply>() => "unknown",
+            Err(_) => "failed",
+        }
+        .into();
         if let Ok(value) = &result {
             // The one-time response may include private parameters. Keep only
             // status fields and a reference to the resulting object for retries.
@@ -1257,6 +1287,8 @@ async fn run(
                 out["healthy"] = value["healthy"].clone();
             }
             record.result = Some(out)
+        } else if record.state == "unknown" {
+            record.result = Some(json!({"error":VERIFY_RESULT}));
         } else {
             record.result =
                 Some(json!({"error":"Операция не выполнена. Проверьте права, версию и журнал."}))

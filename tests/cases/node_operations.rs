@@ -79,6 +79,59 @@ async fn matching_writes_share_one_broker_response_and_original_audit() -> Resul
 }
 
 #[tokio::test]
+async fn lost_executor_reply_keeps_the_same_unknown_result_without_resubmitting() -> Result<()> {
+    let (_dir, node, listener) = fixture()?;
+    node.db
+        .save(
+            "instance:demo:prod",
+            &json!({
+                "config":{"project":"demo","instance":"prod","method":"docker"},
+                "runtime": Runtime::default()
+            }),
+        )
+        .await?;
+    node.sync_instances
+        .store(false, std::sync::atomic::Ordering::Release);
+    let id = uuid::Uuid::new_v4();
+    let request = json!({"request_id":id,"id":"demo:prod","action":"start"});
+    let admission = node
+        .write_operation("lifecycle", request.clone(), true)
+        .await?;
+    assert_eq!(admission["accepted"], true);
+    let (stream, task) = timeout(LIMIT, packet(&listener)).await??;
+    assert!(matches!(task, Task::Lifecycle { .. }));
+    drop(stream);
+    let query = json!({"id":id});
+    timeout(LIMIT, async {
+        while node.project_result(&query).await?["state"] == "running" {
+            tokio::task::yield_now().await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(node.project_result(&query).await?["state"], "unknown");
+    let retry = node
+        .write_operation("lifecycle", request, true)
+        .await
+        .unwrap_err();
+    assert!(retry.is::<crate::broker::MissingMutationReply>());
+    assert_eq!(
+        serde_json::to_value(node.tasks.list())?[0]["state"],
+        "unknown"
+    );
+    assert_eq!(
+        node.db.events(Some("error".into()), 10).await?[0]["outcome"],
+        "unknown"
+    );
+    assert!(
+        timeout(Duration::from_millis(60), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn duplicate_start_observes_one_failure_even_after_disconnect() -> Result<()> {
     let (_dir, node, listener) = fixture()?;
     node.db

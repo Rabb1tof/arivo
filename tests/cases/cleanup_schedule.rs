@@ -28,7 +28,12 @@ async fn answer(server: &UnixListener, remove: bool, reply: Value) -> Result<()>
     let task: Task = serde_json::from_slice(&read_packet(&mut client).await?)?;
     match task {
         Task::Cleanup { confirm: None, .. } => assert!(!remove),
-        Task::AutoCleanup { rules, confirm } => {
+        Task::AutoCleanup {
+            rules,
+            confirm,
+            deadline,
+        } => {
+            assert_eq!(deadline % 60, 0);
             assert!(rules.automatic() && remove);
             assert_eq!(confirm, "receipt");
         }
@@ -79,6 +84,8 @@ async fn moscow_1747_claims_once_and_shows_empty_and_delayed_reports() -> Result
     assert_eq!(record["journal"], true);
     assert!(field(record, "message").contains("18:11 МСК"));
     assert!(field(record, "message").contains("заранее неизвестен"));
+    assert!(field(record, "message").contains("4 КиБ"));
+    assert!(field(record, "message").contains("ещё 4"));
     Ok(())
 }
 
@@ -274,7 +281,8 @@ async fn expired_preview_and_empty_auto_never_dispatch_delete_but_journal_action
     assert_eq!(last["count"], 1);
     assert_eq!(last["journal_done"], true);
     assert_eq!(last["journal_freed"], 42);
-    assert!(field(last, "message").contains("42 байт"));
+    assert!(field(last, "message").contains("42 Б"));
+    assert!(!field(last, "message").contains("0 Б"));
     Ok(())
 }
 

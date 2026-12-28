@@ -2,6 +2,62 @@ use super::*;
 use crate::util::digest;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
+#[tokio::test]
+async fn late_agent_reconnect_checks_the_recovered_set_without_the_staging_directory() -> Result<()>
+{
+    for rollback in [false, true] {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let working = tempfile::Builder::new()
+            .prefix("update-")
+            .tempdir_in(root)?;
+        let stage = working.path().to_owned();
+        let saved = stage.join("before");
+        let binary = root.join("installed");
+        let next = stage.join("download");
+        let live_db = root.join("arivo.sqlite");
+        fs::write(&live_db, "current")?;
+        fs::write(&binary, "B")?;
+        snapshot(&saved, &binary, root)?;
+        mark_compatible(&saved)?;
+        fs::write(&next, "C")?;
+        let id = Uuid::new_v4();
+        switching::begin(root, &stage, id, &next, rollback)?;
+        copy_binary(&next, &binary)?;
+        fs::write(&live_db, "new state")?;
+        recover(root, working, async { Ok(()) }, |emergency| {
+            if rollback {
+                rollback_binary(emergency, &binary)?;
+            } else {
+                restore(emergency, &binary, root)?;
+            }
+            switching::restored(root)
+        })
+        .await?;
+        assert!(!stage.exists());
+        assert_eq!(
+            fs::read_to_string(&live_db)?,
+            if rollback { "new state" } else { "current" }
+        );
+        // An offline agent timed out on both starts. After reconnect only
+        // the saved proof and installed executable may be relied upon.
+        record_failure(root, id, &anyhow::anyhow!("health timeout"))?;
+        assert!(switching::guard(root).is_err());
+        fs::write(&binary, "other")?;
+        assert!(switching::finish(root, &binary).is_err());
+        fs::write(&binary, "B")?;
+        let backup = root.join("update-recovery/arivo.sqlite");
+        fs::write(&backup, "incorrect")?;
+        assert!(switching::finish(root, &binary).is_err());
+        fs::write(&backup, "current")?;
+        fs::write(&live_db, "newer owners")?;
+        switching::finish(root, &binary)?;
+        switching::guard(root)?;
+        assert_eq!(status(root)?["last"]["state"], "reverted");
+        assert_eq!(fs::read_to_string(live_db)?, "newer owners");
+    }
+    Ok(())
+}
 
 #[test]
 fn rollback_rejects_unproven_versions_and_keeps_current_policies_and_agent() -> Result<()> {

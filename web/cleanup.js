@@ -28,7 +28,7 @@ import {
   summaryBytes,
 } from './cleanup-rules.js';
 
-let policy, report, supported;
+let policy, report, supported, revision;
 const moscow = new Intl.DateTimeFormat('ru-RU', {
   timeZone: 'Europe/Moscow',
   day: 'numeric',
@@ -48,6 +48,9 @@ const statuses = {
   unknown: 'Требуется сверка',
 };
 
+// The durable notification also includes the time, shown separately here.
+const details = (message, label = false) =>
+  message?.replace(/^(Автоочистка|Отчёт) · \d\d:\d\d МСК · /, label ? '$1 · ' : '');
 function timing(info) {
   const p = info.policy;
   const last = info.schedule?.last;
@@ -72,7 +75,7 @@ function timing(info) {
               class="${['done', 'empty'].includes(last.state) ? 'good' : last.state === 'running' ? '' : 'gold'}"
               >${statuses[last.state] || 'Проверьте журнал'}</b
             >
-            <span class="break">${last.message}</span>
+            <span class="break">${details(last.message)}</span>
           </div>`
         : p.mode !== 'off' && info.schedule
           ? html`<small>Результат появится здесь после первого запуска.</small>`
@@ -80,7 +83,7 @@ function timing(info) {
     }`;
 }
 const historyList = (list) =>
-  html`${list?.length ? list.map((j) => html`<div class="list-row"><span class="break">${j.message}</span><small>${when(j.ts)}</small></div>`) : html`<small>Здесь появятся отчёты, результаты очистки и изменения расписания.</small>`}`;
+  html`${list?.length ? list.map((j) => html`<div class="list-row"><span class="break">${details(j.message, true)}</span><small>${when(j.ts)}</small></div>`) : html`<small>Здесь появятся отчёты, результаты очистки и изменения расписания.</small>`}`;
 function scope(p) {
   const files = [4, 5, 6, 0, 1, 2, 3]
     .filter((i) => ageOf(p, i))
@@ -138,6 +141,7 @@ export async function cleanup(signal) {
   if (signal.aborted || node !== state.node) return;
   policy = info.policy;
   supported = !!info.server_sources;
+  revision = info.revision;
   report = null;
   const config = button('cleanup-config', 'Настроить очистку', { symbol: 'settings' });
   const view = html`<section class="card pad col spaceHead">
@@ -203,7 +207,7 @@ export async function cleanup(signal) {
     try {
       const data = await call('cleanup-policy', {}, signal, node);
       if (node !== state.node || signal.aborted) return;
-      if (JSON.stringify(data.policy) !== JSON.stringify(policy)) {
+      if (data.revision !== revision || JSON.stringify(data.policy) !== JSON.stringify(policy)) {
         if ($('#modal').open) {
           $('#clean-stale').textContent =
             'Правила изменились. Сверьте настройки после закрытия окна.';
@@ -243,7 +247,7 @@ export async function cleanup(signal) {
   };
 }
 on('clean-docker', () => go('services', 'docker'));
-on('cleanup-config', () => editRules(policy, supported));
+on('cleanup-config', () => editRules(policy, supported, revision));
 on('preview-clean', async (_, buttonEl) => {
   const node = state.node;
   const before = $('#modal').firstElementChild;
@@ -305,6 +309,7 @@ on('preview-clean', async (_, buttonEl) => {
         <b id="clean-count">Действий · ${items.length}</b
         ><span id="clean-sum">${summaryBytes(report.bytes, report.journal)}</span>
       </div>
+      ${report.protected_work ? html`<small>Рабочие каталоги systemd с возможными данными · ${report.protected_work}. Они исключены из очистки.</small>` : ''}
       ${extra(report)}
       ${report.remaining ? html`<small>Осталось ещё ${report.remaining}. После очистки откройте следующий предпросмотр.</small>` : ''}
       ${items.length && policy.mode === 'report' ? html`<small>В режиме отчёта удаление отключено.</small>` : ''}

@@ -285,6 +285,9 @@ class Workflow(PanelCase):
         self.assertEqual(cancelled["state"],"cancelled")
 
 
+DROP_REPLY = object()
+
+
 class FakeExecutor:
     """Only deterministic inventory and receipts. No Docker or system calls."""
 
@@ -383,7 +386,10 @@ class FakeExecutor:
                     return
                 msg=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
                 try:
-                    value=dict(data=target.response(msg))
+                    answer=target.response(msg)
+                    if answer is DROP_REPLY:
+                        return
+                    value=dict(data=answer)
                 except ValueError as exc:
                     value=dict(error=str(exc))
                 response=json.dumps(value).encode()
@@ -1150,6 +1156,101 @@ class Controlled(PanelCase):
         self.wait_plan("done")
         self.assertEqual(self.engine.actions,["package-upgrade"])
         self.assertNotEqual(sent[0],rejected[0])
+
+    def test_sent_delegated_deploy_loses_reply_without_repeating_the_request(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import socket
+        from agent_scenarios import agent, join
+        remote, sock = self.executor("decision.sock")
+        remote.features.append("apps")
+        with socket.socket() as available:
+            available.bind(("127.0.0.1",0))
+            address=f"127.0.0.1:{available.getsockname()[1]}"
+        invite=self.panel("invite",name="workbench",address=address,local=True,control=True,updates=False)
+        join(self.home,invite["code"],"--control")
+        started,release=threading.Event(),threading.Event()
+        previous=remote.response
+        sent=[]
+        def intercept(msg):
+            if msg["op"]=="preview":
+                return dict(deployment_review={"Образ":"demo:stable"},changes=[],service="demo")
+            if msg["op"]=="deploy":
+                sent.append(msg["config"]["project"])
+                started.set()
+                if not release.wait(25):
+                    raise ValueError("fixture wait exceeded")
+                return DROP_REPLY
+            return previous(msg)
+        remote.response=intercept
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with agent(self.home,"--broker",sock):
+                    for _ in range(150):
+                        peer=next((v for v in self.panel("nodes") if v["id"]!="local" and v["online"] and v["snapshot"]["ts"]),None)
+                        if peer: break
+                        time.sleep(.1)
+                    self.assertTrue(peer)
+                    rights=policy(zones=["applications"],rights=["read","install"],mode="ask",
+                                  targets=[dict(node=peer["id"])])
+                    key=self.panel("api-keys",action="create",name="worker",policy=rights)["token"]
+                    path="control/nodes/"+peer["id"]+"/deploy"
+                    data=operation(config=dict(project="worker",instance="prod",method="docker",
+                                   source="demo:stable",env={"TOKEN":"not-in-receipt"}))
+                    proposal=machine(self.owner,key,path,data,202)
+                    identifier=proposal["operation_id"]
+                    decision=dict(id=identifier,approve=True)
+                    pending=pool.submit(self.owner.send,"panel/decision",decision)
+                    self.assertTrue(started.wait(10))
+                # The agent is now offline. Its executor already accepted the
+                # only command, and no completion can reach this connection.
+            finally:
+                release.set()
+            result=pending.result(timeout=12)
+        self.assertEqual(result["state"],"unknown")
+        self.assertEqual(machine(self.owner,key,"control/operations/"+identifier)["state"],"unknown")
+        self.assertEqual(machine(self.owner,key,path,data)["state"],"unknown")
+        self.panel("decision",400,**decision)
+        inbox=self.panel("inbox")
+        row=next(i for i in inbox["items"] if i.get("operation_id")==identifier)
+        self.assertEqual(row["state"],"unknown")
+        self.assertFalse(row["can_decide"])
+        self.assertEqual(sent,["worker"])
+        with sqlite3.connect(self.db) as db:
+            audit=db.execute("SELECT outcome,message FROM events WHERE kind='operation' ORDER BY id DESC LIMIT 1").fetchone()
+            saved=db.execute("SELECT v FROM kv WHERE k=?",("receipt:"+identifier,)).fetchone()[0]
+        self.assertEqual(audit[0],"unknown")
+        self.assertIn("свер",audit[1])
+        self.assertNotIn("not-in-receipt",saved+json.dumps(row))
+
+    def test_unconfirmed_restart_is_distinct_from_an_explicit_executor_error(self):
+        original=self.engine.response
+        def uncertain(msg):
+            if msg["op"]=="auto_restart":
+                self.engine.restarts+=1
+                return DROP_REPLY
+            if msg["op"]=="preview":
+                return dict(deployment_review={"Образ":"demo:stable"},changes=[],service="demo")
+            if msg["op"]=="deploy":
+                raise ValueError("explicit refusal")
+            return original(msg)
+        self.engine.response=uncertain
+        row=self.check_rule(self.restart(ask=True))
+        decision=self.panel("decision",id=row["pending"],approve=True)
+        self.assertEqual(decision["state"],"unknown")
+        current=self.panel("trigger-list",node="local")["items"][0]
+        self.assertEqual(current["last"]["status"],"unknown")
+        self.assertIn("Сверьте",current["last"]["message"])
+        self.assertNotIn("не выполнено",current["last"]["message"])
+        self.check_rule(current)
+        self.panel("decision",400,id=row["pending"],approve=True)
+        self.assertEqual(self.engine.restarts,1)
+        rights=policy(zones=["applications"],rights=["read","install"],mode="ask")
+        key=self.panel("api-keys",action="create",name="denied",policy=rights)["token"]
+        path="control/nodes/local/deploy"
+        data=operation(config=dict(project="trial",instance="prod",method="docker",source="demo:stable"))
+        proposal=machine(self.owner,key,path,data,202)
+        self.panel("decision",400,id=proposal["operation_id"],approve=True)
+        self.assertEqual(machine(self.owner,key,path,data)["state"],"failed")
 
     def test_unknown_broker_outcome_never_reissues_a_write(self):
         server=dict(node="local",packages=["tree:amd64"])

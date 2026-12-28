@@ -710,6 +710,7 @@ async fn obsolete_publication_is_refused_by_editor_api_and_locked_executor_even_
         None,
         None,
         crate::runtime::Launch {
+            manual_create: false,
             automatic_from: None,
             guard_launch: false,
             reviewed_builds: None,

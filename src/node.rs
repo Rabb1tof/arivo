@@ -397,7 +397,9 @@ impl Node {
             return Ok(json!({"state":if active {"running"}else{"unknown"}}));
         };
         let result: Value = serde_json::from_str(&value)?;
-        Ok(if let Some(error) = result.get("error") {
+        Ok(if result["unknown"] == true {
+            json!({"state":"unknown"})
+        } else if let Some(error) = result.get("error") {
             json!({"state":"failed","error":error})
         } else {
             json!({"state":"done","result":result["ok"]})
@@ -609,6 +611,10 @@ impl Node {
                 action != "ssh-password-apply",
                 "Этот запрос смены пароля уже обработан. Проверьте пользователя перед новой операцией"
             );
+            ensure!(
+                record["unknown"] != true,
+                crate::broker::MissingMutationReply
+            );
             if let Some(message) = record["error"].as_str() {
                 bail!("{message}")
             }
@@ -657,6 +663,19 @@ impl Node {
                 json!({"ok":{"ok":true,"applied":true,"repeat":true}})
             }
             Ok(v) => json!({"ok":v}),
+            Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
+                if !matches!(action.as_str(), "deploy" | "lifecycle" | "service-control") {
+                    let _ = self
+                        .db
+                        .record(
+                            "error",
+                            Some((target.as_deref().unwrap_or(&action), "owner", "unknown")),
+                            "Нет подтверждения операции. Сверьте фактическое состояние",
+                        )
+                        .await;
+                }
+                json!({"unknown":true,"error":crate::broker::MissingMutationReply.to_string()})
+            }
             Err(e) => {
                 // Deploy and lifecycle errors already have an instance-specific entry.
                 if crate::trace::Trace::current().reason.is_none() {
@@ -718,7 +737,16 @@ impl Node {
                 }
             }
         };
-        self.db.finish_operation(key, fingerprint, record).await?;
+        let finished = self.db.finish_operation(key, fingerprint, record).await;
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::broker::MissingMutationReply>())
+        {
+            finished.context(crate::broker::MissingMutationReply)?;
+        } else {
+            finished?;
+        }
         result
     }
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {

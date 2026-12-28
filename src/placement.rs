@@ -273,6 +273,38 @@ fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
     Ok(release.to_owned())
 }
 
+fn private_containers(
+    method: Method,
+    domains: &[String],
+    publish: u16,
+    ports: &[crate::deploy::ContainerPort],
+) -> bool {
+    method != Method::Systemd
+        && domains.is_empty()
+        && publish == 0
+        && !ports.iter().any(|port| port.public)
+}
+
+pub(crate) fn require_image_proof(version: &str) -> Result<()> {
+    let required = semver::Version::parse("0.18.0-rc.2")?;
+    ensure!(
+        semver::Version::parse(version).is_ok_and(|v| v >= required),
+        "Для переноса контейнеров без публичных адресов обновите агент назначения до 0.18.0-rc.2 или новее. Для независимого запуска выберите копирование"
+    );
+    Ok(())
+}
+
+fn check_move_destination(nodes: &Value, id: &str) -> Result<()> {
+    if id != "local" {
+        let row = nodes
+            .as_array()
+            .and_then(|list| list.iter().find(|r| r["id"] == id))
+            .context("Сервер не подключён")?;
+        require_image_proof(field(row, "version"))?;
+    }
+    Ok(())
+}
+
 impl Plan {
     async fn verify_destination(
         &self,
@@ -292,7 +324,8 @@ impl Plan {
             current || !public,
             "Для проверки публикации обновите агент назначения до версии 0.18 или новее. Источник продолжает работать"
         );
-        let needs_image_proof = !public && self.method != Method::Systemd;
+        let needs_image_proof =
+            private_containers(self.method, &self.domains, self.publish, &self.ports);
         let upgrade = "Обновите агент назначения до 0.18.0-rc.2 или новее для проверки образов. Источник продолжает работать";
         ensure!(current || !needs_image_proof, upgrade);
         let mut query = json!({"id":self.instance,"release":release});
@@ -493,6 +526,16 @@ impl Placements {
             input.config,
         )
         .await?;
+        if input.mode == Mode::Move
+            && private_containers(
+                config.method,
+                &config.domains,
+                config.publish,
+                &config.ports,
+            )
+        {
+            check_move_destination(&nodes, &steps[0].node)?;
+        }
         let mut failures = Vec::new();
         let mut ready = Vec::new();
         for step in &mut steps {
@@ -664,8 +707,13 @@ impl Placements {
             "Проверка устарела. Проверьте серверы заново"
         );
         let nodes = fleet.nodes(node).await?;
+        let private_move = plan.mode == Mode::Move
+            && private_containers(plan.method, &plan.domains, plan.publish, &plan.ports);
         for dest in &plan.targets {
             server_name(&nodes, &dest.node)?;
+            if private_move {
+                check_move_destination(&nodes, &dest.node)?;
+            }
         }
         if let Some(src) = &plan.source {
             server_name(&nodes, src)?;
@@ -718,10 +766,18 @@ impl Placements {
                 let mut receipt = None;
                 let result = async {
                     let fingerprint = Node::operation_hash("deploy", &data)?;
-                    let answer = command(&node, &fleet, &target.node, "deploy", data).await;
+                    let answer = if private_move && target.node != "local" {
+                        // This last check is bound to the exact link carrying
+                        // the deployment, not to an earlier inventory.
+                        fleet
+                            .call_guarded(&target.node, "deploy", &data, true)
+                            .await
+                    } else {
+                        command(&node, &fleet, &target.node, "deploy", data).await
+                    };
                     if answer
                         .as_ref()
-                        .is_err_and(|e| e.is::<crate::fleet::MissingDeployReply>())
+                        .is_err_and(|e| e.is::<crate::broker::MissingMutationReply>())
                     {
                         receipt = Some(fingerprint);
                     }

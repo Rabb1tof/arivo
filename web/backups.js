@@ -20,7 +20,7 @@ import {
   bytes,
   facts,
 } from './components.js';
-import { state, call, mutate, go, refresh, signedIn } from './client.js';
+import { state, call, mutate, go, refresh, signedIn, backgroundRefresh } from './client.js';
 import { review } from './packages.js';
 import { nodeName } from './targets.js';
 import { allowed } from './member-access.js';
@@ -33,6 +33,31 @@ const supported = (info) => info.backup_protocol === 2 && info.data_verification
 const upgrade =
   'Обновите агент Arivo до 0.18.0-rc.2 или новее. До обновления доступен просмотр прежних копий.';
 const trimWarning = 'Очистка старых снимков не завершена. Повторите только очистку.';
+
+// Keep a confirmed copy independent of the dialog, but never start a second
+// action under a different server selection or a new login in the same tab.
+const copies = new Map();
+const copyKey = (node, id) => node + '/' + id;
+globalThis.addEventListener?.('session-ended', () => copies.clear());
+globalThis.addEventListener?.('server-changing', () => {
+  for (const copy of copies.values()) copy.switched = true;
+});
+
+function updateCopy(copy, message, busy = false) {
+  if (copies.get(copy.key) !== copy) return;
+  copy.busy = busy;
+  copy.message = message;
+  if (!message) copies.delete(copy.key);
+  if (state.node !== copy.node || !signedIn()) return;
+  const notice = $('#backup-progress');
+  if (notice?.dataset.id === copy.id && notice.dataset.node === copy.node) {
+    notice.hidden = !message;
+    notice.textContent = message;
+    notice.classList.toggle('gold', !busy);
+    const action = $('#view [data-action=backup-start]');
+    if (action) action.disabled = busy;
+  }
+}
 
 // Keep the node and the actual source view, even when the opening button
 // lives inside a template dialog which the backup form will replace.
@@ -230,11 +255,24 @@ export async function backups(signal) {
     : 0;
   const ready = supported(info) && !info.index_error;
   const history = current && total && current.runtime?.lineage !== summary?.lineage;
+  const copy = copies.get(copyKey(node, id));
+  const confirmed =
+    copy?.snapshot && !copy.busy && rows.some((r) => r.snapshot === copy.snapshot && r.checked);
+  const message = !confirmed && copy?.destination === info.destination ? copy?.message : '';
   const controls =
     current && !readOnly && info.settings && info.installed && ready
-      ? html`<div class="actions">
-          ${primary('backup-start', 'Создать копию', 'plus', id)}${button('backup-schedule', 'По расписанию', { id })}
-        </div>`
+      ? html`<small
+            id="backup-progress"
+            role="status"
+            class="break ${copy?.busy ? '' : 'gold'}"
+            data-id="${id}"
+            data-node="${node}"
+            ${message ? '' : 'hidden'}
+            >${message || ''}</small
+          >
+          <div class="actions">
+            ${button('backup-start', 'Создать копию', { kind: 'primary', symbol: 'plus', id, disabled: !!copy?.busy })}${button('backup-schedule', 'По расписанию', { id })}
+          </div>`
       : '';
   const row = (r) =>
     html`<div
@@ -245,6 +283,7 @@ export async function backups(signal) {
     >
       <div class="col">
         <b>${stamp(r.created)} · ${bytes(r.bytes)}</b>
+        ${message && !copy.busy && copy.snapshot === r.snapshot ? html`<small class="gold">Этот снимок нужно проверить</small>` : ''}
         <small
           >Тома · ${r.volumes.length} · Дампы · ${r.exports.length} ·
           ${!supported(info) || r.recheck ? 'Повторно проверьте восстановление данных' : r.checked ? 'Данные проверены ' + stamp(r.checked) : r.verification?.services ? 'Службы запустились, данные не подтверждены' : r.verification?.archive ? 'Архив доступен, запуск не подтверждён' : 'Восстановление не проверено'}</small
@@ -574,7 +613,9 @@ function prepareCopy(origin, id, target, changed = false) {
         </p>
         ${toggle('verify', 'Сразу проверить восстановление', true)}
         <small
-          >Для проверки понадобится место под временную копию. После теста Arivo удалит её.</small
+          >Для проверки понадобится место под временную копию. После теста Arivo удалит её. После
+          начала копирования окно можно закрыть. Чтобы проверка запустилась, оставайтесь в этой
+          вкладке на выбранном сервере.</small
         >
         <span role="status" data-progress></span>`,
       changed ? 'Подтвердить новые условия и создать' : 'Создать копию',
@@ -584,56 +625,142 @@ function prepareCopy(origin, id, target, changed = false) {
 }
 on('backup-start', async (id, action) => {
   const origin = originOf(action);
+  const pending = copies.get(copyKey(origin.node, id));
+  if (pending?.busy) return toast(pending.message);
   const target = await inspectBackup(origin.node, id);
   if (origin.ready()) prepareCopy(origin, id, target);
 });
 
+function retryCheck(origin, id, saved, reason) {
+  origin.destination = origin.backup.destination;
+  openBackup(
+    origin,
+    'Копия сохранена',
+    form(
+      'backup-recover',
+      html`<p class="break">${name(id)} · ${stamp(saved.created)}</p>
+        <p class="gold break">Восстановление не подтверждено. ${reason}</p>
+        <small>Проверим тот же снимок в отдельной сети. Рабочее приложение продолжит работу.</small>
+        ${saved.retention_pending ? html`<small class="gold">${trimWarning}</small>` : ''}
+        <input type="hidden" name="instance" value="${id}" />
+        <span role="status"></span>
+        ${button('backup-finish', 'К списку копий', { id })}`,
+      'Повторить проверку',
+      saved.snapshot,
+    ),
+  );
+  $('#modal [type=submit]').focus();
+}
+
 onForm('backup-create', async (d, f, id) => {
   const origin = submitted(f);
-  const expected = origin.backup;
+  const { node, backup: expected } = origin;
+  const key = copyKey(node, id);
+  const visible = () => origin.current(f) && $('#modal').open;
   const progress = f.querySelector('[data-progress]');
   progress.textContent = 'Сверяем хранилище и запущенный релиз…';
+  let current;
+  try {
+    current = await inspectBackup(node, id);
+  } catch (error) {
+    if (visible()) throw error;
+    return;
+  } finally {
+    progress.textContent = '';
+  }
+  if (!visible()) return;
+  if (
+    !sameBackupTarget(expected, current?.approval) ||
+    expected.release !== current.approval.release
+  )
+    return prepareCopy(origin, id, current, true);
+  if (copies.get(key)?.busy) throw Error('Копирование уже выполняется.');
+  const copy = { node, id, key, destination: expected.destination };
+  copies.set(key, copy);
+  const active = () => copies.get(key) === copy && signedIn();
+  const report = (message) => {
+    updateCopy(copy, message, true);
+    if (visible()) progress.textContent = message;
+  };
+  const notify = (message) => {
+    if (node !== state.node || !signedIn()) return;
+    if (state.route === 'backups' && $('#backup-progress')?.dataset.id === id) backgroundRefresh();
+    if (!copy.switched && !$('#modal').open) toast(name(id) + ' · ' + message);
+  };
+  report('Создаём копию. Дождитесь завершения…');
   let saved;
   try {
-    const current = await inspectBackup(origin.node, id);
-    if (!origin.current(f)) return;
-    if (
-      !sameBackupTarget(expected, current?.approval) ||
-      expected.release !== current.approval.release
-    )
-      return prepareCopy(origin, id, current, true);
-    progress.textContent = 'Создаём копию. Дождитесь завершения…';
-    saved = await mutate('backup-create', { id, ...expected, confirm: true }, origin.node);
-    if (!origin.current(f)) return;
+    saved = await mutate('backup-create', { id, ...expected, confirm: true }, node);
+    if (!active()) return;
+    if (saved?.id !== id || !/^[0-9a-f]{64}$/.test(saved?.snapshot || ''))
+      throw Error('Нет номера снимка.');
+    copy.snapshot = saved.snapshot;
     if (d.verify) {
-      progress.textContent = 'Копия сохранена. Проверяем восстановление данных…';
+      if (copy.switched || node !== state.node || restricted()) {
+        const warning =
+          'Проверка не запущена после смены сервера или доступа. Выберите «Восстановить для проверки» у копии от ' +
+          stamp(saved.created) +
+          '.';
+        updateCopy(copy, warning);
+        notify(warning);
+        return;
+      }
+      report('Копия сохранена. Проверяем восстановление данных…');
+      if (visible()) {
+        const submit = f.querySelector('[type=submit]');
+        submit.disabled = true;
+        submit.textContent = 'Проверяем восстановление…';
+      }
       const verified = await mutate(
         'backup-verify',
         { id, snapshot: saved.snapshot, destination: expected.destination, confirm: true },
-        origin.node,
+        node,
       );
+      if (!active()) return;
       if (!verified.result?.data_verified)
         throw Error('Сервер не подтвердил восстановление данных.');
       if (verified.item) saved = verified.item;
     }
   } catch (e) {
-    progress.textContent = '';
-    if (!origin.current(f)) return;
-    if (saved) throw Error('Копия сохранена, но восстановление не подтверждено. ' + e.message);
-    if (e.apiError && e.message.includes('Заново проверьте назначение')) {
-      const latest = await inspectBackup(origin.node, id);
-      if (origin.current(f)) prepareCopy(origin, id, latest, true);
+    if (!active()) return;
+    if (copy.snapshot) {
+      const warning = 'Копия сохранена. Повторите проверку снимка от ' + stamp(saved.created) + '.';
+      updateCopy(copy, warning);
+      if (visible()) retryCheck(origin, id, saved, e.message);
+      else notify(warning);
+      return;
+    }
+    if (!e.apiError || e.status >= 500) {
+      const warning = 'Нет подтверждения создания. Сверьте список снимков перед повтором.';
+      updateCopy(copy, warning);
+      if (visible())
+        dialog(
+          origin.title('Проверьте резервные копии'),
+          html`<p class="gold">${warning}</p>
+            ${button('backup-finish', 'К списку копий', { id })}`,
+        );
+      else notify(warning);
+      return;
+    }
+    updateCopy(copy, '');
+    if (!visible()) return notify('Не удалось создать копию. Проверьте журнал.');
+    if (e.message.includes('Заново проверьте назначение')) {
+      const latest = await inspectBackup(node, id);
+      if (visible()) prepareCopy(origin, id, latest, true);
       return;
     }
     throw e;
+  } finally {
+    progress.textContent = '';
   }
-  if (!origin.current(f)) return;
+  updateCopy(copy, '');
+  const message =
+    (d.verify ? 'Копия создана и проверена' : 'Копия создана') +
+    (saved.retention_pending ? '. ' + trimWarning : '');
+  if (!visible()) return notify(message);
   close();
   go('backups', id);
-  toast(
-    (d.verify ? 'Копия создана и проверена' : 'Копия создана') +
-      (saved.retention_pending ? '. ' + trimWarning : ''),
-  );
+  toast(message);
 });
 
 on('backup-trim', async (snapshot, action) => {
@@ -683,6 +810,8 @@ on('backup-trim', async (snapshot, action) => {
 on('backup-restore', async (snapshot, action) => {
   const origin = originOf(action);
   const row = action.closest('[data-ephemeral]').dataset;
+  const creating = copies.get(copyKey(origin.node, row.instance));
+  if (creating?.busy) return toast(creating.message);
   const isolated = row.ephemeral === 'yes';
   const info = await call(
     'backup-status',
@@ -753,6 +882,8 @@ onForm('backup-recover', async (d, f, snapshot) => {
   }
   if (!origin.current(f)) return;
   if (!result?.data_verified) throw Error('Сервер не подтвердил восстановление данных.');
+  const copy = copies.get(copyKey(origin.node, d.instance));
+  if (copy?.snapshot === snapshot && !copy.busy) updateCopy(copy, '');
   dialog(
     origin.title('Восстановление проверено'),
     html`<div class="col">

@@ -34,7 +34,7 @@ pub struct Request {
     #[serde(default)]
     plan: String,
     #[serde(default)]
-    confirm: bool,
+    pub(crate) confirm: bool,
 }
 
 impl Request {
@@ -127,7 +127,7 @@ pub(crate) async fn call(node: &Node, op: &str, mut data: Value) -> Result<Value
     }
     .await;
     if let Err(e) = &result {
-        task.finish(false, &e.to_string());
+        task.failed(e);
     }
     result
 }

@@ -885,21 +885,16 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     if let Err(e) = switch {
         recover(root, tmp, stop(svc, docker), |emergency| {
             if op == Op::Rollback {
-                rollback_binary(emergency, Path::new(BIN))
+                rollback_binary(emergency, Path::new(BIN))?;
             } else {
-                restore(emergency, Path::new(BIN), Path::new(HOME))
+                restore(emergency, Path::new(BIN), Path::new(HOME))?;
             }
+            switching::restored(root)
         })
         .await?;
         control("start", svc).await?;
         healthy(svc).await?;
-        report(
-            root,
-            id,
-            "reverted",
-            "Сбой обновления. Восстановлены предыдущая версия и данные",
-        )?;
-        switching::clear(root)?;
+        switching::finish(root, Path::new(BIN))?;
         bail!("Новая версия не прошла проверку: {e}. Выполнен откат")
     }
     if let Err(e) = switching::finish(root, Path::new(BIN)) {

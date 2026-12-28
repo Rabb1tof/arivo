@@ -342,11 +342,13 @@ async function sendTask({ node, id, operation }, payload) {
     }
     if (response?.state === 'done') return response.result;
     if (response?.state === 'failed') throw Error(response.error);
+    if (response?.state === 'unknown')
+      throw Object.assign(
+        Error('Результат не подтверждён. Сверьте инстанс в журнале. Повторной отправки не было.'),
+        { unknownOutcome: true },
+      );
     if (response?.state === 'running') unreachable = Date.now();
-    if (
-      response?.state === 'unknown' ||
-      Date.now() - unreachable > (response?.state === 'missing' ? 15000 : 60000)
-    )
+    if (Date.now() - unreachable > (response?.state === 'missing' ? 15000 : 60000))
       throw Error(
         'Нет подтверждения результата. Проверьте состояние инстанса в журнале. Команда не отправлена повторно.',
       );
@@ -387,6 +389,10 @@ export async function submitTask(operation, payload, targetConfig, node = state.
   try {
     const result = await sendTask(task, payload);
     if (!tasks.has(id) || !signedIn()) return result;
+    if (result?.state === 'unknown')
+      throw Object.assign(Error('Результат не подтверждён. Сверьте инстанс в журнале.'), {
+        unknownOutcome: true,
+      });
     const waiting = operation === 'dependency-apply' && result.state === 'pending';
     const message = waiting
       ? 'Запрос передан владельцу'
@@ -427,7 +433,9 @@ export async function submitTask(operation, payload, targetConfig, node = state.
     return result;
   } catch (error) {
     if (tasks.has(id)) {
-      if (interrupted(error)) {
+      if (error.unknownOutcome) {
+        accept(node, { ...task, state: 'unknown', message: error.message });
+      } else if (interrupted(error)) {
         tasks.get(id).submitted = false;
         await sync(node, epoch);
       } else accept(node, { ...task, state: 'failed', message: error.message });

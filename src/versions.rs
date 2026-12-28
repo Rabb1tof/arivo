@@ -381,9 +381,12 @@ pub(crate) fn retained_compose(
     use crate::compose::Pull;
     let cfg = &next.config;
     let prior = &old.config;
+    // A new automatic sibling has no receipt of its own. Its validated
+    // baseline supplies only unchanged registry image ids, never variables.
+    let sibling = cfg.automatic && cfg.project == prior.project && !cfg.repo.is_empty();
     if cfg.method != Method::Compose
         || prior.method != Method::Compose
-        || cfg.id() != prior.id()
+        || (cfg.id() != prior.id() && !sibling)
         || cfg.source != prior.source
         || cfg.template != prior.template
         || cfg.repo != prior.repo

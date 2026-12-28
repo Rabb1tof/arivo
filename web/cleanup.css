@@ -154,6 +154,9 @@
 [data-draft]:empty {
   display: none;
 }
+.clean-review {
+  white-space: pre-line;
+}
 .clean-scope {
   display: block;
   padding-top: 12px;

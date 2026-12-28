@@ -88,7 +88,7 @@ export const extra = (report) => {
     ${s.unrotated ? html`<small>Без ротации или текущих логов в /var/log · ${s.unrotated}. Они останутся на диске. Для регулярной ротации файлов службы проверьте её настройки или logrotate.</small>` : ''}
     ${s.active ? html`<small>Используются программами · ${s.active}. Пропущены.</small>` : ''}
     ${s.recent ? html`<small>Срок хранения ещё не истёк · ${s.recent}.</small>` : ''}
-    ${s.skipped ? html`<small>Пропущено ссылок и специальных файлов · ${s.skipped}.</small>` : ''}
+    ${s.skipped ? html`<small>Пропущено ссылок, точек монтирования и специальных файлов · ${s.skipped}.</small>` : ''}
   </div>`;
 };
 
@@ -197,7 +197,7 @@ function updateAge(el) {
   el.form.elements['days' + el.dataset.id].disabled = !el.checked;
 }
 
-export function editRules(policy, supported) {
+export function editRules(policy, supported, revision) {
   const node = state.node;
   const target = state.nodes.find((n) => n.id === node);
   const rights = target?.snapshot?.privileges?.enabled;
@@ -268,7 +268,7 @@ export function editRules(policy, supported) {
     </form>`,
   );
   const f = $('#modal [data-form=clean]');
-  editors.set(f, { node, enabled, server: supported, policy, version: 0 });
+  editors.set(f, { node, enabled, server: supported, policy, revision, version: 0 });
   for (const item of policy.server?.folders || []) addFolder(f, item);
   for (const el of f.querySelectorAll('[data-change=clean-pick]')) updateAge(el);
   f.oninput = () => invalidate(f);
@@ -361,7 +361,10 @@ onForm('clean', async (_, f) => {
   const version = ctx.version;
   await mutate(
     'save-cleanup',
-    { policy: draft, ...(ctx.server ? { expected: ctx.policy } : {}) },
+    {
+      policy: draft,
+      ...(ctx.server ? { expected: ctx.policy, expected_revision: ctx.revision } : {}),
+    },
     ctx.node,
   );
   if (!live(f)) return;

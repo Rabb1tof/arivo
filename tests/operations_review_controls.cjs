@@ -183,6 +183,7 @@ module.exports = async function operationsReview(browser) {
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
     await by('.hero').waitFor();
+    await require('./access_refresh_controls.cjs')(page, browser, node);
     await go('project/outline%3Aprod');
     await by('[data-client-block]').filter({ hasText: '--enable clients' }).waitFor();
     assert.equal(await act('client-open').count(), 0);
@@ -704,6 +705,17 @@ module.exports = async function operationsReview(browser) {
       assert.equal(await by('[data-action=member-lifecycle]').count(), actions);
     }
     assert.deepEqual(api.commands('lifecycle'), []);
+    let unknownActions = 0;
+    await intercept('nodes/local/lifecycle', () => {
+      unknownActions++;
+      return { state: 'unknown', operation_id: 'lost-reply' };
+    });
+    await act('member-lifecycle').click();
+    await act('confirm').click();
+    await by('#toast').filter({ hasText: 'Результат не подтверждён' }).waitFor();
+    assert.doesNotMatch(await by('#toast').innerText(), /Операция выполнена/);
+    assert.equal(unknownActions, 1);
+    console.log('ok  member controls require verification after an unconfirmed action');
     policy = {
       ...policy,
       targets: [{ node: 'local' }],

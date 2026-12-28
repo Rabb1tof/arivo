@@ -440,7 +440,7 @@ async fn clone_git(
     Ok(revision)
 }
 
-fn commit_id(s: &str) -> bool {
+pub(crate) fn commit_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|v| v.is_ascii_hexdigit())
 }
 
@@ -896,18 +896,19 @@ async fn stage(
     if !c.repo.is_empty() {
         let access = crate::connections::git_for(root, &c.connections.git, &c.project, &c.repo)?;
         item.runtime.revision = clone_git(&c.repo, &c.branch, &work, &id, access.as_ref()).await?;
+        // Compare immediately after checkout, before any build or report.
+        if let Some(revision) = git.expected_revision.filter(|s| !s.is_empty()) {
+            ensure!(
+                item.runtime.revision.eq_ignore_ascii_case(revision),
+                "Ветка Git изменилась после проверки. Откройте предпросмотр заново"
+            );
+        }
         // Never fail deployment solely because its optional report is unavailable.
         let _ = crate::dependencies::capture(&item, &meta);
         if c.template == "plainstats" {
             ensure!(
                 item.runtime.revision == crate::templates::PLAINSTATS_COMMIT,
                 "Тег Plainstats больше не указывает на проверенный коммит"
-            );
-        }
-        if let Some(revision) = git.expected_revision.filter(|s| !s.is_empty()) {
-            ensure!(
-                item.runtime.revision == revision,
-                "Ветка Git изменилась. Сначала обновите исходный инстанс или верните нужную ревизию"
             );
         }
         if let Some((old, check)) = git.checked {
@@ -982,7 +983,7 @@ async fn stage(
             &mut item,
             preview.or(confirmed.as_deref()),
             images,
-            git.previous,
+            git.previous.or(git.baseline),
         )
         .await?;
     }
@@ -1402,11 +1403,24 @@ fn check_launch(root: &Path, item: &Deployment) -> Result<()> {
         // working release before validating the model chosen for rollback.
         let file = control_dir(root, item).join("compose.json");
         let model: Value = serde_json::from_slice(&read_limited(&file, 1024 * 1024)?)?;
-        crate::compose::check_dependencies(
-            model["services"]
-                .as_object()
-                .context("Нет сервисов Compose")?,
-        )?;
+        let services = model["services"]
+            .as_object()
+            .context("Нет сервисов Compose")?;
+        crate::compose::check_dependencies(services)?;
+        ensure!(
+            services
+                .get(&item.config.service)
+                .is_some_and(Value::is_object),
+            "В релизе отсутствует основной сервис Compose"
+        );
+        for path in &item.config.paths {
+            ensure!(
+                services.get(&path.service).is_some_and(Value::is_object),
+                "В релизе нет сервиса {} для текущего пути {}. Сверьте маршруты перед запуском",
+                path.service,
+                path.prefix
+            );
+        }
     }
     crate::routes::check_addresses(root, &item.config)
 }
@@ -1735,10 +1749,29 @@ pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
 }
 
 pub(crate) struct Launch<'a> {
+    pub manual_create: bool,
     pub automatic_from: Option<&'a str>,
     pub guard_launch: bool,
     pub reviewed_builds: Option<&'a str>,
     pub expected_config: Option<&'a str>,
+}
+
+impl Launch<'_> {
+    fn fresh_name(&self, cfg: &Config, create: Option<&str>, check: Option<&str>) -> Result<bool> {
+        // A first owner deployment can reuse its retained data. Group placement,
+        // a webhook and an approved remote request still require a fresh name.
+        ensure!(
+            !self.manual_create
+                || (!self.guard_launch
+                    && self.automatic_from.is_none()
+                    && !cfg.automatic
+                    && !cfg.repo.is_empty()
+                    && create.is_some_and(commit_id)
+                    && check.is_none()),
+            "Проверьте коммит Git перед первым запуском"
+        );
+        Ok(create.is_some() && !self.manual_create)
+    }
 }
 
 pub async fn deploy(
@@ -1751,7 +1784,9 @@ pub async fn deploy(
 ) -> Result<Value> {
     let _lock = lock(root)?;
     configure_access(root, &mut cfg)?;
+    let fresh_name = launch.fresh_name(&cfg, create, check)?;
     let Launch {
+        manual_create: _,
         automatic_from,
         guard_launch,
         reviewed_builds,
@@ -1809,7 +1844,7 @@ pub async fn deploy(
         ensure!(old.is_none(), "Инстанс уже существует");
     }
     if old.is_none() {
-        crate::uninstall::check_reuse(root, &cfg, create.is_some())?;
+        crate::uninstall::check_reuse(root, &cfg, fresh_name)?;
         if cfg.method == Method::Compose {
             crate::uninstall::check_retained_volumes(root, &cfg).await?;
         }
@@ -1949,13 +1984,15 @@ pub(crate) async fn stage_received(
 pub(crate) async fn launch_received(
     root: &Path,
     item: Deployment,
-    before_start: impl FnOnce() -> Result<()>,
+    before_start: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<Deployment> {
     check_destination(root, &item.config)?;
     // Deterministic preflight failures can still safely resume the source.
     // switch repeats this read immediately before invoking the runtime.
     check_launch(root, &item)?;
-    before_start()?;
+    // The target reservation must be visible before creating its first
+    // volume. Only this in-flight transfer may cross that reservation.
+    before_start().await?;
     switch(root, item, None).await
 }
 
@@ -2041,6 +2078,7 @@ fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()
     old.publish = current.publish;
     old.direct_public = current.direct_public;
     old.ports.clone_from(&current.ports);
+    old.paths.clone_from(&current.paths);
     old.dns.clone_from(&current.dns);
     // A previous container image must not re-enable a revoked proxy secret.
     // These recipes take their access settings exclusively from the env file.
@@ -2155,6 +2193,9 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
                 "Не совпадает идентификатор инстанса"
             );
             rollback_access(root, &mut rollback.config, &item.config)?;
+            // Paths belong to the current publication. Discard addresses
+            // from the old lease before rediscovering the live services.
+            rollback.runtime.path_targets.clear();
             rollback.runtime.previous = Some(item.runtime.release.clone());
             Ok(json!(switch(root, rollback, Some(item)).await?))
         }

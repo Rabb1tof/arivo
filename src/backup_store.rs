@@ -499,7 +499,12 @@ impl Repository {
     // Publish the backup or verification result before starting maintenance.
     // If the process stops or restic fails, the receipt remains visible.
     async fn commit(&self, mut entries: Vec<Snapshot>, saved: &mut Snapshot) -> Result<()> {
-        saved.retention_pending = !expired(&entries, saved, self.settings.keep as usize).is_empty();
+        // A previous forget may already have removed the snapshot references.
+        // A newer save or verification must not hide that pending prune.
+        saved.retention_pending = entries.iter().any(|item| {
+            item.id == saved.id && item.lineage == saved.lineage && item.retention_pending
+        }) || !expired(&entries, saved, self.settings.keep as usize)
+            .is_empty();
         for item in &mut entries {
             if item.id == saved.id && item.lineage == saved.lineage {
                 item.retention_pending = false;
@@ -542,9 +547,6 @@ impl Repository {
     async fn trim(&self, entries: &[Snapshot], saved: &Snapshot) -> Result<()> {
         let keep = self.settings.keep as usize;
         let old = expired(entries, saved, keep);
-        if old.is_empty() {
-            return Ok(());
-        }
         // A healthy index is mandatory for destructive retention. Only
         // an explicit full refresh may repair a malformed local cache.
         let current = self.sync_index(false).await?;
@@ -562,18 +564,23 @@ impl Repository {
             .collect();
         for batch in ids.chunks(128) {
             output(
-                self.command()
-                    .args(["forget", "--prune", "--quiet"])
-                    .args(batch),
+                self.command().args(["forget", "--quiet"]).args(batch),
                 7200,
                 2 * 1024 * 1024,
             )
             .await
             .context("Копия сохранена. Ошибка очистки старых копий, проверьте хранилище")?;
         }
-        if !ids.is_empty() {
-            self.sync().await?;
-        }
+        // Retry this step even when refresh already observed a completed
+        // forget. Only a successful prune and reread acknowledge maintenance.
+        output(
+            self.command().args(["prune", "--quiet"]),
+            7200,
+            2 * 1024 * 1024,
+        )
+        .await
+        .context("Место после удаления снимков не освобождено. Повторите очистку хранилища")?;
+        self.sync_index(false).await?;
         Ok(())
     }
     // Do not trust the encrypted size or the remote estimate. Ask restic

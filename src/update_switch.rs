@@ -11,6 +11,8 @@ struct Intent {
     id: Uuid,
     folder: String,
     rollback: bool,
+    #[serde(default)]
+    restored: bool,
     target: String,
     original: String,
     proof: String,
@@ -40,6 +42,7 @@ pub(super) fn begin(
             .context(PENDING)?
             .into(),
         rollback,
+        restored: false,
         target: file_digest(target)?,
         original: file_digest(&saved.join("arivo"))?,
         proof: snapshot_proof(&saved)?,
@@ -49,7 +52,16 @@ pub(super) fn begin(
     write_atomic(&root.join(FILE), serde_json::to_vec(&change)?, 0o600)
 }
 
-pub(super) fn clear(root: &Path) -> Result<()> {
+// Only record this phase after both the executable and (when applicable)
+// the closed database have been restored. The temporary directory is now
+// disposable even if the agent cannot reach the hub before the timeout.
+pub(super) fn restored(root: &Path) -> Result<()> {
+    let mut pending: Intent = serde_json::from_slice(&read_limited(&root.join(FILE), 4096)?)?;
+    pending.restored = true;
+    write_atomic(&root.join(FILE), serde_json::to_vec(&pending)?, 0o600)
+}
+
+fn clear(root: &Path) -> Result<()> {
     fs::remove_file(root.join(FILE))?;
     fs::File::open(root)?.sync_all()?;
     Ok(())
@@ -66,6 +78,27 @@ pub(super) fn finish(root: &Path, binary: &Path) -> Result<()> {
             .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric())),
         PENDING
     );
+    if change.restored {
+        let emergency = root.join("update-recovery");
+        ensure!(
+            fs::symlink_metadata(&emergency)?.is_dir()
+                && change.record == file_digest(&emergency.join("compatibility.json"))?
+                && change.proof == snapshot_proof(&emergency)?
+                && file_digest(binary)? == change.original,
+            PENDING
+        );
+        report(
+            root,
+            change.id,
+            "reverted",
+            if change.rollback {
+                "Попытка отката не удалась. Прежняя версия запущена, данные сохранены"
+            } else {
+                "Сбой обновления. Восстановлены предыдущая версия и данные"
+            },
+        )?;
+        return clear(root);
+    }
     let stage = root.join(&change.folder);
     ensure!(fs::symlink_metadata(&stage)?.is_dir(), PENDING);
     let saved = stage.join("before");

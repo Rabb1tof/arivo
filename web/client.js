@@ -159,6 +159,7 @@ async function check(res, sentWith) {
   throw Object.assign(new Error(data.error || 'Ошибка запроса · ' + res.status), {
     status: res.status,
     apiError: typeof data.error === 'string',
+    unknownOutcome: data.state === 'unknown',
   });
 }
 export async function request(path, data = {}, signal, keepalive = false, task = false) {

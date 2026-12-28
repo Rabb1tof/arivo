@@ -35,6 +35,7 @@ impl Policy {
 
 struct Schedule {
     policy: Policy,
+    revision: Option<Uuid>,
     since: Option<i64>,
     claimed: Option<i64>,
     last: Option<Value>,
@@ -44,6 +45,7 @@ impl Schedule {
     fn read(db: &Connection) -> Result<Self> {
         Ok(Self {
             policy: get(db, "cleanup")?.unwrap_or_default(),
+            revision: get(db, "cleanup-revision")?,
             since: get(db, "cleanup-since")?,
             // Older versions also store this in minutes.
             claimed: get(db, "last_cleanup")?,
@@ -87,7 +89,7 @@ impl Schedule {
         }
         let run = Run {
             policy: self.policy,
-            revision: get(db, "cleanup-revision")?,
+            revision: self.revision,
             slot,
         };
         put(db, "last_cleanup", &slot.div_euclid(60))?;
@@ -140,20 +142,31 @@ impl Run {
     fn summary(&self, at: i64, result: &Value) -> Result<Value> {
         let count = result["count"].as_u64().context("Нет числа объектов")?;
         let bytes = result["bytes"].as_u64().context("Нет размера объектов")?;
+        let size = crate::util::format_size(bytes);
         let mut detail = if count == 0 {
             "Нет объектов для очистки.".to_string()
+        } else if count == 1 && result["journal_done"] == true {
+            "Ротация завершена.".to_string()
+        } else if count == 1 && result["journal"] == true {
+            "Выбран только системный журнал. Удаления не было.".to_string()
         } else if self.policy.automatic() {
-            format!("Выполнено операций {count}, удалено {bytes} байт.")
+            format!("Выполнено действий · {count}. Объём выбранных объектов · {size}.")
         } else {
-            format!("Доступно операций {count}, объём файлов {bytes} байт. Удаления не было.")
+            format!(
+                "Доступно действий · {count}. Объём выбранных объектов · {size}. Удаления не было."
+            )
         };
+        if let Some(left) = result["remaining"].as_u64().filter(|n| *n > 0) {
+            detail.push_str(&format!(" За пределами этого прохода осталось ещё {left}."));
+        }
         if result["journal"] == true {
             detail.push_str(" Объём после ротации системного журнала заранее неизвестен.");
         }
         if result["journal_done"] == true {
             if let Some(size) = result["journal_freed"].as_u64() {
                 detail.push_str(&format!(
-                    " Системный журнал отдельно освободил {size} байт."
+                    " Системный журнал освободил {}.",
+                    crate::util::format_size(size)
                 ));
             } else {
                 detail.push_str(
@@ -199,7 +212,7 @@ impl Node {
     pub(super) async fn cleanup_status(&self, ts: i64) -> Result<Value> {
         let s = self.db.run(|db| Schedule::read(db)).await?;
         Ok(json!({
-            "server_sources":true,
+            "server_sources":true,"revision":s.revision.unwrap_or_default(),
             "policy":s.policy,
             "events":self.db.events(Some("cleanup".into()),12).await?,
             "schedule":{"server_time":ts, "active_since":s.since, "next":s.next(ts), "last":s.last}
@@ -339,8 +352,12 @@ impl Node {
             .run(Task::AutoCleanup {
                 rules: run.policy.clone(),
                 confirm,
+                deadline: run.slot + 60,
             })
             .await?;
+        if result["expired"] == true {
+            return Ok(skipped());
+        }
         run.summary(clock(), &result)
     }
 

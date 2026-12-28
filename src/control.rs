@@ -429,7 +429,14 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
         .iter()
         .find(|r| r["id"] == node)
         .context("Сервер не найден")?;
-    ensure!(agent_allows(server, op), "Агент в режиме наблюдения");
+    ensure!(
+        agent_allows(server, op)
+            || (op.name == "deploy"
+                && server["online"] == false
+                && server["control"] == true
+                && queue::replay(s, a, op, node, data).await?),
+        "Агент в режиме наблюдения"
+    );
     // Fleet-wide requests must not smuggle an unrelated server through a
     // nested placement, delivery target, retry, or previously saved plan.
     if !op.per_server()

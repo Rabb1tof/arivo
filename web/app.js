@@ -431,8 +431,8 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
   // Keep the old page visible, but never let it accept another decision.
   // paint() replaces these children on both success and failure.
   for (const section of target.children) section.inert = true;
-  // A member's grants and local permissions come from my-access. Refresh
-  // both together on an explicit retry, never from a late metric.
+  // Refresh owner privileges from nodes and member grants from my-access
+  // on an explicit retry, never from a late metric.
   if (
     !nodesChecked &&
     (refreshAccess || state.nodes.some((n) => n.id === state.node && n.online === false))
@@ -578,6 +578,7 @@ async function start() {
   }
 }
 function openNode(id, hash = '#overview') {
+  if (state.node !== id) window.dispatchEvent(new Event('server-changing'));
   const fromServers = state.route === 'nodes' && hash !== '#nodes';
   reset();
   if ($('#modal').open) close();
@@ -629,7 +630,7 @@ window.addEventListener('task-open', ({ detail }) =>
 window.addEventListener('server-list-changed', () => {
   if (signedIn() && state.route === 'nodes') navigation();
 });
-on('retry', () => render({ refreshAccess: !!state.member }));
+on('retry', () => render({ refreshAccess: true }));
 on('retry-start', start);
 on('go', (page) => go(page));
 on('menu', () => document.body.classList.toggle('open'));

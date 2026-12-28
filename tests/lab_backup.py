@@ -40,7 +40,7 @@ def blocked_uninstall(panel, trial):
     print("ok  both uninstall modes preserve recovery receipts and an unrelated stack")
 
 
-def rehearse(panel, app, sql=False):
+def rehearse(panel, app, sql=False, after_snapshot=None):
     key = app["id"]
     release = app["runtime"]["release"]
     running = app["runtime"]["running"]
@@ -50,6 +50,8 @@ def rehearse(panel, app, sql=False):
         mutate(panel, "backup-create", expected=400, **(proof | mismatch))
     assert panel.node("backup-status", {"id": key})["total"] == before["total"]
     saved = mutate(panel, "backup-create", **proof)
+    if after_snapshot:
+        after_snapshot()
     assert saved["created"] and not saved["checked"] and saved["bytes"] > 0
     assert len(saved["volumes"]) == (2 if sql else 1)
     if sql and not running:
@@ -100,6 +102,55 @@ def rehearse(panel, app, sql=False):
     assert current["runtime"]["running"] is running and current["runtime"]["release"] == release
 
 
+def routed_backup(panel, web, app):
+    """Optional offline .test round trip on a guest provisioned with the selected proxy."""
+    import socket
+    mode = os.environ.get("ARIVO_TEST_BACKUP_PROXY")
+    if not mode:
+        return rehearse(panel, app)
+    if (mode not in ("caddy", "traefik") or os.environ.get("ARIVO_LAB_VM") != "yes"
+            or not socket.gethostname().startswith("arivo-lab-") or os.getuid() == 0):
+        raise SystemExit("Use only an isolated Arivo guest with a cached proxy")
+    assert panel.node("proxy")["engine"] == mode and not app.get("domains")
+    base = "/var/lib/arivo-executor"
+    # Prevent an implicit download on the test guest.
+    try:
+        root("test", "-s", "/usr/local/lib/arivo/" + mode)
+    except subprocess.CalledProcessError:
+        root("test", "-s", base + "/" + mode + ".tar.gz")
+    owner = root("docker", "inspect", "-f", '{{index .Config.Labels "io.arivo.instance"}}', web)
+    assert owner.startswith("arivo-") and len(owner) == 22 and all(c in "0123456789abcdef" for c in owner[6:])
+    host = "copy-" + uuid.uuid4().hex[:12] + ".test"
+    key = app["id"]
+    container = root("docker", "inspect", "-f", "{{.Id}}", web)
+
+    def check():
+        # Inspect the executor's durable state first, before requesting a fresh inventory.
+        active = json.loads(root("cat", f"{base}/instances/{owner}/active.json"))["runtime"]
+        routes = json.loads(root("cat", base + "/routes.json"))
+        web_ip = root("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", container)
+        assert web_ip and active["endpoint"] == web_ip + ":8900" and not active.get("publication_pending")
+        route = routes.pop(host)
+        assert route["enabled"] and route["instance"] == key and route["target"] == active["endpoint"]
+        visible = next(p["runtime"] for p in panel.node("projects") if p["id"] == key)
+        assert visible["endpoint"] == active["endpoint"] and not visible.get("publication_pending")
+        probe = mutate(panel, "domain-check", domain=host)
+        assert probe["local"] and probe["tls"] and probe["http_status"] < 500
+        return routes
+
+    bound = mutate(panel, "bind-domains", id=key, domains=[host])
+    try:
+        foreign = check()
+
+        def verify_routes():
+            assert check() == foreign
+
+        rehearse(panel, bound, after_snapshot=verify_routes)
+        print("ok  live Compose backup restores a verified .test route and preserves adjacent routes")
+    finally:
+        mutate(panel, "bind-domains", id=key, domains=[])
+
+
 def file_backup(panel, web, app):
     status = panel.node("backup-status")
     assert status["installed"] and status["executor"]
@@ -143,7 +194,7 @@ def file_backup(panel, web, app):
     finally:
         root("docker", "rm", "-f", foreign)
     print("ok  external volume writer blocks backup before downtime")
-    rehearse(panel, app)
+    routed_backup(panel, web, app)
     assert root("docker", "exec", web, "/bin/busybox", "cat", "/data/proof") == "persisted"
     assert password not in json.dumps(panel.node("backup-status"))
     print("ok  encrypted backup, isolated clone with SQLite, no traffic to the clone or live replacement")

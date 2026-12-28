@@ -481,7 +481,17 @@ async fn report(s: &Web, r: &Rule, status: &str, detail: &str) -> Result<()> {
         .db
         .record(
             if simulated { "schedule" } else { "alert" },
-            Some((&r.node, "scheduler", if failed { "failed" } else { "done" })),
+            Some((
+                &r.node,
+                "scheduler",
+                if status == "unknown" {
+                    "unknown"
+                } else if failed {
+                    "failed"
+                } else {
+                    "done"
+                },
+            )),
             &message,
         )
         .await?;
@@ -515,6 +525,9 @@ pub(in crate::api) async fn decision_result(
     let message = match state {
         "done" => "Подтверждённое действие выполнено",
         "rejected" => "Владелец отклонил запрос",
+        "unknown" => {
+            "Подтверждение результата не получено. Сверьте состояние на сервере и журнал перед повтором."
+        }
         _ => "Согласованное действие не выполнено. Проверьте права, состояние сервера и журнал.",
     };
     finish(s, id, operation, state, message).await

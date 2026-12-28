@@ -101,11 +101,20 @@ async fn complete(s: &Web, job: &Job) -> Result<Job> {
     .await?
 }
 async fn next(listener: &UnixListener, project: &str) -> Result<UnixStream> {
-    let (mut client, _) = timeout(Duration::from_secs(4), listener.accept()).await??;
-    let len = client.read_u32().await?;
-    let mut buf = vec![0; len as usize];
-    client.read_exact(&mut buf).await?;
-    let cmd: Value = serde_json::from_slice(&buf)?;
+    let mut indexed = false;
+    let (client, cmd) = loop {
+        let (mut client, _) = timeout(Duration::from_secs(4), listener.accept()).await??;
+        let cmd: Value = serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+        if cmd["op"] != "deployment_index" {
+            break (client, cmd);
+        }
+        assert!(
+            !indexed,
+            "a single refresh is enough for the previous backup"
+        );
+        indexed = true;
+        result(client, json!({"data":{}})).await?;
+    };
     assert_eq!(cmd["op"], "backup");
     assert_eq!(cmd["action"], "backup-create");
     assert_eq!(cmd["data"]["id"], format!("{project}:prod"));
@@ -124,6 +133,72 @@ async fn result(mut client: UnixStream, data: Value) -> Result<()> {
     let payload = serde_json::to_vec(&data)?;
     client.write_u32(payload.len() as u32).await?;
     client.write_all(&payload).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_project_read_after_copy_uses_new_addresses_or_pending_publication() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let id = "first:prod";
+    let mut actual = s
+        .node
+        .db
+        .load::<crate::deploy::Deployment>("instance:first:prod")
+        .await?
+        .unwrap();
+    for pending in [false, true] {
+        actual.runtime.endpoint = Some("172.18.0.17:8080".into());
+        actual
+            .runtime
+            .path_targets
+            .insert("/api".into(), "172.18.0.19:9000".into());
+        actual.runtime.publication_pending = pending;
+        if pending {
+            actual.runtime.recovery = "publication".into();
+        }
+        let fingerprint = actual.fingerprint()?;
+        let broker = async {
+            for expected in ["backup", "deployment_index", "read_deployment"] {
+                let (mut client, _) = socket.accept().await?;
+                let request: Value =
+                    serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+                assert_eq!(request["op"], expected);
+                let response = match expected {
+                    "backup" if pending => json!({"error":"Сверьте публикацию"}),
+                    "backup" => json!({"data":{"id":id,"snapshot":"1".repeat(64)}}),
+                    "deployment_index" => json!({"data":{(id):fingerprint}}),
+                    _ => {
+                        assert_eq!(request["id"], id);
+                        assert_eq!(request["fingerprint"], fingerprint);
+                        json!({"data":actual})
+                    }
+                };
+                result(client, response).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            let reply =
+                crate::backups::call(&s.node, "backup-create", json!({"id":id,"running":true}))
+                    .await;
+            assert_eq!(reply.is_err(), pending);
+            let rows = s.node.project_call("projects", json!({})).await?;
+            let runtime = &rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap()["runtime"];
+            assert_eq!(runtime["endpoint"], "172.18.0.17:8080");
+            assert_eq!(runtime["path_targets"]["/api"], "172.18.0.19:9000");
+            assert_eq!(runtime["publication_pending"] == true, pending);
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(broker, client)
+        })
+        .await??;
+    }
     Ok(())
 }
 

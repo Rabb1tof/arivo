@@ -574,7 +574,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("plan", "string", true),
             ("confirm", "boolean", true),
         ],
-        "save-cleanup" => &[("policy", "object", true), ("expected", "object", false)],
+        "save-cleanup" => &[
+            ("policy", "object", true),
+            ("expected", "object", false),
+            ("expected_revision", "string", false),
+        ],
         "cleanup-preview" => &[("only", "strings", false), ("policy", "object", false)],
         "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
         "release-track" => &[("track", "string", true)],

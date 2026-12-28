@@ -778,6 +778,7 @@ pub enum Change {
 
 enum DeployOrigin<'a> {
     Manual(Option<&'a str>),
+    ReviewedCreate(Option<&'a str>),
     Guarded,
     Push(&'a str),
 }
@@ -905,8 +906,11 @@ impl Node {
         origin: DeployOrigin<'_>,
         request: Option<&str>,
     ) -> Result<Value> {
+        let manual_create = matches!(origin, DeployOrigin::ReviewedCreate(_));
         let (actor, automatic_from, guard_launch, reviewed_builds) = match origin {
-            DeployOrigin::Manual(proof) => ("owner", None, false, proof.map(str::to_owned)),
+            DeployOrigin::Manual(proof) | DeployOrigin::ReviewedCreate(proof) => {
+                ("owner", None, false, proof.map(str::to_owned))
+            }
             DeployOrigin::Guarded => ("owner", None, true, None),
             DeployOrigin::Push(id) => ("git", Some(id.to_owned()), true, None),
         };
@@ -943,6 +947,7 @@ impl Node {
             .run(Task::Deploy {
                 config: Box::new(config),
                 accept_progress: true,
+                manual_create,
                 preview,
                 check,
                 create,
@@ -957,14 +962,20 @@ impl Node {
             Err(error) => {
                 crate::trace::Trace::failure("deploy", &error);
                 self.services.invalidate();
-                task.finish(false, &error.to_string());
-                self.db
+                task.failed(&error);
+                let unknown = error.is::<crate::broker::MissingMutationReply>();
+                let _ = self
+                    .db
                     .record(
                         "error",
-                        Some((&id, actor, "failed")),
-                        format!("{id} · Развёртывание не выполнено"),
+                        Some((&id, actor, if unknown { "unknown" } else { "failed" })),
+                        if unknown {
+                            format!("{id} · Сверьте результат развёртывания")
+                        } else {
+                            format!("{id} · Развёртывание не выполнено")
+                        },
                     )
-                    .await?;
+                    .await;
                 return Err(error);
             }
         };
@@ -1148,7 +1159,7 @@ impl Node {
                     };
                     task.finish_with_cleanup(true, &message, value["cleanup_pending"] == true);
                 }
-                Err(error) => task.finish(false, &error.to_string()),
+                Err(error) => task.failed(error),
             }
         }
         result
@@ -1350,7 +1361,7 @@ impl Node {
                 let installed: Deployment = match result {
                     Ok(v) => serde_json::from_value(v)?,
                     Err(e) => {
-                        task.finish(false, &e.to_string());
+                        task.failed(&e);
                         return Err(e);
                     }
                 };
@@ -1467,12 +1478,27 @@ impl Node {
                 } else {
                     None
                 };
+                let builds = data["reviewed_builds"].as_str();
+                let origin = if data["manual_create"] == true {
+                    ensure!(
+                        data["edit"] == false
+                            && data["delegated"] != true
+                            && !config.repo.is_empty()
+                            && data["placement_revision"]
+                                .as_str()
+                                .is_some_and(crate::runtime::commit_id),
+                        "Проверьте коммит Git перед первым запуском"
+                    );
+                    DeployOrigin::ReviewedCreate(builds)
+                } else {
+                    DeployOrigin::Manual(builds)
+                };
                 self.deploy_locked(
                     config,
                     data["preview"].as_str().map(str::to_owned),
                     checked,
                     data["placement_revision"].as_str().map(str::to_owned),
-                    DeployOrigin::Manual(data["reviewed_builds"].as_str()),
+                    origin,
                     data["request_id"].as_str(),
                 )
                 .await
@@ -1597,13 +1623,22 @@ impl Node {
                     Ok(value) => value,
                     Err(error) => {
                         crate::trace::Trace::failure("lifecycle", &error);
-                        self.db
+                        let unknown = error.is::<crate::broker::MissingMutationReply>();
+                        let _ = self
+                            .db
                             .record(
                                 "error",
-                                Some((id, "owner", "failed")),
-                                format!("{id} · {description} · Ошибка"),
+                                Some((id, "owner", if unknown { "unknown" } else { "failed" })),
+                                format!(
+                                    "{id} · {description} · {}",
+                                    if unknown {
+                                        "Нужна сверка"
+                                    } else {
+                                        "Ошибка"
+                                    }
+                                ),
                             )
-                            .await?;
+                            .await;
                         return Err(error);
                     }
                 };

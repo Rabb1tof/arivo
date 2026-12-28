@@ -452,6 +452,13 @@ fn error(status: StatusCode, message: &str) -> Response {
 fn json_result(result: Result<Value>) -> Response {
     match result {
         Ok(v) => Json(v).into_response(),
+        Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"state":"unknown","error":crate::broker::MissingMutationReply.to_string()}),
+            ),
+        )
+            .into_response(),
         Err(e) => error(
             StatusCode::BAD_REQUEST,
             &e.to_string().chars().take(400).collect::<String>(),

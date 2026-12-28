@@ -1831,6 +1831,9 @@ impl Policy {
             }
             _ => {}
         }
+        if op.name == "save-cleanup" && data["policy"]["mode"] == "auto" {
+            return Ok(Mode::Ask);
+        }
         Ok(mode)
     }
 }

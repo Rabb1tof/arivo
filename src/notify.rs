@@ -824,7 +824,7 @@ impl Notifications {
         }
         Ok(None)
     }
-    fn signal(&self, channel: &str) {
+    pub(crate) fn signal(&self, channel: &str) {
         if let Some(i) = IDS.iter().position(|k| *k == channel) {
             self.ready[i].notify_one();
         }
@@ -904,8 +904,13 @@ impl Notifications {
         } else {
             "cancelled"
         };
-        db.run(move|c|{
-            let due=now()+delay;
+        // Once the recipient has replied, retry only this local commit.
+        // Releasing the sole consumer while the old row is still waiting
+        // could send an already accepted message a second time.
+        let due = now() + delay;
+        let mut pause = Duration::from_millis(100);
+        loop {
+            let committed=db.finish_write(move|c|{
             let tx=c.transaction()?;
             let changed=tx.execute("UPDATE deliveries SET state=?1,tries=tries+1,due=?2 WHERE id=?3 AND state='waiting'",
                 rusqlite::params![state,due,id])?;
@@ -915,8 +920,13 @@ impl Notifications {
             }
             tx.commit()?;
             Ok(())
-        }).await?;
-        Ok(!rate_limited)
+            }).await;
+            if committed.is_ok() {
+                return Ok(!rate_limited);
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(10));
+        }
     }
 
     async fn deliveries(

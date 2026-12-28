@@ -29,6 +29,18 @@ def main():
     custom = dict(path=folder, days=14, kind="logs")
     rules = before["policy"] | dict(selected=[False]*4, server=dict(
         journal=30, apt=14, rotated=14, folders=[custom]))
+    alias = "/srv/" + name + "-alias"
+    root("install", "-d", "-m", "0755", alias)
+    root("mount", "--bind", "/srv/" + name, alias)
+    try:
+        # Even with identical inodes the mount changes the authorized source.
+        attempt = rules | dict(server=dict(folders=[custom | dict(path=alias + "/logs")]))
+        blocked = panel.node("cleanup-preview", {"policy":attempt}, 400)
+        assert "локальные папки" in blocked["error"], blocked
+        assert Path(app_log).is_file()
+        print("ok  a bind mount above the selected log directory stops the preview")
+    finally:
+        root("umount", alias)
     with open(live, "rb"):
         draft = panel.node("cleanup-preview", {"policy":rules})
         assert draft["draft"] and not draft.get("confirmed") and not draft["selectable"]
@@ -42,7 +54,19 @@ def main():
         assert not any(f["name"] in (keep, live) for f in plan["items"])
         only = [f["id"] for f in chosen]
         confirm = panel.node("cleanup-preview", {"only":only})["confirmed"]
-        done = mutate(panel, "cleanup-run", only=only, confirmed=confirm)
+        # Even re-saving identical rules cancels both forms of consent.
+        active = panel.node("cleanup-policy")
+        mutate(panel, "save-cleanup", policy=rules, expected_revision=active["revision"])
+        assert panel.node("cleanup-policy")["revision"] != active["revision"]
+        for prior in (dict(confirmed=plan["confirmed"]), dict(confirmed=confirm, only=only)):
+            refusal = mutate(panel, "cleanup-run", expected=400, **prior)
+            assert "предпросмотр заново" in refusal["error"], refusal
+            for path in (archived, package, app_log, keep, live):
+                root("test", "-f", path)
+        print("ok  identical rule save revokes full and selective preview consent")
+        fresh = panel.node("cleanup-preview", {"only":only})["confirmed"]
+        assert fresh != confirm
+        done = mutate(panel, "cleanup-run", only=only, confirmed=fresh)
         assert done["count"] == 4 and done["journal_done"]
         root("journalctl", "--disk-usage")
         for path in (archived, package, app_log):

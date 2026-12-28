@@ -139,6 +139,18 @@ async fn journal_is_a_separate_operation_not_an_estimate_or_part_of_an_old_sched
 }
 
 #[test]
+fn selected_application_does_not_authorize_another_mount() {
+    let root = Path::new("/");
+    let table = "1 0 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / /srv rw - ext4 /dev/b rw\n3 2 0:2 /other /srv/shop rw - ext4 /dev/b rw\n4 1 0:4 / /var/log/archive rw - nfs remote:/history rw\n";
+    assert!(local(table, root, "srv/worker/logs"));
+    assert!(!local(table, root, "srv/shop/logs"));
+    assert!(!local(table, root, "srv/shop"));
+    assert!(local(table, root, "var/log"));
+    assert!(!local(table, root, "var/log/archive"));
+    assert!(!local("", root, "opt/app/tmp"));
+}
+
+#[test]
 fn no_unrestricted_paths_implicit_links_or_recursive_wildcards() -> Result<()> {
     for name in [
         "/var/log",

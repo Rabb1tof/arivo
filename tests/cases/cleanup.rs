@@ -32,8 +32,8 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
             .join(item.config.runtime())
             .join(&item.runtime.release);
         fs::create_dir_all(&meta)?;
-        fs::create_dir_all(work.join("bin"))?;
-        fs::write(work.join("bin/app"), "cached build")?;
+        fs::create_dir_all(&work)?;
+        crate::util::write_atomic(&work.join("app"), "cached build", 0o500)?;
         fs::write(meta.join("manifest.json"), serde_json::to_vec(&item)?)?;
         releases.push(item);
     }
@@ -71,6 +71,24 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
             .iter()
             .any(|r| r.kind == 2 && r.paths == [abandoned.clone()])
     );
+    let old_work = applications.join(&key).join(&releases[2].runtime.release);
+    let interrupted = applications.join(&key).join(abandoned.file_name().unwrap());
+    fs::create_dir(&interrupted)?;
+    for folder in [&old_work, &interrupted] {
+        fs::write(folder.join("state.sqlite"), "keep")?;
+        assert!(remove_native(folder).is_err());
+    }
+    let mut protected = 0;
+    let keep = discover_files(root, &applications, &rules, &mut vec![], &mut protected)?;
+    assert!(keep.is_empty());
+    assert_eq!(protected, 2);
+    for folder in [&old_work, &interrupted] {
+        assert_eq!(fs::read(folder.join("state.sqlite"))?, b"keep");
+    }
+    assert!(old_work.join("app").exists());
+    fs::remove_file(old_work.join("state.sqlite"))?;
+    remove_native(&old_work)?;
+    assert!(!old_work.exists());
     assert!(total(&store, 0, &mut 1, &mut Sha256::new()).is_err());
     assert_eq!(fs::read_to_string(data)?, "must stay");
     Ok(())
@@ -149,7 +167,9 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
                     rules,
                     confirm: None,
                 } => (rules, None),
-                Task::AutoCleanup { rules, confirm } if rules.automatic() => (rules, Some(confirm)),
+                Task::AutoCleanup { rules, confirm, .. } if rules.automatic() => {
+                    (rules, Some(confirm))
+                }
                 _ => bail!("unexpected operation"),
             };
             actions.push((rules.mode.clone(), confirm.is_some()));
@@ -210,6 +230,63 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_revision_retires_both_manual_approvals_and_a_late_auto_job_never_deletes()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let cache = root.join("cache");
+    fs::create_dir(&cache)?;
+    for name in ["file.tmp", "second.tmp"] {
+        fs::File::create(cache.join(name))?.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 86400),
+        )?;
+    }
+    let mut policy = Policy {
+        approval: Some(uuid::Uuid::new_v4()),
+        ..Default::default()
+    };
+    let original = execute(root, policy.clone(), None).await?;
+    let list = Some(vec![field(&original["items"][0], "id").to_owned()]);
+    let subset = selected(root, policy.clone(), None, list.clone()).await?;
+    assert_eq!(subset["snapshot"], original["confirmed"]);
+    policy.approval = Some(uuid::Uuid::new_v4());
+    assert!(
+        execute(
+            root,
+            policy.clone(),
+            Some(field(&original, "confirmed").into())
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        selected(
+            root,
+            policy.clone(),
+            Some(field(&subset, "confirmed").into()),
+            list
+        )
+        .await
+        .is_err()
+    );
+    assert!(Policy::submitted(&json!(policy)).is_err());
+    policy.mode = "auto".to_owned();
+    policy.approval = None;
+    let plan = execute(root, policy.clone(), None).await?;
+    let stopped = before_deadline(
+        root,
+        policy,
+        Some(field(&plan, "confirmed").into()),
+        None,
+        Some(now()),
+    )
+    .await?;
+    assert_eq!(stopped["expired"], true);
+    assert_eq!(fs::read_dir(cache)?.count(), 2);
     Ok(())
 }
 

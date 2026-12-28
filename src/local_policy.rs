@@ -1117,6 +1117,7 @@ mod tests {
             (
                 Task::AutoCleanup {
                     rules: Default::default(),
+                    deadline: 60,
                     confirm: "plan".into(),
                 },
                 Cleanup,

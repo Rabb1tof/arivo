@@ -161,6 +161,7 @@ pub enum Task {
     AutoCleanup {
         rules: crate::cleanup::Policy,
         confirm: String,
+        deadline: i64,
     },
     AutoRestart {
         target: String,
@@ -191,6 +192,8 @@ pub enum Task {
         check: Option<String>,
         #[serde(default)]
         create: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        manual_create: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         automatic_from: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -285,6 +288,65 @@ pub enum Task {
     },
     Security,
 }
+/// A command went out, but the reply channel did not confirm its outcome.
+/// An explicit refusal from the executor is deliberately not this error.
+#[derive(Debug)]
+pub(crate) struct MissingMutationReply;
+
+impl std::fmt::Display for MissingMutationReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ответ на команду не получен. Сверьте фактическое состояние перед повтором")
+    }
+}
+impl std::error::Error for MissingMutationReply {}
+
+impl Task {
+    fn needs_outcome(&self) -> bool {
+        match self {
+            Task::Deploy { .. }
+            | Task::Lifecycle { .. }
+            | Task::Bind { .. }
+            | Task::RemoveInstance { .. }
+            | Task::FinishRemoval { .. }
+            | Task::Restart { .. }
+            | Task::AllowRestart { .. }
+            | Task::AutoRestart { .. }
+            | Task::AutoCleanup { .. }
+            | Task::PrivateAccess { .. }
+            | Task::PanelDomain { .. }
+            | Task::RetryHttps { .. } => true,
+            Task::ServiceControl { operation, .. } => {
+                *operation != crate::external::Operation::Check
+            }
+            Task::Cleanup { confirm, .. } | Task::SelectedCleanup { confirm, .. } => {
+                confirm.is_some()
+            }
+            Task::Observe { settings, .. } => settings.is_some(),
+            Task::DependencyEdit { publish, .. } => *publish,
+            Task::DependencyUpdate { request } => request.confirm,
+            Task::RouteFirewall { confirmation, .. } => confirmation.is_some(),
+            Task::SourceAccess { action, .. } => matches!(
+                action.as_str(),
+                "save" | "revoke" | "confirm-host" | "expire"
+            ),
+            Task::RecipeUpdate { request } => request.approval.is_some(),
+            Task::Update { action, .. } => {
+                !matches!(action, crate::update::Op::Status | crate::update::Op::Check)
+            }
+            Task::Packages { action, .. }
+            | Task::Backup { action, .. }
+            | Task::Network { action, .. }
+            | Task::Disks { action, .. }
+            | Task::Systemd { action, .. }
+            | Task::ClientAccess { action, .. }
+            | Task::SshAccess { action, .. }
+            | Task::LinuxAccounts { action, .. } => {
+                crate::permission::lookup("node", action).is_some_and(|op| op.right != "read")
+            }
+            _ => false,
+        }
+    }
+}
 // Scoped to a single node operation. Mark before the first byte goes on
 // the wire, so even a partial write counts as an uncertain delivery.
 tokio::task_local! {pub(crate) static SENT: std::cell::Cell<bool>;}
@@ -303,17 +365,30 @@ impl Client {
             .await
             .context("Нет связи с локальным исполнителем Arivo")?;
         let data = serde_json::to_vec(&task)?;
+        ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
         let _ = SENT.try_with(|sent| sent.set(true));
         write_packet(&mut sock, &data).await?;
+        // A complete, length-prefixed command was sent. Connection or
+        // validation failures before this point remain ordinary errors.
+        let mutation = task.needs_outcome();
         let idle = if matches!(task, Task::Migration { .. }) {
             7500
         } else {
             900
         };
-        let mut reply = read_reply(&mut sock, Duration::from_secs(idle)).await?;
+        let received = read_reply(&mut sock, Duration::from_secs(idle)).await;
+        let mut reply = if mutation {
+            received.context(MissingMutationReply)?
+        } else {
+            received?
+        };
         if let Some(e) = reply["error"].as_str() {
             bail!("{e}")
         }
+        ensure!(
+            !mutation || reply.get("data").is_some(),
+            MissingMutationReply
+        );
         Ok((reply["data"].take(), sock))
     }
     pub async fn run(&self, task: Task) -> Result<Value> {
@@ -729,9 +804,17 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             confirm,
             only,
         } => crate::cleanup::selected(root, rules, confirm, Some(only)).await,
-        Task::AutoCleanup { rules, confirm } => {
+        Task::AutoCleanup {
+            rules,
+            confirm,
+            deadline,
+        } => {
             ensure!(rules.automatic(), "Автоматическая очистка отключена");
-            crate::cleanup::execute(root, rules, Some(confirm)).await
+            ensure!(
+                deadline <= crate::now().saturating_add(60),
+                "Неверное время окончания очистки"
+            );
+            crate::cleanup::before_deadline(root, rules, Some(confirm), None, Some(deadline)).await
         }
         Task::AutoRestart { target } => crate::services::automatic_restart(root, &target).await,
         Task::HostSpace => {
@@ -805,6 +888,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             preview,
             check,
             create,
+            manual_create,
             automatic_from,
             guard_launch,
             reviewed_builds,
@@ -818,6 +902,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                 check.as_deref(),
                 create.as_deref(),
                 crate::runtime::Launch {
+                    manual_create,
                     automatic_from: automatic_from.as_deref(),
                     guard_launch,
                     reviewed_builds: reviewed_builds.as_deref(),

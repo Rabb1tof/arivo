@@ -45,6 +45,45 @@ class Delegation(unittest.TestCase):
         self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
         return reply["key"]["id"],reply["token"]
 
+    def test_schedule_review_covers_all_deletions_and_expires_on_resave(self):
+        before=self.owner.node("cleanup-policy")
+        access=policy(zones=["servers"],rights=["read","change"],mode="ask")
+        _, key=self.issue(access)
+        path="control/nodes/local/save-cleanup"
+        for mode in ["off","report","auto"]:
+            settings=before["policy"] | dict(mode=mode,hour=17,minute=47,weekday=0,
+                server=dict(journal=14,rotated=7,apt=3,folders=[dict(path="/srv/web/logs",kind="logs",days=9)]))
+            body=operation(policy=settings)
+            pending=machine(self.owner,key,path,body,202)
+            summary=pending["summary"]
+            self.assertIn("Вручную",summary["Сейчас"])
+            self.assertIn("/srv/web/logs",summary["Новые сроки"])
+            self.assertIn("14 дн.",summary["Новые сроки"])
+            if mode != "off":
+                self.assertIn("17:47 МСК",summary["После сохранения"])
+            if mode == "auto":
+                self.assertIn("без дополнительных",summary["Удаление"])
+            self.owner.node("save-cleanup",operation(policy=before["policy"]))
+            self.owner.send("panel/decision",dict(id=body["request_id"],approve=True),400)
+            self.assertEqual(self.owner.node("cleanup-policy")["policy"],before["policy"])
+        _, immediate=self.issue(access | dict(mode="allow"))
+        guarded=machine(self.owner,immediate,path,operation(policy=settings),202)
+        self.assertIn("Автоочистка",guarded["summary"]["После сохранения"])
+        self.owner.send("panel/decision",dict(id=guarded["operation_id"],approve=False))
+        request_id=str(uuid.uuid4())
+        packet=dict(jsonrpc="2.0",id=47,method="tools/call",
+                    params=dict(name="node_save_cleanup",arguments=dict(
+                        node="local",policy=settings,request_id=request_id)))
+        reply=machine(self.owner,immediate,"mcp",packet)["result"]
+        self.assertFalse(reply["isError"],reply)
+        requested=json.loads(reply["content"][0]["text"])
+        self.assertEqual(requested["state"],"pending")
+        self.assertEqual(requested["summary"],guarded["summary"])
+        self.owner.node("save-cleanup",operation(policy=before["policy"]))
+        self.owner.send("panel/decision",dict(id=request_id,approve=True),400)
+        self.assertEqual(self.owner.node("cleanup-policy")["policy"],before["policy"])
+        self.owner.node("save-cleanup",operation(policy=before["policy"],expected_revision=before["revision"]),400)
+
     def test_owner_reviews_all_project_and_domain_filters_before_proxy_logging(self):
         _,token=self.issue(policy(zones=["requests"],rights=["read","change"],mode="allow"))
         initial=self.owner.node("access-log-settings")
@@ -321,6 +360,61 @@ class Delegation(unittest.TestCase):
             panel.send("panel/decision",dict(id=install["request_id"],approve=False))
             self.assertNotIn("deploy",executor.actions)
 
+    def test_editing_api_keys_checks_the_open_version_and_never_implicitly_grants_new_operations(self):
+        def keys(action,expected=200,**fields):
+            return self.owner.send("panel/api-keys",dict(action=action,**fields),expected)
+        original=keys("create",name="operator",policy=policy(zones=["services","applications"]))
+        identifier=original["key"]["id"]
+        token=original["token"]
+        def current():
+            return next(row for row in keys("list")["keys"] if row["id"]==identifier)
+        # A previous release granted services.read but knew nothing of Docker
+        # log settings. Simulate this stored snapshot in the disposable DB.
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE kv SET v=json_set(v,'$.policy.operations',json(?)) WHERE k=?",
+                       (json.dumps(["node.services"]),"api-key:"+identifier))
+        old=current()
+        self.assertIn("version",old)
+        self.assertNotIn("hash",old)
+        self.assertEqual(old["policy"]["operations"],["node.services"])
+        def denied():
+            machine(self.owner,token,"control/nodes/local/docker-logs",{},403)
+            self.assertNotIn("/nodes/{node}/docker-logs",machine(self.owner,token,"openapi.json")["paths"])
+        denied()
+        for stale in [{},{"version":None},{"version":""},{"version":True},{"version":old["version"]+1}]:
+            keys("edit",400,id=identifier,name="stale",policy=policy(),**stale)
+        changed=keys("edit",id=identifier,name="renamed",version=old["version"])["key"]
+        self.assertEqual(changed["policy"],old["policy"])
+        self.assertEqual(changed["expires"],old["expires"])
+        denied()
+        # Re-submit the same zones without an operations field, as older UIs
+        # did on every edit. Only an explicit grant may extend the snapshot.
+        expiry=int(time.time())+3600
+        unchanged=keys("edit",id=identifier,name=changed["name"],version=changed["version"],
+                  expires=expiry,policy=policy(zones=["services","applications"]))["key"]
+        self.assertEqual(unchanged["policy"],old["policy"])
+        self.assertEqual(unchanged["expires"],expiry)
+        scope=keys("edit",id=identifier,version=unchanged["version"],name="limited",
+                   policy=policy(zones=["services"]))["key"]
+        self.assertEqual(scope["policy"]["operations"],["node.services"])
+        for action in ["rotate","revoke"]:
+            keys(action,400,id=identifier,version=old["version"])
+            keys(action,400,id=identifier,version=None)
+        keys("edit",400,id=identifier,name="stale",version=old["version"],policy=old["policy"])
+        self.assertEqual(current(),scope)
+        denied()
+        for operations in [["node.deploy"],["node.services"],["node.docker-logs","node.docker-logs"],None]:
+            keys("edit",400,id=identifier,version=scope["version"],name="limited",add_operations=operations)
+        increased=keys("edit",id=identifier,version=scope["version"],name="limited",
+                       add_operations=["node.docker-logs"])["key"]
+        self.assertIn("node.docker-logs",increased["policy"]["operations"])
+        self.assertFalse(any("deploy" in name for name in increased["policy"]["operations"]))
+        rotated=keys("rotate",id=identifier,version=increased["version"])
+        machine(self.owner,token,"control/capabilities",expected=401)
+        keys("revoke",400,id=identifier,version=increased["version"])
+        keys("revoke",id=identifier,version=rotated["key"]["version"])
+        machine(self.owner,rotated["token"],"control/capabilities",expected=401)
+
     def test_write_keys_default_to_ninety_days_without_granting_indefinite_writes(self):
         create = lambda body, status=200: self.owner.send("panel/api-keys",dict(action="create",name="operator") | body,status)
         permission = policy(zones=["applications"],rights=["read","install"],mode="allow")
@@ -329,8 +423,8 @@ class Delegation(unittest.TestCase):
         create(dict(policy=permission,expires=0),400)
         readonly = create(dict(policy=policy(),expires=0))["key"]
         self.assertEqual(readonly["expires"],0)
-        self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",policy=permission,expires=0),400)
-        upgraded=self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",policy=permission))["key"]
+        self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",version=readonly["version"],policy=permission,expires=0),400)
+        upgraded=self.owner.send("panel/api-keys",dict(action="edit",id=readonly["id"],name="edited",version=readonly["version"],policy=permission))["key"]
         self.assertAlmostEqual(upgraded["expires"]-time.time(),90*86400,delta=8)
 
     def test_prerelease_track_requires_permission_and_cannot_self_approve(self):
@@ -742,7 +836,8 @@ class Delegation(unittest.TestCase):
         self.owner.node("save-storage",dict(minutes=1,request_id=str(uuid.uuid4())))
         self.assertEqual(machine(self.owner,token,path,dict(minutes=5,request_id=req))["state"],"done")
         self.assertEqual(self.owner.node("storage")["minutes"],1)
-        self.owner.send("panel/api-keys",dict(action="edit",id=key,name="readonly",policy=policy()))
+        version=next(v["version"] for v in self.owner.send("panel/api-keys", {"action":"list"})["keys"] if v["id"]==key)
+        self.owner.send("panel/api-keys",dict(action="edit",id=key,name="readonly",version=version,policy=policy()))
         machine(self.owner,token,path,dict(minutes=1,request_id=str(uuid.uuid4())),403)
         self.owner.send("panel/api-keys",dict(action="create",name="past",expires=int(time.time())-10,policy=policy()),400)
 

@@ -313,6 +313,14 @@ module.exports = async function sshControls(browser) {
     await by('#ssh-page .ssh-connect summary').first().click();
     await shot('ssh-user');
     await click('ssh-new-key');
+    await field('key').waitFor();
+    if (process.env.ARIVO_TEST_SCREENS) {
+      await page.mouse.move(1, 1);
+      await by('#modal').screenshot({
+        path: path.join(process.env.ARIVO_TEST_SCREENS, 'ssh-key.png'),
+        animations: 'disabled',
+      });
+    }
     assert.equal(await field('recovery').locator('option[value=boris]').count(), 0);
     await field('name').fill('Laptop');
     await field('key').fill('-----BEGIN OPENSSH PRIVATE KEY-----');

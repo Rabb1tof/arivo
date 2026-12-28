@@ -419,6 +419,24 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
                 .await
                 .context(WINDOW_END)?;
             ensure!(now() <= end, WINDOW_END);
+            let check_slot = async || {
+                let latest = s
+                    .node
+                    .db
+                    .load::<Job>(&j.key())
+                    .await?
+                    .context("Нет задания")?;
+                ensure!(
+                    latest.running == j.running && (!latest.paused || j.paused),
+                    PAUSED
+                );
+                ensure!(latest.backup == j.backup, UNREVIEWED);
+                ensure!(now() <= end, WINDOW_END);
+                Ok::<_, anyhow::Error>(())
+            };
+            // Even listing projects may contact the executor to reconcile
+            // a previous restart. A paused queue entry must not get that far.
+            check_slot().await?;
             if id != "local" {
                 let status = command(s, id, "backup-status", json!({"id":j.instance})).await?;
                 ensure!(
@@ -450,18 +468,8 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
             );
             let mut retry_secs = 2u64;
             let saved = loop {
-                let latest = s
-                    .node
-                    .db
-                    .load::<Job>(&j.key())
-                    .await?
-                    .context("Нет задания")?;
-                ensure!(
-                    latest.running == j.running && (!latest.paused || j.paused),
-                    PAUSED
-                );
-                ensure!(latest.backup == j.backup, UNREVIEWED);
-                ensure!(now() <= end, WINDOW_END);
+                // Keep the final check after discovery and before every retry.
+                check_slot().await?;
                 let result=command(s,id,"backup-create",json!({
                     "id":j.instance,"release":current["runtime"]["release"],"confirm":true,"start_before":end,
                     "destination":approved.destination,"running":approved.running,"lineage":approved.lineage

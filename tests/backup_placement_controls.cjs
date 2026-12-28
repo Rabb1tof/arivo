@@ -21,7 +21,9 @@ module.exports = async function backupAndPlacement(browser) {
       ? route.fulfill({ json: [{ id, method: 'compose', runtime }] })
       : route.fallback(),
   );
-  let hold;
+  let hold,
+    creating,
+    failCheck = false;
   const snapshot = {
     id,
     created: 1770000000,
@@ -101,7 +103,27 @@ module.exports = async function backupAndPlacement(browser) {
       assert.equal(body.destination, destination);
       assert.equal(body.running, runtime.running);
       assert(body.confirm);
-      snapshot.retention_pending = true;
+      snapshot.retention_pending = !creating;
+      snapshot.checked = 0;
+      if (creating) await creating;
+      else if (!failCheck) snapshot.checked = 1770000030;
+    }
+    if (op === 'backup-verify') {
+      const body = route.request().postDataJSON();
+      assert.equal(body.snapshot, snapshot.snapshot);
+      assert.equal(body.id, id);
+      assert.equal(body.destination, destination);
+      assert(body.confirm && !body.keep);
+      writes.push({ node, op });
+      if (failCheck)
+        return route.fulfill({ status: 400, json: { error: 'Временная ошибка проверки' } });
+      snapshot.checked = 1770000040;
+      return route.fulfill({
+        json: {
+          item: snapshot,
+          result: { data_verified: true, services: 1, volumes: 1, databases: 0 },
+        },
+      });
     }
     if (op === 'backup-trim') {
       const body = route.request().postDataJSON();
@@ -224,6 +246,101 @@ module.exports = async function backupAndPlacement(browser) {
       writes.map((r) => r.op),
       ['backup-create', 'backup-trim'],
     );
+    writes.length = 0;
+    failCheck = true;
+    await act('backup-start').click();
+    await by('dialog [type=submit]').click();
+    await by('dialog').getByRole('button', { name: 'Повторить проверку' }).waitFor();
+    assert.equal(await by('[data-form=backup-create]').count(), 0);
+    assert.match(await by('dialog').innerText(), /Копия сохранена/);
+    assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    failCheck = false;
+    await by('dialog [type=submit]').click();
+    await act('backup-finish').click();
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', 'backup-verify', 'backup-verify'],
+    );
+    const closedCreation = async (afterClose) => {
+      writes.length = 0;
+      let release;
+      creating = new Promise((resolve) => {
+        release = resolve;
+      });
+      await by('#view[aria-busy]').waitFor({ state: 'detached' });
+      await act('backup-start').click();
+      const form = await by('dialog [data-form=backup-create]').elementHandle();
+      const sent = page.waitForRequest(origin + '/api/v1/nodes/local/backup-create');
+      await by('dialog [type=submit]').click();
+      await sent;
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+      await afterClose();
+      release();
+      creating = null;
+      await page.waitForFunction((f) => !f.dataset.pending, form);
+    };
+    await closedCreation(async () => {
+      assert(await act('backup-start').isDisabled());
+      assert.match(await by('#backup-progress').innerText(), /Создаём копию/);
+    });
+    assert.deepEqual(writes, [
+      { node: 'local', op: 'backup-create' },
+      { node: 'local', op: 'backup-verify' },
+    ]);
+    await by('#view')
+      .getByText(/Данные проверены/)
+      .waitFor();
+    await closedCreation(async () => {
+      await act('backup-setup').click();
+      await by('dialog [name=password]').fill('new-draft');
+    });
+    assert.equal(await by('dialog [name=password]').inputValue(), 'new-draft');
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', 'backup-verify'],
+    );
+    await page.keyboard.press('Escape');
+    await closedCreation(async () => {
+      await go('overview');
+      await by('.hero').waitFor();
+    });
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', 'backup-verify'],
+    );
+    assert.equal(new URL(page.url()).hash, '#overview');
+    await go('backups');
+    await by('#view').getByText(location, { exact: true }).waitFor();
+    await closedCreation(async () => {
+      await by('.nodeSelect').selectOption('edge', { force: true });
+      await by('#view').getByText('/fixture/edge', { exact: true }).waitFor();
+      await by('.nodeSelect').selectOption('local', { force: true });
+      await by('#view').getByText(location, { exact: true }).waitFor();
+    });
+    assert.deepEqual(writes, [{ node: 'local', op: 'backup-create' }]);
+    await by('#backup-progress')
+      .filter({ hasText: /Проверка не запущена/ })
+      .waitFor();
+    await by('[data-ephemeral]').getByText('Этот снимок нужно проверить').waitFor();
+    await act('backup-restore').click();
+    await by('dialog [type=submit]').click();
+    await act('backup-finish').click();
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', 'backup-verify'],
+    );
+    await by('#backup-progress').waitFor({ state: 'hidden' });
+    await closedCreation(async () => {
+      // Logging out and signing in under the same name cannot authorize
+      // another request belonging to the former browser session.
+      await page.evaluate(() => window.dispatchEvent(new Event('session-ended')));
+    });
+    assert.deepEqual(writes, [{ node: 'local', op: 'backup-create' }]);
+    console.log(
+      'ok  a saved snapshot only retries verification, dialog close continues, server/session changes stop follow-ups',
+    );
+    writes.length = 0;
     runtime.lineage = 'f'.repeat(32);
     await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
     await by('#view')
@@ -242,10 +359,7 @@ module.exports = async function backupAndPlacement(browser) {
       'backup-trim',
     ])
       assert.equal(await act(action).count(), 0);
-    assert.deepEqual(
-      writes.map((r) => r.op),
-      ['backup-create', 'backup-trim'],
-    );
+    assert.deepEqual(writes, []);
     console.log(
       'ok  a retention warning does not repeat the backup; legacy agents keep read-only history',
     );

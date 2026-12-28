@@ -107,6 +107,20 @@ impl Running {
         self.finish_with_cleanup(ok, message, false);
     }
     pub fn finish_with_cleanup(&self, ok: bool, message: &str, cleanup_pending: bool) {
+        self.complete(if ok { "done" } else { "failed" }, message, cleanup_pending);
+    }
+    pub fn failed(&self, error: &anyhow::Error) {
+        self.complete(
+            if error.is::<crate::broker::MissingMutationReply>() {
+                "unknown"
+            } else {
+                "failed"
+            },
+            &error.to_string(),
+            false,
+        );
+    }
+    fn complete(&self, state: &'static str, message: &str, cleanup_pending: bool) {
         let mut tasks = self.tasks.0.lock().unwrap();
         if let Some(t) = tasks
             .iter_mut()
@@ -114,7 +128,7 @@ impl Running {
         {
             t.finished = Some(now());
             t.cleanup_pending = cleanup_pending;
-            t.state = if ok { "done" } else { "failed" };
+            t.state = state;
             t.message = message.chars().take(360).collect();
         }
     }

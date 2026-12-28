@@ -96,7 +96,24 @@ module.exports = async function sessionControls(browser) {
         await go('edit-project/site%3Aprod');
         await by('#deploy-form').waitFor();
         await account();
-        await action('sign-out').click();
+        const status = origin + '/api/v1/auth/status';
+        let resume;
+        const held = new Promise((resolve) => (resume = resolve));
+        await page.route(
+          status,
+          async (route) => {
+            await held;
+            await route.fallback();
+          },
+          { times: 1 },
+        );
+        try {
+          await Promise.all([page.waitForRequest(status), action('sign-out').click()]);
+          assert.equal(await by('#view #deploy-form').count(), 0);
+          assert.equal(await by('#side > *,#head > *,#modal[open],#modal > *').count(), 0);
+        } finally {
+          resume();
+        }
       }
       await login();
       if (!expired) {

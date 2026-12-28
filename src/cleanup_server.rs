@@ -36,6 +36,31 @@ enum Kind {
 }
 
 impl Sources {
+    pub(super) fn retention(&self) -> Vec<String> {
+        let mut rows = Vec::new();
+        for (name, age) in [
+            (
+                "Ротация журнала systemd всех служб, включая SSH",
+                self.journal,
+            ),
+            ("Прежние журналы /var/log", self.rotated),
+            ("Кэш APT", self.apt),
+        ] {
+            if let Some(d) = age {
+                rows.push(format!("{name} · {d} дн."));
+            }
+        }
+        for f in &self.folders {
+            let kind = match f.kind {
+                Kind::Rotated => "логи после ротации",
+                Kind::Logs => "логи, включая закрытые .log",
+                Kind::Temporary => "временные файлы",
+                Kind::Cache => "файлы .cache",
+            };
+            rows.push(format!("{} · {kind} · {} дн.", f.path, f.days));
+        }
+        rows
+    }
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             self.journal.is_some()
@@ -132,18 +157,34 @@ fn path(dir: &fs::File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
-// Walk from a trusted root, never through an administrator's symlink or
-// outside the approved directory if a path component is swapped.
-fn pin(base: &Path, folder: &str) -> Result<fs::File> {
+fn local(mounts: &str, base: &Path, relative: &str) -> bool {
+    let boundary = match relative.split('/').next() {
+        Some("srv") => "srv",
+        Some("opt") => "opt",
+        Some("var") if relative.starts_with("var/log") => "var/log",
+        Some("var") => "var/cache",
+        _ => return false,
+    };
+    crate::disks::local_directory(
+        mounts,
+        &base.join(relative),
+        &base.join(boundary),
+        matches!(boundary, "opt" | "srv"),
+    )
+}
+
+// Walk from a trusted root. Check the mount table before even opening
+// a potentially remote path. Never follow symbolic links.
+fn pin(base: &Path, folder: &str, mounts: &str) -> Result<fs::File> {
     let relative = folder.strip_prefix('/').context("Укажите полный путь")?;
     crate::util::safe_file(relative)?;
-    let dir = crate::sources::open(base, relative, false).map_err(|_| {
+    ensure!(
+        local(mounts, base, relative),
+        "Проверьте папку {folder}. Для очистки нужны локальные папки без вложенных подключений"
+    );
+    crate::sources::open(base, relative, false).map_err(|_| {
         anyhow::anyhow!("Проверьте папку {folder}. Нужен существующий каталог без ссылок")
-    })?;
-    if folder.starts_with("/opt/") || folder.starts_with("/srv/") {
-        crate::uninstall::check_tree(&base.join(relative))?;
-    }
-    Ok(dir)
+    })
 }
 
 type Inode = (u64, u64);
@@ -219,10 +260,11 @@ impl Inspection {
         &mut self,
         base: &Path,
         rule: &Folder,
+        mounts: &str,
         kind: usize,
         items: &mut Vec<Candidate>,
     ) -> Result<()> {
-        let dir = pin(base, &rule.path)?;
+        let dir = pin(base, &rule.path, mounts)?;
         for entry in fs::read_dir(path(&dir))? {
             self.inspected += 1;
             ensure!(
@@ -268,6 +310,7 @@ impl Inspection {
                 age: age(&m),
                 bytes: m.blocks().saturating_mul(512),
                 paths: vec![],
+                native: false,
                 tags: BTreeMap::new(),
             });
             match kind {
@@ -307,14 +350,15 @@ fn journal_usage(base: &Path) -> Result<u64> {
 
 pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> Result<Inspection> {
     let mut found = Inspection::default();
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
     if let Some(days) = rules.rotated {
         let rule = Folder {
             path: "/var/log".into(),
             days,
             kind: Kind::Rotated,
         };
-        found.folder(base, &rule, LOGS, items)?;
-        let dir = pin(base, "/var/log")?;
+        found.folder(base, &rule, &mounts, LOGS, items)?;
+        let dir = pin(base, "/var/log", &mounts)?;
         for entry in fs::read_dir(path(&dir))? {
             let e = entry?;
             let name = e.file_name();
@@ -328,6 +372,10 @@ pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> 
             {
                 continue;
             }
+            if !local(&mounts, base, &format!("var/log/{name}")) {
+                found.skipped += 1;
+                continue;
+            }
             found.folder(
                 base,
                 &Folder {
@@ -335,12 +383,14 @@ pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> 
                     days,
                     kind: Kind::Rotated,
                 },
+                &mounts,
                 LOGS,
                 items,
             )?;
         }
     }
     if let Some(days) = rules.apt
+        && local(&mounts, base, &CACHE[1..])
         && base.join(&CACHE[1..]).try_exists()?
     {
         found.folder(
@@ -350,12 +400,13 @@ pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> 
                 days,
                 kind: Kind::Cache,
             },
+            &mounts,
             APT,
             items,
         )?;
     }
     for f in &rules.folders {
-        found.folder(base, f, CUSTOM, items)?;
+        found.folder(base, f, &mounts, CUSTOM, items)?;
     }
     if let Some(days) = rules.journal {
         ensure!(
@@ -373,6 +424,7 @@ pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> 
             age: days.into(),
             id: digest(format!("systemd-journal:{days}")),
             paths: vec![],
+            native: false,
             tags: BTreeMap::new(),
         });
     }
@@ -382,7 +434,7 @@ pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> 
 // APT uses a POSIX record lock rather than flock(2). An OFD lock conflicts
 // with that lock and lives for the full cleanup even if another FD closes.
 fn apt_lock(base: &Path) -> Result<fs::File> {
-    let dir = pin(base, CACHE)?;
+    let dir = pin(base, CACHE, &fs::read_to_string("/proc/self/mountinfo")?)?;
     let fd = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -407,9 +459,14 @@ fn apt_lock(base: &Path) -> Result<fs::File> {
     Ok(fd)
 }
 
-fn checked(base: &Path, c: &Candidate, busy: &BTreeSet<Inode>) -> Result<(fs::File, PathBuf)> {
+fn checked(
+    base: &Path,
+    c: &Candidate,
+    busy: &BTreeSet<Inode>,
+    mounts: &str,
+) -> Result<(fs::File, PathBuf)> {
     let (parent, name) = c.name.rsplit_once('/').context("Неверное имя файла")?;
-    let dir = pin(base, parent)?;
+    let dir = pin(base, parent, mounts)?;
     let file = path(&dir).join(name);
     let meta = fs::symlink_metadata(&file)?;
     ensure!(
@@ -422,10 +479,10 @@ fn checked(base: &Path, c: &Candidate, busy: &BTreeSet<Inode>) -> Result<(fs::Fi
     Ok((dir, file))
 }
 
-pub(super) fn remove(base: &Path, items: &[Candidate]) -> Result<()> {
+pub(super) fn remove(base: &Path, items: &[Candidate], deadline: Option<i64>) -> Result<bool> {
     let files = items.iter().filter(|c| c.kind > JOURNAL);
     if files.clone().next().is_none() {
-        return Ok(());
+        return Ok(true);
     }
     let _lock = items
         .iter()
@@ -433,14 +490,18 @@ pub(super) fn remove(base: &Path, items: &[Candidate]) -> Result<()> {
         .then(|| apt_lock(base))
         .transpose()?;
     let busy = open_files()?;
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
     for c in files.clone() {
-        checked(base, c, &busy)?;
+        checked(base, c, &busy, &mounts)?;
+    }
+    if deadline.is_some_and(|end| now() >= end) {
+        return Ok(false);
     }
     for c in files {
-        let (_dir, file) = checked(base, c, &busy)?;
+        let (_dir, file) = checked(base, c, &busy, &mounts)?;
         fs::remove_file(file).with_context(|| format!("Не удалось удалить {}", c.name))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(super) async fn rotate(base: &Path, days: i64) -> Result<Option<u64>> {

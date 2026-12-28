@@ -299,6 +299,161 @@ fn vaultwarden_rollback_keeps_registration_closed_in_effective_env() -> Result<(
     Ok(())
 }
 
+#[test]
+fn first_git_review_allows_only_a_matching_manual_reinstall() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut cfg: Config = serde_json::from_value(json!({
+        "method":"compose","project":"site","instance":"prod","service":"web",
+        "repo":"https://code.example.test/team/shop.git","branch":"main","source":"compose.yaml"
+    }))?;
+    let folder = state_dir(root, &cfg.id());
+    fs::create_dir_all(&folder)?;
+    fs::write(
+        folder.join("retained.json"),
+        serde_json::to_vec(&json!({
+            "id":cfg.id(),"method":"compose","template":"","uid":null,"work":[],"volumes":{},"pending":false
+        }))?,
+    )?;
+    let mut launch = Launch {
+        manual_create: true,
+        automatic_from: None,
+        guard_launch: false,
+        reviewed_builds: None,
+        expected_config: None,
+    };
+    let revision = "a".repeat(40);
+    let pin = Some(revision.as_str());
+    crate::uninstall::check_reuse(root, &cfg, launch.fresh_name(&cfg, pin, None)?)?;
+    assert!(launch.fresh_name(&cfg, None, None).is_err());
+    assert!(launch.fresh_name(&cfg, Some("main"), None).is_err());
+    assert!(launch.fresh_name(&cfg, pin, Some("check")).is_err());
+    launch.guard_launch = true;
+    assert!(launch.fresh_name(&cfg, pin, None).is_err());
+    launch.guard_launch = false;
+    launch.automatic_from = Some("site:prod");
+    assert!(launch.fresh_name(&cfg, pin, None).is_err());
+    launch.automatic_from = None;
+    cfg.automatic = true;
+    assert!(launch.fresh_name(&cfg, pin, None).is_err());
+    cfg.automatic = false;
+    launch.manual_create = false;
+    assert!(
+        crate::uninstall::check_reuse(root, &cfg, launch.fresh_name(&cfg, pin, None)?).is_err()
+    );
+    assert!(launch.fresh_name(&cfg, Some(""), None)?);
+    crate::uninstall::check_reuse(root, &cfg, launch.fresh_name(&cfg, None, None)?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_uses_current_paths_and_refuses_a_missing_target_before_stopping() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    SANDBOX
+        .scope(root.into(), async {
+            let mut current = prepare(root, true)?;
+            let id = current.config.id();
+            current.config.method = Method::Compose;
+            current.config.source = "compose.yaml".into();
+            current.config.service = "web".into();
+            current.config.paths =
+                serde_json::from_value(json!([{"prefix":"/api","service":"api","port":5010}]))?;
+            let mut old = current.clone();
+            old.runtime.release = "b".repeat(32);
+            old.config.domains = vec!["old.example.test".into()];
+            old.config.paths =
+                serde_json::from_value(json!([{"prefix":"/admin","service":"web","port":9001}]))?;
+            old.runtime
+                .path_targets
+                .insert("/admin".into(), "172.18.0.4:9001".into());
+            current.runtime.previous = Some(old.runtime.release.clone());
+            let target = control_dir(root, &old);
+            fs::create_dir_all(&target)?;
+            fs::write(target.join("manifest.json"), serde_json::to_vec(&old)?)?;
+            fs::write(
+                target.join("compose.json"),
+                br#"{"services":{"web":{"image":"web:test"}}}"#,
+            )?;
+            save(root, &current)?;
+            let initial = fs::read(root.join("routes.json"))?;
+            let attempt = lifecycle(root, &id, Change::Rollback).await.unwrap_err();
+            assert!(attempt.to_string().contains("/api"), "{attempt:#}");
+            assert!(!root.join("calls").exists());
+            assert_eq!(fs::read(root.join("routes.json"))?, initial);
+            assert!(root.join("alive").is_file() && root.join("published").is_file());
+            assert_eq!(active(root, &id)?.runtime.release, current.runtime.release);
+
+            let mut candidate = old.clone();
+            rollback_access(root, &mut candidate.config, &current.config)?;
+            assert_eq!(json!(candidate.config.paths), json!(current.config.paths));
+            assert_eq!(candidate.config.domains, current.config.domains);
+            fs::write(
+                target.join("compose.json"),
+                br#"{"services":{"web":{"image":"web:test"},"api":{"image":"api:test"}}}"#,
+            )?;
+            check_launch(root, &candidate)?;
+            let mut other = routes::list(root)?;
+            other.get_mut("app.example.test").unwrap().instance = "another:prod".into();
+            fs::write(root.join("routes.json"), serde_json::to_vec(&other)?)?;
+            assert!(lifecycle(root, &id, Change::Rollback).await.is_err());
+            assert!(routes::list(root)? == other);
+            assert!(!root.join("calls").exists());
+            fs::write(root.join("routes.json"), initial)?;
+            current.config.paths.clear();
+            rollback_access(root, &mut candidate.config, &current.config)?;
+            assert!(candidate.config.paths.is_empty());
+            let mut table = routes::list(root)?;
+            let mut foreign = table["app.example.test"].clone();
+            foreign.instance = "other:prod".into();
+            foreign.host = "foreign.example.test".into();
+            foreign
+                .paths
+                .insert("/admin".into(), "172.20.1.1:3100".into());
+            table.insert(foreign.host.clone(), foreign.clone());
+            fs::write(root.join("routes.json"), serde_json::to_vec(&table)?)?;
+            let source = control_dir(root, &current);
+            fs::copy(target.join("compose.json"), source.join("compose.json"))?;
+            fs::write(
+                root.join("docker.sh"),
+                r#"set -eu
+cd "$FIXTURE"
+key=$(cat owner)
+case "$*" in
+  "compose "*" ps --all --quiet") if [ -e alive ]; then cat id; fi ;;
+  "compose "*" down "*) rm alive ;;
+  "compose "*" up "*) touch alive ;;
+  "compose "*" ps --all --format "*) echo "$key-web-1"; echo "$key-api-1" ;;
+  "inspect --format "*".State.Status"*) echo 'running 0 healthy' ;;
+  "inspect --format "*) echo "$key" ;;
+  "container inspect "*)
+    echo "/$key-web-1|$key|web|true|172.18.0.4"
+    echo "/$key-api-1|$key|api|true|172.18.0.5" ;;
+  *) exit 2 ;;
+esac
+"#,
+            )?;
+            lifecycle(root, &id, Change::Rollback).await?;
+            let sites = routes::list(root)?;
+            assert_eq!(
+                sites["app.example.test"].paths,
+                BTreeMap::from([("/api".into(), "172.18.0.5:5010".into())])
+            );
+            assert!(!sites.contains_key("old.example.test"));
+            assert!(sites["foreign.example.test"] == foreign);
+            let mut restored = active(root, &id)?;
+            restored.config.paths.clear();
+            restored.runtime.path_targets.clear();
+            save(root, &restored)?;
+            lifecycle(root, &id, Change::Rollback).await?;
+            let sites = routes::list(root)?;
+            assert!(sites["app.example.test"].paths.is_empty());
+            assert!(sites["foreign.example.test"] == foreign);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
 #[tokio::test]
 async fn one_shot_compose_is_refused_before_preview_start_or_rollback_can_run_init() -> Result<()> {
     for exit in [0, 1] {
@@ -464,6 +619,30 @@ esac
             preview["revision"] = json!(next.runtime.revision);
             deploy_review::attach(&mut preview, root, &next.config, Some(source), None)?;
             assert!(preview["deployment_review"]["Образы Compose"].is_null());
+            let mut child = next.clone();
+            child.config.instance = "feature".into();
+            child.config.branch = "feature".into();
+            child.config.automatic = true;
+            child.config.env.clear();
+            deploy_review::require_unchanged(&old, &child.config, true)?;
+            let child_plan = crate::compose::plan(source, &child.config, "preview")?;
+            assert_eq!(
+                crate::versions::retained_compose(root, &old, &child, source, &child_plan)?["web"],
+                live
+            );
+            fs::create_dir_all(control_dir(root, &child))?;
+            let work = release_dir(&child).join("repo");
+            fs::create_dir_all(&work)?;
+            fs::write(work.join("compose.yaml"), source)?;
+            crate::containers::prepare(root, &mut child, reviewed.as_deref(), None, Some(&old))
+                .await?;
+            assert_eq!(child.runtime.registry_manifests["web"], manifest);
+            assert_eq!(fs::read_to_string(root.join("selected"))?.trim(), live);
+            child.config.automatic = false;
+            assert!(
+                crate::versions::retained_compose(root, &old, &child, source, &child_plan)?
+                    .is_empty()
+            );
             fs::remove_file(control.join("compose-images.json"))?;
             assert!(deploy_review::verify_files(root, Some(&old), &files).is_err());
             fs::write(

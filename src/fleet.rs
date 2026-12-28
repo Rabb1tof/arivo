@@ -1,6 +1,7 @@
 //! Outbound agents, live commands only. Each connection owns its pending
 //! requests. Disconnecting fails them instead of replaying them on another VM.
 use crate::{
+    broker::MissingMutationReply,
     logs::Frame as LogFrame,
     metrics::Snapshot,
     node::Node,
@@ -134,17 +135,6 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
-/// The request was accepted by the transport, but no authoritative agent
-/// outcome arrived. A reply containing an explicit error remains an error.
-#[derive(Debug)]
-pub(crate) struct MissingDeployReply;
-
-impl std::fmt::Display for MissingDeployReply {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Ответ о запуске потерян. Сверьте инстанс после подключения агента")
-    }
-}
-impl std::error::Error for MissingDeployReply {}
 
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
@@ -211,8 +201,13 @@ impl Link {
         let received = response
             .context("Нет ответа агента. Перед повтором проверьте состояние")
             .and_then(|result| result.context("Связь с агентом потеряна"));
-        if op == "deploy" {
-            received.context(MissingDeployReply)?;
+        // A pre-flight read can fail normally. Only a command accepted by
+        // the transport may have changed state without a usable reply.
+        let mutation = !matches!(op, "preview" | "detect" | "source-files")
+            && !(op == "service-control" && data["action"] == "check")
+            && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
+        if mutation {
+            received.context(MissingMutationReply)?;
         } else {
             received?;
         }
@@ -220,9 +215,9 @@ impl Link {
         if frame.kind == "error" {
             bail!("{}", String::from_utf8_lossy(&frame.payload))
         }
-        if op == "deploy" {
-            ensure!(frame.kind == "result", MissingDeployReply);
-            return serde_json::from_slice(&frame.payload).context(MissingDeployReply);
+        if mutation || frame.kind == "unknown" {
+            ensure!(frame.kind == "result", MissingMutationReply);
+            return serde_json::from_slice(&frame.payload).context(MissingMutationReply);
         }
         Ok(serde_json::from_slice(&frame.payload)?)
     }
@@ -367,6 +362,16 @@ impl Fleet {
         link.request("care-receipt", query).await
     }
     pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
+        self.call_guarded(id, op, data, false).await
+    }
+
+    pub(crate) async fn call_guarded(
+        &self,
+        id: &str,
+        op: &str,
+        data: &Value,
+        private_move: bool,
+    ) -> Result<Value> {
         ensure!(
             !matches!(op, "transfer-source" | "transfer-data" | "care-receipt"),
             "Недоступная операция"
@@ -377,6 +382,9 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
+        if private_move {
+            crate::placement::require_image_proof(&link.version)?;
+        }
         // Check the actual connection again after an approval. A legacy
         // owner UI can still use the old contract without either guard,
         // but an old agent would silently ignore a supplied running state.
@@ -561,6 +569,18 @@ impl Fleet {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 0)),
                 "Выбор канала требует агента 0.11.0 или новее"
+            );
+        }
+        // A reconnect may replace the agent between preview and approval.
+        // Old agents ignore the draft, server paths and policy revision.
+        if (op == "save-cleanup"
+            && (data.get("expected_revision").is_some() || !data["policy"]["server"].is_null()))
+            || (op == "cleanup-preview" && data.get("policy").is_some())
+        {
+            let required = semver::Version::parse("0.18.0-rc.2")?;
+            ensure!(
+                semver::Version::parse(&link.version).is_ok_and(|v| v >= required),
+                "Обновите агент до 0.18.0-rc.2 или новее для проверки правил очистки"
             );
         }
         // Older agents ignore unrecognized JSON fields on cleanup-run.
@@ -1399,6 +1419,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     };
                     let (kind,payload)=match result{
                         Ok(v)=>("result",serde_json::to_vec(&v).unwrap_or_default()),
+                        Err(e) if e.is::<MissingMutationReply>()=>("unknown", Vec::new()),
                         Err(e)=>("error",e.to_string().into_bytes()),
                     };
                     let _=tx.send(Frame{id,kind:kind.into(),payload,..Default::default()}).await;
@@ -1489,6 +1510,20 @@ mod tests {
                     "an old agent received {action}"
                 );
             }
+            for (action, input) in [
+                ("save-cleanup", json!({"expected_revision":"","policy":{}})),
+                ("save-cleanup", json!({"policy":{"server":{"journal":14}}})),
+                ("cleanup-preview", json!({"policy":{"mode":"report"}})),
+            ] {
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &input),
+                )
+                .await?
+                .unwrap_err();
+                assert!(refusal.to_string().contains("правил очистки"));
+                assert!(requests.try_recv().is_err());
+            }
             for action in ["docker-logs", "preview", "deploy"] {
                 let input = json!({"id":"docker:worker","config":{"log_rotation":{"size_mib":7,"files":4}}});
                 let refusal = tokio::time::timeout(
@@ -1553,6 +1588,70 @@ mod tests {
                 true
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_lost_mutation_replies_are_uncertain() -> Result<()> {
+        let (tx, mut requests) = mpsc::channel(2);
+        let link = Link {
+            tx,
+            id: AtomicU64::new(1),
+            replies: Default::default(),
+            last: watch::channel(Arc::new(Snapshot::default())).0,
+            services: watch::channel(()).0,
+            stop: watch::channel(false).0,
+            logs: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        for (operation, kind, unknown) in [
+            ("deploy", "drop", true),
+            ("lifecycle", "drop", true),
+            ("service-restart", "unknown", true),
+            ("bind-domains", "result", true),
+            ("preview", "drop", false),
+            ("projects", "drop", false),
+            ("deploy", "error", false),
+            ("service-control", "drop", false),
+        ] {
+            let body = json!({"action":"check"});
+            let work = link.request(operation, &body);
+            tokio::pin!(work);
+            let accepted = tokio::select! {
+                sent=requests.recv()=>sent.unwrap().unwrap(),
+                result=&mut work=>panic!("completed before send: {result:?}"),
+            };
+            let answer = link.replies.lock().await.remove(&accepted.id).unwrap();
+            if kind != "drop" {
+                answer.send_replace(Frame {
+                    id: accepted.id,
+                    kind: kind.into(),
+                    payload: b"explicit refusal".to_vec(),
+                    ..Default::default()
+                });
+            }
+            drop(answer);
+            let result = tokio::time::timeout(Duration::from_secs(2), work)
+                .await?
+                .unwrap_err();
+            assert_eq!(
+                result.is::<MissingMutationReply>(),
+                unknown,
+                "{operation} {kind}"
+            );
+            if kind == "error" {
+                assert_eq!(result.to_string(), "explicit refusal");
+            }
+            assert!(requests.try_recv().is_err());
+        }
+        drop(requests);
+        assert!(
+            !link
+                .request("deploy", &json!({}))
+                .await
+                .unwrap_err()
+                .is::<MissingMutationReply>()
+        );
         Ok(())
     }
 

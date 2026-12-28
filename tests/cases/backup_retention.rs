@@ -207,6 +207,71 @@ async fn read_marker(
 }
 
 #[tokio::test]
+async fn retry_after_forget_and_refresh_prunes_unreferenced_data() -> Result<()> {
+    if !restic().is_file() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = local_repo(root, 2)?;
+    output(
+        repo.command().args(["init", "--repository-version", "2"]),
+        180,
+        16384,
+    )
+    .await?;
+    let app = deployment()?;
+    fs::create_dir_all(runtime::control_dir(root, &app))?;
+    runtime::save(root, &app)?;
+    let dropped = put_marker(root, &repo, &app, 1).await?;
+    let mut saved = put_marker(root, &repo, &app, 2).await?;
+    saved.retention_pending = true;
+    repo.record(&saved)?;
+    // Simulate process loss after snapshot deletion, before garbage collection.
+    output(
+        repo.command()
+            .args(["forget", "--quiet", &dropped.snapshot]),
+        180,
+        16384,
+    )
+    .await?;
+    let before = output(repo.command().args(["list", "blobs"]), 90, 65536).await?;
+    let unused = digest("1");
+    assert!(String::from_utf8_lossy(&before).contains(&unused));
+    let refreshed = execute(root, "backup-refresh", &json!({})).await?;
+    assert_eq!(refreshed["total"], 1);
+    assert_eq!(refreshed["items"][0]["retention_pending"], true);
+    let retry = json!({"id":app.config.id(),"snapshot":saved.snapshot,"destination":repo.settings.destination,"confirm":true});
+    let path = local(root).join("sandbox");
+    let offline = local(root).join("offline");
+    fs::rename(&path, &offline)?;
+    // Saving a fresh successful check must carry forward unfinished cleanup
+    // even though the refreshed index no longer contains any expired rows.
+    saved.verification = Some(Verification {
+        archive: now(),
+        services: now(),
+        ..Default::default()
+    });
+    repo.verified(&mut saved, true).await?;
+    assert!(saved.verified() && saved.retention_pending);
+    let unavailable = execute(root, "backup-trim", &retry).await;
+    fs::rename(&offline, &path)?;
+    assert!(
+        unavailable.is_err(),
+        "a missing repository cannot confirm prune"
+    );
+    assert!(repo.select(&saved.id, &saved.snapshot)?.retention_pending);
+    let trimmed = execute(root, "backup-trim", &retry).await?;
+    assert_eq!(trimmed["item"]["retention_pending"], false);
+    assert_eq!(trimmed["item"]["checked"], saved.checked);
+    let after = output(repo.command().args(["list", "blobs"]), 90, 65536).await?;
+    assert!(!String::from_utf8_lossy(&after).contains(&unused));
+    assert!(execute(root, "backup-trim", &retry).await.is_err());
+    read_marker(root, &repo, &saved, 2).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn real_restic_retains_a_failed_recheck_then_retries_only_expiry() -> Result<()> {
     if !restic().is_file() {
         return Ok(());

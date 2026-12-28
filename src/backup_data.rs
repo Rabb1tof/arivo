@@ -469,11 +469,121 @@ pub(super) fn check_window(deadline: Option<&Value>) -> Result<()> {
     Ok(())
 }
 
+// Require the original containers, not just reused names. The recovery
+// inventory also checks immutable image IDs and the Compose release labels.
+async fn original_services(
+    root: &Path,
+    item: &Deployment,
+    running: &BTreeMap<String, String>,
+    require_running: bool,
+) -> Result<()> {
+    let mut observed = item.clone();
+    let state = crate::containers::recovery::inspect(root, &mut observed).await?;
+    ensure!(
+        state.ids.len() == running.len()
+            && running.values().all(|id| state.ids.contains(id))
+            && observed.runtime.targets.len() == item.runtime.targets.len()
+            && observed
+                .runtime
+                .targets
+                .iter()
+                .all(|id| item.runtime.targets.contains(id)),
+        "Изменились контейнеры приложения. Проверьте релиз и тома"
+    );
+    if require_running {
+        ensure!(state.complete, "Не все контейнеры приложения запущены");
+        state.verify_ports(&observed).await?;
+    }
+    Ok(())
+}
+
+async fn with_paused_routes(
+    root: &Path,
+    item: &Deployment,
+    running: &BTreeMap<String, String>,
+    deadline: Option<&Value>,
+    copy: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    check_window(deadline)?;
+    if running.is_empty() {
+        return copy.await;
+    }
+    // Fail while the original service is still reachable if its stored
+    // identities or port bindings would prevent a verified restart.
+    original_services(root, item, running, true).await?;
+    check_window(deadline)?;
+    let routes = crate::routes::list(root)?;
+    let mut pending = item.clone();
+    pending.runtime.publication_pending = true;
+    pending.runtime.recovery = "publication".into();
+    pending.runtime.changed = now();
+    runtime::save(root, &pending)?;
+    crate::routes::suspend_for_removal(root, &item.config.id(), crate::routes::apply)
+        .await
+        .context("Не удалось снять публикацию. Запись не останавливали, сверьте инстанс")?;
+    // Withdrawal may take time. An expired window must not cause either a
+    // docker stop or a compensating compose up.
+    let window = check_window(deadline);
+    let restart = window.is_ok();
+    let captured = match window {
+        Ok(()) => copy.await,
+        Err(error) => Err(error),
+    };
+    let resumed: Result<()> = async {
+        if restart {
+            original_services(root, item, running, false).await?;
+            // A lost response is inconclusive. Observe every original service
+            // independently before deciding whether it is safe to republish.
+            let _ = output(
+                crate::containers::compose_cmd(root, item).args([
+                    "up",
+                    "--detach",
+                    "--no-recreate",
+                    "--no-build",
+                    "--pull",
+                    "never",
+                    "--wait",
+                    "--wait-timeout",
+                    "120",
+                ]),
+                165,
+                256 * 1024,
+            )
+            .await;
+        }
+        original_services(root, item, running, true).await?;
+        let mut current = item.clone();
+        crate::containers::resolve_endpoints(&mut current).await?;
+        runtime::verify_running(&current).await?;
+        original_services(root, item, running, true).await?;
+        let mut checked = item.clone();
+        crate::containers::resolve_endpoints(&mut checked).await?;
+        ensure!(
+            checked.runtime == current.runtime,
+            "Адреса изменились во время проверки"
+        );
+        if current.runtime != item.runtime {
+            current.runtime.changed = now();
+        }
+        crate::routes::resume_after_copy(root, &current, routes).await
+    }
+    .await;
+    resumed.context(
+        "Публикация после копирования не подтверждена. Откройте «Проекты» и сверьте инстанс",
+    )?;
+    captured
+}
+
+pub(super) enum Purpose<'a> {
+    Backup(Option<&'a Value>),
+    Transfer,
+}
+
 pub(super) async fn capture(
     root: &Path,
     item: &Deployment,
     folder: &Path,
-    deadline: Option<&Value>,
+    purpose: Purpose<'_>,
 ) -> Result<Snapshot> {
     let cfg = &item.config;
     let frozen = runtime::control_dir(root, item);
@@ -481,9 +591,19 @@ pub(super) async fn capture(
     let (source, plan, recorded) = self::frozen(root, item)?;
     let model = plan.model;
     let images = serde_json::to_vec(&recorded)?;
+    // A transfer strips the installation identity from the archived copy
+    // only. Pausing and resuming always persist the real source manifest.
+    let transfer;
+    let (archived, deadline) = match purpose {
+        Purpose::Backup(end) => (item, end),
+        Purpose::Transfer => {
+            transfer = super::migration::transfer_copy(item.clone());
+            (&transfer, None)
+        }
+    };
     write_atomic(
         &folder.join("deployment.json"),
-        serde_json::to_vec(item)?,
+        serde_json::to_vec(archived)?,
         0o600,
     )?;
     write_atomic(&folder.join("source.yaml"), source, 0o600)?;
@@ -515,10 +635,7 @@ pub(super) async fn capture(
     check_live_sources(&key, &model, &running, &docker).await?;
     let engine = |name: &str| database(field(&model["services"][name], "image"));
     let mut exports = Vec::new();
-    // The volume and container inventory can take time. Expiry here must not
-    // trigger even the compensating compose up.
-    check_window(deadline)?;
-    let capture: Result<()> = async {
+    with_paused_routes(root, item, &running, deadline, async {
         stop(
             running
                 .iter()
@@ -551,32 +668,8 @@ pub(super) async fn capture(
             assert_stopped(&label).await?;
         }
         Ok(())
-    }
-    .await;
-    if !running.is_empty() {
-        output(
-            crate::containers::compose_cmd(root, item).args([
-                "up",
-                "--detach",
-                "--no-recreate",
-                "--no-build",
-                "--pull",
-                "never",
-                "--wait",
-                "--wait-timeout",
-                "120",
-            ]),
-            165,
-            256 * 1024,
-        )
-        .await
-        .context("Не удалось возобновить приложение. Проверьте состояние в «Проекты»")?;
-        ensure!(
-            crate::containers::running(item).await?,
-            "Проверьте запуск приложения после создания копии"
-        );
-    }
-    capture?;
+    })
+    .await?;
     exports.extend(tokio::task::spawn_blocking(move || sqlite_dumps(&volumes, &dumps)).await??);
     let raw = output(
         program("/usr/bin/du")
@@ -594,7 +687,7 @@ pub(super) async fn capture(
     Ok(Snapshot {
         id: cfg.id(),
         release: release.clone(),
-        fingerprint: item.fingerprint()?,
+        fingerprint: archived.fingerprint()?,
         created: now(),
         volumes: sources.into_keys().collect(),
         exports,
@@ -602,6 +695,10 @@ pub(super) async fn capture(
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/backup_publication.rs"]
+mod publication_tests;
 
 #[cfg(test)]
 mod tests {

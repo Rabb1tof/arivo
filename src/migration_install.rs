@@ -53,10 +53,88 @@ pub(in crate::backups) fn tree(root: &Path) -> Result<Vec<u8>> {
 #[derive(Serialize)]
 struct Created {
     name: String,
-    stamp: String,
+    marker: String,
+    stamp: Option<String>,
 }
 
-async fn copy(staging: &Path, key: &str, name: &str, created: &mut Vec<Created>) -> Result<()> {
+// A durable exclusion from ordinary deployment, removal and cleanup. Store
+// the intent and marker before Docker can allocate a volume, then its actual
+// identity before the first byte is copied. A crash never implies emptiness.
+#[derive(Serialize)]
+struct Pending {
+    #[serde(skip)]
+    path: PathBuf,
+    id: String,
+    source: String,
+    release: String,
+    created: i64,
+    phase: &'static str,
+    volumes: Vec<Created>,
+}
+
+impl Pending {
+    fn reserve(root: &Path, info: &Source, release: &str) -> Result<Self> {
+        let id = &info.request.target;
+        let path = runtime::state_dir(root, id).join(super::PENDING);
+        ensure!(!path.try_exists()?, "Требуется сверка предыдущего переноса");
+        let pending = Self {
+            path,
+            id: id.clone(),
+            source: info.request.id.clone(),
+            release: release.into(),
+            created: now(),
+            phase: "copying",
+            volumes: Vec::new(),
+        };
+        pending.save()?;
+        Ok(pending)
+    }
+
+    fn save(&self) -> Result<()> {
+        write_atomic(&self.path, serde_json::to_vec(self)?, 0o600)
+    }
+
+    fn intent(&mut self, name: &str) -> Result<String> {
+        let marker = Uuid::new_v4().simple().to_string();
+        self.volumes.push(Created {
+            name: name.into(),
+            marker: marker.clone(),
+            stamp: None,
+        });
+        self.save()?;
+        Ok(marker)
+    }
+
+    fn identify(&mut self, stamp: &str) -> Result<()> {
+        let entry = self
+            .volumes
+            .last_mut()
+            .context("Нет записи создаваемого тома")?;
+        entry.stamp = Some(stamp.into());
+        self.save()
+    }
+
+    fn launching(&mut self) -> Result<()> {
+        ensure!(
+            self.volumes.iter().all(|v| v.stamp.is_some()),
+            "Есть неподтверждённые тома"
+        );
+        self.phase = "launching";
+        self.save()
+    }
+
+    fn retire(&self) -> Result<()> {
+        ensure!(
+            runtime::read_limited(&self.path, 128 * 1024)? == serde_json::to_vec(self)?,
+            "Квитанция переноса изменилась. Сверьте целевые тома"
+        );
+        fs::remove_file(&self.path)?;
+        fs::File::open(self.path.parent().context("Нет каталога инстанса")?)?.sync_all()?;
+        Ok(())
+    }
+}
+
+async fn copy(staging: &Path, key: &str, name: &str, pending: &mut Pending) -> Result<()> {
     ident(name)?;
     let path = staging.join("volumes").join(name);
     ensure!(
@@ -64,7 +142,7 @@ async fn copy(staging: &Path, key: &str, name: &str, created: &mut Vec<Created>)
         "Проверьте папку тома в копии"
     );
     let volume = format!("{key}_{name}");
-    let marker = Uuid::new_v4().simple().to_string();
+    let marker = pending.intent(&volume)?;
     data::docker(&[
         "volume",
         "create",
@@ -89,10 +167,7 @@ async fn copy(staging: &Path, key: &str, name: &str, created: &mut Vec<Created>)
     );
     crate::uninstall::check_tree(&target)?;
     data::assert_stopped(&volume).await?;
-    created.push(Created {
-        name: volume.clone(),
-        stamp: stamp.clone(),
-    });
+    pending.identify(&stamp)?;
     output(
         program("/usr/bin/cp")
             .args(["--archive", "--one-file-system", "--"])
@@ -114,10 +189,14 @@ async fn copy(staging: &Path, key: &str, name: &str, created: &mut Vec<Created>)
 }
 
 async fn discard(key: &str, created: &[Created]) -> Result<()> {
+    ensure!(
+        created.iter().all(|record| record.stamp.is_some()),
+        "Проверьте неподтверждённое создание тома вручную"
+    );
     for record in created {
         let (stamp, _) = crate::uninstall::volume_stamp(key, &record.name).await?;
         ensure!(
-            stamp == record.stamp,
+            record.stamp.as_ref() == Some(&stamp),
             "Том заменён. Нужно проверить его вручную"
         );
         data::assert_stopped(&record.name).await?;
@@ -151,28 +230,16 @@ pub(super) async fn check(dir: &Path, info: &Source, row: &Snapshot) -> Result<P
     })
 }
 
-// A target process can commit new work before its neighbour is healthy. Mark
-// the boundary on disk before handing control to the runtime, even if the
-// broker or panel exits without returning a result.
-fn begin_launch(root: &Path, info: &Source, release: &str, volumes: &[Created]) -> Result<PathBuf> {
-    let id = &info.request.target;
-    let dir = runtime::state_dir(root, id);
-    let path = dir.join(super::PENDING);
-    ensure!(!path.try_exists()?, "Требуется сверка предыдущего переноса");
-    let row = json!({"id":id,"source":info.request.id,"release":release,"created":now(),"volumes":volumes});
-    write_atomic(&path, serde_json::to_vec(&row)?, 0o600)?;
-    Ok(path)
-}
-
 async fn activation_failure(
-    pending: Option<&Path>,
+    pending: Option<&Pending>,
+    started: bool,
     reason: &str,
-    compensate: impl Future<Output = Result<bool>>,
+    compensate: impl Future<Output = Result<()>>,
 ) -> Result<Value> {
-    if pending.is_some() {
+    if started {
         return Ok(json!({"committed":false,"requires_review":true}));
     }
-    let clean = compensate.await?;
+    let clean = compensate.await.is_ok() && pending.is_none_or(|p| p.retire().is_ok());
     Ok(json!({"committed":false,"before_start":true,"clean":clean,"reason":reason}))
 }
 
@@ -184,23 +251,27 @@ pub(super) async fn activate(
     prepared: Prepared,
 ) -> Result<Value> {
     let key = prepared.cfg.runtime();
-    let mut created = Vec::new();
     let mut staged = None;
     let mut pending = None;
+    let mut started = false;
     let mut failed = "Параметры нового сервера изменились";
     let result: Result<Deployment> = async {
         super::model::ensure_empty(root, info).await?;
         failed = "Не удалось подготовить проверенные образы";
         let item = runtime::stage_received(root, prepared.cfg, &prepared.pins).await?;
         staged = Some(item.clone());
-        failed = "Не удалось скопировать и сверить новые тома";
-        for name in info.volumes.keys() {
-            copy(stage, &key, name, &mut created).await?;
-        }
-        failed = "Рабочий запуск на новом сервере не прошёл проверку";
         let release = item.runtime.release.clone();
-        runtime::launch_received(root, item, || {
-            pending = Some(begin_launch(root, info, &release, &created)?);
+        runtime::launch_received(root, item, async || {
+            failed = "Не удалось скопировать и сверить новые тома";
+            let record = pending.insert(Pending::reserve(root, info, &release)?);
+            for name in info.volumes.keys() {
+                copy(stage, &key, name, record).await?;
+            }
+            failed = "Рабочий запуск на новом сервере не прошёл проверку";
+            // A healthy neighbour may accept writes before a failing service
+            // has answered. Never compensate once launch becomes possible.
+            record.launching()?;
+            started = true;
             Ok(())
         })
         .await
@@ -208,24 +279,25 @@ pub(super) async fn activate(
     .await;
     if let Ok(item) = result {
         let marker = pending.as_ref().context("Нет подтверждения запуска")?;
-        fs::remove_file(marker)?;
-        fs::File::open(runtime::state_dir(root, &item.config.id()))?.sync_all()?;
+        marker.retire()?;
         return Ok(
             json!({"committed":true,"id":item.config.id(),"release":item.runtime.release,
             "checks":prepared.checks,"bind":info.local_port}),
         );
     }
-    activation_failure(pending.as_deref(), failed, async {
-        let mut clean = discard(&key, &created).await.is_ok();
+    activation_failure(pending.as_ref(), started, failed, async {
+        if let Some(record) = &pending {
+            discard(&key, &record.volumes).await?;
+        }
         if let Some(item) = staged {
             let tags = crate::containers::release_images(
                 &runtime::control_dir(root, &item),
                 &key,
                 &item.runtime.release,
             )?;
-            clean &= crate::containers::remove_release_tags(&tags).await.is_ok();
+            crate::containers::remove_release_tags(&tags).await?;
         }
-        Ok(clean)
+        Ok(())
     })
     .await
 }
@@ -260,15 +332,9 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn concurrent_destination_creation_cancels_without_overwrite_or_removal() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path();
+    fn fixture() -> Result<(Source, Config)> {
         let id = "store:prod";
-        let dir = runtime::state_dir(root, id);
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join("active.json"), "must stay unchanged")?;
-        let mut meta: Source = serde_json::from_value(json!({
+        let meta: Source = serde_json::from_value(json!({
             "request":{"id":id,"target":id,"bind":0,"moving":true,"protected":true},"running":true,"arch":std::env::consts::ARCH,"docker":"27.0.0",
             "compose":"2.32.0","restic":"0.16.4","version":"1.0","service":"web","template":"",
             "vars":[],"domains":[],"original_ports":[],"publish":0,"port":8080,"local_port":0,"health":"",
@@ -279,6 +345,90 @@ mod tests {
         let cfg: Config = serde_json::from_value(
             json!({"project":"store","instance":"prod","service":"web","source":"app.yaml","method":"compose"}),
         )?;
+        Ok((meta, cfg))
+    }
+
+    #[tokio::test]
+    async fn incomplete_volumes_block_reuse_across_interruptions_and_discard_errors() -> Result<()>
+    {
+        let (meta, cfg) = fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dir = runtime::state_dir(root, &cfg.id());
+        fs::create_dir_all(&dir)?;
+        crate::uninstall::check_reuse(root, &cfg, false)?;
+        let release = "c".repeat(32);
+        let mut record = Pending::reserve(root, &meta, &release)?;
+        assert!(crate::uninstall::check_reuse(root, &cfg, false).is_err());
+        let first = format!("{}_data", cfg.runtime());
+        let second = format!("{}_uploads", cfg.runtime());
+        let first_marker = record.intent(&first)?;
+        record.identify(&"a".repeat(64))?;
+        let second_marker = record.intent(&second)?;
+        assert!(record.launching().is_err());
+        let read = || -> Result<Value> {
+            Ok(serde_json::from_slice(&fs::read(
+                dir.join(super::super::PENDING),
+            )?)?)
+        };
+        let copying = read()?;
+        assert_eq!(copying["phase"], "copying");
+        assert_eq!(copying["volumes"][0]["marker"], first_marker);
+        assert_eq!(copying["volumes"][1]["marker"], second_marker);
+        assert_eq!(copying["volumes"][1]["name"], second);
+        assert!(copying["volumes"][1]["stamp"].is_null());
+        // A missing create response cannot justify even deleting the first volume.
+        let failed = activation_failure(
+            Some(&record),
+            false,
+            "create",
+            discard(&cfg.runtime(), &record.volumes),
+        )
+        .await?;
+        assert!(failed["before_start"] == true && failed["clean"] == false);
+        assert_eq!(read()?, copying);
+        record.identify(&"b".repeat(64))?;
+        // A crash in cp after both allocations also leaves a durable receipt.
+        let failed = activation_failure(Some(&record), false, "copy", async {
+            bail!("discard unavailable")
+        })
+        .await?;
+        assert!(failed["before_start"] == true && failed["clean"] == false);
+        drop(record);
+        assert_eq!(read()?["volumes"][1]["stamp"], "b".repeat(64));
+        assert!(crate::uninstall::check_reuse(root, &cfg, false).is_err());
+        assert!(crate::uninstall::check_reuse(root, &cfg, true).is_err());
+        assert!(Pending::reserve(root, &meta, &release).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirmed_prelaunch_compensation_releases_only_its_own_reservation() -> Result<()> {
+        let (meta, cfg) = fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dir = runtime::state_dir(root, &cfg.id());
+        fs::create_dir_all(&dir)?;
+        let release = "c".repeat(32);
+        let record = Pending::reserve(root, &meta, &release)?;
+        let clean = activation_failure(Some(&record), false, "copy", async { Ok(()) }).await?;
+        assert!(clean["before_start"] == true && clean["clean"] == true);
+        crate::uninstall::check_reuse(root, &cfg, false)?;
+        let other = Pending::reserve(root, &meta, &"d".repeat(32))?;
+        assert!(record.retire().is_err());
+        assert!(other.path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_destination_creation_cancels_without_overwrite_or_removal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let (mut meta, cfg) = fixture()?;
+        let id = "store:prod";
+        let dir = runtime::state_dir(root, id);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("active.json"), "must stay unchanged")?;
         let pins = crate::versions::Reviewed {
             hash: "00".repeat(32),
             images: BTreeMap::new(),
@@ -300,17 +450,15 @@ mod tests {
         let release = "a".repeat(32);
         let volume = root.join("fixture-volume");
         fs::create_dir(&volume)?;
-        let mounted = Created {
-            name: format!("{}_data", runtime::workload_id(id)),
-            stamp: "b".repeat(64),
-        };
-        let pending = begin_launch(root, &meta, &release, &[mounted])?;
+        let mut pending = Pending::reserve(root, &meta, &release)?;
+        pending.intent(&format!("{}_data", runtime::workload_id(id)))?;
+        pending.identify(&"b".repeat(64))?;
+        pending.launching()?;
         // Simulate a queue consumer acknowledging a write just before a
         // neighbour fails health and the containers disappear.
         fs::write(volume.join("accepted"), "do-not-discard")?;
-        let failure = activation_failure(Some(&pending), "health", async {
-            fs::remove_dir_all(&volume)?;
-            Ok(true)
+        let failure = activation_failure(Some(&pending), true, "health", async {
+            panic!("post-launch writes must never be discarded")
         })
         .await?;
         assert!(failure["requires_review"] == true && failure.get("before_start").is_none());
@@ -318,10 +466,11 @@ mod tests {
             fs::read_to_string(volume.join("accepted"))?,
             "do-not-discard"
         );
-        let saved: Value = serde_json::from_slice(&fs::read(pending)?)?;
+        let saved: Value = serde_json::from_slice(&fs::read(pending.path)?)?;
+        assert_eq!(saved["phase"], "launching");
         assert_eq!(saved["release"], release);
         assert_eq!(saved["volumes"][0]["stamp"], "b".repeat(64));
-        assert!(begin_launch(root, &meta, &release, &[]).is_err());
+        assert!(Pending::reserve(root, &meta, &release).is_err());
         assert_eq!(
             fs::read_to_string(dir.join("active.json"))?,
             "must stay unchanged"

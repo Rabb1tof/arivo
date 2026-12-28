@@ -81,11 +81,15 @@ fn push(
     crate::store::put(db, &key, &Cursor { down, last: id })
 }
 
+fn deferred_urgent(db: &Connection, channel: &str, node: &str) -> Result<(i64, i64)> {
+    Ok(db.query_row("SELECT count(*),coalesce(max(d.id),0) FROM deliveries d JOIN kv k ON k.k='incident-topic:'||d.id
+        WHERE channel=?1 AND node=?2 AND state='deferred' AND json_extract(k.v,'$')='urgent'",params![channel,node],|r|Ok((r.get(0)?,r.get(1)?)))?)
+}
+
 // One-off alerts cannot rely on another tick for the same period. Give
 // each recipient bounded durable overflow, independent of probe transitions.
 pub(super) fn defer_once(db: &Connection, channel: &str, node: &str, message: &str) -> Result<()> {
-    let (n,last)=db.query_row("SELECT count(*),coalesce(max(d.id),0) FROM deliveries d JOIN kv k ON k.k='incident-topic:'||d.id
-        WHERE channel=?1 AND node=?2 AND state='deferred' AND json_extract(k.v,'$')='urgent'",params![channel,node],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?;
+    let (n, last) = deferred_urgent(db, channel, node)?;
     if n >= 64 {
         db.execute("UPDATE deliveries SET message=substr(?1,1,1500),ts=?2 WHERE id=?3 AND state='deferred'",params![format!("Очередь перегружена. Часть предупреждений объединена. Последнее событие · {message}"),now(),last])?;
     } else {
@@ -190,6 +194,44 @@ pub(super) fn promote(db: &Connection, channel: &str) -> Result<()> {
 }
 
 impl Notifications {
+    // Called inside the same transaction as the journal cursor and the
+    // inbox. Never collapse earlier SSH packets into the last deferred row.
+    pub(crate) fn enqueue_ssh(
+        db: &Connection,
+        node: &str,
+        messages: &[String],
+    ) -> Result<(Vec<String>, bool)> {
+        let mut routes = Vec::new();
+        let mut full = false;
+        if !messages.is_empty() {
+            let mut cfg = crate::store::get::<Config>(db, "channels")?.unwrap_or_default();
+            active_rules(db, &mut cfg)?;
+            for dest in cfg
+                .rules
+                .get(node)
+                .and_then(|r| r.routes.get("urgent"))
+                .into_iter()
+                .flatten()
+            {
+                if routes.contains(dest) || !cfg.channels.get(dest).is_some_and(|c| c.enabled) {
+                    continue;
+                }
+                routes.push(dest.clone());
+                for message in messages {
+                    if queue_has_room(db, dest)? {
+                        enqueue(db, dest, node, message, false)?;
+                    } else if deferred_urgent(db, dest, node)?.0 < 64 {
+                        defer_once(db, dest, node, message)?;
+                    } else {
+                        full = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((routes, full))
+    }
+
     pub(crate) async fn incident(
         &self,
         db: &Store,

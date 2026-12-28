@@ -179,7 +179,7 @@ impl Watch {
             // Old agents send second-granularity observations, never raw
             // usernames or journal lines. Keep distinct simultaneous logins
             // by ordinal, including when a poll repeats the boundary second.
-            let mut same_second = BTreeMap::<(i64, IpAddr, bool), u16>::new();
+            let mut same_second = BTreeMap::new();
             events.sort_by_key(|e| e.at);
             for e in events
                 .iter()
@@ -194,13 +194,24 @@ impl Watch {
                         continue;
                     }
                     if self.settings.all_logins {
-                        let n = same_second.entry((e.at, e.ip, e.root)).or_default();
+                        // Old agents omit the login. On recent agents two
+                        // users at the same NAT address can reconnect within
+                        // one second, even in a different journal order.
+                        let login = e
+                            .login
+                            .as_deref()
+                            .filter(|v| crate::ssh_access::valid_login(v))
+                            .unwrap_or("");
+                        let n = same_second
+                            .entry((e.at, e.ip, e.root, login))
+                            .or_insert(0_u16);
                         *n = n.saturating_add(1);
-                        if !self.emit(
-                            digest(format!("login:{addr}:{}:{}:{}", e.at, e.root, n)),
-                            e.at,
-                            2 * DAY,
-                        ) {
+                        let mut marker = format!("login:{addr}:{}:{}:{}", e.at, e.root, n);
+                        if !login.is_empty() {
+                            marker.push(':');
+                            marker.push_str(login);
+                        }
+                        if !self.emit(digest(marker), e.at, 2 * DAY) {
                             continue;
                         }
                     }
@@ -420,6 +431,38 @@ pub(crate) async fn alerts(
     Ok(watch.visible(count))
 }
 
+// Keep each event intact. The journal and outbound transports have distinct
+// character limits, including the prefix and every joining newline.
+fn packets(rows: &[String], prefix: &str, limit: usize) -> Result<Vec<String>> {
+    let head = prefix.chars().count();
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut used = 0;
+    for row in rows {
+        let length = row.chars().count();
+        ensure!(
+            head + length <= limit,
+            "Строка уведомления SSH слишком длинная"
+        );
+        if !current.is_empty() && used + 1 + length > limit {
+            result.push(std::mem::take(&mut current));
+        }
+        if current.is_empty() {
+            current.push_str(prefix);
+            used = head;
+        } else {
+            current.push('\n');
+            used += 1;
+        }
+        current.push_str(row);
+        used += length;
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    Ok(result)
+}
+
 async fn commit(
     db: &Store,
     notify: &Notifications,
@@ -444,38 +487,58 @@ async fn commit(
             return db.save(&key, &live).await;
         }
     };
+    let checked = live.checked;
     let rows = live.collect(snapshot, false);
-    if !rows.is_empty() {
-        let mut message = rows.iter().take(6).cloned().collect::<Vec<_>>().join("\n");
-        if rows.len() > 6 {
-            message.push_str(&format!("\nЕщё событий · {}", rows.len() - 6));
-        }
-        if live.settings.external {
-            let server = name
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(72)
-                .collect::<String>();
-            let external = format!("SSH · {server} · {message}");
-            notify
-                .scheduled(
-                    db,
-                    &watch.node,
-                    "urgent",
-                    format!("ssh-report:{}", watch.node),
-                    json!(digest(&external)),
-                    external,
-                )
-                .await?;
-        }
-        db.record(
-            "security",
-            Some((&watch.node, "ssh", "done")),
-            format!("SSH · {message}"),
-        )
-        .await?;
+    if rows.is_empty() {
+        return db.save(&key, &live).await;
     }
-    db.save(&key, &live).await
+    let local = packets(&rows, "SSH · ", 640)?;
+    let external = if live.settings.external {
+        let server = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(72)
+            .collect::<String>();
+        packets(&rows, &format!("SSH · {server} · "), 1500)?
+    } else {
+        Vec::new()
+    };
+    // A cancelled poll or a failed write halfway through the burst must
+    // commit all of the messages and the cursor together, or none of them.
+    let destinations = db
+        .finish_write(move |db| {
+            let tx = db.transaction()?;
+            let device = format!("device:{}", live.node);
+            if live.node != "local" && crate::store::get::<Value>(&tx, &device)?.is_none() {
+                return Ok(Vec::new());
+            }
+            let current = crate::store::get::<Watch>(&tx, &key)?;
+            if !current.is_some_and(|w| {
+                w.revision == live.revision && w.settings.enabled && w.checked == checked
+            }) {
+                return Ok(Vec::new());
+            }
+            let (channels, full) = Notifications::enqueue_ssh(&tx, &live.node, &external)?;
+            let record = |message| {
+                let subject = Some((live.node.as_str(), "ssh", "done"));
+                Store::event_writer("security", subject, message, Value::Null)(&tx)
+            };
+            for message in local {
+                record(message)?;
+            }
+            if full {
+                let warning = "Очередь срочных сообщений заполнена. Часть событий не отправлена в интеграции. Сверьте входы в журнале панели.";
+                record(format!("SSH · {} · {warning}", timestamp(live.checked)))?;
+            }
+            crate::store::put(&tx, &key, &live)?;
+            tx.commit()?;
+            Ok(channels)
+        })
+        .await?;
+    for destination in destinations {
+        notify.signal(&destination);
+    }
+    Ok(())
 }
 
 async fn tick(node: &Node, fleet: &Fleet, notify: &Notifications) -> Result<i64> {
@@ -866,6 +929,187 @@ mod tests {
         bound(&mut crowded, 0);
         assert_eq!(crowded.len(), HISTORY);
         assert!(!crowded.contains_key("0"));
+    }
+
+    #[tokio::test]
+    async fn all_logins_keep_complete_lines_for_each_recipient_and_commit_once() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = Notifications::default();
+        let mut current = watch();
+        current.settings.all_logins = true;
+        current.settings.new_ip = false;
+        current.settings.root = false;
+        let at = now();
+        current.checked = at - 10;
+        db.save("ssh-watch:local", &current).await?;
+        db.save("channels",&json!({"channels":{"webhook":{"enabled":true},"telegram":{"enabled":true},"mail":{"enabled":false}},
+            "rules":{"local":{"routes":{"urgent":["telegram","webhook","mail"]}}}})).await?;
+        let host = "ТестовыйСервер".repeat(4);
+        let ip = "2001:db8:aaaa:bbbb:cccc:dddd:eeee:1234";
+        let names = (0..23)
+            .map(|i| format!("user{i:02}{}", "a".repeat(58)))
+            .collect::<Vec<_>>();
+        let entries = |clock| Snapshot {
+            at: clock,
+            partial: false,
+            keys: Some(vec![]),
+            journal: Some(
+                names
+                    .iter()
+                    .map(|name| Event {
+                        at,
+                        ip: ip.parse().unwrap(),
+                        root: false,
+                        accepted: true,
+                        login: Some(name.clone()),
+                    })
+                    .collect(),
+            ),
+        };
+        let read = async || {
+            db.run(|db| {
+                let mut query = db.prepare("SELECT channel,message FROM deliveries ORDER BY id")?;
+                Ok(query
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+        };
+        for table in ["deliveries", "events"] {
+            db.run(move |db| {
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER reject_late_report BEFORE INSERT ON {table}
+                     WHEN (SELECT count(*) FROM {table})>0
+                     BEGIN SELECT raise(ABORT,'fixture partial write');END;"
+                ))?;
+                Ok(())
+            })
+            .await?;
+            assert!(
+                commit(&db, &notify, &current, Ok(entries(at)), &host)
+                    .await
+                    .is_err()
+            );
+            assert!(read().await?.is_empty());
+            assert!(db.events(None, 99).await?.is_empty());
+            assert_eq!(
+                db.load::<Watch>("ssh-watch:local").await?.unwrap().checked,
+                current.checked
+            );
+            db.run(|db| Ok(db.execute_batch("DROP TRIGGER reject_late_report")?))
+                .await?;
+        }
+        commit(&db, &notify, &current, Ok(entries(at)), &host).await?;
+        let saved = read().await?;
+        let notices = db.events(None, 99).await?;
+        assert!(notices.len() > 1 && saved.len() > 2);
+        assert!(notices.iter().all(|v| v["actor"] == "ssh"
+            && v["target"] == "local"
+            && v["message"].as_str().unwrap().chars().count() <= 640));
+        let body = notices
+            .iter()
+            .map(|v| v["message"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!body.contains(&host));
+        assert!(saved.iter().all(|(destination, line)| destination != "mail"
+            && line.contains(&host)
+            && line.chars().count() <= 1500));
+        for name in &names {
+            let line = format!(" · {name} · {ip}");
+            assert_eq!(body.matches(&line).count(), 1);
+            for dest in ["webhook", "telegram"] {
+                assert_eq!(
+                    saved
+                        .iter()
+                        .filter(|(k, text)| k == dest && text.contains(&line))
+                        .count(),
+                    1
+                );
+            }
+        }
+        // A restart and another poll can include the same boundary second.
+        let prior = db.load::<Watch>("ssh-watch:local").await?.unwrap();
+        commit(&db, &notify, &prior, Ok(entries(at + 5)), &host).await?;
+        assert_eq!(db.events(None, 99).await?, notices);
+        assert_eq!(read().await?, saved);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_bursts_leave_existing_alerts_intact_and_ignore_retired_nodes() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = Notifications::default();
+        let mut current = watch();
+        current.settings.all_logins = true;
+        let at = now();
+        current.checked = at - 10;
+        db.save("ssh-watch:local", &current).await?;
+        let remote = Uuid::new_v4().to_string();
+        db.save("channels",&json!({"channels":{"webhook":{"enabled":true}},
+            "rules":{"local":{"routes":{"urgent":["webhook"]}},&remote:{"routes":{"urgent":["webhook"]}}}})).await?;
+        db.run(|db|{
+            for i in 0..64{
+                db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(1,'webhook','local',?1,'waiting',1,0)",[format!("other-{i}")])?;
+            }
+            Ok(())
+        }).await?;
+        let item = sample(at, "192.0.2.1", true, false);
+        commit(&db, &notify, &current, Ok(item), "Lab").await?;
+        let deferred = async || {
+            db.run(|db| {
+                let mut rows = db
+                    .prepare("SELECT message FROM deliveries WHERE state='deferred' ORDER BY id")?;
+                Ok(rows
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+        };
+        let scheduled = deferred().await?;
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0].matches("192.0.2.1").count(), 5);
+        db.run(|db|{
+            for i in 1..64{
+                db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(1,'webhook','local',?1,'deferred',1,0)",[format!("previous-{i}")])?;
+                crate::store::put(db,&format!("incident-topic:{}",db.last_insert_rowid()),&"urgent")?;
+            }
+            Ok(())
+        }).await?;
+        let before = deferred().await?;
+        commit(
+            &db,
+            &notify,
+            &current,
+            Ok(sample(at + 1, "192.0.2.7", true, false)),
+            "Lab",
+        )
+        .await?;
+        assert_eq!(deferred().await?, before);
+        let events = db.events(None, 99).await?;
+        assert!(
+            events
+                .iter()
+                .any(|e| field(e, "message").contains("Очередь срочных сообщений заполнена"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| field(e, "message").matches("192.0.2.7").count() == 5)
+        );
+        current.node = remote.clone();
+        db.save(&format!("ssh-watch:{remote}"), &current).await?;
+        commit(
+            &db,
+            &notify,
+            &current,
+            Ok(sample(at + 2, "192.0.2.9", true, false)),
+            "Detached",
+        )
+        .await?;
+        assert_eq!(db.events(None, 99).await?, events);
+        assert_eq!(deferred().await?, before);
+        Ok(())
     }
 
     #[tokio::test]

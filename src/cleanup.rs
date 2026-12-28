@@ -30,6 +30,10 @@ pub struct Policy {
     selected: [bool; 4],
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<server::Sources>,
+    // Server-assigned salt for the manual broker plan. Never accepted
+    // from a client or persisted as part of the settings.
+    #[serde(rename = "_approval", skip_serializing_if = "Option::is_none")]
+    approval: Option<uuid::Uuid>,
     weekday: u8,
     hour: u8,
     minute: u8,
@@ -41,6 +45,7 @@ impl Default for Policy {
             days: [14, 30, 7, 30],
             selected: [true, false, true, false],
             server: None,
+            approval: None,
             weekday: 7,
             hour: 4,
             minute: 0,
@@ -48,6 +53,89 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    fn submitted(value: &Value) -> Result<Self> {
+        ensure!(
+            value.get("_approval").is_none(),
+            "Запросите актуальные правила очистки"
+        );
+        let p: Self = serde_json::from_value(value.clone())
+            .context("Проверьте режим, время и источники очистки")?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    fn frequency(&self) -> String {
+        let days = [
+            "Ежедневно",
+            "Понедельник",
+            "Вторник",
+            "Среда",
+            "Четверг",
+            "Пятница",
+            "Суббота",
+            "Воскресенье",
+        ];
+        if self.mode == "off" {
+            return "Вручную, без расписания".to_owned();
+        }
+        let mode = if self.automatic() {
+            "Автоочистка"
+        } else {
+            "Только отчёт"
+        };
+        format!(
+            "{mode} · {} · {:02}:{:02} МСК",
+            days[usize::from(self.weekday)],
+            self.hour,
+            self.minute
+        )
+    }
+    fn retention(&self) -> String {
+        let mut lines = [
+            "Архивы Arivo",
+            "Образы Docker",
+            "Временные файлы и незавершённые сборки Arivo",
+            "Старые версии приложений",
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| self.selected[*i])
+        .map(|(i, label)| format!("{label} · {} дн.", self.days[i]))
+        .collect::<Vec<_>>();
+        if let Some(server) = &self.server {
+            lines.extend(server.retention());
+        }
+        if lines.is_empty() {
+            "Нет выбранных источников".to_owned()
+        } else {
+            lines.join("\n")
+        }
+    }
+    pub(crate) fn review(current: &Value, request: &Value) -> Result<Value> {
+        let prev = Self::submitted(&current["policy"])?;
+        let next = Self::submitted(&request["policy"])?;
+        ensure!(
+            current["revision"].is_string(),
+            "Обновите агент для подтверждения правил очистки"
+        );
+        if let Some(value) = request.get("expected") {
+            ensure!(
+                Self::submitted(value)? == prev,
+                "Изменились правила очистки"
+            );
+        }
+        ensure!(
+            request
+                .get("expected_revision")
+                .is_none_or(|v| *v == current["revision"]),
+            "Настройки уже изменились. Проверьте расписание заново"
+        );
+        Ok(json!({
+            "Сейчас":prev.frequency(),"Текущие сроки":prev.retention(),
+            "После сохранения":next.frequency(),"Новые сроки":next.retention(),
+            "Удаление":if next.automatic(){"По расписанию без дополнительных подтверждений"}else if next.mode=="report"{"Выключено"}else{"Только после отдельного просмотра и подтверждения"}
+        }))
+    }
     pub(crate) fn host_files(&self) -> bool {
         self.server.is_some()
     }
@@ -89,18 +177,21 @@ struct Candidate {
     #[serde(skip)]
     paths: Vec<PathBuf>,
     #[serde(skip)]
+    native: bool,
+    #[serde(skip)]
     tags: BTreeMap<String, String>,
 }
 impl Candidate {
     fn release(
         dir: &Path,
         apps: &Path,
-        instance: &str,
+        account: (&str, &str),
         name: &str,
         version: Option<String>,
         age: i64,
-        owner: &str,
+        native: bool,
     ) -> Result<Self> {
+        let (owner, instance) = account;
         let control = dir.join(name);
         let tags = crate::containers::release_images(&control, instance, name)?;
         let mut signature = Sha256::new();
@@ -134,6 +225,7 @@ impl Candidate {
             bytes,
             age,
             paths,
+            native,
             tags,
         })
     }
@@ -196,6 +288,48 @@ fn directories(path: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(res)
 }
+// A systemd process may write databases and other user state anywhere
+// below its working directory. Git builds are not disposable checkouts
+// here. Only a documented single-file install can have an expendable app.
+fn native_disposable(work: &Path, copy: bool) -> Result<bool> {
+    if work.is_symlink() {
+        return Ok(false);
+    }
+    if !work.try_exists()? {
+        return Ok(true);
+    }
+    if !fs::symlink_metadata(work)?.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        let m = fs::symlink_metadata(entry.path())?;
+        if !copy
+            || entry.file_name() != "app"
+            || !m.is_file()
+            || m.nlink() != 1
+            || m.mode() & 0o777 != 0o500
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// Never remove this tree recursively. If any file arrives after review,
+// remove_dir fails and the release metadata is retained for inspection.
+fn remove_native(work: &Path) -> Result<()> {
+    ensure!(
+        native_disposable(work, true)?,
+        "В рабочем каталоге появились данные. Повторите проверку"
+    );
+    let app = work.join("app");
+    if app.try_exists()? {
+        fs::remove_file(app)?;
+    }
+    fs::remove_dir(work)?;
+    Ok(())
+}
 fn pending_migration(dir: &Path) -> Result<bool> {
     let file = dir.join(crate::backups::migration::PENDING);
     Ok(file.is_symlink() || file.try_exists()?)
@@ -203,7 +337,7 @@ fn pending_migration(dir: &Path) -> Result<bool> {
 
 #[cfg(test)]
 fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candidate>> {
-    discover_files(root, apps, rules, &mut Vec::new())
+    discover_files(root, apps, rules, &mut Vec::new(), &mut 0)
 }
 
 fn discover_files(
@@ -211,6 +345,7 @@ fn discover_files(
     apps: &Path,
     rules: &Policy,
     protected_migrations: &mut Vec<String>,
+    protected_work: &mut usize,
 ) -> Result<Vec<Candidate>> {
     let mut out = vec![];
     for (kind, folder, suffixes) in [
@@ -252,6 +387,7 @@ fn discover_files(
                 age: age(&m),
                 id,
                 paths: vec![f.path()],
+                native: false,
                 tags: BTreeMap::new(),
             });
         }
@@ -365,39 +501,57 @@ fn discover_files(
                     item.runtime.changed,
                     name.to_owned(),
                     item.config.version.clone(),
+                    item.config.method == crate::deploy::Method::Systemd,
+                    item.config.repo.is_empty(),
                 ));
             } else if rules.selected[2]
                 && !protected.contains(name)
                 && age(&fs::symlink_metadata(&rel)?) >= rules.days[2]
             {
+                let is_native = native
+                    || apps
+                        .join(&instance)
+                        .join(format!("{name}.sh"))
+                        .try_exists()?;
+                if is_native && !native_disposable(&apps.join(&instance).join(name), false)? {
+                    *protected_work += 1;
+                    continue;
+                }
                 out.push(Candidate::release(
                     &dir,
                     apps,
-                    &instance,
+                    (&owner, &instance),
                     name,
                     None,
                     age(&fs::symlink_metadata(&rel)?),
-                    &owner,
+                    is_native,
                 )?);
             }
         }
         versions.sort_by_key(|v| std::cmp::Reverse(v.0));
-        for (_, release, _) in versions.iter().take(3) {
+        for (_, release, ..) in versions.iter().take(3) {
             protected.insert(release.clone());
         }
-        for (ts, name, version) in versions {
+        for (ts, name, version, native_release, local) in versions {
             let days = (now() - ts) / 86400;
             if protected.contains(&name) || days < rules.days[3] {
+                continue;
+            }
+            let is_native = native || native_release;
+            if is_native
+                && !native_disposable(&apps.join(&instance).join(&name), native_release && local)?
+            {
+                *protected_work += 1;
                 continue;
             }
             out.push(Candidate::release(
                 &dir,
                 apps,
-                &instance,
+                (&owner, &instance),
                 &name,
                 Some(version),
                 days,
-                &owner,
+                is_native,
             )?);
         }
     }
@@ -492,6 +646,7 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
                 age: days,
                 bytes: size.parse()?,
                 paths: vec![],
+                native: false,
                 tags: BTreeMap::new(),
             })
         }
@@ -508,6 +663,16 @@ pub(crate) async fn selected(
     confirm: Option<String>,
     only: Option<Vec<String>>,
 ) -> Result<Value> {
+    before_deadline(root, rules, confirm, only, None).await
+}
+
+pub(crate) async fn before_deadline(
+    root: &Path,
+    rules: Policy,
+    confirm: Option<String>,
+    only: Option<Vec<String>>,
+    deadline: Option<i64>,
+) -> Result<Value> {
     rules.validate()?;
     let guard = fs::OpenOptions::new()
         .create(true)
@@ -517,7 +682,14 @@ pub(crate) async fn selected(
         .try_lock()
         .context("Уже выполняется задание на узле")?;
     let mut protected = Vec::new();
-    let mut items = discover_files(root, Path::new(APPS), &rules, &mut protected)?;
+    let mut protected_work = 0;
+    let mut items = discover_files(
+        root,
+        Path::new(APPS),
+        &rules,
+        &mut protected,
+        &mut protected_work,
+    )?;
     protected.sort();
     if rules.selected[1] {
         items.extend(images(&rules, root).await?);
@@ -576,7 +748,9 @@ pub(crate) async fn selected(
                 );
             }
         }
-        server::remove(base, &items)?;
+        if deadline.is_some_and(|end| now() >= end) || !server::remove(base, &items, deadline)? {
+            return Ok(json!({"expired":true}));
+        }
         for candidate in items.iter().filter(|c| c.kind < server::JOURNAL) {
             if candidate.kind == 1 {
                 output(
@@ -587,9 +761,11 @@ pub(crate) async fn selected(
                 .await?;
             } else {
                 crate::containers::remove_release_tags(&candidate.tags).await?;
-                for path in &candidate.paths {
+                for (idx, path) in candidate.paths.iter().enumerate().rev() {
                     let meta = fs::symlink_metadata(path)?;
-                    if meta.is_dir() {
+                    if candidate.native && idx > 0 && meta.is_dir() {
+                        remove_native(path)?;
+                    } else if meta.is_dir() {
                         fs::remove_dir_all(path)?
                     } else {
                         fs::remove_file(path)?
@@ -607,7 +783,7 @@ pub(crate) async fn selected(
         );
     }
     Ok(
-        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"selectable":true,"protected":protected,"server":inspection,"journal":journal.is_some()}),
+        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"selectable":true,"protected":protected,"protected_work":protected_work,"server":inspection,"journal":journal.is_some()}),
     )
 }
 impl Node {
@@ -629,7 +805,7 @@ impl Node {
         } else {
             None
         };
-        let policy: Policy = self.db.load("cleanup").await?.unwrap_or_default();
+        let (policy, revision) = self.cleanup_settings().await?;
         match op {
             "cleanup-policy" => self.cleanup_status(now()).await,
             "save-cleanup" => {
@@ -639,8 +815,12 @@ impl Node {
                         "Настройки уже изменились. Обновите страницу и сверьте правила"
                     );
                 }
-                let policy: Policy = serde_json::from_value(data["policy"].clone())?;
-                policy.validate()?;
+                ensure!(
+                    data.get("expected_revision")
+                        .is_none_or(|v| v == &json!(revision.unwrap_or_default())),
+                    "Настройки уже изменились. Обновите страницу и сверьте правила"
+                );
+                let policy = Policy::submitted(&data["policy"])?;
                 if policy.host_files() && policy.mode != "off" {
                     self.require_feature(crate::local_policy::Feature::HostCleanup)
                         .await?;
@@ -686,13 +866,12 @@ impl Node {
                     draft.is_none() || op == "cleanup-preview" && data.get("only").is_none(),
                     "Из черновика можно получить только список без удаления"
                 );
-                let policy = if let Some(value) = draft {
-                    let p: Policy = serde_json::from_value(value.clone())?;
-                    p.validate()?;
-                    p
+                let mut policy = if let Some(value) = draft {
+                    Policy::submitted(value)?
                 } else {
                     policy
                 };
+                policy.approval = revision;
                 let _slot = self.jobs.try_acquire().context("Задание уже выполняется")?;
                 let confirm = if op == "cleanup-run" {
                     Some(field(&data, "confirmed").to_owned())
@@ -728,9 +907,18 @@ impl Node {
                     obj.insert("draft".into(), json!(true));
                 }
                 if op == "cleanup-run" {
-                    self.db
-                        .audit("cleanup", format!("Удалено объектов: {}", r["count"]))
-                        .await?;
+                    let mut message =
+                        format!("Очистка вручную · выполнено действий {}", r["count"]);
+                    if r["journal_done"] == true {
+                        message.push_str(" · ротация журнала выполнена");
+                        if let Some(bytes) = r["journal_freed"].as_u64() {
+                            message.push_str(&format!(
+                                ", освобождено {}",
+                                crate::util::format_size(bytes)
+                            ));
+                        }
+                    }
+                    self.db.audit("cleanup", message).await?;
                 }
                 Ok(r)
             }

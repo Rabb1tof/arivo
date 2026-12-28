@@ -129,6 +129,9 @@ export async function reviewPlacement(input, f) {
     </div>
     ${facts([
       ['Серверов', targets.length],
+      ...(old && input.mode === 'copy'
+        ? [['Исходник', 'Независимая копия. Остановка не предлагается']]
+        : []),
       ...(result.revision ? [['Коммит Git', result.revision.slice(0, 12)]] : []),
       ['Переменных', result.variables],
       ['HTTP по IP', result.publish || 'Закрыт'],
@@ -209,6 +212,23 @@ on('transfer', async (id, el) => {
               сервера исходник можно будет остановить отдельно.
             </p>
             ${multiple(candidates)}
+            ${
+              app.method !== 'systemd' &&
+              !app.domains?.length &&
+              !app.publish &&
+              !app.ports?.some((p) => p.public)
+                ? html`<label class="migration-consent" data-copy-choice hidden>
+                    <input type="checkbox" name="copy_only" disabled />
+                    <span
+                      >Создать независимую копию без остановки исходника
+                      <small
+                        >Для переноса с последующей остановкой нужен агент назначения 0.18.0-rc.2
+                        или новее.</small
+                      >
+                    </span>
+                  </label>`
+                : ''
+            }
             ${!app.repo && app.method !== 'docker' && !app.inline_compose && !app.template ? html`<small class="break">Заранее поместите файл ${app.source} в /srv/arivo/sources на каждом сервере.</small>` : ''}
             <div class="placement-warning">
               Тома, базы данных и локальные файлы не копируются. Проверьте подключения к базе и
@@ -227,6 +247,17 @@ on('transfer', async (id, el) => {
           id,
         ),
       );
+      const transfer = $('[data-form=transfer]');
+      const choice = transfer.querySelector('[data-copy-choice]');
+      if (choice) {
+        transfer.addEventListener('change', (event) => {
+          if (event.target.name !== 'additional') return;
+          const one = transfer.querySelectorAll('[name=additional]:checked').length === 1;
+          choice.hidden = !one;
+          transfer.elements.copy_only.disabled = !one;
+          transfer.elements.copy_only.checked = false;
+        });
+      }
       rememberConfiguration(context);
     },
   };
@@ -240,7 +271,7 @@ onForm('transfer', async (data, f, id) => {
     {
       source: state.node,
       instance: id,
-      mode: targets.length === 1 ? 'move' : 'copy',
+      mode: targets.length === 1 && !data.copy_only ? 'move' : 'copy',
       targets,
       data_ready: !!data.data_ready,
     },

@@ -684,9 +684,24 @@ impl Node {
                 .await;
             match &result {
                 Ok(_) => task.finish(true, label),
-                Err(error) => task.finish(false, &error.to_string()),
+                Err(error) => task.failed(error),
             }
             if operation != Operation::Check {
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<crate::broker::MissingMutationReply>())
+                {
+                    self.services.invalidate();
+                    let _ = self
+                        .db
+                        .record(
+                            "service",
+                            Some((&id, "owner", "unknown")),
+                            format!("{label} · {id} · Нужна сверка"),
+                        )
+                        .await;
+                    return result;
+                }
                 self.refresh_services().await?;
                 let outcome = if result.is_ok() { "done" } else { "failed" };
                 let current = self.service(&id).await.ok();

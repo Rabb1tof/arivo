@@ -427,7 +427,8 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             let stage = stage(root)?;
             let deadline = input.get("start_before");
             data::check_window(deadline)?;
-            let mut info = data::capture(root, &item, stage.path(), deadline).await?;
+            let mut info =
+                data::capture(root, &item, stage.path(), data::Purpose::Backup(deadline)).await?;
             info.lineage = item.runtime.lineage().to_owned();
             let saved = repo.archive(stage.path(), info).await?;
             Ok(saved.public())
@@ -502,6 +503,7 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
     } else {
         String::new()
     };
+    let restarting = action == "backup-create" && data["running"] == true && node.broker.enabled();
     let result = node
         .broker
         .run(crate::broker::Task::Backup {
@@ -509,6 +511,13 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
             data,
         })
         .await;
+    if restarting {
+        // Even a failed dump or lost reply can leave new Docker addresses
+        // or a pending publication. Finish any older inventory import first.
+        let _sync = node.background_sync.lock().await;
+        node.sync_instances
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if action != "backup-status" {
         let label = match action {
             "backup-create" => "Создание копии",

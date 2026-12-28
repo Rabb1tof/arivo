@@ -374,6 +374,111 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
 }
 
 #[tokio::test]
+async fn private_move_refuses_an_old_destination_before_preview_and_after_reconnect() -> Result<()>
+{
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let mut config = draft();
+    config["port"] = json!(0);
+    let initial = invoke(
+        &c,
+        &store,
+        "placement-review",
+        json!({"mode":"deploy","targets":[c.first.id],"config":config}),
+    )
+    .await?;
+    invoke(
+        &c,
+        &store,
+        "placement-start",
+        json!({"id":initial["id"],"config":config}),
+    )
+    .await?;
+    assert_eq!(done(&c, &store, &initial["id"]).await?["state"], "done");
+    let review = json!({"source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"move","data_ready":true});
+    let plan = invoke(&c, &store, "placement-review", review.clone()).await?;
+    let start = json!({"id":plan["id"],"confirm_parallel":true});
+    let (tx, mut rx) = mpsc::channel(2);
+    let old = Arc::new(Link {
+        tx,
+        id: AtomicU64::new(1),
+        replies: Default::default(),
+        last: watch::channel(Arc::new(Snapshot::default())).0,
+        services: watch::channel(()).0,
+        stop: watch::channel(false).0,
+        logs: Default::default(),
+        version: "0.18.0-rc.1".into(),
+    });
+    let target = &c.second.id;
+    let saved = c
+        .fleet
+        .links
+        .write()
+        .await
+        .insert(target.clone(), old.clone())
+        .unwrap();
+    for (op, data) in [
+        ("placement-review", review.clone()),
+        ("placement-start", start.clone()),
+    ] {
+        let failure = tokio::time::timeout(Duration::from_secs(2), invoke(&c, &store, op, data))
+            .await?
+            .unwrap_err();
+        assert!(failure.to_string().contains("0.18.0-rc.2"), "{failure:#}");
+        assert!(rx.try_recv().is_err());
+    }
+    assert!(
+        c.first
+            .machine
+            .node
+            .deployment("site:prod")
+            .await?
+            .runtime
+            .running
+    );
+    assert_eq!(c.second.machine.gate.calls.load(O::SeqCst), 0);
+    let late = tokio::time::timeout(
+        Duration::from_secs(2),
+        c.fleet
+            .call_guarded(target, "deploy", &json!({"config":config}), true),
+    )
+    .await?
+    .unwrap_err();
+    assert!(late.to_string().contains("0.18.0-rc.2") && rx.try_recv().is_err());
+    // Copy does not offer a cutover, so the verified-image gate must not
+    // prevent an independent deployment on a previous agent.
+    let mut copy = review;
+    copy["mode"] = json!("copy");
+    let inspect = invoke(&c, &store, "placement-review", copy);
+    tokio::pin!(inspect);
+    let frame = tokio::select! {
+        sent=rx.recv()=>sent.unwrap().unwrap(),
+        reply=&mut inspect=>panic!("copy failed before preflight: {reply:?}"),
+        _=tokio::time::sleep(Duration::from_secs(5))=>panic!("missing copy preflight"),
+    };
+    assert_eq!(frame.kind, "preview");
+    let response = json!({"hash":"a".repeat(64),"missing":[],"changes":[]});
+    old.replies
+        .lock()
+        .await
+        .remove(&frame.id)
+        .unwrap()
+        .send_replace(Frame {
+            id: frame.id,
+            kind: "result".into(),
+            payload: serde_json::to_vec(&response)?,
+            ..Default::default()
+        });
+    let independent = inspect.await?;
+    assert_eq!(independent["mode"], "copy");
+    assert_eq!(independent["parallel_required"], true);
+    c.fleet.links.write().await.insert(target.clone(), saved);
+    invoke(&c, &store, "placement-start", start).await?;
+    assert_eq!(done(&c, &store, &plan["id"]).await?["state"], "done");
+    Ok(())
+}
+
+#[tokio::test]
 async fn configuration_only_background_copy_requires_explicit_parallel_consent() -> Result<()> {
     let c = Cluster::new(false, false).await?;
     let store = Placements::default();

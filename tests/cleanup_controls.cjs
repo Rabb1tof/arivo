@@ -57,7 +57,8 @@ module.exports = async function run(browser) {
       session: { owner: 'qa' },
       access_version: 6,
     }));
-    await on('panel/inbox', () => ({ unread: 0, decisions: 0, items: [] }));
+    const inbox = { unread: 0, decisions: 0, items: [] };
+    await on('panel/inbox', () => inbox);
     let diskTime = 0;
     await on('nodes/local/disk-overview', () => ({ checked: diskTime, items: [], warnings: [] }));
     await on('panel/nodes', () => [
@@ -79,6 +80,7 @@ module.exports = async function run(browser) {
       policy,
       schedule,
       server_sources: true,
+      revision: 'v' + saves.length,
       events: [],
     }));
     await on('nodes/local/save-cleanup', (body) => {
@@ -112,9 +114,17 @@ module.exports = async function run(browser) {
     await by('dialog .cleanChoice')
       .getByText(/Все службы systemd/)
       .waitFor();
-    await image('cleanup-config-full');
     await field('pick4').check();
     await field('pick5').check();
+    await image('cleanup-config-full');
+    if (process.env.ARIVO_TEST_SCREENS) {
+      await page.setViewportSize({ width: 1440, height: 1260 });
+      await page.mouse.move(1, 1);
+      await by('#modal').screenshot({
+        path: path.join(process.env.ARIVO_TEST_SCREENS, 'cleanup.png'),
+        animations: 'disabled',
+      });
+    }
     await action('clean-folder-add').click();
     await field('kind0').selectOption('logs');
     await field('folder0').fill('/srv/sample/logs');
@@ -136,18 +146,22 @@ module.exports = async function run(browser) {
       rotated: 30,
     });
     assert.equal(saves[0].expected.mode, 'off');
+    assert.equal(saves[0].expected_revision, 'v0');
     schedule.last = {
       mode: 'report',
       slot: clock,
       at: clock + 2,
       state: 'empty',
-      message: 'Срок хранения ещё не истёк',
+      message: 'Отчёт · 17:47 МСК · Срок хранения ещё не истёк',
     };
     schedule.next += 86400;
     diskTime = clock;
     await page.clock.runFor(12200);
     await by('[data-state=empty]').filter({ hasText: 'Нечего очищать' }).waitFor();
     await by('[data-disk-panel][data-checked="' + clock + '"]').waitFor();
+    const lastRun = await by('[data-state=empty]').innerText();
+    assert(lastRun.includes('Срок хранения ещё не истёк'));
+    assert.equal(lastRun.split('17:47').length, 2);
     await image('cleanup-schedule');
     await action('preview-clean').click();
     await by('[data-clean-preview]')
@@ -186,6 +200,41 @@ module.exports = async function run(browser) {
       [30, 15, 31],
     );
     assert.equal(api.commands('cleanup-run').length, 0);
+    inbox.decisions = inbox.unread = 1;
+    inbox.items.push({
+      id: 'check-cleanup',
+      operation_id: 'check-cleanup',
+      operation: 'node.save-cleanup',
+      actor: 'operator',
+      title: 'Изменить правила очистки',
+      can_decide: true,
+      node: 'local',
+      state: 'pending',
+      created: clock,
+      expires: clock + 3600,
+      summary: {
+        Сейчас: 'Только отчёт · Ежедневно · 17:47 МСК',
+        'Текущие сроки': 'Системный журнал · 30 дн.',
+        'После сохранения': 'Автоочистка · Ежедневно · 17:47 МСК',
+        'Новые сроки': 'Системный журнал · 31 дн.\n/srv/sample/logs · 14 дн.',
+        Удаление: 'По расписанию без дополнительных подтверждений',
+      },
+    });
+    await action('inbox').click();
+    await action('review-op').click();
+    const details = await by('dialog[open]').innerText();
+    for (const text of [
+      'Только отчёт',
+      '30 дн.',
+      'Автоочистка',
+      '31 дн.',
+      '/srv/sample/logs',
+      'без нового запроса',
+      'все службы',
+    ])
+      assert(details.includes(text), text);
+    assert.equal(await action('decide-yes').innerText(), 'Сохранить правила');
+    await image('cleanup-approval-320');
     assert.deepEqual(errors, []);
     api.check();
     await hits();
