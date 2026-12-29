@@ -39,6 +39,23 @@ type Routes = BTreeMap<String, Route>;
 const API_PORT: u16 = 28732;
 const SERVICE: &str = "arivo-traefik.service";
 
+// The router name is recorded in the request log. An ordinal can be reused
+// by another project after any insertion, deletion or reordering of routes.
+pub(crate) fn router_name(route: &Route, entry: &str, path: &str) -> String {
+    let prefix = if route.instance == "@panel" {
+        "panel"
+    } else {
+        "app"
+    };
+    let key = digest(format!(
+        "{}\0{}\0{entry}\0{path}\0{}",
+        route.instance,
+        route.host,
+        route.redirect_to.as_deref().unwrap_or_default()
+    ));
+    format!("{prefix}-{key}")
+}
+
 fn panel_ip() -> Option<IpAddr> {
     let env = fs::read_to_string("/etc/arivo/panel.env").ok()?;
     let origin = env.lines().find_map(|s| s.strip_prefix("ARIVO_ORIGIN="))?;
@@ -353,6 +370,34 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    // Applying a dynamic route must not bounce a running proxy just to
+    // migrate log fields. Only retain the exact old allowlist. A capture
+    // toggle, a privacy change or a required restart uses the new format.
+    fn defer_log_migration(&self, desired: &mut Value) {
+        let Some(old) = self
+            .startup
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        else {
+            return;
+        };
+        if !old["accessLog"].is_object() || !desired["accessLog"].is_object() {
+            return;
+        }
+        let mut legacy = desired.clone();
+        let Some(names) = legacy["accessLog"]["fields"]["names"].as_object_mut() else {
+            return;
+        };
+        names.remove("entryPointName");
+        names.remove("RouterName");
+        for field in ["RequestPort", "RequestScheme"] {
+            names.insert(field.into(), json!("keep"));
+        }
+        if old == legacy || self.only_throttle_changed(&legacy) {
+            *desired = legacy;
+        }
+    }
+
     // Saving the startup fix alone must not interrupt existing sites or TCP
     // streams. It takes effect the next time Traefik needs to start anyway.
     fn only_throttle_changed(&self, desired: &Value) -> bool {
@@ -415,6 +460,9 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
         {
             config.startup["certificatesResolvers"] = old["certificatesResolvers"].clone();
         }
+    }
+    if running {
+        previous.defer_log_migration(&mut config.startup);
     }
     config.assets(Path::new(ACTIVE))?;
     system::install_units().await?;

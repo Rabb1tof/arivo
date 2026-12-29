@@ -938,6 +938,7 @@ mod tests {
             },
             Task::Observe {
                 settings: Some(false),
+                filter: None,
                 user_agent: false,
                 user_agent_raw: false,
             },
@@ -1079,6 +1080,7 @@ mod tests {
             (
                 Task::Observe {
                     settings: Some(true),
+                    filter: None,
                     user_agent: true,
                     user_agent_raw: false,
                 },

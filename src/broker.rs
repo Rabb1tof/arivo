@@ -106,6 +106,8 @@ pub enum Task {
     },
     Observe {
         settings: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<crate::requests::ProxyFilter>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         user_agent: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -753,7 +755,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             settings,
             user_agent,
             user_agent_raw,
-        } => crate::requests::proxy::handle(root, settings, user_agent, user_agent_raw).await,
+            filter,
+        } => {
+            crate::requests::proxy::handle(root, settings, user_agent, user_agent_raw, filter).await
+        }
         Task::ApplicationUpdate {
             id,
             refresh,

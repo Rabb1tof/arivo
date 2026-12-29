@@ -913,6 +913,9 @@ async fn execute(
                     event.remove("user_agent_hidden");
                 }
                 let instance = field(row, "instance");
+                if instance == "@unknown" {
+                    return false;
+                }
                 readers().any(|grant| {
                     let mode = grant.mode_for(op, node, instance);
                     grant.permits(node, instance)

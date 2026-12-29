@@ -61,6 +61,17 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    fn extends_retention(&self, previous: &Self) -> bool {
+        self.days >= previous.days
+            && self.mib >= previous.mib
+            && *self
+                == Self {
+                    days: self.days,
+                    mib: self.mib,
+                    ..previous.clone()
+                }
+    }
+
     fn revision(&self) -> Result<String> {
         Ok(crate::util::digest(serde_json::to_vec(self)?))
     }
@@ -136,10 +147,29 @@ impl Settings {
         if event.origin == "panel" {
             return self.panel;
         }
-        let project = event.instance.split(':').next().unwrap_or_default();
-        self.proxy
-            && (self.projects.is_empty() || self.projects.iter().any(|name| name == project))
-            && (self.domains.is_empty() || self.domains.contains(&event.host))
+        self.proxy && selected(event, &self.projects, &self.domains)
+    }
+}
+
+fn selected(event: &Event, projects: &[String], domains: &[String]) -> bool {
+    let project = event.instance.split(':').next().unwrap_or_default();
+    (projects.is_empty() || projects.iter().any(|name| name == project))
+        && (domains.is_empty() || !event.port_route && domains.contains(&event.host))
+        && (event.instance != "@unknown" || projects.is_empty() && domains.is_empty())
+}
+
+// Bound the result after selection. Never send capture options, raw headers
+// or access grants as part of the reader's project/domain predicate.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProxyFilter {
+    projects: Vec<String>,
+    domains: Vec<String>,
+    through: i64,
+}
+impl ProxyFilter {
+    fn accepts(&self, event: &Event) -> bool {
+        event.ts > self.through && selected(event, &self.projects, &self.domains)
     }
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -154,6 +184,8 @@ pub struct Event {
     pub host: String,
     pub address: String,
     pub port: Option<u16>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub port_route: bool,
     pub instance: String,
     pub backend: String,
     pub protocol: String,
@@ -568,11 +600,24 @@ impl Journal {
         self.consume_locked(broker).await
     }
     async fn consume_locked(&self, broker: &Client) -> Result<()> {
+        let filter = {
+            let active = self.active.read().unwrap();
+            let settings = &active.settings;
+            (!settings.projects.is_empty()
+                || !settings.domains.is_empty()
+                || active.proxy_through != 0)
+                .then(|| ProxyFilter {
+                    projects: settings.projects.clone(),
+                    domains: settings.domains.clone(),
+                    through: active.proxy_through,
+                })
+        };
         let data = broker
             .run(Task::Observe {
                 settings: None,
                 user_agent: false,
                 user_agent_raw: false,
+                filter,
             })
             .await?;
         self.missing.fetch_add(
@@ -612,6 +657,19 @@ impl Journal {
             .then(now);
         if let Some(at) = header_since {
             crate::store::put(&tx, "request-header-since", &at)?;
+        }
+        // A queued line must not be reinterpreted under a different capture
+        // scope after a filter change, disablement, or process restart.
+        let filter_boundary = (previous.enabled
+            && previous.proxy
+            && !reset
+            && (previous.projects != next.projects
+                || previous.domains != next.domains
+                || !next.enabled
+                || !next.proxy))
+            .then(now);
+        if let Some(at) = filter_boundary {
+            crate::store::put(&tx, "request-proxy-through", &at)?;
         }
         if change.is_some() {
             crate::store::put(&tx, "request-policy", next)?;
@@ -691,8 +749,13 @@ impl Journal {
             if let Some(at) = header_since {
                 active.header_since = at;
             }
+            if let Some(at) = filter_boundary {
+                active.proxy_through = at;
+            }
+            if !next.extends_retention(&previous) {
+                active.generation = active.generation.wrapping_add(1);
+            }
             active.settings = next.clone();
-            active.generation = active.generation.wrapping_add(1);
         }
         Ok(())
     }
@@ -715,6 +778,7 @@ impl Journal {
                 settings: Some(policy.enabled && policy.proxy),
                 user_agent: policy.user_agent,
                 user_agent_raw: policy.enabled && policy.proxy && policy.user_agent_raw,
+                filter: None,
             })
             .await?;
         ensure!(reply == true, "Прокси не подтвердил режим сбора обращений");
@@ -872,7 +936,8 @@ async fn query(db: &Store, data: Value, full: bool, settings: &Settings) -> Resu
             let ip=field(&data,"address");
             let host=field(&data,"host").to_lowercase();
             let project=field(&data,"instance");
-            if !host.is_empty()&&!item.host.contains(&host) || !ip.is_empty()&& !item.peer.contains(ip)&&!item.client.contains(ip)
+            if !host.is_empty() && (item.port_route || item.instance=="@unknown" || !item.host.contains(&host))
+                || !ip.is_empty()&& !item.peer.contains(ip)&&!item.client.contains(ip)
                 || !project.is_empty()&&item.instance!=project
                 || data["denied"]==true && !matches!(item.status,401|403|429)
                 || !field(&data,"agent").is_empty()&&!item.user_agent.to_lowercase().contains(&field(&data,"agent").to_lowercase())
