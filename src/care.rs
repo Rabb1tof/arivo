@@ -861,9 +861,8 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
     let (reference, message) = match action.as_str() {
         "backup-create" => {
             ensure!(
-                actual["id"] == step.object
-                    && actual["release"] == step.proof
-                    && crate::backups::valid_hash(field(&actual, "snapshot")),
+                crate::backups::confirms_archive(&actual, &step.object)
+                    && actual["release"] == step.proof,
                 "Не подтверждён снимок нужного инстанса"
             );
             (

@@ -466,6 +466,9 @@ impl Node {
         let v = &record["ok"];
         let result = match action {
             "backup-create" => {
+                if !crate::backups::confirms_archive(v, field(data, "id")) {
+                    return Ok(json!({"state":"unknown"}));
+                }
                 let mut out = json!({"id":v["id"],"release":v["release"],"snapshot":v["snapshot"]});
                 if v["index_pending"] == true {
                     out["index_pending"] = json!(true);

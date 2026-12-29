@@ -574,12 +574,10 @@ async fn one(
             };
             let missing_index = saved["index_pending"] == true;
             let hash = field(&saved, "snapshot");
-            if missing_index || j.verify {
-                ensure!(
-                    saved["id"] == j.instance && crate::backups::valid_hash(hash),
-                    crate::broker::MissingMutationReply
-                );
-            }
+            ensure!(
+                crate::backups::confirms_archive(&saved, &j.instance),
+                crate::broker::MissingMutationReply
+            );
             let (message, pending) = if j.verify {
                 let checked = command(
                     s,

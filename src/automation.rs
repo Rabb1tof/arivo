@@ -288,12 +288,21 @@ mod tests {
             let mut query = json!({"action":action,"payload":payload});
             let receipt = node.care_receipt(&query).await?;
             assert_eq!(receipt, json!({"state":"done","result":expected}));
-            if action == "backup-verify" {
+            if matches!(action, "backup-create" | "backup-verify") {
                 let id = field(&query["payload"], "request_id").to_owned();
+                let path = if action == "backup-create" {
+                    "$.ok.snapshot"
+                } else {
+                    "$.ok.item.checked"
+                };
                 db.run(move |db| {
-                    db.execute("UPDATE operations SET result=json_remove(result, '$.ok.item.checked') WHERE id=?", [id])?;
+                    db.execute(
+                        "UPDATE operations SET result=json_remove(result, ?) WHERE id=?",
+                        rusqlite::params![path, id],
+                    )?;
                     Ok(())
-                }).await?;
+                })
+                .await?;
                 assert_eq!(node.care_receipt(&query).await?, json!({"state":"unknown"}));
             }
             query["payload"]["id"] = json!("other:prod");

@@ -300,8 +300,12 @@ fn valid_id(id: &str) -> Result<()> {
     );
     Ok(())
 }
-pub(crate) fn valid_hash(hash: &str) -> bool {
+fn valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn confirms_archive(value: &Value, id: &str) -> bool {
+    !id.is_empty() && value["id"] == id && valid_hash(field(value, "snapshot"))
 }
 
 pub(crate) fn confirms_restore(
@@ -606,6 +610,7 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
         Some(slot?)
     };
     let restarting = action == "backup-create" && data["running"] == true && node.broker.enabled();
+    let expected_snapshot = field(&data, "snapshot").to_owned();
     let mut result = node
         .broker
         .run(crate::broker::Task::Backup {
@@ -619,6 +624,15 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
         && status["index_protection"] != true
     {
         mark_legacy(status);
+    }
+    // Validate the executor receipt before recording success or caching
+    // the operation. An incomplete reply never authorizes another capture.
+    if result.as_ref().is_ok_and(|value| match action {
+        "backup-create" => !confirms_archive(value, &id),
+        "backup-verify" => !confirms_restore(value, &id, &expected_snapshot, None),
+        _ => false,
+    }) {
+        result = Err(crate::broker::MissingMutationReply.into());
     }
     if restarting {
         // Even a failed dump or lost reply can leave new Docker addresses

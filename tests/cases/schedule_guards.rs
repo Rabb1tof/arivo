@@ -192,8 +192,11 @@ async fn backup_operations_serialize_with_manifest_import_but_never_queue_anothe
             packet=timeout(Duration::from_secs(3),incoming())=>packet??,
         };
         assert_eq!(request["op"], "deployment_index");
-        let operation =
-            crate::backups::call(&s.node, action, json!({"id":"first:prod","running":true}));
+        let mut data = json!({"id":"first:prod","running":true});
+        if action == "backup-verify" {
+            data["snapshot"] = json!("f".repeat(64));
+        }
+        let operation = crate::backups::call(&s.node, action, data);
         tokio::pin!(operation);
         tokio::select! {
             res=&mut operation=>panic!("action completed during inventory: {res:?}"),
@@ -216,11 +219,15 @@ async fn backup_operations_serialize_with_manifest_import_but_never_queue_anothe
         );
         let error = timeout(Duration::from_secs(1), next).await?.unwrap_err();
         assert_eq!(error.to_string(), "Узел занят");
-        result(command, json!({"data":{"accepted":true}})).await?;
-        assert_eq!(
-            timeout(Duration::from_secs(3), operation).await??["accepted"],
-            true
-        );
+        let receipt = match action {
+            "backup-create" => json!({"id":"first:prod","snapshot":"f".repeat(64)}),
+            "backup-verify" => {
+                json!({"item":{"id":"first:prod","snapshot":"f".repeat(64),"checked":now()},"result":{"data_verified":true}})
+            }
+            _ => json!({"accepted":true}),
+        };
+        result(command, json!({"data":receipt})).await?;
+        assert_eq!(timeout(Duration::from_secs(3), operation).await??, receipt);
         assert!(s.node.jobs.try_acquire().is_ok());
         assert!(
             timeout(Duration::from_millis(50), socket.accept())
@@ -308,7 +315,7 @@ async fn backup_window_skips_stale_slot_and_preserves_a_future_run() -> Result<(
     let active = queue(&s, "second", now() - 75, 5).await?;
     result(
         next(&socket, "second").await?,
-        json!({"data":{"snapshot":"verified"}}),
+        json!({"data":{"id":"second:prod","snapshot":"b".repeat(64)}}),
     )
     .await?;
     assert_eq!(complete(&s, &active).await?.last["state"], "done");
@@ -349,9 +356,17 @@ async fn backups_are_serial_per_node_and_a_queued_timeout_never_reaches_the_exec
             .await
             .is_err()
     );
-    result(busy, json!({"data":{"snapshot":"one"}})).await?;
+    result(
+        busy,
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
+    )
+    .await?;
     let later = next(&socket, "second").await?;
-    result(later, json!({"data":{"snapshot":"two"}})).await?;
+    result(
+        later,
+        json!({"data":{"id":"second:prod","snapshot":"b".repeat(64)}}),
+    )
+    .await?;
     for j in [first, second] {
         assert_eq!(complete(&s, &j).await?.last["state"], "done");
     }
@@ -437,6 +452,17 @@ async fn scheduled_verification_keeps_the_known_receipt_after_lost_or_mismatched
             .await?;
         }
         let last = complete(&s, &job).await?.last;
+        let audit = s.node.db.events(Some("backup".into()), 2).await?;
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[1]["outcome"], "done");
+        assert_eq!(
+            audit[0]["outcome"],
+            if outcome == "verified" {
+                "done"
+            } else {
+                "unknown"
+            }
+        );
         if outcome == "verified" {
             assert_eq!(last["state"], "done");
             assert_eq!(last["targets"][0]["success"], true);
@@ -492,6 +518,34 @@ async fn scheduled_backup_preserves_an_unindexed_receipt_without_recapture() -> 
 }
 
 #[tokio::test]
+async fn scheduled_capture_requires_a_matching_receipt_even_without_verification() -> Result<()> {
+    for data in [
+        json!({}),
+        json!({"id":"first:prod","snapshot":"invalid"}),
+        json!({"id":"second:prod","snapshot":"b".repeat(64)}),
+    ] {
+        let (_dir, s, socket) = fixture().await?;
+        let job = queue(&s, "first", now(), 5).await?;
+        assert!(!job.verify);
+        result(next(&socket, "first").await?, json!({"data":data})).await?;
+        let completed = complete(&s, &job).await?;
+        assert_eq!(completed.last["state"], "unknown");
+        assert_eq!(completed.last["targets"][0]["success"], false);
+        assert!(
+            timeout(Duration::from_millis(100), socket.accept())
+                .await
+                .is_err()
+        );
+        for kind in ["backup", "schedule"] {
+            let rows = s.node.db.events(Some(kind.into()), 10).await?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["outcome"], "unknown");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn backup_missing_reply_is_unknown_for_schedule_and_audit() -> Result<()> {
     let (_dir, s, socket) = fixture().await?;
     let job = queue(&s, "first", now(), 5).await?;
@@ -529,7 +583,11 @@ async fn audit_or_final_save_failure_cannot_repeat_a_backup_or_stick_running() -
             Ok(())
         })
         .await?;
-    result(client, json!({"data":{"snapshot":"only"}})).await?;
+    result(
+        client,
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
+    )
+    .await?;
     sleep(Duration::from_millis(200)).await;
     assert!(
         s.node
@@ -593,7 +651,7 @@ async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_ret
     .await?;
     result(
         next(&socket, "first").await?,
-        json!({"data":{"snapshot":"verified"}}),
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
     )
     .await?;
     assert_eq!(complete(&s, &first).await?.last["state"], "done");
@@ -777,7 +835,7 @@ async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
     start(&s, &job.id, at, false, None).await?;
     result(
         next(&socket, "first").await?,
-        json!({"data":{"snapshot":"verified"}}),
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
     )
     .await?;
     let saved = complete(&s, &job).await?;
@@ -1002,7 +1060,11 @@ async fn a_manual_copy_keeps_its_own_result_and_notifies_once_per_missed_slot() 
     assert_eq!(json!(busy.running), run["id"]);
     assert_eq!(busy.skipped, 1);
     assert_eq!(busy.next[0], at + 86400);
-    result(held, json!({"data":{"snapshot":"verified"}})).await?;
+    result(
+        held,
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
+    )
+    .await?;
     let ended = complete(&s, &job).await?;
     assert_eq!(ended.last["state"], "done");
     assert_eq!(ended.skipped, 1);

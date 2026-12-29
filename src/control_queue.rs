@@ -1321,9 +1321,8 @@ async fn run(
                 out["release"] = value["runtime"]["release"].clone()
             }
             if request.operation.name == "backup-create"
-                && value["id"] == record.resource
                 && value["index_pending"] == true
-                && crate::backups::valid_hash(field(value, "snapshot"))
+                && crate::backups::confirms_archive(value, &record.resource)
             {
                 out["snapshot"] = value["snapshot"].clone();
                 out["index_pending"] = json!(true);
