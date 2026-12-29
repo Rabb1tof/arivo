@@ -515,30 +515,40 @@ mod tests {
             "Listing...\napp/distribution-security 1:2.1 amd64 [upgradable from: 1:2.0]\nother/edge 4 arm64",
             true,
         );
-        let scan = Scan {
-            packages,
-            candidates,
-            manager: "APT".into(),
-            ..Scan::default()
-        };
-        let report = Inventory::build(
-            &json!({"id":"local","local":true}),
-            scan,
-            &Value::Null,
-            &json!([]),
-        )?;
-        let item = report.rows.iter().find(|r| r.name == "app").unwrap();
-        assert_eq!(item.available, "1:2.1");
-        assert!(item.important);
-        assert_eq!(
-            report
-                .rows
-                .iter()
-                .find(|r| r.name == "other")
-                .unwrap()
-                .status,
-            "unknown"
-        );
+        let checked = 1_800_000_000;
+        // Do not depend on the age of the runner's APT lists or pending updates.
+        for (metadata, status) in [
+            (0, "unknown"),
+            (checked - 3 * 86400 - 1, "unknown"),
+            (checked - 3 * 86400, "unchanged"),
+        ] {
+            let scan = Scan {
+                packages: packages.clone(),
+                candidates: candidates.clone(),
+                manager: "APT".into(),
+                checked,
+                metadata,
+                ..Scan::default()
+            };
+            let report = Inventory::build(
+                &json!({"id":"local","local":true}),
+                scan,
+                &json!({"items":[{"id":"systemd:app.service"}]}),
+                &json!([]),
+            )?;
+            let package = |name| {
+                report
+                    .rows
+                    .iter()
+                    .find(|r| r.kind == "package" && r.name == name)
+                    .unwrap()
+            };
+            let item = package("app");
+            assert_eq!(item.available, "1:2.1");
+            assert!(item.important && item.restart);
+            assert_eq!(item.service, "systemd:app.service");
+            assert_eq!(package("other").status, status);
+        }
         Ok(())
     }
     #[test]

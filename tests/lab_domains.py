@@ -57,6 +57,13 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_foreve
     try:
         assert native["runtime"]["endpoint"] == "127.0.0.1:" + str(local)
         assert fetch_ip(native, "/") == "ready"
+        # Inspect the live bindings here, before this isolated suite stops the app.
+        graph = p.send("panel/infrastructure", dict(node="local", target=native["id"], target_type="instance"))
+        owned = [v for v in graph["objects"].values() if v["owner"] == native["id"]]
+        ports = {v["label"] for v in owned if v["kind"] == "port"}
+        assert {f"TCP {local} · localhost", f"TCP {public} · публикация по IP"} <= ports
+        assert not any(v["kind"] == "domain" for v in owned)
+        print("ok  native_port_map_distinguishes_loopback_and_ip_publication_without_a_domain")
         cookies = "app=ok; arivo_" + "a" * 24 + "=hidden; lang=ru"
         sent = fetch_ip(native, "/api/v1/", headers={"Cookie": cookies})
         assert "app=ok" in sent and "lang=ru" in sent and "hidden" not in sent

@@ -902,8 +902,13 @@ mod tests {
         .await?;
         notifications(&db, &notify, &inv, "local").await?;
         assert_eq!(db.events(Some("update".into()), 12).await?.len(), 1);
+        inv.rows[0].important = true;
         inv.rows[0].candidate("1.2");
         notifications(&db, &notify, &inv, "local").await?;
+        let notices = db.events(Some("update".into()), 12).await?;
+        assert_eq!(notices.len(), 2);
+        assert!(field(&notices[0], "message").contains("есть важные"));
+        assert!(!field(&notices[1], "message").contains("есть важные"));
         db.run(|c| {
             assert_eq!(
                 c.query_row("SELECT COUNT(*) FROM deliveries", [], |row| row

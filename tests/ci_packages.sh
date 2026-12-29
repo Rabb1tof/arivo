@@ -76,8 +76,8 @@ for pkg in "${packages[@]}"; do
         missing+=("$pkg")
     fi
 done
-# Server tests exercise a real package plan. Quality also downloads Fail2ban.
-if [[ $suite == server || $suite == quality || ${#missing[@]} -gt 0 ]]; then
+# Core and quality scan live package metadata. Server applies a real plan.
+if [[ $suite == server || $suite == quality || $suite == core || ${#missing[@]} -gt 0 ]]; then
     timed "APT indexes" sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=2 update -qq
 fi
 if [[ $suite == apps || $suite == data || $suite == core ]]; then
