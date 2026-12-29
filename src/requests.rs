@@ -552,7 +552,7 @@ impl Journal {
                     && broker.enabled()
                     && tick % 15 == 1
                     && let Ok(access) = broker.run(Task::Permissions).await
-                    && matches!(access["schema"].as_u64(), Some(1..=3))
+                    && matches!(access["schema"].as_u64(), Some(1..=4))
                     && (access["review"] == false || access["previous"].is_string())
                     && !crate::local_policy::allowed(
                         &access,

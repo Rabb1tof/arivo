@@ -5,6 +5,7 @@ use crate::{
     broker::{MissingMutationReply, Task, output, program},
     node::Node,
     now, runtime,
+    store::{Store, get, put},
     util::{digest, field, text, write_atomic},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -67,6 +68,8 @@ fn executor_action(action: &str) -> &str {
     match action {
         "package-install" => "package-install-checked",
         "package-upgrade" => "package-upgrade-checked",
+        "package-configure-plan" => "package-configure-checked-plan",
+        "package-configure" => "package-configure-checked",
         _ => action,
     }
 }
@@ -74,7 +77,10 @@ fn executor_action(action: &str) -> &str {
 pub(crate) fn mutation(action: &str) -> bool {
     matches!(
         action,
-        "package-install-checked" | "package-upgrade-checked" | "package-configure"
+        "package-install-checked"
+            | "package-upgrade-checked"
+            | "package-configure"
+            | "package-configure-checked"
     ) || crate::permission::lookup("node", action).is_some_and(|op| op.right != "read")
 }
 
@@ -181,6 +187,29 @@ fn reboot_command(
     Ok((cmd, ticket))
 }
 
+async fn submit_reboot(
+    root: &Path,
+    mut command: tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    use std::process::Stdio;
+    let task = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if let Ok(mut child) = task {
+        // A timeout or lost client is not a rejection from systemd. The
+        // marker still prevents another request until the boot is checked.
+        let status = tokio::time::timeout(timeout, child.wait())
+            .await
+            .context(MissingMutationReply)?
+            .context(MissingMutationReply)?;
+        if status.success() {
+            return Ok(());
+        }
+        ensure!(status.code().is_some(), MissingMutationReply);
+    }
+    fs::remove_file(root.join(RESTART)).context(MissingMutationReply)?;
+    bail!("Не удалось запланировать перезагрузку")
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Selection {
@@ -279,8 +308,12 @@ async fn resolve(
         .into_iter()
         .find(|p| Path::new(p).is_file())
         .context("Нужен системный Python 3 с модулем пакетного менеджера")?;
-    let request = json!({"manager":manager,"mode":mode,"names":names,"catalog":COMPONENTS,"notices":notices,"expected":expected,
+    let mut request = json!({"manager":manager,"mode":mode,"names":names,"catalog":COMPONENTS,"notices":notices,"expected":expected,
             "apply":apply,"transaction":selection.transaction,"start":selection.start,"end":selection.end,"confirm":selection.confirm,"impact":selection.impact});
+    if mode == "configure" {
+        // A matching version is a review hint, never a successful APT receipt.
+        request["last_plan"] = request["expected"].take();
+    }
     let mut cmd = program(exe);
     cmd.kill_on_drop(!apply)
         .env("LANG", "C.UTF-8")
@@ -381,6 +414,8 @@ async fn transact(root: &Path, manager: &str, mode: &str, data: &Value, run: Run
             "Проверьте каталог исполнителя Arivo"
         );
         return apt::launch(mode, choice).await;
+    } else if mode == "configure" && manager == "apt" {
+        apt::last_plan(root)?
     } else if mode == "list" && manager == "apt" {
         apt::expected(root)?
     } else {
@@ -467,46 +502,70 @@ async fn activity(node: &Node) -> Result<Value> {
 async fn package_action(node: &Node, action: &str, data: &Value) -> Result<Value> {
     let mut record = json!({"action":action,"state":"running","started":now(),"request":text(data,"request_id")?});
     node.db.save(ACTIVITY, &record).await?;
-    let result = dispatch(node, action, data.clone()).await;
+    let mut result = dispatch(node, action, data.clone()).await;
     record["finished"] = json!(now());
-    match &result {
-        Ok(v) => {
-            if action == "package-refresh" {
-                let refreshed = v["refreshed"].as_i64().unwrap_or_else(now);
-                node.db.save(LAST_SYNC, &refreshed).await?;
+    if let Ok(reply) = &mut result {
+        record["count"] = json!(reply["changes"].as_array().map_or(0, Vec::len));
+        if action == "package-upgrade" && reply["scheduled"] == true {
+            // The broker has only checked the selection. The local transaction
+            // below is the sole authority to run this operation in the future.
+            match schedule(node, data, record.clone()).await {
+                Ok(summary) => {
+                    reply["pending"] = summary;
+                    return result;
+                }
+                Err(error) => result = Err(error),
             }
-            record["state"] = json!(if v["scheduled"] == true {
-                "scheduled"
-            } else if v["unchanged"] == true {
-                "unchanged"
-            } else {
-                "done"
-            });
-            record["count"] = json!(v["changes"].as_array().map_or(0, Vec::len));
         }
-        Err(e) => {
-            record["state"] = json!(if e.is::<MissingMutationReply>() {
+    }
+    let mut reply = match result {
+        Ok(reply) => reply,
+        Err(error) => {
+            record["state"] = json!(if error.is::<MissingMutationReply>() {
                 "unknown"
             } else {
                 "failed"
             });
-            record["message"] = json!(e.to_string().chars().take(360).collect::<String>());
+            record["message"] = json!(error.to_string().chars().take(360).collect::<String>());
+            if node
+                .db
+                .finish_write(move |db| put(db, ACTIVITY, &record))
+                .await
+                .is_err()
+            {
+                eprintln!("Arivo: не удалось записать состояние операции с пакетами");
+            }
+            return Err(error);
+        }
+    };
+    // A confirmed external change cannot be rolled back by SQLite. Preserve
+    // the broker's reply in the normal idempotency receipt, including warnings.
+    record["state"] = json!(if reply["unchanged"] == true {
+        "unchanged"
+    } else {
+        "done"
+    });
+    if action == "package-refresh" {
+        let refreshed = reply["refreshed"].as_i64().unwrap_or_else(now);
+        if node
+            .db
+            .finish_write(move |db| put(db, LAST_SYNC, &refreshed))
+            .await
+            .is_err()
+        {
+            reply["status_failed"] = json!(true);
+            record["status_failed"] = json!(true);
         }
     }
-    node.db
-        .save(ACTIVITY, &record)
+    if node
+        .db
+        .finish_write(move |db| put(db, ACTIVITY, &record))
         .await
-        .context(MissingMutationReply)?;
-    if action == "package-refresh" && result.is_ok() {
-        node.db
-            .record(
-                "packages",
-                Some(("local", "owner", "done")),
-                "Обновлены списки пакетов из репозиториев",
-            )
-            .await?;
+        .is_err()
+    {
+        reply["status_failed"] = json!(true);
     }
-    result
+    Ok(reply)
 }
 
 fn refresh_error(stderr: &[u8]) -> &'static str {
@@ -596,11 +655,8 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
     }
     if action == "server-reboot" {
         let _hold = runtime::lock(root)?;
-        let (mut command, ticket) = reboot_command(root, data, true)?;
-        if let Err(e) = output(&mut command, 20, 32768).await {
-            let _ = fs::remove_file(root.join(RESTART));
-            return Err(e).context("Не удалось запланировать перезагрузку");
-        }
+        let (command, ticket) = reboot_command(root, data, true)?;
+        submit_reboot(root, command, std::time::Duration::from_secs(20)).await?;
         return Ok(ticket);
     }
     let manager = manager()?;
@@ -661,7 +717,7 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
         "package-upgrade-plan" | "package-upgrade-checked" => {
             transact(root, manager, "upgrade", data, run).await
         }
-        "package-configure-plan" | "package-configure" => {
+        "package-configure-checked-plan" | "package-configure-checked" => {
             ensure!(
                 manager == "apt",
                 "Завершение настройки доступно только для dpkg"
@@ -683,7 +739,7 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
             );
             transact(root, manager, "configure", data, run).await
         }
-        "package-upgrade" | "package-install" => {
+        "package-upgrade" | "package-install" | "package-configure-plan" | "package-configure" => {
             bail!("Обновите панель и агент перед изменением системных пакетов")
         }
         _ => bail!("Неизвестная операция с пакетами"),
@@ -700,13 +756,92 @@ impl Pending {
         json!({"id":self.id,"start":self.selection.start,"end":self.selection.end,"packages":self.selection.packages})
     }
 }
+async fn schedule(node: &Node, data: &Value, mut record: Value) -> Result<Value> {
+    let pending = Pending {
+        id: Uuid::new_v4(),
+        selection: serde_json::from_value(data.clone())?,
+    };
+    record["state"] = json!("scheduled");
+    let audit = Store::event_writer(
+        "update",
+        None,
+        "Запланировано обновление ОС. Перезагрузка выполняется отдельно.".into(),
+        Value::Null,
+    );
+    node.db
+        .finish_write(move |db| {
+            let tx = db.transaction()?;
+            ensure!(
+                get::<Pending>(&tx, PENDING)?.is_none(),
+                "Сначала отмените запланированное обновление ОС"
+            );
+            put(&tx, PENDING, &pending)?;
+            put(&tx, ACTIVITY, &record)?;
+            audit(&tx)?;
+            tx.commit()?;
+            Ok(pending.summary())
+        })
+        .await
+}
+
+// Cancellation and dispatch both consume exactly one reviewed window.
+// A metadata refresh might already have replaced its activity record.
+fn take_window(db: &rusqlite::Connection, id: Uuid) -> Result<Option<Pending>> {
+    let Some(job) = get::<Pending>(db, PENDING)?.filter(|job| job.id == id) else {
+        return Ok(None);
+    };
+    ensure!(
+        db.execute("DELETE FROM kv WHERE k=?", [PENDING])? == 1,
+        "Окно обслуживания изменилось"
+    );
+    db.execute(
+        "DELETE FROM kv WHERE k=? AND json_extract(v,'$.state')='scheduled'",
+        [ACTIVITY],
+    )?;
+    Ok(Some(job))
+}
+
+// Check raw tickets before filtering out the boot ID for delegated callers.
+pub(crate) fn confirms_boot(reply: &Value, expected: &str) -> bool {
+    !expected.is_empty() && field(reply, "boot") == expected && reply["state"] == "pending"
+}
+
+// These fields survive sanitization of a delegated receipt. Other
+// operations have their own result contracts.
+pub(crate) fn confirmation(action: &str, reply: &Value) -> Option<bool> {
+    let confirmed = match action {
+        "server-reboot" => return Some(reply["state"] == "pending"),
+        "package-cancel" => reply["cancelled"] == true,
+        "package-refresh" => reply["refreshed"].as_i64().is_some_and(|time| time > 0),
+        "package-install" | "package-upgrade" | "package-configure" => {
+            let flags = ["scheduled", "applied", "unchanged"];
+            flags
+                .iter()
+                .all(|key| reply.get(key).is_none_or(Value::is_boolean))
+                && flags.into_iter().filter(|key| reply[*key] == true).count() == 1
+                && (reply["scheduled"] != true || action == "package-upgrade")
+        }
+        _ => return None,
+    };
+    Some(confirmed && reply.get("state").is_none_or(|state| state == "done"))
+}
+
 async fn dispatch(node: &Node, action: &str, data: Value) -> Result<Value> {
-    node.broker
+    let immediate = data["immediate_only"] == true;
+    let reply = node
+        .broker
         .run(Task::Packages {
             action: executor_action(action).to_owned(),
             data,
         })
-        .await
+        .await?;
+    // A valid envelope with an incomplete payload does not acknowledge
+    // a mutation. In particular a scheduled tick cannot schedule itself.
+    ensure!(
+        confirmation(action, &reply) != Some(false) && (!immediate || reply["scheduled"] != true),
+        MissingMutationReply
+    );
+    Ok(reply)
 }
 pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
     let _guard = if matches!(
@@ -722,19 +857,31 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
     } else {
         None
     };
-    let pending = node.db.load::<Pending>(PENDING).await?;
     if action == "package-cancel" {
-        let job = pending.context("Нет запланированного обновления ОС")?;
         ensure!(
-            text(&data, "id")? == job.id.to_string() && data["confirm"] == true,
-            "Выберите актуальное окно обслуживания"
+            data["confirm"] == true,
+            "Подтвердите отмену окна обслуживания"
         );
-        node.db.delete(PENDING).await?;
+        let id =
+            Uuid::parse_str(text(&data, "id")?).context("Выберите актуальное окно обслуживания")?;
+        let audit = Store::event_writer(
+            "update",
+            None,
+            "Отменено запланированное обновление ОС".into(),
+            Value::Null,
+        );
         node.db
-            .audit("update", "Отменено запланированное обновление ОС")
+            .run(move |db| {
+                let tx = db.transaction()?;
+                take_window(&tx, id)?.context("Выберите актуальное окно обслуживания")?;
+                audit(&tx)?;
+                tx.commit()?;
+                Ok(())
+            })
             .await?;
         return Ok(json!({"cancelled":true}));
     }
+    let pending = node.db.load::<Pending>(PENDING).await?;
     if matches!(action, "package-list" | "system-boot") && !node.broker.enabled() {
         return Ok(
             json!({"available":false,"choices":[],"updates":[],"reason":"Установите локальный исполнитель Arivo на выбранном сервере"}),
@@ -767,23 +914,27 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
     } else {
         dispatch(node, action, data.clone()).await?
     };
-    if result["scheduled"] == true && action == "package-upgrade" {
-        let summary = Pending {
-            id: Uuid::new_v4(),
-            selection: serde_json::from_value(data)?,
-        };
-        node.db.save(PENDING, &summary).await?;
-        result["pending"] = summary.summary();
-        node.db
-            .audit(
-                "update",
-                "Запланировано обновление ОС. Перезагрузка выполняется отдельно.",
-            )
-            .await?;
-    } else if matches!(action, "package-list" | "system-boot") {
+    let audit = if matches!(action, "package-list" | "system-boot") {
         result["available"] = json!(true);
         result["pending"] = json!(pending.map(|p| p.summary()));
         result["window_result"] = json!(node.db.load::<Value>("os-window-result").await?);
+        return Ok(result);
+    } else if action == "package-refresh" {
+        node.db
+            .record(
+                "packages",
+                Some(("local", "owner", "done")),
+                "Обновлены списки пакетов из репозиториев",
+            )
+            .await
+    } else if action == "server-reboot" {
+        ensure!(
+            confirms_boot(&result, field(&data, "boot")),
+            MissingMutationReply
+        );
+        node.db
+            .audit("update", "Владелец подтвердил перезагрузку сервера")
+            .await
     } else if result["applied"] == true {
         let values = |key: &str| json!({"packages":result["changes"].as_array().into_iter().flatten().take(32).map(|p|json!({"id":p["id"],"version":p[key]})).collect::<Vec<_>>()});
         node.db
@@ -797,11 +948,11 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
                 crate::timeline::delta(&values("current"), &values("version")),
             )
             .await
-            .context(MissingMutationReply)?;
-    } else if action == "server-reboot" {
-        node.db
-            .audit("update", "Владелец подтвердил перезагрузку сервера")
-            .await?;
+    } else {
+        return Ok(result);
+    };
+    if audit.is_err() {
+        result["audit_failed"] = json!(true);
     }
     Ok(result)
 }
@@ -815,24 +966,34 @@ pub async fn tick(node: &Node) -> Result<()> {
     let Ok(_lock) = node.write_slot().await else {
         return Ok(());
     };
-    if !node
-        .db
-        .load::<Pending>(PENDING)
-        .await?
-        .is_some_and(|item| item.id == job.id)
-    {
-        return Ok(());
-    }
     // Reserve in durable storage before dispatch. A crash can leave unknown
     // state, but cannot replay a partially applied package transaction.
-    let mut record = job.summary();
-    record["state"] = json!("unknown");
-    node.db.save("os-window-result", &record).await?;
-    node.db.delete(PENDING).await?;
+    let Some((job, mut record)) = node
+        .db
+        .run(move |db| {
+            let tx = db.transaction()?;
+            let Some(job) = take_window(&tx, job.id)? else {
+                return Ok(None);
+            };
+            if job.selection.start > now() {
+                return Ok(None);
+            }
+            let mut record = job.summary();
+            record["state"] = json!("unknown");
+            put(&tx, "os-window-result", &record)?;
+            tx.commit()?;
+            Ok(Some((job, record)))
+        })
+        .await?
+    else {
+        return Ok(());
+    };
     let result = if job.selection.end <= now() {
         Err(anyhow::anyhow!("Окно обслуживания пропущено"))
     } else {
-        dispatch(node, "package-upgrade", json!(job.selection)).await
+        let mut request = json!(job.selection);
+        request["immediate_only"] = json!(true);
+        dispatch(node, "package-upgrade", request).await
     };
     let state = match &result {
         Ok(_) => "done",
@@ -1022,6 +1183,13 @@ mod tests {
         let yes = json!({"boot":state["boot"],"confirmation":state["hostname"],"confirm":true});
         assert!(reboot_command(root, &json!({"confirm":true}), false).is_err());
         let (cmd, mut marker) = reboot_command(root, &yes, false)?;
+        assert!(confirms_boot(&marker, text(&state, "boot")?));
+        assert!(!confirms_boot(&marker, "other-boot"));
+        assert!(!confirms_boot(
+            &json!({"state":"pending"}),
+            text(&state, "boot")?
+        ));
+        assert!(!confirms_boot(&json!({"state":"pending","boot":""}), ""));
         assert_eq!(cmd.as_std().get_program(), "/usr/bin/systemd-run");
         assert!(cmd.as_std().get_args().any(|a| a == "--on-active=15s"));
         assert!(!root.join(RESTART).exists());
@@ -1041,6 +1209,129 @@ mod tests {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn reboot_timeout_keeps_the_guard_but_a_definite_refusal_releases_it() -> Result<()> {
+        use std::time::Duration;
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let current = boot_status(root)?;
+        let request =
+            json!({"boot":current["boot"],"confirmation":current["hostname"],"confirm":true});
+        for fake in ["/does-not-exist", "/usr/bin/false"] {
+            let _marker = reboot_command(root, &request, true)?;
+            let refused = submit_reboot(root, program(fake), Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert!(!refused.is::<MissingMutationReply>());
+            assert!(!root.join(RESTART).exists());
+        }
+        let _marker = reboot_command(root, &request, true)?;
+        let mut slow = program("/usr/bin/sleep");
+        slow.arg("30");
+        assert!(
+            submit_reboot(root, slow, Duration::ZERO)
+                .await
+                .unwrap_err()
+                .is::<MissingMutationReply>()
+        );
+        assert_eq!(boot_status(root)?["restart"]["state"], "pending");
+        assert!(reboot_command(root, &request, false).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_an_atomically_reserved_package_window_reaches_the_executor() -> Result<()> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixListener,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("broker.sock");
+        let listener = UnixListener::bind(&path)?;
+        let db = Store::open(Path::new(":memory:"))?;
+        let node = Node::new(db.clone(), dir.path().into(), Some(path));
+        let window =
+            json!({"packages":["tree:amd64"],"start":now()-1,"end":now()+60,"confirm":true});
+        let activity = json!({"action":"package-upgrade"});
+        db.run(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER blocked BEFORE INSERT ON events WHEN NEW.kind='update'
+                BEGIN SELECT RAISE(FAIL,'blocked'); END",
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert!(schedule(&node, &window, activity.clone()).await.is_err());
+        tick(&node).await?;
+        assert!(db.load::<Value>(PENDING).await?.is_none());
+        assert!(db.load::<Value>(ACTIVITY).await?.is_none());
+        db.run(|db| {
+            db.execute_batch(
+                "DROP TRIGGER blocked;
+                CREATE TRIGGER reject_reserve BEFORE INSERT ON kv WHEN NEW.k='os-window-result'
+                BEGIN SELECT RAISE(FAIL,'blocked'); END",
+            )?;
+            Ok(())
+        })
+        .await?;
+        let saved = schedule(&node, &window, activity.clone()).await?;
+        assert!(schedule(&node, &window, activity).await.is_err());
+        assert!(tick(&node).await.is_err());
+        assert_eq!(db.load::<Pending>(PENDING).await?.unwrap().summary(), saved);
+        assert_eq!(
+            db.load::<Value>(ACTIVITY).await?.unwrap()["state"],
+            "scheduled"
+        );
+        db.run(|db| {
+            db.execute_batch("DROP TRIGGER reject_reserve")?;
+            Ok(())
+        })
+        .await?;
+        for (index, (response, expected)) in [
+            (json!({"applied":true}), "done"),
+            (json!({"unchanged":true}), "done"),
+            (json!({"scheduled":true}), "unknown"),
+            (json!({}), "unknown"),
+            (Value::Null, "unknown"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index != 0 {
+                schedule(&node, &window, json!({"action":"package-upgrade"})).await?;
+            }
+            let mock = async {
+                let (mut client, _) = listener.accept().await?;
+                let mut input = vec![0; client.read_u32().await? as usize];
+                client.read_exact(&mut input).await?;
+                let Task::Packages { action, data } = serde_json::from_slice(&input)? else {
+                    bail!("unexpected operation")
+                };
+                assert_eq!(action, "package-upgrade-checked");
+                assert_eq!(data["immediate_only"], true);
+                assert!(db.load::<Value>(PENDING).await?.is_none());
+                assert_eq!(
+                    db.load::<Value>("os-window-result").await?.unwrap()["state"],
+                    "unknown"
+                );
+                let reply = serde_json::to_vec(&json!({"data":response}))?;
+                client.write_u32(reply.len() as u32).await?;
+                client.write_all(&reply).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::try_join!(mock, tick(&node))?;
+                tick(&node).await
+            })
+            .await??;
+            assert_eq!(
+                db.load::<Value>("os-window-result").await?.unwrap()["state"],
+                expected
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn pending_window_can_be_cancelled_and_never_runs_after_expiry() -> Result<()> {
         let d = tempfile::tempdir()?;

@@ -24,7 +24,7 @@ impl Work {
         Ok(match self.mode.as_str() {
             "install" => "package-install-checked",
             "upgrade" => "package-upgrade-checked",
-            "configure" => "package-configure",
+            "configure-checked" => "package-configure-checked",
             _ => bail!("Недопустимая операция APT"),
         })
     }
@@ -103,8 +103,15 @@ pub(super) async fn exchange(
 }
 
 pub(super) async fn launch(mode: &str, selection: Selection) -> Result<Value> {
+    // The executable can be replaced while the socket broker stays alive.
+    // A worker predating the dedicated local grant rejects this mode.
     let work = Work {
-        mode: mode.to_owned(),
+        mode: if mode == "configure" {
+            "configure-checked"
+        } else {
+            mode
+        }
+        .to_owned(),
         selection,
     };
     work.action()?;
@@ -156,7 +163,11 @@ pub(crate) async fn apt_worker() -> Result<()> {
         transact(
             root,
             "apt",
-            &work.mode,
+            if work.mode == "configure-checked" {
+                "configure"
+            } else {
+                &work.mode
+            },
             &json!(work.selection),
             Run::AptWorker,
         )
@@ -182,7 +193,7 @@ pub(super) async fn prepare(
     choice: &Selection,
 ) -> Result<Value> {
     if mode == "configure" {
-        return Ok(Value::Null);
+        return last_plan(root);
     }
     let plan = resolve("apt", mode, selected, choice, false, &[], &Value::Null).await?;
     check_review(root, mode, choice, &plan)
@@ -233,6 +244,15 @@ fn check_review(root: &Path, mode: &str, choice: &Selection, plan: &Value) -> Re
     Ok(Value::Null)
 }
 
+// Only the last attempted install/upgrade is evidence of a reviewed version.
+// A later dpkg repair receipt may include unrelated local packages.
+pub(super) fn last_plan(root: &Path) -> Result<Value> {
+    Ok(stored(root, ATTEMPT)?
+        .get_mut("packages")
+        .map(Value::take)
+        .unwrap_or_default())
+}
+
 pub(super) fn expected(root: &Path) -> Result<Value> {
     let mut attempt = stored(root, ATTEMPT)?;
     let last = stored(root, RECEIPT)?;
@@ -275,7 +295,7 @@ mod tests {
         let bytes = serde_json::to_vec(&old)?;
         write_atomic(&root.join(ATTEMPT), &bytes, 0o600)?;
         let result = prepare(root, "configure", &[], &Selection::default()).await?;
-        assert!(result.is_null());
+        assert_eq!(result, old["packages"]);
         assert_eq!(fs::read(root.join(ATTEMPT))?, bytes);
         assert_eq!(expected(root)?, old["packages"]);
         Ok(())
@@ -325,9 +345,11 @@ mod tests {
         let last = json!({"mode":"configure","at":30,"packages":[repaired]});
         write_atomic(&root.join(RECEIPT), serde_json::to_vec(&last)?, 0o600)?;
         assert_eq!(expected(root)?, json!([repaired]));
+        assert_eq!(last_plan(root)?, Value::Null);
         for at in [20, 40] {
             let attempt = json!({"at":at,"packages":[pending]});
             write_atomic(&root.join(ATTEMPT), serde_json::to_vec(&attempt)?, 0o600)?;
+            assert_eq!(last_plan(root)?, json!([pending]));
             assert_eq!(
                 expected(root)?,
                 if at == 20 {
@@ -368,15 +390,22 @@ mod tests {
             .next()
             .unwrap();
         assert!(unit.contains("RestrictSUIDSGID=true"));
-        for mode in ["install", "upgrade", "configure", "shell", "list"] {
+        for mode in [
+            "install",
+            "upgrade",
+            "configure-checked",
+            "configure",
+            "shell",
+            "list",
+        ] {
             let request = Work {
                 mode: mode.into(),
                 selection: Selection::default(),
             };
-            if matches!(mode, "shell" | "list") {
+            if matches!(mode, "shell" | "list" | "configure") {
                 assert!(request.action().is_err());
             } else {
-                let expected = format!("package-{mode}");
+                let expected = format!("package-{}", mode.trim_end_matches("-checked"));
                 assert_eq!(request.action().unwrap(), executor_action(&expected));
                 assert!(mutation(request.action().unwrap()));
             }
@@ -388,11 +417,13 @@ mod tests {
         for op in [
             "package-configure",
             "package-configure-plan",
+            "package-configure-checked",
+            "package-configure-checked-plan",
             "package-install-checked",
             "package-upgrade-checked",
         ] {
             assert!(crate::permission::lookup("node", op).is_none());
-            assert_eq!(mutation(op), op != "package-configure-plan");
+            assert_eq!(mutation(op), !op.ends_with("-plan"));
         }
         assert!(
             Selection {

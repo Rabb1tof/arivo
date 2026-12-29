@@ -10,6 +10,7 @@ const labels = {
   logs: 'Журналы служб',
   requests: 'Сбор обращений',
   packages: 'Пакеты ОС',
+  'dpkg-recovery': 'Завершение настройки dpkg',
   services: 'Службы',
   network: 'Сеть и домены',
   firewall: 'UFW',

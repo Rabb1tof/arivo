@@ -515,11 +515,7 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                     && (revision.is_none() && op.name != "job-save"
                         || revision.is_some_and(
                             |v| v.as_u64() == Some(saved["revision"].as_u64().unwrap_or(0))
-                        )
-                        // Pausing advances the revision. An exact replay only
-                        // reads this caller's previous receipt. All current
-                        // nested permissions must still pass below.
-                        || op.name == "job-pause" && queue::replay(s, a, op, node, data).await?),
+                        )),
                 "Задание изменилось. Откройте актуальные настройки"
             );
         }
@@ -757,6 +753,12 @@ async fn dispatch(
         None
     };
     let node = chosen.as_deref().unwrap_or(node);
+    // Saving, pausing and deleting a job invalidate the original revision.
+    // Replays only read a receipt. Approval and execution still use the
+    // strict revision and nested permission checks in authorize().
+    if let Some(receipt) = queue::job_replay(s, actors, op, node, &data).await? {
+        return Ok(receipt);
+    }
     // Each source must qualify on its own, including nested operations.
     // Combine rows only for read-only lists after these independent checks.
     let mut allowed = Vec::new();

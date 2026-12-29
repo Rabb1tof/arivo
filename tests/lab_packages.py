@@ -242,6 +242,9 @@ def run(panel, base):
                 plan, repair = review(node=node)
                 assert {ids[k] for k in ("extra", "pending", "failure", "handler")} <= {
                     row["id"] for row in plan["changes"]}
+                matches = {row["id"]: row["matches_plan"] for row in plan["changes"]}
+                assert matches[ids["failure"]] is True
+                assert all(matches[ids[k]] is False for k in ("extra", "pending", "handler"))
                 repair(400, confirm=False)
                 repair(400, packages=[ids["extra"]])
                 with locked():
@@ -251,6 +254,14 @@ def run(panel, base):
                     assert "packages" in repair(400)["error"]
                 finally:
                     root("arivo", "settings", "--enable", "packages")
+                root("arivo", "settings", "--disable", "dpkg-recovery")
+                try:
+                    assert "dpkg-recovery" in repair(400)["error"]
+                    assert "dpkg-recovery" in panel.send(
+                        "nodes/" + node + "/package-configure-plan", {}, 400)["error"]
+                    assert panel.send("nodes/" + node + "/package-list")["recovery"]["count"]
+                finally:
+                    root("arivo", "settings", "--enable", "dpkg-recovery")
                 assert status("failure") == ["iF", "2"]
                 assert repair()["applied"]
                 assert status("handler") == ["ii", "1"]

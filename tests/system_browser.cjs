@@ -55,19 +55,60 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
   }));
   let wave = null,
     installed = false,
-    upgrade = false,
-    repairs = 0;
+    upgrades = 0,
+    repairs = 0,
+    reboots = 0,
+    bootChecks = 0;
+  const delegated = (data, result, state = 'done') => ({
+    operation_id: data.request_id,
+    state,
+    result,
+  });
+  let probe;
+  const checkReply = async (op, answer, submitAction, notice) => {
+    probe = { op, answer, calls: 0 };
+    await submitAction();
+    if (notice) await by('#toast.visible').filter({ hasText: notice }).waitFor();
+    else
+      await by('[data-package-outcome]')
+        .getByText(/Нет подтверждения результата/)
+        .waitFor();
+    await act('package-reload').click();
+    await by('[data-package-outcome] [role=alert]').waitFor({ state: 'hidden' });
+    assert.equal(probe.calls, 1, op);
+    probe = null;
+  };
   const paths =
     /\/(?:nodes\/local\/(?:package-[a-z-]+|system-boot|server-reboot)|panel\/app-update-[a-z-]+)$/;
   await page.route(paths, (route) => {
     const op = route.request().url().split('/').pop();
     const data = route.request().postDataJSON();
     const send = (json) => route.fulfill({ json });
+    if (probe?.op === op) {
+      probe.calls++;
+      return send(probe.answer(data));
+    }
     switch (op) {
       case 'package-list':
         return send(response);
       case 'system-boot':
+        bootChecks++;
         return send(system);
+      case 'server-reboot':
+        assert(data.confirm && data.confirmation === system.hostname && data.request_id);
+        assert.equal(data.boot, system.boot);
+        system.restart = {
+          state: 'pending',
+          boot: system.boot,
+          kernel: system.kernel,
+          at: system.checked,
+        };
+        if (++reboots === 1) return send({ ...system.restart, audit_failed: true });
+        if (reboots === 2)
+          return route.fulfill({ status: 200, contentType: 'application/json', body: '{' });
+        if (reboots === 3) return send(delegated(data, { state: 'pending', audit_failed: true }));
+        if (reboots === 4) return send(delegated(data, { state: 'pending', boot: 'other' }));
+        return send({ state: 'pending' }); // Direct acknowledgements require the reviewed boot.
       case 'package-install-plan':
         assert.equal(data.component, 'restic');
         return send({ ...plan, changes: [choices[0], row('libc6', { dependency: true })] });
@@ -96,13 +137,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
         });
       case 'package-upgrade':
         assert(data.impact && data.confirm);
-        upgrade = true;
+        upgrades++;
         response.pending = {
           id: 'schedule',
           packages: data.packages,
           start: data.start,
           end: data.end,
         };
+        if (upgrades === 2)
+          return route.fulfill({ status: 200, contentType: 'application/json', body: '{' });
         return send({ scheduled: true });
       case 'package-configure-plan':
         assert.deepEqual(data, {});
@@ -188,6 +231,30 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
     await act('os-install').click();
     await act('install-preview', 'restic').waitFor();
     assert(await act('install-preview', 'tree').isDisabled());
+    const install = async () => {
+      await act('install-preview', 'restic').click();
+      await submit('os-approve');
+    };
+    for (const bad of [
+      {},
+      { scheduled: true },
+      { applied: true, unchanged: true },
+      { applied: 'true' },
+      { operation_id: 'another-id', state: 'done', result: { applied: true } },
+    ])
+      await checkReply('package-install', () => bad, install);
+    await checkReply(
+      'package-install',
+      (data) => delegated(data, {}, 'pending'),
+      install,
+      'отправлен владельцу',
+    );
+    await checkReply(
+      'package-install',
+      (data) => delegated(data, { unchanged: true }),
+      install,
+      'уже установлены',
+    );
     await act('install-preview', 'restic').click();
     await by('dialog')
       .getByText(/Зависимости/)
@@ -197,6 +264,22 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
     assert(installed);
     await nav('updates');
     await act('os-target').click();
+    const sync = async () => {
+      await act('package-sync').click();
+      await act('confirm').click();
+    };
+    await checkReply('package-refresh', () => ({ refreshed: 'now' }), sync);
+    await checkReply(
+      'package-refresh',
+      (data) => delegated(data, { refreshed: 123 }, 'unknown'),
+      sync,
+    );
+    await checkReply(
+      'package-refresh',
+      (data) => delegated(data, { refreshed: 123, audit_failed: true }),
+      sync,
+      'запись журнала',
+    );
     await act('os-select', 'security').click();
     assert.equal(await by('[name=packages]:checked').count(), 2);
     assert(await by('input[value="curl:amd64"]').isDisabled());
@@ -217,23 +300,61 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
     await shot('package-plan-mobile');
     await submit('os-approve');
     await by('dialog [role=alert]').filter({ hasText: 'Подтвердите' }).waitFor();
-    assert(!upgrade);
+    assert.equal(upgrades, 0);
     await by('dialog [name=impact]').check();
     await submit('os-approve');
     await act('package-cancel').click();
     await act('confirm').click();
     await act('package-cancel').waitFor({ state: 'detached' });
-    assert(upgrade);
+    assert.equal(upgrades, 1);
+    // The second response is truncated after scheduling. The refreshed
+    // window is real, so the form must not report a definite rejection.
+    await act('os-select', 'security').click();
+    await by('[data-form=os-preview] [name=when]').selectOption('later');
+    await by('[data-form=os-preview] [name=at]').fill(tomorrow);
+    await submit('os-preview');
+    await by('dialog [name=impact]').check();
+    await submit('os-approve');
+    await by('[data-package-outcome]')
+      .getByText(/Нет подтверждения результата/)
+      .waitFor();
+    await act('package-cancel').click();
+    await act('confirm').click();
+    await act('package-cancel').waitFor({ state: 'detached' });
+    assert.equal(upgrades, 2);
     await act('reboot-review').click();
     await by('dialog [name=host]').fill('другой-сервер');
     await by('dialog [name=confirm]').check();
     await submit('reboot-approve');
     await by('dialog [role=alert]').filter({ hasText: 'Сверьте имя' }).waitFor();
-    await page.keyboard.press('Escape');
+    assert.equal(reboots, 0);
+    for (const [i, notice] of [
+      'запись журнала',
+      'Не повторяйте команду',
+      'запись журнала',
+      'Не повторяйте команду',
+      'Не повторяйте команду',
+    ].entries()) {
+      if (i) {
+        system.boot = 'new-boot-' + i;
+        system.restart = null;
+        await act('package-reload').click();
+        await act('reboot-review').click();
+        await by('dialog [name=confirm]').check();
+      }
+      await by('dialog [name=host]').fill(system.hostname);
+      await submit('reboot-approve');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+      await by('#view [role=alert]').filter({ hasText: notice }).waitFor();
+      assert(await act('reboot-review').isDisabled());
+      assert.equal(reboots, i + 1);
+      assert.equal(bootChecks, [1, 3, 4, 6, 8][i]);
+    }
+    system.restart = null;
     response.package_states = [
       row('sudo', { state: 'unchanged' }),
-      row('nginx', { state: 'configure', current: '1.1' }),
-      row('libc-bin', { state: 'triggers', current: '1.1' }),
+      row('nginx', { state: 'configure', current: '1.1', matches_plan: true }),
+      row('libc-bin', { state: 'triggers', current: '1.1', matches_plan: false }),
       row('curl', { state: 'installed', current: '1.1' }),
     ];
     response.recovery = { count: 2, blocked: [] };
@@ -248,6 +369,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
       await by('#view').getByText(label, { exact: true }).first().waitFor();
     await act('configure-preview').click();
     await by('dialog').getByText('nginx.service').waitFor();
+    await by('dialog').getByText('Версия совпадает с последним планом Arivo').waitFor();
+    await by('dialog').getByText('Вне последнего плана Arivo').waitFor();
     assert.equal(await by('dialog').getByText('sudo:amd64').count(), 0);
     await submit('os-approve');
     await by('dialog [role=alert]').filter({ hasText: 'Подтвердите' }).waitFor();
