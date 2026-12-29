@@ -1,0 +1,839 @@
+//! Only temporary files and in-memory command replies. The test binary
+//! cannot invoke a real SSH daemon, journal, PAM module or service manager.
+use super::*;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+const BASE: &str = "# Site settings must survive every change.\nInclude /etc/ssh/sshd_config.d/*.conf\nUsePAM yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n";
+const STACK: &str = "# vendor\n@include common-auth\n@include common-account\n@include common-session\n@include common-password\n";
+const AUTH: &str = "auth [success=1 default=ignore] pam_unix.so nullok\nauth requisite pam_deny.so\nauth required pam_permit.so\n";
+const PASSWORD: &str = "/etc/pam.d/common-auth";
+
+#[test]
+fn offer_only_ips_of_this_server_preferring_the_outbound_interface() {
+    let devices = [
+        json!({"ifname":"docker0","addr_info":[{"scope":"global","local":"172.17.0.1"}]}),
+        json!({"ifname":"ens3","addr_info":[{"scope":"global","local":"2001:db8::2"},{"scope":"link","local":"fe80::a"},{"scope":"global","local":"127.0.0.1"},{"scope":"global","local":"not-a-domain"}]}),
+        json!({"ifname":"eth0","addr_info":[{"scope":"global","local":"10.12.0.2"},{"scope":"global","local":"192.0.2.10"},{"scope":"global","local":"192.0.2.10"}]}),
+    ];
+    let route = Some("192.0.2.10".parse().unwrap());
+    assert_eq!(
+        json!(host::usable_addresses(&devices, route)),
+        json!(["192.0.2.10", "10.12.0.2", "2001:db8::2"])
+    );
+    assert!(host::usable_addresses(&[], None).is_empty());
+    assert_eq!(
+        json!(host::usable_addresses(&[], route)),
+        json!(["192.0.2.10"])
+    );
+}
+
+#[derive(Default)]
+struct Sim {
+    port: u16,
+    socket: bool,
+    denied: bool,
+    occupied: bool,
+    no_timer: bool,
+    no_reload: bool,
+    drift: bool,
+    bad_syntax: bool,
+    broken_journal: bool,
+    service_down: bool,
+    stopping: bool,
+    disabled: bool,
+    entries: Vec<Value>,
+    connections: Vec<String>,
+    actions: Vec<String>,
+}
+
+pub struct Fake {
+    pub base: PathBuf,
+    pub clock: AtomicU64,
+    state: Mutex<Sim>,
+}
+
+impl Fake {
+    fn new(base: &Path) -> Result<Arc<Self>> {
+        let this = Arc::new(Self {
+            base: base.into(),
+            clock: AtomicU64::new(1_000_000),
+            state: Mutex::new(Sim {
+                port: 22,
+                ..Default::default()
+            }),
+        });
+        for name in [
+            "etc",
+            "etc/ssh",
+            "etc/ssh/sshd_config.d",
+            "etc/pam.d",
+            "etc/systemd/system",
+            "usr/lib",
+            "usr/sbin",
+            "proc/sys/kernel/random",
+            "run",
+            "executor",
+        ] {
+            let path = base.join(name);
+            fs::create_dir_all(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "aarch64-linux-gnu",
+            _ => "x86_64-linux-gnu",
+        };
+        let folder = base.join(format!("usr/lib/{arch}/security"));
+        fs::create_dir_all(&folder)?;
+        for name in ["pam_google_authenticator.so", "pam_succeed_if.so"] {
+            write_atomic(&folder.join(name), "fixture", 0o600)?;
+        }
+        for (file, body) in [
+            ("etc/ssh/sshd_config", BASE),
+            ("etc/pam.d/sshd", STACK),
+            ("etc/pam.d/common-auth", AUTH),
+            (
+                "etc/pam.d/common-account",
+                "account required pam_permit.so\n",
+            ),
+            ("etc/pam.d/common-session", "session required pam_unix.so\n"),
+            (
+                "etc/pam.d/common-password",
+                "password required pam_unix.so\n",
+            ),
+            ("usr/lib/os-release", "ID=ubuntu\n"),
+            ("usr/sbin/sshd", "fixture"),
+            ("etc/machine-id", "test-machine"),
+            ("proc/sys/kernel/random/boot_id", "boot-A"),
+            (
+                "etc/passwd",
+                "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\neve:x:1002:1002::/home/eve:/bin/bash\n",
+            ),
+            (
+                "etc/group",
+                "root:x:0:\nsudo:x:27:alice\ndev:x:1001:bob\nguests:x:1002:eve\nops:x:1000:alice,bob\n",
+            ),
+        ] {
+            write_atomic(&base.join(file), body, 0o644)?;
+        }
+        this.connect("alice", "ED25519");
+        this.connect("bob", "ED25519");
+        Ok(this)
+    }
+
+    fn root(&self) -> PathBuf {
+        self.base.join("executor")
+    }
+
+    pub fn key(&self, name: &str) -> Vec<String> {
+        vec![format!("SHA256:fixture{name}")]
+    }
+    pub fn firewall(&self) -> Value {
+        if self.state.lock().unwrap().denied {
+            json!({"decision":"deny"})
+        } else {
+            json!({"decision":"allow","rule":"approved"})
+        }
+    }
+    fn connect(&self, user: &str, algorithm: &str) {
+        let mut state = self.state.lock().unwrap();
+        let pid = 1000 + state.entries.len();
+        let peer = 35000 + pid;
+        let method = if algorithm == "otp" {
+            "keyboard-interactive/pam"
+        } else {
+            "publickey"
+        };
+        let message = format!(
+            "Accepted {method} for {user} from 192.0.2.2 port {peer} ssh2: {algorithm} SHA256:fixture{user}"
+        );
+        let at = self.clock.fetch_add(100, Ordering::SeqCst) + 1;
+        state.entries.push(json!({"__MONOTONIC_TIMESTAMP":at.to_string(),"_UID":"0","_PID":pid.to_string(),"_EXE":"/usr/sbin/sshd","_SYSTEMD_UNIT":"ssh.service","MESSAGE":message}));
+        let port = state.port;
+        state.connections.push(format!(
+            "ESTAB 0 0 192.0.2.1:{port} 192.0.2.2:{peer} users:((\"sshd\",pid={pid},fd=4))"
+        ));
+    }
+    fn ssh_options(&self, file: &str, identity: Option<&str>) -> Result<String> {
+        let source = fs::read_to_string(file)?;
+        let mut defaults = BTreeMap::from([
+            ("port".to_owned(), "22".to_owned()),
+            ("pubkeyauthentication".into(), "yes".into()),
+            ("passwordauthentication".into(), "yes".into()),
+            ("permitrootlogin".into(), "without-password".into()),
+            ("strictmodes".into(), "yes".into()),
+            ("permitemptypasswords".into(), "no".into()),
+            ("authenticationmethods".into(), "any".into()),
+            ("authorizedkeyscommand".into(), "none".into()),
+            (
+                "authorizedkeysfile".into(),
+                ".ssh/authorized_keys .ssh/authorized_keys2".into(),
+            ),
+            ("trustedusercakeys".into(), "none".into()),
+            ("chrootdirectory".into(), "none".into()),
+            ("forcecommand".into(), "none".into()),
+            ("usepam".into(), "no".into()),
+            ("kbdinteractiveauthentication".into(), "yes".into()),
+            (
+                "pubkeyacceptedalgorithms".into(),
+                "ssh-ed25519,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com".into(),
+            ),
+        ]);
+        let mut global = BTreeMap::new();
+        let mut rules = BTreeMap::new();
+        let mut which = None;
+        for line in source
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.starts_with('#') && !s.is_empty())
+        {
+            if let Some(name) = line.strip_prefix("Match User ") {
+                which = Some(name);
+                continue;
+            }
+            let Some((name, value)) = line.split_once(' ') else {
+                continue;
+            };
+            let key = name.to_ascii_lowercase();
+            if which.is_none() {
+                if key != "include" {
+                    global.entry(key).or_insert(value.to_owned());
+                }
+            } else if which == identity {
+                rules.entry(key).or_insert(value.to_owned());
+            }
+        }
+        defaults.extend(global);
+        defaults.extend(rules);
+        Ok(defaults
+            .into_iter()
+            .map(|(k, v)| format!("{k} {v}\n"))
+            .collect())
+    }
+
+    pub fn invoke(&self, binary: &str, args: &[&str]) -> Result<String> {
+        let mut state = self.state.lock().unwrap();
+        match (binary,args) {
+            ("/usr/sbin/sshd",["-V"])=>Ok("OpenSSH_9.6p1".into()),
+            ("/usr/sbin/sshd",["-t","-f",file])=>{
+                ensure!(Path::new(file).starts_with(&self.base),"outside fixture");
+                ensure!(!state.service_down || self.base.join("run/sshd").is_dir(),"missing runtime directory");
+                ensure!(!(state.bad_syntax&&file.contains("ssh-check-")),"invalid candidate");
+                Ok(String::new())
+            },
+            ("/usr/sbin/sshd",["-T","-f",file,rest @ ..])=>{
+                let name=rest.get(1).and_then(|s|s.strip_prefix("user=")).and_then(|s|s.split_once(',')).map(|(n,_)|n);
+                let mut value=self.ssh_options(file,name)?;
+                if state.drift && file.contains("ssh-check-") && name==Some("bob") {value=value.replace("pubkeyauthentication yes","pubkeyauthentication no");}
+                Ok(value)
+            },
+            (host::CTL,["show",..,"ssh.socket"])=>Ok(if state.socket {"LoadState=loaded\nActiveState=active\nUnitFileState=enabled"}else{"LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled"}.into()),
+            (host::CTL,["show","--no-pager","--property=Id,LoadState,ActiveState,MainPID","--","ssh.service"])=>{
+                let state=if state.stopping{"deactivating\nMainPID=101"}else if state.service_down{"inactive\nMainPID=0"}else{"active\nMainPID=101"};
+                Ok(format!("Id=ssh.service\nLoadState=loaded\nActiveState={state}\n"))
+            },
+            (host::CTL,["show",..,"ssh.service"])=>{
+                ensure!(!state.service_down,"not running");
+                Ok("LoadState=loaded\nId=ssh.service\nActiveState=active\nMainPID=101\nCanReload=yes\nNeedDaemonReload=no\nKillMode=process\nFragmentPath=/usr/lib/systemd/system/ssh.service\nDropInPaths=\nExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; }\n".into())
+            },
+            (host::CTL,["show",..,"arivo-ssh-config-recover.service"])=>Ok("LoadState=loaded\nUnitFileState=enabled\nNeedDaemonReload=no\nFragmentPath=/etc/systemd/system/arivo-ssh-config-recover.service\n".into()),
+            (host::CTL,["is-active",timer]) if timer.ends_with(".timer")=>Ok(if state.no_timer {"inactive"}else{"active"}.into()),
+            (host::CTL,["reload","ssh.service"])=>{
+                ensure!(!state.service_down,"not running");
+                state.actions.push("reload".into());
+                if std::mem::take(&mut state.no_reload) {bail!("reload failure")}
+                let raw=self.ssh_options(self.base.join("etc/ssh/sshd_config").to_str().unwrap(),None)?;
+                state.port=raw.lines().find_map(|s|s.strip_prefix("port ")).unwrap().parse()?;
+                Ok(String::new())
+            }
+            (host::CTL,["daemon-reload"]|["enable","arivo-ssh-config-recover.service"]|["stop","--no-block",_])=>Ok(String::new()),
+            (host::RUN,["--quiet","--collect","--no-ask-password","--on-active=180s",..])=>{
+                state.actions.push("arm".into());
+                Ok(String::new())
+            },
+            (host::RUN,_) if args.contains(&"/usr/bin/stat")=>{
+                let uid=args.iter().find_map(|s|s.strip_prefix("--uid=")).unwrap();
+                Ok(format!("{uid}:400:1:149:8100"))
+            },
+            (host::RUN,_) if args.contains(&"/usr/bin/grep")=>{
+                ensure!(!state.disabled,"missing TOTP");
+                Ok(String::new())
+            },
+            ("/usr/bin/passwd",["-S","--",name])=>Ok(format!("{name} P 01/01/2026 0 90 14 -1")),
+            ("/usr/bin/sudo",["-n","-l","-U","alice"])=>Ok("(ALL : ALL) ALL".into()),
+            ("/usr/bin/ss",["-H","-tnp"])=>Ok(state.connections.join("\n")),
+            ("/usr/bin/ss",["-H","-ltnp"])=>Ok(format!("LISTEN 0 128 0.0.0.0:{} 0.0.0.0:* users:((\"sshd\",pid=101,fd=3))\n{}",state.port,if state.occupied {"LISTEN 0 20 0.0.0.0:2244 0.0.0.0:*"}else{""})),
+            ("/usr/bin/journalctl",_)=>{
+                ensure!(!state.broken_journal,"journal missing");
+                Ok(state.entries.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"))
+            },
+            _=>bail!("Unexpected fixture command: {binary}"),
+        }
+    }
+}
+
+async fn context(test: impl AsyncFn(Arc<Fake>) -> Result<()>) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fake = Fake::new(dir.path())?;
+    TEST_HOST.scope(fake.clone(), test(fake)).await
+}
+
+async fn apply(fake: &Fake, mut request: Value, mfa: bool) -> Result<Value> {
+    let base = if mfa { "ssh-mfa" } else { "ssh-config" };
+    let review = executor(&fake.root(), &format!("{base}-plan"), &request).await?;
+    request["confirm"] = json!(true);
+    request["plan"] = review["plan"].clone();
+    executor(&fake.root(), &format!("{base}-apply"), &request).await
+}
+
+#[tokio::test]
+async fn root_bootstrap_is_limited_to_adding_a_key_source_and_needs_a_fresh_root_connection()
+-> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let main = host::path(host::MAIN);
+        fs::write(
+            host::path("/etc/passwd"),
+            "root:x:0:0::/root:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
+        )?;
+        let body = format!("AuthenticationMethods publickey\n{BASE}");
+        fs::write(&main, &body)?;
+        let input = json!({"verify_user":"root","changes":{"managed_keys":true}});
+        let status = async || executor(root, "ssh-config", &json!({})).await;
+        assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        fake.connect("root", "otp");
+        assert_ne!(status().await?["prepare_root"], true);
+        fake.connect("root", "ED25519");
+        for value in ["no", "forced-commands-only"] {
+            fs::write(&main, format!("PermitRootLogin {value}\n{body}"))?;
+            assert_ne!(status().await?["prepare_root"], true);
+            assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        }
+        fs::write(&main, &body)?;
+        let ready = status().await?;
+        assert_eq!(ready["prepare_root"], true, "{ready}");
+        assert_eq!(ready["editable"], false);
+        for changes in [
+            json!({"root":"no"}),
+            json!({"managed_keys":true,"port":22}),
+            json!({"managed_keys":true,"allow_users":["root"]}),
+            json!({"managed_keys":true,"password":false}),
+        ] {
+            let denied = json!({"verify_user":"root","changes":changes});
+            assert!(executor(root, "ssh-config-plan", &denied).await.is_err());
+        }
+        assert!(
+            executor(
+                root,
+                "ssh-mfa-plan",
+                &json!({"verify_user":"root","user":"bob","method":"totp"})
+            )
+            .await
+            .is_err()
+        );
+        let first = apply(&fake, input.clone(), false).await?;
+        let ticket = first["pending"]["ticket"].as_str().unwrap();
+        assert_eq!(first["pending"]["verified"], false);
+        assert_eq!(first["pending"]["verify_user"], "root");
+        fake.clock.fetch_add(181_000_000, Ordering::SeqCst);
+        recover(root, Some(ticket), false).await?;
+        assert_eq!(fs::read_to_string(&main)?, body);
+        let trial = apply(&fake, input.clone(), false).await?;
+        let confirm = json!({"ticket":trial["pending"]["ticket"],"confirm":true});
+        assert!(
+            executor(root, "ssh-config-confirm", &confirm)
+                .await
+                .is_err()
+        );
+        fake.connect("bob", "ED25519");
+        assert!(
+            executor(root, "ssh-config-confirm", &confirm)
+                .await
+                .is_err()
+        );
+        fake.connect("root", "ED25519");
+        let done = executor(root, "ssh-config-confirm", &confirm).await?;
+        assert_eq!(done["editable"], false);
+        assert_eq!(done["prepare_root"], false);
+        assert_eq!(done["settings"]["managed_keys"], true);
+        assert_eq!(done["settings"]["root"], "prohibit-password");
+        assert_eq!(done["settings"]["key_only"], true);
+        assert!(fs::read_to_string(main)?.ends_with(&body));
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, STACK);
+        assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn key_only_source_preserves_original_methods_and_rejects_changes_to_authentication()
+-> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let main = host::path(host::MAIN);
+        let body = format!("AuthenticationMethods publickey\nPasswordAuthentication yes\n{BASE}");
+        fs::write(&main, &body)?;
+        let current = executor(root, "ssh-config", &json!({})).await?;
+        assert_eq!(current["editable"], true, "{current}");
+        assert_eq!(current["settings"]["key_only"], true);
+        assert_eq!(current["settings"]["password"], false);
+        assert!(
+            current["users"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|u| u["password"] == false)
+        );
+        for changes in [
+            json!({"password":true}),
+            json!({"password_users":{"bob":true}}),
+        ] {
+            let request = json!({"verify_user":"alice","changes":changes});
+            assert!(executor(root, "ssh-config-plan", &request).await.is_err());
+        }
+        let factor = json!({"user":"bob","verify_user":"alice","method":"totp"});
+        assert!(executor(root, "ssh-mfa-plan", &factor).await.is_err());
+        let request = json!({"verify_user":"alice","changes":{"managed_keys":true}});
+        let trial = apply(&fake, request, false).await?;
+        let proposed = fs::read_to_string(&main)?;
+        assert!(proposed.ends_with(&body));
+        assert_eq!(proposed.matches("AuthenticationMethods").count(), 1);
+        assert_eq!(trial["settings"]["managed_keys"], true);
+        assert_eq!(trial["settings"]["key_only"], true);
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, STACK);
+        executor(
+            root,
+            "ssh-config-revert",
+            &json!({"ticket":trial["pending"]["ticket"]}),
+        )
+        .await?;
+        assert_eq!(fs::read_to_string(main)?, body);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn custom_methods_report_verified_directives_without_exposing_files_or_allowing_changes()
+-> Result<()> {
+    context(async |fake| {
+        let root=&fake.root();
+        let main=host::path(host::MAIN);
+        let original=format!("Port 2233\nAuthenticationMethods publickey,keyboard-interactive:pam\nKbdInteractiveAuthentication yes\nBanner /private/admin-banner\n{BASE}");
+        fs::write(&main, &original)?;
+        let state=executor(root,"ssh-config",&json!({})).await?;
+        assert_eq!(state["editable"],false);
+        assert!(state["settings"].is_null());
+        assert_eq!(state["observed"]["ports"],json!([2233]));
+        assert_eq!(state["observed"]["methods"],"publickey,keyboard-interactive:pam");
+        assert_eq!(state["observed"]["interactive"],true);
+        assert_eq!(state["observed"]["publickey"],true);
+        assert_eq!(state["observed"]["root"],"prohibit-password");
+        assert!(!state.to_string().contains("admin-banner"));
+        assert!(state["reason"].as_str().unwrap().contains("AuthenticationMethods"));
+        let request=json!({"verify_user":"alice","changes":{"managed_keys":true}});
+        assert!(executor(root,"ssh-config-plan",&request).await.is_err());
+        assert_eq!(fs::read_to_string(&main)?,original);
+        assert!(fake.state.lock().unwrap().actions.is_empty());
+        fs::write(&main, format!("Include /tmp/unknown/*\n{original}"))?;
+        let unsafe_source=executor(root,"ssh-config",&json!({})).await?;
+        assert!(unsafe_source["observed"].is_null());
+        assert_eq!(unsafe_source["editable"],false);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn source_password_root_policy_filters_and_explicit_new_connection() -> Result<()> {
+    context(async |fake|{
+        let root=&fake.root();
+        let status=executor(root,"ssh-config",&json!({})).await?;
+        assert!(status["editable"]==true,"{status}");
+        let request=json!({"verify_user":"alice","changes":{"managed_keys":true,"password":true,"root":"no",
+            "password_users":{"bob":false},"allow_groups":["ops"],"deny_users":["eve"]}});
+        let staged=apply(&fake,request,false).await?;
+        assert_eq!(staged["settings"]["managed_keys"],true);
+        assert!(staged["pending"]["verified"]==false && !staged.to_string().contains("SHA256:"));
+        assert!(guard(root).is_err());
+        let ticket=&staged["pending"]["ticket"];
+        let confirm=json!({"ticket":ticket,"confirm":true});
+        assert!(executor(root,"ssh-config-confirm",&confirm).await.is_err());
+        fake.connect("bob","ED25519");
+        assert!(executor(root,"ssh-config-confirm",&confirm).await.is_err());
+        fake.connect("alice","ED25519");
+        let done=executor(root,"ssh-config-confirm",&confirm).await?;
+        assert_eq!(done["last"]["state"],"confirmed");
+        assert!(done["pending"].is_null() && guard(root).is_ok());
+        let raw=fs::read_to_string(host::path(host::MAIN))?;
+        assert!(raw.contains(BASE) && raw.contains("AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/arivo-keys/%u-%U"));
+        assert_eq!(fake.state.lock().unwrap().actions,["arm","reload"]);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn failed_checks_cannot_modify_files_and_failed_reload_rolls_back() -> Result<()> {
+    context(async |fake| {
+        let root = fake.root();
+        let input = json!({"verify_user":"alice","changes":{"root":"no","port":2244}});
+        for bad in [
+            json!({"deny_groups":["ops"]}),
+            json!({"allow_users":["bob"]}),
+            json!({"allow_users":["*"]}),
+            json!({"root":"yes"}),
+            json!({"port":8731}),
+            json!({"password_users":{"root":true}}),
+            json!({"permit":true}),
+        ] {
+            assert!(
+                executor(
+                    &root,
+                    "ssh-config-plan",
+                    &json!({"verify_user":"alice","changes":bad})
+                )
+                .await
+                .is_err()
+            );
+        }
+        for flag in ["socket", "occupied", "denied", "drift", "syntax", "journal"] {
+            {
+                let mut s = fake.state.lock().unwrap();
+                s.socket = flag == "socket";
+                s.occupied = flag == "occupied";
+                s.denied = flag == "denied";
+                s.drift = flag == "drift";
+                s.bad_syntax = flag == "syntax";
+                s.broken_journal = flag == "journal";
+            }
+            assert!(
+                executor(&root, "ssh-config-plan", &input).await.is_err(),
+                "{flag}"
+            );
+            assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        }
+        fake.state.lock().unwrap().broken_journal = false;
+        fake.state.lock().unwrap().no_timer = true;
+        assert!(apply(&fake, input.clone(), false).await.is_err());
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        fake.state.lock().unwrap().no_timer = false;
+        fake.state.lock().unwrap().no_reload = true;
+        assert!(apply(&fake, input.clone(), false).await.is_err());
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        assert!(guard(&root).is_ok());
+        let trial = apply(&fake, input, false).await?;
+        assert_eq!(trial["settings"]["port"], 2244);
+        recover(&root, Some("incorrect"), false).await?;
+        assert!(guard(&root).is_err());
+        fake.clock.fetch_add(181_000_000, Ordering::SeqCst);
+        let token = &trial["pending"]["ticket"];
+        assert!(
+            executor(
+                &root,
+                "ssh-config-confirm",
+                &json!({"ticket":token,"confirm":true})
+            )
+            .await
+            .is_err()
+        );
+        recover(&root, token.as_str(), false).await?;
+        assert_eq!(fake.state.lock().unwrap().port, 22);
+        assert_eq!(recovery::last(&root)["state"], "expired");
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn otp_enrollment_is_scoped_and_needs_two_fresh_connections_even_to_turn_off() -> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let request = json!({"verify_user":"alice","user":"bob","method":"totp"});
+        fake.state.lock().unwrap().disabled = true;
+        assert!(executor(root, "ssh-mfa-plan", &request).await.is_err());
+        fake.state.lock().unwrap().disabled = false;
+        for key in ["secret", "otp", "password", "auth_code"] {
+            let mut bad = request.clone();
+            bad[key] = json!("DO-NOT-STORE");
+            assert!(executor(root, "ssh-mfa-plan", &bad).await.is_err());
+        }
+        let trial = apply(&fake, request, true).await?;
+        let file = fs::read_to_string(host::path(host::PAM))?;
+        assert!(file.contains("auth [success=1 auth_err=ignore ignore=ignore default=die] pam_succeed_if.so quiet user != bob\nauth required pam_google_authenticator.so\n"));
+        assert!(
+            file.starts_with(STACK)
+                && file.contains("quiet user != bob")
+                && file.contains("auth required pam_google_authenticator.so")
+                && !file.contains("nullok")
+        );
+        assert!(!trial.to_string().contains("DO-NOT-STORE"));
+        let approval = json!({"ticket":trial["pending"]["ticket"],"confirm":true});
+        assert!(
+            executor(root, "ssh-config-confirm", &approval)
+                .await
+                .is_err()
+        );
+        fake.connect("alice", "ED25519");
+        fake.connect("bob", "ED25519");
+        let view = executor(root, "ssh-config", &json!({})).await?;
+        assert_eq!(view["pending"]["backup_verified"], true);
+        assert_eq!(view["pending"]["factor_verified"], false);
+        assert!(executor(root, "ssh-mfa-confirm", &approval).await.is_err());
+        fake.connect("bob", "otp");
+        let done = executor(root, "ssh-mfa-confirm", &approval).await?;
+        assert_eq!(done["last"]["state"], "confirmed");
+        assert_eq!(done["users"][1]["mfa"], "totp");
+        let independent = json!({"verify_user":"alice","changes":{"root":"no","password":true}});
+        let next = apply(&fake, independent, false).await?;
+        assert_eq!(next["users"][1]["password"], false);
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, file);
+        let invalid = json!({"verify_user":"alice","changes":{"password_users":{"bob":true}}});
+        executor(
+            root,
+            "ssh-config-revert",
+            &json!({"ticket":next["pending"]["ticket"]}),
+        )
+        .await?;
+        assert!(executor(root, "ssh-config-plan", &invalid).await.is_err());
+        let off = json!({"verify_user":"alice","user":"bob","method":"off"});
+        let withdrawal = apply(&fake, off.clone(), true).await?;
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, STACK);
+        let confirm = json!({"ticket":withdrawal["pending"]["ticket"],"confirm":true});
+        assert!(executor(root, "ssh-mfa-confirm", &confirm).await.is_err());
+        executor(root, "ssh-mfa-revert", &json!({"ticket":confirm["ticket"]})).await?;
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, file);
+        let withdrawal = apply(&fake, off, true).await?;
+        fake.connect("alice", "ED25519");
+        fake.connect("bob", "ED25519");
+        executor(
+            root,
+            "ssh-mfa-confirm",
+            &json!({"ticket":withdrawal["pending"]["ticket"],"confirm":true}),
+        )
+        .await?;
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, STACK);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hardware_security_key_and_boot_rollback_never_modify_unmanaged_pam() -> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let raw = BASE.replace("UsePAM yes", "UsePAM no");
+        fs::write(host::path(host::MAIN), &raw)?;
+        let request = json!({"verify_user":"alice","user":"bob","method":"security-key"});
+        assert!(executor(root, "ssh-mfa-plan", &request).await.is_err());
+        fake.connect("bob", "ED25519-SK");
+        let trial = apply(&fake, request, true).await?;
+        assert_eq!(trial["totp_available"], false);
+        assert!(
+            fs::read_to_string(host::path(host::MAIN))?
+                .contains("PubkeyAuthOptions verify-required")
+        );
+        let approval = json!({"ticket":trial["pending"]["ticket"],"confirm":true});
+        fake.connect("bob", "ED25519");
+        fake.connect("alice", "ED25519");
+        assert!(executor(root, "ssh-mfa-confirm", &approval).await.is_err());
+        fake.connect("bob", "ED25519-SK");
+        assert_eq!(
+            executor(root, "ssh-config", &json!({})).await?["pending"]["verified"],
+            true
+        );
+        fake.state.lock().unwrap().service_down = true;
+        recover(root, None, true).await?;
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, raw);
+        assert_eq!(fs::read_to_string(host::path(host::PAM))?, STACK);
+        assert_eq!(recovery::last(root)["state"], "expired");
+        assert!(guard(root).is_ok());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stale_plans_edited_files_insecure_sources_and_nonstandard_factors_are_refused()
+-> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let request = json!({"verify_user":"alice","changes":{"managed_keys":true}});
+        let mut body = request.clone();
+        let origin = executor(root, "ssh-config-plan", &request).await?;
+        body["plan"] = origin["plan"].clone();
+        body["confirm"] = json!(true);
+        fake.clock.fetch_add(601_000_000, Ordering::SeqCst);
+        assert!(executor(root, "ssh-config-apply", &body).await.is_err());
+        let fresh = executor(root, "ssh-config-plan", &request).await?;
+        body["plan"] = fresh["plan"].clone();
+        let include = host::path("/etc/ssh/sshd_config.d/site.conf");
+        write_atomic(&include, "# Changed by owner\n", 0o600)?;
+        assert!(executor(root, "ssh-config-apply", &body).await.is_err());
+        fs::remove_file(include)?;
+        let machine = host::path("/etc/machine-id");
+        fs::write(&machine, "new-machine")?;
+        assert!(executor(root, "ssh-config-apply", &body).await.is_err());
+        fs::write(&machine, "test-machine")?;
+        let main = host::path(host::MAIN);
+        for extra in [
+            "Match User eve\n    PasswordAuthentication yes",
+            "AllowUsers alice",
+            "Include /tmp/unknown/*",
+            "AuthenticationMethods publickey,password",
+        ] {
+            fs::write(&main, format!("{BASE}\n{extra}\n"))?;
+            assert_eq!(
+                executor(root, "ssh-config", &json!({})).await?["editable"],
+                false
+            );
+            assert!(executor(root, "ssh-config-plan", &request).await.is_err());
+        }
+        fs::write(&main, BASE)?;
+        fs::write(
+            host::path(PASSWORD),
+            format!("{AUTH}\nauth required pam_external.so\n"),
+        )?;
+        assert!(executor(root, "ssh-config-plan", &request).await.is_err());
+        fs::write(host::path(PASSWORD), AUTH)?;
+        let directory = host::path("/etc/ssh/arivo-keys");
+        fs::create_dir(&directory)?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        fs::write(directory.join("old-grant"), "old")?;
+        assert!(executor(root, "ssh-config-plan", &request).await.is_err());
+        fs::remove_file(directory.join("old-grant"))?;
+        let trial = apply(&fake, request, false).await?;
+        let approved = fs::read_to_string(&main)?;
+        let changed = format!("{approved}\n# External change\n");
+        fs::write(&main, &changed)?;
+        fake.connect("alice", "ED25519");
+        assert!(
+            executor(
+                root,
+                "ssh-config-confirm",
+                &json!({"confirm":true,"ticket":trial["pending"]["ticket"]})
+            )
+            .await
+            .is_err()
+        );
+        assert!(recover(root, None, true).await.is_err());
+        assert_eq!(fs::read_to_string(&main)?, changed);
+        fs::write(&main, approved)?;
+        recover(root, None, true).await?;
+        assert_eq!(fs::read_to_string(main)?, BASE);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn timed_out_otp_trial_restores_ssh_and_pam_with_service_stopped_and_run_dir_missing()
+-> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let request = json!({"verify_user":"alice","user":"bob","method":"totp"});
+        let trial = apply(&fake, request, true).await?;
+        let ticket = trial["pending"]["ticket"].as_str();
+        let pam = host::path(host::PAM);
+        let ssh = host::path(host::MAIN);
+        assert!(fs::read_to_string(&pam)?.contains("pam_google_authenticator.so"));
+        assert!(guard_linux(&json!({"action":"user-delete","name":"bob"})).is_err());
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.service_down = true;
+            state.stopping = true;
+        }
+        fake.clock.fetch_add(181_000_000, Ordering::SeqCst);
+        assert!(recover(root, ticket, false).await.is_err());
+        assert!(guard(root).is_err());
+        assert!(fs::read_to_string(&pam)?.contains("pam_google_authenticator.so"));
+        assert!(!host::path("/run/sshd").exists());
+        fake.state.lock().unwrap().stopping = false;
+        recover(root, ticket, false).await?;
+        assert_eq!(fs::read_to_string(ssh)?, BASE);
+        assert_eq!(fs::read_to_string(&pam)?, STACK);
+        assert!(guard(root).is_ok() && host::path("/run/sshd").is_dir());
+        let reply = executor(root, "ssh-config", &json!({})).await?;
+        assert_eq!(reply["last"]["service"], "inactive");
+        assert_eq!(reply["last"]["state"], "expired");
+        assert!(
+            reply["last"]["notice"]
+                .as_str()
+                .unwrap()
+                .contains("не запускала")
+        );
+        assert!(reply["pending"].is_null() && reply["editable"] == false);
+        recover(root, ticket, false).await?;
+        assert_eq!(fake.state.lock().unwrap().actions, ["arm", "reload"]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn linux_deletion_rename_and_shell_changes_preserve_approved_ssh_principals() -> Result<()> {
+    context(async |fake| {
+        let drop_group = json!({"action":"group-delete","name":"guests"});
+        guard_linux(&drop_group)?;
+        let trial = apply(
+            &fake,
+            json!({"verify_user":"alice","changes":{"deny_groups":["guests"],
+            "allow_groups":["ops"],"deny_users":["eve"],"password_users":{"bob":true}}}),
+            false,
+        )
+        .await?;
+        fake.connect("alice", "ED25519");
+        executor(
+            &fake.root(),
+            "ssh-config-confirm",
+            &json!({"ticket":trial["pending"]["ticket"],"confirm":true}),
+        )
+        .await?;
+        let file = host::path(host::MAIN);
+        let expected = fs::read(&file)?;
+        let _hold = runtime::lock(&fake.root())?;
+        assert!(guard_group_reuse("guests").is_err());
+        assert!(guard_group_reuse("ops").is_err());
+        guard_group_reuse("other")?;
+        let included = host::path("/etc/ssh/sshd_config.d/site.conf");
+        for rule in [
+            "AllowGroups ops other",
+            "DenyGroups oth*",
+            "Match Group other\n    PasswordAuthentication yes",
+        ] {
+            fs::write(&included, rule)?;
+            assert!(guard_group_reuse("other").is_err());
+        }
+        fs::write(
+            &included,
+            "DenyGroups guests\nAuthenticationMethods publickey,password",
+        )?;
+        guard_group_reuse("other")?;
+        for blocked in [
+            drop_group,
+            json!({"action":"group-rename","name":"ops","next_name":"operators"}),
+            json!({"action":"user-edit","name":"bob","login":false}),
+            json!({"action":"user-delete","name":"eve"}),
+        ] {
+            assert!(
+                guard_linux(&blocked)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("SSH")
+            );
+        }
+        for allowed in [
+            json!({"action":"user-edit","name":"bob","login":true}),
+            json!({"action":"user-delete","name":"other"}),
+            json!({"action":"group-delete","name":"other"}),
+        ] {
+            guard_linux(&allowed)?;
+        }
+        assert_eq!(expected, fs::read(file)?);
+        Ok(())
+    })
+    .await
+}

@@ -1,0 +1,34 @@
+x-arivo:
+  name: "3x-ui"
+  category: "VPN и прокси"
+  about: "Панель Xray для управления подключениями и пользователями."
+  docs: "https://github.com/MHSanaei/3x-ui"
+  version: "3.13.0"
+  cpu: 1
+  memory: 512
+  disk: 2
+  port: 2053
+  secrets: ["ADMIN_PASSWORD"]
+  ports: [{"host":9443,"target":9443,"protocol":"tcp","public":false}]
+  notice: "Для личного использования. Логин admin. Создайте подключение в 3x-ui на выбранном внутреннем порту. Для TLS через Traefik SNI оставьте TCP-порт локальным. Fail2ban отключён. Пароль применяется только к новой базе."
+
+services:
+  app:
+    image: ghcr.io/mhsanaei/3x-ui:v3.13.0
+    restart: unless-stopped
+    expose: ["2053"]
+    environment:
+      XUI_ENABLE_FAIL2BAN: "false"
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ ! -s /etc/x-ui/x-ui.db ]; then
+          /app/x-ui setting -port 2053 -webBasePath / -username admin -password "$$ADMIN_PASSWORD" >/dev/null 2>&1
+        fi
+        unset ADMIN_PASSWORD
+        exec /app/DockerEntrypoint.sh
+    volumes: [state:/etc/x-ui, certificates:/root/cert]
+volumes:
+  state: {}
+  certificates: {}

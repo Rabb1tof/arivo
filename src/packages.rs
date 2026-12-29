@@ -1,0 +1,974 @@
+//! OS package planning and bounded, explicit maintenance operations.
+//! Only known component names can be installed. An upgrade requires installed
+//! package identities from the host, plus a second identical native resolution.
+use crate::{
+    broker::{Task, output, program},
+    node::Node,
+    now, runtime,
+    util::{digest, field, text, write_atomic},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, fs, path::Path};
+use uuid::Uuid;
+
+pub const COMPONENTS: &[&str] = &[
+    "restic",
+    "docker-ce",
+    "docker.io",
+    "docker-compose-plugin",
+    "docker-compose-v2",
+    "docker-buildx-plugin",
+    "docker-buildx",
+    "docker-compose",
+    "openssh-client",
+    "openssh-clients",
+    "smartmontools",
+    "fail2ban",
+    "libpam-google-authenticator",
+    "python3",
+    "python3-venv",
+    "python3-pip",
+    "nodejs",
+    "npm",
+    "dotnet-sdk-8.0",
+    "dotnet-sdk-10.0",
+    "podman",
+    "git",
+    "rsync",
+    "curl",
+    "jq",
+    "nginx",
+    "htop",
+    "ncdu",
+    "tmux",
+    "unzip",
+    "tree",
+    "logrotate",
+    "sqlite3",
+    "sqlite",
+    "lsof",
+    "ca-certificates",
+    "nano",
+];
+const PYTHON: &str = include_str!("../packaging/packages.py");
+const PENDING: &str = "os-maintenance-window";
+const RECEIPT: &str = "packages-last.json";
+const RESTART: &str = "requested-restart.json";
+
+pub(crate) fn manager() -> Result<&'static str> {
+    if Path::new("/usr/bin/apt-get").is_file() && Path::new("/var/lib/dpkg/status").is_file() {
+        return Ok("apt");
+    }
+    if Path::new("/usr/bin/dnf5").is_file() {
+        return Ok("dnf5");
+    }
+    if Path::new("/usr/bin/dnf").is_file() {
+        return Ok("dnf");
+    }
+    bail!("Пока поддерживаются системы с APT или DNF")
+}
+fn read(path: &str) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(180)
+        .collect()
+}
+fn boot() -> String {
+    read("/proc/sys/kernel/random/boot_id")
+}
+fn stored(root: &Path, name: &str) -> Result<Value> {
+    let file = root.join(name);
+    if file.try_exists()? {
+        Ok(serde_json::from_slice(&runtime::read_limited(
+            &file,
+            900 * 1024,
+        )?)?)
+    } else {
+        Ok(Value::Null)
+    }
+}
+fn boot_status(root: &Path) -> Result<Value> {
+    let last = stored(root, RECEIPT)?;
+    let mut restart = stored(root, RESTART)?;
+    let current = boot();
+    let kernel = read("/proc/sys/kernel/osrelease");
+    if restart.is_object() {
+        let state = if !current.is_empty() && restart["boot"] != current {
+            "returned"
+        } else if now() - restart["at"].as_i64().unwrap_or_default() > 600 {
+            "unconfirmed"
+        } else {
+            "pending"
+        };
+        restart["state"] = json!(state);
+    }
+    let marker = Path::new("/run/reboot-required").is_file();
+    let kernel_pending =
+        last["state"] == "done" && last["boot"] == current && last["kernel_update"] == true;
+    Ok(
+        json!({"boot":current,"kernel":kernel,"hostname":read("/proc/sys/kernel/hostname"),
+        "restart":restart,"reboot_required":marker||kernel_pending,"marker":marker,"last":last,"checked":now()}),
+    )
+}
+
+fn reboot_command(
+    root: &Path,
+    input: &Value,
+    dispatch: bool,
+) -> Result<(tokio::process::Command, Value)> {
+    let status = boot_status(root)?;
+    ensure!(
+        !field(&status, "boot").is_empty()
+            && text(input, "boot")? == status["boot"]
+            && text(input, "confirmation")? == status["hostname"]
+            && input["confirm"] == true,
+        "Проверьте имя и текущую загрузку сервера. Для перезагрузки требуется отдельное подтверждение"
+    );
+    ensure!(
+        status["restart"]["state"] != "pending",
+        "Перезагрузка уже запрошена"
+    );
+    let ticket =
+        json!({"at":now(),"boot":status["boot"],"kernel":status["kernel"],"state":"pending"});
+    let mut cmd = program("/usr/bin/systemd-run");
+    cmd.args([
+        "--quiet",
+        "--collect",
+        "--on-active=15s",
+        "--unit=arivo-requested-reboot",
+        "/usr/bin/systemctl",
+        "reboot",
+    ]);
+    if dispatch {
+        write_atomic(&root.join(RESTART), serde_json::to_vec(&ticket)?, 0o600)?;
+    }
+    Ok((cmd, ticket))
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Selection {
+    component: String,
+    packages: Vec<String>,
+    start: i64,
+    end: i64,
+    confirm: bool,
+    impact: bool,
+    plan: String,
+    transaction: String,
+}
+impl Selection {
+    fn names(&self, mode: &str) -> Result<Vec<String>> {
+        if mode == "list" {
+            return Ok(vec![]);
+        }
+        if mode == "install" {
+            ensure!(
+                COMPONENTS.contains(&self.component.as_str()) && self.packages.is_empty(),
+                "Выберите один разрешённый компонент"
+            );
+            return Ok(vec![self.component.clone()]);
+        }
+        let mut ids = BTreeSet::new();
+        ensure!(
+            mode == "upgrade"
+                && self.component.is_empty()
+                && (1..=256).contains(&self.packages.len()),
+            "Выберите от 1 до 256 пакетов"
+        );
+        for name in &self.packages {
+            let (package, arch) = name
+                .split_once(':')
+                .context("Укажите пакет вместе с архитектурой")?;
+            ensure!(
+                !package.is_empty()
+                    && package.len() <= 151
+                    && package.as_bytes()[0].is_ascii_alphanumeric()
+                    && package
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._+-~".contains(&c))
+                    && !arch.is_empty()
+                    && arch.len() <= 35
+                    && arch
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c))
+                    && ids.insert(name.clone()),
+                "Проверьте имена пакетов. Ссылки и команды не поддерживаются"
+            );
+        }
+        Ok(ids.into_iter().collect())
+    }
+    fn window(&mut self, apply: bool, at: i64) -> Result<()> {
+        if !apply && self.start == 0 && self.end == 0 {
+            self.start = at;
+            self.end = at + 1800;
+        }
+        ensure!(
+            self.start >= at - 14400
+                && self.start <= at + 7 * 86400
+                && self.end > at
+                && self.end > self.start
+                && self.end - self.start <= 14400,
+            "Выберите окно до четырёх часов в ближайшие семь дней"
+        );
+        Ok(())
+    }
+    fn token(&self, manager: &str, mode: &str, boot: &str, names: &[String]) -> Result<String> {
+        Ok(digest(serde_json::to_vec(&(
+            env!("CARGO_PKG_VERSION"),
+            manager,
+            mode,
+            boot,
+            names,
+            self.start,
+            self.end,
+            &self.transaction,
+        ))?))
+    }
+}
+async fn resolve(
+    manager: &str,
+    mode: &str,
+    names: &[String],
+    selection: &Selection,
+    apply: bool,
+    notices: &[Value],
+) -> Result<Value> {
+    let exe = ["/usr/bin/python3", "/usr/libexec/platform-python"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .context("Нужен системный Python 3 с модулем пакетного менеджера")?;
+    let request = json!({"manager":manager,"mode":mode,"names":names,"catalog":COMPONENTS,"notices":notices,
+            "apply":apply,"transaction":selection.transaction,"start":selection.start,"end":selection.end,"confirm":selection.confirm,"impact":selection.impact});
+    let raw = output(
+        program(exe)
+            .kill_on_drop(!apply)
+            .env("LANG", "C.UTF-8")
+            .args(["-I", "-B", "-c", PYTHON, &request.to_string()]),
+        if apply { 7200 } else { 180 },
+        800 * 1024,
+    )
+    .await
+    .context("Нет ответа пакетного менеджера. Проверьте его состояние перед повторной попыткой")?;
+    let result: Value = serde_json::from_slice(&raw)
+        .context("Проверьте установленный модуль пакетного менеджера")?;
+    if let Some(message) = result["error"].as_str() {
+        bail!("{}", message.chars().take(300).collect::<String>())
+    }
+    Ok(result)
+}
+pub(crate) async fn advisories(notices: &[Value]) -> Result<Value> {
+    let manager = manager()?;
+    resolve(manager, "list", &[], &Selection::default(), false, notices).await
+}
+async fn transact(
+    root: &Path,
+    manager: &str,
+    mode: &str,
+    data: &Value,
+    apply: bool,
+) -> Result<Value> {
+    let mut choice: Selection =
+        serde_json::from_value(data.clone()).context("Проверьте параметры пакетов")?;
+    let selected = choice.names(mode)?;
+    let now = now();
+    if mode != "list" {
+        choice.window(apply, now)?;
+    }
+    let current = boot();
+    let scheduled = choice.start > now;
+    if apply {
+        ensure!(
+            !scheduled || data["immediate_only"] != true,
+            "Время сервера вне окна обслуживания"
+        );
+        ensure!(
+            choice.confirm
+                && !choice.transaction.is_empty()
+                && choice.token(manager, mode, &current, &selected)? == choice.plan,
+            "План не подтверждён или сервер изменился. Откройте расчёт заново"
+        );
+        ensure!(
+            !scheduled || mode == "upgrade",
+            "Первичная установка выполняется сразу"
+        );
+    }
+    let change = apply && !scheduled;
+    let mut result = resolve(manager, mode, &selected, &choice, change, &[]).await?;
+    if mode != "list" {
+        if apply {
+            let empty = result["changes"].as_array().is_some_and(|s| s.is_empty());
+            ensure!(
+                result["blocked"].as_array().is_some_and(|s| s.is_empty()),
+                "Выполнение заблокировано. Откройте актуальный план."
+            );
+            if !empty {
+                ensure!(
+                    result["transaction"] == choice.transaction,
+                    "Изменились версии пакетов или зависимости. Проверьте план повторно."
+                );
+                ensure!(
+                    result["possible_reboot"] != true || choice.impact,
+                    "Подтвердите возможность перезапуска служб и перезагрузки"
+                );
+            }
+            result["scheduled"] = json!(scheduled && !empty);
+            result["unchanged"] = json!(empty);
+            if change && !empty {
+                ensure!(
+                    result["applied"] == true,
+                    "Проверка результата пакетного менеджера не пройдена"
+                );
+                let changes = result["changes"].as_array().context("Нет результата")?;
+                let previous = stored(root, RECEIPT)?;
+                let kernel_pending =
+                    previous["kernel_update"] == true && previous["boot"] == current;
+                let record = json!({"at":now,"boot":current,"mode":mode,"state":"done",
+                    "kernel_update":kernel_pending||changes.iter().any(|r|r["kernel"]==true),
+                    "packages":changes.iter().map(|r|json!({"id":r["id"],"version":r["version"]})).collect::<Vec<_>>(),
+                    "services":result["services"],"possible_reboot":result["possible_reboot"]});
+                write_atomic(&root.join(RECEIPT), serde_json::to_vec(&record)?, 0o600)?;
+            }
+        }
+        choice.transaction = text(&result, "transaction")?.to_owned();
+        result["plan"] = json!(choice.token(manager, mode, &current, &selected)?);
+        result["start"] = json!(choice.start);
+        result["end"] = json!(choice.end);
+    }
+    result["system"] = boot_status(root)?;
+    result["manager"] = json!(manager);
+    Ok(result)
+}
+
+const ACTIVITY: &str = "os-operation-status";
+const LAST_SYNC: &str = "os-last-refresh";
+
+// Show a durable status after navigation. A lost worker cannot be treated
+// as success and never starts another write by itself.
+async fn activity(node: &Node) -> Result<Value> {
+    let mut record = node
+        .db
+        .load::<Value>(ACTIVITY)
+        .await?
+        .unwrap_or(Value::Null);
+    if record["state"] == "running" && !node.operation_active(field(&record, "request")) {
+        record["state"] = json!("unknown");
+        record["message"] =
+            json!("Результат не подтверждён. Проверьте версии перед повторным запуском.");
+    }
+    if let Some(fields) = record.as_object_mut() {
+        fields.remove("request");
+    }
+    Ok(record)
+}
+async fn package_action(node: &Node, action: &str, data: &Value) -> Result<Value> {
+    let mut record = json!({"action":action,"state":"running","started":now(),"request":text(data,"request_id")?});
+    node.db.save(ACTIVITY, &record).await?;
+    let result = dispatch(node, action, data.clone()).await;
+    record["finished"] = json!(now());
+    match &result {
+        Ok(v) => {
+            if action == "package-refresh" {
+                let refreshed = v["refreshed"].as_i64().unwrap_or_else(now);
+                node.db.save(LAST_SYNC, &refreshed).await?;
+            }
+            record["state"] = json!(if v["scheduled"] == true {
+                "scheduled"
+            } else if v["unchanged"] == true {
+                "unchanged"
+            } else {
+                "done"
+            });
+            record["count"] = json!(v["changes"].as_array().map_or(0, Vec::len));
+        }
+        Err(e) => {
+            record["state"] = json!("failed");
+            record["message"] = json!(e.to_string().chars().take(360).collect::<String>());
+        }
+    }
+    node.db.save(ACTIVITY, &record).await?;
+    if action == "package-refresh" && result.is_ok() {
+        node.db
+            .record(
+                "packages",
+                Some(("local", "owner", "done")),
+                "Обновлены списки пакетов из репозиториев",
+            )
+            .await?;
+    }
+    result
+}
+
+fn refresh_error(stderr: &[u8]) -> &'static str {
+    let s = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let matches = |terms: &[&str]| terms.iter().any(|term| s.contains(term));
+    if matches(&[
+        "could not get lock",
+        "unable to acquire",
+        "unable to lock",
+        "another app",
+        "locked by",
+    ]) {
+        "Пакетный менеджер занят. Дождитесь окончания другой операции."
+    } else if matches(&[
+        "no_pubkey",
+        "signature",
+        "not signed",
+        "certificate",
+        "gpg",
+        "signed-by",
+    ]) {
+        "Не подтверждена подпись или сертификат источника. Проверьте ключи и дату на сервере."
+    } else if matches(&[
+        "temporary failure resolving",
+        "could not resolve",
+        "network is unreachable",
+        "failed to connect",
+        "connection failed",
+        "timed out",
+        "timeout",
+        "curl error",
+    ]) {
+        "Нет связи с репозиторием. Проверьте сеть и DNS сервера."
+    } else if matches(&[
+        "401 ",
+        "403 ",
+        "forbidden",
+        "unauthorized",
+        "permission denied",
+    ]) {
+        "Репозиторий отклонил запрос. Проверьте права доступа."
+    } else if matches(&[
+        "404 ",
+        "does not have a release file",
+        "malformed",
+        "invalid entry",
+    ]) {
+        "Проверьте адреса и версию ОС в настройках репозиториев."
+    } else {
+        "Не удалось обновить список. Проверьте доступ к источникам и журнал пакетного менеджера."
+    }
+}
+
+// Read the diagnostic stream locally. Never echo repository credentials,
+// mirror URLs or the raw output of the package manager.
+async fn refresh_metadata(command: &mut tokio::process::Command) -> Result<()> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncReadExt;
+    let mut process = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Не удалось запустить пакетный менеджер")?;
+    let mut errors = process
+        .stderr
+        .take()
+        .context("Нет ответа пакетного менеджера")?;
+    let mut prefix = Vec::new();
+    tokio::time::timeout(Duration::from_secs(480), async {
+        (&mut errors)
+            .take(64 * 1024)
+            .read_to_end(&mut prefix)
+            .await?;
+        tokio::io::copy(&mut errors, &mut tokio::io::sink()).await?;
+        let status = process.wait().await?;
+        ensure!(status.success(), refresh_error(&prefix));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Истекло время обновления списка. Проверьте доступность репозиториев.")?
+}
+
+pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
+    if action == "system-boot" {
+        return boot_status(root);
+    }
+    if action == "server-reboot" {
+        let _hold = runtime::lock(root)?;
+        let (mut command, ticket) = reboot_command(root, data, true)?;
+        if let Err(e) = output(&mut command, 20, 32768).await {
+            let _ = fs::remove_file(root.join(RESTART));
+            return Err(e).context("Не удалось запланировать перезагрузку");
+        }
+        return Ok(ticket);
+    }
+    let manager = manager()?;
+    let _hold = if matches!(
+        action,
+        "package-install" | "package-upgrade" | "package-refresh"
+    ) {
+        Some(runtime::lock(root)?)
+    } else {
+        None
+    };
+    match action {
+        "package-refresh" => {
+            let mut cmd = if manager == "apt" {
+                let mut apt = program("/usr/bin/apt-get");
+                apt.args([
+                    "-q",
+                    "-o",
+                    "DPkg::Lock::Timeout=0",
+                    "-o",
+                    "APT::Update::Error-Mode=any",
+                    "-o",
+                    "Acquire::AllowInsecureRepositories=false",
+                    "update",
+                ]);
+                apt
+            } else {
+                let mut dnf = program(if manager == "dnf" {
+                    "/usr/bin/dnf"
+                } else {
+                    "/usr/bin/dnf5"
+                });
+                dnf.args(["--refresh", "--assumeno", "makecache"]);
+                dnf
+            };
+            refresh_metadata(&mut cmd).await?;
+            let catalog=resolve(manager,"list",&[],&Selection::default(),false,&[]).await
+                .context("Списки получены, но перечитать их не удалось. Проверьте состояние пакетного менеджера.")?;
+            ensure!(
+                catalog["indexed"] != false,
+                "Не найдено индексов пакетов. Проверьте включённые репозитории и повторите обновление списка."
+            );
+            Ok(
+                json!({"refreshed":now(),"manager":manager,"updates":catalog["updates"].as_array().map_or(0,Vec::len)}),
+            )
+        }
+        "package-list" => transact(root, manager, "list", &json!({}), false).await,
+        "package-install-plan" | "package-install" => {
+            transact(root, manager, "install", data, action == "package-install").await
+        }
+        "package-upgrade-plan" | "package-upgrade" => {
+            transact(root, manager, "upgrade", data, action == "package-upgrade").await
+        }
+        _ => bail!("Неизвестная операция с пакетами"),
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pending {
+    id: Uuid,
+    selection: Selection,
+}
+impl Pending {
+    fn summary(&self) -> Value {
+        json!({"id":self.id,"start":self.selection.start,"end":self.selection.end,"packages":self.selection.packages})
+    }
+}
+async fn dispatch(node: &Node, action: &str, data: Value) -> Result<Value> {
+    node.broker
+        .run(Task::Packages {
+            action: action.to_owned(),
+            data,
+        })
+        .await
+}
+pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
+    let _guard = if matches!(
+        action,
+        "package-install"
+            | "package-upgrade"
+            | "package-cancel"
+            | "server-reboot"
+            | "package-refresh"
+    ) {
+        Some(node.write_slot().await?)
+    } else {
+        None
+    };
+    let pending = node.db.load::<Pending>(PENDING).await?;
+    if action == "package-cancel" {
+        let job = pending.context("Нет запланированного обновления ОС")?;
+        ensure!(
+            text(&data, "id")? == job.id.to_string() && data["confirm"] == true,
+            "Выберите актуальное окно обслуживания"
+        );
+        node.db.delete(PENDING).await?;
+        node.db
+            .audit("update", "Отменено запланированное обновление ОС")
+            .await?;
+        return Ok(json!({"cancelled":true}));
+    }
+    if matches!(action, "package-list" | "system-boot") && !node.broker.enabled() {
+        return Ok(
+            json!({"available":false,"choices":[],"updates":[],"reason":"Установите локальный исполнитель Arivo на выбранном сервере"}),
+        );
+    }
+    if matches!(
+        action,
+        "package-install" | "package-upgrade" | "server-reboot"
+    ) {
+        ensure!(
+            pending.is_none(),
+            "Сначала дождитесь или отмените запланированное обновление ОС"
+        );
+    }
+    let mut result = if matches!(
+        action,
+        "package-install" | "package-upgrade" | "package-refresh"
+    ) {
+        package_action(node, action, &data).await?
+    } else if action == "package-list" {
+        let record = activity(node).await?;
+        let last = node.db.load::<i64>(LAST_SYNC).await?;
+        if record["state"] == "running" {
+            return Ok(json!({"available":true,"busy":true,"activity":record,"refreshed":last}));
+        }
+        let mut current = dispatch(node, action, data.clone()).await?;
+        current["activity"] = record;
+        current["refreshed"] = json!(last);
+        current
+    } else {
+        dispatch(node, action, data.clone()).await?
+    };
+    if result["scheduled"] == true && action == "package-upgrade" {
+        let summary = Pending {
+            id: Uuid::new_v4(),
+            selection: serde_json::from_value(data)?,
+        };
+        node.db.save(PENDING, &summary).await?;
+        result["pending"] = summary.summary();
+        node.db
+            .audit(
+                "update",
+                "Запланировано обновление ОС. Перезагрузка выполняется отдельно.",
+            )
+            .await?;
+    } else if matches!(action, "package-list" | "system-boot") {
+        result["available"] = json!(true);
+        result["pending"] = json!(pending.map(|p| p.summary()));
+        result["window_result"] = json!(node.db.load::<Value>("os-window-result").await?);
+    } else if result["applied"] == true {
+        let values = |key: &str| json!({"packages":result["changes"].as_array().into_iter().flatten().take(32).map(|p|json!({"id":p["id"],"version":p[key]})).collect::<Vec<_>>()});
+        node.db
+            .record_change(
+                "update",
+                Some(("local", "owner", "done")),
+                format!(
+                    "Проверены установленные версии · {} пакетов",
+                    result["changes"].as_array().map_or(0, Vec::len)
+                ),
+                crate::timeline::delta(&values("current"), &values("version")),
+            )
+            .await?;
+    } else if action == "server-reboot" {
+        node.db
+            .audit("update", "Владелец подтвердил перезагрузку сервера")
+            .await?;
+    }
+    Ok(result)
+}
+pub async fn tick(node: &Node) -> Result<()> {
+    let Some(job) = node.db.load::<Pending>(PENDING).await? else {
+        return Ok(());
+    };
+    if job.selection.start > now() {
+        return Ok(());
+    }
+    let Ok(_lock) = node.write_slot().await else {
+        return Ok(());
+    };
+    if !node
+        .db
+        .load::<Pending>(PENDING)
+        .await?
+        .is_some_and(|item| item.id == job.id)
+    {
+        return Ok(());
+    }
+    // Reserve in durable storage before dispatch. A crash can leave unknown
+    // state, but cannot replay a partially applied package transaction.
+    let mut record = job.summary();
+    record["state"] = json!("unknown");
+    node.db.save("os-window-result", &record).await?;
+    node.db.delete(PENDING).await?;
+    let result = if job.selection.end <= now() {
+        Err(anyhow::anyhow!("Окно обслуживания пропущено"))
+    } else {
+        dispatch(node, "package-upgrade", json!(job.selection)).await
+    };
+    let state = if result.is_ok() { "done" } else { "failed" };
+    let reason = result.err().map(|e| e.to_string()).unwrap_or_else(|| {
+        "Запланированное обновление ОС завершено. Проверьте ядро и службы.".into()
+    });
+    record["state"] = json!(state);
+    record["message"] = json!(reason);
+    node.db.save("os-window-result", &record).await?;
+    node.db
+        .record("update", Some(("local", "scheduler", state)), reason)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn repository_failures_are_actionable_and_do_not_echo_the_remote_url() -> Result<()> {
+        for (msg, expected) in [
+            ("E: Could not get lock /var/lib/apt/lists/lock", "занят"),
+            ("Temporary failure resolving", "сеть"),
+            ("NO_PUBKEY 7543", "подпись"),
+            ("401 Unauthorized", "права"),
+            ("404 Not Found", "адреса"),
+            ("daemon unavailable", "журнал"),
+        ] {
+            let mut cmd = program("/bin/sh");
+            cmd.args([
+                "-c",
+                r#"echo "$1 https://login:do-not-print@example.invalid/apt" >&2; exit 100"#,
+                "test",
+                msg,
+            ]);
+            let error = refresh_metadata(&mut cmd).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("do-not-print") && !error.contains("example.invalid"));
+        }
+        refresh_metadata(&mut program("/usr/bin/true")).await?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn in_flight_package_check_is_visible_after_navigation_and_a_failure_preserves_success()
+    -> Result<()> {
+        use tokio::sync::oneshot;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixListener,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = crate::store::Store::open(&root.join("data.sqlite"))?;
+        let path = root.join("broker.sock");
+        let sock = UnixListener::bind(&path)?;
+        let node = Node::new(db.clone(), root.to_owned(), Some(path));
+        let (ready, await_ready) = oneshot::channel();
+        let (resume, await_resume) = oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let mut pause = Some((ready, await_resume));
+            for action in [
+                "package-refresh",
+                "package-list",
+                "package-refresh",
+                "package-list",
+            ] {
+                let (mut client, _) = sock.accept().await?;
+                let count = client.read_u32().await?;
+                let mut input = vec![0; count as usize];
+                client.read_exact(&mut input).await?;
+                let Task::Packages { action: verb, .. } = serde_json::from_slice(&input)? else {
+                    bail!("unexpected operation")
+                };
+                assert_eq!(action, verb);
+                let reply = if let Some((ready, resume)) = pause.take() {
+                    ready.send(()).unwrap();
+                    resume.await?;
+                    json!({"data":{"refreshed":1721599789,"updates":0,"manager":"apt"}})
+                } else if verb == "package-refresh" {
+                    json!({"error":"Пакетный менеджер занят."})
+                } else {
+                    json!({"data":{"updates":[],"choices":[],"indexed":true,"manager":"apt"}})
+                };
+                let bytes = serde_json::to_vec(&reply)?;
+                client.write_u32(bytes.len() as u32).await?;
+                client.write_all(&bytes).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let origin = node.clone();
+        let id = Uuid::new_v4();
+        let task = tokio::spawn(async move {
+            origin
+                .call("package-refresh", json!({"request_id":id}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(8), await_ready).await??;
+        let pending = node.call("package-list", json!({})).await?;
+        assert_eq!(pending["busy"], true);
+        assert!(pending["activity"].get("request").is_none());
+        assert_eq!(pending["activity"]["state"], "running");
+        assert!(
+            node.call("package-refresh", json!({"request_id":Uuid::new_v4()}))
+                .await
+                .is_err()
+        );
+        resume.send(()).unwrap();
+        assert_eq!(task.await??["updates"], 0);
+        let done = node.call("package-list", json!({})).await?;
+        assert_eq!(done["refreshed"], 1721599789);
+        assert_eq!(done["activity"]["state"], "done");
+        assert_eq!(
+            node.call("package-refresh", json!({"request_id":id}))
+                .await?["updates"],
+            0
+        );
+        assert!(
+            node.call("package-refresh", json!({"request_id":Uuid::new_v4()}))
+                .await
+                .is_err()
+        );
+        let failed = node.call("package-list", json!({})).await?;
+        assert_eq!(failed["activity"]["state"], "failed");
+        assert_eq!(failed["refreshed"], 1721599789);
+        broker.await??;
+        db.save(
+            ACTIVITY,
+            &json!({"state":"running","request":Uuid::new_v4()}),
+        )
+        .await?;
+        assert_eq!(activity(&node).await?["state"], "unknown");
+        Ok(())
+    }
+    #[test]
+    fn package_selection_cannot_turn_into_shell_arguments() -> Result<()> {
+        for bad in [
+            "../repo",
+            "--allow-remove",
+            "https://example.test/x.deb",
+            "-x",
+            "tree 1",
+            "curl;whoami",
+            "docker*",
+            "file:/tmp/pkg",
+        ] {
+            let picked = Selection {
+                component: bad.into(),
+                ..Default::default()
+            };
+            assert!(picked.names("install").is_err());
+            let update = Selection {
+                packages: vec![format!("{bad}:amd64")],
+                ..Default::default()
+            };
+            assert!(update.names("upgrade").is_err());
+        }
+        let mut request = Selection {
+            packages: vec!["libc6:amd64".into(), "perl-base:amd64".into()],
+            ..Default::default()
+        };
+        let ids = request.names("upgrade")?;
+        request.window(false, 1000)?;
+        let proof = request.token("apt", "upgrade", "a", &ids)?;
+        assert_ne!(request.token("apt", "upgrade", "b", &ids)?, proof);
+        request.end += 1;
+        assert_ne!(request.token("apt", "upgrade", "a", &ids)?, proof);
+        assert!(request.window(true, 5000).is_err());
+        assert!(
+            Selection {
+                start: 500,
+                end: i64::MAX,
+                ..Default::default()
+            }
+            .window(false, 300)
+            .is_err()
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn reboot_requires_independent_confirmation_and_a_new_boot_id() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let state = execute(root, "system-boot", &json!({})).await?;
+        let yes = json!({"boot":state["boot"],"confirmation":state["hostname"],"confirm":true});
+        assert!(reboot_command(root, &json!({"confirm":true}), false).is_err());
+        let (cmd, mut marker) = reboot_command(root, &yes, false)?;
+        assert_eq!(cmd.as_std().get_program(), "/usr/bin/systemd-run");
+        assert!(cmd.as_std().get_args().any(|a| a == "--on-active=15s"));
+        assert!(!root.join(RESTART).exists());
+        write_atomic(&root.join(RESTART), serde_json::to_vec(&marker)?, 0o600)?;
+        assert!(reboot_command(root, &yes, false).is_err());
+        marker["boot"] = json!("previous-boot");
+        write_atomic(&root.join(RESTART), serde_json::to_vec(&marker)?, 0o600)?;
+        assert_eq!(boot_status(root)?["restart"]["state"], "returned");
+        assert!(
+            execute(
+                root,
+                "server-reboot",
+                &json!({"boot":"old","confirm":false})
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn pending_window_can_be_cancelled_and_never_runs_after_expiry() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let node = Node::new(
+            crate::store::Store::open(&d.path().join("db"))?,
+            d.path().into(),
+            None,
+        );
+        let mut job = Pending {
+            id: Uuid::new_v4(),
+            selection: Selection {
+                start: now() + 120,
+                end: now() + 240,
+                ..Default::default()
+            },
+        };
+        node.db.save(PENDING, &job).await?;
+        tick(&node).await?;
+        assert!(node.db.load::<Pending>(PENDING).await?.is_some());
+        assert_eq!(job.summary()["id"], json!(job.id));
+        assert!(
+            call(
+                &node,
+                "package-cancel",
+                json!({"id":"wrong","confirm":true})
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            call(&node, "package-cancel", json!({"id":job.id,"confirm":true})).await?["cancelled"],
+            true
+        );
+        job.selection.end = now() - 60;
+        job.selection.start = now() - 900;
+        node.db.save(PENDING, &job).await?;
+        tick(&node).await?;
+        let failed = node.db.load::<Value>("os-window-result").await?.unwrap();
+        assert_eq!(failed["state"], "failed");
+        tick(&node).await?;
+        assert!(node.db.load::<Pending>(PENDING).await?.is_none());
+        assert!(dispatch(&node, "package-list", json!({})).await.is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn installed_apt_selection_is_a_read_only_no_op() -> Result<()> {
+        if manager().ok() != Some("apt")
+            || !Path::new("/usr/lib/python3/dist-packages/apt").is_dir()
+        {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let cfg = json!({"component":"coreutils"});
+        assert!(
+            execute(root.path(), "package-install-plan", &cfg)
+                .await
+                .is_err()
+        );
+        let status = execute(root.path(), "package-list", &json!({})).await?;
+        if let Some(record) = status["choices"]
+            .as_array()
+            .and_then(|a| a.iter().find(|row| !field(row, "current").is_empty()))
+        {
+            let plan = execute(
+                root.path(),
+                "package-install-plan",
+                &json!({"component":record["name"]}),
+            )
+            .await?;
+            assert_eq!(plan["changes"], json!([]));
+            assert!(!plan["plan"].as_str().unwrap_or_default().is_empty());
+        }
+        Ok(())
+    }
+}

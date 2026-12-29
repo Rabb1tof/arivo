@@ -1,0 +1,858 @@
+use super::*;
+use std::io;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+use tokio_rustls::TlsAcceptor;
+
+async fn expect<R: tokio::io::AsyncRead + Unpin>(
+    s: &mut BufReader<R>,
+    cmd: &str,
+) -> io::Result<()> {
+    let mut line = String::new();
+    s.read_line(&mut line).await?;
+    if !line.starts_with(cmd) {
+        return Err(io::Error::other(format!("Expected {cmd}")));
+    }
+    Ok(())
+}
+async fn smtp(secure_start: bool, accepted: bool) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+        cert.cert.pem().into_bytes(),
+        cert.signing_key.serialize_pem().into_bytes(),
+    )
+    .await?;
+    let connection = TlsAcceptor::from(tls.get_inner());
+    let fixture = tokio::spawn(async move {
+        let (mut socket, peer) = listener.accept().await?;
+        assert!(peer.ip().is_loopback());
+        if !secure_start {
+            let mut plain = BufReader::new(socket);
+            plain.write_all(b"220 localhost\r\n").await?;
+            expect(&mut plain, "EHLO ").await?;
+            plain
+                .write_all(b"250-localhost\r\n250 STARTTLS\r\n")
+                .await?;
+            expect(&mut plain, "STARTTLS").await?;
+            plain.write_all(b"220 Continue\r\n").await?;
+            socket = plain.into_inner();
+        }
+        let mut io = BufReader::new(connection.accept(socket).await?);
+        if secure_start {
+            io.write_all(b"220 localhost\r\n").await?;
+        }
+        expect(&mut io, "EHLO ").await?;
+        io.write_all(b"250-localhost\r\n250 AUTH PLAIN\r\n").await?;
+        expect(&mut io, "AUTH PLAIN").await?;
+        io.write_all(b"235 2.7.0 Authenticated\r\n").await?;
+        expect(&mut io, "MAIL FROM:<arivo@example.invalid>").await?;
+        io.write_all(b"250 OK\r\n").await?;
+        expect(&mut io, "RCPT TO:<owner@example.invalid>").await?;
+        io.write_all(b"250 OK\r\n").await?;
+        expect(&mut io, "DATA").await?;
+        io.write_all(b"354 Data\r\n").await?;
+        let mut body = String::new();
+        loop {
+            let mut line = String::new();
+            if io.read_line(&mut line).await? == 0 {
+                bail!("Truncated message")
+            }
+            if line == ".\r\n" {
+                break;
+            }
+            body.push_str(&line);
+            ensure!(body.len() < 8192);
+        }
+        io.write_all(if accepted {
+            b"250 Delivered\r\n"
+        } else {
+            b"550 Not accepted\r\n"
+        })
+        .await?;
+        let mut end = String::new();
+        if io.read_line(&mut end).await.is_ok() && end.starts_with("QUIT") {
+            let _ = io.write_all(b"221 Bye\r\n").await;
+        }
+        Ok::<String, anyhow::Error>(body)
+    });
+    let notify = Notifications {
+        test_smtp: Some((port, cert.cert.pem())),
+        ..Default::default()
+    };
+    let c = Channel {
+        enabled: true,
+        port: if secure_start { 465 } else { 587 },
+        address: "owner@example.invalid".into(),
+        from: "arivo@example.invalid".into(),
+        server: "localhost".into(),
+        user: "arivo".into(),
+        secret: crate::util::random_token(18),
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        notify.deliver("mail", &c, "fixture notification", (now(), 123), None),
+    )
+    .await?;
+    assert_eq!(result.is_ok(), accepted);
+    let message = tokio::time::timeout(Duration::from_secs(4), fixture).await???;
+    assert!(
+        message.contains("multipart/alternative")
+            && message.contains("text/plain")
+            && message.contains("text/html")
+    );
+    assert!(message.contains("<arivo-") && message.contains("-123@arivo.invalid>"));
+    assert!(message.contains("fixture notification"));
+    assert!(!message.contains(&c.secret));
+    Ok(())
+}
+#[tokio::test]
+async fn smtp_direct_tls_validates_certificate_and_delivers() -> Result<()> {
+    smtp(true, true).await
+}
+#[tokio::test]
+async fn smtp_starttls_upgrades_before_authentication() -> Result<()> {
+    smtp(false, true).await
+}
+
+#[test]
+fn retry_after_http_dates_and_moscow_day_boundary() -> Result<()> {
+    let date = time::OffsetDateTime::parse(
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        &time::format_description::well_known::Rfc2822,
+    )?;
+    assert_eq!(date.unix_timestamp(), 784111777);
+    assert_eq!(clock_label(21 * 3600), "02.01 · 00:00 МСК");
+    assert_eq!(clock_label(i64::MAX), "Время неизвестно");
+    Ok(())
+}
+#[tokio::test]
+async fn summary_schedule_runs_once_per_server_across_restarts() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let file = d.path().join("schedule.db");
+    let r = Rules {
+        daily: true,
+        routes: [("summary".to_owned(), vec!["mail".to_owned()])].into(),
+        hour: 3,
+        minute: 15,
+        ..Default::default()
+    };
+    let mut s = Snapshot {
+        ts: 900,
+        ..Default::default()
+    };
+    s.host.name = "lab".into();
+    let mut limits = Default::default();
+    let db = Store::open(&file)?;
+    evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 899).await?;
+    let count = |db: Store| async move {
+        db.run(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM deliveries WHERE message LIKE '%lab%'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+    };
+    assert_eq!(count(db.clone()).await?, 0);
+    evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 900).await?;
+    assert_eq!(count(db.clone()).await?, 1);
+    drop(db);
+    let db = Store::open(&file)?;
+    evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 937).await?;
+    assert_eq!(count(db.clone()).await?, 1);
+    evaluate_node(&db, &r, &mut limits, "remote", &s.host.name, &s, 937).await?;
+    assert_eq!(count(db).await?, 2);
+    Ok(())
+}
+#[tokio::test]
+async fn durable_load_and_single_backup_failure_wait_for_the_congested_recipient() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("alarms");
+    let db = Store::open(&path)?;
+    let rules = Rules {
+        minutes: 1,
+        routes: ["urgent", "load"]
+            .into_iter()
+            .map(|topic| (topic.into(), vec!["webhook".to_owned(), "mail".to_owned()]))
+            .collect(),
+        ..Default::default()
+    };
+    db.save(
+        "channels",
+        &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+        "rules":{"local":rules}}),
+    )
+    .await?;
+    db.run(|c| {
+        for _ in 0..64 {
+            enqueue(c, "webhook", "local", "old", false)?;
+        }
+        Ok(())
+    })
+    .await?;
+    let mut limits = Default::default();
+    let mut snapshot = Snapshot::default();
+    for at in [0, 30, 60, 90, 120] {
+        snapshot.ts = at;
+        snapshot.usage.cpu = Some(if at == 120 { 15.0 } else { 97.0 });
+        if at == 120 {
+            limits = Default::default();
+        } // Recreate the monitor before recovery.
+        evaluate_node(&db, &rules, &mut limits, "local", "box", &snapshot, at).await?;
+        if at == 90 {
+            for _ in 0..2 {
+                Notifications::default()
+                    .scheduled(
+                        &db,
+                        "local",
+                        "urgent",
+                        "backup-failed:1".into(),
+                        json!(at),
+                        "Backup failure".into(),
+                    )
+                    .await?;
+            }
+        }
+    }
+    drop(db);
+    let db = Store::open(&path)?;
+    db.run(|c|{
+        assert_eq!(c.query_row("SELECT count(*) FROM deliveries WHERE state='waiting' AND channel='webhook'",[],|r|r.get::<_,u32>(0))?,64);
+        c.execute("UPDATE deliveries SET state='sent' WHERE message='old'",[])?;
+        for channel in ["webhook","mail"] {
+            for expected in ["Порог превышен","Backup failure","Нагрузка в норме"] {
+                incidents::promote(c,channel)?;
+                let (id, message) = c.query_row("SELECT id,message FROM deliveries WHERE channel=?1 AND state='waiting' ORDER BY id LIMIT 1",[channel],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?;
+                assert!(message.starts_with(expected),"{channel} got {message}");
+                c.execute("UPDATE deliveries SET state='sent' WHERE id=?1",[id])?;
+            }
+        }
+        assert_eq!(c.query_row("SELECT count(*) FROM deliveries WHERE message!='old'",[],|r|r.get::<_,u32>(0))?,6);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn revoking_a_server_retires_its_daily_summary_and_rejects_late_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("panel"))?;
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let notify = Notifications::default();
+    let rules = Rules {
+        daily: true,
+        routes: [("summary".to_owned(), vec!["webhook".to_owned()])].into(),
+        ..Default::default()
+    };
+    let old = uuid::Uuid::new_v4().simple().to_string();
+    let new = uuid::Uuid::new_v4().simple().to_string();
+    let device = |id: &str| json!({"id":id,"name":"same","fingerprint":"f","control":true,"updates":false,"created":now()});
+    db.save(&format!("device:{old}"), &device(&old)).await?;
+    db.save(
+        "channels",
+        &json!({"channels":{"webhook":{"enabled":true}},"rules":{"local":rules,old.clone():rules}}),
+    )
+    .await?;
+    assert_eq!(notify.daily_schedules(&db).await?.len(), 2);
+    fleet.manage("revoke", json!({"id":old})).await?;
+    db.save(&format!("device:{new}"), &device(&new)).await?;
+    let active = notify.daily_schedules(&db).await?;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["targets"], json!(["local"]));
+    let cfg = db.load::<Config>("channels").await?.unwrap();
+    assert!(!cfg.rules.get(&old).is_some_and(|r| r.daily));
+    assert!(!cfg.rules.contains_key(&new));
+    assert!(
+        notify
+            .call(&node, "rules-set", json!({"node":old,"rules":rules}))
+            .await
+            .is_err()
+    );
+    db.save(
+        "channels",
+        &json!({"channels":{"webhook":{"enabled":true}},"rules":{"local":rules,old:rules}}),
+    )
+    .await?;
+    assert_eq!(notify.daily_schedules(&db).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_delivery_can_be_retried_only_on_its_channel() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let db = Store::open(&d.path().join("d"))?;
+    let node = Node::new(db.clone(), d.path().into(), None);
+    let n = Notifications::default();
+    n.call(&node,"channel-set",json!({"channel":"webhook","config":{"enabled":true,"secret":"https://notify.invalid/fixture"}})).await?;
+    queue(&db, "webhook", "local", "test".into()).await?;
+    let id = db
+        .run(|c| {
+            c.execute("UPDATE deliveries SET state='failed',tries=3", [])?;
+            Ok(c.query_row("SELECT id FROM deliveries", [], |r| r.get::<_, i64>(0))?)
+        })
+        .await?;
+    assert!(
+        n.call(
+            &node,
+            "retry-delivery",
+            json!({"id":id,"channel":"discord"})
+        )
+        .await
+        .is_err()
+    );
+    n.call(
+        &node,
+        "retry-delivery",
+        json!({"id":id,"channel":"webhook"}),
+    )
+    .await?;
+    let list = n.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(list[0]["state"], "waiting");
+    assert_eq!(list[0]["tries"], 0);
+    assert!(
+        n.call(
+            &node,
+            "retry-delivery",
+            json!({"id":id,"channel":"webhook"})
+        )
+        .await
+        .is_err()
+    );
+    n.call(
+        &node,
+        "channel-set",
+        json!({"channel":"webhook","config":{"enabled":false}}),
+    )
+    .await?;
+    assert_eq!(
+        n.call(&node, "deliveries", json!({})).await?[0]["state"],
+        "cancelled"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_telegram_command_reads_its_own_source_without_revealing_the_environment()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let mut snap = Snapshot {
+        ts: now(),
+        ..Default::default()
+    };
+    snap.host.name = "lab-server".into();
+    snap.host.interface = "ens3".into();
+    snap.usage.cpu = Some(7.5);
+    for n in 1u64..=6 {
+        snap.services.insert(
+            format!("worker{n}"),
+            crate::metrics::Usage {
+                ram: Some(n * 1048576),
+                ..Default::default()
+            },
+        );
+    }
+    node.metrics.latest.send_replace(Arc::new(snap));
+    let app = crate::deploy::Deployment {
+        config: serde_json::from_value(
+            json!({"project":"api","instance":"prod","method":"systemd","source":"app","env":{"SECRET":"private-fixture"}}),
+        )?,
+        runtime: crate::deploy::Runtime {
+            targets: vec!["systemd:api.service".into()],
+            // The cached flag must not override a fresher inventory.
+            running: false,
+            ..Default::default()
+        },
+    };
+    db.save("instance:api:prod", &app).await?;
+    node.services.warning.write().await.clear();
+    node.services
+        .all
+        .write()
+        .await
+        .push(crate::services::Service {
+            id: "systemd:api.service".into(),
+            name: "api.service".into(),
+            kind: "systemd".into(),
+            state: "running".into(),
+            running: true,
+            managed_by: Some("api:prod".into()),
+            description: String::new(),
+            autostart: String::new(),
+            stack: String::new(),
+            policy: Default::default(),
+            group: Default::default(),
+        });
+    db.audit("deploy", "release-27").await?;
+    db.audit("alert", "memory threshold").await?;
+    db.audit("security", "owner login").await?;
+    db.run(|c| {
+        c.execute(
+            "INSERT INTO daily VALUES(?1,'ens3',805306368,268435456)",
+            [now() / 86400 * 86400],
+        )?;
+        Ok(())
+    })
+    .await?;
+    for (command, expected) in [
+        ("/status", "7,5%"),
+        ("/cpu", "CPU"),
+        ("/ram", "ОЗУ"),
+        ("/disk", "диск"),
+        ("/projects", "api:prod\nРаботает"),
+        ("/nodes", "lab-server"),
+        ("/top", "worker6\n6 МиБ"),
+        ("/traffic", "1 ГиБ"),
+        ("/alerts", "memory threshold"),
+        ("/security", "owner login"),
+        ("/deploys", "release-27"),
+        ("/unsupported", "/status"),
+    ] {
+        let reply = telegram::telegram_answer(&node, &fleet, command).await?;
+        assert!(reply.contains(expected), "{command}");
+        assert!(!reply.contains("private-fixture"));
+        if command == "/top" {
+            assert_eq!(reply.matches(" МиБ").count(), 5);
+            assert!(reply.contains("1. worker6\n6 МиБ\n\n2. worker5"));
+            assert!(!reply.contains("worker1"));
+        }
+    }
+    assert!(db.events(Some("project".into()), 10).await?.is_empty());
+    assert_eq!(node.deployments().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn traffic_threshold_deploy_and_login_errors_go_only_to_their_intended_channels_once()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let notify = Notifications::default();
+    let mut snap = Snapshot {
+        ts: now(),
+        ..Default::default()
+    };
+    snap.host.name = "qa".into();
+    snap.host.interface = "eth0".into();
+    node.metrics.latest.send_replace(Arc::new(snap));
+    db.run(|c| {
+        c.execute(
+            "INSERT INTO daily VALUES(?1,'eth0',700000000,300000000)",
+            [now() / 86400 * 86400],
+        )?;
+        Ok(())
+    })
+    .await?;
+    db.audit("deploy", "example version").await?;
+    db.audit("security", "Вход владельца").await?;
+    db.audit("security", "Неудачная попытка входа").await?;
+    db.audit("error", "duplicate urgent event").await?;
+    let rules = Rules {
+        traffic_gb: 1,
+        routes: [
+            ("load".to_string(), vec!["webhook".to_string()]),
+            ("urgent".to_string(), vec!["mail".to_string()]),
+            ("deploy".to_string(), vec!["discord".to_string()]),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let mut cfg = Config::default();
+    cfg.rules.insert("local".into(), rules);
+    let mut states = BTreeMap::new();
+    let mut last = EventCursor::new(0);
+    for _ in 0..2 {
+        notify.evaluate(&node, &cfg, &mut states, &mut last).await?;
+    }
+    let deliveries = notify.call(&node, "deliveries", json!({})).await?;
+    let rows = deliveries.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter().any(|row| row["channel"] == "mail"
+            && field(row, "message").contains("duplicate urgent event"))
+    );
+    for (ch, needle) in [
+        ("webhook", "Лимит трафика"),
+        ("mail", "Неудачная"),
+        ("discord", "example version"),
+    ] {
+        assert!(rows.iter().any(|d| d["channel"] == ch
+            && field(d, "message").contains(needle)
+            && d["node"] == "local"
+            && d["state"] == "waiting"));
+    }
+    assert_eq!(db.events(Some("alert".into()), 20).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_replies_do_not_wait_for_slow_webhook_or_periodic_drain() -> Result<()> {
+    use axum::{Json, Router, routing::post};
+    use tokio::time::{Instant, timeout};
+    let d = tempfile::tempdir()?;
+    let db = Store::open(&d.path().join("db"))?;
+    let node = Node::new(db.clone(), d.path().into(), None);
+    let mut snap = Snapshot {
+        ts: now(),
+        uptime: 90100,
+        ..Default::default()
+    };
+    snap.host.name = "lab <edge> & QA".into();
+    snap.host.total = 8_589_934_592;
+    snap.usage.ram = Some(1_073_741_824);
+    node.metrics.latest.send_replace(Arc::new(snap));
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (send, mut receive) = tokio::sync::mpsc::channel::<Value>(8);
+    let ready = Arc::new(Notify::new());
+    let signal = ready.clone();
+    let blocked = Arc::new(Notify::new());
+    let tell = blocked.clone();
+    let srv=Router::new()
+        .route("/slow",post(move ||async move{
+            tell.notify_one();
+            std::future::pending::<()>().await;
+        }))
+        .route("/botfixture/getUpdates",post(move|Json(data):Json<Value>| {
+            let go=signal.clone();
+            async move {
+                match data["offset"].as_i64() {
+                    Some(0)=>{
+                        go.notified().await;
+                        Json(json!({"ok":true,"result":[
+                            {"update_id":10,"message":{"chat":{"type":"private","id":123},"from":{"id":987},"text":"/security"}},
+                            {"update_id":11,"message":{"chat":{"type":"private","id":123},"from":{"id":123},"text":"/status"}}
+                        ]}))
+                    }
+                    Some(12)=>Json(json!({"ok":true,"result":[
+                        {"update_id":11,"message":{"chat":{"type":"private","id":123},"from":{"id":123},"text":"/cpu"}},
+                        {"update_id":12,"message":{"chat":{"type":"private","id":123},"from":{"id":123},"text":"/ram@fixture"}}
+                    ]})),
+                    _=>std::future::pending().await,
+                }
+            }
+        }))
+        .fallback(post(move|Json(body):Json<Value>| {
+            let tx=send.clone();
+            async move {
+                let _ = tx.send(body).await;
+                Json(json!({"ok":true,"result":{"message_id":55}}))
+            }
+        }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, srv).await;
+    });
+    let cfg: Config = serde_json::from_value(json!({"rules":{},"channels":{
+        "telegram":{"enabled":true,"secret":"fixture","address":"123"},
+        "webhook":{"enabled":true,"secret":format!("{base}/slow")}
+    }}))?;
+    db.save("channels", &cfg).await?;
+    queue(&db, "webhook", "local", "slow".into()).await?;
+    let n = Notifications {
+        test_origin: Some(base),
+        ..Default::default()
+    };
+    let worker = tokio::spawn(n.run(node, fleet));
+    timeout(Duration::from_secs(5), blocked.notified()).await?;
+    let start = Instant::now();
+    ready.notify_one();
+    for token in ["Аптайм", "Подкачка"] {
+        let reply = timeout(Duration::from_millis(1500), receive.recv())
+            .await?
+            .context("no reply")?;
+        println!(
+            "Telegram local mock · {token} · {} ms",
+            start.elapsed().as_millis()
+        );
+        assert_eq!(reply["chat_id"], "123");
+        let text = field(&reply, "text");
+        assert!(text.contains(token) && text.contains("lab <edge> & QA") && text.contains("12,5%"));
+        assert_eq!(
+            reply["entities"][0]["length"],
+            text.lines().next().unwrap().encode_utf16().count()
+        );
+        assert_eq!(reply["entities"][0]["type"], "bold");
+        assert!(reply.get("parse_mode").is_none());
+        assert_eq!(reply["link_preview_options"]["is_disabled"], true);
+    }
+    assert_eq!(db.load::<i64>("tg-offset").await?, Some(13));
+    assert!(receive.try_recv().is_err());
+    worker.abort();
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_rate_limit_applies_to_new_commands_and_rotation_cancels_pending_replies()
+-> Result<()> {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    let d = tempfile::tempdir()?;
+    let db = Store::open(&d.path().join("db"))?;
+    let node = Node::new(db.clone(), d.path().into(), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let srv = Router::new().fallback(post(|| async {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok":false,"parameters":{"retry_after":33}})),
+        )
+    }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, srv).await;
+    });
+    let n = Notifications {
+        test_origin: Some(base),
+        ..Default::default()
+    };
+    let mut channel = json!({"channel":"telegram","config":{"enabled":true,"address":"123","secret":"123:local_test_credential"}});
+    n.call(&node, "channel-set", channel.clone()).await?;
+    assert!(
+        db.load::<Config>("channels")
+            .await?
+            .unwrap()
+            .channels
+            .contains_key("telegram")
+    );
+    queue(&db, "telegram", "local", "old".into()).await?;
+    let before = now();
+    n.drain(&node, &crate::fleet::Fleet::new(db.clone()), "telegram")
+        .await?;
+    assert!(db.load::<i64>("tg-limited").await?.unwrap() >= before + 33);
+    db.run(|c| enqueue(c, "telegram", "local", "private answer", true))
+        .await?;
+    n.drain(&node, &crate::fleet::Fleet::new(db.clone()), "telegram")
+        .await?;
+    let entries = n.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(entries[0]["tries"], 0);
+    assert_eq!(entries[1]["tries"], 1);
+    channel["config"]["address"] = json!("456");
+    n.call(&node, "channel-set", channel).await?;
+    let entries = n.call(&node, "deliveries", json!({})).await?;
+    assert!(
+        entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["state"] == "cancelled")
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let node = Node::new(
+        Store::open(&dir.path().join("db"))?,
+        dir.path().into(),
+        None,
+    );
+    let fleet = crate::fleet::Fleet::new(node.db.clone());
+    let trace = crate::trace::Trace::from_peer(Some("192.0.2.9".parse()?), "Firefox/140");
+    trace.scope(async {
+        crate::trace::Trace::user("alex");
+        assert!(node.call("domain-check",json!({"request_id":uuid::Uuid::new_v4().to_string(),"domain":"site.arivo.test","password":"sensitive-value"})).await.is_err());
+    }).await;
+    let events = node.db.events(None, 2).await?;
+    let mut events_out = vec![];
+    append_events(&mut events_out, "test-node", &events, &mut 0);
+    let alert = &events_out[0].1;
+    let history = telegram::telegram_answer(&node, &fleet, "/alerts").await?;
+    for response in [alert, &history] {
+        assert!(response.contains("Проверка HTTPS\nsite.arivo.test"));
+        assert!(response.contains("Установите локальный исполнитель"));
+        assert!(response.contains("Пользователь  alex\nIP  192.0.2.9\nКлиент  Firefox"));
+        assert!(!response.contains("sensitive-value"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Result<()> {
+    use axum::{
+        Json, Router,
+        http::{StatusCode, Uri},
+        routing::post,
+    };
+    use tokio::{sync::mpsc, time::timeout};
+    let d = tempfile::tempdir()?;
+    let db = Store::open(&d.path().join("db"))?;
+    let node = Node::new(db.clone(), d.path().into(), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (incoming, updates) = mpsc::channel::<Value>(20);
+    let updates = Arc::new(Mutex::new(updates));
+    let (send, mut replies) = mpsc::channel::<(String, Value)>(24);
+    let last = Arc::new(std::sync::atomic::AtomicI64::new(40));
+    let count = last.clone();
+    let router=Router::new()
+        .route("/botfixture/getUpdates",post(move |Json(p):Json<Value>|{
+            let rx=updates.clone();
+            async move {
+                assert_eq!(p["allowed_updates"],json!(["message","callback_query"]));
+                let items=rx.lock().await.recv().await.unwrap_or(json!([]));
+                Json(json!({"ok":true,"result":items}))
+            }
+        }))
+        .fallback(post(move|uri:Uri,Json(body):Json<Value>|{
+            let tx=send.clone();
+            let counter=count.clone();
+            async move {
+                let op=uri.path().rsplit('/').next().unwrap();
+                let _=tx.send((op.into(),body.clone())).await;
+                let id=if op=="sendMessage"{counter.fetch_add(1,std::sync::atomic::Ordering::SeqCst)+1}
+                    else{41};
+                if op=="editMessageText" {
+                    let text=field(&body,"text");
+                    if text.contains("Подкачка") {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"description":"Bad Request: message is not modified"})));
+                    }
+                    if text.contains("Системный диск") {
+                        return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"description":"Bad Request: message to edit not found"})));
+                    }
+                }
+                (StatusCode::OK, Json(json!({"ok":true,"result":{"message_id":id}})))
+            }
+        }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let cfg: Config = serde_json::from_value(json!({"rules":{},"channels":{
+        "telegram":{"enabled":true,"secret":"fixture","address":"123"}
+    }}))?;
+    db.save("channels", &cfg).await?;
+    let n = Notifications {
+        test_origin: Some(base),
+        ..Default::default()
+    };
+    let worker = tokio::spawn(
+        n.clone()
+            .run(node.clone(), crate::fleet::Fleet::new(db.clone())),
+    );
+    let command = |id: i64, cmd: &str| json!({"update_id":id,"message":{"chat":{"type":"private","id":123},"from":{"id":123},"text":cmd}});
+    let press = |id: i64, who: i64, menu: i64, action: &str| {
+        json!({"update_id":id,"callback_query":{
+            "id":format!("button-{id}"),"from":{"id":who},"data":action,
+            "message":{"message_id":menu,"chat":{"type":"private","id":123}}
+        }})
+    };
+    async fn get(rx: &mut mpsc::Receiver<(String, Value)>, method: &str) -> Result<Value> {
+        let (op, body) = timeout(Duration::from_secs(3), rx.recv())
+            .await?
+            .context("no request")?;
+        assert_eq!(op, method);
+        Ok(body)
+    }
+    async fn saved(db: &Store, id: i64) -> Result<()> {
+        timeout(Duration::from_secs(3), async {
+            while db.load::<i64>("tg-menu").await.unwrap() != Some(id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+    incoming.send(json!([command(10, "/start")])).await?;
+    let menu = get(&mut replies, "sendMessage").await?;
+    assert_eq!(
+        menu["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+        "arivo:/status"
+    );
+    saved(&db, 41).await?;
+    incoming
+        .send(json!([
+            press(11, 999, 41, "arivo:/cpu"),
+            press(12, 123, 41, "arivo:/cpu")
+        ]))
+        .await?;
+    assert_eq!(
+        get(&mut replies, "answerCallbackQuery").await?["callback_query_id"],
+        "button-12"
+    );
+    let cpu = get(&mut replies, "editMessageText").await?;
+    assert_eq!(cpu["message_id"], 41);
+    assert!(field(&cpu, "text").contains("CPU"));
+    let keys = cpu["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(keys[0]["callback_data"], "arivo:/start");
+    assert_eq!(keys[1]["callback_data"], "arivo:/cpu");
+    incoming.send(json!([command(13, "/ram")])).await?;
+    assert_eq!(
+        get(&mut replies, "editMessageText").await?["message_id"],
+        41
+    );
+    incoming.send(json!([command(14, "/disk")])).await?;
+    assert_eq!(
+        get(&mut replies, "editMessageText").await?["message_id"],
+        41
+    );
+    let new = get(&mut replies, "sendMessage").await?;
+    assert!(new.get("message_id").is_none());
+    assert!(field(&new, "text").contains("Системный диск"));
+    saved(&db, 42).await?;
+    incoming
+        .send(json!([
+            press(15, 123, 41, "arivo:/status"),
+            press(16, 123, 42, "arivo:/deploy"),
+            press(17, 123, 42, "arivo:/start")
+        ]))
+        .await?;
+    for id in [15, 16, 17] {
+        let reply = get(&mut replies, "answerCallbackQuery").await?;
+        assert_eq!(reply["callback_query_id"], format!("button-{id}"));
+        assert_eq!(reply.get("text").is_some(), id < 17);
+    }
+    let edited = get(&mut replies, "editMessageText").await?;
+    assert_eq!(edited["message_id"], 42);
+    assert_eq!(edited["reply_markup"], menu["reply_markup"]);
+    assert_eq!(last.load(std::sync::atomic::Ordering::SeqCst), 42);
+    n.call(&node, "test-channel", json!({"channel":"telegram"}))
+        .await?;
+    let event = get(&mut replies, "sendMessage").await?;
+    assert!(event.get("reply_markup").is_none());
+    assert_eq!(db.load::<i64>("tg-menu").await?, Some(42));
+    // The local HTTP handler publishes the request before returning its
+    // response. A clean restart must wait for the sender's durable receipt;
+    // otherwise the pending notification is correctly retried on startup.
+    timeout(Duration::from_secs(3),async{
+        loop{
+            let sent=db.run(|c|Ok(c.query_row(
+                "SELECT state='sent' FROM deliveries WHERE channel='telegram' ORDER BY id DESC LIMIT 1",
+                [],|r|r.get::<_,bool>(0))?)).await?;
+            if sent{break}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<(),anyhow::Error>(())
+    }).await??;
+    worker.abort();
+    let _ = worker.await;
+    let restarted = Notifications {
+        test_origin: n.test_origin.clone(),
+        ..Default::default()
+    };
+    let worker = tokio::spawn(restarted.run(node, crate::fleet::Fleet::new(db.clone())));
+    incoming.send(json!([command(18, "/projects")])).await?;
+    let later = get(&mut replies, "editMessageText").await?;
+    assert_eq!(later["message_id"], 42);
+    assert!(field(&later, "text").contains("Инстансы"));
+    worker.abort();
+    server.abort();
+    Ok(())
+}
+#[tokio::test]
+async fn smtp_rejection_after_data_is_not_treated_as_success() -> Result<()> {
+    smtp(true, false).await
+}

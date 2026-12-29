@@ -1,0 +1,571 @@
+//! Root-owned one-use reviews and an independent 180s rollback. A transient
+//! timer covers loss of the UI, panel or agent. A boot unit handles reboot.
+use super::*;
+use std::os::unix::fs::DirBuilderExt;
+
+const REVIEWS: &str = "ssh-config-reviews";
+const LAST: &str = "ssh-config-outcome.json";
+const RECOVERY: &str = "arivo-ssh-config-recover.service";
+const UNIT: &str = "[Unit]
+Description=Arivo SSH configuration rollback on startup
+ConditionPathExists=/var/lib/arivo-executor/pending-ssh-config/state.json
+After=local-fs.target
+Before=ssh.service arivo.service arivo-agent.service
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+UMask=0077
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=90
+Restart=on-failure
+RestartSec=10s
+ExecStart=/usr/local/bin/arivo ssh-config-recover --boot
+[Install]
+WantedBy=multi-user.target
+";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Review {
+    nonce: uuid::Uuid,
+    wall: i64,
+    tick: u64,
+    stamp: String,
+}
+impl Review {
+    fn valid(&self) -> Result<bool> {
+        let now = crate::now();
+        let mono = host::monotonic()?;
+        Ok(self.wall <= now
+            && now - self.wall < PLAN_LIFE
+            && self.tick <= mono
+            && mono - self.tick < PLAN_LIFE as u64 * 1_000_000)
+    }
+}
+
+fn proof_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Result<Value> {
+    let dir = root.join(REVIEWS);
+    if !dir.try_exists()? {
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    }
+    host::trusted(&dir, true)?;
+    let mut count = 0;
+    for file in fs::read_dir(&dir)? {
+        let file = file?;
+        ensure!(
+            file.file_type()?.is_file() && proof_id(&file.file_name().to_string_lossy()),
+            "Проверьте каталог планов SSH"
+        );
+        let prior: Review = serde_json::from_slice(&runtime::read_limited(&file.path(), 2048)?)?;
+        if prior.valid()? {
+            count += 1
+        } else {
+            fs::remove_file(file.path())?;
+        }
+    }
+    ensure!(
+        count < 32,
+        "Слишком много открытых планов SSH. Повторите через 10 минут"
+    );
+    let review = Review {
+        nonce: uuid::Uuid::new_v4(),
+        wall: crate::now(),
+        tick: host::monotonic()?,
+        stamp: proposal.fingerprint.clone(),
+    };
+    let raw = serde_json::to_vec(&review)?;
+    let plan = digest(&raw);
+    write_atomic(&dir.join(&plan), raw, 0o600)?;
+    Ok(
+        json!({"plan":plan,"prepared":review.wall,"expires":review.wall+PLAN_LIFE,"seconds":WINDOW,
+        "kind":proposal.kind(),"before":current.effective.settings,"after":proposal.desired.settings,
+        "verify_user":proposal.verify_user,"user":proposal.user,"method":proposal.method,
+        "summary":proposal.summary,"changes":proposal.changes,"warnings":proposal.warnings}),
+    )
+}
+
+fn authorize(root: &Path, proposal: &Draft, plan: &str) -> Result<PathBuf> {
+    ensure!(proof_id(plan), DRIFT);
+    let path = root.join(REVIEWS).join(plan);
+    host::trusted(&path, false).context(DRIFT)?;
+    let bytes = runtime::read_limited(&path, 2048)?;
+    ensure!(digest(&bytes) == plan, DRIFT);
+    let review: Review = serde_json::from_slice(&bytes)?;
+    ensure!(
+        review.valid()? && review.stamp == proposal.fingerprint,
+        DRIFT
+    );
+    Ok(path)
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    before: host::Document,
+    candidate: String,
+}
+
+impl Change {
+    fn new(before: &host::Document, after: &host::Document) -> Self {
+        Self {
+            before: before.clone(),
+            candidate: digest(&after.text),
+        }
+    }
+    fn check(&self, file: &Path) -> Result<bool> {
+        let actual = host::read(file)?;
+        if actual == self.before {
+            return Ok(false);
+        }
+        ensure!(
+            actual.mode == self.before.mode && digest(&actual.text) == self.candidate,
+            "Конфигурация изменилась вне Arivo. Автоматическая перезапись остановлена, нужна локальная проверка SSH"
+        );
+        Ok(true)
+    }
+    fn install(&self, file: &Path, next: &host::Document) -> Result<()> {
+        ensure!(
+            host::read(file)? == self.before
+                && next.mode == self.before.mode
+                && digest(&next.text) == self.candidate,
+            DRIFT
+        );
+        write_atomic(file, &next.text, next.mode)
+    }
+    fn restore(&self, file: &Path) -> Result<()> {
+        if self.check(file)? {
+            write_atomic(file, &self.before.text, self.before.mode)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Trial {
+    ticket: String,
+    machine: String,
+    expires: i64,
+    deadline: u64,
+    summary: String,
+    verify_user: String,
+    user: String,
+    method: String,
+    keys: String,
+    port: u16,
+    ssh: Change,
+    pam: Option<Change>,
+    prior: BTreeSet<String>,
+    ready: u64,
+    stamp: String,
+}
+
+fn timer(id: &str) -> String {
+    format!("arivo-ssh-check-{id}")
+}
+
+fn key_stamp(state: &Snapshot, backup: &str, target: &str) -> Result<String> {
+    let a = state.account(backup)?;
+    let b = if target.is_empty() {
+        None
+    } else {
+        Some(state.account(target)?)
+    };
+    Ok(digest(serde_json::to_vec(&(
+        a.uid,
+        &a.fingerprints,
+        b.map(|u| (u.uid, &u.fingerprints)),
+    ))?))
+}
+
+impl Trial {
+    fn kind(&self) -> &'static str {
+        if self.user.is_empty() {
+            "config"
+        } else {
+            "mfa"
+        }
+    }
+    fn remaining(&self) -> i64 {
+        let Ok(current) = host::monotonic() else {
+            return 0;
+        };
+        (self.expires - crate::now())
+            .min((self.deadline.saturating_sub(current) / 1_000_000) as i64)
+            .clamp(0, WINDOW)
+    }
+    fn verify(&self, current: Option<&Snapshot>) -> (bool, bool, String) {
+        let Some(snapshot) = current else {
+            return (
+                false,
+                false,
+                if self.remaining() == 0 {
+                    "Время вышло. Возврат настроек не подтверждён. Проверьте ssh.service и службу возврата SSH в локальной консоли.".into()
+                } else {
+                    "Не удалось проверить SSH. Доступна отмена.".into()
+                },
+            );
+        };
+        if self.ready == 0 {
+            return (false, false, "Служба ещё не подтвердила параметры.".into());
+        }
+        if self.remaining() == 0 {
+            return (
+                false,
+                false,
+                "Время вышло. Сервер возвращает исходные настройки.".into(),
+            );
+        }
+        if snapshot.stamp != self.stamp
+            || key_stamp(snapshot, &self.verify_user, &self.user)
+                .ok()
+                .as_ref()
+                != Some(&self.keys)
+        {
+            return (
+                false,
+                false,
+                "Пользователи, ключи или конфигурация изменились. Отмените пробное изменение."
+                    .into(),
+            );
+        }
+        let fresh = |name: &str| {
+            snapshot.account(name).is_ok_and(|user| {
+                user.key
+                    && user.allowed
+                    && host::verified(
+                        user,
+                        &snapshot.sessions,
+                        &snapshot.history,
+                        self.ready,
+                        &self.prior,
+                    )
+                    .is_some()
+            })
+        };
+        let admin = fresh(&self.verify_user);
+        let factor = self.user.is_empty() || fresh(&self.user);
+        let reason = if !admin {
+            format!(
+                "Откройте новое SSH-подключение администратора {} по постоянному ключу и оставьте его открытым.",
+                self.verify_user
+            )
+        } else if !factor {
+            format!(
+                "Проверьте новый вход пользователя {} и не закрывайте соединение.",
+                self.user
+            )
+        } else {
+            String::new()
+        };
+        (admin, factor, reason)
+    }
+    pub fn public(&self, snapshot: Option<&Snapshot>) -> Value {
+        let (admin, extra, reason) = self.verify(snapshot);
+        json!({"ticket":self.ticket,"kind":self.kind(),"expires":self.expires,"seconds_left":self.remaining(),
+            "summary":self.summary,"verify_user":self.verify_user,"user":self.user,"method":self.method,
+            "verified":admin&&extra,"backup_verified":admin,"factor_verified":extra,"reason":reason})
+    }
+}
+
+fn journal(root: &Path) -> PathBuf {
+    root.join(PENDING).join("state.json")
+}
+pub(super) fn pending(root: &Path) -> Result<Option<Trial>> {
+    let dir = root.join(PENDING);
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    host::trusted(&dir, true)?;
+    let file = journal(root);
+    host::trusted(&file, false)?;
+    let value: Trial = serde_json::from_slice(&runtime::read_limited(&file, 4 * 1024 * 1024)?)?;
+    ensure!(
+        value.ticket.len() == 32 && value.ticket.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Неверная запись восстановления SSH"
+    );
+    Ok(Some(value))
+}
+
+pub(super) fn last(root: &Path) -> Value {
+    runtime::read_limited(&root.join(LAST), 16384)
+        .ok()
+        .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+        .filter(Value::is_object)
+        .map_or(
+            Value::Null,
+            |v| json!({"state":v["state"],"at":v["at"],"summary":v["summary"],"kind":v["kind"],"service":v["service"],"notice":v["notice"]}),
+        )
+}
+
+async fn arm(ticket: &str) -> Result<()> {
+    let unit = host::path(&format!("/etc/systemd/system/{RECOVERY}"));
+    host::trusted(unit.parent().unwrap(), true)?;
+    if unit.is_symlink() || unit.try_exists()? {
+        ensure!(
+            host::read(&unit)?.text == UNIT,
+            "Файл службы возврата SSH принадлежит другой установке"
+        );
+    } else {
+        write_atomic(&unit, UNIT, 0o644)?;
+    }
+    host::run(host::CTL, &["daemon-reload"], 15, 8192).await?;
+    host::run(host::CTL, &["enable", RECOVERY], 15, 8192).await?;
+    let actual = host::run(
+        host::CTL,
+        &[
+            "show",
+            "--no-pager",
+            "--property=LoadState,UnitFileState,FragmentPath,DropInPaths,NeedDaemonReload",
+            "--",
+            RECOVERY,
+        ],
+        5,
+        16384,
+    )
+    .await?;
+    ensure!(
+        [
+            "LoadState=loaded",
+            "UnitFileState=enabled",
+            "NeedDaemonReload=no",
+            "FragmentPath=/etc/systemd/system/arivo-ssh-config-recover.service"
+        ]
+        .iter()
+        .all(|v| actual.lines().any(|line| line == *v))
+            && !actual
+                .lines()
+                .any(|line| line.starts_with("DropInPaths=") && line != "DropInPaths="),
+        "Не подтверждён запуск возврата SSH при загрузке сервера"
+    );
+    let name = timer(ticket);
+    host::run(
+        host::RUN,
+        &[
+            "--quiet",
+            "--collect",
+            "--no-ask-password",
+            "--on-active=180s",
+            "--timer-property=AccuracySec=1s",
+            "--property=Restart=on-failure",
+            "--property=RestartSec=10s",
+            "--unit",
+            &name,
+            "--",
+            "/usr/local/bin/arivo",
+            "ssh-config-recover",
+            "--ticket",
+            ticket,
+        ],
+        15,
+        8192,
+    )
+    .await
+    .context("Не удалось запланировать возврат SSH. Конфигурация не изменена")?;
+    let status = host::run(host::CTL, &["is-active", &format!("{name}.timer")], 5, 1024).await?;
+    ensure!(status.trim() == "active", "Таймер возврата SSH не запущен");
+    Ok(())
+}
+
+async fn clear(root: &Path, trial: &Trial, state: &str, live: bool) -> Result<()> {
+    let mut record =
+        json!({"at":crate::now(),"kind":trial.kind(),"state":state,"summary":trial.summary});
+    record["service"] = json!(if live { "active" } else { "inactive" });
+    if !live {
+        record["notice"] = json!(
+            "Прежние настройки SSH и PAM восстановлены. Во время отката служба SSH была остановлена. Arivo её не запускала."
+        );
+    }
+    let closed = root.join(format!("closed-ssh-{}", uuid::Uuid::new_v4().simple()));
+    fs::rename(root.join(PENDING), &closed)?;
+    fs::File::open(root)?.sync_all()?;
+    // A disconnected reply or maintenance failure after the rename must
+    // never turn a completed decision into another configuration write.
+    if write_atomic(&root.join(LAST), serde_json::to_vec(&record)?, 0o600).is_err() {
+        eprintln!("Arivo: не удалось записать результат изменения SSH");
+    }
+    let _ = fs::remove_file(closed.join("state.json"));
+    let _ = fs::remove_dir(&closed);
+    let _ = host::run(
+        host::CTL,
+        &[
+            "stop",
+            "--no-block",
+            &format!("{}.timer", timer(&trial.ticket)),
+        ],
+        5,
+        1024,
+    )
+    .await;
+    Ok(())
+}
+
+async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
+    let main = host::path(host::MAIN);
+    let pam = host::path(host::PAM);
+    trial.ssh.check(&main)?;
+    if let Some(change) = &trial.pam {
+        change.check(&pam)?;
+    }
+    if !host::live_for_restore().await? {
+        host::prepare_inactive_check()?;
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix("verify-ssh-")
+        .tempdir_in(root)?;
+    let baseline = scratch.path().join("sshd_config");
+    write_atomic(&baseline, &trial.ssh.before.text, 0o600)?;
+    host::syntax(&baseline).await?;
+    // Preserve the second factor throughout transitions between two files.
+    // Strengthen PAM before re-enabling a requirement in sshd, weaken it
+    // only after the requirement has been removed by a verified reload.
+    if trial.method == "off"
+        && let Some(change) = &trial.pam
+    {
+        change.restore(&pam)?;
+    }
+    trial.ssh.restore(&main)?;
+    host::syntax(&main).await?;
+    let service_live = host::live_for_restore().await?;
+    if service_live {
+        host::reload().await?;
+        host::wait_ready(trial.port).await?;
+    }
+    if trial.method != "off"
+        && let Some(change) = &trial.pam
+    {
+        change.restore(&pam)?;
+    }
+    ensure!(
+        host::read(&main)? == trial.ssh.before,
+        "Не удалось подтвердить восстановление SSH"
+    );
+    if let Some(change) = &trial.pam {
+        ensure!(
+            host::read(&pam)? == change.before,
+            "Не удалось подтвердить восстановление PAM"
+        );
+    }
+    clear(root, trial, reason, service_live).await
+}
+
+pub(super) async fn apply(
+    root: &Path,
+    current: Snapshot,
+    proposal: Draft,
+    token: &str,
+) -> Result<()> {
+    let review = authorize(root, &proposal, token)?;
+    let pam = match (&current.pam.data, &proposal.pam) {
+        (Some(old), Some(new)) if old != new => Some(Change::new(old, new)),
+        _ => None,
+    };
+    let mut trial = Trial {
+        ticket: uuid::Uuid::new_v4().simple().to_string(),
+        machine: host::machine(root)?,
+        expires: crate::now() + WINDOW,
+        deadline: host::monotonic()? + WINDOW as u64 * 1_000_000,
+        summary: proposal.summary.clone(),
+        verify_user: proposal.verify_user.clone(),
+        user: proposal.user.clone(),
+        method: proposal.method.clone(),
+        keys: key_stamp(&current, &proposal.verify_user, &proposal.user)?,
+        port: current.effective.settings.port,
+        ssh: Change::new(&current.main, &proposal.next),
+        pam,
+        prior: current.sessions.iter().map(host::Session::stamp).collect(),
+        ready: 0,
+        stamp: String::new(),
+    };
+    let scratch = tempfile::Builder::new()
+        .prefix("arm-ssh-")
+        .tempdir_in(root)?;
+    fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700))?;
+    write_atomic(
+        &scratch.path().join("state.json"),
+        serde_json::to_vec(&trial)?,
+        0o600,
+    )?;
+    arm(&trial.ticket).await?;
+    fs::remove_file(review)?;
+    fs::rename(scratch.path(), root.join(PENDING))?;
+    fs::File::open(root)?.sync_all()?;
+    let main = host::path(host::MAIN);
+    let pam = host::path(host::PAM);
+    let result = async {
+        ensure!(trial.remaining() > 60, DRIFT);
+        if trial.method == "totp"
+            && let (Some(change), Some(next)) = (&trial.pam, &proposal.pam)
+        {
+            change.install(&pam, next)?;
+        }
+        trial.ssh.install(&main, &proposal.next)?;
+        host::syntax(&main).await?;
+        validate_effective(&main, &proposal.desired, &proposal.users, true).await?;
+        host::reload().await?;
+        host::wait_ready(proposal.desired.settings.port).await?;
+        if trial.method == "off"
+            && let (Some(change), Some(next)) = (&trial.pam, &proposal.pam)
+        {
+            change.install(&pam, next)?;
+        }
+        let after = inspect(root, false).await?;
+        ensure!(
+            after.main == proposal.next
+                && after.pam.data == proposal.pam
+                && after.effective.settings == proposal.desired.settings
+                && key_stamp(&after, &trial.verify_user, &trial.user)? == trial.keys,
+            "Условия SSH изменились во время применения"
+        );
+        trial
+            .prior
+            .extend(after.sessions.iter().map(host::Session::stamp));
+        trial.stamp = after.stamp;
+        trial.ready = host::monotonic()?;
+        ensure!(trial.remaining() > 15, "Время подтверждения почти истекло");
+        write_atomic(&journal(root), serde_json::to_vec(&trial)?, 0o600)?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(failure) = result {
+        restore(root,&trial,"reverted").await.context("Откат SSH не подтверждён. Не закрывайте резервное подключение и проверьте службу восстановления")?;
+        bail!("{failure}. Исходные настройки SSH восстановлены");
+    }
+    Ok(())
+}
+
+pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -> Result<()> {
+    let trial = pending(root)?.context("Изменение уже завершено. Обновите состояние SSH")?;
+    ensure!(
+        ticket == trial.ticket && mfa == !trial.user.is_empty(),
+        "Это другой план изменения SSH"
+    );
+    if !commit {
+        return restore(root, &trial, "reverted").await;
+    }
+    ensure!(
+        trial.remaining() > 0 && trial.machine == host::machine(root)?,
+        DRIFT
+    );
+    let snapshot = inspect(root, false).await?;
+    let (admin, target, reason) = trial.verify(Some(&snapshot));
+    ensure!(admin && target, "{reason}");
+    ensure!(trial.remaining() > 0, DRIFT);
+    clear(root, &trial, "confirmed", true).await
+}
+
+pub(super) async fn expire(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()> {
+    let Some(trial) = pending(root)? else {
+        return Ok(());
+    };
+    if !boot && ticket != Some(&trial.ticket) {
+        return Ok(());
+    }
+    restore(root, &trial, "expired").await
+}

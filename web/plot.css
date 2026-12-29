@@ -1,0 +1,82 @@
+.samplePlot {
+  cursor: crosshair;
+  touch-action: pan-y pinch-zoom;
+  -webkit-tap-highlight-color: transparent;
+}
+.samplePlot:focus-visible {
+  outline: 2px solid var(--identity, #fe954e);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+.sampleTip,
+.sampleRail,
+.sampleDot {
+  position: fixed;
+  pointer-events: none;
+  z-index: 90;
+}
+.sampleTip[hidden],
+.sampleRail[hidden],
+.sampleDot[hidden] {
+  display: none !important;
+}
+.sampleTip {
+  z-index: 92;
+  max-width: calc(100vw - 16px);
+  background: var(--panel, #1b1e24);
+  color: var(--text, #f4f6fb);
+  border: 1px solid var(--line, #363941);
+  box-shadow: 0 6px 24px #0003;
+  border-radius: 11px;
+  padding: 10px 12px;
+  font:
+    13px/1.5 system-ui,
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.sampleTip > div:first-child {
+  color: var(--soft, #b5bfca);
+  font-size: 12px;
+  line-height: 1.35;
+  margin-bottom: 4px;
+}
+.sampleTip > div + div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.sampleTip i {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.sampleTip strong {
+  margin-left: auto;
+  font:
+    600 13px/1.6 system-ui,
+    sans-serif;
+  letter-spacing: normal;
+  padding-left: 9px;
+}
+.sampleRail,
+.sampleDot {
+  transform: translateX(-50%);
+  background: var(--soft, #c2cad5);
+}
+.sampleRail {
+  opacity: 0.52;
+}
+.sampleRail.sampleBand {
+  opacity: 0.11;
+  border-radius: 4px;
+}
+.sampleDot {
+  z-index: 91;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--panel, #171a1d);
+  width: 7px;
+  height: 7px;
+}

@@ -1,0 +1,1218 @@
+//! Edge-triggered rules. A persistent latch is acquired before dispatch.
+//! Lack of evidence is not recovery and cannot rearm a failed restart.
+use super::super::{offers, reminders};
+use super::*;
+use crate::api::control;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Spec {
+    name: String,
+    signal: String,
+    service: String,
+    threshold: u8,
+    action: String,
+    delay: u16,
+    cooldown: u16,
+    dry_run: bool,
+    ask: bool,
+}
+impl Default for Spec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            signal: "service".into(),
+            service: String::new(),
+            threshold: 90,
+            action: "notify".into(),
+            delay: 2,
+            cooldown: 60,
+            dry_run: true,
+            ask: false,
+        }
+    }
+}
+impl Spec {
+    fn parse(data: &Value) -> Result<Self> {
+        let spec: Self =
+            serde_json::from_value(data["rule"].clone()).context("Выберите событие и действие")?;
+        named(&spec.name)?;
+        ensure!(
+            spec.delay <= 1440 && (1..=10080).contains(&spec.cooldown),
+            "Ожидание до суток, интервал от 1 минуты до 7 дней"
+        );
+        match spec.signal.as_str() {
+            "service" => {
+                crate::broker::unit(&spec.service)?;
+                ensure!(
+                    matches!(spec.action.as_str(), "notify" | "restart"),
+                    "Для службы выберите перезапуск или уведомление"
+                );
+                if spec.action == "restart" {
+                    crate::broker::restart_target(&spec.service)?;
+                }
+            }
+            "disk" => ensure!(
+                (1..=100).contains(&spec.threshold)
+                    && spec.service.is_empty()
+                    && matches!(spec.action.as_str(), "notify" | "cleanup"),
+                "Выберите порог заполнения от 1 до 100% и действие"
+            ),
+            "updates" => ensure!(
+                spec.service.is_empty() && spec.action == "notify",
+                "Для версий доступно уведомление"
+            ),
+            _ => bail!("Неизвестный сигнал"),
+        }
+        Ok(spec)
+    }
+    async fn permission(&self, s: &Web, node: &str) -> Result<()> {
+        use crate::local_policy::{Feature, check};
+        let grant = match self.action.as_str() {
+            "restart" if !self.dry_run => Feature::AutoRestart,
+            "cleanup" if !self.dry_run => Feature::Cleanup,
+            _ => return Ok(()),
+        };
+        if node == "local" {
+            return s.node.require_feature(grant).await;
+        }
+        let current = s
+            .fleet
+            .call(node, "server-permissions", &json!({}))
+            .await
+            .context("Не удалось проверить разрешения. Проверьте связь и обновите агент")?;
+        check(&current, grant)
+    }
+
+    fn rights(&self, policy: Option<&Policy>, node: &str, write: bool) -> Result<bool> {
+        let empty = &json!({});
+        match self.signal.as_str() {
+            "service" => {
+                check(policy, "node", "services", node, empty)?;
+            }
+            "disk" => {
+                check(policy, "node", "overview", node, empty)?;
+            }
+            _ => {
+                check(policy, "panel", "update-center", node, empty)?;
+            }
+        }
+        let ask = match self.action.as_str() {
+            "restart" if write && !self.dry_run => {
+                check(
+                    policy,
+                    "node",
+                    "service-restart",
+                    node,
+                    &json!({"id":self.service}),
+                )? == Mode::Ask
+            }
+            "cleanup" if write && !self.dry_run => {
+                check(policy, "node", "cleanup-preview", node, empty)?;
+                check(policy, "node", "cleanup-policy", node, empty)?;
+                check(policy, "node", "cleanup-run", node, empty)?;
+                true
+            }
+            _ => false,
+        };
+        Ok(ask || self.ask || self.action == "cleanup")
+    }
+    fn description(&self) -> String {
+        let signal = match self.signal.as_str() {
+            "service" => format!("Служба остановлена · {}", self.service),
+            "disk" => format!(
+                "Корневой раздел сервера (/) заполнен от {}%",
+                self.threshold
+            ),
+            _ => "Есть обновления".into(),
+        };
+        let action = match self.action.as_str() {
+            "restart" if self.ask => "Запросить перезапуск",
+            "restart" => "Попытка перезапуска",
+            "cleanup" => "Запросить очистку",
+            _ => "Уведомить",
+        };
+        format!(
+            "{signal} → {action} · через {} мин, не чаще раза в {} мин{}",
+            self.delay,
+            self.cooldown,
+            if self.dry_run { " · тест" } else { "" }
+        )
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Reservation {
+    operation: Uuid,
+    boot: Uuid,
+    expires: i64,
+    approval: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Rule {
+    id: Uuid,
+    node: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    former_node: String,
+    spec: Spec,
+    author: Origin,
+    generation: u64,
+    paused: bool,
+    since: Option<i64>,
+    last_sample: i64,
+    #[serde(default)]
+    missing: bool,
+    last_fired: i64,
+    latch: Option<String>,
+    pending: Option<Reservation>,
+    /// Information about current observation is separate from the last action.
+    reason: String,
+    last: Value,
+}
+struct Sample {
+    active: bool,
+    key: String,
+    reason: String,
+    allowed: bool,
+}
+impl Rule {
+    fn public(&self) -> Value {
+        json!({"id":self.id,"name":self.spec.name,"node":self.node,"rule":self.spec,
+            "generation":self.generation,"paused":self.paused,"since":self.since,"last_sample":self.last_sample,
+            "last_fired":self.last_fired,"reason":self.reason,"last":self.last,
+            "author":self.author.name,"pending":self.pending.as_ref().map(|p|p.operation),"description":self.spec.description()})
+    }
+    fn retired(&self) -> Value {
+        let mut row = self.public();
+        row["former_node"] = json!(if self.former_node.is_empty() {
+            &self.node
+        } else {
+            &self.former_node
+        });
+        row["paused"] = json!(true);
+        row["pending"] = Value::Null;
+        row["reason"] = json!(
+            "Доступ сервера отозван. Удалите правило или создайте новое для другого сервера."
+        );
+        row
+    }
+    fn observe(&mut self, sample: &Sample, at: i64) -> bool {
+        if self.last_sample == 0 || self.last_sample > at || self.last_sample < at - 150 {
+            self.since = None;
+        }
+        self.last_sample = at;
+        self.missing = false;
+        self.reason = sample.reason.clone();
+        if !sample.active {
+            self.latch = None;
+            self.since = None;
+            return false;
+        }
+        if self.latch.as_ref() == Some(&sample.key) {
+            self.reason.push_str(" · повтор подавлен до восстановления");
+            return false;
+        }
+        if self.latch.is_some() && self.spec.signal == "updates" {
+            self.since = None;
+            self.latch = None;
+        }
+        let since = *self.since.get_or_insert(at);
+        if at - since < i64::from(self.spec.delay) * 60 {
+            self.reason.push_str(" · идёт ожидание");
+            return false;
+        }
+        if self.last_fired > 0 && at - self.last_fired < i64::from(self.spec.cooldown) * 60 {
+            self.reason.push_str(" · не истёк интервал");
+            return false;
+        }
+        self.latch = Some(sample.key.clone());
+        self.last_fired = at;
+        self.generation += 1;
+        true
+    }
+    async fn save(&self, s: &Web) -> Result<()> {
+        if self.node == "local" {
+            return s.node.db.save(&format!("trigger:{}", self.id), self).await;
+        }
+        let rule = self.clone();
+        s.node
+            .db
+            .run(move |db| {
+                let tx = db.transaction()?;
+                // A sample begun before revoke must never overwrite its pause
+                // or recreate the reservation after the revocation committed.
+                let attached: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM kv WHERE k=?1)",
+                    [format!("device:{}", rule.node)],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    attached && rule.former_node.is_empty(),
+                    "Доступ сервера отозван. Изменения правила отменены"
+                );
+                crate::store::put(&tx, &format!("trigger:{}", rule.id), &rule)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+    async fn rights(&self, s: &Web) -> Result<bool> {
+        let policy = self.author.policy(s).await?;
+        check(
+            policy.as_ref(),
+            "panel",
+            "trigger-save",
+            &self.node,
+            &json!({}),
+        )?;
+        self.spec.rights(policy.as_ref(), &self.node, true)
+    }
+}
+
+async fn read(s: &Web, id: Uuid) -> Result<Rule> {
+    s.node
+        .db
+        .load(&format!("trigger:{id}"))
+        .await?
+        .context("Правило не найдено")
+}
+pub(super) async fn authorize(
+    s: &Web,
+    p: &Policy,
+    origin: &Origin,
+    action: &str,
+    data: &Value,
+) -> Result<()> {
+    let node = text(data, "node")?;
+    target(s, node).await?;
+    if action == "trigger-list" {
+        return Ok(());
+    }
+    // Check ownership before the approval summary can expose a rule.
+    let saved = if action != "trigger-test"
+        && (action != "trigger-save" || !field(data, "id").is_empty())
+    {
+        let r = read(s, uuid(data)?).await?;
+        ensure!(
+            origin.manages(&r.author) && r.node == node,
+            "Правило недоступно"
+        );
+        Some(r)
+    } else {
+        None
+    };
+    let rule = if action == "trigger-save" || action == "trigger-test" {
+        Spec::parse(data)?
+    } else {
+        saved.context("Правило не найдено")?.spec
+    };
+    rule.rights(Some(p), node, action != "trigger-test")?;
+    Ok(())
+}
+pub(super) async fn describe(
+    s: &Web,
+    action: &str,
+    data: &Value,
+    details: &mut Value,
+) -> Result<()> {
+    if action != "trigger-list" {
+        let spec = if matches!(action, "trigger-test" | "trigger-save") {
+            Spec::parse(data)?
+        } else {
+            read(s, uuid(data)?).await?.spec
+        };
+        details["Правило"] = json!(spec.name);
+        details["Условие и действие"] = json!(spec.description());
+        if let Some(paused) = data["paused"].as_bool() {
+            details["Состояние"] = json!(if paused {
+                "Пауза"
+            } else {
+                "Включить"
+            })
+        }
+    }
+    Ok(())
+}
+
+async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
+    let host = target(s, node).await?;
+    ensure!(host["online"] == true, "Нет связи с сервером");
+    let (active, key, reason, allowed) = match spec.signal.as_str() {
+        "service" => {
+            let inventory = command(s, node, "services", json!({"refresh":true})).await?;
+            if spec.action == "restart" {
+                ensure!(
+                    inventory["guarded_restart"] == true,
+                    "Обновите агент для точечной проверки состояния перед запуском"
+                );
+            }
+            let source = if spec.service.starts_with("docker:") {
+                "Docker"
+            } else {
+                "systemd"
+            };
+            ensure!(
+                !field(&inventory, "warning").contains(source),
+                "Неполные данные {source}. Автоматические действия запрещены"
+            );
+            let item = inventory["items"]
+                .as_array()
+                .and_then(|v| v.iter().find(|r| r["id"] == spec.service))
+                .context("Нет сведений о выбранной службе")?;
+            let running = item["running"]
+                .as_bool()
+                .context("Неизвестное состояние службы")?;
+            let allowed = host["control"] == true
+                && inventory["control"] == true
+                && item["managed_by"].is_null()
+                && item["manageable"] != false
+                && (item["restart"] == true || item["manage"] == true);
+            let state = field(item, "state");
+            if !running {
+                ensure!(
+                    matches!(state, "failed" | "dead" | "exited" | "inactive" | "stopped"),
+                    "Служба ещё меняет состояние или статус неизвестен"
+                );
+            }
+            (
+                !running,
+                spec.service.clone(),
+                format!(
+                    "{} · {}",
+                    spec.service,
+                    if running {
+                        "работает"
+                    } else {
+                        "остановлена"
+                    }
+                ),
+                allowed,
+            )
+        }
+        "disk" => {
+            let data = command(s, node, "overview", json!({})).await?;
+            let capacity = data["host"]["capacity"]
+                .as_u64()
+                .filter(|v| *v > 0)
+                .context("Нет данных корневого раздела сервера (/)")?;
+            let used = data["disk"].as_u64().context("Нет показаний диска")?;
+            let stamp = data["ts"].as_i64().unwrap_or_default();
+            ensure!(
+                (now() - 180..=now() + 180).contains(&stamp),
+                "Нет свежего замера диска"
+            );
+            let percent = (u128::from(used) * 100 / u128::from(capacity)).min(100);
+            (
+                percent >= u128::from(spec.threshold),
+                "disk".into(),
+                format!("Занято {percent}% · порог {}%", spec.threshold),
+                host["control"] == true,
+            )
+        }
+        _ => {
+            let db = &s.node.db;
+            let inv: crate::software::Inventory = db
+                .load(&format!("versions:{node}"))
+                .await?
+                .context("Сначала проверьте версии в центре обновлений")?;
+            ensure!(
+                (now() - 172800..=now() + 120).contains(&inv.checked),
+                "Проверка версий устарела. Обновите список"
+            );
+            let muted_items = reminders(db, node).await?;
+            let items = offers::actionable(&inv, &muted_items);
+            (
+                !items.is_empty(),
+                digest(serde_json::to_vec(&items)?),
+                format!("Доступно обновлений · {}", items.len()),
+                true,
+            )
+        }
+    };
+    Ok(Sample {
+        active,
+        key,
+        reason,
+        allowed: allowed || spec.action == "notify",
+    })
+}
+
+pub(in crate::api) struct Proposal<'a> {
+    pub(in crate::api) id: Uuid,
+    pub(in crate::api) node: &'a str,
+    pub(in crate::api) generation: u64,
+    pub(in crate::api) title: &'a str,
+    pub(in crate::api) operation: &'a str,
+}
+pub(in crate::api) async fn check_proposal(s: &Web, id: Uuid, generation: u64) -> Result<()> {
+    let r = read(s, id).await?;
+    ensure!(
+        !r.paused
+            && !r.spec.dry_run
+            && r.generation == generation
+            && r.pending
+                .as_ref()
+                .is_some_and(|p| p.approval && p.boot == s.maintenance.boot && p.expires > now()),
+        "Правило приостановлено или запрос устарел"
+    );
+    r.rights(s).await?;
+    r.spec.permission(s, &r.node).await?;
+    let live = sample(s, &r.node, &r.spec).await?;
+    ensure!(
+        live.active && live.allowed && r.latch.as_ref() == Some(&live.key),
+        "Условие больше не выполняется или право отозвано"
+    );
+    Ok(())
+}
+
+async fn report(s: &Web, r: &Rule, status: &str, detail: &str) -> Result<()> {
+    let failed = matches!(status, "failed" | "revoked" | "unknown");
+    let message = if status == "unknown" {
+        format!("{} · {} · {detail}", r.spec.name, r.node)
+    } else {
+        format!(
+            "{} · {} · {} · {detail}",
+            r.spec.name,
+            r.node,
+            r.spec.description()
+        )
+    };
+    let simulated = r.spec.dry_run && !failed;
+    s.node
+        .db
+        .record(
+            if simulated { "schedule" } else { "alert" },
+            Some((
+                &r.node,
+                "scheduler",
+                if status == "unknown" {
+                    "unknown"
+                } else if failed {
+                    "failed"
+                } else {
+                    "done"
+                },
+            )),
+            &message,
+        )
+        .await?;
+    if !simulated {
+        let topic = if failed || r.spec.signal == "service" {
+            "urgent"
+        } else if r.spec.signal == "updates" {
+            "updates"
+        } else {
+            "load"
+        };
+        s.notify
+            .scheduled(
+                &s.node.db,
+                &r.node,
+                topic,
+                format!("event-sent:{}", r.id),
+                json!([r.generation, status]),
+                message,
+            )
+            .await?;
+    }
+    Ok(())
+}
+pub(in crate::api) async fn decision_result(
+    s: &Web,
+    id: Uuid,
+    operation: Uuid,
+    state: &str,
+) -> Result<()> {
+    let message = match state {
+        "done" => "Подтверждённое действие выполнено",
+        "rejected" => "Владелец отклонил запрос",
+        "unknown" => {
+            "Подтверждение результата не получено. Сверьте состояние на сервере и журнал перед повтором."
+        }
+        _ => "Согласованное действие не выполнено. Проверьте права, состояние сервера и журнал.",
+    };
+    finish(s, id, operation, state, message).await
+}
+async fn finish(s: &Web, id: Uuid, operation: Uuid, status: &str, detail: &str) -> Result<()> {
+    let r = {
+        let _hold = s.maintenance.triggers.lock().await;
+        let Ok(mut r) = read(s, id).await else {
+            return Ok(());
+        };
+        if r.pending.as_ref().is_none_or(|p| p.operation != operation) {
+            return Ok(());
+        }
+        r.pending = None;
+        r.last = json!({"at":now(),"status":status,"message":detail,"reason":r.reason});
+        r.save(s).await?;
+        r
+    };
+    report(s, &r, status, detail).await
+}
+enum Firing {
+    Requested,
+    Completed(&'static str),
+}
+async fn act(s: &Web, r: &Rule, pending: &Reservation) -> Result<Firing> {
+    let ask = r.rights(s).await?;
+    if r.spec.dry_run {
+        return Ok(Firing::Completed("Тест · условие выполнено, изменений нет"));
+    }
+    if r.spec.action == "notify" {
+        return Ok(Firing::Completed("Условие выполнено"));
+    }
+    ensure!(!ask || pending.approval, "Изменились условия подтверждения");
+    r.spec.permission(s, &r.node).await?;
+    let live = sample(s, &r.node, &r.spec).await?;
+    ensure!(
+        live.active && live.allowed && r.latch.as_ref() == Some(&live.key),
+        "Условие или разрешение изменилось"
+    );
+    if pending.approval {
+        let (operation, data) = if r.spec.action == "cleanup" {
+            let rules = command(s, &r.node, "cleanup-policy", json!({})).await?;
+            ensure!(
+                rules["policy"]["mode"] != "report",
+                "Режим отчёта запрещает очистку"
+            );
+            let plan = command(s, &r.node, "cleanup-preview", json!({})).await?;
+            if plan["count"] == 0 {
+                return Ok(Firing::Completed("Подходящих объектов для очистки нет"));
+            }
+            (
+                "cleanup-run",
+                json!({"confirmed":text(&plan,"confirmed")?,"request_id":pending.operation}),
+            )
+        } else {
+            (
+                "service-restart",
+                json!({"id":r.spec.service,"request_id":pending.operation,"automatic":true}),
+            )
+        };
+        control::ask_rule(
+            s,
+            Proposal {
+                id: r.id,
+                node: &r.node,
+                generation: r.generation,
+                title: &r.spec.name,
+                operation,
+            },
+            data,
+        )
+        .await?;
+        return Ok(Firing::Requested);
+    }
+    ensure!(
+        r.spec.action == "restart",
+        "Требуется подтверждение владельца"
+    );
+    let current = read(s, r.id).await?;
+    ensure!(
+        !current.paused && current.generation == r.generation && !current.rights(s).await?,
+        "Правило изменено или права отозваны"
+    );
+    command(
+        s,
+        &r.node,
+        "service-restart",
+        json!({"id":r.spec.service,"automatic":true}),
+    )
+    .await?;
+    verify_restart(s, r.id).await?;
+    Ok(Firing::Completed("Служба перезапущена и работает"))
+}
+pub(in crate::api) async fn verify_restart(s: &Web, id: Uuid) -> Result<()> {
+    let r = read(s, id).await?;
+    for _ in 0..4 {
+        if sample(s, &r.node, &r.spec).await.is_ok_and(|v| !v.active) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    bail!("После перезапуска служба не подтвердила запуск")
+}
+async fn once(s: &Web, id: Uuid) -> Result<()> {
+    let base = read(s, id).await?;
+    if base.paused {
+        return Ok(());
+    }
+    if let Some(pending) = &base.pending {
+        if pending.boot != s.maintenance.boot || pending.expires <= now() {
+            finish(
+                s,
+                id,
+                pending.operation,
+                "unknown",
+                "Нет подтверждённого результата. Проверьте состояние вручную",
+            )
+            .await?;
+        } else if pending.approval
+            && check_proposal(s, id, base.generation).await.is_err()
+            && control::cancel_trigger(s, id, pending.operation).await?
+        {
+            finish(
+                s,
+                id,
+                pending.operation,
+                "expired",
+                "Условие или разрешение изменилось. Запрос отозван",
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    let Ok(authority) = base.rights(s).await else {
+        pause_revoked(s, &base).await?;
+        return Ok(());
+    };
+    let sample = sample(s, &base.node, &base.spec).await;
+    let (r, pending) = {
+        let _hold = s.maintenance.triggers.lock().await;
+        let mut r = read(s, id).await?;
+        if r.paused || base.generation != r.generation || r.pending.is_some() {
+            return Ok(());
+        }
+        let at = now();
+        let data = match sample {
+            Ok(data) => data,
+            Err(e) => {
+                r.last_sample = at;
+                r.since = None;
+                r.reason = format!("Нет измерения · {}", short(&e));
+                let notify = !r.missing
+                    && !r.spec.dry_run
+                    && matches!(r.spec.signal.as_str(), "service" | "disk");
+                r.missing = true;
+                if notify {
+                    r.generation += 1;
+                    r.last = json!({"at":at,"status":"unknown","message":r.reason});
+                }
+                r.save(s).await?;
+                drop(_hold);
+                if notify {
+                    report(s, &r, "unknown", &r.reason).await?;
+                }
+                return Ok(());
+            }
+        };
+        if !data.allowed && !r.spec.dry_run {
+            r.paused = true;
+            r.generation += 1;
+            r.reason = "Управление на сервере больше не разрешено".into();
+            r.last = json!({"at":at,"status":"revoked","message":r.reason});
+            r.save(s).await?;
+            drop(_hold);
+            report(s, &r, "revoked", &r.reason).await?;
+            return Ok(());
+        }
+        if !r.observe(&data, at) {
+            r.save(s).await?;
+            return Ok(());
+        }
+        let approval = authority && !r.spec.dry_run && r.spec.action != "notify";
+        // Cover deletion/recreation of a rule and multiple overlapping rules.
+        if !r.spec.dry_run && r.spec.action != "notify" {
+            let slot = format!(
+                "trigger-limit:{}",
+                digest(serde_json::to_vec(&(
+                    &r.node,
+                    &r.spec.action,
+                    &r.spec.service
+                ))?)
+            );
+            let cooldown = s.node.db.load::<i64>(&slot).await?.unwrap_or_default();
+            if cooldown > at {
+                r.reason.push_str(" · дубль действия заблокирован");
+                r.last = json!({"at":at,"status":"limited","message":r.reason});
+                r.save(s).await?;
+                return Ok(());
+            }
+            s.node
+                .db
+                .save(&slot, &(at + i64::from(r.spec.cooldown) * 60))
+                .await?;
+        }
+        let pending = Reservation {
+            operation: Uuid::new_v4(),
+            boot: s.maintenance.boot,
+            expires: at + 900,
+            approval,
+        };
+        r.pending = Some(pending.clone());
+        r.last = json!({"at":at,"status":if approval{"pending"}else{"running"},"message":r.reason,"reason":r.reason});
+        r.save(s).await?;
+        (r, pending)
+    };
+    let result = act(s, &r, &pending).await;
+    match result {
+        Ok(Firing::Requested) => {
+            s.node
+                .db
+                .record(
+                    "schedule",
+                    Some((&r.node, "scheduler", "requested")),
+                    format!("{} · {} · запрос в колокольчике", r.spec.name, r.reason),
+                )
+                .await
+        }
+        Ok(Firing::Completed(message)) => {
+            finish(
+                s,
+                r.id,
+                pending.operation,
+                if r.spec.dry_run { "test" } else { "done" },
+                message,
+            )
+            .await
+        }
+        Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
+            decision_result(s, r.id, pending.operation, "unknown").await
+        }
+        Err(e) => finish(s, r.id, pending.operation, "failed", &short(&e)).await,
+    }
+}
+
+async fn pause_revoked(s: &Web, base: &Rule) -> Result<()> {
+    let _hold = s.maintenance.triggers.lock().await;
+    let mut r = read(s, base.id).await?;
+    if r.paused || r.generation != base.generation {
+        return Ok(());
+    }
+    r.paused = true;
+    r.generation += 1;
+    r.reason = "Права автора отозваны или изменились. Правило приостановлено".into();
+    r.last = json!({"at":now(),"status":"revoked","message":r.reason});
+    r.save(s).await?;
+    drop(_hold);
+    report(s, &r, "revoked", &r.reason).await
+}
+
+async fn attached_nodes(s: &Web) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::from(["local".to_owned()]);
+    for device in s.node.db.list::<Value>("device:").await? {
+        ids.insert(text(&device, "id")?.to_owned());
+    }
+    Ok(ids)
+}
+
+pub(super) async fn evaluate(s: &Web) -> Result<()> {
+    let rules = s.node.db.list::<Rule>("trigger:").await?;
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let attached = attached_nodes(s).await?;
+    let mut retired = BTreeSet::new();
+    for rule in rules {
+        if !attached.contains(&rule.node) {
+            // Records written by older versions can predate the atomic pause.
+            if rule.former_node.is_empty() && retired.insert(rule.node.clone()) {
+                s.node
+                    .db
+                    .run(move |db| {
+                        let tx = db.transaction()?;
+                        if crate::store::get::<Value>(&tx, &format!("device:{}", rule.node))?
+                            .is_none()
+                        {
+                            crate::fleet::Fleet::deactivate_rules(&tx, &rule.node, &rule.node)?;
+                        }
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await?;
+            }
+            continue;
+        }
+        if !rule.paused
+            && rule.former_node.is_empty()
+            && (rule.last_sample <= now() - 45 || rule.pending.is_some())
+            && let Err(e) = Trace::default()
+                .scope(async {
+                    Trace::method("scheduler");
+                    once(s, rule.id).await
+                })
+                .await
+        {
+            s.node
+                .db
+                .audit(
+                    "error",
+                    format!("Правило {} · {}", rule.spec.name, short(&e)),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> Result<Value> {
+    let db = &s.node.db;
+    let node = text(&data, "node")?;
+    let attached = attached_nodes(s).await?;
+    let retired = !attached.contains(node);
+    let owner = source.owner && !source.key;
+    ensure!(
+        !retired
+            || owner
+                && Uuid::parse_str(node).is_ok()
+                && matches!(action, "trigger-list" | "trigger-delete"),
+        "Сервер отключён. Владелец может удалить его правила в разделе «Задания»"
+    );
+    if action == "trigger-list" {
+        let rules = db.list::<Rule>("trigger:").await?;
+        let items = rules
+            .iter()
+            .filter(|r| r.node == node && source.manages(&r.author))
+            .map(|r| if retired { r.retired() } else { r.public() })
+            .collect::<Vec<_>>();
+        let mut response = json!({"items":items});
+        if owner && !retired {
+            response["detached"] = json!(
+                rules
+                    .iter()
+                    .filter(|r| !attached.contains(&r.node))
+                    .map(Rule::retired)
+                    .collect::<Vec<_>>()
+            );
+        }
+        return Ok(response);
+    }
+    if matches!(action, "trigger-test" | "trigger-save") {
+        let spec = Spec::parse(&data)?;
+        let policy = source.policy(s).await?;
+        let rights = spec.rights(policy.as_ref(), node, true);
+        let observed = sample(s, node, &spec).await;
+        if action == "trigger-test" {
+            if rights.is_ok()
+                && let Err(e) = spec.permission(s, node).await
+            {
+                return Ok(
+                    json!({"active":observed.ok().map(|sample|sample.active),"reason":short(&e),"allowed":false,"description":spec.description()}),
+                );
+            }
+            return Ok(match observed {
+                Ok(v) => {
+                    json!({"active":v.active,"reason":v.reason,"allowed":v.allowed&&rights.is_ok(),"confirmation":rights.unwrap_or(true),"description":spec.description()})
+                }
+                Err(e) => {
+                    json!({"active":null,"reason":short(&e),"allowed":false,"description":spec.description()})
+                }
+            });
+        }
+        rights?;
+        if !spec.dry_run && spec.action != "notify" {
+            ensure!(data["confirm"] == true, "Подтвердите действие правила");
+            spec.permission(s, node).await?;
+            ensure!(
+                observed?.allowed,
+                "Управление этой службой или сервером не разрешено"
+            )
+        }
+        let _hold = s.maintenance.triggers.lock().await;
+        let all = db.list::<Rule>("trigger:").await?;
+        let mut r = if field(&data, "id").is_empty() {
+            ensure!(all.len() < 64, "Можно сохранить до 64 правил");
+            Rule {
+                id: Uuid::new_v4(),
+                node: node.into(),
+                former_node: String::new(),
+                author: source.clone(),
+                generation: 0,
+                spec: spec.clone(),
+                paused: false,
+                since: None,
+                last_sample: 0,
+                missing: false,
+                last_fired: 0,
+                latch: None,
+                pending: None,
+                reason: String::new(),
+                last: Value::Null,
+            }
+        } else {
+            let old = read(s, uuid(&data)?).await?;
+            ensure!(
+                source.manages(&old.author)
+                    && old.node == node
+                    && data["generation"] == old.generation
+                    && old.pending.is_none(),
+                "Правило изменилось или ещё выполняется"
+            );
+            old
+        };
+        ensure!(
+            !all.iter().any(|other| other.id != r.id
+                && other.node == node
+                && other.spec.name == spec.name),
+            "Уже есть правило с таким названием"
+        );
+        r.spec = spec;
+        r.author = source;
+        r.generation += 1;
+        r.since = None;
+        r.last_sample = 0;
+        r.missing = false;
+        r.latch = None;
+        r.reason = "Ожидаем проверку".into();
+        r.save(s).await?;
+        db.record(
+            "schedule",
+            Some((node, "owner", "done")),
+            format!("Правило {} · {}", r.spec.name, r.spec.description()),
+        )
+        .await?;
+        return Ok(r.public());
+    }
+    let id = uuid(&data)?;
+    // A disconnected remote executor must not hold up other rule checks
+    // while confirming the local grant for this generation.
+    if action == "trigger-pause" && data["paused"] == false {
+        let prior = read(s, id).await?;
+        ensure!(
+            source.manages(&prior.author)
+                && prior.node == node
+                && data["generation"] == prior.generation,
+            "Правило изменилось или недоступно"
+        );
+        prior.spec.permission(s, node).await?;
+    }
+    let _hold = s.maintenance.triggers.lock().await;
+    let mut r = read(s, id).await?;
+    ensure!(
+        source.manages(&r.author) && r.node == node && data["generation"] == r.generation,
+        "Правило изменилось или недоступно"
+    );
+    let pending = r.pending.as_ref().map(|p| p.operation);
+    match action {
+        "trigger-check" => {
+            drop(_hold);
+            ensure!(!r.paused, "Сначала включите правило");
+            once(s, id).await?;
+            return Ok(read(s, id).await?.public());
+        }
+        "trigger-pause" => {
+            r.paused = data["paused"]
+                .as_bool()
+                .context("Укажите состояние правила")?;
+            r.generation += 1;
+            if !r.paused {
+                r.rights(s).await?;
+            }
+            ensure!(
+                r.pending.as_ref().is_none_or(|v| v.approval),
+                "Дождитесь завершения действия"
+            );
+            r.pending = None;
+            r.since = None;
+            r.reason = if r.paused {
+                "На паузе"
+            } else {
+                "Ожидаем проверку"
+            }
+            .into();
+            r.save(s).await?;
+        }
+        "trigger-delete" => {
+            ensure!(
+                data["confirm"] == true
+                    && (retired || r.pending.as_ref().is_none_or(|v| v.approval)),
+                "Подтвердите удаление после завершения действия"
+            );
+            db.delete(&format!("trigger:{id}")).await?;
+        }
+        _ => bail!("Неизвестное действие правила"),
+    }
+    drop(_hold);
+    if let Some(operation) = pending {
+        control::cancel_trigger(s, id, operation).await?;
+    }
+    let state = if action == "trigger-delete" {
+        "Удалено"
+    } else if r.paused {
+        "Приостановлено"
+    } else {
+        "Включено"
+    };
+    db.record(
+        "schedule",
+        Some((node, "owner", "done")),
+        format!("{} · {state}", r.spec.name),
+    )
+    .await?;
+    Ok(r.public())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn rule() -> Rule {
+        Rule {
+            id: Uuid::new_v4(),
+            node: "local".into(),
+            former_node: String::new(),
+            generation: 1,
+            paused: false,
+            author: Origin {
+                member: None,
+                source: None,
+                generation: 0,
+                key: false,
+                owner: true,
+                name: "fixture".into(),
+            },
+            spec: Spec {
+                delay: 2,
+                cooldown: 10,
+                ..Default::default()
+            },
+            last_sample: 0,
+            missing: false,
+            last_fired: 0,
+            since: None,
+            latch: None,
+            reason: String::new(),
+            pending: None,
+            last: Value::Null,
+        }
+    }
+    #[tokio::test]
+    async fn revoked_target_retires_rules_and_pending_approvals_even_when_a_name_is_reused()
+    -> Result<()> {
+        use super::super::super::jobs::guards::fixture;
+        let (_dir, s, _listener) = fixture().await?;
+        let db = &s.node.db;
+        let id = Uuid::new_v4().simple().to_string();
+        let other = Uuid::new_v4().simple().to_string();
+        let device = |id: &str| json!({"id":id,"name":"Edge","fingerprint":"fixture","control":true,"updates":false,"created":1});
+        db.save(&format!("device:{id}"), &device(&id)).await?;
+        let owner = rule().author;
+        let mut r = rule();
+        r.spec.name = "Edge alerts".into();
+        r.node = id.clone();
+        let ticket = Uuid::new_v4();
+        r.pending = Some(Reservation {
+            operation: ticket,
+            boot: s.maintenance.boot,
+            expires: now() + 120,
+            approval: true,
+        });
+        r.save(&s).await?;
+        let other_ticket = Uuid::new_v4();
+        let completed = Uuid::new_v4();
+        for (rid, node, state) in [
+            (ticket, &id, "pending"),
+            (other_ticket, &other, "pending"),
+            (completed, &id, "done"),
+        ] {
+            db.save(
+                &format!("receipt:{rid}"),
+                &json!({"id":rid,"actor_id":r.id,"kind":"trigger","node":node,"state":state}),
+            )
+            .await?;
+        }
+        let current = call(&s, owner.clone(), "trigger-list", json!({"node":id})).await?;
+        assert_eq!(current["items"][0]["pending"], ticket.to_string());
+        s.fleet.manage("revoke", json!({"id":id})).await?;
+        assert!(r.save(&s).await.is_err());
+        assert!(check_proposal(&s, r.id, r.generation).await.is_err());
+        for (rid, state) in [
+            (ticket, "expired"),
+            (other_ticket, "pending"),
+            (completed, "done"),
+        ] {
+            let record = db.load::<Value>(&format!("receipt:{rid}")).await?.unwrap();
+            assert_eq!(record["id"], rid.to_string());
+            assert_eq!(record["state"], state);
+        }
+        db.save(&format!("device:{other}"), &device(&other)).await?;
+        evaluate(&s).await?;
+        let next = call(&s, owner.clone(), "trigger-list", json!({"node":other})).await?;
+        assert_eq!(next["items"], json!([]));
+        assert_eq!(next["detached"][0]["former_node"], "Edge");
+        let retired = call(&s, owner.clone(), "trigger-list", json!({"node":id})).await?;
+        let paused = read(&s, r.id).await?;
+        assert!(paused.paused && paused.pending.is_none() && paused.generation > r.generation);
+        assert!(retired["items"][0]["paused"] == true);
+        let request = json!({"node":id,"id":r.id,"generation":paused.generation,"confirm":true,"paused":false});
+        let key = Origin::delegated(Uuid::new_v4(), 1, true, "automation".into(), None);
+        for action in ["trigger-list", "trigger-delete"] {
+            assert!(
+                call(&s, key.clone(), action, request.clone())
+                    .await
+                    .is_err()
+            );
+        }
+        for action in ["trigger-check", "trigger-pause", "trigger-save"] {
+            assert!(
+                call(&s, owner.clone(), action, request.clone())
+                    .await
+                    .is_err()
+            );
+        }
+        call(&s, owner, "trigger-delete", request).await?;
+        assert!(db.list::<Rule>("trigger:").await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_upgrade_rule_without_a_registered_node_is_retired_without_running() -> Result<()> {
+        let (_dir, s, _listener) = super::super::super::jobs::guards::fixture().await?;
+        let mut r = rule();
+        r.node = Uuid::new_v4().simple().to_string();
+        s.node.db.save(&format!("trigger:{}", r.id), &r).await?;
+        let inventory = call(
+            &s,
+            r.author.clone(),
+            "trigger-list",
+            json!({"node":"local"}),
+        )
+        .await?;
+        assert_eq!(inventory["detached"][0]["id"], r.id.to_string());
+        evaluate(&s).await?;
+        evaluate(&s).await?;
+        let retired = read(&s, r.id).await?;
+        assert!(retired.paused && retired.generation == r.generation + 1);
+        assert_eq!(retired.last_sample, 0);
+        Ok(())
+    }
+
+    fn signal(active: bool) -> Sample {
+        Sample {
+            active,
+            allowed: true,
+            key: "stopped".into(),
+            reason: "Fixture".into(),
+        }
+    }
+    #[test]
+    fn only_a_continuous_signal_with_recovery_can_fire_again() -> Result<()> {
+        let mut r = rule();
+        let down = signal(true);
+        assert!(!r.observe(&down, 1000));
+        assert!(!r.observe(&down, 1060));
+        assert!(r.observe(&down, 1120));
+        let stored = serde_json::to_string(&r)?;
+        let mut next: Rule = serde_json::from_str(&stored)?;
+        for ts in [1180, 1240, 1600, 1720, 1860] {
+            assert!(!next.observe(&down, ts));
+        }
+        assert!(!next.observe(&signal(false), 1880));
+        assert!(!next.observe(&down, 1900));
+        assert!(next.observe(&down, 2020));
+        assert!(!next.observe(&signal(false), 2080));
+        assert!(!next.observe(&down, 2140));
+        assert!(!next.observe(&down, 2260));
+        assert!(next.reason.contains("интервал"));
+        Ok(())
+    }
+    #[test]
+    fn lost_telemetry_never_counts_as_sustained_downtime_or_recovery() {
+        let mut r = rule();
+        let down = signal(true);
+        assert!(!r.observe(&down, 1000));
+        assert!(!r.observe(&down, 1300));
+        assert!(!r.observe(&down, 1200));
+        assert!(r.observe(&down, 1320));
+        assert!(!r.observe(&down, 2500));
+        assert!(!r.observe(&down, 2620));
+    }
+}

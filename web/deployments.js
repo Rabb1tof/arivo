@@ -1,0 +1,490 @@
+// The server owns a job. Leaving the editor never cancels or resubmits it.
+import { $, html, paint, button, icon, on, stamp } from './components.js';
+import {
+  state,
+  signedIn,
+  request,
+  backgroundRefresh,
+  requestId,
+  go,
+  pendingJobKey,
+  savedJobs,
+} from './client.js';
+import { checkPublication, reviewPorts } from './firewall.js';
+
+const tasks = new Map();
+const hidden = new Set();
+let timer,
+  epoch = 0;
+// Retain only job and node identifiers across a reload, never the submitted configuration.
+const restoring = new Map();
+const waitingSince = new Map();
+let portChecks = Promise.resolve();
+// The server timestamps tasks in seconds. Prefer the newer submission on a tie.
+const list = () =>
+  Array.from(tasks.values())
+    .reverse()
+    .sort((a, b) => b.started - a.started);
+const path = (node, op) => 'nodes/' + encodeURIComponent(node) + '/' + op;
+const isActive = (t) => t.state === 'running';
+const operations = {
+  deploy: 'Развёртывание',
+  'dependency-apply': 'Обновляем приложение и зависимости',
+  'bind-domains': 'Сохраняем адреса',
+  lifecycle: 'Меняем состояние',
+  'remove-instance': 'Удаляем инстанс',
+  'service-control': 'Управление сервисом',
+  'project-version': 'Проверяем версию',
+  preview: 'Проверяем Compose',
+};
+const isProject = (t) => !['service-control', 'preview', 'project-version'].includes(t.operation);
+export const deploying = (id) =>
+  list().find((t) => isProject(t) && t.node === state.node && t.target === id && isActive(t));
+export const pending = () =>
+  list().filter((t) => isProject(t) && t.node === state.node && isActive(t));
+export const currentTask = (id) => list().find((t) => t.node === state.node && t.target === id);
+const lifecycle = {
+  start: 'Запускаем',
+  stop: 'Останавливаем',
+  restart: 'Перезапускаем',
+  rollback: 'Откатываем',
+  reconcile: 'Сверяем инстанс',
+};
+const taskLabel = (t) =>
+  (t?.operation === 'lifecycle' && lifecycle[t.action]) ||
+  operations[t?.operation] ||
+  'Развёртывание';
+export const taskBadge = (t) =>
+  html`<span class="task-badge"><i class="task-ring"></i>${taskLabel(t)}</span>`;
+
+function rememberJobs() {
+  try {
+    const jobs = new Map(restoring);
+    for (const t of list()) if (isActive(t)) jobs.set(t.id, t.node);
+    if (jobs.size) sessionStorage.setItem(pendingJobKey, JSON.stringify([...jobs]));
+    else sessionStorage.removeItem(pendingJobKey);
+  } catch {
+    /* the server remains the source of truth */
+  }
+}
+function draw() {
+  const target = $('#deploy-dock');
+  if (!target) return;
+  const items = list().filter(
+    (t) => !hidden.has(t.id) && (isActive(t) || Date.now() - t.completed < 15000),
+  );
+  target.hidden = !items.length;
+  paint(
+    target,
+    html`${items.slice(0, 4).map((t) => {
+      const server = state.nodes.find((n) => n.id === t.node);
+      const name = server?.name || server?.snapshot?.host?.name || 'Сервер';
+      const label = isActive(t)
+        ? taskLabel(t)
+        : t.waiting
+          ? 'Ожидает подтверждения'
+          : t.cleanup_pending || t.state === 'unknown'
+            ? 'Требует проверки'
+            : t.state === 'done'
+              ? 'Готово'
+              : 'Не выполнено';
+      return html`<div
+        class="task-notice"
+        data-job="${t.id}"
+        data-state="${t.state}"
+        data-quiet="${t.state === 'done' && !t.waiting && !t.cleanup_pending}"
+      >
+        <button class="task-link" type="button" data-action="jump-task" data-id="${t.id}">
+          ${isActive(t) ? html`<i class="task-ring"></i>` : icon(t.state === 'done' && !t.cleanup_pending ? 'check' : 'alerts', 20)}
+          <span class="grow break"
+            ><b>${label} · ${t.target}</b
+            ><small>${[name, t.method, stamp(t.started, false)].filter(Boolean).join(' · ')}</small>
+            ${!isActive(t) && t.message ? html`<small class="break">${t.message}</small>` : ''}</span
+          >
+        </button>
+        ${isActive(t) ? '' : button('dismiss-task', icon('close', 16), { id: t.id, title: 'Скрыть результат', kind: 'ghost' })}
+      </div>`;
+    })}`,
+  );
+}
+
+function accept(node, task, notify = true) {
+  const before = tasks.get(task.id);
+  if (
+    before &&
+    (before.state === task.state ||
+      (!isActive(before) &&
+        !(
+          before.state === 'unknown' &&
+          before.node === node &&
+          before.target === task.target &&
+          ['done', 'failed'].includes(task.state)
+        )))
+  )
+    return false;
+  if (!before && !isActive(task) && restoring.get(task.id) !== node) return false;
+  const review = before?.review || task.review || restoring.get(task.id) === node;
+  restoring.delete(task.id);
+  waitingSince.delete(task.id);
+  const next = { ...before, ...task, node, review, completed: isActive(task) ? 0 : Date.now() };
+  // The initiating form is gone after F5. Check the saved route once, even
+  // when the first reply is already terminal, without replaying the deploy.
+  if (review && next.state === 'done' && ['bind-domains', 'deploy'].includes(next.operation)) {
+    const generation = epoch;
+    portChecks = portChecks.then(() =>
+      generation === epoch && signedIn() ? reviewPorts(next.target, node) : undefined,
+    );
+  }
+  if (isActive(next)) {
+    for (const old of list()) {
+      if (old.node === node && old.target === task.target && !isActive(old)) hidden.add(old.id);
+    }
+  }
+  tasks.set(task.id, next);
+  if (
+    notify &&
+    node === state.node &&
+    next.operation === 'remove-instance' &&
+    next.state === 'done' &&
+    !$('#modal').open
+  ) {
+    if (
+      ['project', 'project-logs', 'project-metrics', 'branches', 'edit-project'].includes(
+        state.route,
+      ) &&
+      state.id === next.target
+    ) {
+      go('projects');
+      return true;
+    }
+    if (state.route === 'workload' && next.targets?.includes(state.id)) {
+      go('services');
+      return true;
+    }
+  }
+  if (
+    notify &&
+    node === state.node &&
+    ([
+      'overview',
+      'monitor',
+      'projects',
+      'dependencies',
+      'project',
+      'project-logs',
+      'project-metrics',
+      'branches',
+      'services',
+      'workload',
+      'domains',
+      'ports',
+      'proxy',
+    ].includes(state.route) ||
+      (state.route === 'edit-project' &&
+        state.id === task.target &&
+        !isActive(task) &&
+        isProject(task) &&
+        !$('#deploy-form')?.dataset.dirty))
+  )
+    backgroundRefresh();
+  return true;
+}
+
+async function sync(node, generation, notify = true) {
+  try {
+    const data = await request(path(node, 'deployment-tasks'), {}, AbortSignal.timeout(4500));
+    if (generation !== epoch || !signedIn()) return;
+    let changed = false;
+    for (const task of data) changed = accept(node, task, notify) || changed;
+    for (const t of list()) {
+      if (
+        t.node === node &&
+        isActive(t) &&
+        !data.some((x) => x.id === t.id) &&
+        !t.submitted &&
+        Date.now() - t.started * 1000 > 10000
+      ) {
+        changed =
+          accept(
+            node,
+            {
+              ...t,
+              state: 'failed',
+              message: 'Состояние задания недоступно. Проверьте историю инстанса.',
+            },
+            notify,
+          ) || changed;
+      }
+    }
+    // F5 can race the first task snapshot while the operation is still
+    // reserving its id. Keep the marker briefly without replaying the POST.
+    for (const [id, source] of restoring) {
+      if (source !== node) continue;
+      if (Date.now() - waitingSince.get(id) < 15000) continue;
+      restoring.delete(id);
+      waitingSince.delete(id);
+      changed = true;
+      if (node === state.node) backgroundRefresh();
+    }
+    if (changed) {
+      rememberJobs();
+      draw();
+    }
+  } catch {
+    /* retry on reconnection without repeating a deploy */
+  }
+}
+function schedule() {
+  clearTimeout(timer);
+  if (!signedIn() || document.hidden) return;
+  const running = list().filter(isActive);
+  const recentlyFinished = list().some((t) => t.completed > 0);
+  timer = setTimeout(
+    async () => {
+      const generation = epoch;
+      const monitors = new Set([state.node, ...running.map((t) => t.node), ...restoring.values()]);
+      await Promise.all([...monitors].map((id) => sync(id, generation)));
+      if (generation !== epoch) return;
+      for (const t of list())
+        if (t.completed && Date.now() - t.completed >= 15000) {
+          tasks.delete(t.id);
+          hidden.delete(t.id);
+        }
+      rememberJobs();
+      draw();
+      schedule();
+    },
+    running.length || restoring.size ? 2000 : recentlyFinished ? 5000 : 15000,
+  );
+}
+export async function watchTasks(notify = false) {
+  const generation = ++epoch;
+  clearTimeout(timer);
+  const ids = new Set([
+    state.node,
+    ...list()
+      .filter(isActive)
+      .map((t) => t.node),
+  ]);
+  for (const [job, node] of savedJobs()) {
+    if (!state.nodes.some((n) => n.id === node)) continue;
+    ids.add(node);
+    if (!tasks.has(job) && !restoring.has(job)) {
+      restoring.set(job, node);
+      waitingSince.set(job, Date.now());
+    }
+  }
+  await Promise.all([...ids].map((id) => sync(id, generation, notify)));
+  if (generation === epoch) {
+    draw();
+    schedule();
+  }
+}
+export function observePlacement(plan) {
+  for (const step of plan.targets) {
+    accept(
+      step.node,
+      {
+        id: step.request_id,
+        target: plan.instance,
+        operation: 'deploy',
+        review: !!(plan.publish || plan.domains.some((name) => !name.endsWith('.test'))),
+        method: plan.method,
+        started: plan.created,
+        state: step.state,
+        message: step.message,
+      },
+      false,
+    );
+  }
+  rememberJobs();
+  draw();
+  schedule();
+}
+export const submitDeployment = (payload, targetConfig = payload.config, node = state.node) =>
+  submitTask('deploy', payload, targetConfig, node);
+
+const interrupted = (error) =>
+  error instanceof TypeError ||
+  error.name === 'TimeoutError' ||
+  (!error.apiError && [404, 502, 503, 504].includes(error.status)) ||
+  error.message === 'Проверьте состояние уже отправленного задания';
+
+async function sendTask({ node, id, operation }, payload) {
+  const local =
+    node === 'local' &&
+    ['deploy', 'dependency-apply', 'bind-domains', 'lifecycle', 'remove-instance'].includes(
+      operation,
+    );
+  // This is the only write. The local proxy can close it even before the
+  // acknowledgement reaches the browser when a listener is added or removed.
+  try {
+    const reply = await request(
+      path(node, operation),
+      { ...payload, request_id: id },
+      local ? AbortSignal.timeout(8000) : undefined,
+      local && ['lifecycle', 'remove-instance'].includes(operation),
+      local,
+    );
+    if (!local || !reply?.accepted || reply.request_id !== id) return reply;
+  } catch (error) {
+    if (!local || !interrupted(error)) throw error;
+  }
+  let unreachable = Date.now();
+  for (let delay = 200; signedIn() && tasks.has(id); delay = Math.min(delay * 1.5, 2000)) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (!signedIn() || !tasks.has(id)) break;
+    let response;
+    try {
+      response = await request(path(node, 'project-result'), { id }, AbortSignal.timeout(4500));
+    } catch (error) {
+      if (!interrupted(error)) throw error;
+    }
+    if (response?.state === 'done') return response.result;
+    if (response?.state === 'failed') throw Error(response.error);
+    if (response?.state === 'unknown')
+      throw Object.assign(
+        Error('Результат не подтверждён. Сверьте инстанс в журнале. Повторной отправки не было.'),
+        { unknownOutcome: true },
+      );
+    if (response?.state === 'running') unreachable = Date.now();
+    if (Date.now() - unreachable > (response?.state === 'missing' ? 15000 : 60000))
+      throw Error(
+        'Нет подтверждения результата. Проверьте состояние инстанса в журнале. Команда не отправлена повторно.',
+      );
+  }
+  throw new DOMException('Задание выполняется на сервере', 'AbortError');
+}
+export async function submitTask(operation, payload, targetConfig, node = state.node) {
+  const { project, instance, method } = targetConfig;
+  const id = requestId();
+  const target = targetConfig.id || project + ':' + instance;
+  const active = list().find(
+    (t) =>
+      t.target === target &&
+      t.node === node &&
+      isActive(t) &&
+      !['preview', 'project-version'].includes(t.operation),
+  );
+  if (active)
+    throw Error(
+      (operations[active.operation] || 'Задание') + ' · ' + target + '. Дождитесь завершения.',
+    );
+  const task = {
+    node,
+    id,
+    target,
+    operation,
+    action: payload.action,
+    targets: targetConfig.runtime?.targets,
+    method,
+    started: Math.floor(Date.now() / 1000),
+    state: 'running',
+    submitted: true,
+  };
+  accept(node, task, operation === 'lifecycle' || operation === 'remove-instance');
+  rememberJobs();
+  draw();
+  schedule();
+  try {
+    const result = await sendTask(task, payload);
+    if (!tasks.has(id) || !signedIn()) return result;
+    if (result?.state === 'unknown')
+      throw Object.assign(Error('Результат не подтверждён. Сверьте инстанс в журнале.'), {
+        unknownOutcome: true,
+      });
+    const waiting = operation === 'dependency-apply' && result.state === 'pending';
+    const message = waiting
+      ? 'Запрос передан владельцу'
+      : operation === 'dependency-apply'
+        ? 'Приложение обновлено · ' + result.version
+        : operation === 'remove-instance'
+          ? result.message || 'Инстанс удалён'
+          : operation === 'bind-domains'
+            ? payload.publish && result.publish
+              ? 'Сохранён порт ' +
+                result.publish +
+                (result.runtime?.running ? '' : ' · откроется после запуска')
+              : 'Адреса сохранены'
+            : operation === 'deploy'
+              ? 'Версия ' + result.version
+              : operation === 'lifecycle' && payload.action === 'reconcile'
+                ? result.runtime?.running
+                  ? 'Инстанс сверен, приложение работает'
+                  : 'Инстанс сверен, приложение остановлено'
+                : operation === 'service-control' && result.updated != null
+                  ? 'Обновлено контейнеров · ' + result.updated
+                  : 'Изменения применены';
+    accept(node, {
+      ...task,
+      state: 'done',
+      message,
+      waiting,
+      cleanup_pending: result.cleanup_pending,
+    });
+    const detachOnly =
+      !payload.publish &&
+      payload.previous_domains &&
+      payload.domains?.every((d) => payload.previous_domains.includes(d));
+    if (operation === 'deploy' || (operation === 'bind-domains' && !detachOnly)) {
+      draw();
+      await checkPublication(result, node);
+    }
+    return result;
+  } catch (error) {
+    if (tasks.has(id)) {
+      if (error.unknownOutcome) {
+        accept(node, { ...task, state: 'unknown', message: error.message });
+      } else if (interrupted(error)) {
+        tasks.get(id).submitted = false;
+        await sync(node, epoch);
+      } else accept(node, { ...task, state: 'failed', message: error.message });
+    }
+    throw error;
+  } finally {
+    rememberJobs();
+    draw();
+    schedule();
+  }
+}
+on('dismiss-task', (id) => {
+  hidden.add(id);
+  rememberJobs();
+  draw();
+});
+on('jump-task', (id) => {
+  const t = tasks.get(id);
+  if (t)
+    window.dispatchEvent(
+      new CustomEvent('task-open', {
+        detail: {
+          node: t.node,
+          id: t.operation === 'remove-instance' && t.state === 'done' ? '' : t.target,
+          route:
+            t.operation === 'remove-instance' && t.state === 'done'
+              ? 'projects'
+              : t.operation === 'service-control'
+                ? 'workload'
+                : t.operation === 'dependency-apply'
+                  ? 'dependencies'
+                  : 'project',
+        },
+      }),
+    );
+});
+export function initTasks(isReady) {
+  window.addEventListener('signed-out', () => {
+    epoch++;
+    clearTimeout(timer);
+    tasks.clear();
+    hidden.clear();
+    restoring.clear();
+    waitingSince.clear();
+    rememberJobs();
+    draw();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(timer);
+    else if (signedIn() && isReady()) void watchTasks(true);
+  });
+}

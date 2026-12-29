@@ -1,0 +1,31 @@
+x-arivo:
+  name: "WireGuard · wg-easy"
+  category: "VPN и прокси"
+  about: "Личный VPN с веб-панелью, профилями и QR-кодами."
+  docs: "https://wg-easy.github.io/wg-easy/"
+  version: "15.5.0"
+  cpu: 1
+  memory: 512
+  disk: 1
+  port: 51821
+  secrets: ["INIT_PASSWORD"]
+  fields: {"PUBLIC_HOST":""}
+  ports: [{"host":51820,"target":51820,"protocol":"udp","public":false}]
+  notice: "Нужна поддержка WireGuard в ядре хоста. NET_ADMIN действует внутри контейнера. Войдите как admin. Адрес, порт и пароль задаются при инициализации тома, последующие изменения согласуйте в wg-easy."
+
+services:
+  app:
+    image: ghcr.io/wg-easy/wg-easy:15.5.0@sha256:071f79a639e9361123a5e57733107320207b844ddbbd92dfa6962f541fe8aac8
+    restart: unless-stopped
+    expose: ["51821"]
+    environment:
+      INIT_ENABLED: "true"
+      INIT_USERNAME: admin
+      INIT_PASSWORD: ${INIT_PASSWORD:?}
+      INIT_HOST: ${PUBLIC_HOST:?}
+      INIT_PORT: ${ARIVO_CLIENT_PORT:?}
+      DISABLE_IPV6: "true"
+      INSECURE: ${ARIVO_LOCAL_HTTP:?}
+    volumes: [profiles:/etc/wireguard]
+volumes:
+  profiles: {}

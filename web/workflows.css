@@ -1,0 +1,134 @@
+.workflow-host {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.workflow-details {
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.workflow-details > summary {
+  font-weight: 600;
+  padding-block: 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.workflow-details > small,
+.workflow-change small,
+.workflow-choices small,
+.workflow-order small {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.workflow-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(110px, 100%), 1fr));
+  gap: 12px;
+}
+.workflow-choices {
+  max-height: 16rem;
+  overflow: auto;
+  padding: 6px;
+  gap: 4px;
+}
+.workflow-choices .row {
+  min-height: 40px;
+  cursor: pointer;
+}
+.workflow-order .row,
+.workflow-change .row {
+  min-height: 42px;
+}
+.workflow-change {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-top: 1px solid var(--rule);
+  padding-block: 10px;
+  min-width: 0;
+}
+.workflow-change input,
+.workflow-choices input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  accent-color: var(--cta);
+}
+.workflow-change > .grow,
+.workflow-choices > .row > .grow {
+  min-width: 0;
+}
+.workflow-change > .grow > div {
+  margin-top: 4px;
+}
+.workflow-rule.component-entry {
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+}
+[data-current-plan] .workflow-host:first-of-type,
+[data-plan-node] {
+  margin-top: 6px;
+}
+#profiles-page .list-row small,
+.workflow-rule small {
+  display: block;
+  margin-top: 5px;
+}
+@media (max-width: 620px) {
+  .workflow-host {
+    padding: 12px;
+  }
+  .workflow-change,
+  .workflow-order .list-row,
+  #profiles-page .list-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .workflow-change > .grow,
+  .workflow-order label,
+  #profiles-page .list-row > .grow {
+    flex-basis: 100%;
+  }
+  .workflow-rule.component-entry {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .workflow-rule.component-entry > span {
+    display: block;
+    text-align: left;
+  }
+  .workflow-fields {
+    grid-template-columns: repeat(auto-fit, minmax(min(84px, 100%), 1fr));
+    gap: 7px;
+  }
+  [data-form='profile-save'] .grid2,
+  [data-form='trigger-save'] .grid2,
+  [data-form='care-plan'] .grid2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+#member-workflows > .seg {
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-self: flex-start;
+}
+#member-workflows > .seg button {
+  min-height: 40px;
+  flex: 1 1 auto;
+}
+#member-workflows [data-workflow-pending] {
+  padding-inline-start: 12px;
+  border-inline-start: 3px solid var(--gold);
+}
+@media (max-width: 620px) {
+  #member-workflows > .seg {
+    width: 100%;
+  }
+  #member-workflows > .seg button {
+    padding-inline: 7px;
+  }
+}

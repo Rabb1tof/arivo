@@ -1,0 +1,197 @@
+import { shortReference, reference } from './components.js';
+import { html, icon, stamp, empty, button, bytes } from './components.js';
+
+const labels = {
+  security: 'Arivo',
+  ssh: 'SSH',
+  firewall: 'Межсетевой экран',
+  service: 'Службы',
+  migration: 'Перенос с данными',
+  infrastructure: 'Карта инфраструктуры',
+  'ssh-access': 'Временный доступ SSH',
+  'linux-accounts': 'Пользователи и группы Linux',
+  cleanup: 'Очистка',
+  'disk-mount': 'Подключение диска',
+  project: 'Инстансы',
+  deploy: 'Деплой',
+  integration: 'Оповещения',
+  agent: 'Агенты',
+  update: 'Обновление',
+  error: 'Ошибка',
+  alert: 'Оповещения',
+  backup: 'Резервная копия',
+  schedule: 'Задание',
+  observation: 'Наблюдение',
+  dependencies: 'Состав сборки',
+};
+const verdicts = {
+  done: 'Выполнено',
+  observed: 'Обнаружено',
+  failed: 'Ошибка',
+  accepted: 'Вход разрешён',
+  denied: 'Отказ',
+  blocked: 'Блокировка',
+  packet: 'Пакет',
+};
+const names = {
+  running: 'Запущено',
+  state: 'Состояние',
+  release: 'Релиз',
+  commit: 'Коммит',
+  version: 'Версия',
+  template: 'Шаблон',
+  port: 'Порт',
+  bind: 'Локальный порт',
+  publish: 'Публикация',
+  public: 'Публичный доступ',
+  ports: 'Порты',
+  domains: 'Домены',
+  redirect: 'Перенаправление',
+  cpu: 'CPU',
+  memory: 'Память, МиБ',
+  monitor: 'Сбор метрик',
+  manage: 'Управление',
+  restart: 'Перезапуск',
+  enabled: 'Включено',
+  autostart: 'Автозапуск',
+  sub: 'Подробное состояние',
+  cpu_percent: 'Процессор, %',
+  tasks_max: 'Лимит задач',
+  memory_high: 'Порог памяти',
+  memory_max: 'Предел памяти',
+  kernel: 'Ядро',
+  packages: 'Пакеты',
+  available: 'Доступно',
+};
+function show(value, key) {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'boolean') return value ? 'Да' : 'Нет';
+  if (key === 'autostart')
+    return (
+      { enabled: 'Включён', disabled: 'Отключён', 'enabled-runtime': 'До перезагрузки' }[value] ||
+      value
+    );
+  if (['memory_high', 'memory_max'].includes(key)) return bytes(value);
+  if (Array.isArray(value))
+    return (
+      value
+        .map((v) =>
+          typeof v === 'string'
+            ? v
+            : v.host
+              ? v.protocol + ' ' + v.host + ' → ' + v.target + (v.public ? ' снаружи' : ' локально')
+              : v.id + ' ' + v.version,
+        )
+        .join(', ') || '—'
+    );
+  if (['release', 'commit', 'version'].includes(key)) return reference(value);
+  return String(value);
+}
+export function eventList(items) {
+  if (!items.length) return empty('Событий пока нет');
+  return html`<div class="audit-events">
+    ${items.map((row) => {
+      const security = row.kind === 'security';
+      const external = ['firewall', 'ssh'].includes(row.kind);
+      const denied = ['failed', 'denied', 'blocked'].includes(row.outcome);
+      const login = row.login
+        ? (row.actor === 'attempt' || row.outcome === 'denied' ? 'Введённый логин ' : '') +
+          row.login
+        : row.actor === 'git'
+          ? 'Git'
+          : row.actor === 'owner'
+            ? 'Владелец'
+            : '';
+      const origin = {
+        observed: 'Обнаружено на сервере · автор неизвестен',
+        scheduler: 'Планировщик',
+        batch: 'Очередь обновлений',
+        backup: 'Исполнитель',
+        check: 'Проверка',
+        agent: 'Агент',
+        observer: 'Наблюдатель',
+      };
+      const local = ['127.0.0.1', '::1'].includes(row.ip);
+      const peer = row.ip ? row.ip + (local ? ' (локально, туннель или прокси)' : '') : '';
+      const values = [
+        login || origin[row.actor],
+        peer,
+        row.port ? 'порт ' + row.port : '',
+        row.client,
+        row.method,
+      ].filter(Boolean);
+      const label =
+        security && row.target === 'login'
+          ? denied
+            ? 'Вход отклонён'
+            : 'Успешный вход'
+          : verdicts[row.outcome] || labels[row.kind] || 'Событие';
+      const [headline, ...details] = (
+        external ? labels[row.kind] + ' · ' + label : row.message
+      ).split('\n');
+      const why =
+        row.reason ||
+        (row.actor === 'owner' && row.outcome === 'done'
+          ? 'Разрешено действующей сессией владельца'
+          : row.actor === 'git'
+            ? 'Сработало правило автодеплоя'
+            : row.kind === 'error' || row.outcome === 'failed'
+              ? 'Источник не указал причину. Подробности могут быть в журнале сервера.'
+              : '');
+      return html`<article class="list-row audit-row">
+        <span class="audit-icon ${denied ? 'bad' : row.outcome ? 'good' : 'muted'}"
+          >${icon(security || external ? 'lock' : denied ? 'alerts' : 'events', 17)}</span
+        >
+        <div class="grow break">
+          <b>${shortReference(headline)}</b>
+          ${
+            details.length || shortReference(headline) !== headline
+              ? html`<details class="audit-raw">
+                  <summary>Подробности</summary>
+                  ${shortReference(headline) !== headline ? html`<div>${headline}</div>` : ''}
+                  ${details.map((s) => html`<div>${s}</div>`)}
+                </details>`
+              : ''
+          }
+          ${
+            row.changes?.length
+              ? html`<details class="audit-raw">
+                  <summary>Что изменилось · ${row.changes.length}</summary>
+                  ${row.changes.map((c) => html`<div class="break"><b>${names[c.field] || c.field}</b> · ${show(c.before, c.field)} → ${show(c.after, c.field)}</div>`)}
+                </details>`
+              : ''
+          }
+          ${why ? html`<div class="audit-reason">${why}</div>` : ''}
+          ${row.kind === 'error' && row.target?.includes(':') && /сборк|собрать Docker|OverlayFS|базовый образ/i.test(why) ? button('download-source', 'Скачать лог последней сборки', { id: 'build:' + row.target, symbol: 'download' }) : ''}
+          ${values.length ? html`<small class="audit-meta">${values.join(' · ')}</small>` : security ? html`<small>Данные об источнике не записаны</small>` : ''}
+          ${
+            external
+              ? html`<details class="audit-raw">
+                  <summary>Строка журнала</summary>
+                  <code>${row.message}</code>
+                </details>`
+              : ''
+          }
+        </div>
+        <div class="audit-time">
+          ${row.outcome && !external ? html`<span class="${denied ? 'bad' : 'good'}">${label}</span>` : ''}<small
+            >${stamp(row.ts)}</small
+          >
+        </div>
+      </article>`;
+    })}
+  </div>`;
+}
+
+export function securityStrip(info) {
+  if (!info) return '';
+  return html`<div class="card security-strip">
+    <strong>${icon('lock', 17)} Входы в панель <small>24 ч</small></strong>
+    <div>Успешно <span class="good">${info.accepted}</span></div>
+    <div>Отклонено <span class="${info.denied ? 'bad' : 'muted'}">${info.denied}</span></div>
+    <div class="actions">
+      ${button('go', 'Безопасность', { id: 'security' })}
+      ${button('go', 'Логи сервера', { id: 'journal', symbol: 'list' })}
+    </div>
+  </div>`;
+}

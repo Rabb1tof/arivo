@@ -1,0 +1,265 @@
+import {
+  html,
+  icon,
+  number,
+  bytes,
+  stamp,
+  segmented,
+  paint,
+  on,
+  help,
+  button,
+} from './components.js';
+import { state, refresh, go, call } from './client.js';
+import { PlotProbe } from './plot.js';
+import { appendSample, timeline, missingInterval, restoreSamples } from './history.js';
+
+const percent = (n) => (n == null ? '—' : number(n) + '%');
+const speed = (n) => (n == null ? '—' : number(n / 125000, 3) + ' Мбит/с');
+const volume = (n) => bytes(n, 2);
+const io = (n) => (n == null ? '—' : bytes(n) + '/с');
+export const series = {
+  cpu: ['Процессор', 'cpu', '--graph0', percent],
+  ram: ['Память', 'ram', '--graph1', volume],
+  disk: ['Диск', 'disk', '--graph2', volume],
+  net: ['Сеть', 'net', '--graph3', speed],
+  rx: ['Входящий', 'down', '--graph3', speed],
+  tx: ['Исходящий', 'up', '--graph4', speed],
+  rd: ['Чтение', 'down', '--graph2', io],
+  wr: ['Запись', 'up', '--graph3', io],
+};
+export const periods = [
+  [3600, '1 ч'],
+  [21600, '6 ч'],
+  [86400, '24 ч'],
+  [604800, '7 д'],
+];
+export const rangePicker = () => segmented('Период', 'range', periods, state.range);
+on('range', (id) => {
+  state.range = Number(id);
+  refresh();
+});
+on('inspect', (id) => {
+  state.metric = id;
+  go('monitor');
+});
+
+function describe(metric, s) {
+  const [label, symbol, color, format] = series[metric],
+    h = s.host;
+  const n = metric === 'net' ? s.rx : s[metric];
+  const total = { ram: h.total, disk: h.capacity, cpu: 100 }[metric];
+  const unit =
+    metric === 'net' ? 'Мбит/с' : metric === 'cpu' ? '%' : total < 1024 ** 3 ? 'МБ' : 'ГБ';
+  const unitScale = { ГБ: 1024 ** 3, МБ: 1024 ** 2, 'Мбит/с': 125000, '%': 1 }[unit];
+  const value = n == null ? '—' : number(n / unitScale, metric === 'cpu' ? 1 : 2);
+  const extra =
+    metric === 'cpu'
+      ? h.cores + ' vCPU'
+      : metric === 'net'
+        ? speed(s.tx)
+        : 'из ' +
+          number(total / unitScale, 1) +
+          ' ' +
+          unit +
+          ' · ' +
+          (n == null || !total ? '—' : number((n / total) * 100, 0) + '%');
+  return {
+    label,
+    symbol,
+    color,
+    value,
+    unit,
+    extra,
+    ratio: total && n != null ? Math.min(100, (n / total) * 100) : 0,
+  };
+}
+export function metricCards(s) {
+  const compact = state.mode === 'compact' && state.route === 'overview';
+  const cards = ['cpu', 'ram', 'disk', 'net'].map((key) => {
+    const { label, symbol, color, value, unit, extra, ratio } = describe(key, s);
+    const net = key === 'net';
+    const title = html`<span class="metricTitle">${icon(symbol, 19)}${label}</span>`;
+    if (compact)
+      return html`<button data-action="inspect" data-id="${key}" style="--mc:var(${color})">
+        ${title}<b>${value} ${unit}</b>
+        ${!net ? html`<span class="track"><i style="width:${ratio}%"></i></span>` : ''}<small
+          >${net ? 'Исх. ' : ''}${extra}</small
+        >
+      </button>`;
+    return html`<button
+      class="metric ${state.route === 'monitor' && state.metric === key ? 'sel' : ''}"
+      data-action="inspect"
+      data-id="${key}"
+      style="--mc:var(${color})"
+    >
+      ${title}<span class="metricValue"
+        >${net ? html`<span style="color:var(--graph3)">${icon('down', 19)}</span>` : ''}${value}<span
+          class="unit"
+          >${unit}</span
+        ></span
+      >
+      <small
+        >${net ? html`<span style="color:var(--graph4)">${icon('up', 15)}</span>` : ''}${extra}</small
+      >
+      <svg
+        class="spark"
+        data-plot="${key}"
+        aria-label="${label}"
+        viewBox="0 0 360 70"
+        preserveAspectRatio="none"
+      ></svg>
+    </button>`;
+  });
+  return html`<div class="${compact ? 'card summary' : 'metrics'}">${cards}</div>`;
+}
+let selected;
+const chartScope = (key) => [state.node, state.route, state.id, state.tab, key].join('/');
+on('chart-events', (key) => {
+  const target = ['project-metrics', 'workload'].includes(state.route) ? state.id : 'host';
+  const instant = selected?.scope === chartScope(key) ? selected.ts : Math.floor(Date.now() / 1000);
+  go('events', target, String(instant));
+});
+export function detailChart(key, points) {
+  return html`<div class="history-plot">
+      <svg
+        data-detail="${key}"
+        role="img"
+        aria-label="${series[key][0]}"
+        viewBox="0 0 900 260"
+        preserveAspectRatio="none"
+      ></svg
+      >${!points.length ? html`<div class="empty-graph">Ожидаем первое измерение</div>` : ''}
+    </div>
+    <div class="history-axis">
+      ${points.length ? [points[0], points.at(-1)].map((p) => html`<span>${stamp(p.ts)}</span>`) : ''}
+    </div>
+    <small class="history-gap" hidden
+      >Есть пропуски в измерениях
+      ${help('На выделенных участках нет измерений. Наведите курсор на график, чтобы увидеть время перерыва.', 'Пропуски в измерениях')}</small
+    >
+    ${
+      state.accessVersion >= 5 && (!state.member || state.access?.role === 'owner')
+        ? html`<div class="actions">
+            ${button('chart-events', 'События рядом с точкой', { id: key, symbol: 'events' })}
+            <small data-cursor
+              >${selected?.scope === chartScope(key) ? stamp(selected.ts) : 'Выберите время на графике'}</small
+            >
+          </div>`
+        : ''
+    }`;
+}
+function pathFor(values, positions, width, height, min, max) {
+  let d = '',
+    prev = null;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) {
+      prev = null;
+      continue;
+    }
+    const x = values.length === 1 ? width - 2 : positions[i] * width,
+      dx = i ? (positions[i] - positions[i - 1]) * width : 0,
+      y = height - ((v - min) / (max - min || 1)) * (height - 6) - 3;
+    if (prev == null) d += `M${x.toFixed(1)} ${y.toFixed(1)}l0.1 0`;
+    else
+      d += `C${(x - 0.55 * dx).toFixed(1)} ${prev.toFixed(1)} ${(x - 0.45 * dx).toFixed(1)} ${y.toFixed(1)} ${x.toFixed(1)} ${y.toFixed(1)}`;
+    prev = y;
+  }
+  return d;
+}
+export function draw(svg, samples, key, mini = false) {
+  if (!svg || !series[key]) return;
+  const { points, positions } = timeline(samples);
+  const width = mini ? 360 : 900,
+    height = mini ? 70 : 260;
+  const lines = (key === 'net' ? ['rx', 'tx'] : [key]).map((k) => {
+    const [label, , co, format] = series[k];
+    return { label, format, color: 'var(' + co + ')', values: points.map((p) => p[k]) };
+  });
+  const all = lines.flatMap((l) => l.values).filter(Number.isFinite);
+  const highest = all.length ? Math.max(...all) : 1,
+    lowest = all.length ? Math.min(...all) : 0;
+  const min =
+    mini && ['ram', 'disk'].includes(key)
+      ? Math.max(0, lowest - (highest - lowest) * 0.16 - highest * 0.001)
+      : 0;
+  const max = Math.max(min + 1, highest + (highest - min) * 0.12);
+  const gaps = mini ? [] : points.flatMap((p, i) => (p.gap ? [i] : []));
+  const note = svg.closest('.history-plot')?.parentElement.querySelector('.history-gap');
+  if (note) note.hidden = !gaps.length;
+  paint(
+    svg,
+    html`${gaps.map((i) => html`<rect class="history-pause" x="${width * positions[i - 1]}" width="${width * (positions[i + 1] - positions[i - 1])}" y="0" height="${height}" fill="var(--muted)" opacity=".09" />`)}
+    ${!mini ? [0.25, 0.5, 0.75, 1].map((r) => html`<path d="M0 ${r * height}h${width}" stroke="var(--line)" stroke-dasharray="4 4" />`) : ''}
+    ${lines.map(({ values, color }, i) => {
+      const d = pathFor(values, positions, width, height, min, max);
+      const gradient = `gradient-${key}-${mini ? 'mini' : 'chart'}-${i}`;
+      return html`${
+          values.length > 1 && values.every(Number.isFinite)
+            ? html`<defs
+                  ><linearGradient id="${gradient}" x1="0%" y1="0%" x2="0%" y2="100%"
+                    ><stop stop-color="${color}" stop-opacity=".29" /><stop
+                      offset="1"
+                      stop-color="${color}"
+                      stop-opacity=".015" /></linearGradient
+                ></defs>
+                <path d="${d} L${width} ${height} L0 ${height}Z" fill="url(#${gradient})" />`
+            : ''
+        }
+        <path
+          d="${d}"
+          fill="none"
+          stroke="${color}"
+          stroke-width="${mini ? 1.8 : 2.2}"
+          stroke-linecap="round"
+          vector-effect="non-scaling-stroke"
+        />`;
+    })}`,
+  );
+  PlotProbe.attach(svg, {
+    select: (i) => {
+      const sample = points[i];
+      const ts = sample.gap ? Math.floor((sample.from + sample.to) / 2) : sample.ts;
+      selected = { scope: chartScope(key), ts };
+      const caption = svg.closest('.history-plot')?.parentElement?.querySelector('[data-cursor]');
+      if (caption) caption.textContent = stamp(ts);
+    },
+    lines,
+    mini,
+    min,
+    max,
+    positions,
+    stamp: (i) =>
+      points[i].gap
+        ? 'Нет измерений · ' +
+          stamp(points[i].from, state.range > 3600) +
+          ' — ' +
+          stamp(points[i].to, state.range > 3600)
+        : stamp(points[i].ts, state.range > 3600),
+  });
+}
+export function renderCharts(points, root = document) {
+  root
+    .querySelectorAll('svg[data-plot]')
+    .forEach((svg) => draw(svg, points, svg.dataset.plot, true));
+  root.querySelectorAll('svg[data-detail]').forEach((svg) => draw(svg, points, svg.dataset.detail));
+}
+export function addPoint(points, p, signal, series = 'host') {
+  const { range } = state;
+  const previous = points.at(-1);
+  appendSample(points, p, range);
+  if (!signal || signal.aborted || !missingInterval(previous, points.at(-1))) return;
+  const span = range <= 3600 ? Math.min(range, Math.max(60, p.ts - previous.ts + 60)) : range;
+  call('history', { series, range: span }, signal)
+    .then((history) => {
+      if (signal.aborted) return;
+      restoreSamples(points, previous.ts, p.ts, history, range);
+    })
+    .catch(() => {
+      /* Keep the gap if no archived samples are available. */
+    })
+    .finally(() => {
+      if (!signal.aborted) renderCharts(points);
+    });
+}

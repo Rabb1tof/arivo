@@ -1,0 +1,342 @@
+/* Keep the actual select operable at both sidebar widths. */
+.server-switch {
+  position: relative;
+  min-width: 0;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+}
+#side .server-switch .nodeSelect {
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+  line-height: 1.3;
+}
+.server-switch-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 7px 10px 0;
+  color: var(--soft);
+  font-size: 0.8rem;
+  order: 2;
+}
+.server-switch-status i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--graph0);
+  flex-shrink: 0;
+}
+.server-switch[data-online='false'] i {
+  background: var(--red);
+}
+.server-switch[data-stale] i {
+  background: var(--gold);
+}
+.server-switch-icon {
+  display: none;
+}
+.node-choice {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  font-weight: 550;
+}
+.node-choice small {
+  font-size: 0.8rem;
+  font-weight: 400;
+  color: var(--soft);
+}
+@media (min-width: 981px) {
+  .slim #side .server-switch {
+    flex: none;
+    height: 42px;
+    margin-bottom: 9px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .slim #side .server-switch:focus-within {
+    outline: 2px solid var(--identity);
+    outline-offset: 2px;
+  }
+  .slim #side .server-switch .nodeSelect {
+    position: absolute;
+    inset: 0;
+    height: 100%;
+    opacity: 0;
+    padding: 0;
+    display: block;
+    cursor: pointer;
+  }
+  .slim .server-switch-icon {
+    display: grid;
+    place-items: center;
+    height: 100%;
+    color: var(--soft);
+  }
+  .slim .server-switch-status {
+    position: absolute;
+    margin: 0;
+    right: 6px;
+    top: 6px;
+    pointer-events: none;
+  }
+  .slim .server-switch-status span {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+}
+.overview-actions,
+.server-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.server-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+}
+.server-actions .btn,
+.overview-actions .btn {
+  justify-content: flex-start;
+  text-align: left;
+  min-height: 40px;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding-inline: 11px;
+}
+.server-actions .btn svg,
+.overview-actions .btn svg {
+  color: var(--soft);
+}
+.server-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(450px, 100%), 1fr));
+  align-items: start;
+  gap: 16px;
+}
+.server-grid.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+.server-card {
+  min-width: 0;
+}
+.server-card .server-info {
+  min-width: 0;
+}
+.server-card > .spread > .row {
+  min-width: 0;
+}
+.server-card.is-current {
+  border-color: color-mix(in srgb, var(--identity) 52%, var(--line));
+}
+.server-rights > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  line-height: 1.45;
+  padding-block: 6px;
+}
+.server-rights > summary::after {
+  content: '⌄';
+  color: var(--soft);
+  margin-left: auto;
+}
+.server-rights[open] > summary::after {
+  content: '⌃';
+}
+.server-rights > summary svg {
+  flex: none;
+}
+.server-rights[open] .col {
+  gap: 10px;
+  padding-block: 10px;
+}
+.server-rights .col small {
+  line-height: 1.55;
+}
+.agent-connection [data-fleet-options] dl {
+  margin: 2px 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr));
+  gap: 12px;
+}
+.agent-connection [data-fleet-options] dl > div {
+  display: grid;
+  gap: 4px;
+}
+.agent-connection dd {
+  text-align: left;
+  margin: 0;
+}
+@media (min-width: 1200px) {
+  .table th.app-address {
+    width: 23%;
+  }
+}
+@media (max-width: 530px) {
+  #view > .switchView[aria-label='Обзор сервера'] {
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+  }
+  #view > .switchView[aria-label='Обзор сервера'] button {
+    font-size: 0.82rem;
+    padding: 6px 0 10px;
+  }
+}
+@media (max-width: 369px) {
+  #view > .switchView[aria-label='Обзор сервера'] button {
+    flex-basis: calc(50% - 5px);
+  }
+}
+.server-info dl {
+  margin: 0;
+}
+.server-content {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+}
+.server-options {
+  padding-top: 14px;
+  border-top: 1px solid var(--rule);
+}
+.server-options summary,
+.agent-connection summary {
+  font-weight: 550;
+}
+.server-options summary + div,
+.agent-connection summary + div {
+  margin-top: 14px;
+}
+.agent-connection summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.agent-connection summary::after {
+  content: '⌄';
+}
+.agent-connection[open] summary::after {
+  content: '⌃';
+}
+.agent-connection summary small {
+  margin-left: auto;
+}
+@media (min-width: 1050px) {
+  .server-grid.single .server-content {
+    grid-template-columns: minmax(255px, 0.75fr) minmax(0, 1.3fr);
+    gap: clamp(20px, 4vw, 70px);
+  }
+  .server-grid.single .server-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 671px) and (max-width: 1199px) {
+  .overview-actions:has(.btn:nth-child(6)) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 670px) {
+  .server-grid .card.pad {
+    padding: 16px;
+  }
+  .server-actions,
+  .overview-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .server-actions .btn,
+  .overview-actions .btn {
+    padding: 9px;
+    font-size: 0.86rem;
+    gap: 6px;
+    min-height: 44px;
+  }
+  .server-actions .btn:only-child,
+  .overview-actions .btn:only-child {
+    grid-column: 1/-1;
+    max-width: 100%;
+  }
+}
+@media (max-width: 385px) {
+  .server-actions .btn,
+  .overview-actions .btn {
+    gap: 5px;
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 359px) {
+  .server-actions .btn svg,
+  .overview-actions .btn svg {
+    display: none;
+  }
+}
+
+.ssh-pub-file {
+  position: relative;
+  cursor: pointer;
+}
+.ssh-pub-file input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+}
+.ssh-pub-file:focus-within {
+  outline: 2px solid var(--identity);
+  outline-offset: 3px;
+}
+[data-key-fingerprint] code,
+#ssh-profile code {
+  display: block;
+  font-size: 0.84rem;
+  white-space: normal;
+}
+.ssh-offer h1 {
+  font-size: 1.45rem;
+  line-height: 1.3;
+}
+.ssh-offer .field textarea {
+  min-height: 82px;
+}
+
+.revision-detail summary {
+  color: var(--identity);
+  font: inherit;
+}
+.revision-detail code {
+  display: block;
+  white-space: normal;
+  margin-top: 6px;
+  user-select: all;
+  font-size: 0.86rem;
+}
+.client-entry {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.client-entry small {
+  flex: 1 1 152px;
+}
+#inbox .notice-body .notice-full code {
+  white-space: normal;
+}

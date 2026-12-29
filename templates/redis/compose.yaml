@@ -1,0 +1,30 @@
+x-arivo:
+  name: "Redis"
+  category: "Базы данных"
+  about: "Кеш и очереди с паролем и журналом AOF."
+  docs: "https://hub.docker.com/_/redis"
+  version: "8.8.6"
+  cpu: 1
+  memory: 256
+  disk: 1
+  port: 0
+  ports: [{"host":6379,"target":6379,"protocol":"tcp","public":false}]
+  secrets: ["REDIS_PASSWORD"]
+  notice: "Пользователь default. Порт доступен только на сервере."
+
+services:
+  app:
+    image: redis:8.8.6-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        printf 'requirepass %s\nappendonly yes\n' "$$REDIS_PASSWORD" > /data/redis.conf
+        exec /usr/local/bin/docker-entrypoint.sh redis-server /data/redis.conf
+    volumes: [data:/data]
+volumes:
+  data: {}

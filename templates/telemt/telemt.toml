@@ -1,0 +1,25 @@
+[general]
+use_middle_proxy = false
+log_level = "silent"
+
+[general.modes]
+classic = false
+secure = true
+tls = false
+
+[general.links]
+show = []
+
+[server]
+port = 8443
+
+[server.api]
+enabled = true
+listen = "127.0.0.1:9091"
+whitelist = ["127.0.0.1/32"]
+
+[[server.listeners]]
+ip = "0.0.0.0"
+
+[access.users]
+owner = "${TG_SECRET:?}"

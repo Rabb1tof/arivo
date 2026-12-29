@@ -1,0 +1,344 @@
+.careGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 18px;
+}
+.spaceHead small {
+  font-size: 0.875rem;
+}
+.largeAmount {
+  font-size: 2rem;
+  font-weight: 650;
+  letter-spacing: -0.9px;
+}
+.spaceBar {
+  display: flex;
+  height: 10px;
+  border-radius: 20px;
+  overflow: hidden;
+  background: var(--line);
+}
+.spaceBar i,
+.spaceBar b {
+  display: block;
+  height: 100%;
+}
+.spaceBar i {
+  background: var(--blue);
+}
+.spaceBar b {
+  background: var(--green);
+}
+.diskLegend {
+  font-size: 0.91rem;
+  color: var(--soft);
+}
+.cleanRow,
+.cleanFile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 17px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 0.915rem;
+}
+.cleanRow small,
+.cleanFile small {
+  display: block;
+  margin-top: 3px;
+}
+.cleanRow .badge {
+  height: 36px;
+  width: 36px;
+}
+.cleanAmount {
+  text-align: right;
+  white-space: nowrap;
+}
+.protect {
+  color: var(--green);
+  padding: 16px 0 0;
+}
+.protect:hover {
+  text-decoration: underline;
+}
+.cleanFile {
+  padding: 10px 0;
+  cursor: pointer;
+  font-size: 0.88rem;
+}
+.cleanFile input {
+  accent-color: var(--cta);
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+.washLink p {
+  margin-top: 5px;
+}
+@media (max-width: 1150px) {
+  .careGrid .cleanRow .badge {
+    display: none;
+  }
+  .careGrid .pad {
+    padding: 18px;
+  }
+}
+@media (max-width: 830px) {
+  .careGrid .automatic {
+    order: -1;
+  }
+  .careGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .careGrid .cleanRow .badge {
+    display: grid;
+  }
+}
+@media (max-width: 560px) {
+  .careGrid .cleanRow .badge {
+    display: none;
+  }
+  .cleanRow {
+    gap: 7px;
+  }
+  .careGrid .pad {
+    padding: 15px;
+  }
+  .cleanRow small {
+    font-size: 0.8rem;
+  }
+  .cleanRow b {
+    font-size: 0.875rem;
+  }
+  .diskLegend {
+    font-size: 0.85rem;
+    gap: 5px;
+  }
+  .spaceHead .actions {
+    width: 100%;
+  }
+  .washLink .grow {
+    flex-basis: 100%;
+  }
+  .cleanFile {
+    gap: 8px;
+  }
+  .cleanFile b {
+    font-size: 0.83rem;
+  }
+  .careGrid h2 {
+    font-size: 1.04rem;
+  }
+  .spaceHead .actions .btn {
+    padding-inline: 7px;
+  }
+}
+
+.keep-days {
+  width: 106px;
+  flex-shrink: 0;
+}
+.cleanChoice .row {
+  color: var(--text);
+  font-weight: 550;
+  line-height: 1.35;
+}
+.cleanChoice .switch {
+  flex: none;
+}
+.cleanChoice [hidden],
+#schedule-fields[hidden],
+#schedule-warning[hidden],
+#clean-stale:empty,
+[data-draft]:empty {
+  display: none;
+}
+.clean-review {
+  white-space: pre-line;
+}
+.clean-scope {
+  display: block;
+  padding-top: 12px;
+}
+.clean-folders,
+.clean-last {
+  padding-top: 14px;
+}
+.clean-last {
+  border-top: 1px solid var(--rule);
+}
+.clean-folder {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+}
+.clean-folder-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  gap: 12px;
+}
+.clean-folder input,
+.clean-folder select {
+  min-width: 0;
+}
+#modal:has([data-form='clean']),
+#modal:has([data-clean-preview]) {
+  width: min(720px, 94vw);
+}
+#modal[open]:has([data-form='clean']) {
+  width: min(930px, 94vw);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+#modal [data-form='clean'] {
+  min-height: 0;
+  gap: 0;
+  display: flex;
+  flex-direction: column;
+}
+.clean-sources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 26px;
+}
+.clean-settings-body {
+  overflow: auto;
+  min-height: 0;
+  padding: 4px 12px 12px 2px;
+}
+.clean-controls {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.clean-controls [hidden] {
+  display: none;
+}
+.cleanChoice .keep-days {
+  width: 78px;
+}
+.cleanChoice .keep-days input {
+  padding-inline: 8px;
+}
+.cleanChoice .grow .row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+.cleanChoice .row .switch {
+  margin-top: 0;
+}
+.cleanChoice .grow {
+  min-width: 0;
+}
+.cleanChoice small {
+  margin-top: 7px;
+  line-height: 1.45;
+}
+.cleanRow.cleanChoice {
+  padding-block: 14px;
+}
+.clean-folder-top {
+  grid-template-columns: minmax(0, 1fr) 68px;
+}
+@media (max-width: 850px) {
+  .clean-sources {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+}
+@media (max-width: 560px) {
+  #schedule-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  #modal:has([data-form='clean']) .mb {
+    margin-bottom: 10px;
+  }
+  .clean-settings-body {
+    padding-right: 2px;
+  }
+  .cleanChoice .keep-days {
+    width: 64px;
+  }
+  .cleanChoice .grow .row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 7px;
+    overflow-wrap: anywhere;
+  }
+  .cleanChoice .grow .switch {
+    height: 20px;
+    width: 36px;
+  }
+  .clean-controls {
+    padding: 10px 0;
+  }
+}
+[data-draft]:not(:empty) {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+.cleanFile > :last-child {
+  text-align: right;
+  max-width: 35%;
+}
+@media (max-width: 520px) {
+  .keep-days {
+    width: 82px;
+  }
+  .cleanChoice .row {
+    font-size: 0.875rem;
+  }
+  .clean-folder-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .clean-controls .btn {
+    flex-grow: 1;
+  }
+  .cleanFile > :last-child {
+    font-size: 0.8rem;
+  }
+}
+.cleanRow > .grow > label {
+  flex-wrap: wrap;
+}
+
+.disk-group {
+  border-top: 1px solid var(--rule);
+}
+.disk-group > summary {
+  cursor: pointer;
+  padding-block: 12px;
+  font-weight: 600;
+}
+.disk-group p,
+.disk-group small,
+.clean-confirm {
+  display: block;
+  margin-block: 4px;
+  overflow-wrap: anywhere;
+}
+.disk-amount {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.disk-points {
+  max-height: min(45vh, 28rem);
+  overflow: auto;
+}
+.cleanFile input {
+  flex-shrink: 0;
+}
+@media (max-width: 620px) {
+  .disk-area .grow {
+    min-width: 40%;
+  }
+  .disk-area .actions {
+    flex-basis: 100%;
+  }
+}

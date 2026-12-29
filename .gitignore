@@ -1,0 +1,11 @@
+/target/
+/dist/
+/.state/
+*.sqlite*
+*.pem
+.env
+node_modules/
+__pycache__/
+.owner-fixture
+*.profraw
+*.profdata

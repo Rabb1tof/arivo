@@ -1,0 +1,433 @@
+//! One SQLite connection shared by bounded blocking operations. No DB lock
+//! crosses an await, including while a slow HTTP client consumes a response.
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::now;
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+    pending: Arc<Semaphore>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let c = Connection::open(path)?;
+        c.busy_timeout(Duration::from_secs(2))?;
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+            PRAGMA cache_size=-256; PRAGMA mmap_size=0;
+            PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576;
+            PRAGMA trusted_schema=OFF;",
+        )?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure!(version <= 6, "Database is newer than this binary");
+        if version == 0 {
+            c.execute_batch(include_str!("../schema.sql"))?;
+        }
+        if version < 2 {
+            c.execute_batch(include_str!("../migrations/002-deliveries.sql"))?;
+        }
+        if version < 3 {
+            c.execute_batch(include_str!("../migrations/003-project-events.sql"))?;
+        }
+        if version < 4 {
+            c.execute_batch(include_str!("../migrations/004-audit.sql"))?;
+        }
+        if version < 5 {
+            c.execute_batch(include_str!("../migrations/005-requests.sql"))?;
+        }
+        if version < 6 {
+            c.execute_batch(include_str!("../migrations/006-changes.sql"))?;
+        }
+        // Partial indexes do not bloat unrelated settings. Receipt bodies and
+        // keys remain unchanged so a past request cannot be executed twice.
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS receipt_recent
+                ON kv(json_extract(v,'$.created') DESC,k) WHERE k GLOB 'receipt:*';
+           CREATE INDEX IF NOT EXISTS receipt_by_actor
+                ON kv(json_extract(v,'$.actor_id'),json_extract(v,'$.created') DESC,k)
+                WHERE k GLOB 'receipt:*';
+           CREATE INDEX IF NOT EXISTS receipt_pending
+                ON kv(json_extract(v,'$.boot'),json_extract(v,'$.expires'))
+                WHERE k GLOB 'receipt:*' AND json_extract(v,'$.state')='pending';",
+        )?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(c)),
+            pending: Arc::new(Semaphore::new(32)),
+        })
+    }
+
+    pub async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self
+            .pending
+            .clone()
+            .try_acquire_owned()
+            .context("Очередь базы данных заполнена")?;
+        self.with_permit(permit, f).await
+    }
+
+    // The operation has already run. Wait for a normal slot rather than
+    // dropping its result if unrelated reads have filled the queue.
+    pub(crate) async fn finish_write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self.pending.clone().acquire_owned().await?;
+        self.with_permit(permit, f).await
+    }
+
+    pub(crate) async fn finish_operation(
+        &self,
+        id: String,
+        fingerprint: String,
+        record: Value,
+    ) -> Result<()> {
+        self.finish_write(move |c| {
+            ensure!(
+                c.execute(
+                    "UPDATE operations SET result=? WHERE id=? AND fingerprint=? AND result IS NULL",
+                    params![record.to_string(), id, fingerprint],
+                )? == 1,
+                "Не удалось записать результат задания"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn with_permit<T: Send + 'static>(
+        &self,
+        permit: OwnedSemaphorePermit,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let db = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            let mut connection = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("SQLite unavailable"))?;
+            f(&mut connection)
+        })
+        .await?
+    }
+
+    pub async fn load<T: DeserializeOwned + Send + 'static>(&self, key: &str) -> Result<Option<T>> {
+        let key = key.to_owned();
+        self.run(move |c| get(c, &key)).await
+    }
+    pub async fn save(&self, key: &str, value: &impl Serialize) -> Result<()> {
+        let key = key.to_owned();
+        let data = serde_json::to_string(value)?;
+        self.run(move |c| {
+            put_raw(c, &key, &data)?;
+            Ok(())
+        })
+        .await
+    }
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        let key = key.to_owned();
+        self.run(move |c| {
+            c.execute("DELETE FROM kv WHERE k=?1", [key])?;
+            Ok(())
+        })
+        .await
+    }
+    pub async fn list<T: DeserializeOwned + Send + 'static>(&self, prefix: &str) -> Result<Vec<T>> {
+        let prefix = prefix.to_string() + "%";
+        self.run(move |c| {
+            let mut s = c.prepare("SELECT v FROM kv WHERE k LIKE ?1 ORDER BY k")?;
+            let result = s.query_map([prefix], |r| r.get::<_, String>(0))?;
+            result.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        })
+        .await
+    }
+
+    pub async fn audit(&self, category: &str, message: impl Into<String>) -> Result<()> {
+        self.record(category, None, message).await
+    }
+
+    // Persist the recovery time and system actor. The request discovering
+    // these events may come from a different owner session or an observer.
+    pub(crate) async fn import_rollbacks(
+        &self,
+        rows: Vec<crate::netchange::Rollback>,
+    ) -> Result<Vec<String>> {
+        self.run(move|c|{
+            let tx=c.transaction()?;
+            let mut ids=Vec::new();
+            for row in rows {
+                tx.execute(
+                    "INSERT INTO events(ts,kind,message,target,actor,outcome,method)
+                     SELECT ?1,'network',?2,?3,'system','done','Восстановление сети'
+                     WHERE NOT EXISTS (SELECT 1 FROM events WHERE target=?3 AND kind='network' AND actor='system')",
+                    params![row.time,row.summary,format!("network-rollback:{}",row.id)]
+                )?;
+                ids.push(row.id);
+            }
+            tx.execute("DELETE FROM events WHERE id<=(SELECT max(id) FROM events)-4096 OR ts<?1",
+                [now()-90*86400])?;
+            tx.commit()?;
+            Ok(ids)
+        }).await
+    }
+
+    pub async fn record(
+        &self,
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        self.record_change(category, subject, message, Value::Null)
+            .await
+    }
+
+    pub(crate) async fn record_change(
+        &self,
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: impl Into<String>,
+        changes: Value,
+    ) -> Result<()> {
+        let write = Self::event_writer(category, subject, message.into(), changes);
+        self.run(move |c| write(c)).await
+    }
+
+    // Capture the same trace fields and retention policy for events added
+    // inside an existing transaction. No database lock crosses an await.
+    pub(crate) fn event_writer(
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: String,
+        changes: Value,
+    ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
+        let change = (!changes.is_null())
+            .then(|| changes.to_string())
+            .filter(|s| s.len() <= 12 * 1024);
+        let (target, actor, outcome) = subject.map_or((None, None, None), |(id, who, state)| {
+            (Some(id.to_owned()), Some(who), Some(state))
+        });
+        let (kind, what) = (category.to_owned(), message);
+        let trace = if actor == Some("observed") {
+            crate::trace::Trace::default()
+        } else {
+            crate::trace::Trace::current()
+        };
+        let actor = actor.or(trace.login.as_ref().map(|_| "owner"));
+        let outcome = outcome.or_else(|| {
+            actor.map(|_| {
+                if category == "error" {
+                    "failed"
+                } else {
+                    "done"
+                }
+            })
+        });
+        move |c| {
+            c.execute(
+                "INSERT INTO events(ts,kind,message,target,actor,outcome,ip,login,client,method,reason,changes)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![now(),kind,what.chars().take(640).collect::<String>(),target,actor,outcome,
+                    trace.ip.map(|ip|ip.to_string()),trace.login,trace.client,trace.method,trace.reason,change],
+            )?;
+            // Event count and age both bound storage, even during an incident.
+            if c.last_insert_rowid() % 64 == 0 {
+                c.execute(
+                    "DELETE FROM events WHERE id<=?1 OR ts<?2",
+                    params![c.last_insert_rowid() - 4096, now() - 90 * 86400],
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    pub async fn events(&self, kind: Option<String>, count: u32) -> Result<Vec<Value>> {
+        self.event_list(kind, None, count, None).await
+    }
+    pub async fn security_summary(&self) -> Result<Value> {
+        self.run(|c| {
+            let mut query=c.prepare_cached("SELECT
+                COUNT(*) FILTER(WHERE outcome='done' OR (outcome IS NULL AND message LIKE 'Вход владельца%')),
+                COUNT(*) FILTER(WHERE outcome='failed' OR (outcome IS NULL AND message LIKE 'Неудачная попытка%')),
+                MAX(ts)
+                FROM events WHERE kind='security' AND ts>=?1 AND
+                  (target='login' OR (target IS NULL AND (message LIKE 'Вход владельца%' OR message LIKE 'Неудачная попытка%')))")?;
+            Ok(query.query_row([now()-86400],|row|Ok(json!({
+                "accepted":row.get::<_,u32>(0)?,
+                "denied":row.get::<_,u32>(1)?,
+                "latest":row.get::<_,Option<i64>>(2)?
+            })))?)
+        }).await
+    }
+    pub async fn event_list(
+        &self,
+        kind: Option<String>,
+        target: Option<String>,
+        count: u32,
+        after: Option<i64>,
+    ) -> Result<Vec<Value>> {
+        self.run(move |c| {
+            // Advance from the oldest unread row, retaining newest-first API order.
+            let order = if after.is_some() { "ASC" } else { "DESC" };
+            let mut s = c.prepare_cached(&format!(
+                "SELECT id,ts,kind,message,target,actor,outcome,ip,login,client,method,reason FROM events
+                WHERE id>?4 AND (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR target=?2)
+                ORDER BY id {order} LIMIT ?3",
+            ))?;
+            let rows = s.query_map(params![kind, target, count.clamp(1, 500), after.unwrap_or(0)], |r| {
+                Ok(json!({
+                    "id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,
+                    "kind":r.get::<_,String>(2)?,"message":r.get::<_,String>(3)?,
+                    "target":r.get::<_,Option<String>>(4)?, "actor":r.get::<_,Option<String>>(5)?,
+                    "outcome":r.get::<_,Option<String>>(6)?,
+                    "ip":r.get::<_,Option<String>>(7)?,"login":r.get::<_,Option<String>>(8)?,
+                    "client":r.get::<_,Option<String>>(9)?,"method":r.get::<_,Option<String>>(10)?,
+                    "reason":r.get::<_,Option<String>>(11)?
+                }))
+            })?;
+            let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            if after.is_some() {
+                page.reverse();
+            }
+            Ok(page)
+        })
+        .await
+    }
+}
+
+pub fn get<T: DeserializeOwned>(c: &Connection, key: &str) -> Result<Option<T>> {
+    let raw = c
+        .query_row("SELECT v FROM kv WHERE k=?1", [key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?;
+    raw.map(|s| serde_json::from_str(&s).map_err(Into::into))
+        .transpose()
+}
+pub fn put(c: &Connection, key: &str, value: &impl Serialize) -> Result<()> {
+    put_raw(c, key, &serde_json::to_string(value)?)
+}
+fn put_raw(c: &Connection, key: &str, data: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        params![key, data],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn operation_result_waits_for_a_slot_without_admitting_more_work() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        db.run(|c| {
+            c.execute(
+                "INSERT INTO operations(id,ts,fingerprint) VALUES('id',1,'hash')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert!(
+            db.finish_operation("id".into(), "other".into(), json!({"ok":false}))
+                .await
+                .is_err()
+        );
+        let held = db.pending.clone().acquire_many_owned(32).await?;
+        assert!(db.run(|_| Ok(())).await.is_err());
+        let finish = db.finish_operation("id".into(), "hash".into(), json!({"ok":true}));
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            result = &mut finish => panic!("operation skipped the busy queue: {result:?}"),
+            _ = std::future::ready(()) => (),
+        }
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), finish).await??;
+        assert!(
+            db.finish_operation("id".into(), "hash".into(), json!({"ok":false}))
+                .await
+                .is_err()
+        );
+        let result: String = db
+            .run(|c| {
+                Ok(
+                    c.query_row("SELECT result FROM operations WHERE id='id'", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .await?;
+        assert_eq!(serde_json::from_str::<Value>(&result)?, json!({"ok":true}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upgrade_preserves_legacy_events_and_filters_exact_subjects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("legacy.sqlite");
+        let db = Connection::open(&file)?;
+        db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute_batch(include_str!("../migrations/002-deliveries.sql"))?;
+        db.execute(
+            "INSERT INTO events(ts,kind,message) VALUES(1,'deploy','app:dev')",
+            [],
+        )?;
+        drop(db);
+        let db = Store::open(&file)?;
+        db.record("project", Some(("app:dev", "owner", "done")), "first")
+            .await?;
+        db.record(
+            "project",
+            Some(("app:development", "owner", "done")),
+            "other",
+        )
+        .await?;
+        db.record("deploy", Some(("app:dev", "git", "failed")), "second")
+            .await?;
+        let items = db
+            .event_list(None, Some("app:dev".into()), 20, None)
+            .await?;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["actor"], "git");
+        assert_eq!(items[0]["outcome"], "failed");
+        assert_eq!(items[1]["message"], "first");
+        assert_eq!(db.events(None, 20).await?.len(), 4);
+        assert!(db.events(Some("deploy".into()), 20).await?[1]["target"].is_null());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn database_survives_restart_and_rejects_future_schema() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("arivo.sqlite");
+        let s = Store::open(&file)?;
+        s.save("config", &vec![1, 2]).await?;
+        s.audit("service", "heartbeat").await?;
+        drop(s);
+        let s = Store::open(&file)?;
+        assert_eq!(s.load::<Vec<u8>>("config").await?, Some(vec![1, 2]));
+        assert_eq!(
+            s.events(Some("service".into()), 20).await?[0]["message"],
+            "heartbeat"
+        );
+        s.run(|c| Ok(c.execute_batch("PRAGMA user_version=101")?))
+            .await?;
+        drop(s);
+        assert!(Store::open(&file).is_err());
+        Ok(())
+    }
+}

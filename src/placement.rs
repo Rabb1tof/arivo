@@ -1,0 +1,1089 @@
+//! Hub coordination for a new deployment, a copy, or an explicitly confirmed move.
+//! Review receipts are bounded and non-secret. Configurations (including variables)
+//! are re-read when confirmed, never sent back to the browser or written to a hub job.
+use crate::{
+    deploy::{Config, Deployment, Method},
+    fleet::Fleet,
+    node::Node,
+    now,
+    trace::Trace,
+    util::{digest, field, text},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+#[path = "migration.rs"]
+mod migration;
+
+#[derive(Default, Clone)]
+pub struct Placements(
+    Arc<Mutex<VecDeque<Plan>>>,
+    Arc<Mutex<BTreeMap<String, ExternalReview>>>,
+);
+
+struct ExternalReview {
+    ticket: Uuid,
+    checked: std::time::Instant,
+    stamp: String,
+}
+
+impl ExternalReview {
+    fn allows(&self, stamp: &str, data: &Value) -> bool {
+        data["confirm_external"] == true
+            && data["external_ticket"] == json!(self.ticket)
+            && self.checked.elapsed().as_secs() < 180
+            && self.stamp == stamp
+    }
+}
+
+const VERIFY_EXTERNAL: &str = "Внешний прокси требует ручной проверки. Владельцу нужно открыть размещение в панели, проверить адреса назначения и отдельно подтвердить остановку. Источник продолжает работать";
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Deploy,
+    Copy,
+    Move,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Review {
+    mode: Mode,
+    targets: Vec<String>,
+    config: Option<Config>,
+    source: Option<String>,
+    instance: Option<String>,
+    #[serde(default)]
+    data_ready: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct Step {
+    node: String,
+    name: String,
+    request_id: String,
+    state: &'static str,
+    message: String,
+    changes: usize,
+    #[serde(skip)]
+    review: Value,
+    #[serde(skip)]
+    builds: Option<String>,
+    #[serde(skip)]
+    preview: Option<String>,
+    #[serde(skip)]
+    receipt: Option<String>,
+    #[serde(skip)]
+    release: String,
+}
+
+#[derive(Serialize, Clone)]
+struct Plan {
+    id: String,
+    instance: String,
+    mode: Mode,
+    method: Method,
+    source: Option<String>,
+    #[serde(skip)]
+    source_running: bool,
+    created: i64,
+    targets: Vec<Step>,
+    state: &'static str,
+    variables: usize,
+    publish: u16,
+    ports: Vec<crate::deploy::ContainerPort>,
+    domains: Vec<String>,
+    health: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    revision: String,
+    #[serde(skip)]
+    fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration: Option<migration::Details>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    parallel_required: bool,
+}
+
+pub(crate) fn reviewed_builds(preview: &Value) -> Result<Option<String>> {
+    if preview["build_review"].is_null() {
+        return Ok(None);
+    }
+    let hash = text(preview, "build_review")?;
+    ensure!(
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
+        "Агент не подтвердил состав сборки"
+    );
+    Ok(Some(hash.into()))
+}
+
+pub(crate) fn identity(item: &Deployment) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&(
+        &item.config,
+        &item.runtime.release,
+        item.runtime.changed,
+        item.runtime.running,
+        &item.runtime.revision,
+    ))?))
+}
+
+async fn command(
+    node: &Node,
+    fleet: &Fleet,
+    server: &str,
+    op: &str,
+    mut data: Value,
+) -> Result<Value> {
+    if data["request_id"].is_null() {
+        data["request_id"] = json!(Uuid::new_v4().to_string());
+    }
+    if server == "local" {
+        node.call(op, data).await
+    } else {
+        fleet.call(server, op, &data).await
+    }
+}
+
+fn validate_placement(cfg: &Config) -> Result<()> {
+    cfg.validate()?;
+    ensure!(
+        cfg.dns.is_none(),
+        "Для DNS укажите интерфейс и клиентов отдельно на целевом сервере"
+    );
+    ensure!(
+        cfg.template != "headscale",
+        "Для Headscale создайте отдельный экземпляр через каталог и выберите новый домен"
+    );
+    Ok(())
+}
+
+const UNCERTAIN_SOURCE: &str =
+    "Состояние источника не подтверждено. Сначала сверьте исходный инстанс или остановите его";
+
+pub(crate) async fn checked_source(node: &Node, id: &str) -> Result<Deployment> {
+    let item = node.deployment(id).await?;
+    ensure!(
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+        UNCERTAIN_SOURCE
+    );
+    if item.config.port == 0 {
+        let _slot = node.write_slot().await?;
+        let verified = node
+            .broker
+            .run(crate::broker::Task::CheckWorkerSource {
+                id: id.into(),
+                identity: identity(&item)?,
+            })
+            .await?;
+        ensure!(verified == true, UNCERTAIN_SOURCE);
+    }
+    Ok(item)
+}
+
+async fn config_for(
+    node: &Node,
+    fleet: &Fleet,
+    source: Option<&str>,
+    id: Option<&str>,
+    draft: Option<Config>,
+) -> Result<(Config, String, String, bool)> {
+    if let Some(server) = source {
+        ensure!(
+            draft.is_none(),
+            "Параметры переноса берутся с исходного сервера"
+        );
+        let instance = id.context("Выберите исходный инстанс")?;
+        let item = if server == "local" {
+            checked_source(node, instance).await?
+        } else {
+            fleet.transfer_source(server, instance).await?
+        };
+        // A legacy agent may have sent a pending manifest without checking it.
+        ensure!(
+            !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+            UNCERTAIN_SOURCE
+        );
+        let mark = identity(&item)?;
+        let mut cfg = item.config;
+        cfg.automatic = false;
+        validate_placement(&cfg)?;
+        ensure!(cfg.id() == instance, "Исходный инстанс изменился");
+        Ok((cfg, mark, item.runtime.revision, item.runtime.running))
+    } else {
+        let mut cfg = draft.context("Проверьте параметры проекта")?;
+        cfg.automatic = false;
+        validate_placement(&cfg)?;
+        let mark = digest(serde_json::to_vec(&cfg)?);
+        Ok((cfg, mark, String::new(), false))
+    }
+}
+
+fn server_name(nodes: &Value, id: &str) -> Result<String> {
+    let s = nodes
+        .as_array()
+        .and_then(|list| list.iter().find(|n| n["id"] == id))
+        .context("Сервер не подключён")?;
+    let name = s["name"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| field(&s["snapshot"]["host"], "name"));
+    ensure!(s["online"] == true, "Нет связи · {name}");
+    ensure!(s["control"] == true, "Разрешено только наблюдение · {name}");
+    ensure!(
+        semver::Version::parse(field(s, "version"))
+            .is_ok_and(|v| v >= semver::Version::new(0, 2, 0)),
+        "Обновите агент {name} до 0.2.0 или новее"
+    );
+    Ok(name.to_owned())
+}
+
+fn display_error(e: &anyhow::Error, cfg: &Config) -> String {
+    let mut msg = e.to_string();
+    for value in cfg.env.values().filter(|s| !s.is_empty()) {
+        msg = msg.replace(value, "•••");
+    }
+    msg.chars().take(360).collect()
+}
+
+fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
+    ensure!(
+        out["id"] == id
+            && out["runtime"]["running"] == true
+            && out["runtime"]["publication_pending"] != true
+            && out["runtime"]["unknown"] != true
+            && field(&out["runtime"], "recovery").is_empty(),
+        "Сервер не подтвердил запуск"
+    );
+    ensure!(
+        revision.is_empty() || out["runtime"]["revision"] == revision,
+        "Сервер не подтвердил ожидаемую ревизию Git"
+    );
+    let release = text(&out["runtime"], "release")?;
+    ensure!(
+        release.len() == 32 && release.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Не подтверждён релиз инстанса"
+    );
+    Ok(release.to_owned())
+}
+
+fn private_containers(
+    method: Method,
+    domains: &[String],
+    publish: u16,
+    ports: &[crate::deploy::ContainerPort],
+) -> bool {
+    method != Method::Systemd
+        && domains.is_empty()
+        && publish == 0
+        && !ports.iter().any(|port| port.public)
+}
+
+pub(crate) fn require_image_proof(version: &str) -> Result<()> {
+    let required = semver::Version::parse("0.18.0-rc.2")?;
+    ensure!(
+        semver::Version::parse(version).is_ok_and(|v| v >= required),
+        "Для переноса контейнеров без публичных адресов обновите агент назначения до 0.18.0-rc.2 или новее. Для независимого запуска выберите копирование"
+    );
+    Ok(())
+}
+
+fn check_move_destination(nodes: &Value, id: &str) -> Result<()> {
+    if id != "local" {
+        let row = nodes
+            .as_array()
+            .and_then(|list| list.iter().find(|r| r["id"] == id))
+            .context("Сервер не подключён")?;
+        require_image_proof(field(row, "version"))?;
+    }
+    Ok(())
+}
+
+impl Plan {
+    fn confirm(&self, op: &str, data: &Value) -> Result<()> {
+        ensure!(
+            self.migration.is_none(),
+            "Подтвердите перенос данных через его собственный план"
+        );
+        match op {
+            "placement-start" => ensure!(
+                self.state != "review"
+                    || !self.parallel_required
+                    || data["confirm_parallel"] == true,
+                "Подтвердите второй запуск фонового процесса"
+            ),
+            "placement-stop" => ensure!(
+                data["confirm_stop"] == true,
+                "Подтвердите остановку исходного инстанса"
+            ),
+            _ => bail!("Неизвестная операция"),
+        }
+        Ok(())
+    }
+
+    async fn verify_destination(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        step: &Step,
+        release: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let public =
+            !self.domains.is_empty() || self.publish != 0 || self.ports.iter().any(|p| p.public);
+        let current = step.node == "local"
+            || fleet
+                .connected_version(&step.node)
+                .await
+                .is_some_and(|v| (v.major, v.minor) >= (0, 18));
+        ensure!(
+            current || !public,
+            "Для проверки публикации обновите агент назначения до версии 0.18 или новее. Источник продолжает работать"
+        );
+        let needs_image_proof =
+            private_containers(self.method, &self.domains, self.publish, &self.ports);
+        let upgrade = "Обновите агент назначения до 0.18.0-rc.2 или новее для проверки образов. Источник продолжает работать";
+        ensure!(current || !needs_image_proof, upgrade);
+        let mut query = json!({"id":self.instance,"release":release});
+        if current {
+            query["expected_publication"] = json!([self.domains, self.publish, self.ports]);
+            if !self.domains.is_empty() || needs_image_proof {
+                query["review_external"] = json!(true);
+            }
+        }
+        let verified = command(node, fleet, &step.node, "verify-instance", query).await?;
+        if needs_image_proof {
+            // Previous agents only confirmed the process name for private
+            // workers. Never stop the source on such an acknowledgement.
+            ensure!(
+                verified["verified"] == true && verified["images_verified"] == true,
+                upgrade
+            );
+            return Ok(None);
+        }
+        if self.domains.is_empty() {
+            ensure!(
+                verified == true,
+                "Новый инстанс не подтвердил готовность. Источник продолжает работать"
+            );
+            return Ok(None);
+        }
+        let proof = field(&verified, "publication");
+        ensure!(
+            verified["verified"] == true
+                && proof.len() == 64
+                && proof.bytes().all(|v| v.is_ascii_hexdigit()),
+            "Агент не подтвердил тип публикации. Обновите агент назначения и повторите проверку. Источник продолжает работать"
+        );
+        let external: Vec<String> = serde_json::from_value(verified["external"].clone())
+            .context("Не удалось проверить маршруты назначения")?;
+        ensure!(
+            external.iter().all(|name| self.domains.contains(name))
+                && external.iter().collect::<BTreeSet<_>>().len() == external.len(),
+            "Состав внешних адресов изменился. Источник продолжает работать"
+        );
+        let stamp = digest(serde_json::to_vec(&(
+            &self.id,
+            &self.instance,
+            &step.node,
+            release,
+            proof,
+            &external,
+        ))?);
+        Ok((!external.is_empty()).then_some((stamp, external)))
+    }
+
+    fn summarize(&mut self) {
+        self.state = if self.targets.iter().any(|t| t.state == "running") {
+            "running"
+        } else if self.targets.iter().any(|t| t.state == "unknown") {
+            "unknown"
+        } else if self.targets.iter().all(|t| t.state == "done") {
+            "done"
+        } else if self.targets.iter().all(|t| t.state == "failed") {
+            "failed"
+        } else {
+            "partial"
+        }
+    }
+
+    async fn confirm_target(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        step: &Step,
+    ) -> Result<Option<String>> {
+        ensure!(
+            fleet
+                .connected_version(&step.node)
+                .await
+                .is_some_and(|v| (v.major, v.minor) >= (0, 17)),
+            "Для сверки нужен агент версии 0.17 или новее"
+        );
+        let fingerprint = step.receipt.as_ref().context("Нет отпечатка запроса")?;
+        let answer = fleet.care_receipt(&step.node,&json!({
+            "action":"placement-deploy",
+            "payload":{"request_id":step.request_id,"id":self.instance,"fingerprint":fingerprint}
+        })).await?;
+        if answer["state"] == "not_started" {
+            return Ok(None);
+        }
+        ensure!(
+            answer["state"] == "done",
+            "Нет окончательного ответа агента"
+        );
+        let release = confirmed_release(&answer["result"], &self.instance, &self.revision)?;
+        self.verify_destination(node, fleet, step, &release).await?;
+        Ok(Some(release))
+    }
+}
+
+impl Placements {
+    // Lost acknowledgements may only trigger reads. A matching instance name
+    // alone is insufficient: use the agent's exact request ID and fingerprint,
+    // the release it returned, then the live process and its health check.
+    async fn reconcile(&self, node: &Node, fleet: &Fleet, plan: &Plan) -> Result<Value> {
+        let mut checks = Vec::new();
+        for (index, step) in plan.targets.iter().enumerate() {
+            if step.state == "unknown" && step.receipt.is_some() {
+                checks.push(async move {
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        plan.confirm_target(node, fleet, step),
+                    )
+                    .await;
+                    (index, result)
+                });
+            }
+        }
+        if checks.is_empty() {
+            return Ok(serde_json::to_value(plan)?);
+        }
+        let answers = futures_util::future::join_all(checks).await;
+        let mut list = self.0.lock().unwrap();
+        let saved = list
+            .iter_mut()
+            .find(|p| p.id == plan.id)
+            .context("План недоступен")?;
+        for (index, answer) in answers {
+            let Ok(Ok(release)) = answer else { continue };
+            let target = &mut saved.targets[index];
+            if target.state != "unknown" || target.request_id != plan.targets[index].request_id {
+                continue;
+            }
+            if let Some(release) = release {
+                target.release = release;
+                target.state = "done";
+                target.message =
+                    "Агент подтвердил запуск. Текущий релиз и работа служб проверены".into();
+            } else {
+                target.state = "failed";
+                target.message = "Агент подтвердил отказ до запуска".into();
+            }
+            target.receipt = None;
+            saved.summarize();
+        }
+        Ok(serde_json::to_value(saved)?)
+    }
+
+    async fn review(&self, node: &Node, fleet: &Fleet, input: Review) -> Result<Value> {
+        ensure!(
+            (1..=16).contains(&input.targets.len()),
+            "Выберите от 1 до 16 серверов"
+        );
+        ensure!(
+            input.targets.iter().collect::<BTreeSet<_>>().len() == input.targets.len(),
+            "Серверы повторяются"
+        );
+        if input.mode == Mode::Deploy {
+            ensure!(
+                input.source.is_none() && input.instance.is_none(),
+                "Проверьте источник запуска"
+            );
+        } else {
+            ensure!(
+                input.data_ready,
+                "Подтвердите готовность томов и БД на новом сервере"
+            );
+            ensure!(
+                input.mode != Mode::Move || input.targets.len() == 1,
+                "Для переноса выберите один сервер"
+            );
+            let source = input.source.as_ref().context("Выберите исходный сервер")?;
+            ensure!(!input.targets.contains(source), "Выберите другой сервер");
+        }
+        let nodes = fleet.nodes(node).await?;
+        if let Some(src) = &input.source {
+            server_name(&nodes, src)?;
+        }
+        let mut steps = Vec::new();
+        // Validate every grant before sending anything to any destination.
+        for id in input.targets {
+            let name = server_name(&nodes, &id)?;
+            steps.push(Step {
+                node: id,
+                name,
+                request_id: Uuid::new_v4().to_string(),
+                state: "ready",
+                message: String::new(),
+                changes: 0,
+                review: Value::Null,
+                builds: None,
+                preview: None,
+                receipt: None,
+                release: String::new(),
+            });
+        }
+        let (config, fingerprint, mut revision, running) = config_for(
+            node,
+            fleet,
+            input.source.as_deref(),
+            input.instance.as_deref(),
+            input.config,
+        )
+        .await?;
+        if input.mode == Mode::Move
+            && private_containers(
+                config.method,
+                &config.domains,
+                config.publish,
+                &config.ports,
+            )
+        {
+            check_move_destination(&nodes, &steps[0].node)?;
+        }
+        let mut failures = Vec::new();
+        let mut ready = Vec::new();
+        for step in &mut steps {
+            let review = command(
+                node,
+                fleet,
+                &step.node,
+                "preview",
+                json!({"config":config,"placement":true}),
+            )
+            .await;
+            let review = match review {
+                Ok(review) => review,
+                Err(e) => {
+                    failures.push(format!("{} · {}", step.name, display_error(&e, &config)));
+                    continue;
+                }
+            };
+            ensure!(
+                review["choose_service"] != true,
+                "{} · Выберите основной сервис Compose",
+                step.name
+            );
+            ensure!(
+                !review["missing"].as_array().is_some_and(|v| !v.is_empty()),
+                "{} · Заполните обязательные переменные Compose",
+                step.name
+            );
+            if config.method == Method::Compose {
+                let hash = text(&review, "hash")?;
+                ensure!(
+                    hash.len() == 64,
+                    "{} · Не удалось проверить файл Compose",
+                    step.name
+                );
+                step.preview = Some(hash.into());
+            }
+            if !config.repo.is_empty() {
+                let sha = field(&review, "revision");
+                // Older agents can still honor a revision supplied by a
+                // transfer source. A new group needs at least one pinned SHA.
+                if !sha.is_empty() {
+                    ensure!(
+                        matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "{} · Неверная ревизия Git",
+                        step.name
+                    );
+                    ensure!(
+                        revision.is_empty() || revision == sha,
+                        "{} · Ветка Git изменилась. Проверьте размещение заново",
+                        step.name
+                    );
+                    revision = sha.to_owned();
+                }
+            }
+            step.changes = review["changes"].as_array().map_or(0, Vec::len);
+            step.review = review["deployment_review"].clone();
+            step.builds = reviewed_builds(&review)?;
+            ready.push(step.name.as_str());
+        }
+        if !failures.is_empty() {
+            if !ready.is_empty() {
+                failures.push(format!("Проверены · {}", ready.join(", ")));
+            }
+            anyhow::bail!("Запуск не начат. {}", failures.join(" / "));
+        }
+        ensure!(
+            config.repo.is_empty() || !revision.is_empty(),
+            "Агенты не подтвердили ревизию Git. Обновите агент перед размещением"
+        );
+        let parallel_required = config.port == 0 && (running || steps.len() > 1);
+        let plan = Plan {
+            id: Uuid::new_v4().to_string(),
+            instance: config.id(),
+            source: input.source,
+            source_running: running,
+            mode: input.mode,
+            method: config.method,
+            created: now(),
+            targets: steps,
+            state: "review",
+            variables: config.env.len(),
+            publish: config.publish,
+            ports: config.ports,
+            domains: config.domains,
+            health: config.health,
+            revision,
+            fingerprint,
+            migration: None,
+            parallel_required,
+        };
+        self.remember(plan)
+    }
+
+    fn remember(&self, plan: Plan) -> Result<Value> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Планы размещений недоступны"))?;
+        state.retain(|p| p.state != "review" || p.created + 600 > now());
+        if state.len() >= 64 {
+            let i = state
+                .iter()
+                .rposition(|p| !matches!(p.state, "running" | "stopping"))
+                .context("Дождитесь завершения активных заданий")?;
+            state.remove(i);
+        }
+        let response = serde_json::to_value(&plan)?;
+        state.push_front(plan);
+        Ok(response)
+    }
+
+    fn get(&self, id: &str) -> Result<Plan> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .context("План недоступен. Проверьте инстансы на серверах")
+    }
+
+    /// Only the reviewed plan determines where the instance runs. A delegated
+    /// request cannot describe a different source or hide a parallel launch.
+    pub(crate) fn approval_summary(
+        &self,
+        nodes: &Value,
+        op: &str,
+        data: &Value,
+    ) -> Result<(Value, Option<i64>)> {
+        let plan = self.get(text(data, "id")?)?;
+        plan.confirm(op, data)?;
+        let stop = op == "placement-stop";
+        let expires = plan.created + 600;
+        if stop {
+            ensure!(
+                plan.mode == Mode::Move && plan.state == "done" && plan.targets.len() == 1,
+                "Сначала дождитесь успешного переноса"
+            );
+        } else {
+            ensure!(
+                plan.state == "review" && expires > now(),
+                "План размещения изменился или устарел"
+            );
+        }
+        let label = |id: &str| -> Result<String> {
+            let name = server_name(nodes, id)?;
+            Ok(if name.is_empty() || name == id {
+                id.to_owned()
+            } else {
+                format!("{name} ({id})")
+            })
+        };
+        let targets = plan
+            .targets
+            .iter()
+            .map(|step| label(&step.node))
+            .collect::<Result<Vec<_>>>()?;
+        let mut details = json!({
+            "Инстанс":plan.instance,
+            "Серверы назначения":targets.join(", "),
+            "Сценарий":match plan.mode {
+                Mode::Deploy => "Новый запуск",
+                Mode::Copy => "Копирование настроек",
+                Mode::Move if stop => "Остановка источника после переноса",
+                Mode::Move => "Перенос без остановки источника",
+            }
+        });
+        if let Some(source) = &plan.source {
+            details["Исходный сервер"] = json!(label(source)?);
+            details["Источник при проверке"] = json!(if plan.source_running {
+                "Работает"
+            } else {
+                "Остановлен"
+            });
+        }
+        if stop {
+            details["Релиз назначения"] = json!(plan.targets[0].release);
+            details["Последствия"] = json!(if plan.source_running {
+                "После проверки назначения остановится только исходный инстанс. Копия продолжит работать, данные на источнике сохранятся."
+            } else {
+                "Исходный инстанс останется остановленным. Копия продолжит работать, данные на источнике сохранятся."
+            });
+            return Ok((details, None));
+        }
+        details["Последствия"] = json!(if plan.source_running && plan.mode == Mode::Move {
+            "Исходный инстанс продолжит работать. Его остановку нужно подтвердить отдельно."
+        } else if plan.source_running {
+            "После запуска копии исходный инстанс продолжит работать."
+        } else if plan.source.is_some() {
+            "Инстанс запустится на серверах назначения. Исходный инстанс останется остановленным."
+        } else {
+            "Инстанс запустится на каждом из выбранных серверов."
+        });
+        if plan.parallel_required {
+            details["Параллельный запуск"] =
+                json!("Несколько фоновых процессов могут дважды обработать одну и ту же задачу.");
+        }
+        if !plan.revision.is_empty() {
+            details["Коммит"] = json!(plan.revision);
+        }
+        for (index, target) in plan.targets.iter().enumerate() {
+            let fields = target
+                .review
+                .as_object()
+                .filter(|r| !r.is_empty())
+                .context("Обновите агент для проверки условий размещения")?;
+            for (name, value) in fields {
+                ensure!(
+                    value.is_string() && name.len() <= 256,
+                    "Уточните описание условий запуска"
+                );
+                details[format!("{} · {} · {name}", index + 1, targets[index])] = value.clone();
+            }
+        }
+        ensure!(
+            serde_json::to_vec(&details)?.len() <= 128 * 1024,
+            "Разделите размещение для согласования"
+        );
+        Ok((details, Some(expires)))
+    }
+
+    async fn start(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        mut plan: Plan,
+        draft: Option<Config>,
+    ) -> Result<Value> {
+        if plan.state != "review" {
+            return self.reconcile(node, fleet, &plan).await;
+        }
+        ensure!(
+            plan.created + 600 > now(),
+            "Проверка устарела. Проверьте серверы заново"
+        );
+        let nodes = fleet.nodes(node).await?;
+        let private_move = plan.mode == Mode::Move
+            && private_containers(plan.method, &plan.domains, plan.publish, &plan.ports);
+        for dest in &plan.targets {
+            server_name(&nodes, &dest.node)?;
+            if private_move {
+                check_move_destination(&nodes, &dest.node)?;
+            }
+        }
+        if let Some(src) = &plan.source {
+            server_name(&nodes, src)?;
+        }
+        let (cfg, signature, _, _) = config_for(
+            node,
+            fleet,
+            plan.source.as_deref(),
+            Some(&plan.instance),
+            draft,
+        )
+        .await?;
+        ensure!(
+            plan.fingerprint == signature,
+            "Настройки изменились. Проверьте серверы заново"
+        );
+        {
+            let mut list = self.0.lock().unwrap();
+            let saved = list
+                .iter_mut()
+                .find(|p| p.id == plan.id)
+                .context("Проверьте серверы заново")?;
+            if saved.state != "review" {
+                return Ok(serde_json::to_value(saved)?);
+            }
+            plan.state = "running";
+            for t in &mut plan.targets {
+                t.state = "running";
+            }
+            *saved = plan.clone();
+        }
+        // Independent node jobs survive a closed editor. A failure on one node
+        // does not undo a successful deployment or re-submit another job.
+        let config = Arc::new(cfg);
+        for (index, target) in plan.targets.iter().cloned().enumerate() {
+            let (store, node, fleet, job) =
+                (self.clone(), node.clone(), fleet.clone(), plan.id.clone());
+            let revision = plan.revision.clone();
+            let cfg = config.clone();
+            tokio::spawn(Trace::current().scope(async move {
+                let mut data = json!({
+                    "request_id": target.request_id,
+                    "config": cfg.as_ref(),
+                    "preview": target.preview,
+                    "placement_revision": revision,
+                });
+                if let Some(builds) = target.builds {
+                    data["reviewed_builds"] = json!(builds);
+                }
+                let mut receipt = None;
+                let result = async {
+                    let fingerprint = Node::operation_hash("deploy", &data)?;
+                    let answer = if private_move && target.node != "local" {
+                        // This last check is bound to the exact link carrying
+                        // the deployment, not to an earlier inventory.
+                        fleet
+                            .call_guarded(&target.node, "deploy", &data, true)
+                            .await
+                    } else {
+                        command(&node, &fleet, &target.node, "deploy", data).await
+                    };
+                    if answer
+                        .as_ref()
+                        .is_err_and(|e| e.is::<crate::broker::MissingMutationReply>())
+                    {
+                        receipt = Some(fingerprint);
+                    }
+                    confirmed_release(&answer?, &cfg.id(), &revision)
+                }
+                .await;
+                let mut list = store.0.lock().unwrap();
+                if let Some(saved) = list.iter_mut().find(|p| p.id == job) {
+                    let step = &mut saved.targets[index];
+                    match result {
+                        Ok(release) => {
+                            step.state = "done";
+                            step.release = release;
+                            step.message = "Запуск проверен".into();
+                        }
+                        Err(error) => {
+                            step.state = if receipt.is_some() {
+                                "unknown"
+                            } else {
+                                "failed"
+                            };
+                            step.receipt = receipt;
+                            step.message = display_error(&error, &cfg);
+                        }
+                    }
+                    saved.summarize();
+                }
+            }));
+        }
+        Ok(serde_json::to_value(plan)?)
+    }
+
+    /// Do not queue an ordinary approval for a step that actually requires
+    /// a human to check an independently managed proxy. Do not return hosts.
+    pub(crate) async fn delegated_stop(&self, node: &Node, fleet: &Fleet, id: &str) -> Result<()> {
+        if let Ok(plan) = self.get(id)
+            && plan.mode == Mode::Move
+            && plan.state == "done"
+            && plan.migration.is_none()
+            && !plan.domains.is_empty()
+            && let [target] = plan.targets.as_slice()
+        {
+            ensure!(
+                plan.verify_destination(node, fleet, target, &target.release)
+                    .await?
+                    .is_none(),
+                VERIFY_EXTERNAL
+            );
+        }
+        Ok(())
+    }
+
+    async fn stop(
+        &self,
+        node: &Node,
+        fleet: &Fleet,
+        plan: Plan,
+        data: &Value,
+        review: bool,
+    ) -> Result<Value> {
+        ensure!(
+            plan.mode == Mode::Move && plan.state == "done" && plan.targets.len() == 1,
+            "Сначала дождитесь успешного переноса"
+        );
+        let src = plan.source.as_deref().context("Нет исходного сервера")?;
+        let dst = &plan.targets[0];
+        let nodes = fleet.nodes(node).await?;
+        server_name(&nodes, src)?;
+        server_name(&nodes, &dst.node)?;
+        // Re-check the actual processes, optional HTTP health check and the exact
+        // new release, not a stale snapshot. The source also checks its identity
+        // inside its job lock before stopping.
+        let external = plan
+            .verify_destination(node, fleet, dst, &dst.release)
+            .await?;
+        if review {
+            let mut view = serde_json::to_value(&plan)?;
+            let mut checks = self.1.lock().unwrap();
+            checks.retain(|_, check| check.checked.elapsed().as_secs() < 180);
+            checks.remove(&plan.id);
+            view["stop_check"] = if let Some((stamp, domains)) = external {
+                ensure!(
+                    checks.len() < 64,
+                    "Слишком много проверок. Повторите через 3 минуты"
+                );
+                let ticket = Uuid::new_v4();
+                checks.insert(
+                    plan.id.clone(),
+                    ExternalReview {
+                        ticket,
+                        checked: std::time::Instant::now(),
+                        stamp,
+                    },
+                );
+                json!({"external":domains,"ticket":ticket,"expires":now()+180})
+            } else {
+                json!({"external":[]})
+            };
+            return Ok(view);
+        }
+        {
+            let mut list = self.0.lock().unwrap();
+            let saved = list
+                .iter_mut()
+                .find(|p| p.id == plan.id)
+                .context("План недоступен")?;
+            ensure!(
+                saved.state == "done",
+                "Проверьте состояние исходного инстанса"
+            );
+            let mut checks = self.1.lock().unwrap();
+            if let Some((stamp, _)) = external {
+                let checked = checks.get(&plan.id).context(VERIFY_EXTERNAL)?;
+                ensure!(checked.allows(&stamp, data), VERIFY_EXTERNAL);
+            } else {
+                ensure!(
+                    data.get("external_ticket").is_none() && data.get("confirm_external").is_none(),
+                    "Публикация изменилась. Повторите проверку перед остановкой"
+                );
+            }
+            checks.remove(&plan.id);
+            saved.state = "stopping";
+        }
+        let src = src.to_owned();
+        let (store, node, fleet) = (self.clone(), node.clone(), fleet.clone());
+        tokio::spawn(Trace::current().scope(async move {
+            let result = command(
+                &node,
+                &fleet,
+                &src,
+                "lifecycle",
+                json!({"id":plan.instance,"action":"stop","expected_source":plan.fingerprint}),
+            )
+            .await;
+            let mut list = store.0.lock().unwrap();
+            let saved = list
+                .iter_mut()
+                .find(|p| p.id == plan.id)
+                .context("Проверьте исходный инстанс")?;
+            // The destination is still verified. Do not turn a lost
+            // acknowledgement into a fresh offer to stop the source.
+            saved.state = match &result {
+                Ok(_) => "stopped",
+                Err(e) if e.is::<crate::broker::MissingMutationReply>() => "unknown",
+                Err(_) => "done",
+            };
+            result?;
+            Ok::<_, anyhow::Error>(serde_json::to_value(saved)?)
+        }))
+        .await?
+    }
+
+    pub async fn call(&self, node: &Node, fleet: &Fleet, op: &str, data: Value) -> Result<Value> {
+        if op == "placement-review" {
+            let mut data = data;
+            if let Some(value) = data.as_object_mut().and_then(|v| v.remove("request_id")) {
+                Uuid::parse_str(value.as_str().context("Укажите UUID предпросмотра")?)
+                    .context("Укажите UUID предпросмотра")?;
+            }
+            return self
+                .review(
+                    node,
+                    fleet,
+                    serde_json::from_value(data).context("Проверьте параметры размещения")?,
+                )
+                .await;
+        }
+        if op == "migration-review" {
+            return self.migration_review(node, fleet, data).await;
+        }
+        if op == "placements" && data.get("id").is_none() {
+            return self.history(node).await;
+        }
+        let id = text(&data, "id")?;
+        if op == "placements"
+            && let Ok(plan) = self.get(id)
+            && plan.migration.is_none()
+        {
+            if data["review_stop"] == true {
+                return self.stop(node, fleet, plan, &data, true).await;
+            }
+            return self.reconcile(node, fleet, &plan).await;
+        }
+        if matches!(op, "placements" | "migration-status") {
+            let result = self.status(node, id).await?;
+            if op == "migration-status" {
+                migration::match_servers(&result, &data)?;
+            }
+            return Ok(result);
+        }
+        let plan = self.get(id)?;
+        if op == "migration-start" {
+            return self.migration_start(node, fleet, plan, data).await;
+        }
+        plan.confirm(op, &data)?;
+        match op {
+            "placement-start" => {
+                let draft = serde_json::from_value(data["config"].clone())
+                    .context("Проверьте настройки проекта")?;
+                self.start(node, fleet, plan, draft).await
+            }
+            "placement-stop" => self.stop(node, fleet, plan, &data, false).await,
+            _ => bail!("Неизвестная операция"),
+        }
+    }
+}
+
+#[test]
+fn external_check_cannot_be_extended_by_an_old_client_clock() {
+    let mut review = ExternalReview {
+        ticket: Uuid::new_v4(),
+        checked: std::time::Instant::now(),
+        stamp: "route".into(),
+    };
+    let data =
+        json!({"confirm_external":true,"external_ticket":review.ticket,"expires":now()+86400});
+    assert!(review.allows("route", &data));
+    review.checked -= std::time::Duration::from_secs(181);
+    assert!(!review.allows("route", &data));
+}

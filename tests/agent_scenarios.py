@@ -1,0 +1,419 @@
+"""Independent hub and agent processes, separate databases, real loopback mTLS."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import socket
+import socketserver
+import struct
+import threading
+import subprocess
+import tempfile
+import time
+import unittest
+
+from http_scenarios import BINARY, operation, raw, serve
+from client_scenarios import ServiceClients
+from linux_agent import LinuxFixture
+
+
+@contextmanager
+def agent(home, *args):
+    child = subprocess.Popen([BINARY, "--home", home, "agent", *args], stderr=subprocess.DEVNULL)
+    try:
+        yield child
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+    assert child.returncode == 0
+
+
+def join(home, invitation, *flags, accepted=True):
+    result = subprocess.run([BINARY, "--home", home, "join", "--yes", *flags],
+                            input=invitation + "\n", text=True, capture_output=True, timeout=15)
+    assert (result.returncode == 0) == accepted, "unexpected agent registration result"
+    assert invitation not in result.stderr + result.stdout
+
+
+class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
+    def setUp(self):
+        fixture = serve()
+        self.panel, code, args = fixture.__enter__()
+        self.hub_home = Path(args[-1])
+        self.database = self.hub_home / 'arivo.sqlite'
+        self.addCleanup(fixture.__exit__, None, None, None)
+        self.panel.enroll(code)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.addr = f"127.0.0.1:{sock.getsockname()[1]}"
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+
+    def invite(self, name="edge", control=True, updates=True):
+        data = self.panel.send("panel/invite", dict(name=name, address=self.addr, local=True,
+                                                    control=control, updates=updates))
+        self.assertGreater(data["expires"], time.time())
+        self.assertEqual(len(data["fingerprint"]), 64)
+        return data["code"]
+
+    def wait_for(self, name="edge", online=True):
+        deadline = time.monotonic() + 16
+        while time.monotonic() < deadline:
+            for item in self.panel.send("panel/nodes"):
+                if item.get("name") == name and item["online"] == online:
+                    if not online or item["snapshot"]["ts"]:
+                        return item
+            time.sleep(.1)
+        self.fail("Timed out waiting for agent state")
+
+    def test_dependency_changes_need_review_and_an_owner_token_over_mtls(self):
+        from dependency_scenarios import check_delegation
+        check_delegation(self, agent, join)
+
+    def test_private_repository_listing_is_scoped_in_http_and_mcp(self):
+        from control_scenarios import machine,policy
+        requests=[]
+        class Broker(socketserver.StreamRequestHandler):
+            def handle(self):
+                size=self.rfile.read(4)
+                if len(size)!=4:return
+                message=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
+                response={"error":"No host services"}
+                if message.get("op")=="source_access":
+                    requests.append(message)
+                    response={"data":{"repositories":[{"name":"team/project","private":True}],"page":2,"more":False}}
+                raw=json.dumps(response).encode()
+                self.wfile.write(struct.pack(">I",len(raw))+raw)
+        sock=str(self.home/"git.sock")
+        broker=socketserver.ThreadingUnixStreamServer(sock,Broker)
+        threading.Thread(target=broker.serve_forever,daemon=True).start()
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        join(self.home,self.invite(),"--control")
+        with agent(self.home,"--broker",sock):
+            node=self.wait_for()["id"]
+            path="control/nodes/"+node+"/source-access"
+            query=dict(action="repositories",id="fixture",page=2,private=True)
+            for zone in ("applications","integrations"):
+                allowed=zone=="integrations"
+                grant=policy(targets=[dict(node=node)],zones=[zone],full_spec=True)
+                token=self.panel.send("panel/api-keys",dict(action="create",name=zone,policy=grant))["token"]
+                for args in [query,dict(action="save",verify_account=True),dict(action="confirm-host"),dict(action="revoke")]:
+                    permitted=allowed and args==query
+                    result=machine(self.panel,token,path,args,200 if permitted else 403)
+                    packet=dict(jsonrpc="2.0",id=3,method="tools/call",
+                                params=dict(name="node_source_access",arguments=dict(node=node,**args)))
+                    reply=machine(self.panel,token,"mcp",packet)["result"]
+                    self.assertEqual(reply["isError"],not permitted)
+                    if permitted:
+                        self.assertEqual(json.loads(reply["content"][0]["text"]),result)
+                        self.assertEqual(result["repositories"][0]["name"],"team/project")
+            self.assertEqual(len(requests),2)
+            for record in requests:
+                self.assertEqual(record["action"],"repositories")
+                self.assertTrue(record["data"]["private"])
+                self.assertEqual(record["data"]["page"],2)
+
+    def test_observer_grants_and_no_measurement_after_the_observer_leaves(self):
+        from control_scenarios import machine,policy
+        approved=dict(host="example.invalid",port=443,kind="dns",instance="sample:prod",code=0,expected=None)
+
+        # Both remote agents and the controller use the real loopback mTLS path.
+        # The target's unprivileged fixture advertises exactly one reserved
+        # non-resolving name. The observer never contacts an external service.
+        class Broker(socketserver.StreamRequestHandler):
+            def handle(self):
+                size=self.rfile.read(4)
+                if len(size)!=4:return
+                data=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
+                value={"data":[approved]} if data.get("op")=="monitor_sites" else {"error":"Fixture has no host services"}
+                raw=json.dumps(value).encode()
+                self.wfile.write(struct.pack(">I",len(raw))+raw)
+        sock=str(self.home/"probe.sock")
+        broker=socketserver.ThreadingUnixStreamServer(sock,Broker)
+        thread=threading.Thread(target=broker.serve_forever,daemon=True)
+        thread.start()
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        join(self.home,self.invite("target"),"--control")
+        with agent(self.home,"--broker",sock):
+            target=self.wait_for("target")["id"]
+            with tempfile.TemporaryDirectory() as tmp:
+                join(tmp,self.invite("watcher"),"--control")
+                with agent(tmp):
+                    watcher=self.wait_for("watcher")["id"]
+                    send=lambda op,body,status=200:self.panel.send("panel/probe-"+op,body,status)
+                    self.assertEqual(send("options",{"node":target})["sites"],[approved])
+                    cfg=dict(node=target,observer=watcher,site=approved,threshold=2,interval=60)
+                    send("save",cfg|{"site":approved|{"host":"foreign.invalid"}},400)
+                    check=send("save",cfg)
+                    request=dict(node=target,id=check["id"],observer=watcher)
+                    send("save",cfg,400)
+                    self.panel.send("nodes/"+watcher+"/monitor-observe",dict(site=approved),403)
+                    self.assertEqual(send("run",request)["state"],"warning")
+                    self.assertEqual(send("run",request)["state"],"down")
+                    self.assertEqual(send("run",request)["state"],"down")
+                    for i,nodes in enumerate([[target],[target,watcher]]):
+                        access=policy(targets=[dict(node=n) for n in nodes],zones=["availability"],rights=["read","change"],mode="allow")
+                        token=self.panel.send("panel/api-keys",dict(action="create",name="probe"+str(i),policy=access))["token"]
+                        visible=machine(self.panel,token,"control/panel/probe-list",dict(node=target))
+                        self.assertEqual(len(visible["items"]),i)
+                        if not i:
+                            machine(self.panel,token,"control/panel/probe-run",operation(**request),403)
+                    alerts=self.panel.node("events",dict(kind="alert"))
+                    self.assertEqual(len([v for v in alerts if watcher in v["message"] and target in v["message"]]),1)
+                self.wait_for("watcher",online=False)
+                missing=send("run",request)
+                self.assertEqual(missing["state"],"unknown")
+                self.assertIsNone(missing["last"]["ok"])
+                self.assertTrue(missing["down_since"])
+                send("delete",request|dict(confirm=True))
+
+    def test_network_templates_mcp_and_http_require_review(self):
+        from network_permissions import check_access
+        check_access(self, agent, join)
+
+    def test_migration_state_requires_both_nodes_and_does_not_expose_wire_commands(self):
+        import sqlite3
+        import uuid
+        from control_scenarios import machine, policy
+        join(self.home, self.invite("peer"), "--control")
+        with agent(self.home):
+            target = self.wait_for("peer")["id"]
+            self.panel.send("nodes/local/transfer-data", {}, 403)
+            self.panel.send("nodes/"+target+"/transfer-data", {}, 403)
+            ticket = str(uuid.uuid4())
+            row = dict(id=ticket, source="local", targets=[dict(node=target)], instance="shop:spare",
+                       mode="move", migration={"source_instance":"shop:prod"}, state="done")
+            with sqlite3.connect(self.database) as db:
+                db.execute("INSERT INTO kv VALUES(?,?)", ("migration-history-v1", json.dumps([row])))
+            def key(servers, zones, rules=None):
+                reply = self.panel.send("panel/api-keys", dict(action="create", name=uuid.uuid4().hex,
+                    policy=policy(targets=[dict(node=server) for server in servers], zones=zones,
+                                  rights=["read","install"] if rules else ["read"], rules=rules or [], full_spec=True)))
+                return reply["token"]
+            allowed = key(["local",target],["migration"])
+            missing = key([target],["migration"])
+            normal = key(["local",target],["applications"])
+            path = "control/panel/migration-status"
+            args = dict(source="local", node=target, id=ticket)
+            self.assertEqual(machine(self.panel,allowed,path,args), row)
+            for server,blocked in [("local","shop:prod"),(target,"shop:spare")]:
+                private = key(["local",target],["migration"],[
+                    dict(node=server, operation="panel.migration-"+name, resource=blocked, mode="deny")
+                    for name in ("review","start","status")])
+                # Only the stored plan determines source and destination for status and start.
+                for payload in [args,args | dict(instance="shop:other",as_instance="other")]:
+                    machine(self.panel,private,path,payload,403)
+                    machine(self.panel,private,"control/panel/migration-start",operation(**payload),403)
+                review = dict(source="local",node=target,mode="move",instance="shop:prod",as_instance="spare")
+                machine(self.panel,private,"control/panel/migration-review",review,403)
+                if server=="local":
+                    missing_name=dict(review,instance="shop:prod",as_instance="")
+                    machine(self.panel,private,"control/panel/migration-review",missing_name,403)
+            unrelated = key(["local",target],["migration"],[
+                dict(node=target,operation="panel.migration-status",resource="shop:prod",mode="deny")])
+            self.assertEqual(machine(self.panel,unrelated,path,args),row)
+            machine(self.panel,allowed,path,args | dict(node="local",source=target),403)
+            machine(self.panel,allowed,"control/panel/migration-start",operation(**args),403)
+            self.assertEqual(machine(self.panel,normal,"control/panel/placements",{}),[])
+            machine(self.panel,normal,"control/panel/placements",{"id":ticket},403)
+            for token in [missing,normal]:
+                machine(self.panel,token,path,args,403)
+            rpc = dict(jsonrpc="2.0",id=3,method="tools/call",
+                       params=dict(name="panel_migration_status",arguments=args))
+            self.assertFalse(machine(self.panel,allowed,"mcp",rpc)["result"]["isError"])
+            for token in [missing,normal]:
+                self.assertTrue(machine(self.panel,token,"mcp",rpc)["result"]["isError"])
+            for name in ["review","start","status"]:
+                path="/panel/migration-"+name
+                self.assertIn(path,machine(self.panel,normal,"openapi.json")["paths"])
+
+    def test_remote_map_cross_node_links_and_ssh_confirmation_are_independently_scoped(self):
+        from control_scenarios import machine,policy
+        ref="a"*32
+        servers=[]
+        # Real mTLS and request authorization, fixed broker replies. No host files are opened.
+        for n in range(2):
+            class Broker(socketserver.StreamRequestHandler):
+                def handle(self):
+                    size=self.rfile.read(4)
+                    if len(size)!=4:return
+                    packet=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
+                    result={"error":"Fixture has no host services"}
+                    if packet.get("op")=="infrastructure":
+                        result={"data":{"objects":{ref:{"node":"fake","label":self.server.name,"kind":"instance",
+                            "owner":self.server.name+":prod","reference":self.server.name+":prod"}},"links":[],"partial":False}}
+                    if packet.get("op")=="ssh_access":
+                        action=packet["action"]
+                        if action=="ssh-users":
+                            result={"data":{"managed":True,"users":[{"user":"testreader","uid":1004,"managed":True,"login":True}]}}
+                        elif action=="ssh-access":
+                            result={"data":{"user":"testreader","grants":[]}}
+                        elif action in ("ssh-plan","ssh-apply"):
+                            result={"data":{"user":"testreader","action":"grant","prepared":123,"plan":"reviewed",
+                                      "fingerprint":"SHA256:fixture","expires":2000000000,"recovery":"admin","applied":action=="ssh-apply"}}
+                            if action=="ssh-apply":self.server.writes+=1
+                    raw=json.dumps(result).encode()
+                    self.wfile.write(struct.pack(">I",len(raw))+raw)
+            sock=str(self.home/("map"+str(n)+".sock"))
+            listener=socketserver.ThreadingUnixStreamServer(sock,Broker)
+            listener.name="frontend" if n==0 else "database"
+            listener.writes=0
+            thread=threading.Thread(target=listener.serve_forever,daemon=True)
+            thread.start()
+            self.addCleanup(listener.server_close)
+            self.addCleanup(listener.shutdown)
+            servers.append((sock,listener))
+        join(self.home,self.invite("frontend"),"--control")
+        with agent(self.home,"--broker",servers[0][0]), tempfile.TemporaryDirectory() as tmp:
+            a=self.wait_for("frontend")["id"]
+            join(tmp,self.invite("database"),"--control")
+            with agent(tmp,"--broker",servers[1][0]):
+                b=self.wait_for("database")["id"]
+                def issue(name,zones,nodes):
+                    return self.panel.send("panel/api-keys",dict(action="create",name=name,
+                        policy=policy(zones=zones,targets=[dict(node=n) for n in nodes],
+                        rights=["read","change"],mode="allow")))["token"]
+                first=issue("web",["infrastructure"],[a])
+                both=issue("both",["infrastructure","ssh"],[a,b])
+                listing={"node":a,"all":True}
+                path="control/panel/infrastructure"
+                graph=machine(self.panel,both,path,listing)
+                self.assertEqual(set(graph["objects"]),{a+"/"+ref,b+"/"+ref})
+                self.assertEqual(graph["objects"][a+"/"+ref]["node"],a)
+                proposal={"node":a,"other_node":b,"action":"add","from":a+"/"+ref,"to":b+"/"+ref}
+                machine(self.panel,first,path+"-link",operation(**proposal),403)
+                self.panel.send("panel/infrastructure-link",proposal)
+                self.assertNotIn(b,json.dumps(machine(self.panel,first,path,listing)))
+                impact=machine(self.panel,both,path,{"node":b,"all":True,"impact":True,
+                    "target_type":"instance","target":"database:prod"})
+                self.assertEqual(impact["affected"][0]["label"],"frontend")
+                api="control/nodes/"+b+"/"
+                machine(self.panel,first,api+"ssh-users",{},403)
+                self.assertTrue(machine(self.panel,both,api+"ssh-users",{})["managed"])
+                for key,allowed in [(first,False),(both,True)]:
+                    rpc=dict(jsonrpc="2.0",id=12,method="tools/call",
+                             params=dict(name="node_ssh_users",arguments={"node":b}))
+                    self.assertEqual(machine(self.panel,key,"mcp",rpc)["result"]["isError"],not allowed)
+                request=dict(user="testreader",recovery="admin",action="grant",minutes=30,key="public-key-placeholder")
+                preview=machine(self.panel,both,api+"ssh-plan",request)
+                change=request|dict(plan=preview["plan"],prepared=preview["prepared"],confirm=True,verified_access=True)
+                # The grant used for a write must authorize its own preview.
+                # A plan received via a different read grant is insufficient.
+                for label,rights,mode in [("write-only",["change"],None),
+                                          ("deny-plan",["read","change"],"deny"),
+                                          ("ask-plan",["read","change"],"ask")]:
+                    rules=[dict(operation="node.ssh-plan",node=b,mode=mode)] if mode else []
+                    policy_for_key=policy(zones=["ssh"],targets=[dict(node=b)],rights=rights,
+                                          rules=rules,mode="allow")
+                    token=self.panel.send("panel/api-keys",dict(action="create",name=label,
+                        policy=policy_for_key))["token"]
+                    machine(self.panel,token,api+"ssh-apply",operation(**change),403)
+                    rpc=dict(jsonrpc="2.0",id=13,method="tools/call",
+                             params=dict(name="node_ssh_apply",arguments=dict(node=b,**operation(**change))))
+                    self.assertTrue(machine(self.panel,token,"mcp",rpc)["result"]["isError"])
+                    caps=machine(self.panel,token,"control/capabilities")
+                    self.assertNotIn("node.ssh-apply",[r["operation"] for r in caps["targets"][0]["operations"]])
+                    self.assertNotIn("/nodes/{node}/ssh-apply",machine(self.panel,token,"openapi.json")["paths"])
+                    tools=machine(self.panel,token,"mcp",dict(jsonrpc="2.0",id=14,method="tools/list"))
+                    self.assertNotIn("node_ssh_apply",[r["name"] for r in tools["result"]["tools"]])
+                self.assertEqual(servers[1][1].writes,0)
+                self.assertFalse(any(row.get("operation")=="node.ssh-apply"
+                                     for row in self.panel.send("panel/inbox")["items"]))
+                item=machine(self.panel,both,api+"ssh-apply",operation(**change),202)
+                self.assertEqual(servers[1][1].writes,0)
+                self.assertNotIn("public-key-placeholder",json.dumps(item))
+                self.panel.send("panel/decision",dict(id=item["operation_id"],approve=True))
+                self.assertEqual(servers[1][1].writes,1)
+                events=machine(self.panel,both,api+"ssh-access",dict(user="testreader"))["audit"]
+                self.assertEqual(events[0]["login"],"both")
+                self.assertIn("UTC",events[0]["message"])
+
+    def test_one_time_invite_local_grants_stream_and_revocation(self):
+        invite = self.invite()
+        join(self.home, invite)
+        cfg = self.home / "agent.json"
+        self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(invite, cfg.read_text())
+        with tempfile.TemporaryDirectory() as second:
+            join(second, invite, "--control", accepted=False)
+            self.assertFalse((Path(second) / "agent.json").exists())
+        with agent(self.home):
+            current = self.wait_for()
+            self.assertFalse(current["control"] or current["updates"])
+            self.assertNotIn("identity", current)
+            prefix = "nodes/" + current["id"] + "/"
+            self.assertTrue(self.panel.send(prefix + "overview")["host"]["boot_id"])
+            self.panel.send(prefix + "save-storage", operation(minutes=5), 400)
+            for action, args in [("dependency-branch-plan", {}), ("dependency-branch", {}),
+                                 ("remove-instance", {"delete_data": True}),
+                                 ("bind-domains", {"domains": []}),
+                                 ("lifecycle", {"action": "stop"})]:
+                denial = self.panel.send(prefix + action, operation(id="api:prod", **args), 400)
+                self.assertEqual(denial["error"], "Агент в режиме наблюдения")
+            self.panel.send(prefix + "system-update", operation(action="apply"), 400)
+            self.panel.send(prefix + "client-list", {"id": "office:prod"}, 400)
+            self.panel.send(prefix + "ssh-users", {}, 400)
+            self.panel.send(prefix + "linux-accounts", {}, 400)
+            self.panel.send(prefix + "linux-account-plan", {}, 400)
+            self.assertEqual(self.panel.send(prefix + "storage")["minutes"], 1)
+            with raw(self.panel, "/api/v1/" + prefix + "stream") as stream:
+                self.assertEqual(stream.status, 200)
+                row = next(json.loads(l[5:]) for l in stream if l.startswith(b"data:"))
+                self.assertTrue(row["ts"])
+                self.panel.send("panel/revoke", {"id": current["id"]})
+                self.assertEqual(len(self.panel.send("panel/nodes")), 1)
+                # A snapshot may already have been in flight. The stream must end.
+                self.assertLess(len(stream.read(65536)), 65536)
+                self.assertEqual(stream.read(), b"")
+            self.panel.send(prefix + "overview", expected=400)
+            self.panel.send("panel/revoke", {"id": current["id"]}, 400)
+
+    def test_replace_requires_new_consent_and_preserves_a_working_identity_on_failure(self):
+        join(self.home, self.invite(control=False), "--control", "--updates")
+        cfg = self.home / "agent.json"
+        first = cfg.read_bytes()
+        new = self.invite("replacement", updates=False)
+        join(self.home, new, "--control", accepted=False)
+        join(self.home, "not-an-invitation", "--replace", accepted=False)
+        self.assertTrue(first == cfg.read_bytes())
+        with agent(self.home):
+            self.assertFalse(self.wait_for()["control"])
+        join(self.home, new, "--replace", "--control", "--updates")
+        with agent(self.home):
+            second = self.wait_for("replacement")
+            self.assertTrue(second["control"])
+            self.assertFalse(second["updates"])
+            self.panel.send("nodes/" + second["id"] + "/system-update", operation(action="check"), 400)
+
+    def test_disabling_connections_voids_unused_invitations(self):
+        pending = self.invite()
+        self.panel.send("panel/disable-fleet")
+        # Re-enable the same listener. Previously issued codes must be unusable.
+        new = self.invite("new")
+        join(self.home, pending, accepted=False)
+        join(self.home, new)
+        self.assertEqual(len(self.panel.send("panel/nodes")), 2)
+
+    def test_disconnect_drops_commands_and_does_not_change_the_hub(self):
+        join(self.home, self.invite(), "--control")
+        with agent(self.home):
+            user = self.wait_for()
+            prefix = "nodes/" + user["id"] + "/"
+            self.panel.send(prefix + "save-storage", operation(minutes=5))
+            self.assertEqual(self.panel.send(prefix + "storage")["minutes"], 5)
+            self.assertEqual(self.panel.node("storage")["minutes"], 1)
+        self.wait_for(online=False)
+        self.panel.send(prefix + "save-storage", operation(minutes=1), 400)
+        with agent(self.home):
+            self.assertEqual(self.wait_for()["id"], user["id"])
+            self.assertEqual(self.panel.send(prefix + "storage")["minutes"], 5)
+            self.panel.send("panel/disable-fleet")
+            self.wait_for(online=False)
+            self.panel.send(prefix + "overview", expected=400)
+
+
+if __name__ == "__main__":
+    from http_scenarios import run_scenarios
+    run_scenarios()

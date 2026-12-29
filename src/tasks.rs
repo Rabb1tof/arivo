@@ -1,0 +1,209 @@
+//! Browser-independent deployment status. Only non-secret display fields are
+//! retained. The permanent history remains in the instance event journal.
+use crate::{
+    deploy::{Config, Method},
+    now,
+};
+use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Serialize)]
+pub struct Progress {
+    id: String,
+    target: String,
+    method: Method,
+    actor: &'static str,
+    operation: &'static str,
+    started: i64,
+    finished: Option<i64>,
+    state: &'static str,
+    message: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cleanup_pending: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Tasks(Arc<Mutex<VecDeque<Progress>>>);
+
+impl Tasks {
+    pub fn begin(&self, cfg: &Config, actor: &'static str, request: Option<&str>) -> Running {
+        self.start(&cfg.id(), cfg.method, actor, "deploy", request)
+    }
+    pub fn busy(&self) -> anyhow::Error {
+        // A read-only check has its own slot. It can run during a deploy, but
+        // is not the reason another write was blocked.
+        if let Some(active) = self
+            .list()
+            .iter()
+            .find(|t| t.finished.is_none() && !matches!(t.operation, "preview" | "project-version"))
+        {
+            let label = match active.operation {
+                "bind-domains" => "настройка доступа",
+                "lifecycle" => "изменение состояния",
+                "remove-instance" => "удаление инстанса",
+                "service-control" => "управление сервисом",
+                _ => "развёртывание",
+            };
+            anyhow::anyhow!(
+                "Сейчас выполняется {label} · {}. Дождитесь завершения задания",
+                active.target
+            )
+        } else {
+            anyhow::anyhow!("Сервер завершает предыдущее задание. Повторите через несколько секунд")
+        }
+    }
+    pub fn start(
+        &self,
+        target: &str,
+        method: Method,
+        actor: &'static str,
+        operation: &'static str,
+        request: Option<&str>,
+    ) -> Running {
+        let id = request
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut tasks = self.0.lock().unwrap();
+        tasks.push_front(Progress {
+            id: id.clone(),
+            target: target.to_string(),
+            method,
+            operation,
+            actor,
+            started: now(),
+            finished: None,
+            state: "running",
+            message: String::new(),
+            cleanup_pending: false,
+        });
+        // Reads have their own slot and can finish while a deployment is running.
+        if tasks.len() > 8
+            && let Some(i) = tasks.iter().rposition(|t| t.finished.is_some())
+        {
+            tasks.remove(i);
+        }
+        Running {
+            tasks: self.clone(),
+            id,
+        }
+    }
+
+    pub fn list(&self) -> Vec<Progress> {
+        let mut list = self.0.lock().unwrap();
+        list.retain(|t| t.finished.is_none_or(|ts| now() - ts < 120));
+        list.iter().cloned().collect()
+    }
+}
+
+pub struct Running {
+    tasks: Tasks,
+    id: String,
+}
+impl Running {
+    pub fn finish(&self, ok: bool, message: &str) {
+        self.finish_with_cleanup(ok, message, false);
+    }
+    pub fn finish_with_cleanup(&self, ok: bool, message: &str, cleanup_pending: bool) {
+        self.complete(if ok { "done" } else { "failed" }, message, cleanup_pending);
+    }
+    pub fn failed(&self, error: &anyhow::Error) {
+        self.complete(
+            if error.is::<crate::broker::MissingMutationReply>() {
+                "unknown"
+            } else {
+                "failed"
+            },
+            &error.to_string(),
+            false,
+        );
+    }
+    fn complete(&self, state: &'static str, message: &str, cleanup_pending: bool) {
+        let mut tasks = self.tasks.0.lock().unwrap();
+        if let Some(t) = tasks
+            .iter_mut()
+            .find(|t| t.id == self.id && t.finished.is_none())
+        {
+            t.finished = Some(now());
+            t.cleanup_pending = cleanup_pending;
+            t.state = state;
+            t.message = message.chars().take(360).collect();
+        }
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.finish(
+            false,
+            "Нет подтверждения результата. Проверьте состояние инстанса.",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn busy_reports_the_blocking_write_and_never_a_concurrent_preview() {
+        let tasks = Tasks::default();
+        let change = tasks.start("shop:prod", Method::Compose, "owner", "bind-domains", None);
+        let _read = tasks.start("docs:dev", Method::Compose, "owner", "preview", None);
+        let message = tasks.busy().to_string();
+        assert!(message.contains("настройка доступа") && message.contains("shop:prod"));
+        assert!(!message.contains("docs:dev"));
+        change.finish(true, "saved");
+        assert!(tasks.busy().to_string().contains("предыдущее задание"));
+    }
+
+    #[test]
+    fn tasks_are_bounded_redacted_and_disappear_after_completion() {
+        let cfg: Config = serde_json::from_value(json!({
+            "project":"site","instance":"prod","method":"systemd","source":"app",
+            "start":"secret-command", "env":{"TOKEN":"private-fixture"}
+        }))
+        .unwrap();
+        let log = Tasks::default();
+        for _ in 0..10 {
+            drop(log.begin(&cfg, "git", None))
+        }
+        let active = log.begin(&cfg, "owner", Some("job"));
+        let snapshot = serde_json::to_value(log.list()).unwrap();
+        assert_eq!(snapshot[0]["id"], "job");
+        assert_eq!(snapshot[0]["state"], "running");
+        assert_eq!(snapshot[1]["state"], "failed");
+        assert_eq!(snapshot.as_array().unwrap().len(), 8);
+        assert!(!snapshot.to_string().contains("private-fixture"));
+        assert!(!snapshot.to_string().contains("secret-command"));
+        active.finish(true, "published");
+        drop(active);
+        assert_eq!(log.list()[0].state, "done");
+        for t in log.0.lock().unwrap().iter_mut() {
+            t.finished = Some(now() - 121);
+        }
+        assert!(log.list().is_empty());
+    }
+
+    #[test]
+    fn active_deploy_survives_completed_checks() {
+        let q = Tasks::default();
+        let write = q.start("app:prod", Method::Compose, "owner", "deploy", Some("long"));
+        for _ in 0..12 {
+            let check = q.start(
+                "other:dev",
+                Method::Docker,
+                "owner",
+                "project-version",
+                None,
+            );
+            check.finish(true, "ok");
+        }
+        let tasks = q.list();
+        assert_eq!(tasks.len(), 8);
+        assert!(tasks.iter().any(|t| t.id == "long" && t.finished.is_none()));
+        write.finish(true, "ok");
+        assert!(q.list().iter().any(|t| t.id == "long" && t.state == "done"));
+    }
+}
