@@ -434,57 +434,59 @@ jobs:
 
   native-upgrade:
     name: Native upgrade · x86_64
-    needs: [revision, build]
+    needs: [revision, build, dependencies]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       ARCH: x86_64
+      PRIOR_SHA256: ${{ needs.dependencies.outputs.prior_sha256 }}
     steps: &native-steps
       - *checkout-revision
-      - *restore-crates
-      - *musl-tools
       - &download-linux
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arivo-linux-${{ env.ARCH }}
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-prior-${{ env.ARCH }}
+          path: ${{ runner.temp }}/prior
+      - name: Verify synthetic predecessor
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          [[ "$PRIOR_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          cd "$RUNNER_TEMP/prior"
+          printf '%s  arivo-prior\n' "$PRIOR_SHA256" | sha256sum -c -
+          chmod +x arivo-prior
       - name: Test native install, version upgrade and rollback
         run: |
-          test "$(uname -m)" = "$ARCH"
           (cd dist && sha256sum -c arivo.sha256 && chmod +x arivo)
-          export "CC_${ARCH}_unknown_linux_musl=musl-gcc"
-          export "CARGO_TARGET_${ARCH^^}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
-          # The synthetic build uses --offline and no longer shares a machine with the real build.
-          cargo fetch --locked --target "$ARCH-unknown-linux-musl"
-          bash tests/build_baseline.sh "$RUNNER_TEMP/arivo-prior"
-          python3 -u tests/lab_upgrade.py "$RUNNER_TEMP/arivo-prior" dist/arivo
+          python3 -u tests/lab_upgrade.py "$RUNNER_TEMP/prior/arivo-prior" dist/arivo
           (cd dist && sha256sum -c arivo.sha256)
 
   native-upgrade-arm:
     name: Native upgrade · aarch64
-    needs: [revision, build-arm]
+    needs: [revision, build-arm, dependencies-arm]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     env:
       ARCH: aarch64
+      PRIOR_SHA256: ${{ needs.dependencies-arm.outputs.prior_sha256 }}
     steps: *native-steps
 
+  # Reuse the inventory runner's toolchain and locked crates for the test
+  # predecessor. Each upgrade waits only for its own pair of binaries.
   dependencies:
-    name: "Dependency inventory · ${{ matrix.arch }}"
+    name: Dependency inventory · x86_64
     needs: revision
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: x86_64
-          - runner: ubuntu-24.04-arm
-            arch: aarch64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs: &prior-outputs
+      prior_sha256: ${{ steps.prior.outputs.sha256 }}
     env:
-      ARCH: ${{ matrix.arch }}
-    steps:
+      ARCH: x86_64
+    steps: &dependency-steps
       - *checkout-revision
       - *restore-crates
       - *musl-tools
@@ -505,10 +507,37 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success() || failure()
         with:
-          name: arivo-dependencies-${{ matrix.arch }}
+          name: arivo-dependencies-${{ env.ARCH }}
           path: ${{ runner.temp }}/dependencies/
           retention-days: 14
           if-no-files-found: error
+      - name: Build synthetic predecessor
+        id: prior
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          export "CC_${ARCH}_unknown_linux_musl=musl-gcc"
+          export "CARGO_TARGET_${ARCH^^}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+          cargo fetch --locked --target "$ARCH-unknown-linux-musl"
+          bash tests/build_baseline.sh "$RUNNER_TEMP/arivo-prior"
+          digest=$(sha256sum "$RUNNER_TEMP/arivo-prior")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-prior-${{ env.ARCH }}
+          path: ${{ runner.temp }}/arivo-prior
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  dependencies-arm:
+    name: Dependency inventory · aarch64
+    needs: revision
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    outputs: *prior-outputs
+    env:
+      ARCH: aarch64
+    steps: *dependency-steps
 
   published-upgrade:
     name: "Published upgrade · ${{ matrix.arch }} · ${{ matrix.baseline }}"
@@ -582,7 +611,7 @@ jobs:
 
   gate:
     name: Arivo CI gate
-    needs: [revision, quality, lab-tools, coverage-build, coverage-tests, coverage, audit, catalog, build, build-arm, native-upgrade, native-upgrade-arm, dependencies, published-upgrade, install]
+    needs: [revision, quality, lab-tools, coverage-build, coverage-tests, coverage, audit, catalog, build, build-arm, native-upgrade, native-upgrade-arm, dependencies, dependencies-arm, published-upgrade, install]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -595,7 +624,7 @@ jobs:
         run: |
           set -euo pipefail
           jq -r 'to_entries[] | [.key,.value.result] | @tsv' <<< "$CHECKS"
-          jq -e 'length == 15 and all(.[]; .result == "success")' <<< "$CHECKS"
+          jq -e 'length == 16 and all(.[]; .result == "success")' <<< "$CHECKS"
       - name: Reject a superseded merge before approval
         if: needs.revision.outputs.pull != ''
         env:

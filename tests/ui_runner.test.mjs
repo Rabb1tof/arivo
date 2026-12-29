@@ -4,7 +4,26 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { installedOtp, totp } from './otp.cjs';
-import { failureEvidence, runGroups } from './ui_runner.cjs';
+import { captureScreen, failureEvidence, runGroups } from './ui_runner.cjs';
+
+test('evidence skips unused captures and hides a toast only in the image', async () => {
+  const saved = process.env.ARIVO_SCREENSHOTS;
+  const shots = [];
+  const page = { screenshot: async (options) => shots.push(options) };
+  try {
+    delete process.env.ARIVO_SCREENSHOTS;
+    await captureScreen(page, 'unused');
+    assert.equal(shots.length, 0);
+    process.env.ARIVO_SCREENSHOTS = 'screens';
+    await captureScreen(page, 'live-logs');
+    assert.equal(shots.length, 1);
+    assert.equal(shots[0].path, path.join('screens', 'live-logs.png'));
+    assert.match(shots[0].style, /^#toast\s*\{\s*visibility: hidden/);
+  } finally {
+    if (saved === undefined) delete process.env.ARIVO_SCREENSHOTS;
+    else process.env.ARIVO_SCREENSHOTS = saved;
+  }
+});
 
 test('all five suites run once, live and controlled overlap, a failure is reported after cleanup', async () => {
   const started = [];

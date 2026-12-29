@@ -135,7 +135,14 @@ if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
     run_lab server /usr/bin/python3 -u tests/lab_ssh_git.py
 fi
 run_lab server python3 -u tests/lab_cleanup.py
-run_lab apps python3 -u tests/lab_examples.py
+# The API exercises Compose rollbacks and restarts the panel twice. The
+# browser only needs its own Git origins and the apps group's local fixtures.
+if [[ $suite == all ]]; then
+    python3 -u tests/lab_examples.py
+else
+    run_lab apps python3 -u tests/lab_examples.py browser
+    run_lab lifecycle python3 -u tests/lab_examples.py compose
+fi
 run_lab lifecycle python3 -u tests/lab_external.py
 run_lab server python3 -u tests/lab_registry.py
 

@@ -12,10 +12,30 @@ from unittest.mock import Mock, patch
 from lab_proxy_wire import Gateway, PANEL
 from lab_services import login_again, stoppable
 from lab_deploy import build_command, hold_build
+from lab_examples import run_scenarios
 
 
 @unittest.skipUnless(sys.platform == "linux", "the fixtures run on Linux")
 class Workers(unittest.TestCase):
+    def test_examples_keep_both_paths_without_restarting_the_browser_host(self):
+        events = []
+        with patch("lab_examples.lifecycle", side_effect=lambda *args: events.append("compose")), \
+                patch("lab_examples.hold_build") as hold, patch("lab_examples.free_port", return_value=12345), \
+                patch("lab_examples.subprocess.run", side_effect=lambda *args, **kw: events.append("browser")) as node:
+            hold.return_value.__enter__.return_value = Path("/run/arivo-fixture/hold")
+            for mode, ui, expected in (("compose", "yes", ["compose"]),
+                                       ("browser", "yes", ["browser"]),
+                                       ("all", "yes", ["compose", "browser"]),
+                                       ("all", "no", ["compose"])):
+                with self.subTest(mode=mode, ui=ui), patch.dict(os.environ, ARIVO_INSTALLED_UI=ui):
+                    events.clear()
+                    run_scenarios(Mock(), "https://localhost:9000", mode)
+                    self.assertEqual(events, expected)
+                    if "browser" in events:
+                        self.assertEqual(node.call_args.args[0], ["node", "tests/installed_browser.cjs"])
+                        self.assertTrue(node.call_args.kwargs["check"])
+                        self.assertEqual(node.call_args.kwargs["env"]["ARIVO_EXAMPLES"], "https://localhost:9000")
+
     def test_synchronous_panel_route_writes_wait_for_one_ack_only(self):
         gateway = Gateway.__new__(Gateway)
         gateway.tls = object()
