@@ -394,7 +394,7 @@ async function run() {
       await act('service-menu', container).click();
       await act('service-config', container).click();
       await by('dialog [name=monitor]').setChecked(enabled);
-      assert.equal(await by('dialog [name=restart]').isChecked(), false);
+      assert.equal(await by('dialog [name=access]').inputValue(), 'view');
       await by('dialog button[type=submit]').click();
       await by('dialog[open]').waitFor({ state: 'hidden' });
       await row

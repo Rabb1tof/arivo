@@ -1519,7 +1519,20 @@ esac"#,
                 run(Operation::Stop).await?;
                 fs::write(root.join("id"), "b".repeat(64))?;
                 assert!(run(Operation::Stop).await.is_err());
-                run(Operation::Revoke).await?;
+                assert!(run(Operation::Revoke).await.is_err());
+                let replacement = crate::docker_inventory::Expected {
+                    container: "b".repeat(64),
+                    phase: "running".into(),
+                };
+                execute(
+                    root,
+                    &target,
+                    Operation::Revoke,
+                    false,
+                    None,
+                    Some(&replacement),
+                )
+                .await?;
                 assert!(!granted(root, &target, &id));
                 assert_eq!(
                     fs::read_to_string(root.join("calls"))?,

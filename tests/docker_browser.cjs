@@ -351,6 +351,7 @@ module.exports = async function dockerBrowser(browser) {
     await search.waitFor();
     assert(await search.evaluate((el) => document.activeElement === el));
     await search.clear();
+    await require('./compose_browser.cjs')(page, base, current, logs);
     const legacy = { ...items[0], docker: undefined, state: undefined, running: false };
     current = { ...current, items: [legacy], docker_guard: false };
     await action('sync-services').click();
@@ -408,6 +409,14 @@ module.exports = async function dockerBrowser(browser) {
     assert.equal(await row('frontend').count(), 0);
     await page.keyboard.press('Escape');
     await by('.nodeSelect').selectOption('local', { force: true });
+    await page.goto(origin + '/#services/docker');
+    await row('frontend').waitFor();
+    const denyStream = (r) => r.fulfill({ status: 403, json: { error: 'Просмотр запрещён' } });
+    await page.route(base + 'stream?services=1', denyStream);
+    await row('frontend').locator('.svcName').click();
+    await by('#view .empty').filter({ hasText: 'Нет доступа к списку' }).waitFor();
+    assert.equal(await by('#service-management').count(), 0);
+    await page.unroute(base + 'stream?services=1', denyStream);
     await page.goto(origin + '/#services/docker');
     await row('frontend').waitFor();
     mode = 'denied';

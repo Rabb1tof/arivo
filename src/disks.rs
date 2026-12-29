@@ -269,6 +269,9 @@ fn mounts(raw: &str) -> Vec<Area> {
     result.into_values().take(128).collect()
 }
 
+pub(crate) fn volume_key(name: &str, identity: &str) -> String {
+    directory("volume", name, "", identity).key
+}
 fn directory(kind: &str, name: &str, project: &str, identity: &str) -> Area {
     Area {
         kind: kind.into(),

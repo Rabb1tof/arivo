@@ -204,7 +204,7 @@ export const unknownService = (s) =>
   s.stale ||
   typeof s.running !== 'boolean' ||
   (s.kind === 'docker' ? !dockerState(s).action : ['unknown', 'not-loaded'].includes(s.state));
-export function controlButtons(s) {
+export function controlButtons(s, install = true, stack = true) {
   if (s.managed_by) return '';
   if ((s.manage || s.restart) && unknownService(s))
     return html`<small
@@ -218,7 +218,7 @@ export function controlButtons(s) {
   return html`<div class="actions" data-container="${s.docker?.id || ''}" data-phase="${s.state}">
     ${button('service-power', s.running ? 'Остановить' : 'Запустить', { id: s.id, kind: s.running ? 'danger' : '', symbol: s.running ? 'pause' : 'play' })}
     ${s.running ? button('restart-service', 'Перезапустить', { id: s.id, symbol: 'rotate' }) : ''}
-    ${s.kind === 'docker' ? button('check-container', 'Проверить обновления', { id: s.id, symbol: 'cloud' }) : ''}
-    ${s.kind === 'docker' && s.stack ? button('check-stack', 'Проверить проект Compose', { id: s.id, symbol: 'layers' }) : ''}
+    ${s.kind === 'docker' && install ? button('check-container', 'Проверить обновления', { id: s.id, symbol: 'cloud' }) : ''}
+    ${s.kind === 'docker' && s.stack && stack && install ? button('check-stack', 'Проверить проект Compose', { id: s.id, symbol: 'layers' }) : ''}
   </div>`;
 }

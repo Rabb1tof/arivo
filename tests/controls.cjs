@@ -1034,7 +1034,7 @@ async function run(browser) {
     await act('service-menu', mailer).click();
     assert.equal(await act('service-power', mailer).count(), 0);
     await act('service-config', mailer).click();
-    await field('manage').check();
+    await field('access').selectOption('manage');
     await submit();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     await ready();

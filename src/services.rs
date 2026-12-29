@@ -393,9 +393,12 @@ impl Node {
                             stack: row["stack"].as_str().unwrap_or_default().into(),
                             docker:Some(json!({
                                 "id":hash, "service":row["service"], "health":row["health"],
+                                "engine":row["engine"],"replica":row["replica"],"oneoff":row["oneoff"],"origin":row["origin"],
+                                "mounts":row["mounts"],"restarts":row["restarts"],"restart_policy":row["restart_policy"],"completion":row["completion"],
                                 "checked":row["checked"], "started":row["started"], "driver":row["driver"],
-                                "ports":row["ports"], "domains":domains.get(&format!("docker:{name}"))
-                                    .map(|hosts|json!(hosts)).unwrap_or_else(||row["domains"].clone())
+                                "ports":row["ports"], "routes":row["routes"],
+                                "domains":domains.get(&format!("docker:{name}")).map(|hosts|json!(hosts))
+                                    .unwrap_or_else(||json!(row["routes"].as_array().into_iter().flatten().map(|r|&r["host"]).collect::<Vec<_>>()))
                             })),
                             running: row["state"] == "running",
                             managed_by: None,
@@ -461,6 +464,18 @@ impl Node {
         });
         *self.metrics.targets.write().await = targets;
         let mut current = self.services.all.write().await;
+        let by_name = current
+            .iter()
+            .filter_map(|s| Some((s.id.as_str(), s.docker.as_ref()?)))
+            .collect::<BTreeMap<_, _>>();
+        for service in &mut units {
+            if matches!(service.state.as_str(), "running" | "paused")
+                && let Some(details) = service.docker.as_mut()
+                && let Some(known) = by_name.get(service.id.as_str())
+            {
+                crate::docker_inventory::retain_exit(known, details);
+            }
+        }
         let mut previous_warning = self.services.warning.write().await;
         let warning = warning.join(". ");
         let mut previous = self.services.sources.write().await;
@@ -635,6 +650,7 @@ impl Node {
     /// Keep authorization keyed by service name, but open the reader by full
     /// immutable ID. A subscriber must never join a namesake's buffered stream.
     pub(crate) async fn log_target(&self, target: &str) -> Result<String> {
+        let (target, at) = crate::broker::log_window(target)?;
         let (name, expected) = if target.starts_with("docker:") {
             target
                 .split_once('@')
@@ -653,7 +669,8 @@ impl Node {
                 details["driver"] != "none",
                 "Драйвер none не хранит журнал. Проверьте источник логов"
             );
-            return Ok(format!("docker:{hash}"));
+            let time = at.map(|t| format!("~{t}")).unwrap_or_default();
+            return Ok(format!("docker:{hash}{time}"));
         }
         ensure!(expected.is_none(), "Не удалось подтвердить ID контейнера");
         Ok(name.into())
@@ -724,7 +741,7 @@ impl Node {
                     && data.get("phase").is_none_or(|v| v == &service.state),
                 "Контейнер заменён или состояние изменилось. Обновите список"
             );
-            if action != "service-config" {
+            if action != "service-config" || data["manage"] == true || data["restart"] == true {
                 ensure!(
                     self.services.sources.read().await.docker.complete,
                     "Список Docker неполный. Обновите его перед действием"
@@ -866,7 +883,35 @@ impl Node {
             let mut policies: BTreeMap<String, Policy> =
                 self.db.load("monitored").await?.unwrap_or_default();
             let mut policy = policies.get(&id).cloned().unwrap_or_default();
-            if let Some(allowed) = data["manage"].as_bool()
+            ensure!(
+                data["manage"] != true || data["restart"] != true,
+                "Выберите один режим управления"
+            );
+            if let Some(prior) = data["expected_access"].as_str() {
+                let latest = self.service(&id).await?;
+                let mode = if latest.policy.manage {
+                    "manage"
+                } else if latest.policy.restart {
+                    "restart"
+                } else {
+                    "view"
+                };
+                ensure!(
+                    prior == mode
+                        && service.state == latest.state
+                        && service.policy == latest.policy
+                        && service.docker.as_ref().map(|d| &d["id"])
+                            == latest.docker.as_ref().map(|d| &d["id"]),
+                    "Права или объект изменились. Обновите список"
+                );
+            }
+            let manage = data["manage"]
+                .as_bool()
+                .or_else(|| (data["restart"] == true).then_some(false));
+            let restart_mode = data["restart"]
+                .as_bool()
+                .or_else(|| (manage == Some(true)).then_some(false));
+            if let Some(allowed) = manage
                 && (allowed != policy.manage || allowed != service.policy.manage)
             {
                 let operation = if allowed {
@@ -885,7 +930,7 @@ impl Node {
                     .await?;
                 policy.manage = allowed;
             }
-            if let Some(restart) = data["restart"].as_bool()
+            if let Some(restart) = restart_mode
                 && (restart != policy.restart || restart != service.policy.restart)
             {
                 self.broker

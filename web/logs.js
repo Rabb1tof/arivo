@@ -1,5 +1,5 @@
 import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
-import { state, call, stream } from './client.js';
+import { state, call, stream, go, requestId } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
 import { allowed } from './member-access.js';
@@ -57,6 +57,7 @@ export function logView(
   node = state.node,
   containers = {},
   project = '',
+  at = 0,
 ) {
   const journal = sources.length === 1 && sources[0] === 'server:journal';
   let paused = false,
@@ -69,8 +70,9 @@ export function logView(
   const view = html`${header || heading(name, button('go', 'Все сервисы', { id: 'services', symbol: 'services' }))}
     <section class="card pad col logCard">
       <small class="break"
-        >${sources.length === 1 ? sources[0] : name} · последние записи и новые строки · только
-        чтение</small
+        >${sources.length === 1 ? sources[0] : name} ·
+        ${at ? 'пять минут до и после события · ' + new Date(at * 1000).toLocaleString('ru-RU') : 'последние записи и новые строки'}
+        · только чтение</small
       >
       <div class="spread wrap">
         <div class="row">
@@ -222,7 +224,9 @@ export function logView(
       stream(
         'logs/' +
           encodeURIComponent(source) +
-          (containers[source] ? '?container=' + encodeURIComponent(containers[source]) : ''),
+          (containers[source]
+            ? '?container=' + encodeURIComponent(containers[source]) + (at ? '&at=' + at : '')
+            : ''),
         (frame) => {
           if (frame.end) {
             // A short-lived worker can exit while the main service is still streaming.
@@ -233,7 +237,8 @@ export function logView(
             remaining--;
             if (remaining === 0) {
               setStatus(
-                frame.error || (rows.length ? 'Поток остановлен' : 'Журнал пуст. Новых записей нет'),
+                frame.error ||
+                  (rows.length ? 'Поток остановлен' : 'Журнал пуст. Новых записей нет'),
                 frame.error ? 'bad' : 'gold',
               );
               stop();
@@ -319,13 +324,57 @@ export function logView(
     },
   };
 }
+let serviceSelection;
+export function openServiceLogs(name, items) {
+  const key = requestId(),
+    node = state.node;
+  serviceSelection = {
+    key,
+    node,
+    name,
+    sources: items.map((s) => s.id),
+    containers: Object.fromEntries(items.map((s) => [s.id, s.docker?.id])),
+  };
+  go('logs', 'compose', key);
+}
+function clearSelection() {
+  serviceSelection = undefined;
+}
+window.addEventListener('signed-out', clearSelection);
+window.addEventListener('server-changing', clearSelection);
 export async function logs() {
   const id = state.id;
-  const container = id.startsWith('docker:') && /^[a-f0-9]{64}$/.test(state.tab) ? state.tab : '';
+  if (id === 'compose') {
+    const entry = serviceSelection;
+    if (!entry || entry.node !== state.node || entry.key !== state.tab)
+      return {
+        view: empty(
+          'Состав изменился. Выберите сервис снова.',
+          button('services-back', 'Все сервисы'),
+        ),
+      };
+    return logView(
+      entry.name,
+      entry.sources,
+      heading(entry.name, button('services-back', 'Все сервисы')),
+      entry.node,
+      entry.containers,
+    );
+  }
+  const [hash, time] = state.tab.split('~');
+  const container = id.startsWith('docker:') && /^[a-f0-9]{64}$/.test(hash) ? hash : '';
   const header = html`${heading(id.split(':')[1] || 'Логи', button('services-back', 'Все сервисы', { symbol: 'services' }))}${container ? html`<small>ID ${container.slice(0, 12)}</small>` : ''}`;
-  return logView(id.split(':')[1] || 'Логи', [id], header, state.node, {
-    [id]: container || undefined,
-  });
+  return logView(
+    id.split(':')[1] || 'Логи',
+    [id],
+    header,
+    state.node,
+    {
+      [id]: container || undefined,
+    },
+    '',
+    container && Number.isSafeInteger(Number(time)) ? Number(time) : 0,
+  );
 }
 export async function panelLogs(signal) {
   const info = await call('usage', {}, signal, 'local');

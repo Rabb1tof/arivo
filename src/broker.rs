@@ -599,7 +599,20 @@ pub(crate) fn restart_target(target: &str) -> Result<(&str, &str)> {
     }
     Ok((kind, id))
 }
+pub(crate) fn log_window(target: &str) -> Result<(&str, Option<i64>)> {
+    let Some((id, time)) = target.split_once('~') else {
+        return Ok((target, None));
+    };
+    let at = time.parse::<i64>().context("Проверьте время журнала")?;
+    ensure!(
+        id.starts_with("docker:") && (1..=crate::now() + 3600).contains(&at),
+        "Проверьте время журнала"
+    );
+    Ok((id, Some(at)))
+}
+
 fn log_source(target: &str, snapshot: Option<u32>) -> Result<Command> {
+    let (target, at) = log_window(target)?;
     // Older installations can have hundreds of lifecycle lines for
     // short-lived broker units. Keep useful context after UI filtering.
     let lines = snapshot
@@ -621,7 +634,14 @@ fn log_source(target: &str, snapshot: Option<u32>) -> Result<Command> {
         if kind == "docker" {
             let mut c = program("/usr/bin/docker");
             c.args(["logs", "--tail", &lines, "--timestamps"]);
-            if snapshot.is_none() {
+            if let Some(at) = at {
+                c.args([
+                    "--since",
+                    &at.saturating_sub(300).max(0).to_string(),
+                    "--until",
+                    &(at + 300).to_string(),
+                ]);
+            } else if snapshot.is_none() {
                 c.arg("--follow");
             }
             c.arg(id);
@@ -708,7 +728,7 @@ fn docker_inventory(
             partial = true;
         }
     }
-    let mut domains = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut domains = std::collections::BTreeMap::<String, Vec<Value>>::new();
     for (key, route) in crate::routes::list(root).unwrap_or_default() {
         if route.enabled
             && key == route.host
@@ -718,7 +738,7 @@ fn docker_inventory(
             domains
                 .entry(target.to_owned())
                 .or_default()
-                .push(route.host);
+                .push(json!({"host":route.host,"protocol":if route.tcp{"TCP/SNI"}else{"HTTPS"},"port":route.binding_port}));
         }
     }
     let mut remaining = MAX_PACKET - 8192;
@@ -743,7 +763,7 @@ fn docker_inventory(
         let row = json!({
             "container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],
             "stack":cols[4],"service":cols[5],"manage":manage,"restart":restart,
-            "domains":domains.get(&target).filter(|_|manage)
+            "routes":domains.get(&target).filter(|_|manage)
         });
         let size = serde_json::to_vec(&row)?.len() + 1;
         if size > remaining {
@@ -1014,9 +1034,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => {
             let _guard = crate::runtime::lock(root)?;
             let mut identity = target.clone();
-            if let Some(name) = target.strip_prefix("docker:")
-                && allowed
-            {
+            if let Some(name) = target.strip_prefix("docker:") {
                 let item = crate::external::find(name).await?;
                 expected.context("Обновите список Docker")?.verify(&item)?;
                 identity = crate::util::text(&item, "Id")?.to_owned();
@@ -1223,6 +1241,45 @@ async fn security() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_routes_follow_grants_and_journal_windows_are_read_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let id = "d".repeat(64);
+        std::fs::create_dir(root.join("management"))?;
+        std::fs::write(root.join("management").join(digest("docker:front")), &id)?;
+        std::fs::write(root.join("routes.json"),json!({
+            "shop.test":{"host":"shop.test","instance":"@http:docker:front","target":"127.0.0.1:8000","enabled":true,"external":false,"binding_port":8000},
+            "old.test":{"host":"old.test","instance":"@http:docker:front","target":"127.0.0.1:8000","enabled":false,"external":false}
+        }).to_string())?;
+        let listing = |hash: &str| {
+            docker_inventory(
+                root,
+                &format!("{hash}|front|running|app|shop|front\n"),
+                &Default::default(),
+            )
+        };
+        let current = listing(&id)?;
+        assert_eq!(
+            current[0]["routes"],
+            json!([{"host":"shop.test","protocol":"HTTPS","port":8000}])
+        );
+        assert!(listing(&"e".repeat(64))?[0]["routes"].is_null());
+        let command = log_source(&format!("docker:{id}~1700000000"), None)?;
+        let args = command
+            .as_std()
+            .get_args()
+            .filter_map(|s| s.to_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &args[4..],
+            ["--since", "1699999700", "--until", "1700000300", &id]
+        );
+        assert!(log_window("docker:a~-1").is_err());
+        assert!(log_window("systemd:demo.service~100").is_err());
+        Ok(())
+    }
 
     #[test]
     fn bounded_inventory_keeps_deployed_targets_and_marks_gaps() -> Result<()> {

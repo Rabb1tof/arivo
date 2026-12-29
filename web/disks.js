@@ -118,6 +118,11 @@ function diskReport(report) {
   latest.clear();
   for (const row of report.items || []) latest.set(row.key, row);
   const measured = !!report.checked;
+  const key =
+    state.id.startsWith('docker:') && /^[a-f0-9]{64}~[a-f0-9]{64}$/.test(state.tab)
+      ? state.tab.split('~')[1]
+      : '';
+  const volume = key ? latest.get(key) : null;
   const scanned = report.items || [];
   const gain = scanned
     .filter((i) => i.kind !== 'mount' && i.change > 0)
@@ -137,6 +142,17 @@ function diskReport(report) {
   return card(
     'Что занимает место',
     html`<div class="col" data-disk-panel data-checked="${report.checked || 0}">
+      ${
+        key
+          ? html`<div class="col">
+              <div class="spread wrap">
+                <b>Том контейнера · ${state.id}</b
+                >${button('docker-return', 'Вернуться к контейнеру')}
+              </div>
+              ${volume ? rowView(volume) : html`<small>Нет замера для этого тома. Запустите замер дисков и проверьте, что том не заменён.</small>`}
+            </div>`
+          : ''
+      }
       ${
         measured
           ? html` <small

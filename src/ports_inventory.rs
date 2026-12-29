@@ -25,6 +25,8 @@ pub(super) struct Listener {
     pub process: String,
     pub service: String,
     pub container: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub container_id: String,
     pub target: u16,
 }
 
@@ -94,6 +96,11 @@ pub(super) fn published(text: &str) -> Result<Vec<Listener>> {
     let mut result = Vec::new();
     for line in text.lines() {
         let (name, json) = line.split_once('\t').context("Нет имени контейнера")?;
+        let (container_id, json) = json.split_once('\t').unwrap_or(("", json));
+        ensure!(
+            container_id.is_empty() || crate::docker_inventory::valid_id(container_id),
+            "Некорректный ID контейнера"
+        );
         let ports: Value = serde_json::from_str(json)?;
         if ports.is_null() {
             continue;
@@ -117,6 +124,7 @@ pub(super) fn published(text: &str) -> Result<Vec<Listener>> {
                     family: usize::from(address.is_ipv6()),
                     address: address.to_string(),
                     container: name.trim_start_matches('/').into(),
+                    container_id: container_id.to_owned(),
                     target: target.parse()?,
                     ..Default::default()
                 });
@@ -154,7 +162,7 @@ async fn docker(system: &Path) -> Result<Vec<Listener>> {
                     "--type",
                     "container",
                     "--format",
-                    "{{.Name}}\t{{json .NetworkSettings.Ports}}",
+                    "{{.Name}}\t{{.Id}}\t{{json .NetworkSettings.Ports}}",
                 ])
                 .args(batch),
             8,

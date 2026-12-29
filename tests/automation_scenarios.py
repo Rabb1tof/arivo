@@ -773,6 +773,49 @@ class Controlled(PanelCase):
         self.assertEqual(len(requests),2)
         self.assertEqual(self.engine.actions,[])
 
+    def test_docker_access_scope_mount_redaction_and_stale_mode(self):
+        target="docker:fixture"
+        prior=self.engine.response
+        self.engine.restart_only=False
+        def respond(msg):
+            if msg["op"]=="allow_restart":
+                self.engine.restart_only=msg["allowed"]
+            if msg["op"]=="restart":
+                self.assertEqual(msg["expected"]["container"],"a"*64)
+                return True
+            rows=prior(msg)
+            if msg["op"]=="inventory":
+                rows[0].update(restart=self.engine.restart_only, mounts=[
+                    dict(kind="bind",source="/srv/private-path",destination="/mnt",write=False),
+                    dict(kind="volume",source="shop-store",destination="/data",key="private-key")])
+                rows[1].update(mounts=[dict(kind="volume",source="shop-store",destination="/data")])
+            return rows
+        self.engine.response=respond
+        self.owner.node("services",{"refresh":True})
+        self.owner.node("service-config",operation(id=target, restart=True, manage=True),400)
+        self.owner.node("service-config",operation(id=target, expected_access="manage", restart=True, manage=False,container="a"*64))
+        self.owner.node("service-config",operation(id=target, expected_access="manage", manage=True),400)
+        self.owner.node("service-config",operation(id=target, expected_access="restart", container="b"*64, manage=True),400)
+        self.owner.node("service-control",operation(id=target,action="stop"),400)
+        self.owner.node("service-control",operation(id=target,action="update"),400)
+        self.panel("trigger-save",400,rule=dict(name="Not automatic",signal="service",service=target,
+                   action="restart",dry_run=False),node="local",confirm=True)
+        _,token=self.issue(["services"],["read","change"],rules=[
+            dict(node="local",operation="node.services",resource="docker:shop",mode="deny"),
+            dict(node="local",operation="node.service-control",mode="deny"),
+            dict(node="local",operation="node.service-config",mode="deny")])
+        query="control/nodes/local/"
+        result=machine(self.owner,token,query+"services",{})
+        self.assertTrue(result["limited"])
+        self.assertEqual([x["id"] for x in result["items"]],[target])
+        self.assertNotIn("private-",json.dumps(result))
+        self.assertTrue(result["items"][0]["restart"])
+        self.assertFalse(result["items"][0]["manage"])
+        machine(self.owner,token,query+"service-control",operation(id=target,action="stop"),403)
+        machine(self.owner,token,query+"service-restart",operation(id=target,container="a"*64,phase="running"))
+        self.owner.node("service-config",operation(id=target,restart=False))
+        self.owner.node("service-restart",operation(id=target,container="a"*64,phase="running"),400)
+
     def test_log_view_is_pinned_and_does_not_confer_export_or_control(self):
         from http_smoke import Panel
         from http_scenarios import raw

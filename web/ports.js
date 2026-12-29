@@ -145,6 +145,17 @@ function list(ctx, query) {
         );
   } else {
     for (const [index, l] of data.listeners.entries()) {
+      if (ctx.pin) {
+        const [hash, protocol, address, host, port] = ctx.pin;
+        if (
+          l.container_id !== hash ||
+          l.protocol !== protocol ||
+          l.address !== address ||
+          l.port !== Number(host) ||
+          l.target !== Number(port)
+        )
+          continue;
+      }
       const rules = l.rules.map((id) => ctx.rules.get(id)).filter(Boolean);
       const apps = (l.protocol === 'tcp' ? data.apps : data.udp_apps)?.[l.port] || [];
       const owner = l.container
@@ -250,6 +261,10 @@ export async function ports(signal) {
   const data = await call('ports', {}, signal, node);
   const control = !!(server?.local || server?.control);
   const previous = current?.node === node ? current : null;
+  const pin =
+    state.id.startsWith('docker:') && /^[a-f0-9]{64}~/.test(state.tab)
+      ? state.tab.split('~')
+      : null;
   const ctx = {
     node,
     signal,
@@ -258,13 +273,26 @@ export async function ports(signal) {
     write: control && data.active && !data.reason && !data.pending,
     name: nodeName(server),
     rules: new Map(data.rules.map((r) => [r.id, r])),
-    mode: previous?.mode || 'listeners',
-    query: previous?.query || '',
+    pin,
+    mode: pin ? 'listeners' : previous?.mode || 'listeners',
+    query: pin ? pin[3] : previous?.query || '',
   };
   const outcome = data.outcome;
   let timer;
   return {
     view: html`${awaiting(ctx)}
+      ${
+        pin
+          ? html`<div class="spread wrap">
+                <b class="break">${state.id} · ${pin[2]} · ${pin[3]}/${pin[1]}</b
+                >${button('docker-return', 'Вернуться к контейнеру')}
+              </div>
+              <small
+                >Показана точная привязка. При замене ID или адреса обновите карточку. Введите новый
+                запрос для поиска по всему серверу.</small
+              >`
+          : ''
+      }
       <section class="card pad col port-panel">
         <div class="spread wrap">
           <div class="port-detail">
@@ -300,6 +328,7 @@ export async function ports(signal) {
       current = ctx;
       changeTab();
       $('#port-query').oninput = (e) => {
+        ctx.pin = null;
         ctx.query = e.target.value;
         paint('#port-rows', list(ctx, ctx.query));
       };

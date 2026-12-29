@@ -1104,6 +1104,15 @@ async fn stream(
     let Ok(permit) = s.streams.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    let member = if g.member.is_some() {
+        match s.auth.current_member(&g).await {
+            Ok(m) if m.role != "owner" => Some(m),
+            Ok(_) => None,
+            Err(_) => return unauthorized(),
+        }
+    } else {
+        None
+    };
     let all = query.get("services").is_some_and(|v| v == "1");
     let (mut rx, service_interest) = if node == "local" {
         s.node.metrics.subscribe(all)
@@ -1117,7 +1126,10 @@ async fn stream(
         let _hold=permit;
         let _visible=service_interest;
         loop {
-            let item=rx.borrow_and_update().clone();
+            let mut item=rx.borrow_and_update().clone();
+            if let Some(member)=&member && !item.services.is_empty(){
+                Arc::make_mut(&mut item).services.retain(|id,_|member.assignments().any(|(_,p)|p.metric_visible(&node,id)));
+            }
             if item.ts>0{
                 yield Ok::<_,Infallible>(Event::default().event("snapshot").json_data(item.as_ref()).unwrap());
             }
@@ -1177,6 +1189,19 @@ async fn logs(
         format!("{target}@{hash}")
     } else {
         target.clone()
+    };
+    let selected = if let Some(at) = query.get("at") {
+        if !query.contains_key("container")
+            || at
+                .parse::<i64>()
+                .ok()
+                .is_none_or(|t| !(1..=crate::now() + 3600).contains(&t))
+        {
+            return error(StatusCode::BAD_REQUEST, "Проверьте время и ID контейнера");
+        }
+        format!("{selected}~{at}")
+    } else {
+        selected
     };
     let source = if node == "local" {
         let reader = if matches!(target.as_str(), "server:journal" | "panel:arivo") {

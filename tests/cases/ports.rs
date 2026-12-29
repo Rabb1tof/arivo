@@ -287,7 +287,7 @@ fi"#,
         r#"if [ "$1" = ps ]; then
 printf '%064d\n' 17
 else
-printf '/web\t{"8080/tcp":[{"HostIp":"0.0.0.0","HostPort":"2244"}],"90/tcp":null}\n'
+printf '/web\t%064d\t{"8080/tcp":[{"HostIp":"0.0.0.0","HostPort":"2244"}],"90/tcp":null}\n' 17
 fi"#,
     )?;
     script(&dir.join("usr/sbin/sshd"), "echo 'port 2222'")?;
@@ -303,6 +303,14 @@ fi"#,
     let info = inventory::inspect(dir, dir).await;
     assert!(info.warnings.is_empty(), "{:?}", info.warnings);
     assert_eq!(info.listeners.len(), 5);
+    assert_eq!(
+        info.listeners
+            .iter()
+            .find(|l| l.container == "web")
+            .unwrap()
+            .container_id,
+        format!("{:064}", 17)
+    );
     assert_eq!(info.apps[&2222].first().unwrap(), "SSH");
     assert!(info.apps[&2244].contains("site:prod"));
     for port in [2277, 5555, 10101, 12345, 28731, 28732] {

@@ -87,6 +87,11 @@ pub async fn execute(
     };
     let _guard = runtime::lock(root)?;
     if op == Operation::Revoke {
+        if kind == "docker"
+            && let Some(expected) = expected
+        {
+            expected.verify(&find(name).await?)?;
+        }
         crate::bindings::park(root, target).await?;
         let file = path(root, target);
         if file.exists() {

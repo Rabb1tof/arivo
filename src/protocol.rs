@@ -162,7 +162,10 @@ fn parameters(op: &Op, tool: bool) -> Value {
                     "config" | "update_id" | "edit" | "check" | "preview"
                 ),
                 "events" | "log-export" | "service-log-export" | "history" => {
-                    matches!(name.as_str(), "target" | "lines" | "series" | "range")
+                    matches!(
+                        name.as_str(),
+                        "target" | "lines" | "series" | "range" | "container"
+                    )
                 }
                 "detect" => name == "directory",
                 "source-access" => matches!(name.as_str(), "id" | "repo" | "project"),
@@ -267,6 +270,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "docker-logs" | "service-log-read" => &[("id", "string", true)],
         "service-restart" => &[("container", "string", false), ("phase", "string", false)],
         "service-config" => &[
+            ("expected_access", "string", false),
             ("container", "string", false),
             ("phase", "string", false),
             ("monitor", "boolean", false),

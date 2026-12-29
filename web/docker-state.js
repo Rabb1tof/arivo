@@ -77,3 +77,93 @@ export function mergeInventory(current, previous) {
   }
   return { ...current, items };
 }
+
+export function exitReason(s) {
+  const end = s.docker?.completion;
+  if (s.state === 'created' || !end?.at) return '';
+  if (end.oom === true) return 'Docker подтвердил нехватку памяти (OOM)';
+  if (end.code === 0) return 'Штатное завершение';
+  return 'Причина не подтверждена';
+}
+
+export function portScope(p) {
+  if (!p.host) return 'Внутри сети Docker, без публикации';
+  if (p.address?.startsWith('127.') || p.address === '::1') return 'Только на сервере';
+  const address =
+    p.address === '0.0.0.0'
+      ? 'Все IPv4-интерфейсы'
+      : p.address === '::'
+        ? 'Все IPv6-интерфейсы'
+        : 'Привязка на сервере';
+  return address + ' · внешний доступ не проверен';
+}
+
+export function problems(s) {
+  if (s.stale) return [];
+  const d = s.docker;
+  const causes = [];
+  if (s.state === 'dead') causes.push('неисправен');
+  if (s.state === 'restarting') causes.push('перезапускается');
+  if (['running', 'restarting'].includes(s.state) && d?.health === 'unhealthy')
+    causes.push('проверка не прошла');
+  if (s.state === 'exited' && d?.completion?.code > 0) causes.push('код ' + d.completion.code);
+  if (['exited', 'restarting'].includes(s.state) && d?.completion?.oom)
+    causes.push('нехватка памяти');
+  return causes;
+}
+export function composeGroups(node, items) {
+  const groups = new Map(),
+    single = [];
+  for (const s of items) {
+    if (s.kind !== 'docker') continue;
+    const d = s.docker;
+    if (!d?.engine || !s.stack || !d.id) {
+      single.push(s);
+      continue;
+    }
+    const key = JSON.stringify([node, d.engine, s.stack]);
+    if (!groups.has(key))
+      groups.set(key, {
+        key,
+        name: s.stack,
+        roles: new Map(),
+        items: [],
+        origins: new Set(),
+        instances: new Set(),
+      });
+    const group = groups.get(key);
+    group.items.push(s);
+    if (d.origin) group.origins.add(d.origin);
+    if (s.managed_by) group.instances.add(s.managed_by);
+    const roleKey = JSON.stringify([d.service || null, !!d.oneoff]);
+    if (!group.roles.has(roleKey))
+      group.roles.set(roleKey, { name: d.service || '', oneoff: d.oneoff, items: [], issues: [] });
+    const role = group.roles.get(roleKey);
+    role.items.push(s);
+    const causes = problems(s);
+    if (causes.length) role.issues.push({ s, causes });
+  }
+  for (const g of groups.values()) {
+    const services = [...g.roles.values()].filter((r) => r.name && !r.oneoff);
+    g.total = services.length;
+    g.affected = services.filter((r) => r.issues.length).length;
+    g.running = g.items.filter((r) => r.running && !r.stale).length;
+    g.incomplete = g.items.some((s) => s.stale || !s.docker.service) || g.origins.size > 1;
+  }
+  return { groups: [...groups.values()], single };
+}
+
+export function mountConsumers(items, service, mount) {
+  if (!mount.source || !service.docker?.engine || !['volume', 'bind'].includes(mount.kind))
+    return [];
+  return items.filter(
+    (s) =>
+      s.docker?.engine === service.docker.engine &&
+      s.docker.mounts?.some(
+        (m) =>
+          m.kind === mount.kind && (mount.key ? m.key === mount.key : m.source === mount.source),
+      ),
+  );
+}
+
+export const accessMode = (s) => (s.manage ? 'manage' : s.restart ? 'restart' : 'view');

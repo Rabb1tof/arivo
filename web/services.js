@@ -32,13 +32,23 @@ import {
 import { state, call, mutate, go, refresh, backgroundRefresh, panel } from './client.js';
 import {
   dockerState,
+  composeGroups,
+  accessMode,
   identity,
   portText,
   portMatches,
   serviceMatches,
   mergeInventory,
 } from './docker-state.js';
-import { allowed } from './member-access.js';
+import { allowed, assignments, matches } from './member-access.js';
+import {
+  groupedList,
+  completionBlock,
+  portLinks,
+  storageBlock,
+  accessBlock,
+  modeLabels,
+} from './docker-details.js';
 import { nodeName } from './targets.js';
 import { probeStatus } from './availability.js';
 import { stopMessage } from './infrastructure.js';
@@ -47,7 +57,7 @@ import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
-import { logStorage, canExport } from './logs.js';
+import { logStorage, canExport, openServiceLogs } from './logs.js';
 import { controlButtons, unknownService } from './versions.js';
 import { submitTask } from './deployments.js';
 import { removeButton } from './instance-removal.js';
@@ -88,7 +98,7 @@ const metrics = [
 ];
 const found = (id) => inventory?.items.find((s) => s.id === id);
 const restricted = () => state.member && state.access?.role !== 'owner';
-const can = (op) => !restricted() || allowed('node.' + op, '', true);
+const can = (op, id = '') => !restricted() || allowed('node.' + op, id, true);
 const server = () => state.nodes.find((node) => node.id === state.node);
 const localRight = (key) =>
   !server()?.snapshot?.privileges?.enabled || server().snapshot.privileges.enabled.includes(key);
@@ -99,15 +109,30 @@ const canManage = (s) =>
   inventory.control &&
   !isObserver() &&
   !s.stale &&
-  can(s.manage ? 'service-control' : 'service-restart');
+  (s.kind !== 'docker' || inventory.docker_guard) &&
+  (can(s.manage ? 'service-control' : 'service-restart', s.id) ||
+    (s.manage && can('service-restart', s.id)));
 const currentServer = () => nodeName(server() || { id: state.node });
 let scope, back, menuSubject;
+let grouped = false;
+const expanded = new Set();
+const groupMode = () => filter === 'docker' && grouped;
 const positions = new Map();
 const configs = new WeakMap();
 function clearServices() {
   inventory = scope = back = menuSubject = sort = undefined;
   positions.clear();
+  grouped = false;
+  expanded.clear();
   query = '';
+}
+function clearDeniedInventory() {
+  clearServices();
+  if ($('#modal').open) close();
+  paint(
+    $('#service-rows')?.closest('section') || $('#view'),
+    empty('Нет доступа к списку. Проверьте права.', button('retry', 'Проверить доступ')),
+  );
 }
 window.addEventListener('signed-out', clearServices);
 window.addEventListener('server-changing', clearServices);
@@ -197,13 +222,23 @@ async function loadInventory(signal, manual = false) {
     });
   }
 }
+function canInstall(s) {
+  return (
+    !restricted() ||
+    assignments().some(
+      (p) => p.rights?.includes('install') && matches(p, 'node.service-control', s.id, true),
+    )
+  );
+}
 function controls(s) {
   if (s.stale) return html`<small>Требуется свежий список. Управление приостановлено.</small>`;
   if (!canManage(s)) return '';
-  return controlButtons(s);
+  if (s.manage && !can('service-control', s.id))
+    return controlButtons({ ...s, manage: false, restart: true });
+  return controlButtons(s, canInstall(s), !restricted());
 }
 const settingsButton = (s, label) => {
-  if (s.stale || (restricted() && !can('service-config'))) return '';
+  if (s.stale || restricted()) return '';
   if (s.managed_by)
     return button('project', 'Открыть инстанс', { id: s.managed_by, symbol: 'projects' });
   if (isObserver()) return html`<small>Только наблюдение</small>`;
@@ -247,27 +282,25 @@ function renderList() {
         (filter === 'running' && s.running)) &&
       serviceMatches(s, query),
   );
+  const renderRow = (s) =>
+    html`<article class="svcRow ${s.kind === 'docker' ? 'dockerRow' : ''}" data-service="${s.id}">
+      ${rowButton(s)}
+      ${metrics.map(
+        ([key, text]) => html`<div><small>${text}</small><span data-value="${key}">—</span></div>`,
+      )}
+      <div class="svcActions">
+        ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${s.kind === 'docker' ? (canViewLogs() ? button('row-logs', 'Логи', { id: s.id, title: 'Логи · ' + s.name, disabled: !!inventory.unreachable }) : html`<small>Нет доступа к логам</small>`) : serviceStatus(s)}
+        ${iconButton('service-menu', 'Действия · ' + serviceLabel(s), 'more', s.id, 'ghost')}
+      </div>
+    </article>`;
+  $('.svcTitle').hidden = groupMode();
   paint(
     '#service-list',
-    data.length
-      ? html`${data.map(
-          (s) =>
-            html`<article
-              class="svcRow ${s.kind === 'docker' ? 'dockerRow' : ''}"
-              data-service="${s.id}"
-            >
-              ${rowButton(s)}
-              ${metrics.map(
-                ([key, text]) =>
-                  html`<div><small>${text}</small><span data-value="${key}">—</span></div>`,
-              )}
-              <div class="svcActions">
-                ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${s.kind === 'docker' ? (canViewLogs() ? button('row-logs', 'Логи', { id: s.id, title: 'Логи · ' + s.name, disabled: !!inventory.unreachable }) : html`<small>Нет доступа к логам</small>`) : serviceStatus(s)}
-                ${iconButton('service-menu', 'Действия · ' + serviceLabel(s), 'more', s.id, 'ghost')}
-              </div>
-            </article>`,
-        )}`
-      : empty(noRows()),
+    !data.length
+      ? empty(noRows())
+      : groupMode()
+        ? groupedList(inventory, data, renderRow, expanded, query.trim(), canViewLogs())
+        : html`${data.map(renderRow)}`,
   );
   $('#service-count').textContent = String(data.length);
   updateRows(state.snapshot);
@@ -325,6 +358,7 @@ function updateRows(s) {
       if (entry.textContent !== text) entry.textContent = text;
     }
   }
+  if (groupMode()) return;
   if (sort) {
     rows.sort(({ value: a }, { value: b }) => {
       if (a == null || b == null) return Number(a == null) - Number(b == null);
@@ -379,9 +413,7 @@ export async function services(signal) {
       renderList();
     } catch (e) {
       if (!signal.aborted && run === generation && node === state.node) {
-        clearServices();
-        if ($('#modal').open) close();
-        paint('#view', empty('Нет доступа к списку. Обновите права и повторите вход.'));
+        clearDeniedInventory();
         toast(e.message);
       }
     } finally {
@@ -416,6 +448,7 @@ export async function services(signal) {
           value="${query}"
         />
       </div>
+      ${filter === 'docker' ? html`<div id="docker-mode" class="mb"></div>` : ''}
       <small id="inventory-time"></small>
       <div
         role="status"
@@ -438,6 +471,17 @@ export async function services(signal) {
     mount() {
       inventoryRefresh.set($('#view [data-action=sync-services]'), () => syncInventory(null, true));
       sortControls();
+      paintMode();
+      $('#service-list').addEventListener(
+        'toggle',
+        (event) => {
+          const key = event.target.dataset.compose;
+          if (!key || !event.target.isConnected || query) return;
+          if (event.target.open) expanded.add(key);
+          else expanded.delete(key);
+        },
+        true,
+      );
       updateNote();
       renderList();
       restoreRow();
@@ -445,6 +489,10 @@ export async function services(signal) {
         query = e.target.value;
         renderList();
       };
+    },
+    accessLost() {
+      ++generation;
+      clearDeniedInventory();
     },
     dispose() {
       if (scope) positions.set(filter, { query, sort });
@@ -467,6 +515,36 @@ export async function services(signal) {
       : undefined,
   };
 }
+function paintMode() {
+  if (!$('#docker-mode')) return;
+  paint(
+    '#docker-mode',
+    segmented(
+      'Группировка Docker',
+      'docker-mode',
+      [
+        ['flat', 'Все по отдельности'],
+        ['groups', 'По проектам'],
+      ],
+      grouped ? 'groups' : 'flat',
+    ),
+  );
+}
+on('docker-mode', (id) => {
+  grouped = id === 'groups';
+  paintMode();
+  renderList();
+});
+on('role-logs', (id) => {
+  const selected = found(id);
+  const group = composeGroups(state.node, inventory.items).groups.find((g) =>
+    g.items.includes(selected),
+  );
+  const service = group && [...group.roles.values()].find((r) => r.items.includes(selected));
+  if (!service?.name) throw Error('Состав изменился. Обновите список.');
+  rememberRow(service.items.find((s) => serviceMatches(s, query)) || selected);
+  openServiceLogs(group.name + ' · ' + service.name, service.items);
+});
 on('sync-services', (_, button) => inventoryRefresh.get(button)?.());
 on('service-filter', (id) =>
   id === 'components' ? go('components') : go('services', id === 'all' ? '' : id),
@@ -530,6 +608,10 @@ on('service-menu', async (id, el) => {
 });
 on('service-config', (id, b) => {
   const s = selectedService(id, b);
+  if (!s || restricted() || s.stale || isObserver()) throw Error('Настройки сервиса недоступны.');
+  const supported =
+    inventory.control &&
+    (s.kind !== 'docker' || (inventory.docker_guard && dockerState(s).verified));
   dialog(
     'Настройки · ' + s.name,
     form(
@@ -538,27 +620,55 @@ on('service-config', (id, b) => {
         ${toggle('monitor', 'Собирать историю нагрузки', s.monitor)}
         ${
           s.manageable === false
-            ? html`<small>Управление этой системной службой защищено.</small>`
-            : html`
-                <div class="row">
-                  ${toggle('manage', 'Управлять из Arivo', s.manage, 'manage-service', '', !inventory.control)}
-                  ${help(s.kind === 'docker' ? 'Запуск, остановка, перезапуск и обновление образа. Остальные контейнеры останутся под наблюдением.' : 'Запуск, остановка и перезапуск выбранной службы. С версии 0.10 также доступны автозапуск и изменение поддерживаемых лимитов.', 'Возможности управления')}
-                </div>
-                <div id="restart-only" ${s.manage ? 'hidden' : ''}>
-                  ${toggle('restart', 'Разрешить только перезапуск', s.restart, '', '', !inventory.control)}
-                </div>
-              `
+            ? html`<small>Изменения этого сервиса защищены.</small>`
+            : supported
+              ? html`${select('access', 'Доступ к объекту', Object.entries(modeLabels), accessMode(s), 'service-mode')}
+                  <small
+                    >Просмотр сохраняет диагностику. Перезапуск не разрешает остановку или смену
+                    образа. Управление даёт доступ к запуску, остановке и изменению сервиса.</small
+                  >
+                  <div data-impact class="col" role="status"></div>`
+              : html`<small
+                  >Обновите агент и проверьте доступ к локальному исполнителю. Изменить можно только
+                  запись истории.</small
+                >`
         }
-        ${!inventory.control ? html`<small>Для управления и чтения журналов нужен локальный исполнитель.</small>` : ''}
       `,
       'Сохранить',
       id,
     ),
   );
-  configs.set($('#modal [data-form=configure-service]'), { s, node: state.node });
+  configs.set($('#modal [data-form=configure-service]'), { s, node: state.node, revision: 0 });
 });
-onChange('manage-service', (_, el) => {
-  $('#restart-only').hidden = el.checked;
+onChange('service-mode', async (mode, el) => {
+  const f = el.form,
+    ctx = configs.get(f);
+  const target = f.querySelector('[data-impact]'),
+    submit = f.querySelector('[type=submit]');
+  const check = ++ctx.revision;
+  const { s, node } = ctx;
+  if ((!s.manage && !s.restart) || mode === accessMode(s) || mode === 'manage') {
+    paint(target, html``);
+    submit.disabled = false;
+    return;
+  }
+  submit.disabled = true;
+  paint(target, html`<small>Проверяем маршруты и задания…</small>`);
+  const triggers = await panel('trigger-list', { node }).catch(() => null);
+  if (!f.isConnected || ctx.revision !== check || node !== state.node) return;
+  const rules = triggers?.items
+    ?.filter((t) => t.rule?.service === s.id && t.rule.action === 'restart')
+    .map((t) => t.name);
+  paint(
+    target,
+    html`<small class="warn break"
+      >При отзыве управления связанные маршруты будут приостановлены. Маршруты ·
+      ${s.docker?.domains?.join(', ') || 'нет подтверждённых'}. Правила перезапуска ·
+      ${rules ? rules.join(', ') || 'не найдены' : 'список не получен, проверьте расписание'}. Для
+      автоматического запуска контейнера потребуется управление.</small
+    >`,
+  );
+  submit.disabled = false;
 });
 on('recheck-service', async (id, b) => {
   const node = state.node;
@@ -610,8 +720,12 @@ onForm('configure-service', async (data, f, id) => {
     id,
     ...identity(s),
     monitor: !!data.monitor,
-    ...(inventory.control && found(id).manageable !== false
-      ? { manage: !!data.manage, restart: !data.manage && !!data.restart }
+    ...(data.access
+      ? {
+          manage: data.access === 'manage',
+          restart: data.access === 'restart',
+          expected_access: accessMode(s),
+        }
       : {}),
   });
   close();
@@ -629,7 +743,7 @@ on('restart-service', (id, b) => {
       if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');
       await revalidate(service, node, $('#modal [data-action=confirm]'));
       close();
-      if (service.manage)
+      if (service.manage && can('service-control', service.id))
         await submitTask(
           'service-control',
           { id, action: 'restart', ...identity(service) },
@@ -659,6 +773,24 @@ on('service-view', (id, b) => servicePage('workload', id, b));
 on('show-logs', (id, b) => servicePage('logs', id, b));
 on('row-logs', (id, b) => servicePage('logs', id, b));
 on('current-service', (id) => go('workload', id, found(id)?.docker?.id || ''));
+on('docker-port', (index) => {
+  const s = found(state.id),
+    p = s.docker.ports[Number(index)];
+  go('ports', s.id, [s.docker.id, p.protocol, p.address, p.host, p.port].join('~'));
+});
+on('docker-volume', (key) => {
+  const s = found(state.id);
+  go('cleanup', s.id, s.docker.id + '~' + key);
+});
+on('docker-return', () => go('workload', state.id, state.tab.split('~')[0]));
+on('exit-logs', (at) => go('logs', state.id, found(state.id).docker.id + '~' + at));
+on('exit-memory', (at) => {
+  currentMetric = 'ram';
+  const elapsed = Date.now() / 1000 - Number(at);
+  state.range = [3600, 21600, 86400, 604800].find((window) => elapsed + 300 < window) || 604800;
+  if (elapsed > 604800) toast('Событие за пределами семидневного графика.');
+  refresh();
+});
 on('service-metric', (id) => {
   currentMetric = id;
   refresh();
@@ -673,21 +805,25 @@ function dockerSummary(s, checks) {
     'Контейнер',
     html`<div class="col">
       ${serviceStatus(s)}
+      ${accessBlock(s, inventory, isObserver(), (op) => can(op, s.id), canInstall(s))}
+      ${completionBlock(s, canViewLogs(), can('timeline'))}
       ${facts([
         ['Сервер', currentServer()],
         ['Образ', s.description],
         ['Проект', s.managed_by || s.stack || '—'],
         ['ID', info.id || 'Агент не передал ID'],
         ['Начало запуска', at(info.started)],
-        [
-          'Порты',
-          info.ports?.length
-            ? info.ports.map((p) => html`<div>${portText(p)}</div>`)
-            : info.ports
-              ? 'Нет привязок'
-              : 'Нет данных',
-        ],
-        ...(info.domains?.length ? [['Домены', info.domains.join(', ')]] : []),
+        ['Порты', portLinks(s, !restricted() && can('ports'))],
+        ...(info.routes?.length
+          ? [
+              [
+                'Маршруты прокси',
+                info.routes.map((r) => html`<div>${r.protocol} · ${r.host} → ${r.port}</div>`),
+              ],
+            ]
+          : info.domains?.length
+            ? [['Домены', info.domains.join(', ')]]
+            : []),
         ...(info.checked ? [['Проверка Docker', at(info.checked)]] : []),
         ...(inventory.sources?.docker?.at
           ? [['Список Docker', stamp(inventory.sources.docker.at)]]
@@ -716,7 +852,7 @@ export async function workload(signal) {
   }
   const docker = svc.kind === 'docker';
   const displayHistory = (!docker || svc.monitor) && can('history') && !svc.stale;
-  const [points, open, unit, checks] = await Promise.all([
+  const [points, open, unit, checks, disks] = await Promise.all([
     displayHistory
       ? call('history', { series: svc.id, range: state.range }, signal, node).catch(() => null)
       : null,
@@ -727,6 +863,9 @@ export async function workload(signal) {
           .then((v) => v.items)
           .catch(() => null)
       : [],
+    !restricted() && !svc.stale && svc.docker?.mounts?.some((m) => m.key)
+      ? call('disk-overview', {}, signal, node).catch(() => null)
+      : null,
   ]);
   if (signal.aborted || node !== state.node || id !== state.id) return;
   const view = html`${heading(
@@ -744,6 +883,7 @@ export async function workload(signal) {
       ${svc.managed_by && !restricted() && !svc.stale ? removeButton(svc.managed_by, { service: true }) : ''}
     </div>
     ${docker ? dockerSummary(svc, checks) : unitPanel(svc, unit, inventory.control && !isObserver() && !restricted() && !svc.stale)}
+    ${docker ? storageBlock(svc, inventory, !restricted() && can('disk-overview'), disks) : ''}
     ${can('timeline') && state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
     ${
       points
@@ -765,6 +905,7 @@ export async function workload(signal) {
   let disconnected = false;
   return {
     view,
+    accessLost: clearDeniedInventory,
     mount() {
       if (points) draw($('#service-chart svg'), points, currentMetric);
     },

@@ -20,6 +20,9 @@ export const matches = (p, op, id = '', whole = false) => {
   const rule = rules.find((r) => r.resource && r.resource === id) || rules.find((r) => !r.resource);
   const write = [
     'node.deploy',
+    'node.service-restart',
+    'node.service-control',
+    'node.service-config',
     'node.lifecycle',
     'node.ssh-apply',
     'node.linux-account-apply',

@@ -1824,11 +1824,33 @@ impl Policy {
         })
     }
 
+    // A compact snapshot has IDs, but no project-to-replica mapping. Do
+    // not infer membership from a container name when a project is excluded.
+    pub(crate) fn metric_visible(&self, node: &str, id: &str) -> bool {
+        self.permits(node, "")
+            && lookup("node", "services").is_some_and(|op| {
+                self.mode_for(op, node, id) == Mode::Allow
+                    && !self.rules.iter().any(|r| {
+                        r.node == node
+                            && r.operation == "node.services"
+                            && r.mode != Mode::Allow
+                            && !r.resource.is_empty()
+                            && crate::broker::unit(&r.resource).is_err()
+                    })
+            })
+    }
+    pub(crate) fn filter_metrics(&self, node: &str, snapshot: &mut Value) {
+        if let Some(services) = snapshot.get_mut("services").and_then(Value::as_object_mut) {
+            services.retain(|id, _| self.metric_visible(node, id));
+        }
+    }
+
     pub fn visible(&self, nodes: &Value) -> Value {
         Value::Array(nodes.as_array().into_iter().flatten().filter(|entry|self.includes(field(entry,"id"))).map(|entry|{
             let mut item=json!({"id":entry["id"],"name":entry["name"],"online":entry["online"],"local":entry["local"],"version":entry["version"],"control":entry["control"],"updates":entry["updates"]});
             if lookup("node","overview").is_some_and(|op|self.mode_for(op,field(entry,"id"),"")==Mode::Allow){
                 item["snapshot"]=entry["snapshot"].clone();
+                self.filter_metrics(field(entry,"id"),&mut item["snapshot"]);
             }
             item
         }).collect())
@@ -1901,6 +1923,9 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
     Ok(match op.name {
         "personal-preview" | "personal-save" | "diagnose" => crate::util::text(data, "id")?.into(),
         "timeline" => field(data, "target").into(),
+        "service-control" | "service-restart" | "service-config" | "docker-logs" => {
+            field(data, "id").into()
+        }
         "backup-status" => field(data, "id").into(),
         "deploy" if data.get("update_id").is_some() => crate::util::text(data, "update_id")?.into(),
         "deploy" | "preview" => {
@@ -1942,6 +1967,22 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hidden_containers_are_not_exposed_in_the_node_summary() -> Result<()> {
+        let nodes = json!([{"id":"local","snapshot":{"services":{"docker:db":{"cpu":0},"docker:front":{"cpu":1}}}}]);
+        let policy: Policy = serde_json::from_value(json!({"targets":[{"node":"local"}],
+            "operations":["node.overview","node.services"],"rights":["read"],
+            "rules":[{"operation":"node.services","node":"local","resource":"docker:db","mode":"deny"}]}))?;
+        let visible = policy.visible(&nodes);
+        assert!(
+            visible[0]["snapshot"]["services"]
+                .get("docker:db")
+                .is_none()
+        );
+        assert_eq!(visible[0]["snapshot"]["services"]["docker:front"]["cpu"], 1);
+        Ok(())
+    }
+
     #[test]
     fn client_hint_needs_overlapping_project_and_client_read_targets() -> Result<()> {
         let nodes = json!([{"id":"local","snapshot":{"privileges":{"enabled":["clients"]}}}]);

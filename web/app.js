@@ -501,7 +501,12 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
       const source = ['services', 'workload'].includes(state.route)
         ? 'stream?services=1'
         : 'stream';
-      const stop = stream(source, update, () => {
+      const stop = stream(source, update, (error) => {
+        if (here === generation && error.status === 403 && result.accessLost) {
+          stopStream?.();
+          result.accessLost();
+          return;
+        }
         // A reload closes the old stream before the document goes away.
         // Allow one reconnect. Repeated failures must not postpone the warning.
         if (lost || here !== generation || document.hidden) return;

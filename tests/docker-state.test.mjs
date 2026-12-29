@@ -75,3 +75,92 @@ test('partial Docker inventory preserves stale rows, replacement and successful 
   ]);
   assert.equal(old.items[0].stale, undefined);
 });
+
+import {
+  composeGroups,
+  problems,
+  exitReason,
+  mountConsumers,
+  portScope,
+} from '../web/docker-state.js';
+
+const composeItem = (name, service, props = {}) => ({
+  ...row,
+  id: 'docker:' + name,
+  name,
+  stack: 'shop',
+  docker: {
+    ...row.docker,
+    id: name.padEnd(64, 'a'),
+    service,
+    engine: 'one',
+    origin: 'first',
+    health: 'healthy',
+    ...props,
+  },
+});
+test('Compose membership uses engine, node and labels, preserving replica and one-off semantics', () => {
+  const front = composeItem('custom', 'api', { health: 'unhealthy' });
+  const api = composeItem('api-2', 'api');
+  const db = composeItem('db', 'db');
+  const worker = {
+    ...composeItem('worker', 'worker', { health: 'unhealthy' }),
+    running: false,
+    state: 'restarting',
+  };
+  const job = {
+    ...composeItem('job', 'run', { oneoff: true, completion: { code: 0, at: '2026-01-01' } }),
+    state: 'exited',
+    running: false,
+  };
+  const items = [front, api, db, worker, job];
+  assert.equal(problems(worker).length, 2);
+  assert.deepEqual(problems(job), []);
+  assert.equal(exitReason(job), 'Штатное завершение');
+  const { groups, single } = composeGroups('local', [
+    ...items,
+    { ...row, name: 'shop-fake-1' },
+    composeItem('other', 'db', { engine: 'two' }),
+  ]);
+  assert.equal(single.length, 1);
+  assert.equal(groups.length, 2);
+  const g = groups[0];
+  assert.equal(g.items.length, 5);
+  assert.equal(g.total, 3);
+  assert.equal(g.affected, 2);
+  assert.equal(g.running, 3);
+  assert.notEqual(g.key, composeGroups('remote', items).groups[0].key);
+  assert.equal([...g.roles.values()][0].items.length, 2);
+  front.docker.health = 'healthy';
+  assert.equal(composeGroups('local', items).groups[0].affected, 1);
+  db.docker.origin = 'other';
+  assert(composeGroups('local', items).groups[0].incomplete);
+  const partial = composeGroups(
+    'local',
+    items.map((s) => ({ ...s, stale: true })),
+  ).groups[0];
+  assert.equal(partial.affected, 0);
+  assert(partial.incomplete);
+});
+test('Exit code is not an OOM verdict and volumes match by identity across stopped consumers', () => {
+  const mount = { source: 'store', kind: 'volume', key: 'physical' };
+  const api = composeItem('api', 'api', { mounts: [mount] });
+  const done = {
+    ...composeItem('done', 'job', { completion: { code: 137, at: '2026-01-01' }, mounts: [mount] }),
+    state: 'exited',
+    running: false,
+  };
+  assert.match(exitReason(done), /не подтверждена/);
+  done.docker.completion.oom = true;
+  assert.match(exitReason(done), /OOM/);
+  assert.equal(exitReason({ ...done, state: 'created' }), '');
+  const another = composeItem('new', 'other', { mounts: [{ ...mount, key: 'another' }] });
+  const hidden = composeItem('hidden', 'hidden', { engine: 'two', mounts: [mount] });
+  assert.deepEqual(mountConsumers([api, done, another, hidden], api, mount), [api, done]);
+  assert.equal(mountConsumers([api], api, { kind: 'bind', source: null }).length, 0);
+  assert.match(portScope({ port: 80 }), /без публикации/);
+  for (const address of ['127.0.0.1', '::1'])
+    assert.match(portScope({ address, host: 8080 }), /Только/);
+  for (const address of ['0.0.0.0', '::'])
+    assert.match(portScope({ address, host: 8080 }), /не проверен/);
+});

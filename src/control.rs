@@ -481,6 +481,26 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             "Нужен доступ ко всем серверам"
         );
     }
+    if matches!(
+        op.name,
+        "service-config" | "service-restart" | "service-control" | "docker-logs"
+    ) {
+        let id = field(data, "id");
+        ensure!(p.permits(node, ""), Denied);
+        if op.name == "service-control" && data["project"] == true {
+            ensure!(
+                !p.rules
+                    .iter()
+                    .any(|r| r.node == node && r.operation == op.id() && !r.resource.is_empty()),
+                Denied
+            );
+        }
+        if let Some(services) = permission::lookup("node", "services")
+            && p.operations.contains(&services.id())
+        {
+            ensure!(p.mode_for(services, node, id) != Mode::Deny, Denied);
+        }
+    }
     if op.scope == "panel" && automation::handles(op.name) {
         automation::authorize(s, p, &a.workflow_origin(), op.name, data).await?;
     }
@@ -800,6 +820,7 @@ async fn dispatch(
                 if !matches!(
                     op.name,
                     "nodes"
+                        | "services"
                         | "projects"
                         | "deployment-tasks"
                         | "templates"
@@ -943,17 +964,42 @@ async fn execute(
         }
     }
     match op.name {
+        "overview" => p.filter_metrics(node, &mut value),
         "services" => {
             let domains = permission::lookup("node", "domains").is_some_and(|read| {
                 readers().any(|grant| grant.mode_for(read, node, "") == Mode::Allow)
             });
-            for row in value["items"].as_array_mut().into_iter().flatten() {
-                if let Some(details) = row["docker"].as_object_mut()
-                    && !domains
-                {
-                    details.remove("domains");
-                }
+            if let Some(rows) = value["items"].as_array_mut() {
+                rows.retain_mut(|row| {
+                    let id = field(row, "id");
+                    let project = field(row, "managed_by");
+                    if !readers().any(|grant| {
+                        grant.permits(node, "")
+                            && grant.mode_for(op, node, id) == Mode::Allow
+                            && (project.is_empty()
+                                || grant.mode_for(op, node, project) == Mode::Allow)
+                    }) {
+                        return false;
+                    }
+                    if let Some(details) = row["docker"].as_object_mut() {
+                        if !domains {
+                            details.remove("domains");
+                            details.remove("routes");
+                        }
+                        details.remove("origin");
+                        for mount in details["mounts"].as_array_mut().into_iter().flatten() {
+                            if mount["kind"] == "bind" {
+                                mount["source"] = Value::Null;
+                            }
+                            if let Some(m) = mount.as_object_mut() {
+                                m.remove("key");
+                            }
+                        }
+                    }
+                    true
+                });
             }
+            value["limited"] = json!(true);
         }
         "access-log" | "access-log-full" => {
             // Targets can overlap. Require one grant that covers the row
