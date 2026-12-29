@@ -152,6 +152,42 @@ fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
     Ok(json!({"decision":decision,"rule":id,"warnings":warnings}))
 }
 
+// Direct invitations bind the hub's IPv4 listener. There is no source IP
+// at invitation time, so only an unconditional rule can decide the outcome.
+fn agent_access(fw: &Firewall, port: u16) -> &'static str {
+    if !fw.active || !fw.reason.is_empty() || !fw.unknown.is_empty() {
+        return "unknown";
+    }
+    let decision = |policy: &str| match policy {
+        "deny" | "reject" => "blocked",
+        "allow" => "allow",
+        "limit" => "conditional",
+        _ => "unknown",
+    };
+    for r in &fw.rules {
+        if r.family != 0 || !r.incoming() || r.protocol == "udp" {
+            continue;
+        }
+        if !matches!(r.protocol.as_str(), "tcp" | "any")
+            || r.port != "any" && ranges(&r.port).is_err()
+        {
+            return "unknown";
+        }
+        if !r.matches(port, "tcp") {
+            continue;
+        }
+        if r.direction != "in"
+            || r.source_port != "any"
+            || r.destination != "0.0.0.0/0"
+            || r.source != "0.0.0.0/0"
+        {
+            return "conditional";
+        }
+        return decision(&r.policy);
+    }
+    decision(&fw.default)
+}
+
 fn view(fw: &Firewall, info: &Inventory, owner_dir: &Path) -> Result<Value> {
     let mut data = serde_json::to_value(info)?;
     data["active"] = json!(fw.active);
@@ -303,6 +339,16 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
     let host = ufw::host();
     let dir = host.etc.join("arivo");
     let applying = op == "ports-apply";
+    if op == "ports"
+        && let Some(number) = payload.get("agent_port")
+    {
+        let port = number
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|port| *port >= 1024 && payload.len() == 1)
+            .context("Укажите порт подключения агентов")?;
+        return Ok(json!({"port":port,"access":agent_access(&host.read().await,port)}));
+    }
     let allowed = if op == "ports" {
         &["check"][..]
     } else {

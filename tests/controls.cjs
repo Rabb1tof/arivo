@@ -384,6 +384,9 @@ async function run(browser) {
     );
     assert.doesNotMatch(await by('dialog pre').innerText(), /latest/);
     assert.match(await by('dialog').innerText(), /Предрелиз/);
+    await by('#invite-ufw').filter({ hasText: 'вход на этот порт закрыт' }).waitFor();
+    assert.match(await by('dialog').innerText(), /на панели нужен входящий TCP 8732/i);
+    assert.match(await by('#invite-ufw').innerText(), /Проверить IP/);
     await dismiss();
     await act('revoke', 'watch').click();
     await dismiss();

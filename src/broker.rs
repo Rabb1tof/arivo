@@ -996,6 +996,23 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Security => security().await,
     }
 }
+// A rejected username may itself contain " from " or " port ". Only the
+// final connection description is supplied by OpenSSH.
+pub(crate) fn ssh_peer(message: &str) -> Option<(std::net::IpAddr, u16)> {
+    let mut fields = message.rsplit_once(" from ")?.1.split_ascii_whitespace();
+    let ip = fields.next()?.parse::<std::net::IpAddr>().ok()?;
+    if fields.next()? != "port" {
+        return None;
+    }
+    let port = fields.next()?.parse::<u16>().ok()?;
+    match (message.starts_with("Invalid user "), fields.next()) {
+        (true, None | Some("[preauth]")) | (false, Some("ssh2" | "ssh2:")) if port > 0 => {
+            Some((ip, port))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     let v: Value = serde_json::from_slice(line).ok()?;
     let msg = v["MESSAGE"].as_str()?;
@@ -1023,12 +1040,17 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
         msg.split_once(mark)
             .and_then(|(_, part)| part.split_ascii_whitespace().next())
     };
-    let ip = if kind == "ssh" {
-        after(" from ").or_else(|| value("rhost="))
+    let peer = ssh_peer(msg);
+    let ip = if kind != "ssh" {
+        value("SRC=").and_then(|v| v.parse().ok())
+    } else if msg.starts_with("pam_") && msg.contains("authentication failure") {
+        value("rhost=").and_then(|v| v.parse().ok())
     } else {
-        value("SRC=")
-    }
-    .and_then(|v| v.parse::<std::net::IpAddr>().ok());
+        // Some older OpenSSH diagnostics omit the client port. Retain the
+        // address for display, but never correlate a connection by IP alone.
+        peer.map(|(ip, _)| ip)
+            .or_else(|| msg.rsplit_once(" from ")?.1.parse().ok())
+    };
     let login = if kind == "ssh" {
         after("invalid user ")
             .or_else(|| after("Invalid user "))
@@ -1048,11 +1070,10 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
         Some("SSH")
     };
     let port = if kind == "firewall" {
-        value("DPT=")
+        value("DPT=").and_then(|v| v.parse::<u16>().ok())
     } else {
-        after(" port ")
-    }
-    .and_then(|v| v.parse::<u16>().ok());
+        peer.map(|(_, port)| port)
+    };
     let (result, reason) = if kind == "firewall" {
         if msg.contains("BLOCK") || msg.contains("DROP") || msg.contains("REJECT") {
             ("blocked", "Межсетевой экран заблокировал пакет")
@@ -1074,21 +1095,42 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     }))
 }
 
+pub(crate) fn ssh_journal(limit: u16, since: &str, fields: &str) -> Command {
+    let mut command = program("/usr/bin/journalctl");
+    // On systemd 249, --since and --lines alone can return the oldest
+    // part of the interval. Always select the newest records at the source.
+    command.args([
+        "--no-pager",
+        "--reverse",
+        "--output=json",
+        &format!("--lines={limit}"),
+        "--since",
+        since,
+        &format!("--output-fields={fields}"),
+        "--unit=ssh.service",
+        "--unit=sshd.service",
+        "--unit=ssh@*.service",
+    ]);
+    command
+}
+
 async fn security() -> Result<Value> {
     let mut rows = vec![];
-    for (kind, args) in [
-        ("ssh", vec!["-u", "ssh.service", "-u", "sshd.service"]),
-        ("firewall", vec!["-k", "--grep=IN=.*(SRC=|DPT=)"]),
+    let mut firewall = program("/usr/bin/journalctl");
+    firewall.args([
+        "--no-pager",
+        "--reverse",
+        "--output=json",
+        "--lines=120",
+        "--since=-24h",
+        "--output-fields=MESSAGE",
+        "-k",
+        "--grep=IN=.*(SRC=|DPT=)",
+    ]);
+    for (kind, mut c) in [
+        ("ssh", ssh_journal(120, "-24h", "MESSAGE")),
+        ("firewall", firewall),
     ] {
-        let mut c = program("/usr/bin/journalctl");
-        c.args([
-            "--no-pager",
-            "--output=json",
-            "--lines=120",
-            "--since=-24h",
-            "--output-fields=MESSAGE",
-        ])
-        .args(args);
         let Ok(raw) = output(&mut c, 5, 512 * 1024).await else {
             continue;
         };

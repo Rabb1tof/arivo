@@ -1473,14 +1473,51 @@ async fn inbox_receipts(
     }).await
 }
 
-async fn inbox_events(s: &Web, summary: bool) -> Result<Vec<Value>> {
-    if !summary {
-        return s.node.db.events(None, 60).await;
+async fn inbox_events(
+    s: &Web,
+    summary: bool,
+    owner: bool,
+    viewer: Option<&super::Member>,
+) -> Result<Vec<Value>> {
+    let mut allowed = BTreeSet::new();
+    if !owner {
+        let viewer = viewer.context(Denied)?;
+        let op = crate::permission::lookup("panel", "update-center").context(Denied)?;
+        for (_, policy) in viewer.assignments() {
+            for target in &policy.targets {
+                if target.project.is_empty() && policy.mode_for(op, &target.node, "") == Mode::Allow
+                {
+                    allowed.insert(target.node.clone());
+                }
+            }
+        }
+        if allowed.is_empty() {
+            return Ok(Vec::new());
+        }
     }
-    s.node.db.run(|db|{
-        let mut q=db.prepare_cached("SELECT id,kind,target FROM events ORDER BY id DESC LIMIT 60")?;
-        let rows=q.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"target":r.get::<_,Option<String>>(2)?})))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    s.node.db.run(move |db|{
+        // The journal itself is bounded. Stop the cursor after 60 visible
+        // events, never after 60 unrelated entries or hidden servers.
+        let mut q=db.prepare_cached(
+            "SELECT id,kind,target,ts,actor,CASE WHEN ?1 THEN NULL ELSE message END
+             FROM events WHERE kind='update'
+             OR (?2 AND kind IN ('error','deploy','security','alert','backup','schedule'))
+             ORDER BY id DESC")?;
+        let mut cursor=q.query(rusqlite::params![summary,owner])?;
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next()? {
+            let target = row.get::<_,Option<String>>(2)?;
+            if !owner && !target.as_ref().is_some_and(|id|allowed.contains(id)) {
+                continue;
+            }
+            let id = row.get::<_,i64>(0)?;
+            rows.push(if summary {json!({"id":id})} else {
+                json!({"id":id, "kind":row.get::<_,String>(1)?, "target":target,
+                    "ts":row.get::<_,i64>(3)?, "actor":row.get::<_,Option<String>>(4)?, "message":row.get::<_,String>(5)?})
+            });
+            if rows.len()==60 {break}
+        }
+        Ok(rows)
     }).await
 }
 
@@ -1500,50 +1537,30 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     } else {
         None
     };
-    {
-        for event in inbox_events(s, summary).await? {
-            if !owner
-                && !(event["kind"] == "update"
-                    && viewer.as_ref().is_some_and(|viewer| {
-                        let id = field(&event, "target");
-                        viewer.assignments().any(|(_, p)| {
-                            p.permits(id, "")
-                                && crate::permission::lookup("panel", "update-center")
-                                    .is_some_and(|op| p.mode_for(op, id, "") == Mode::Allow)
-                        })
-                    }))
-            {
-                continue;
-            }
-            if matches!(
-                field(&event, "kind"),
-                "update" | "error" | "deploy" | "security" | "alert" | "backup" | "schedule"
-            ) {
-                let id = format!("event-{}", event["id"]);
-                ids.insert(id.clone());
-                if summary {
-                    continue;
-                }
-                let target = field(&event, "target");
-                let ssh = (event["kind"] == "security" && event["actor"] == "ssh")
-                    || (event["kind"] == "alert" && event["actor"] == "ssh-identity");
-                let node = if (event["kind"] == "update" || ssh)
-                    && (target == "local" || Uuid::parse_str(target).is_ok())
-                {
-                    target
-                } else {
-                    ""
-                };
-                let destination = if ssh {
-                    "ssh-users"
-                } else if event["actor"] == "advisory" {
-                    "security"
-                } else {
-                    ""
-                };
-                messages.push(json!({"id":id,"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
-            }
+    for event in inbox_events(s, summary, owner, viewer.as_ref()).await? {
+        let id = format!("event-{}", event["id"]);
+        ids.insert(id.clone());
+        if summary {
+            continue;
         }
+        let target = field(&event, "target");
+        let ssh = (event["kind"] == "security" && event["actor"] == "ssh")
+            || (event["kind"] == "alert" && event["actor"] == "ssh-identity");
+        let node = if (event["kind"] == "update" || ssh)
+            && (target == "local" || Uuid::parse_str(target).is_ok())
+        {
+            target
+        } else {
+            ""
+        };
+        let destination = if ssh {
+            "ssh-users"
+        } else if event["actor"] == "advisory" {
+            "security"
+        } else {
+            ""
+        };
+        messages.push(json!({"id":id,"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
     }
     let mut decisions = 0;
     for notice in records {

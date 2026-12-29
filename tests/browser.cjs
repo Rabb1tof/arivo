@@ -314,6 +314,9 @@ async function run(browser) {
     await by('dialog button[type=submit]').click();
     await by('#invitation').waitFor();
     assert.ok((await by('#invitation').inputValue()).trim().length > 64);
+    assert.match(await by('dialog').innerText(), /Проверьте локальный туннель/);
+    assert.ok((await by('dialog').innerText()).includes('TCP ' + data.agent.split(':').at(-1)));
+    assert.equal(await by('#invite-ufw').count(), 0);
     assert.ok(!(await by('dialog pre').innerText()).includes('--updates'));
     assert.ok(!(await by('dialog pre').innerText()).includes('--control'));
     assert.ok(!(await by('dialog pre').innerText()).includes('curl'));

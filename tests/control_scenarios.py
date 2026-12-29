@@ -45,6 +45,44 @@ class Delegation(unittest.TestCase):
         self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
         return reply["key"]["id"],reply["token"]
 
+    def test_bell_window_counts_visible_events_for_each_recipient(self):
+        invitation = self.owner.send("panel/team", dict(action="invite", name="notices", role="viewer",
+            policy=policy(zones=["updates"], mode="allow")))
+        guest = Panel(self.owner.base)
+        guest.token = guest.send("auth/join", dict(name="notices", password="test-only-member-2026",
+                                                  code=invitation["code"]))["token"]
+        def bell(panel, **args):
+            return panel.send("panel/inbox", args)
+
+        bell(self.owner, action="read-all")
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO kv(k,v) VALUES('ssh-watch:local', ?)",
+                       [json.dumps({"settings":{"enabled":True,"failures":True}})])
+            event = db.execute("INSERT INTO events(ts,kind,target,actor,message) VALUES(?, 'security','local','ssh','SSH fixture')",
+                               [int(time.time())]).lastrowid
+        for n in (59, 1, 150):
+            with sqlite3.connect(self.db) as db:
+                db.executemany("INSERT INTO events(ts,kind,message) VALUES(?,'service','service change')",
+                               [(int(time.time()),)] * n)
+            for summary in (False, True):
+                reply = bell(self.owner, summary=summary)
+                self.assertEqual((reply["unread"], reply["latest_event"]), (1, event))
+                if not summary:
+                    item = next(row for row in reply["items"] if row["id"] == "event-" + str(event))
+                    self.assertEqual((item["node"],item["destination"]), ("local","ssh-users"))
+        self.assertEqual(bell(self.owner, action="read", id="event-" + str(event))["unread"], 0)
+        self.assertEqual(bell(self.owner, summary=True)["unread"], 0)
+        self.assertEqual(bell(guest)["items"], [])
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO events(ts,kind,target,message) VALUES(?,'update','local','visible')",
+                       [int(time.time())])
+            db.executemany("INSERT INTO events(ts,kind,target,message) VALUES(?,'update',?,'hidden')",
+                           [(int(time.time()), str(uuid.uuid4())) for _ in range(80)])
+        self.assertEqual([row["title"] for row in bell(guest)["items"]], ["visible"])
+        self.assertEqual(bell(guest, summary=True)["unread"], 1)
+        self.assertEqual(len(bell(self.owner)["items"]), 60)
+        self.assertEqual(bell(guest, action="read-all")["unread"], 0)
+
     def test_schedule_review_covers_all_deletions_and_expires_on_resave(self):
         before=self.owner.node("cleanup-policy")
         access=policy(zones=["servers"],rights=["read","change"],mode="ask")
@@ -162,6 +200,7 @@ class Delegation(unittest.TestCase):
         approved=self.owner.send("panel/decision",dict(id=pending["operation_id"],approve=True))
         invite=approved["one_time"]
         self.assertTrue(invite["code"] and invite["control"] and invite["updates"])
+        self.assertEqual((invite["port"],invite["local"]), (int(addr.split(":")[-1]),True))
         self.assertEqual(invite["kind"],"agent")
         replay=machine(self.owner,key,path,request)
         self.assertEqual(replay["state"],"done")

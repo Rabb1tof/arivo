@@ -28,7 +28,7 @@ import {
   facts,
   help,
 } from './components.js';
-import { state, panel, refresh, go, rememberNode } from './client.js';
+import { state, panel, call, refresh, go, rememberNode } from './client.js';
 import { serverActions } from './server-nav.js';
 import {
   connectionInfo,
@@ -206,7 +206,8 @@ on('invite', () => {
           ${toggle('updates', 'Разрешить обновление агента', false)}
         </div>
         <p class="gold">
-          Arivo откроет отдельный порт в своей службе. Правила межсетевого экрана сохранятся.
+          Агент подключается к отдельному TCP-порту панели. Arivo не изменяет правила сетевого
+          экрана при создании приглашения.
         </p>
       `,
       'Создать приглашение',
@@ -229,7 +230,30 @@ onForm('invite', async (data, f) => {
   if (!f.isConnected || !f.closest('dialog[open]')) return;
   showAgentInvitation(result, request);
 });
+async function checkAgentPort(target, port) {
+  const data = await call('ports', { agent_port: port }, AbortSignal.timeout(6000), 'local').catch(
+    () => null,
+  );
+  if (!target.isConnected || !target.closest('dialog[open]')) return;
+  const access = data?.port === port ? data.access : null;
+  const check = 'На панели откройте «Сеть → Порты → Проверить IP» и проверьте исходящий IP агента.';
+  if (access === 'blocked') {
+    target.className = 'warn';
+    target.textContent = 'По правилам UFW вход на этот порт закрыт для IPv4. ' + check;
+  } else if (access === 'conditional') {
+    target.textContent = 'В UFW есть ограничения по адресу или условиям подключения. ' + check;
+  } else if (access === 'allow') {
+    target.textContent =
+      'Видимые правила UFW разрешают вход по IPv4. Проверьте также сетевой экран провайдера и маршрут.';
+  } else {
+    target.textContent = 'Не удалось подтвердить доступ по правилам UFW. ' + check;
+  }
+}
+
 export function showAgentInvitation(result, request) {
+  const port = result.port ?? Number(request.address?.split(':').at(-1));
+  const known = Number.isInteger(port) && port >= 1024 && port <= 65535;
+  const tunnel = result.local ?? request.local;
   const flags = (request.control ? ' --control' : '') + (request.updates ? ' --updates' : '');
   const info = result.installer || {};
   const version = info.version || state.nodes.find((n) => n.local)?.version || '';
@@ -245,6 +269,23 @@ export function showAgentInvitation(result, request) {
   dialog(
     'Одноразовое приглашение',
     html`<div class="col">
+      ${
+        tunnel
+          ? html`<small
+              >Проверьте локальный туннель к порту панели ${known ? 'TCP ' + port : 'для агентов'}.
+              Внешний доступ к этому порту не нужен.</small
+            >`
+          : html`<div class="col" role="status">
+              <strong
+                >На панели нужен входящий ${known ? 'TCP ' + port : 'TCP-порт агентов'} с IP
+                агента</strong
+              >
+              <small>Приём включён локально. Доступ извне пока не проверен.</small>
+              <small class="gold" id="invite-ufw"
+                >${known ? 'Проверяем правила UFW на панели…' : 'Проверьте фактический порт в разделе «Подключение агентов».'}</small
+              >
+            </div>`
+      }
       <div class="row">
         <strong>Команды для дополнительного сервера</strong>
         ${help('Если агент этой версии уже установлен, выполните только команду join. Вставьте приглашение по запросу и сверьте отпечаток. После отзыва для повторного подключения добавьте к команде join флаг --replace.', 'Подключение агента')}
@@ -281,6 +322,7 @@ ${result.code}</textarea>
       <div class="actions end">${primary('retry', 'Проверить подключение')}</div>
     </div>`,
   );
+  if (!tunnel && known) void checkAgentPort($('#invite-ufw'), port);
 }
 on('copy-invite', async (_, b) => {
   await navigator.clipboard.writeText($('#invitation').value);

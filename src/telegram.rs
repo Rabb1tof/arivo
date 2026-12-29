@@ -388,6 +388,53 @@ fn photo_request(
     media::upload(client, &url, &fields, "photo", png)
 }
 
+// A transport acknowledgement is final. Save its metadata in the delivery
+// transaction, outside the deadline that guards the network request.
+pub(super) struct Menu {
+    channel: Channel,
+    update: Option<(i64, Option<Value>)>,
+    replace: Option<i64>,
+    incoming: Option<i64>,
+}
+
+pub(super) struct Cleanup {
+    replace: Option<i64>,
+    incoming: Option<i64>,
+}
+
+impl Menu {
+    pub(super) fn record(&self, db: &rusqlite::Connection) -> Result<Option<Cleanup>> {
+        let current = crate::store::get::<Config>(db, "channels")?.unwrap_or_default();
+        let Some(live) = current.channels.get("telegram").filter(|live| {
+            live.enabled
+                && live.address == self.channel.address
+                && live.secret == self.channel.secret
+        }) else {
+            return Ok(None);
+        };
+        if let Some((mid, photo)) = &self.update {
+            crate::store::put(db, "tg-menu", mid)?;
+            if let Some(fields) = photo {
+                crate::store::put(db, "tg-photo", fields)?;
+            } else {
+                db.execute("DELETE FROM kv WHERE k='tg-photo'", [])?;
+            }
+        }
+        Ok(Some(Cleanup {
+            replace: self.replace,
+            incoming: self
+                .incoming
+                .filter(|_| live.delete_commands.unwrap_or(true)),
+        }))
+    }
+
+    pub(super) async fn cleanup(&self, notify: &Notifications, cleanup: Cleanup) {
+        notify
+            .delete_telegram(&self.channel, cleanup.replace, cleanup.incoming)
+            .await;
+    }
+}
+
 impl Notifications {
     fn telegram_url(&self, secret: &str, method: &str) -> String {
         #[cfg(test)]
@@ -483,7 +530,7 @@ impl Notifications {
                 .timeout(Duration::from_secs(3))
                 .json(&json!({"chat_id":ch.address,"message_id":id}))
         });
-        if let Ok(permit) = LIMIT.acquire().await {
+        if let Ok(permit) = LIMIT.try_acquire() {
             tokio::spawn(async move {
                 let _permit = permit;
                 // An older menu may no longer be deletable. The new incoming
@@ -505,7 +552,7 @@ impl Notifications {
         id: i64,
         ch: &Channel,
         message: &str,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Delivery> {
         let db = &node.db;
         let (cmd, clean, summary, menu, last_photo, fresh, view) = db
             .run(move |c| {
@@ -558,6 +605,7 @@ impl Notifications {
         // A typed /start must recreate a visible menu. Inline "Menu" stays in place.
         let mut replace = if fresh { edit.take() } else { None };
         let client = self.client().await?;
+        let mut update = None;
         loop {
             // Telegram can add media to a text menu, but not remove it. Only
             // retire the bot's previous chart after a new text menu succeeds.
@@ -595,7 +643,7 @@ impl Notifications {
             let status = res.status();
             let response = response_body(res).await?;
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Ok(Some(retry_after(&response)));
+                return Ok(Delivery::RetryAfter(retry_after(&response)));
             }
             if status == reqwest::StatusCode::BAD_REQUEST {
                 let reason = field(&response, "description").to_ascii_lowercase();
@@ -634,40 +682,25 @@ impl Notifications {
                         "Telegram не подтвердил новое сообщение"
                     );
                 }
-                let channel = ch.clone();
-                let photo = picture.is_some();
-                let page = page.to_owned();
-                let target = selected.to_owned();
-                db.run(move |c| {
-                    let tx = c.transaction()?;
-                    if crate::store::get::<Config>(&tx, "channels")?.is_some_and(|cfg| {
-                        cfg.channels.get("telegram").is_some_and(|current| {
-                            current.address == channel.address && current.secret == channel.secret
-                        })
-                    }) {
-                        crate::store::put(&tx, "tg-menu", &mid)?;
-                        if photo {
-                            crate::store::put(
-                                &tx,
-                                "tg-photo",
-                                &(mid, minute, page, target, hours),
-                            )?;
-                        } else {
-                            tx.execute("DELETE FROM kv WHERE k='tg-photo'", [])?;
-                        }
-                    }
-                    tx.commit()?;
-                    Ok(())
-                })
-                .await?;
+                let photo = picture
+                    .is_some()
+                    .then(|| json!([mid, minute, page, selected, hours]));
+                update = Some((mid, photo));
             }
             break;
         }
         let incoming = clean.filter(|&mid| {
             ch.delete_commands.unwrap_or(true) && cmd.is_some() && Some(mid) != menu
         });
-        self.delete_telegram(ch, replace, incoming).await;
-        Ok(None)
+        if cmd.is_none() {
+            return Ok(Delivery::Sent);
+        }
+        Ok(Delivery::Menu(Arc::new(Menu {
+            channel: ch.clone(),
+            update,
+            replace,
+            incoming,
+        })))
     }
 
     pub(super) async fn telegram(

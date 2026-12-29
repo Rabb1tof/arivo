@@ -407,7 +407,17 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       repeat: password,
     }))
       await visitor.locator('[data-form=member-signin] [name="' + name + '"]').fill(value);
-    await visitor.locator('[data-form=member-signin] [type=submit]').click();
+    // Account creation waits for the real password worker (up to 30 s).
+    // Start the UI deadline only after this one join request has succeeded.
+    const [joined] = await Promise.all([
+      visitor.waitForResponse(
+        (response) =>
+          response.request().method() === 'POST' && response.url().endsWith('/auth/join'),
+        { timeout: 35000 },
+      ),
+      visitor.locator('[data-form=member-signin] [type=submit]').click(),
+    ]);
+    assert.equal(joined.status(), 200);
     await visitor.locator('[data-action=client-open]').click();
     await visitor.locator('.client-row').first().waitFor();
     assert.equal(await visitor.locator('[data-action=client-command]').count(), 0);

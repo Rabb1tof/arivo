@@ -793,17 +793,7 @@ pub(crate) async fn logged_in() -> Option<Vec<Value>> {
 }
 async fn history(user: &str) -> Option<Vec<Value>> {
     let bytes = output(
-        program("/usr/bin/journalctl").args([
-            "--no-pager",
-            "--output=json",
-            "--lines=240",
-            "--since=-24h",
-            "--output-fields=MESSAGE",
-            "-u",
-            "ssh.service",
-            "-u",
-            "sshd.service",
-        ]),
+        &mut broker::ssh_journal(240, "-24h", "MESSAGE"),
         4,
         1024 * 1024,
     )

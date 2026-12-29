@@ -98,6 +98,8 @@ impl Authority {
 #[derive(Clone, Serialize, Deserialize)]
 struct Invitation {
     address: String,
+    #[serde(default)]
+    local: bool,
     ca: String,
     secret: String,
     expires: i64,
@@ -834,9 +836,14 @@ impl Fleet {
             "Некорректное имя узла"
         );
         let address = text(data, "address")?;
+        Ok((name, address, Self::invitation_port(address)?))
+    }
+
+    fn invitation_port(address: &str) -> Result<u16> {
         ensure!(
             address.len() <= 320
-                && !address.chars().any(char::is_whitespace)
+                && !address.chars().any(|c| c.is_control() || c.is_whitespace())
+                && address.parse::<axum::http::uri::Authority>().is_ok()
                 && !address.contains(['@', '/', '\\', '#', '?']),
             "Укажите адрес панели и порт агентов"
         );
@@ -854,7 +861,7 @@ impl Fleet {
             .port()
             .context("Укажите фактический порт подключения агентов")?;
         ensure!(port >= 1024, "Для агентов нужен непривилегированный порт");
-        Ok((name, address, port))
+        Ok(port)
     }
 
     pub async fn manage(&self, op: &str, data: Value) -> Result<Value> {
@@ -877,6 +884,7 @@ impl Fleet {
                 let a = self.enable(format!("{ip}:{port}").parse()?).await?;
                 let code = Invitation {
                     address: address.to_string(),
+                    local: data["local"] == true,
                     ca: a.ca.cert.clone(),
                     secret: random_token(32),
                     expires: now() + 600,
@@ -897,7 +905,8 @@ impl Fleet {
                     .audit("agent", "Создано приглашение для нового сервера")
                     .await?;
                 Ok(
-                    json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,"fingerprint":digest(&a.ca.cert)}),
+                    json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,
+                        "fingerprint":digest(&a.ca.cert),"port":port,"local":code.local}),
                 )
             }
             "revoke" => {
@@ -1157,9 +1166,83 @@ fn endpoint(address: &str, ca: &str, identity: Option<&IdentityFiles>) -> Result
         .keep_alive_timeout(Duration::from_secs(8))
         .tls_config(tls)?)
 }
+const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn join_tcp_error(code: &Invitation, error: std::io::ErrorKind) -> anyhow::Error {
+    let address = &code.address;
+    let problem = match error {
+        std::io::ErrorKind::TimedOut => format!(
+            "За {} секунд не удалось подключиться к панели {address} по TCP",
+            JOIN_TIMEOUT.as_secs()
+        ),
+        std::io::ErrorKind::ConnectionRefused => {
+            format!("Адрес {address} отклонил TCP-подключение к панели")
+        }
+        _ => format!("Не удалось установить TCP-соединение с панелью {address}"),
+    };
+    if code.local {
+        anyhow::anyhow!("{problem}. Проверьте локальный туннель и порт приёма агентов на панели")
+    } else {
+        anyhow::anyhow!(
+            "{problem}. На панели откройте «Сеть → Порты → Проверить IP» и проверьте доступ с исходящего IP этого сервера. Если доступ разрешён, проверьте сетевой экран провайдера и маршрут"
+        )
+    }
+}
+
+async fn join_channel(code: &Invitation) -> Result<tonic::transport::Channel> {
+    use hyper_util::client::legacy::connect::{HttpConnector, dns::Name};
+    use std::{error::Error as _, io::ErrorKind};
+    use tower::{ServiceExt, service_fn};
+
+    let address = &code.address;
+    let endpoint = endpoint(address, &code.ca, None)
+        .map_err(|_| anyhow::anyhow!("Проверьте адрес и сертификат TLS в приглашении"))?;
+    let addresses: Vec<_> = tokio::time::timeout(JOIN_TIMEOUT, tokio::net::lookup_host(address))
+        .await
+        .map_err(|_| anyhow::anyhow!("Истекло время проверки DNS для {address}"))?
+        .map_err(|_| {
+            anyhow::anyhow!("Не удалось определить адрес панели {address}. Проверьте DNS")
+        })?
+        .collect();
+    ensure!(
+        !addresses.is_empty(),
+        "Нет адресов DNS для панели {address}"
+    );
+    // Keep the normal IPv4/IPv6 fallback. Hand the *same* TCP stream to
+    // tonic's TLS connector, without a second probe or enrolment attempt.
+    let mut tcp = HttpConnector::new_with_resolver(service_fn(move |_: Name| {
+        std::future::ready(Ok::<_, std::io::Error>(addresses.clone().into_iter()))
+    }));
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    tcp.set_connect_timeout(Some(JOIN_TIMEOUT));
+    let stream = tokio::time::timeout(JOIN_TIMEOUT, tcp.oneshot(endpoint.uri().clone()))
+        .await
+        .map_err(|_| join_tcp_error(code, ErrorKind::TimedOut))?
+        .map_err(|e| {
+            join_tcp_error(
+                code,
+                e.source()
+                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                    .map_or(ErrorKind::Other, std::io::Error::kind),
+            )
+        })?;
+    let mut once = Some(stream);
+    let connector = service_fn(move |_| {
+        std::future::ready(
+            once.take()
+                .ok_or_else(|| std::io::Error::from(ErrorKind::NotConnected)),
+        )
+    });
+    endpoint.connect_with_connector(connector).await.map_err(|_| {
+        anyhow::anyhow!("Панель {address} доступна по TCP. Проверьте TLS, отпечаток, время на серверах и порт gRPC")
+    })
+}
+
 async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentConfig> {
     ensure!(code.expires > now(), "Приглашение истекло");
-    let channel = endpoint(&code.address, &code.ca, None)?.connect().await?;
+    let channel = join_channel(&code).await?;
+    ensure!(code.expires > now(), "Приглашение истекло");
     let mut client = FleetClient::new(channel);
     let response = client
         .enroll(Frame {
@@ -1167,11 +1250,24 @@ async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentC
             kind: "enroll".into(),
             payload: code.secret.into_bytes(),
             expires_at: code.expires,
-            accept_progress: false,
+            ..Default::default()
         })
-        .await?
+        .await
+        .map_err(|status| match status.code() {
+            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => anyhow::anyhow!(
+                "Приглашение недействительно, истекло или уже использовано. Создайте новое приглашение на панели"
+            ),
+            _ => anyhow::anyhow!(
+                "Нет подтверждения регистрации агента. Сверьте список серверов на панели"
+            ),
+        })?
         .into_inner();
-    let (device, identity): (Device, IdentityFiles) = serde_json::from_slice(&response.payload)?;
+    let (device, identity): (Device, IdentityFiles) = serde_json::from_slice(&response.payload)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Не удалось прочитать ответ регистрации. Сверьте список серверов на панели"
+            )
+        })?;
     Ok(AgentConfig {
         address: code.address,
         ca: code.ca,
@@ -1235,7 +1331,12 @@ pub async fn join(
     let mut input = std::io::stdin().lock().lines();
     let line = input.next().context("Требуется приглашение")??;
     ensure!(line.len() < 8192, "Слишком длинное приглашение");
-    let invitation: Invitation = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(line.trim())?)?;
+    let invitation: Invitation = URL_SAFE_NO_PAD
+        .decode(line.trim())
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .context("Неверное приглашение. Скопируйте его с панели заново")?;
+    Fleet::invitation_port(&invitation.address)?;
     eprintln!(
         "Панель: {}\nОтпечаток: {}",
         invitation.address,

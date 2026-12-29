@@ -447,10 +447,42 @@ async fn disconnected_agent_does_not_get_a_queued_action() -> Result<()> {
     assert!(r.call("retry-release", json!({})).await.is_err());
     Ok(())
 }
+#[test]
+fn join_timeout_describes_the_actual_destination_without_exposing_the_invitation() -> Result<()> {
+    let mut code: Invitation = serde_json::from_value(json!({
+        "address":"edge.example.test:9542","ca":"test-ca","secret":"test-only-secret","expires":now()+60
+    }))?;
+    assert!(!code.local);
+    for local in [false, true] {
+        code.local = local;
+        let message = join_tcp_error(&code, std::io::ErrorKind::TimedOut).to_string();
+        assert!(
+            message.contains("10 секунд")
+                && message.contains(&code.address)
+                && message.contains("TCP")
+        );
+        assert_eq!(message.contains("туннель"), local);
+        assert_eq!(message.contains("Проверить IP"), !local);
+        assert!(!message.contains(&code.secret) && !message.contains(&code.ca));
+        let refusal = join_tcp_error(&code, std::io::ErrorKind::ConnectionRefused).to_string();
+        assert!(refusal.contains("отклонил") && !refusal.contains("10 секунд"));
+    }
+    for invalid in [
+        "host\nsecret:8732",
+        "user:credential@host:8732",
+        "host/path:8732",
+        "host:8732?secret",
+    ] {
+        assert!(Fleet::invitation_port(invalid).is_err());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn expired_invite_is_rejected_before_connection() -> Result<()> {
     let invite = Invitation {
         address: "127.0.0.1:1".into(),
+        local: true,
         ca: String::new(),
         secret: String::new(),
         expires: now() - 1,
