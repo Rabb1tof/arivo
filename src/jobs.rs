@@ -1022,26 +1022,7 @@ pub(super) async fn tick(s: &Web, minute: i64) -> Result<()> {
         let state = s.rollout.call("release", json!({})).await?;
         if state["release"]["configured"] == true {
             let new = s.rollout.call("check-release", json!({})).await?;
-            let ver = field(&new["release"], "available");
-            if !ver.is_empty()
-                && new["nodes"]
-                    .as_array()
-                    .is_some_and(|r| r.iter().any(|n| n["update_available"] == true))
-            {
-                let label = if crate::update::preview(ver) {
-                    "Предрелиз Arivo"
-                } else {
-                    "Обновление Arivo"
-                };
-                s.notify
-                    .release(
-                        db,
-                        "local",
-                        crate::notify::Release::Panel(ver),
-                        format!("{label} · {ver}"),
-                    )
-                    .await?;
-            }
+            announce_panel(s, &new, false).await?;
         }
     }
     Ok(())

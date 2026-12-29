@@ -299,6 +299,8 @@ pub struct Component {
     pub checked: Option<i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub deployment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_revision: Option<u64>,
 }
 impl Component {
     pub fn new(kind: &str, name: &str, version: &str, source: &str) -> Self {
@@ -318,6 +320,13 @@ impl Component {
     }
     pub fn key(&self) -> String {
         let base = format!("{}:{}:{}:{}", self.kind, self.name, self.arch, self.project);
+        // The signed legacy and network catalogs can share a display
+        // label. A reminder must target exactly the reviewed revision.
+        if self.kind == "catalog"
+            && let Some(revision) = self.catalog_revision
+        {
+            return format!("{base}#{revision}");
+        }
         if self.kind != "image" {
             return base;
         }

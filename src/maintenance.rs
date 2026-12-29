@@ -278,23 +278,323 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
     }
 }
 
+enum Release<'a> {
+    Panel(&'a str, i64, crate::update::Track),
+    Catalog(u64, &'a str),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ObservedRelease {
+    period: Value,
+    checked: i64,
+    track: crate::update::Track,
+}
+
+fn release_ids(kind: &str, revision: Option<u64>) -> Vec<String> {
+    let title = if kind == "panel" {
+        "Arivo"
+    } else {
+        "Каталог шаблонов"
+    };
+    let mut row = Component::new(kind, title, "", "Arivo");
+    row.catalog_revision = revision;
+    let mut ids = Vec::new();
+    // Current local inventories include the host architecture. Old
+    // receipts also exist without it. Remote agent rows remain separate.
+    for arch in [
+        Some(""),
+        (kind == "panel").then_some(std::env::consts::ARCH),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        row.arch = arch.to_owned();
+        let key = row.key();
+        ids.extend([format!("direct|{key}"), format!("major|{key}"), key]);
+    }
+    ids
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingRelease {
+    period: Value,
+    recipients: BTreeMap<String, Uuid>,
+}
+
+fn release_keys(node: &str, kind: &str) -> Option<(String, String)> {
+    match kind {
+        "panel" if node == "local" => {
+            Some(("notified-panel-version".into(), "panel-update-alert".into()))
+        }
+        "catalog" => Some((
+            format!("notified-catalog:{node}"),
+            format!("catalog:{node}"),
+        )),
+        _ => None,
+    }
+}
+
+// Daily checks and inventory scans can see the same release. Record one
+// detection and retry only recipients that were subscribed to that release.
+async fn announce(
+    db: &Store,
+    notify: &crate::notify::Notifications,
+    node: &str,
+    release: Release<'_>,
+    message: String,
+) -> Result<()> {
+    let (kind, label, period, checked, track, subject) = match release {
+        Release::Panel(version, checked, track) => {
+            ("panel", version, json!(version), checked, track, None)
+        }
+        Release::Catalog(revision, label) => (
+            "catalog",
+            label,
+            json!(revision),
+            0,
+            crate::update::Track::default(),
+            Some((node, "check", "done")),
+        ),
+    };
+    let (marker, key) = release_keys(node, kind).context("Нет источника обновления")?;
+    let legacy = release_ids(kind, None);
+    let ids = release_ids(kind, period.as_u64());
+    let audit = Store::event_writer("update", subject, message.clone(), Value::Null);
+    let node = node.to_owned();
+    let label = label.to_owned();
+    let queued = db
+        .finish_write(move |db| {
+            let tx = db.transaction()?;
+            let waiting = format!("pending-release:{key}");
+            let prior = crate::store::get::<PendingRelease>(&tx, &waiting)?;
+            let notified = crate::store::get::<Value>(&tx, &marker)?.unwrap_or_default();
+            let previous = match &prior {
+                Some(saved) => saved.period.clone(),
+                None => notified.clone(),
+            };
+            let observed_key = format!("observed-release:{key}");
+            let observed = crate::store::get::<ObservedRelease>(&tx, &observed_key)?;
+            // A scan can finish after a newer daily check. Never let a
+            // stale result replace the new subscribers or resurrect an
+            // older version. An explicit channel change starts a new clock.
+            if kind == "panel"
+                && (crate::store::get::<crate::update::Track>(&tx, "release-track")?
+                    .unwrap_or_default()
+                    != track
+                    || observed.as_ref().is_some_and(|last| {
+                        last.track == track
+                            && last.checked <= now() + 120
+                            && (checked < last.checked
+                                || checked == last.checked
+                                    && last
+                                        .period
+                                        .as_str()
+                                        .and_then(version)
+                                        .zip(version(&label))
+                                        .is_some_and(|(old, new)| old.cmp_precedence(&new).is_gt()))
+                    }))
+            {
+                return Ok(Vec::new());
+            }
+            if matches!((previous.as_u64(), period.as_u64()), (Some(old), Some(new)) if old > new)
+                || observed
+                    .as_ref()
+                    .is_some_and(|last| last.period.as_u64() > period.as_u64())
+            {
+                return Ok(Vec::new());
+            }
+            // A label alone cannot identify a previous catalog when a
+            // recorded revision already proves it was a different one.
+            let adopt_legacy = observed.is_none()
+                && (kind != "catalog"
+                    || (previous.is_null() || previous == period)
+                        && (notified.is_null() || notified == period));
+            if observed.as_ref().is_none_or(|last| {
+                last.period != period || last.checked != checked || last.track != track
+            }) {
+                crate::store::put(
+                    &tx,
+                    &observed_key,
+                    &ObservedRelease {
+                        period: period.clone(),
+                        checked,
+                        track,
+                    },
+                )?;
+            }
+            let mut prefs =
+                crate::store::get::<BTreeMap<String, Reminder>>(&tx, &format!("reminders:{node}"))?
+                    .unwrap_or_default();
+            // A pre-upgrade catalog reminder has only its label. Pin it to
+            // the first matching revision, never to all future namesakes.
+            if adopt_legacy
+                && kind == "catalog"
+                && let Some(reminder) = legacy.iter().find_map(|id| prefs.remove(id))
+                && reminder.version == label
+            {
+                prefs.insert(ids[0].clone(), reminder);
+                crate::store::put(&tx, &format!("reminders:{node}"), &prefs)?;
+            }
+            if (previous == period && prior.is_none())
+                || ids.iter().any(|id| {
+                    prefs
+                        .get(id)
+                        .is_some_and(|p| p.version == label && p.until > now())
+                })
+            {
+                tx.commit()?;
+                return Ok(Vec::new());
+            }
+            let mut routes = crate::notify::update_recipients(&tx, &node)?;
+            let prior = prior.filter(|saved| saved.period == period);
+            if let Some(saved) = &prior {
+                routes.retain(|channel, id| saved.recipients.get(channel) == Some(id));
+            }
+            // A receipt in either pre-upgrade path proves this recipient has
+            // already been queued. Only the intersection can still be waiting.
+            if adopt_legacy
+                && let Some(old) =
+                    crate::store::get::<Seen>(&tx, &format!("available-versions:{node}"))?
+                && let Some(known) = legacy
+                    .iter()
+                    .find(|id| old.versions.get(*id) == Some(&label))
+            {
+                routes.retain(|channel, id| {
+                    old.pending
+                        .get(channel)
+                        .is_some_and(|p| p.subscriber == *id && p.offers.contains(known))
+                });
+            } else if prior.is_none() {
+                audit(&tx)?;
+            }
+            let result = crate::notify::enqueue_period(
+                &tx,
+                routes.keys(),
+                &node,
+                "updates",
+                &key,
+                &period,
+                &message,
+            )?;
+            if result.full.is_empty() {
+                crate::store::put(&tx, &marker, &period)?;
+                tx.execute("DELETE FROM kv WHERE k=?1", [&waiting])?;
+            } else {
+                routes.retain(|channel, _| result.full.contains(channel));
+                crate::store::put(
+                    &tx,
+                    &waiting,
+                    &PendingRelease {
+                        period,
+                        recipients: routes,
+                    },
+                )?;
+            }
+            tx.commit()?;
+            Ok(result.queued)
+        })
+        .await?;
+    for channel in queued {
+        notify.signal(&channel);
+    }
+    Ok(())
+}
+
+async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()> {
+    let ver = field(&status["release"], "available");
+    let Some(checked) = status["release"]["checked"]
+        .as_i64()
+        .filter(|at| offers::fresh(*at))
+    else {
+        return Ok(());
+    };
+    if ver.is_empty()
+        || status["release"]["configured"] != true
+        || !status["nodes"].as_array().is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|n| (!local_only || n["local"] == true) && n["update_available"] == true)
+        })
+    {
+        return Ok(());
+    }
+    let label = if crate::update::preview(ver) {
+        "Предрелиз Arivo"
+    } else {
+        "Обновление Arivo"
+    };
+    announce(
+        &s.node.db,
+        &s.notify,
+        "local",
+        Release::Panel(
+            ver,
+            checked,
+            crate::update::Track::parse(&status["release"])?,
+        ),
+        format!("{label} · {ver}"),
+    )
+    .await
+}
+
+async fn announce_catalog(s: &Web, id: &str, entry: &Value, changes: &Value) -> Result<()> {
+    let revision = entry["revision"].as_u64().context("Нет номера каталога")?;
+    let label = text(entry, "label")?;
+    let message = format!(
+        "Доступен каталог шаблонов {label} · изменений {}",
+        changes.as_array().map_or(0, Vec::len)
+    );
+    announce(
+        &s.node.db,
+        &s.notify,
+        id,
+        Release::Catalog(revision, label),
+        message,
+    )
+    .await
+}
+
+fn catalog_component(status: &Value) -> Component {
+    let mut row = Component::new(
+        "catalog",
+        "Каталог шаблонов",
+        field(&status["active"], "label"),
+        "Arivo",
+    );
+    let label = field(&status["available"], "label");
+    if !label.is_empty() {
+        row.candidate(label);
+        row.catalog_revision = status["available"]["revision"].as_u64();
+    }
+    row.checked = Some(status["checked"].as_i64().unwrap_or_default());
+    row.managed = true;
+    row
+}
+
+// A component check may use a recent cached catalog and/or release. Route
+// these through the same receipts as the dedicated jobs. A missing source
+// never withdraws a pending delivery or makes an old version current.
+async fn announce_cached(s: &Web, id: &str, rollout: &Value, catalog: &Value) -> Result<()> {
+    let fresh = |v: &Value| v["checked"].as_i64().is_some_and(offers::fresh);
+    if id == "local" {
+        announce_panel(s, rollout, true).await?;
+    }
+    let candidate = &catalog["available"];
+    if fresh(catalog)
+        && !field(candidate, "label").is_empty()
+        && candidate["revision"]
+            .as_u64()
+            .is_some_and(|n| n > catalog["active"]["revision"].as_u64().unwrap_or_default())
+    {
+        announce_catalog(s, id, candidate, &catalog["changes"]).await?;
+    }
+    Ok(())
+}
+
 async fn check_catalog(s: &Web, id: &str, send: bool) -> Result<Value> {
     let reply = command(s, id, "catalog-check", json!({})).await?;
     if send && reply["available"] == true {
-        let revision = reply["revision"].as_u64().context("Нет номера каталога")?;
-        let msg = format!(
-            "Доступен каталог шаблонов {} · изменений {}",
-            field(&reply, "label"),
-            reply["changes"].as_array().map_or(0, Vec::len)
-        );
-        s.notify
-            .release(
-                &s.node.db,
-                id,
-                crate::notify::Release::Catalog(revision),
-                msg,
-            )
-            .await?;
+        announce_catalog(s, id, &reply, &reply["changes"]).await?;
     }
     Ok(reply)
 }
@@ -554,6 +854,27 @@ async fn notifications(
         }
     }
     let mut next = BTreeMap::new();
+    // Keep pre-upgrade component receipts across a temporarily missing
+    // source until the first shared check can adopt them.
+    for kind in ["catalog", "panel"] {
+        let Some((_, receipt)) = release_keys(&inv.node, kind) else {
+            continue;
+        };
+        let ids = release_ids(kind, None);
+        if !ids.iter().any(|id| old.versions.contains_key(id))
+            || db
+                .load::<ObservedRelease>(&format!("observed-release:{receipt}"))
+                .await?
+                .is_some()
+        {
+            continue;
+        }
+        for id in ids {
+            if let Some(previous) = old.versions.get(&id) {
+                next.insert(id, previous.clone());
+            }
+        }
+    }
     if !incomplete.is_empty() {
         for (id, version) in &old.versions {
             if image_project(id).is_some_and(|project| incomplete.contains(project)) {
@@ -564,6 +885,9 @@ async fn notifications(
     let mut fresh = BTreeSet::new();
     let mut available = BTreeMap::new();
     for row in &inv.rows {
+        if release_keys(&inv.node, &row.kind).is_some() {
+            continue;
+        }
         let key = row.key();
         let replacement = row.kind == "image"
             && !row.deployment.is_empty()
@@ -742,6 +1066,7 @@ async fn scan_reserved(
             offers::reuse_apps(&mut inv, &apps, saved)?;
         }
         let mut status = s.rollout.call("release", json!({})).await?;
+        let mut failed_check = false;
         if source == "all" && id == "local" && status["release"]["configured"] == true {
             match s.rollout.call("check-release", json!({})).await {
                 Ok(checked) => {
@@ -749,6 +1074,7 @@ async fn scan_reserved(
                     db.save("last-update-check", &now()).await?;
                 }
                 Err(_) => {
+                    failed_check = true;
                     inv.warnings.push(
                         "Не удалось проверить канал Arivo. Показаны ранее полученные сведения."
                             .into(),
@@ -768,24 +1094,20 @@ async fn scan_reserved(
                     "Проверка канала Arivo ещё не выполнена или канал не настроен".into();
             }
         }
-        if let Ok(status) = command(s, id, "catalog-status", json!({})).await {
-            let mut catalog = Component::new(
-                "catalog",
-                "Каталог шаблонов",
-                field(&status["active"], "label"),
-                "Arivo",
-            );
-            let label = field(&status["available"], "label");
-            if !label.is_empty() {
-                catalog.candidate(label);
-            }
-            catalog.checked = Some(status["checked"].as_i64().unwrap_or_default());
-            catalog.managed = true;
-            inv.rows.push(catalog);
+        let catalog_status = command(s, id, "catalog-status", json!({})).await.ok();
+        if let Some(status) = &catalog_status {
+            inv.rows.push(catalog_component(status));
         }
         apply_links(&mut inv);
         db.save(&format!("versions:{id}"), &inv).await?;
         if send {
+            announce_cached(
+                s,
+                id,
+                if failed_check { &Value::Null } else { &status },
+                catalog_status.as_ref().unwrap_or(&Value::Null),
+            )
+            .await?;
             let name = node["name"]
                 .as_str()
                 .or_else(|| node["snapshot"]["host"]["name"].as_str())
@@ -822,7 +1144,7 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
             .iter()
             .map(|r| {
                 let mut v = json!(r);
-                v["key"] = json!(r.key());
+                expose_key(r, &mut v);
                 let checked = r.checked.unwrap_or(inv.checked);
                 let items = offers::offers(r, &prefs);
                 v["checked"] = json!(checked);
@@ -836,6 +1158,15 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
             "warnings":inv.warnings,"reboot":inv.reboot,"rows":rows}));
     }
     Ok(json!({"servers":results}))
+}
+
+fn expose_key(row: &Component, view: &mut Value) {
+    // The existing opaque key carries the catalog revision through the UI.
+    // The storage field is private to the saved inventory.
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove("catalog_revision");
+        fields.insert("key".into(), json!(row.key()));
+    }
 }
 
 pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
@@ -878,7 +1209,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 .iter_mut()
                 .zip(&inv.rows)
             {
-                record["key"] = json!(c.key())
+                expose_key(c, record);
             }
             v["online"] = server["online"].clone();
             Ok(v)
@@ -972,7 +1303,6 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                     },
                 );
             }
-            db.save(&format!("reminders:{id}"), &prefs).await?;
             let slot = format!("available-versions:{id}");
             let mut last: Seen = db.load(&slot).await?.unwrap_or_default();
             if last.versions.get(key).is_some_and(|v| v == offer.version) {
@@ -983,7 +1313,41 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 waiting.offers.remove(&offer.id);
                 !waiting.offers.is_empty()
             });
-            db.save(&slot, &last).await?;
+            let reminders = format!("reminders:{id}");
+            let source = release_keys(id, &item.kind);
+            let shown = if item.kind == "catalog" {
+                json!(item.catalog_revision)
+            } else {
+                json!(offer.version)
+            };
+            db.finish_write(move |db| {
+                let tx = db.transaction()?;
+                crate::store::put(&tx, &reminders, &prefs)?;
+                crate::store::put(&tx, &slot, &last)?;
+                // Rearm only this release. A newer dedicated check may
+                // already have replaced the version shown in the UI.
+                if let Some((marker, receipt)) = source
+                    && !shown.is_null()
+                {
+                    let waiting = format!("pending-release:{receipt}");
+                    let current = crate::store::get::<ObservedRelease>(
+                        &tx,
+                        &format!("observed-release:{receipt}"),
+                    )?
+                    .map(|r| r.period)
+                    .or(crate::store::get::<PendingRelease>(&tx, &waiting)?.map(|r| r.period))
+                    .or(crate::store::get::<Value>(&tx, &marker)?);
+                    if current.is_none_or(|value| value == shown) {
+                        tx.execute(
+                            "DELETE FROM kv WHERE k IN (?1,?2,?3) OR k GLOB ?4",
+                            rusqlite::params![marker, receipt, waiting, format!("{receipt}:*")],
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
             Ok(json!(true))
         }
         _ => bail!("Неизвестное действие обслуживания"),

@@ -35,16 +35,6 @@ enum Delivery {
     RetryAfter(i64),
 }
 
-pub(crate) enum Release<'a> {
-    Panel(&'a str),
-    Catalog(u64),
-}
-
-#[derive(Serialize, Deserialize)]
-struct PendingRelease {
-    period: Value,
-    recipients: BTreeMap<String, uuid::Uuid>,
-}
 // A channel edit may have been prepared before a simultaneous revocation.
 // Filter on the connection that reads or commits the config in both cases.
 fn active_rules(db: &rusqlite::Connection, cfg: &mut Config) -> Result<()> {
@@ -536,67 +526,6 @@ async fn queue(store: &Store, channel: &str, node: &str, message: String) -> Res
 }
 
 impl Notifications {
-    // Keep at most one outstanding version per source. Only a fresh
-    // check of that same version may retry the original subscriptions.
-    pub(crate) async fn release(
-        &self,
-        db: &Store,
-        node: &str,
-        release: Release<'_>,
-        message: String,
-    ) -> Result<()> {
-        let (marker, key, period, subject) = match release {
-            Release::Panel(version) => (
-                "notified-panel-version".to_owned(),
-                "panel-update-alert".to_owned(),
-                json!(version),
-                None,
-            ),
-            Release::Catalog(revision) => (
-                format!("notified-catalog:{node}"),
-                format!("catalog:{node}"),
-                json!(revision),
-                Some((node, "check", "done")),
-            ),
-        };
-        let audit = Store::event_writer("update", subject, message.clone(), Value::Null);
-        let node = node.to_owned();
-        let queued = db.finish_write(move |db| {
-            let tx = db.transaction()?;
-            let waiting = format!("pending-release:{key}");
-            let prior = crate::store::get::<PendingRelease>(&tx, &waiting)?;
-            let previous = match &prior {
-                Some(saved) => saved.period.clone(),
-                None => crate::store::get::<Value>(&tx, &marker)?.unwrap_or_default(),
-            };
-            if (previous == period && prior.is_none())
-                || matches!((previous.as_u64(), period.as_u64()), (Some(old), Some(new)) if old > new)
-            {
-                return Ok(Vec::new());
-            }
-            let mut routes = update_recipients(&tx, &node)?;
-            if let Some(saved) = prior.filter(|saved| saved.period == period) {
-                routes.retain(|channel, id| saved.recipients.get(channel) == Some(id));
-            } else {
-                audit(&tx)?;
-            }
-            let result = enqueue_period(&tx, routes.keys(), &node, "updates", &key, &period, &message)?;
-            if result.full.is_empty() {
-                crate::store::put(&tx, &marker, &period)?;
-                tx.execute("DELETE FROM kv WHERE k=?1", [&waiting])?;
-            } else {
-                routes.retain(|channel, _| result.full.contains(channel));
-                crate::store::put(&tx, &waiting, &PendingRelease { period, recipients: routes })?;
-            }
-            tx.commit()?;
-            Ok(result.queued)
-        }).await?;
-        for channel in queued {
-            self.signal(&channel);
-        }
-        Ok(())
-    }
-
     pub(crate) async fn scheduled(
         &self,
         db: &Store,
@@ -1497,15 +1426,15 @@ pub(crate) fn live_routes(
 }
 
 #[derive(Default)]
-struct Enqueued {
-    queued: Vec<String>,
-    full: Vec<String>,
+pub(crate) struct Enqueued {
+    pub(crate) queued: Vec<String>,
+    pub(crate) full: Vec<String>,
     first: bool,
 }
 
 // Store the period in the same transaction as the delivery. Keep a receipt
 // per destination so a full queue cannot suppress or duplicate another one.
-fn enqueue_period<'a>(
+pub(crate) fn enqueue_period<'a>(
     tx: &rusqlite::Connection,
     routes: impl Iterator<Item = &'a String>,
     server: &str,

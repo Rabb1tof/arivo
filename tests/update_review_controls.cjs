@@ -44,6 +44,17 @@ module.exports = async (browser) => {
       { kind: 'major', label: 'Новая основная версия', version: '2.0.0', snoozed: true },
     ],
   });
+  const catalog = {
+    key: 'catalog:Каталог шаблонов::#42',
+    kind: 'catalog',
+    name: 'Каталог шаблонов',
+    source: 'Arivo',
+    version: 'previous',
+    available: 'winter',
+    checked: now,
+    status: 'available',
+    offers: [{ kind: 'direct', label: 'Версия', version: 'winter', snoozed: false }],
+  };
   try {
     page.setDefaultTimeout(7500);
     api.upgrade('0.17.0-rc.1');
@@ -71,7 +82,7 @@ module.exports = async (browser) => {
               online: true,
               checked: now,
               apps_checked: now - 3600,
-              rows: ++reads === 1 ? [row('Z', '02')] : [row('Z', '02'), row('A', '03')],
+              rows: ++reads === 1 ? [row('Z', '02')] : [row('Z', '02'), row('A', '03'), catalog],
               warnings: [],
             },
           ],
@@ -126,6 +137,16 @@ module.exports = async (browser) => {
     assert.deepEqual(reminders, [
       { node: 'local', key: 'z', offer: 'tag', version: '1.2.4', action: 'skip' },
     ]);
+    await by('[data-action=component-detail]').filter({ hasText: catalog.name }).first().click();
+    await by('dialog [data-action=version-day]').click();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    assert.deepEqual(reminders.at(-1), {
+      node: 'local',
+      key: catalog.key,
+      offer: 'direct',
+      version: 'winter',
+      action: 'day',
+    });
     // The local switcher still holds the pre-upgrade snapshot. A release
     // refresh can see a newly upgraded server or a later permission review.
     let needsReview = true;
