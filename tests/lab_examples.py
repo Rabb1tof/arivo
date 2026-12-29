@@ -14,6 +14,7 @@ from http.client import HTTPSConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from ci_timing import measure
 from lab_git import GitEndpoint, run
 from lab_domains import assert_closed, fetch_ip, free_port
 from lab_proxy_wire import eventually
@@ -352,9 +353,10 @@ def main():
                 worker.start()
                 try:
                     url = f"https://localhost:{server.server_port}"
-                    lifecycle(panel, url)
+                    with measure("git_compose"):
+                        lifecycle(panel, url)
                     if os.environ.get("ARIVO_INSTALLED_UI") == "yes":
-                        with hold_build() as marker:
+                        with hold_build() as marker, measure("playwright"):
                             subprocess.run(
                                 ["node", "tests/installed_browser.cjs"],
                                 env=os.environ | {"ARIVO_EXAMPLES": url, "ARIVO_TEST_PORT": str(free_port()),

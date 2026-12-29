@@ -181,7 +181,10 @@ def main():
         mutate(p,"disk-mount-plan",target="/var",expected=400)
         root("docker","exec",web,"/bin/busybox","rm","/data/growth")
         print("ok  Docker volume growth attributed to the deployed instance, history and disk-device boundary")
-        if p.node("backup-status")["installed"]:
+        backup_installed = p.node("backup-status")["installed"]
+        if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+            assert backup_installed, "Installed CI must exercise file backup and recovery"
+        if backup_installed:
             from lab_backup import file_backup
             file_backup(p, web, projects[created[0]])
         native = projects[created[2]]["runtime"]["targets"][0].removeprefix("systemd:")

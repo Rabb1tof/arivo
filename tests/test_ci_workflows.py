@@ -60,17 +60,18 @@ class Workflows(unittest.TestCase):
             self.assertEqual(native["runs-on"], build["runs-on"])
             self.assertIn("tests/lab_upgrade.py", str(native))
             self.assertIn("sha256sum -c arivo.sha256", str(native))
-        self.assertEqual(jobs["install"]["needs"], ["revision", "build"])
+        self.assertEqual(jobs["install"]["needs"], ["revision", "build", "lab-tools"])
 
     def test_both_binaries_run_every_install_group_and_proxy(self):
         jobs = CI["jobs"]
-        required = {"apps", "server", "data", "ssh", "proxy-none", "proxy-caddy", "proxy-traefik"}
+        required = {"apps", "server", "lifecycle", "data", "ssh", "proxy-none", "proxy-caddy", "proxy-traefik"}
         for job, parts in (("install", required), ("coverage-tests", required | {"core", "browser"})):
             strategy = jobs[job]["strategy"]
             suites = strategy["matrix"]["suite"]
             self.assertEqual(strategy["fail-fast"], "false")
             self.assertCountEqual(suites, parts)
-        self.assertEqual(jobs["coverage-tests"]["needs"], ["revision", "coverage-build"])
+            self.assertLessEqual(int(strategy["max-parallel"]), 6 if job == "coverage-tests" else 5)
+        self.assertEqual(jobs["coverage-tests"]["needs"], ["revision", "coverage-build", "lab-tools"])
         self.assertEqual(jobs["coverage"]["needs"], ["revision", "coverage-build", "coverage-tests"])
         self.assertNotIn("arivo-linux-", str(jobs["coverage-tests"]))
         self.assertNotIn("arivo-instrumented", str(jobs["install"]))
@@ -83,8 +84,9 @@ class Workflows(unittest.TestCase):
         calls = re.findall(r"^\s*(?:run_lab (\w+) )?(?:/usr/bin/)?python3 -u tests/lab_(\w+)\.py",
                            source, re.M)
         expected = {
-            "apps": "services ports monitoring stream deploy domains remove_instance access examples",
-            "server": "catalog maintenance systemd control git ssh_git cleanup external registry",
+            "apps": "services ports monitoring stream deploy examples",
+            "lifecycle": "domains remove_instance access external",
+            "server": "catalog maintenance systemd control git ssh_git cleanup registry",
             "data": "clients migration backup network_templates",
             "ssh": "os_access ssh_keys ssh_terminal linux_accounts",
             "": "bootstrap lan ssh_config uninstall panel_container",
@@ -92,6 +94,24 @@ class Workflows(unittest.TestCase):
         self.assertEqual({group for group, _ in calls}, set(expected))
         for group, scripts in expected.items():
             self.assertEqual([name for key, name in calls if key == group], scripts.split())
+
+    def test_lab_packages_come_from_the_same_run(self):
+        jobs = CI["jobs"]
+        self.assertEqual(jobs["lab-tools"]["needs"], "revision")
+        for key in ["install", "coverage-tests"]:
+            downloads = [step for step in jobs[key]["steps"]
+                         if step.get("with", {}).get("name") == "arivo-lab-tools"]
+            self.assertEqual(len(downloads), 1)
+            self.assertTrue(downloads[0]["uses"].startswith("actions/download-artifact@"))
+            self.assertNotIn("run-id", downloads[0]["with"])
+            self.assertIn("tests/ci_packages.sh", str(jobs[key]))
+        self.assertNotIn("apt-get download busybox", Path(__file__).with_name("ci_install.sh").read_text())
+
+    def test_both_rust_runs_keep_single_threaded_processes(self):
+        for name in ("quality", "coverage-tests"):
+            self.assertEqual(CI["jobs"][name]["env"]["RUST_TEST_THREADS"], "1")
+        self.assertIn("ci_rust.py", str(CI["jobs"]["quality"]))
+        self.assertIn("ci_rust.py", Path(__file__).with_name("coverage.sh").read_text())
 
     def test_new_ssh_controls_and_isolated_coverage_remain_in_the_gate(self):
         tests = Path(__file__).parent

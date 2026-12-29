@@ -12,6 +12,25 @@ import ci_timing as timing
 
 
 class Timing(unittest.TestCase):
+    def test_duration_of_separate_process_has_no_python_cpu(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(timing, "directory", Path(work)):
+            timing.record_duration("rust-main", 12.34567)
+            self.assertEqual(timing.report(Path(work)), [{"suite":"rust-main", "wall":12.346}])
+
+    def test_operation_counters_do_not_persist_arguments(self):
+        from http_smoke import Panel
+        import lab_services
+        with tempfile.TemporaryDirectory() as work, patch.object(timing, "directory", Path(work)), \
+                patch.object(timing, "elapsed", {}), patch.object(Panel, "send"), \
+                patch("lab_services.subprocess.check_output", return_value=""):
+            Panel("private").node("backup-status", {"id":"private"})
+            lab_services.root("docker", "inspect", "private")
+            timing.save("example")
+            row, = timing.report(Path(work))
+            self.assertIn("backup", row)
+            self.assertIn("docker", row)
+            self.assertNotIn("private", json.dumps(row))
+
     def test_import_only_workflow_probe_does_not_report_an_upgrade(self):
         # test_ci_workflows emulates argv to exercise import-time behaviour.
         with tempfile.TemporaryDirectory() as work:

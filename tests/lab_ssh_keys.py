@@ -16,6 +16,7 @@ import tempfile
 import time
 import uuid
 
+from ci_timing import measure
 from control_scenarios import machine, policy
 from lab_domains import free_port
 from lab_os_access import ssh_public
@@ -184,7 +185,7 @@ def exercise(panel, user, work, port, base, managed):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
         # A session can appear in logind during PAM setup, before the final
         # TTY is assigned. Wait until both test commands are actually running.
-        with selectors.DefaultSelector() as selector:
+        with measure("pam_ready"), selectors.DefaultSelector() as selector:
             for proc in clients:
                 selector.register(proc.stdout, selectors.EVENT_READ)
             while selector.get_map():
@@ -340,11 +341,12 @@ Match LocalPort 22
                 root("unlink", str(dropin))
                 root("systemctl", "daemon-reload")
             if created:
-                for _ in range(25):
-                    if subprocess.run(["pgrep", "-u", name], capture_output=True).returncode == 1:
-                        break
-                    time.sleep(1)
-                root("userdel", "--remove", name)
+                with measure("pam_cleanup"):
+                    for _ in range(25):
+                        if subprocess.run(["pgrep", "-u", name], capture_output=True).returncode == 1:
+                            break
+                        time.sleep(1)
+                    root("userdel", "--remove", name)
             root("rm", "-rf", "--one-file-system", "--", str(location))
 
 
