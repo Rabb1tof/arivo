@@ -79,6 +79,74 @@ async fn matching_writes_share_one_broker_response_and_original_audit() -> Resul
 }
 
 #[tokio::test]
+async fn restore_options_are_read_only_for_a_visible_pinned_owner_snapshot() -> Result<()> {
+    let (_dir, node, listener) = fixture()?;
+    let snapshot = "b".repeat(64);
+    let destination = "d".repeat(64);
+    for mode in [
+        "list", "scoped", "mismatch", "legacy", "network", "ordinary",
+    ] {
+        let mut query = json!({"id":"demo:prod","snapshot":snapshot,"limit":1});
+        if mode == "list" {
+            query = json!({"id":"demo:prod"});
+        }
+        if mode == "scoped" {
+            query["_backup_scope"] = json!({});
+        }
+        let check = async {
+            let (socket, task) = packet(&listener).await?;
+            assert!(matches!(task,Task::Backup{ref action,..} if action=="backup-status"));
+            let id = if mode == "mismatch" {
+                "other:prod"
+            } else {
+                "demo:prod"
+            };
+            reply(
+                socket,
+                json!({"data":{"destination":destination,"index_protection":true,
+                "items":[{"id":id,"snapshot":snapshot}]}}),
+            )
+            .await?;
+            if matches!(mode, "legacy" | "network" | "ordinary") {
+                let (socket, task) = packet(&listener).await?;
+                let Task::Backup {
+                    action,
+                    data,
+                    protect_index,
+                } = task
+                else {
+                    panic!("expected a restore mode check")
+                };
+                assert!(protect_index && action == "backup-restore-mode");
+                assert_eq!(
+                    data,
+                    json!({"id":id,"snapshot":snapshot,"destination":destination})
+                );
+                let response = if mode == "legacy" {
+                    json!({"error":"unsupported"})
+                } else {
+                    json!({"data":mode=="ordinary"})
+                };
+                reply(socket, response).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (response, checked) = timeout(LIMIT, async {
+            tokio::join!(node.call("backup-status", query), check)
+        })
+        .await?;
+        checked?;
+        let expected = match mode {
+            "network" => json!(false),
+            "ordinary" => json!(true),
+            _ => Value::Null,
+        };
+        assert_eq!(response?["items"][0]["keep_allowed"], expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn backup_missing_reply_survives_subscribers_cache_and_audit_failure() -> Result<()> {
     for action in ["backup-create", "backup-verify", "backup-trim"] {
         let (_dir, node, listener) = fixture()?;

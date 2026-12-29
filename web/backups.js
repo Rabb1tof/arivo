@@ -30,6 +30,7 @@ const copyDate = (time) => (time ? stamp(time) : 'Ещё нет');
 const name = (id) => id.replace(':', ' / ');
 const order = (a, b) => b.created - a.created;
 const supported = (info) => info.backup_protocol === 2 && info.data_verification === true;
+const partialIndex = (info) => info.partial_index || info.unreadable_snapshot;
 const upgrade =
   'Обновите агент и исполнитель Arivo на сервере для защиты копий при восстановлении индекса. До обновления доступен просмотр прежних копий.';
 const trimWarning = 'Очистка старых снимков не завершена. Повторите только очистку.';
@@ -269,7 +270,6 @@ export async function backups(signal) {
   ];
   const id = ids.includes(requested) ? requested : ids[0];
   const current = compose.find((p) => p.id === id);
-  const isolated = ['outline', 'headscale', 'adguard-home'].includes(current?.template);
   const summary = info.instances?.find((r) => r.id === id);
   const configured = !!info.settings || info.configured;
   const offset = id === requested ? start : 0;
@@ -332,7 +332,8 @@ export async function backups(signal) {
   const row = (r) =>
     html`<div
       class="spread wrap"
-      data-ephemeral="${isolated ? 'yes' : 'no'}"
+      data-backup-row
+      data-destination="${selected.destination || ''}"
       data-instance="${id}"
       data-offset="${offset}"
     >
@@ -345,7 +346,7 @@ export async function backups(signal) {
         >
         ${!r.lineage ? html`<small>Прежняя копия без идентификатора установки. Автоматически не удаляется.</small>` : current && r.lineage !== current.runtime?.lineage ? html`<small>Другая установка с тем же именем. В текущий лимит не входит.</small>` : ''}
         ${r.protected ? html`<small>Сохранена сверх лимита до проверки более новой копии.</small>` : ''}
-        ${r.retention_pending && current && r.lineage === current.runtime?.lineage ? html`<small class="gold" role="status">${trimWarning}</small>${!readOnly && ready ? button('backup-trim', 'Повторить очистку старых снимков', { id: r.snapshot }) : ''}` : ''}
+        ${r.retention_pending && !partialIndex(info) && current && r.lineage === current.runtime?.lineage ? html`<small class="gold" role="status">${trimWarning}</small>${!readOnly && ready ? button('backup-trim', 'Повторить очистку старых снимков', { id: r.snapshot }) : ''}` : ''}
       </div>
       ${readOnly || !ready ? '' : button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, disabled: !!copy?.busy || needsReview(copy), title: 'Восстановить для проверки от ' + stamp(r.created) })}
     </div>`;
@@ -363,6 +364,8 @@ export async function backups(signal) {
       ${info.installed && !modern(info) ? html`<p class="gold">Обновите агент Arivo на сервере. Старая версия может показывать неполный список и удалять последнюю проверенную копию при достижении лимита.</p>` : ''}
       ${info.installed && !supported(info) ? html`<p class="gold">${upgrade}</p>` : ''}
       ${info.index_error ? html`<p class="gold">Индекс копий требует сверки. ${readOnly ? 'Попросите владельца обновить список.' : 'Нажмите «Обновить список», чтобы свериться с хранилищем.'}</p>` : ''}
+      ${!readOnly && info.partial_index ? html`<p class="gold">Проверен отдельный снимок. Нажмите «Обновить список», чтобы увидеть остальные копии в хранилище.</p>` : ''}
+      ${!readOnly && info.unreadable_snapshot ? html`<p class="gold break" role="status">Не удалось прочитать описание снимка ${info.unreadable_snapshot}. Список неполный. Проверка доступных копий и создание новых продолжаются. Очистка всего хранилища приостановлена. Проверьте снимок и обновите список.</p>` : ''}
       <div class="${readOnly ? 'col' : 'split setup'}">
         ${!info.settings && !readOnly ? setup(info) : ''}
         ${card(
@@ -870,7 +873,7 @@ onForm('backup-create', async (d, f, id) => {
 
 on('backup-trim', async (snapshot, action) => {
   const origin = originOf(action);
-  const { instance, offset } = action.closest('[data-ephemeral]').dataset;
+  const { instance, offset, destination } = action.closest('[data-backup-row]').dataset;
   const info = await call(
     'backup-status',
     { id: instance, offset: Number(offset), limit: pageSize },
@@ -882,7 +885,9 @@ on('backup-trim', async (snapshot, action) => {
   if (
     restricted() ||
     !supported(info) ||
+    partialIndex(info) ||
     !info.destination ||
+    info.destination !== destination ||
     !info.settings ||
     !row?.retention_pending
   )
@@ -914,19 +919,18 @@ on('backup-trim', async (snapshot, action) => {
 
 on('backup-restore', async (snapshot, action) => {
   const origin = originOf(action);
-  const row = action.closest('[data-ephemeral]').dataset;
+  const row = action.closest('[data-backup-row]').dataset;
   const creating = copies.get(copyKey(origin.node, row.instance));
   if (creating?.busy) return toast(creating.message);
   if (needsReview(creating)) return reviewUnknown(origin, creating);
-  const isolated = row.ephemeral === 'yes';
   const info = await call(
     'backup-status',
-    { id: row.instance, offset: Number(row.offset), limit: pageSize },
+    { id: row.instance, snapshot, limit: 1 },
     undefined,
     origin.node,
   );
   if (!origin.ready()) return;
-  if (!supported(info) || !info.destination)
+  if (!supported(info) || !info.destination || info.destination !== row.destination)
     throw Error('Обновите агент и проверьте список копий.');
   origin.destination = info.destination;
   const r = info.items.find((item) => item.id === row.instance && item.snapshot === snapshot);
@@ -948,16 +952,20 @@ on('backup-restore', async (snapshot, action) => {
           содержимое, запуск и доступность. Работающий инстанс не изменится.
         </p>
         ${
-          isolated
-            ? html`<small
-                >Для сетевого шаблона временный инстанс будет удалён сразу после проверки. Копия в
-                хранилище сохранится.</small
-              >`
-            : html`${toggle('keep', 'Оставить тестовый инстанс для ручной проверки', false)}
+          r.keep_allowed === true
+            ? html`${toggle('keep', 'Оставить тестовый инстанс для ручной проверки', false)}
                 <small
                   >Пока он работает, ему нужны память и место на диске. Удалить его можно здесь
                   же.</small
                 >`
+            : html`<small
+                >${
+                  r.keep_allowed === false
+                    ? 'Для сетевого шаблона временный инстанс будет удалён сразу после проверки.'
+                    : 'Сервер не подтвердил возможность оставить инстанс. После проверки он будет удалён.'
+                }
+                Копия в хранилище сохранится.</small
+              >`
         }
         <input type="hidden" name="instance" value="${r.id}" />
         <span role="status"></span>`,

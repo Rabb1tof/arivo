@@ -1021,6 +1021,12 @@ async fn execute(
                 });
             }
         }
+        "backup-refresh" | "backup-save" => {
+            // Permission to change storage does not grant access to this
+            // server's snapshots or failure diagnostics. Read through the
+            // independently scoped backup-status operation.
+            value = json!({"ok":true});
+        }
         "backup-status" => {
             backup_query
                 .ok_or(Denied)?

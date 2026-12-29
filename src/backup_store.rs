@@ -4,6 +4,9 @@ use super::*;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use tokio::process::Command;
 
+#[path = "backup_catalog.rs"]
+mod catalog;
+
 const TAG: &str = "arivo-backup-v1";
 const INDEX: &str = "snapshots.json";
 const SETTINGS: &str = "destination.json";
@@ -185,6 +188,21 @@ pub(super) struct Repository {
     dir: PathBuf,
     location: String,
     pass: tempfile::NamedTempFile,
+}
+
+struct Refreshed {
+    rows: Vec<Snapshot>,
+    incomplete: bool,
+}
+
+impl Refreshed {
+    fn complete(self) -> Result<Vec<Snapshot>> {
+        ensure!(
+            !self.incomplete,
+            "Не удалось сверить все копии. Очистка отменена. Обновите список и проверьте хранилище"
+        );
+        Ok(self.rows)
+    }
 }
 
 // Only this root-owned cache contains local verification receipts. The
@@ -450,8 +468,13 @@ impl Repository {
             .context("Нет такой копии в текущем хранилище. Обновите список")
     }
     pub(super) async fn for_verify(&self, id: &str, hash: &str, pinned: bool) -> Result<Snapshot> {
-        if let Some(row) = self.find(id, hash)? {
-            return Ok(row);
+        match self.find(id, hash) {
+            Ok(Some(row)) => return Ok(row),
+            Ok(None) => {}
+            // Legacy rows need a fresh provider match. A physically damaged
+            // index still requires explicit refresh in sync_index(false).
+            Err(error) if pinned && invalid_index(&error) => {}
+            Err(error) => return Err(error),
         }
         // A backup may have reached restic but not the index. Reconcile
         // only for a caller who pinned the currently configured destination.
@@ -459,8 +482,52 @@ impl Repository {
             pinned,
             "Нет такой копии в текущем хранилище. Обновите список"
         );
-        self.sync_index(false).await?;
-        self.select(id, hash)
+        // Keep intact receipts. If unrelated rows need upgrading, reconcile
+        // those before serializing them with a new local checksum.
+        let mut rows = Vec::new();
+        let mut upgrade = false;
+        self.read_index(|row| {
+            if trust(&row)? == Trust::Intact {
+                ensure!(
+                    row.snapshot != hash || row.id == id,
+                    "Копия другого инстанса"
+                );
+                rows.push(row);
+            } else if row.snapshot != hash {
+                upgrade = true;
+            }
+            Ok(())
+        })?;
+        if upgrade {
+            self.sync_index(false).await?;
+            return self.select(id, hash);
+        }
+        // With a lost index or a single legacy receipt, look up only the
+        // approved full ID. restic can ignore host/tag filters for explicit
+        // IDs, so validate the returned envelope as well as arivo-info.json.
+        let found = catalog::list(
+            self.command().args(["snapshots", "--json", hash]),
+            &self.dir,
+            &self.settings.namespace,
+        )
+        .await?;
+        ensure!(
+            found.len() == 1 && found.get(hash) == Some(&runtime::workload_id(id)),
+            "Нет такой копии в текущем хранилище. Обновите список"
+        );
+        let row = self
+            .manifest(hash)
+            .await
+            .context("Не удалось прочитать состав копии")?;
+        ensure!(row.id == id, "Копия другого инстанса");
+        let warning = self.cache().with_extension("incomplete");
+        if !warning.try_exists()? {
+            write_atomic(&warning, "partial", 0o600)?;
+        }
+        rows.push(row.clone());
+        rows.sort_by_key(|r| std::cmp::Reverse(r.created));
+        self.save(&rows)?;
+        Ok(row)
     }
     pub(super) async fn prepare_archive(&self) -> Result<()> {
         self.sync_index(false).await.map_err(|error| {
@@ -473,10 +540,31 @@ impl Repository {
         Ok(())
     }
     pub async fn sync(&self) -> Result<Vec<Snapshot>> {
-        self.sync_index(true).await
+        Ok(self.sync_index(true).await?.rows)
     }
-    async fn sync_index(&self, rebuild: bool) -> Result<Vec<Snapshot>> {
+    async fn manifest(&self, hash: &str) -> Result<Snapshot> {
         let raw = output(
+            self.command().args(["dump", hash, "/arivo-info.json"]),
+            90,
+            64 * 1024,
+        )
+        .await?;
+        let mut row: Snapshot = serde_json::from_slice(&raw)?;
+        row.validate()?;
+        row.snapshot = hash.to_owned();
+        row.checked = 0;
+        row.verification = None;
+        row.retention_pending = false;
+        row.index_proof = None;
+        row.history_known = Some(false);
+        Ok(row)
+    }
+    async fn sync_index(&self, rebuild: bool) -> Result<Refreshed> {
+        self.refresh_index(rebuild, &[]).await
+    }
+
+    async fn refresh_index(&self, rebuild: bool, forgotten: &[&str]) -> Result<Refreshed> {
+        let catalog = catalog::list(
             self.command().args([
                 "snapshots",
                 "--json",
@@ -485,11 +573,10 @@ impl Repository {
                 "--tag",
                 TAG,
             ]),
-            120,
-            12 * 1024 * 1024,
+            &self.dir,
+            &self.settings.namespace,
         )
-        .await
-        .context("Не удалось открыть хранилище. Проверьте адрес, права и пароль")?;
+        .await?;
         let mut current = BTreeMap::new();
         let result = self.read_index(|row| {
             current.insert(row.snapshot.clone(), (current.len(), trust(&row)?, row));
@@ -502,27 +589,42 @@ impl Repository {
         };
         let mut rows = Vec::new();
         let mut legacy_proofs = Vec::new();
-        for entry in serde_json::from_slice::<Vec<Value>>(&raw)? {
-            let hash = text(&entry, "id")?;
-            ensure!(valid_hash(hash), "Некорректный номер копии");
-            let (order, row) = match current.remove(hash) {
+        let warning = self.cache().with_extension("incomplete");
+        // A subsequent listing can temporarily omit the unreadable snapshot.
+        // Only an explicit full refresh may clear this persisted restriction.
+        let pending = !rebuild && warning.try_exists()?;
+        let mut unreadable = None;
+        let mut failures = 0;
+        let mut failed_time = Duration::ZERO;
+        for (hash, owner) in catalog {
+            let (order, row) = match current.remove(&hash) {
                 Some((order, Trust::Intact, known)) if !partial => (order, known),
                 previous => {
-                    let raw = output(
-                        self.command().args(["dump", hash, "/arivo-info.json"]),
-                        90,
-                        64 * 1024,
-                    )
-                    .await
-                    .context("Не удалось прочитать состав копии")?;
-                    let mut row: Snapshot = serde_json::from_slice(&raw)?;
-                    row.validate()?;
-                    row.snapshot = hash.to_owned();
-                    row.checked = 0;
-                    row.verification = None;
-                    row.retention_pending = false;
-                    row.index_proof = None;
-                    row.history_known = Some(false);
+                    let started = tokio::time::Instant::now();
+                    let mut row = match self.manifest(&hash).await {
+                        Ok(row) => row,
+                        Err(error)
+                            if error.is::<std::io::Error>()
+                                || error.is::<tokio::time::error::Elapsed>() =>
+                        {
+                            return Err(error.context(
+                                "Хранилище недоступно при чтении описаний копий. Сверка прервана",
+                            ));
+                        }
+                        Err(_) => {
+                            // A missing archive file and an unavailable backend
+                            // both yield nonzero exit codes. Limit failed lookups
+                            // under deployment.lock, then recheck the backend.
+                            failures += 1;
+                            failed_time += started.elapsed();
+                            ensure!(
+                                failures <= 16 && failed_time < Duration::from_secs(90),
+                                "Не удалось прочитать описания копий. Проверьте доступ к хранилищу и обновите список"
+                            );
+                            unreadable.get_or_insert(hash);
+                            continue;
+                        }
+                    };
                     if let Some((index, state, known)) = previous.filter(|(_, state, known)| {
                         *state != Trust::Damaged && known.same_archive(&row)
                     }) {
@@ -541,15 +643,27 @@ impl Repository {
                 }
             };
             ensure!(
-                entry["hostname"] == self.settings.namespace
-                    && entry["tags"]
-                        .as_array()
-                        .is_some_and(|tags| tags.contains(&json!(TAG))
-                            && tags.contains(&json!(crate::runtime::workload_id(&row.id)))),
+                owner == crate::runtime::workload_id(&row.id),
                 "Копия другого инстанса"
             );
             rows.push((order, row));
         }
+        if unreadable.is_some() {
+            output(self.command().args(["cat", "config"]), 15, 16384)
+                .await
+                .context("Связь с хранилищем прервалась при чтении описаний копий. Проверьте подключение")?;
+        }
+        // A syntactically complete page can still be missing a trusted row.
+        // Only a deliberate refresh or our own successful forget can account
+        // for its disappearance. Never erase such a receipt before a backup.
+        ensure!(
+            rebuild
+                || current
+                    .iter()
+                    .all(|(hash, (_, trust, _))| *trust != Trust::Intact
+                        || forgotten.contains(&hash.as_str())),
+            "Хранилище не подтвердило все известные снимки. Сверьте его и обновите список"
+        );
         if !legacy_proofs.is_empty() {
             // Before checksums a valid pair of IDs could have been swapped.
             // Same-second siblings can have identical metadata and sizes.
@@ -561,7 +675,7 @@ impl Repository {
             }
             for index in legacy_proofs {
                 let row = &mut rows[index].1;
-                if counts[&identity(row)] == 1 {
+                if !pending && unreadable.is_none() && counts[&identity(row)] == 1 {
                     row.history_known = Some(true);
                 } else {
                     row.checked = 0;
@@ -573,8 +687,18 @@ impl Repository {
         // order for ties instead of relying on the provider's listing order.
         rows.sort_by_key(|(index, r)| (std::cmp::Reverse(r.created), *index));
         let rows: Vec<_> = rows.into_iter().map(|(_, r)| r).collect();
+        if let Some(hash) = &unreadable {
+            write_atomic(&warning, hash, 0o600)?;
+        }
         self.save(&rows)?;
-        Ok(rows)
+        if rebuild && unreadable.is_none() && warning.try_exists()? {
+            fs::remove_file(warning)?;
+            fs::File::open(&self.dir)?.sync_all()?;
+        }
+        Ok(Refreshed {
+            rows,
+            incomplete: pending || unreadable.is_some(),
+        })
     }
     pub async fn archive(&self, stage: &Path, mut row: Snapshot) -> Result<Snapshot> {
         row.validate()?;
@@ -687,7 +811,7 @@ impl Repository {
         let old = expired(entries, saved, keep);
         // A healthy index is mandatory for destructive retention. Only
         // an explicit full refresh may repair a malformed local cache.
-        let current = self.sync_index(false).await?;
+        let current = self.sync_index(false).await?.complete()?;
         ensure!(!uncertain(&current, saved), UNCERTAIN);
         ensure!(
             current
@@ -719,7 +843,7 @@ impl Repository {
         )
         .await
         .context("Место после удаления снимков не освобождено. Повторите очистку хранилища")?;
-        self.sync_index(false).await?;
+        self.refresh_index(false, &ids).await?.complete()?;
         Ok(())
     }
     // Do not trust the encrypted size or the remote estimate. Ask restic
@@ -748,6 +872,19 @@ impl Repository {
             "Недостаточно места для распаковки снимка"
         );
         Ok(())
+    }
+
+    pub(super) async fn keep_allowed(&self, row: &Snapshot) -> Result<bool> {
+        ensure!(valid_hash(&row.snapshot), "Нет номера копии");
+        let raw = output(
+            self.command().args(["dump", &row.snapshot, "/deployment.json"]),
+            15,
+            1024 * 1024,
+        )
+        .await
+        .context("Не удалось проверить режим восстановления. Повторите без сохранения тестового инстанса")?;
+        recovery::keep_allowed(&raw, row)
+            .context("Не удалось подтвердить описание инстанса в копии")
     }
 
     pub async fn unpack(&self, row: &Snapshot, dir: &Path) -> Result<()> {
@@ -824,6 +961,17 @@ pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
             let source = Repository::new(root, settings)?;
             if !source.cache().try_exists()? {
                 result["index_error"] = json!(true);
+            }
+            if data.get("_backup_scope").is_none()
+                && let Ok(raw) =
+                    runtime::read_limited(&source.cache().with_extension("incomplete"), 64)
+                && let Ok(marker) = std::str::from_utf8(&raw)
+            {
+                if valid_hash(marker) {
+                    result["unreadable_snapshot"] = json!(marker);
+                } else if marker == "partial" {
+                    result["partial_index"] = json!(true);
+                }
             }
             repo = Some(source);
         }

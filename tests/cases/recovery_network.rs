@@ -84,6 +84,58 @@ fn fixture(root: &Path, dir: &Path, id: &str) -> Result<(Deployment, Snapshot)> 
 }
 
 #[tokio::test]
+async fn archived_template_rejects_keep_before_invalidating_an_existing_receipt() -> Result<()> {
+    use crate::backups::{execute, store};
+    if !store::restic().is_file() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let dir = root.join("snapshot");
+    let (app, mut row) = fixture(root, &dir, "headscale")?;
+    row.lineage = app.runtime.lineage().into();
+    let settings = json!({"settings":{"kind":"local","namespace":"sandbox","keep":2,
+        "password":uuid::Uuid::new_v4().simple().to_string()},"stored":true,"initialize":true});
+    store::configure(root, &settings).await?;
+    let repo = store::Repository::open(root)?;
+    let mut saved = repo.archive(&dir, row).await?;
+    saved.verification = Some(Verification {
+        archive: now(),
+        services: now(),
+        ..Default::default()
+    });
+    repo.verified(&mut saved, false).await?;
+    fs::rename(
+        runtime::control_dir(root, &app),
+        root.join("removed-release"),
+    )?;
+    let mut query = json!({"id":saved.id,"snapshot":saved.snapshot,"destination":"0".repeat(64),"keep":true,"confirm":true});
+    assert!(execute(root, "backup-restore-mode", &query).await.is_err());
+    assert!(execute(root, "backup-verify", &query).await.is_err());
+    query["destination"] = json!(repo.settings.destination);
+    for replaced in [false, true] {
+        if replaced {
+            let mut other = app.clone();
+            other.config.template.clear();
+            other.runtime.release = "2".repeat(32);
+            fs::create_dir_all(runtime::control_dir(root, &other))?;
+            runtime::save(root, &other)?;
+        }
+        assert_eq!(execute(root, "backup-restore-mode", &query).await?, false);
+        for action in ["backup-verify", "backup-verify-kept"] {
+            let error = execute(root, action, &query).await.unwrap_err();
+            assert!(
+                error.to_string().contains("выключите сохранение"),
+                "{error:#}"
+            );
+            assert!(repo.select(&saved.id, &saved.snapshot)?.verified());
+        }
+    }
+    assert_eq!(repo.sync().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn special_checks_pin_all_images_and_do_not_relax_ordinary_recovery_or_migration()
 -> Result<()> {
     assert!(Check::for_template("untrusted")?.is_none());
@@ -95,6 +147,11 @@ async fn special_checks_pin_all_images_and_do_not_relax_ordinary_recovery_or_mig
         let root = temp.path();
         let dir = root.join("snapshot");
         let (item, row) = fixture(root, &dir, id)?;
+        let raw = serde_json::to_vec(&item)?;
+        assert!(!super::super::keep_allowed(&raw, &row)?);
+        let mut changed = item.clone();
+        changed.runtime.release = "a".repeat(32);
+        assert!(super::super::keep_allowed(&serde_json::to_vec(&changed)?, &row).is_err());
         let check = Check::for_template(id)?.unwrap();
         assert!(super::super::model(&dir, &row).is_err());
         assert!(

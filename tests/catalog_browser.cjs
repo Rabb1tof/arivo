@@ -83,7 +83,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       if (!older.length) return send(status);
       pages.push(body);
       const start = body.offset || 0;
-      const list = body.id === archived ? older : status.items;
+      const all = body.id === archived ? older : status.items;
+      const list = body.snapshot ? all.filter((r) => r.snapshot === body.snapshot) : all;
       const items = list.slice(start, start + body.limit);
       return send({
         ...status,
@@ -180,6 +181,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       const saved = {
         id,
         snapshot: 'b'.repeat(64),
+        keep_allowed: true,
         lineage: app.runtime.lineage,
         created: 1770000000,
         checked: 0,
@@ -193,7 +195,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     if (op === 'backup-verify') {
       assert.equal(body.snapshot, status.items[0].snapshot);
       assert.equal(body.destination, status.destination);
-      if (app.template === 'headscale') assert.equal(body.keep, false);
+      if (status.items[0].keep_allowed === false) assert.equal(body.keep, false);
       status.items[0].checked = 1770000040;
       return send({
         item: { ...status.items[0], retention_pending: body.keep === false },
@@ -262,7 +264,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       .waitFor();
     app.template = 'headscale';
     await act('backup-finish').click();
-    await by('[data-ephemeral=yes] [data-action=backup-restore]').click();
+    // The replacement project does not dictate this archive's mode.
+    await act('backup-restore').click();
+    await field('keep').waitFor();
+    await page.keyboard.press('Escape');
+    app.template = 'n8n';
+    status.items[0].keep_allowed = false;
+    await act('backup-restore').click();
     await by('dialog')
       .getByText(/удалён сразу после проверки/)
       .waitFor();
@@ -314,7 +322,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await shot('backup-archived-mobile');
     await act('backup-restore', older[6].snapshot).click();
     await by('dialog').getByText('retired / prod').waitFor();
-    assert.deepEqual(pages.at(-1), { id: archived, offset: 6, limit: 6 });
+    assert.deepEqual(pages.at(-1), { id: archived, snapshot: older[6].snapshot, limit: 1 });
+    assert.equal(await by('dialog [name=keep]').count(), 0);
+    await page.keyboard.press('Escape');
+    delete older[6].keep_allowed;
+    await act('backup-restore', older[6].snapshot).click();
+    await by('dialog')
+      .getByText(/не подтвердил возможность оставить/)
+      .waitFor();
+    assert.equal(await by('dialog [name=keep]').count(), 0);
     await page.keyboard.press('Escape');
     await act('backup-page', '0').click();
     await by('#view').getByText('Копии 1–6 из 7').waitFor();
