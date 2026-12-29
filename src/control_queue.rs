@@ -682,11 +682,10 @@ pub(super) async fn replay(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value
         .is_some_and(|r| r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash))
 }
 
+const JOB_CHANGES: [&str; 3] = ["panel.job-save", "panel.job-pause", "panel.job-delete"];
+
 fn job_change(op: &str) -> bool {
-    matches!(
-        op,
-        "panel.job-save" | "panel.job-pause" | "panel.job-delete"
-    )
+    JOB_CHANGES.contains(&op)
 }
 
 // authorize() checked both the old and proposed targets under one grant.
@@ -701,26 +700,34 @@ fn job_grant(a: &Actor) -> Result<String> {
     ))?))
 }
 
+// These panel actions require access to every current server under one
+// assignment. Read only the IDs, including offline devices, in this snapshot.
+fn job_nodes(db: &rusqlite::Connection) -> Result<Vec<String>> {
+    let mut ids = db.prepare_cached(
+        "SELECT 'local' UNION ALL SELECT substr(k,8) FROM kv WHERE k GLOB 'device:*'",
+    )?;
+    Ok(ids
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn job_allowed(policy: &crate::permission::Policy, op: &str, nodes: &[String]) -> bool {
+    op.strip_prefix("panel.")
+        .and_then(|name| crate::permission::lookup("panel", name))
+        .is_some_and(|action| policy.check(action, "local", "", &Value::Null).is_ok())
+        && nodes.iter().all(|id| policy.permits(id, ""))
+}
+
 impl Receipt {
     async fn job_visible(&self, s: &Web, a: &Actor) -> Result<bool> {
-        if self.job_grant.as_ref() != Some(&job_grant(a)?) {
+        if self.node != "local"
+            || !self.resource.is_empty()
+            || self.job_grant.as_ref() != Some(&job_grant(a)?)
+        {
             return Ok(false);
         }
-        let Some(op) = self
-            .op
-            .strip_prefix("panel.")
-            .and_then(|op| crate::permission::lookup("panel", op))
-        else {
-            return Ok(false);
-        };
-        // The set of servers can change even when the grant is unchanged.
-        let nodes = s.fleet.nodes(&s.node).await?;
-        Ok(a.policy
-            .check(op, &self.node, &self.resource, &Value::Null)
-            .is_ok()
-            && nodes
-                .as_array()
-                .is_some_and(|items| items.iter().all(|n| a.policy.permits(field(n, "id"), ""))))
+        let nodes = s.node.db.run(|db| job_nodes(db)).await?;
+        Ok(job_allowed(&a.policy, &self.op, &nodes))
     }
 }
 
@@ -1635,23 +1642,53 @@ struct Notice {
 fn inbox_receipts(
     db: &rusqlite::Connection,
     control: &super::Control,
-    member: Option<Uuid>,
+    member: Option<&super::Member>,
     owner: bool,
     summary: bool,
 ) -> Result<Vec<Notice>> {
-    ensure!(owner || member.is_some(), Denied);
-    let viewer = member.map(|id| id.to_string());
+    let viewer = member.map(|m| m.id.to_string());
+    if let Some(member) = member {
+        // A directory change can commit after the session check but before
+        // this transaction. Never mark or reveal rows using the old grant.
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE k=?1 AND COALESCE(json_extract(v,'$.version'),0)=?2)",
+            rusqlite::params![format!("member:{}", member.id), i64::try_from(member.version)?],
+            |r| r.get(0),
+        )?;
+        ensure!(current && owner == (member.role == "owner"), Denied);
+    }
     let boot = control.boot.0.to_string();
     let active = &control.active;
     let at = now();
+    let mut grants = Vec::new();
     let (index, filter) = if owner {
         ("receipt_recent", "")
     } else {
-        ("receipt_by_actor", "AND json_extract(v,'$.actor_id')=?1")
+        let member = member.context(Denied)?;
+        let nodes = job_nodes(db)?;
+        for (source, policy) in member.assignments() {
+            if !policy.operations.iter().any(|op| job_change(op)) {
+                continue;
+            }
+            let grant = job_grant(&Actor::for_member(member, source, policy))?;
+            for op in JOB_CHANGES {
+                if job_allowed(policy, op, &nodes) {
+                    grants.push(json!([op, grant]));
+                }
+            }
+        }
+        // Apply the same predicate before LIMIT in both branches. A hidden
+        // receipt must not displace a visible one or become a markable ID.
+        ("receipt_by_actor", "AND json_extract(v,'$.actor_id')=?1 AND json_extract(v,'$.kind')='user'
+          AND (json_extract(v,'$.op') NOT IN (SELECT value FROM job_ops)
+            OR (json_extract(v,'$.node')='local' AND json_extract(v,'$.resource')=''
+              AND (json_extract(v,'$.op'),json_extract(v,'$.job_grant')) IN (SELECT op,grant_id FROM allowed_jobs)))")
     };
     // Both components are fixed constants, never supplied by a caller.
     let mut query=db.prepare_cached(&format!("
-            WITH recent AS MATERIALIZED (
+            WITH job_ops AS (SELECT value FROM json_each(?5)),
+            allowed_jobs AS (SELECT value->>0 AS op,value->>1 AS grant_id FROM json_each(?6)),
+            recent AS MATERIALIZED (
               SELECT k FROM kv INDEXED BY {index}
               WHERE k GLOB 'receipt:*' {filter}
               ORDER BY json_extract(v,'$.created') DESC,k LIMIT 120
@@ -1664,16 +1701,26 @@ fn inbox_receipts(
             SELECT wanted.k,json_extract(v,'$.actor_id'),json_extract(v,'$.state'),
                    json_extract(v,'$.boot'),json_extract(v,'$.expires'),CASE WHEN ?4 THEN NULL ELSE v END
               FROM wanted CROSS JOIN kv ON kv.k=wanted.k ORDER BY wanted.k"))?;
-    let rows = query.query_map(rusqlite::params![viewer, boot, at, summary], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, Option<String>>(5)?,
-        ))
-    })?;
+    let rows = query.query_map(
+        rusqlite::params![
+            viewer,
+            boot,
+            at,
+            summary,
+            serde_json::to_string(&JOB_CHANGES)?,
+            serde_json::to_string(&grants)?
+        ],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        },
+    )?;
     rows.map(|row| {
         let (key, actor, status, process, expires, body) = row?;
         let state = active.state(
@@ -1754,7 +1801,6 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     } else {
         None
     };
-    let member = g.member;
     let control = s.control.clone();
     let action = field(data, "action").to_owned();
     let selected = field(data, "id").to_owned();
@@ -1765,7 +1811,7 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
         .db
         .run(move |db| {
             let tx = db.transaction()?;
-            let records = inbox_receipts(&tx, &control, member, owner, summary)?;
+            let records = inbox_receipts(&tx, &control, viewer.as_ref(), owner, summary)?;
             let events = inbox_events(&tx, summary, owner, viewer.as_ref())?;
             let ids = events
                 .iter()
