@@ -504,6 +504,12 @@ fn installed_version(bin: &Path) -> Option<String> {
     semver::Version::parse(version).ok().map(|v| v.to_string())
 }
 fn persist(dir: &Path, limits: &Limits) -> Result<()> {
+    if dir == Path::new(DIR) {
+        ensure!(
+            !crate::update::reinstall::interrupted(Path::new(crate::gateway::ROOT)),
+            "Прерван возврат переустановки. Сначала сверьте состояние Arivo и локальные разрешения"
+        );
+    }
     write_atomic(&dir.join(FILE), serde_json::to_vec_pretty(limits)?, 0o600)
 }
 

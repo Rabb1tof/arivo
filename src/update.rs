@@ -473,7 +473,7 @@ fn status(root: &Path) -> Result<Value> {
         root.join("recovery/arivo.sqlite").is_file() || root.join("recovery/arivo").is_file()
     );
     if pending {
-        result["rollback_reason"] = json!(switching::PENDING);
+        result["rollback_reason"] = json!(switching::pending_reason(root));
         result["switch_pending"] = json!(true);
     } else if result["rollback"] != true && root.join("previous/arivo").is_file() {
         result["rollback_reason"] = json!(INCOMPATIBLE);
@@ -506,15 +506,20 @@ const INCOMPATIBLE: &str = "Ручной откат недоступен. Сов
 // This marker is written only by a binary supporting a binary-only manual
 // rollback. Change the epoch for incompatible formats outside the SQL schema.
 fn data_format() -> String {
-    crate::util::digest(concat!(
-        "arivo-grants-jobs-and-instances-v4-retention-history\n",
+    // Older programs cannot interpret the separate dpkg recovery grant.
+    format_digest("arivo-grants-jobs-and-instances-v5-dpkg-recovery")
+}
+
+fn format_digest(epoch: &str) -> String {
+    let sql = concat!(
         include_str!("../schema.sql"),
         include_str!("../migrations/002-deliveries.sql"),
         include_str!("../migrations/003-project-events.sql"),
         include_str!("../migrations/004-audit.sql"),
         include_str!("../migrations/005-requests.sql"),
         include_str!("../migrations/006-changes.sql")
-    ))
+    );
+    crate::util::digest(format!("{epoch}\n{sql}"))
 }
 
 fn file_digest(path: &Path) -> Result<String> {
@@ -588,13 +593,18 @@ fn backup(dir: &Path) -> Result<()> {
     mark_compatible(dir)
 }
 fn snapshot(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
-    fs::create_dir(dir)?;
+    use std::os::unix::fs::DirBuilderExt;
+    ensure!(
+        fs::symlink_metadata(home)?.is_dir(),
+        "Проверьте каталог данных Arivo"
+    );
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
     copy_binary(binary, &dir.join("arivo"))?;
     // The service has stopped. Copy the closed database and any residual WAL
     // together, without loading user-controlled SQLite extensions as root.
     for name in ["arivo.sqlite", "arivo.sqlite-wal", "agent.json"] {
         let src = home.join(name);
-        if src.try_exists()? {
+        if src.is_symlink() || src.try_exists()? {
             ensure!(
                 fs::symlink_metadata(&src)?.is_file(),
                 "Недопустимый файл в каталоге данных"
@@ -604,7 +614,11 @@ fn snapshot(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(src)?;
-            let mut dest = fs::File::create(dir.join(name))?;
+            let mut dest = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(dir.join(name))?;
             std::io::copy(&mut reader, &mut dest)?;
             dest.sync_all()?;
         }
@@ -612,15 +626,22 @@ fn snapshot(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
-fn restore(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
-    ensure!(dir.join("arivo").is_file(), "Предыдущий релиз отсутствует");
-    copy_binary(&dir.join("arivo"), binary)?;
-    restore_data(dir, home)
-}
-
 fn restore_data(dir: &Path, home: &Path) -> Result<()> {
-    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(home)?);
-    let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(home)?);
+    let data = fs::symlink_metadata(home)?;
+    ensure!(data.is_dir(), "Проверьте каталог данных Arivo");
+    let uid = std::os::unix::fs::MetadataExt::uid(&data);
+    let gid = std::os::unix::fs::MetadataExt::gid(&data);
+    // An unregistered agent may legitimately have no database or identity.
+    // Never combine a previously absent file with the old program. Preserve
+    // unexpected new data for the administrator instead of silently erasing it.
+    for name in ["arivo.sqlite", "agent.json"] {
+        let to = home.join(name);
+        let from = dir.join(name);
+        ensure!(
+            !to.is_symlink() && !from.is_symlink() && (from.try_exists()? || !to.try_exists()?),
+            "Изменился состав данных Arivo. Сверьте {name} с аварийной копией"
+        );
+    }
     for name in [
         "arivo.sqlite",
         "arivo.sqlite-wal",
@@ -637,7 +658,9 @@ fn restore_data(dir: &Path, home: &Path) -> Result<()> {
             std::os::unix::fs::fchown(tmp.as_file(), Some(uid), Some(gid))?;
             tmp.as_file().sync_all()?;
             tmp.persist(dest)?;
-        } else if matches!(name, "arivo.sqlite-shm" | "arivo.sqlite-wal") && dest.exists() {
+        } else if matches!(name, "arivo.sqlite-shm" | "arivo.sqlite-wal")
+            && (dest.is_symlink() || dest.try_exists()?)
+        {
             fs::remove_file(dest)?;
         }
     }
@@ -648,26 +671,37 @@ async fn control(op: &str, svc: &str) -> Result<()> {
     output(program("/usr/bin/systemctl").args([op, svc]), 45, 2048).await?;
     Ok(())
 }
-fn stopped(properties: &str) -> bool {
-    ["ActiveState=inactive", "MainPID=0", "ControlPID=0"]
-        .iter()
-        .all(|expected| properties.lines().any(|line| line == *expected))
+fn quiescent(properties: &str, state: &str) -> bool {
+    let value = |key| properties.lines().find_map(|line| line.strip_prefix(key));
+    value("ActiveState=") == Some(state)
+        && value("MainPID=") == Some("0")
+        && value("ControlPID=") == Some("0")
+        && (state != "failed" || value("SubState=") == Some("failed"))
 }
 async fn stop(svc: &str, docker: bool) -> Result<()> {
     control("stop", svc).await?;
-    let state = output(
-        program("/usr/bin/systemctl").args([
-            "show",
-            "--all",
-            "--property=ActiveState,MainPID,ControlPID",
-            svc,
-        ]),
-        10,
-        2048,
-    )
-    .await?;
+    let show = async || {
+        output(
+            program("/usr/bin/systemctl").args([
+                "show",
+                "--all",
+                "--property=ActiveState,SubState,MainPID,ControlPID",
+                svc,
+            ]),
+            10,
+            2048,
+        )
+        .await
+    };
+    let mut state = show().await?;
+    // A failed ExecStartPre can leave a stopped unit marked failed. Clear
+    // only this unit's latched failure and require a fresh inactive proof.
+    if quiescent(std::str::from_utf8(&state)?, "failed") {
+        control("reset-failed", svc).await?;
+        state = show().await?;
+    }
     ensure!(
-        stopped(std::str::from_utf8(&state)?),
+        quiescent(std::str::from_utf8(&state)?, "inactive"),
         "Не подтверждена остановка {svc}"
     );
     // The Docker client belongs to the unit, but the container can outlive it.
@@ -700,28 +734,31 @@ async fn prepare_switch(
     }
     Ok(())
 }
+fn promote_recovery(root: &Path, saved: &Path) -> Result<()> {
+    // The historical 'recovery' namespace belongs to restic and its trial
+    // restores. Some older releases also left a panel DB there. Never move it.
+    let emergency = root.join("update-recovery");
+    if emergency.try_exists()? {
+        fs::rename(
+            &emergency,
+            root.join(format!("update-recovery-{}", Uuid::new_v4())),
+        )?;
+    }
+    fs::rename(saved, &emergency)?;
+    fs::File::open(saved.parent().context(INCOMPATIBLE)?)?.sync_all()?;
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
 async fn recover(
     root: &Path,
     tmp: tempfile::TempDir,
     stop: impl Future<Output = Result<()>>,
     restore: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    // The historical 'recovery' namespace belongs to restic and its trial
-    // restores. Some older releases also left a panel DB there. Never move it.
     let emergency = root.join("update-recovery");
     let saved = tmp.path().join("before");
     // Keep the only pre-switch snapshot even if rotation or service control fails.
-    let promote = || -> std::io::Result<()> {
-        if emergency.try_exists()? {
-            fs::rename(
-                &emergency,
-                root.join(format!("update-recovery-{}", Uuid::new_v4())),
-            )?;
-        }
-        fs::rename(&saved, &emergency)?;
-        fs::File::open(root)?.sync_all()
-    };
-    if let Err(e) = promote() {
+    if let Err(e) = promote_recovery(root, &saved) {
         let _dir = tmp.keep();
         bail!("Не удалось переместить копию из {}: {e}", saved.display());
     }
@@ -892,8 +929,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     }
     .await;
     if let Err(e) = switch {
-        // The installer also calls recover(), but only a version switch owns
-        // the durable intent. Record the move before either directory rename.
+        // Record the move before either directory rename.
         if let Err(error) = switching::promoting(root, tmp.path()) {
             let _ = tmp.keep();
             return Err(error.context(switching::PENDING));

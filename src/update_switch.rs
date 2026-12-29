@@ -2,7 +2,7 @@
 //! independent of update-state.json: a second request may replace that report.
 use super::*;
 
-const FILE: &str = "update-switch.json";
+pub(super) const FILE: &str = "update-switch.json";
 pub(super) const PENDING: &str = "Переключение версии ещё не подтверждено. Проверьте запуск службы и выполните sudo arivo update status. Если блокировка осталась, сохраните аварийную копию и сверьте программу и данные перед продолжением.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,9 +58,27 @@ impl Intent {
     }
 }
 
+pub(super) fn pending_reason(root: &Path) -> &'static str {
+    if reinstall::interrupted(root) {
+        return reinstall::PENDING;
+    }
+    if let Ok(change) = Intent::read(root)
+        && !change.restored
+        && change.recovery.is_none()
+        && !root.join(change.folder).join("before").exists()
+        && root.join("update-recovery").is_dir()
+    {
+        return "Не подтверждена фаза аварийного возврата старой версии. Сохраните update-switch.json и update-recovery. Сверьте установленную программу, состояние службы, базу и WAL. Не удаляйте блокировку вручную. После проверки запуска выполните sudo arivo update status.";
+    }
+    PENDING
+}
+
 pub(super) fn guard(root: &Path) -> Result<()> {
     let path = root.join(FILE);
-    ensure!(!path.is_symlink() && !path.try_exists()?, PENDING);
+    ensure!(
+        !path.is_symlink() && !path.try_exists()?,
+        pending_reason(root)
+    );
     Ok(())
 }
 
@@ -120,7 +138,7 @@ pub(super) fn restore_stopped(root: &Path, dir: &Path, binary: &Path, home: &Pat
     copy_binary(&dir.join("arivo"), binary)
 }
 
-fn clear(root: &Path) -> Result<()> {
+pub(super) fn clear(root: &Path) -> Result<()> {
     fs::remove_file(root.join(FILE))?;
     fs::File::open(root)?.sync_all()?;
     Ok(())
@@ -153,20 +171,42 @@ pub(super) fn finish(root: &Path, binary: &Path) -> Result<()> {
     let saved = stage.join("before");
     let previous = root.join("previous");
     let older = stage.join("older");
+    ensure!(
+        !saved.is_symlink() && !older.is_symlink() && !previous.is_symlink(),
+        PENDING
+    );
     // The failed-start path promoted the snapshot but never began restoring
     // data. A later healthy start can finish the normal rotation. Reattach
     // only this intent's verified set. Never substitute an older predecessor.
-    if change.recovery == Some(Recovery::Promoting)
-        && !saved.try_exists()?
-        && change.verify(&previous).is_err()
-    {
+    if !saved.try_exists()? && change.verify(&previous).is_err() {
         ensure!(
-            !saved.is_symlink()
-                && !older.try_exists()?
-                && (live == change.target || live == change.original),
+            !older.try_exists()? && (live == change.target || live == change.original),
             PENDING
         );
         change.verify(&emergency)?;
+        ensure!(
+            file_digest(&emergency.join("arivo"))? == change.original,
+            PENDING
+        );
+        if change.recovery.is_none() {
+            // rc.2 promoted the closed snapshot, then restored the old
+            // executable *before* touching any live data. A distinct,
+            // healthy target proves that the latter step never started.
+            // This exception is not valid for workers with any other order.
+            let record: Value = serde_json::from_slice(&read_limited(
+                &emergency.join("compatibility.json"),
+                1024,
+            )?)?;
+            ensure!(
+                live == change.target
+                    && change.target != change.original
+                    && record["version"] == "0.18.0-rc.2"
+                    && record["format"]
+                        == format_digest("arivo-grants-jobs-and-instances-v3-lineage-cleanup")
+                    && record["proof"] == change.proof,
+                pending_reason(root)
+            );
+        }
         fs::rename(&emergency, &saved)?;
         fs::File::open(&stage)?.sync_all()?;
         fs::File::open(root)?.sync_all()?;

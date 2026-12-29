@@ -140,6 +140,8 @@ enum Command {
         #[arg(long, conflicts_with_all=["docker","agent"])]
         native: bool,
     },
+    /// Resume an interrupted return to the saved installation locally as root.
+    RecoverReinstall,
     /// Inspect or change the allowed actions locally as root.
     Settings {
         /// Display the current permissions without prompting.
@@ -362,6 +364,9 @@ async fn start(args: Cli) -> Result<()> {
         } => {
             let out = update::perform(action, expected.as_deref(), request_id, track).await?;
             util::print_line(serde_json::to_string_pretty(&out)?)?;
+        }
+        Command::RecoverReinstall => {
+            update::reinstall::resume().await?;
         }
         Command::Rollback => {
             update::perform(update::Op::Rollback, None, None, update::Track::Installed).await?;
