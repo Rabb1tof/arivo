@@ -430,16 +430,25 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
 #[tokio::test]
 async fn worker_move_checks_image_support_even_with_a_public_udp_port() -> Result<()> {
     for udp in [false, true] {
-        require_worker_support(udp).await?;
+        require_worker_support(udp, false).await?;
     }
     Ok(())
 }
 
-async fn require_worker_support(udp: bool) -> Result<()> {
+#[tokio::test]
+async fn worker_move_requires_the_loaded_systemd_command_at_review_and_stop() -> Result<()> {
+    require_worker_support(false, true).await
+}
+
+async fn require_worker_support(udp: bool, native: bool) -> Result<()> {
     let c = Cluster::new(false, false).await?;
     let store = Placements::default();
     let mut config = draft();
     config["port"] = json!(0);
+    if native {
+        config["method"] = json!("systemd");
+        config["source"] = json!("worker");
+    }
     if udp {
         config["ports"] = json!([{"host":19053,"target":5053,"protocol":"udp","public":true}]);
     }
@@ -459,6 +468,19 @@ async fn require_worker_support(udp: bool) -> Result<()> {
     .await?;
     assert_eq!(done(&c, &store, &initial["id"]).await?["state"], "done");
     let review = json!({"source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"move","data_ready":true});
+    if native {
+        let legacy = &c.second.machine.gate.legacy_systemd;
+        legacy.store(true, O::SeqCst);
+        assert!(
+            invoke(&c, &store, "placement-review", review.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("systemd")
+        );
+        legacy.store(false, O::SeqCst);
+    }
+    let required = if native { "systemd" } else { "0.18.0-rc.2" };
     let plan = invoke(&c, &store, "placement-review", review.clone()).await?;
     assert_eq!(plan["parallel_required"], true);
     let start = json!({"id":plan["id"],"confirm_parallel":true});
@@ -471,8 +493,15 @@ async fn require_worker_support(udp: bool) -> Result<()> {
         services: watch::channel(()).0,
         stop: watch::channel(false).0,
         logs: Default::default(),
-        version: if udp { "0.18.0-rc.2" } else { "0.18.0-rc.1" }.into(),
-        operation_protocol: 0,
+        version: if native {
+            env!("CARGO_PKG_VERSION")
+        } else if udp {
+            "0.18.0-rc.2"
+        } else {
+            "0.18.0-rc.1"
+        }
+        .into(),
+        operation_protocol: u32::from(native),
     });
     let target = &c.second.id;
     let saved = c
@@ -489,7 +518,7 @@ async fn require_worker_support(udp: bool) -> Result<()> {
         let failure = tokio::time::timeout(Duration::from_secs(2), invoke(&c, &store, op, data))
             .await?
             .unwrap_err();
-        assert!(failure.to_string().contains("0.18.0-rc.2"), "{failure:#}");
+        assert!(failure.to_string().contains(required), "{failure:#}");
         assert!(rx.try_recv().is_err());
     }
     assert!(
@@ -508,12 +537,16 @@ async fn require_worker_support(udp: bool) -> Result<()> {
             target,
             "deploy",
             &json!({"config":config}),
-            crate::placement::MoveGuard::Images,
+            if native {
+                crate::placement::MoveGuard::Systemd
+            } else {
+                crate::placement::MoveGuard::Images
+            },
         ),
     )
     .await?
     .unwrap_err();
-    assert!(late.to_string().contains("0.18.0-rc.2") && rx.try_recv().is_err());
+    assert!(late.to_string().contains(required) && rx.try_recv().is_err());
     // Copy does not offer a cutover, so the verified-image gate must not
     // prevent an independent deployment on a previous agent.
     let mut copy = review;
@@ -563,7 +596,7 @@ async fn require_worker_support(udp: bool) -> Result<()> {
     )
     .await?
     .unwrap_err();
-    assert!(refused.to_string().contains("0.18.0-rc.2") && rx.try_recv().is_err());
+    assert!(refused.to_string().contains(required) && rx.try_recv().is_err());
     c.fleet.links.write().await.insert(target.clone(), saved);
     for incomplete in [json!(true), json!({"verified":true,"images_verified":true})] {
         *c.second.machine.gate.publication.lock().unwrap() = Some(incomplete);
@@ -836,10 +869,25 @@ async fn lost_deploy_ack_requires_both_receipt_and_live_release_before_stopping_
 #[tokio::test]
 async fn external_route_handover_requires_explicit_owner_attestation_for_exact_fresh_destination()
 -> Result<()> {
+    for (native, domains) in [(false, true), (true, true), (true, false)] {
+        check_public_handover(native, domains).await?;
+    }
+    Ok(())
+}
+
+async fn check_public_handover(native: bool, domains: bool) -> Result<()> {
     let c = Cluster::new(false, false).await?;
     let store = Placements::default();
     let mut cfg = draft();
-    cfg["domains"] = json!(["app.example.test", "alias.example.test"]);
+    if native {
+        cfg["method"] = json!("systemd");
+        cfg["source"] = json!("web");
+    }
+    if domains {
+        cfg["domains"] = json!(["app.example.test", "alias.example.test"]);
+    } else {
+        cfg["publish"] = json!(18080);
+    }
     let create = invoke(
         &c,
         &store,
@@ -869,16 +917,41 @@ async fn external_route_handover_requires_explicit_owner_attestation_for_exact_f
     let primary = &c.first.machine.node;
     let check = json!({"id":id,"review_stop":true});
     let stop = json!({"id":id,"confirm_stop":true});
+    let response = &c.second.machine.gate.publication;
+    if native {
+        for incomplete in [
+            json!(true),
+            json!({"verified":true,"external":[],"publication":"a".repeat(64)}),
+        ] {
+            *response.lock().unwrap() = Some(incomplete);
+            assert!(
+                invoke(&c, &store, "placement-stop", stop.clone())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(c.first.machine.gate.stops.load(O::SeqCst), 0);
+        *response.lock().unwrap() = None;
+    }
+    if !domains {
+        assert_eq!(
+            invoke(&c, &store, "placement-stop", stop).await?["state"],
+            "stopped"
+        );
+        assert_eq!(c.first.machine.gate.stops.load(O::SeqCst), 1);
+        return Ok(());
+    }
     // A prior agent acknowledged only process health, not the route type.
     assert!(
         invoke(&c, &store, "placement-stop", stop.clone())
             .await
             .is_err()
     );
-    let response = &c.second.machine.gate.publication;
-    *response.lock().unwrap() = Some(
-        json!({"verified":true,"images_verified":true,"bindings_verified":true,"external":["app.example.test"],"publication":"a".repeat(64)}),
-    );
+    let proof = |host: &str, stamp: &str| {
+        json!({"verified":true,"systemd_verified":native,
+        "images_verified":!native,"bindings_verified":!native,"external":[host],"publication":stamp.repeat(64)})
+    };
+    *response.lock().unwrap() = Some(proof("app.example.test", "a"));
     let refused = store
         .delegated_stop(&c.hub.node, &c.fleet, id.as_str().unwrap())
         .await
@@ -912,17 +985,13 @@ async fn external_route_handover_requires_explicit_owner_attestation_for_exact_f
     confirm["external_ticket"] = next["stop_check"]["ticket"].clone();
     let ordinary = invoke(&c, &store, "placements", json!({"id":id})).await?;
     assert!(ordinary["stop_check"].is_null());
-    *response.lock().unwrap() = Some(
-        json!({"verified":true,"images_verified":true,"bindings_verified":true,"external":["app.example.test"],"publication":"b".repeat(64)}),
-    );
+    *response.lock().unwrap() = Some(proof("app.example.test", "b"));
     assert!(
         invoke(&c, &store, "placement-stop", confirm.clone())
             .await
             .is_err()
     );
-    *response.lock().unwrap() = Some(
-        json!({"verified":true,"images_verified":true,"bindings_verified":true,"external":["alias.example.test"],"publication":"a".repeat(64)}),
-    );
+    *response.lock().unwrap() = Some(proof("alias.example.test", "a"));
     assert!(
         invoke(&c, &store, "placement-stop", confirm.clone())
             .await

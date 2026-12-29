@@ -137,7 +137,7 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
-const OPERATION_PROTOCOL: u32 = 1;
+const OPERATION_PROTOCOL: u32 = 2;
 
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
@@ -442,6 +442,12 @@ impl Fleet {
             ensure!(
                 crate::containers::logs::supported(&link.version),
                 "Для настройки ротации логов Docker обновите агент до 0.18.0-rc.2 или новее"
+            );
+        }
+        if op == "backup-verify" && data["keep"] == true {
+            ensure!(
+                link.operation_protocol >= 2,
+                "Чтобы оставить тестовый инстанс, обновите агент и исполнитель или выполните временную проверку"
             );
         }
         if link.operation_protocol < 1 || !crate::backups::supports_retention(&link.version) {

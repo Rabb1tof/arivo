@@ -285,25 +285,29 @@ pub(crate) enum MoveGuard {
     None,
     Publication,
     Images,
+    Systemd,
 }
 
+const CHECK_SYSTEMD: &str = "Для проверки команды systemd обновите агент и исполнитель назначения. Источник продолжает работать. Для независимого запуска выберите копирование";
 const CHECK_BINDINGS: &str = "Обновите агент и исполнитель назначения для сверки образов и портов всех контейнеров. В исходной сборке 0.18.0-rc.2 нет полной проверки. Для независимого запуска выберите копирование";
 
 impl MoveGuard {
-    fn for_target(method: Method, domains: &[String], publish: u16) -> Self {
+    fn for_target(method: Method) -> Self {
         if method != Method::Systemd {
             // Even a worker with no declared mappings must prove the
             // absence of extra host ports before the source is stopped.
             Self::Images
-        } else if !domains.is_empty() || publish != 0 {
-            Self::Publication
         } else {
-            Self::None
+            Self::Systemd
         }
     }
 
     pub(crate) fn check(self, version: &str, protocol: u32) -> Result<()> {
         match self {
+            Self::Systemd => ensure!(
+                protocol >= 2 && Fleet::at_least(version, (0, 18, 0)),
+                CHECK_SYSTEMD
+            ),
             Self::Images => {
                 let required = semver::Version::parse("0.18.0-rc.2")?;
                 ensure!(
@@ -355,7 +359,7 @@ impl Plan {
         let public =
             !self.domains.is_empty() || self.publish != 0 || self.ports.iter().any(|p| p.public);
         let guard = if self.mode == Mode::Move {
-            MoveGuard::for_target(self.method, &self.domains, self.publish)
+            MoveGuard::for_target(self.method)
         } else if public {
             MoveGuard::Publication
         } else {
@@ -373,13 +377,19 @@ impl Plan {
         let mut query = json!({"id":self.instance,"release":release});
         if current {
             query["expected_publication"] = json!([self.domains, self.publish, self.ports]);
-            if !self.domains.is_empty() || needs_image_proof {
+            if !self.domains.is_empty() || needs_image_proof || guard == MoveGuard::Systemd {
                 query["review_external"] = json!(true);
             }
         }
         let verified =
             guarded_command(node, fleet, &step.node, "verify-instance", query, guard).await?;
-        if needs_image_proof {
+        if guard == MoveGuard::Systemd {
+            // A new agent may still be connected to an older local executor.
+            ensure!(
+                verified["verified"] == true && verified["systemd_verified"] == true,
+                CHECK_SYSTEMD
+            );
+        } else if needs_image_proof {
             // Previous agents only confirmed the process name for private
             // workers. Never stop the source on such an acknowledgement.
             ensure!(
@@ -388,15 +398,13 @@ impl Plan {
                     && (guard != MoveGuard::Images || verified["bindings_verified"] == true),
                 CHECK_BINDINGS
             );
-            if self.domains.is_empty() {
-                return Ok(None);
-            }
-        }
-        if self.domains.is_empty() {
+        } else if self.domains.is_empty() {
             ensure!(
                 verified == true,
                 "Новый инстанс не подтвердил готовность. Источник продолжает работать"
             );
+        }
+        if self.domains.is_empty() {
             return Ok(None);
         }
         let proof = field(&verified, "publication");
@@ -574,7 +582,7 @@ impl Placements {
         )
         .await?;
         let guard = if input.mode == Mode::Move {
-            let guard = MoveGuard::for_target(config.method, &config.domains, config.publish);
+            let guard = MoveGuard::for_target(config.method);
             fleet.check_move_destination(&steps[0].node, guard).await?;
             guard
         } else {
@@ -599,6 +607,10 @@ impl Placements {
                     continue;
                 }
             };
+            ensure!(
+                guard != MoveGuard::Systemd || review["systemd_verification"] == true,
+                CHECK_SYSTEMD
+            );
             ensure!(
                 review["choose_service"] != true,
                 "{} · Выберите основной сервис Compose",
@@ -819,7 +831,7 @@ impl Placements {
         );
         let nodes = fleet.nodes(node).await?;
         let guard = if plan.mode == Mode::Move {
-            MoveGuard::for_target(plan.method, &plan.domains, plan.publish)
+            MoveGuard::for_target(plan.method)
         } else {
             MoveGuard::None
         };

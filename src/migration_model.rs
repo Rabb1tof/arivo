@@ -141,6 +141,12 @@ pub(crate) struct Source {
     pub databases: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub custom_logging: bool,
+    // Absent on previous executors. A long non-database service alongside
+    // a short database is safe only when the source has checked both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_exports: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    registry_manifests: BTreeMap<String, String>,
     pub release: String,
     pub identity: String,
     pub stamp: String,
@@ -148,6 +154,30 @@ pub(crate) struct Source {
     images: BTreeMap<String, Image>,
 }
 impl Source {
+    pub(crate) fn requires_v2(&self) -> bool {
+        self.long_exports == Some(true) || !self.registry_manifests.is_empty()
+    }
+
+    pub(crate) fn destination_payload(&self) -> Result<Value> {
+        ensure!(
+            self.long_exports.is_some()
+                || !self.running
+                || self.request.moving
+                || self.databases == 0
+                || !self.images.keys().any(|name| may_exceed_limit(name)),
+            "Для проверки имён дампов работающей базы обновите агент и исполнитель источника"
+        );
+        let mut payload = serde_json::to_value(self)?;
+        // A checked short export still uses the original destination format.
+        if self.long_exports == Some(false) {
+            payload
+                .as_object_mut()
+                .context("Не удалось подготовить сведения для переноса")?
+                .remove("long_exports");
+        }
+        Ok(payload)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         self.request.validate()?;
         ensure!(
@@ -192,6 +222,13 @@ impl Source {
                 );
             }
         }
+        ensure!(
+            self.registry_manifests
+                .iter()
+                .all(|(name, manifest)| self.images.contains_key(name)
+                    && versions::image_id(manifest)),
+            "Проверьте манифесты образов исходного проекта"
+        );
         Ok(())
     }
     pub(super) fn validate_payload(
@@ -199,7 +236,7 @@ impl Source {
         item: &Deployment,
         yaml: &[u8],
         images: &BTreeMap<String, String>,
-    ) -> Result<()> {
+    ) -> Result<BTreeMap<String, String>> {
         ensure!(
             self.request.id == item.config.id()
                 && self.release == item.runtime.release
@@ -211,7 +248,19 @@ impl Source {
                     .all(|(k, img)| images.get(k) == Some(&img.id)),
             "Состав приложения в копии не совпадает с проверенным"
         );
-        Ok(())
+        // Even old senders include the deployment fingerprint in the encrypted
+        // ticket. Accept receipts only for the exact checked source and pins.
+        let manifests = if item.runtime.registry_manifests.is_empty() {
+            BTreeMap::new()
+        } else {
+            let plan = crate::compose::plan(yaml, &item.config, "migration")?;
+            registry_manifests(item, &plan, images)?
+        };
+        ensure!(
+            self.registry_manifests.is_empty() || self.registry_manifests == manifests,
+            "Манифесты образов изменились после проверки"
+        );
+        Ok(manifests)
     }
 
     pub(super) async fn check_snapshot(&self, dir: &Path, item: &Deployment) -> Result<()> {
@@ -250,6 +299,8 @@ impl Source {
                 && self.request.target == other.request.target
                 && self.running == other.running
                 && self.custom_logging == other.custom_logging
+                && self.long_exports == other.long_exports
+                && self.registry_manifests == other.registry_manifests
                 && self.arch == other.arch
                 && self.compose == other.compose
                 && self.docker == other.docker
@@ -283,12 +334,15 @@ pub(crate) struct Target {
     pub proxy: String,
     #[serde(default)]
     pub protected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transfer_v2: bool,
 }
 
 pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
     ensure!(
         a.protected
             && b.protected
+            && a.transfer_v2 == b.transfer_v2
             && a.arch == b.arch
             && a.docker == b.docker
             && a.compose == b.compose
@@ -303,6 +357,56 @@ pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
 
 fn payload_hash(cfg: &Config, yaml: &[u8], images: &BTreeMap<String, String>) -> Result<String> {
     Ok(digest(serde_json::to_vec(&(cfg, digest(yaml), images))?))
+}
+
+// PostgreSQL has the longer of the two supported SQL suffixes.
+fn may_exceed_limit(service: &str) -> bool {
+    ident(&format!("{service}-postgres.sql")).is_err()
+}
+
+fn long_exports(
+    request: &Request,
+    model: &Value,
+    running: &BTreeMap<String, String>,
+) -> Result<Option<bool>> {
+    if request.moving || !running.keys().any(|name| may_exceed_limit(name)) {
+        return Ok(None);
+    }
+    let mut result = None;
+    for service in running.keys() {
+        if let Some(db) = data::database(field(&model["services"][service], "image")) {
+            let name = data::dump_name(service, db)?;
+            if ident(&name).is_err() {
+                return Ok(Some(true));
+            }
+            result = Some(false);
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn registry_manifests(
+    app: &Deployment,
+    plan: &crate::compose::Plan,
+    images: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut manifests = BTreeMap::new();
+    for (name, digest) in &app.runtime.registry_manifests {
+        let reference = field(&plan.model["services"][name], "image");
+        ensure!(
+            images.get(name).is_some_and(|id| versions::image_id(id))
+                && versions::image_id(digest)
+                && crate::deploy::image(reference),
+            "Служба или манифест образа не соответствуют релизу"
+        );
+        if !matches!(plan.pull.get(name), Some(crate::compose::Pull::Never))
+            && !reference.ends_with(":local")
+            && !plan.builds.iter().any(|(image, _, _)| image == reference)
+        {
+            manifests.insert(name.clone(), digest.clone());
+        }
+    }
+    Ok(manifests)
 }
 
 fn digest_ref(v: &str) -> bool {
@@ -488,6 +592,7 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
     let cfg = &app.config;
     cfg.validate()?;
     let (yaml, plan, images) = data::frozen(root, &app)?;
+    let registry_manifests = registry_manifests(&app, &plan, &images)?;
     let mut model = plan.model;
     let private = request.private_config(cfg, &yaml)?;
     let living = data::live(&app, &model).await?;
@@ -616,6 +721,8 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
         "На источнике мало места для временной копии. Освободите место в разделе исполнителя"
     );
     let info = Source {
+        long_exports: long_exports(&request, &model, &living)?,
+        registry_manifests,
         request,
         running: app.runtime.running,
         release: app.runtime.release.clone(),
@@ -762,6 +869,7 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
         );
     }
     Ok(Target {
+        transfer_v2: info.requires_v2(),
         arch: std::env::consts::ARCH.into(),
         docker,
         compose,
@@ -778,6 +886,38 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_live_sql_copy_can_require_extended_dump_names() -> Result<()> {
+        let mut request = Request {
+            id: "site:prod".into(),
+            target: "site:copy".into(),
+            bind: 0,
+            moving: false,
+            protected: true,
+        };
+        for (engine, last_short) in [("postgres", 51), ("mariadb", 52)] {
+            for width in [last_short, last_short + 1, 64] {
+                let name = "s".repeat(width);
+                let model = json!({"services": {&name:{"image":format!("{engine}:latest")}}});
+                let running = BTreeMap::from([(name, "a".repeat(64))]);
+                assert_eq!(
+                    long_exports(&request, &model, &running)?.unwrap_or(false),
+                    width > last_short
+                );
+                assert_eq!(long_exports(&request, &model, &BTreeMap::new())?, None);
+                request.moving = true;
+                assert_eq!(long_exports(&request, &model, &running)?, None);
+                request.moving = false;
+            }
+        }
+        let name = "w".repeat(64);
+        let model =
+            json!({"services": {&name:{"image":"site:stable"},"db":{"image":"postgres:17"}}});
+        let running = BTreeMap::from([(name, "a".repeat(64)), ("db".into(), "b".repeat(64))]);
+        assert_eq!(long_exports(&request, &model, &running)?, Some(false));
+        Ok(())
+    }
 
     #[test]
     fn distribution_metadata_does_not_hide_compose_v2_or_bypass_the_minimum_version() {

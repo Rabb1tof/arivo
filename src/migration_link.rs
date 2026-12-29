@@ -35,6 +35,21 @@ impl Drop for Session {
 pub(crate) struct Tunnel(Arc<Mutex<Option<Session>>>);
 
 impl Tunnel {
+    pub(crate) const TRANSFER_UPGRADE: &str = "Для переноса манифестов образов или длинных имён дампов обновите агент и исполнитель на обоих серверах";
+
+    pub(crate) async fn check_transfer(fleet: &Fleet, server: &str) -> Result<()> {
+        if server != "local" {
+            ensure!(
+                fleet.device(server).await?.control,
+                "Агент в режиме наблюдения"
+            );
+            let link = fleet.link(server).await?;
+            Self::require_version(&link.version)?;
+            ensure!(link.operation_protocol >= 2, Self::TRANSFER_UPGRADE);
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_version(version: &str) -> Result<()> {
         ensure!(
             Fleet::at_least(version, (0, 18, 0)),
@@ -64,6 +79,14 @@ impl Tunnel {
         // Check the actual connection used for this frame, including after
         // a reconnect during preflight. This path does not use Fleet::call.
         Self::require_version(&link.version)?;
+        let source = if op == "import" {
+            &frame["data"]["source"]
+        } else {
+            &frame["data"]
+        };
+        if source["long_exports"] == true || source.get("registry_manifests").is_some() {
+            ensure!(link.operation_protocol >= 2, Self::TRANSFER_UPGRADE);
+        }
         if frame["data"]["custom_logging"] == true
             || frame["data"]["source"]["custom_logging"] == true
         {

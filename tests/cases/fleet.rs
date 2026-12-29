@@ -15,6 +15,7 @@ mod migration;
 mod placement;
 #[derive(Default)]
 struct DeploymentGate {
+    legacy_systemd: std::sync::atomic::AtomicBool,
     lose_stop: std::sync::atomic::AtomicBool,
     lose_apply: std::sync::atomic::AtomicBool,
     stops: AtomicUsize,
@@ -120,7 +121,13 @@ impl Machine {
                         } else {
                             "a".repeat(40)
                         };
-                        json!({"changes":[{"service":"api"}],"hash":"a".repeat(64),"missing":[],"revision":revision})
+                        let mut result = json!({"changes":[{"service":"api"}],"hash":"a".repeat(64),"missing":[],"revision":revision});
+                        if config.method == crate::deploy::Method::Systemd
+                            && !deployment_gate.legacy_systemd.load(O::SeqCst)
+                        {
+                            result["systemd_verification"] = json!(true);
+                        }
+                        result
                     }
                     Task::Deploy {
                         config,
@@ -181,8 +188,9 @@ impl Machine {
                             .unwrap()
                             .clone()
                             .unwrap_or_else(|| {
+                                let native=active[&id].config.method==crate::deploy::Method::Systemd;
                                 json!({"verified":active[&id].runtime.running,
-                                "images_verified":true,"bindings_verified":true})
+                                "systemd_verified":native,"images_verified":!native,"bindings_verified":!native})
                             })
                     }
                     Task::Lifecycle {

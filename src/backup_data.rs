@@ -118,7 +118,7 @@ pub(super) fn validate_export(file: &str) -> Result<()> {
     Ok(())
 }
 
-fn dump_name(service: &str, db: &str) -> Result<String> {
+pub(super) fn dump_name(service: &str, db: &str) -> Result<String> {
     ensure!(matches!(db, "postgres" | "mariadb"), "Неизвестный тип базы");
     let file = format!("{service}-{db}.sql");
     validate_export(&file)?;
