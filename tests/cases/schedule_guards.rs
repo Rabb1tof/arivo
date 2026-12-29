@@ -7,8 +7,10 @@ use tokio::{
 };
 
 pub(crate) async fn fixture() -> Result<(tempfile::TempDir, Web, UnixListener)> {
+    fixture_with_store(Store::open(std::path::Path::new(":memory:"))?).await
+}
+async fn fixture_with_store(db: Store) -> Result<(tempfile::TempDir, Web, UnixListener)> {
     let dir = tempfile::tempdir()?;
-    let db = Store::open(std::path::Path::new(":memory:"))?;
     let addr = dir.path().join("mock.sock");
     let listener = UnixListener::bind(&addr)?;
     let node = crate::node::Node::new(db.clone(), dir.path().to_owned(), None);
@@ -944,6 +946,201 @@ async fn removing_a_backup_target_cannot_be_undone_by_an_inflight_edit_or_claim(
     stale.id = Uuid::new_v4().to_string();
     assert!(stale.save(db, None).await.is_err());
     assert!(db.load::<Job>(&stale.key()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn daily_release_retries_only_the_busy_destination() -> Result<()> {
+    for backlog in [63, 64] {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("panel.db");
+        let db = Store::open(&path)?;
+        db.save(
+            "channels",
+            &json!({
+                "channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}
+            }),
+        )
+        .await?;
+        db.run(move |db| {
+            for _ in 0..backlog {
+                db.execute(
+                    "INSERT INTO deliveries(ts,channel,node,message,state,due,tries)
+                    VALUES(1,'webhook','local','old','waiting',1,0)",
+                    [],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+        drop(db);
+        for (i, version) in ["99.0.1", "99.0.1", "99.0.1", "99.0.2"]
+            .into_iter()
+            .enumerate()
+        {
+            let (_dir, mut s, socket) = fixture_with_store(Store::open(&path)?).await?;
+            s.rollout = crate::rollout::Rollout::new(s.node.clone(), s.fleet.clone());
+            let db = &s.node.db;
+            let responder = async move {
+                for action in ["status", "check", "status"] {
+                    let (mut client, _) = socket.accept().await?;
+                    let op: Value =
+                        serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+                    assert_eq!(op["op"], "update");
+                    assert_eq!(op["action"], action);
+                    result(
+                        client,
+                        json!({"data":{"current":env!("CARGO_PKG_VERSION"),"available":version,
+                        "checked":now(),"configured":true,"checked_track":"installed"}}),
+                    )
+                    .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            db.save("last-update-check", &(now() - 86500)).await?;
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(responder, tick(&s, now() / 60))
+            })
+            .await??;
+            if i == 0 {
+                assert_eq!(
+                    db.load::<String>("notified-panel-version").await?.is_some(),
+                    backlog == 63
+                );
+                db.run(|db| {
+                    db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        let db = Store::open(&path)?;
+        assert_eq!(db.events(Some("update".into()), 20).await?.len(), 2);
+        assert_eq!(
+            db.load::<String>("notified-panel-version")
+                .await?
+                .as_deref(),
+            Some("99.0.2")
+        );
+        db.run(|db| {
+            for version in ["99.0.1", "99.0.2"] {
+                let counts = db.query_row(
+                    "SELECT count(*),count(DISTINCT channel) FROM deliveries
+                    WHERE instr(message, ?1)>0",
+                    [version],
+                    |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
+                )?;
+                assert_eq!(counts, (2, 2));
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_inventory_waits_for_ssh_and_rechecks_its_claim() -> Result<()> {
+    for outcome in ["ready", "paused", "edited", "expired"] {
+        let (_dir, s, socket) = fixture().await?;
+        let job = Job {
+            id: Uuid::new_v4().to_string(),
+            action: "inventory".into(),
+            targets: vec!["local".into()],
+            running: Some(Uuid::new_v4()),
+            boot: Some(s.maintenance.boot),
+            revision: 1,
+            ..Job::default()
+        };
+        s.node.db.save(&job.key(), &job).await?;
+        let observer = s.node.clone();
+        let ssh = tokio::spawn(async move {
+            observer
+                .call(
+                    "ssh-protection-sample",
+                    json!({"since":now()-600,"journal":true}),
+                )
+                .await
+        });
+        let (mut client, _) = timeout(Duration::from_secs(3), socket.accept()).await??;
+        let packet: Value =
+            serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+        assert_eq!(packet["action"], "ssh-protection-sample");
+        let manual = scan(&s, "local", "inventory", false).await.unwrap_err();
+        assert!(manual.to_string().contains("Уже выполняется проверка"));
+        let slot = scan_slot(&s, "local").await;
+        let until = tokio::time::Instant::now()
+            + if outcome == "expired" {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(300)
+            };
+        let work = scheduled_scan(&s, &job, "local", "inventory", until);
+        tokio::pin!(work);
+        if outcome == "expired" {
+            assert!(
+                timeout(Duration::from_secs(1), &mut work)
+                    .await?
+                    .unwrap_err()
+                    .is::<SkippedScan>()
+            );
+        } else {
+            // Poll until the job holds the node's scan slot, while the
+            // independent SSH reader still holds its shared check permit.
+            tokio::select! {
+                biased;
+                early = &mut work => panic!("scan finished behind SSH: {early:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(slot.available_permits(), 0);
+            if outcome != "ready" {
+                let mut changed = job.clone();
+                changed.paused = outcome == "paused";
+                changed.revision += u64::from(outcome == "edited");
+                s.node.db.save(&job.key(), &changed).await?;
+            }
+        }
+        result(
+            client,
+            json!({"data":{"at":now(),"journal":[],"partial":false}}),
+        )
+        .await?;
+        timeout(Duration::from_secs(3), ssh).await???;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let worker = tokio::spawn(async move {
+            while let Ok((mut client, _)) = socket.accept().await {
+                let packet: Value =
+                    serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+                let reply = match field(&packet, "op") {
+                    "software" => {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        json!(crate::software::Scan::default())
+                    }
+                    "system_units" | "inventory" => json!([]),
+                    next => bail!("unexpected command {next}"),
+                };
+                result(client, json!({"data":reply})).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        if outcome != "expired" {
+            let finished = timeout(Duration::from_secs(3), work).await?;
+            if outcome == "ready" {
+                finished?;
+            } else {
+                assert!(finished.unwrap_err().is::<SkippedScan>());
+            }
+        }
+        worker.abort();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(outcome == "ready")
+        );
+        assert_eq!(s.node.checks.available_permits(), 1);
+        assert_eq!(slot.available_permits(), 1);
+    }
     Ok(())
 }
 

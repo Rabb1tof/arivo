@@ -34,6 +34,17 @@ enum Delivery {
     Menu(Arc<telegram::Menu>),
     RetryAfter(i64),
 }
+
+pub(crate) enum Release<'a> {
+    Panel(&'a str),
+    Catalog(u64),
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingRelease {
+    period: Value,
+    recipients: BTreeMap<String, uuid::Uuid>,
+}
 // A channel edit may have been prepared before a simultaneous revocation.
 // Filter on the connection that reads or commits the config in both cases.
 fn active_rules(db: &rusqlite::Connection, cfg: &mut Config) -> Result<()> {
@@ -61,6 +72,16 @@ pub(crate) fn retire_node(db: &rusqlite::Connection, node: &str) -> Result<()> {
 struct Destination {
     id: uuid::Uuid,
     since: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<i64>,
+}
+
+fn last_local_event(db: &rusqlite::Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT COALESCE(max(id),0) FROM events", [], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 pub(crate) fn update_recipients(
@@ -108,7 +129,7 @@ fn reconcile_destinations(
     replaced: Option<&str>,
 ) -> Result<()> {
     for (node, rules) in &next.rules {
-        for topic in ["urgent", "updates"] {
+        for topic in ["urgent", "deploy", "updates"] {
             for dest in rules.routes.get(topic).into_iter().flatten() {
                 let unchanged = replaced != Some(dest)
                     && old
@@ -123,6 +144,11 @@ fn reconcile_destinations(
                         &Destination {
                             id: uuid::Uuid::new_v4(),
                             since: now().saturating_add(1),
+                            after: if node == "local" && topic != "updates" {
+                                Some(last_local_event(db)?)
+                            } else {
+                                None
+                            },
                         },
                     )?;
                 }
@@ -130,7 +156,7 @@ fn reconcile_destinations(
         }
     }
     for (node, rules) in &old.rules {
-        for topic in ["urgent", "updates"] {
+        for topic in ["urgent", "deploy", "updates"] {
             for dest in rules.routes.get(topic).into_iter().flatten() {
                 let retained = next
                     .rules
@@ -458,12 +484,16 @@ async fn delay_for(res: reqwest::Response) -> i64 {
 }
 
 fn queue_has_room(c: &rusqlite::Connection, channel: &str) -> Result<bool> {
-    let pending: i64 = c.query_row(
+    Ok(queue_capacity(c, channel)? > 0)
+}
+
+fn queue_capacity(c: &rusqlite::Connection, channel: &str) -> Result<usize> {
+    let pending: u32 = c.query_row(
         "SELECT count(*) FROM deliveries WHERE state='waiting' AND channel=?",
         [channel],
         |r| r.get(0),
     )?;
-    Ok(pending < 64)
+    Ok(64_usize.saturating_sub(pending as usize))
 }
 
 fn enqueue(
@@ -506,6 +536,67 @@ async fn queue(store: &Store, channel: &str, node: &str, message: String) -> Res
 }
 
 impl Notifications {
+    // Keep at most one outstanding version per source. Only a fresh
+    // check of that same version may retry the original subscriptions.
+    pub(crate) async fn release(
+        &self,
+        db: &Store,
+        node: &str,
+        release: Release<'_>,
+        message: String,
+    ) -> Result<()> {
+        let (marker, key, period, subject) = match release {
+            Release::Panel(version) => (
+                "notified-panel-version".to_owned(),
+                "panel-update-alert".to_owned(),
+                json!(version),
+                None,
+            ),
+            Release::Catalog(revision) => (
+                format!("notified-catalog:{node}"),
+                format!("catalog:{node}"),
+                json!(revision),
+                Some((node, "check", "done")),
+            ),
+        };
+        let audit = Store::event_writer("update", subject, message.clone(), Value::Null);
+        let node = node.to_owned();
+        let queued = db.finish_write(move |db| {
+            let tx = db.transaction()?;
+            let waiting = format!("pending-release:{key}");
+            let prior = crate::store::get::<PendingRelease>(&tx, &waiting)?;
+            let previous = match &prior {
+                Some(saved) => saved.period.clone(),
+                None => crate::store::get::<Value>(&tx, &marker)?.unwrap_or_default(),
+            };
+            if (previous == period && prior.is_none())
+                || matches!((previous.as_u64(), period.as_u64()), (Some(old), Some(new)) if old > new)
+            {
+                return Ok(Vec::new());
+            }
+            let mut routes = update_recipients(&tx, &node)?;
+            if let Some(saved) = prior.filter(|saved| saved.period == period) {
+                routes.retain(|channel, id| saved.recipients.get(channel) == Some(id));
+            } else {
+                audit(&tx)?;
+            }
+            let result = enqueue_period(&tx, routes.keys(), &node, "updates", &key, &period, &message)?;
+            if result.full.is_empty() {
+                crate::store::put(&tx, &marker, &period)?;
+                tx.execute("DELETE FROM kv WHERE k=?1", [&waiting])?;
+            } else {
+                routes.retain(|channel, _| result.full.contains(channel));
+                crate::store::put(&tx, &waiting, &PendingRelease { period, recipients: routes })?;
+            }
+            tx.commit()?;
+            Ok(result.queued)
+        }).await?;
+        for channel in queued {
+            self.signal(&channel);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn scheduled(
         &self,
         db: &Store,
@@ -1103,18 +1194,11 @@ impl Notifications {
         enabled: tokio::sync::watch::Sender<[bool; 4]>,
     ) {
         let mut links = BTreeMap::<String, incidents::LinkState>::new();
-        let mut cursors = BTreeMap::new();
         let mut thresholds: BTreeMap<String, [Threshold; 3]> = BTreeMap::new();
         let mut previous = Config::default();
-        let last = node
-            .db
-            .events(None, 1)
-            .await
-            .unwrap_or_default()
-            .first()
-            .and_then(|v| v["id"].as_i64())
-            .unwrap_or_default();
-        let mut last_event = EventCursor::new(last);
+        // Establish a tail for legacy subscriptions before waiting on metrics.
+        // New local routes already have one from the settings transaction.
+        let _ = event_cursors(&node.db, "local").await;
         loop {
             let cfg = match node.db.load::<Config>("channels").await {
                 Ok(Some(c)) => c,
@@ -1154,7 +1238,6 @@ impl Notifications {
                     if cfg.rules.keys().any(|k| k != "local")
                         && let Ok(nodes) = fleet.snapshots().await
                     {
-                        cursors.retain(|id, _| nodes.iter().any(|n| &n.0 == id));
                         for (id, name, snapshot) in nodes {
                             let Some(rules) = cfg.rules.get(&id) else {
                                 continue;
@@ -1162,9 +1245,7 @@ impl Notifications {
                             if !snapshot.is_some_and(|s| s.ts > now() - 60) {
                                 continue;
                             }
-                            let _ =
-                                remote_activity(&node.db, &fleet, &id, &name, rules, &mut cursors)
-                                    .await;
+                            let _ = remote_activity(&node.db, &fleet, &id, &name, rules).await;
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -1172,9 +1253,7 @@ impl Notifications {
             };
             let evaluate = async {
                 loop {
-                    let _ = self
-                        .evaluate(&node, &cfg, &mut thresholds, &mut last_event)
-                        .await;
+                    let _ = self.evaluate(&node, &cfg, &mut thresholds).await;
                     if let Ok(nodes) = fleet.snapshots().await {
                         for (id, name, s) in nodes {
                             let Some(r) = cfg.rules.get(&id) else {
@@ -1218,7 +1297,6 @@ impl Notifications {
         node: &Node,
         cfg: &Config,
         states: &mut BTreeMap<String, [Threshold; 3]>,
-        last: &mut EventCursor,
     ) -> Result<()> {
         let snap = node.metrics.latest.borrow().clone();
         if snap.ts == 0 {
@@ -1244,100 +1322,121 @@ impl Notifications {
                     .await?;
                 traffic_alert(&node.db, "local", &snap.host.name, r, &data).await?;
             }
-            for after in last.offsets() {
-                let page = node.db.event_list(None, None, 100, Some(after)).await?;
-                last.deliver(&node.db, r, "local", &snap.host.name, after, &page)
-                    .await?;
+            if r.has_route("urgent") || r.has_route("deploy") {
+                for (after, routes) in event_cursors(&node.db, "local").await? {
+                    let page = node.db.event_list(None, None, 100, after).await?;
+                    deliver_events(&node.db, "local", &snap.host.name, after, routes, page).await?;
+                }
             }
         }
         Ok(())
     }
 }
-// A channel that is temporarily full must not advance past unread events,
-// nor should its retry duplicate messages for the other destinations.
-pub(crate) struct EventCursor {
-    latest: i64,
-    channels: BTreeMap<String, i64>,
+// A recipient blocked on one page must not delay another channel or
+// subscribe a newly enabled topic to that backlog. Group equal offsets
+// so normal polling still performs just one journal read per node.
+struct EventRoute {
+    channel: String,
+    topic: &'static str,
+    subscriber: uuid::Uuid,
 }
 
-impl EventCursor {
-    fn new(latest: i64) -> Self {
-        Self {
-            latest,
-            channels: Default::default(),
+async fn event_cursors(db: &Store, id: &str) -> Result<BTreeMap<Option<i64>, Vec<EventRoute>>> {
+    let node = id.to_owned();
+    db.run(move |db| {
+        let tx = db.transaction()?;
+        let mut offsets = BTreeMap::<_, Vec<_>>::new();
+        for topic in ["urgent", "deploy"] {
+            for channel in live_routes(&tx, &node, topic)? {
+                let mut route = destination(&tx, topic, &channel, &node)?;
+                if node == "local" && route.after.is_none() {
+                    route.after = Some(last_local_event(&tx)?);
+                    crate::store::put(
+                        &tx,
+                        &format!("notify-destination:{topic}:{channel}:{node}"),
+                        &route,
+                    )?;
+                }
+                offsets.entry(route.after).or_default().push(EventRoute {
+                    channel,
+                    topic,
+                    subscriber: route.id,
+                });
+            }
         }
-    }
+        tx.commit()?;
+        Ok(offsets)
+    })
+    .await
+}
 
-    // Usually one query. A channel that missed an entire page gets its own
-    // catch-up query instead of parking every other channel on that page.
-    fn offsets(&self) -> std::collections::BTreeSet<i64> {
-        self.channels
-            .values()
-            .copied()
-            .chain([self.latest])
-            .collect()
+async fn deliver_events(
+    db: &Store,
+    id: &str,
+    name: &str,
+    after: Option<i64>,
+    routes: Vec<EventRoute>,
+    events: Vec<Value>,
+) -> Result<()> {
+    if after.is_some() && events.is_empty() {
+        return Ok(());
     }
-
-    async fn deliver(
-        &mut self,
-        db: &Store,
-        rules: &Rules,
-        id: &str,
-        name: &str,
-        after: i64,
-        events: &[Value],
-    ) -> Result<()> {
-        let routed = |channel: &str, topic: &str| {
-            rules
-                .routes
-                .get(topic)
-                .is_some_and(|targets| targets.iter().any(|t| t == channel))
-        };
-        self.channels
-            .retain(|ch, _| routed(ch, "deploy") || routed(ch, "urgent"));
-        let Some(top) = events.first().and_then(|row| row["id"].as_i64()) else {
-            return Ok(());
-        };
-        for channel in IDS {
-            if !routed(channel, "deploy") && !routed(channel, "urgent") {
+    let node = id.to_owned();
+    let name = name.to_owned();
+    db.finish_write(move |db| {
+        let tx = db.transaction()?;
+        for EventRoute {
+            channel,
+            topic,
+            subscriber,
+        } in routes
+        {
+            let mut live = destination(&tx, topic, &channel, &node)?;
+            // Channel edits, a revoked node or a concurrent poll may have
+            // invalidated this page while it was in flight.
+            if live.id != subscriber
+                || live.after != after
+                || !live_routes(&tx, &node, topic)?.contains(&channel)
+            {
                 continue;
             }
-            let cursor = self.channels.entry(channel.into()).or_insert(self.latest);
-            if *cursor < after || top <= *cursor {
-                continue;
-            }
-            // Even when every row needs its own delivery, a batch must fit
-            // in an empty queue. The API returns newest rows first.
-            for batch in events.rchunks(32) {
-                let mut messages = vec![];
-                let mut next = *cursor;
-                append_events(&mut messages, name, batch, &mut next);
-                messages.retain(|(topic, _)| routed(channel, topic));
-                if !messages.is_empty() {
-                    let server = id.to_owned();
-                    let sent = db
-                        .run(move |c| {
-                            let tx = c.transaction()?;
-                            for (_, msg) in messages {
-                                if !queue_has_room(&tx, channel)? {
-                                    return Ok(false);
-                                }
-                                enqueue(&tx, channel, &server, &msg, false)?;
-                            }
-                            tx.commit()?;
-                            Ok(true)
-                        })
-                        .await?;
-                    if !sent {
+            if let Some(mut cursor) = after {
+                // A page is newest first. Even if each row needs a separate
+                // message the oldest batch can fit into an empty queue.
+                for batch in events.rchunks(32) {
+                    let mut messages = Vec::new();
+                    let mut next = cursor;
+                    append_events(&mut messages, &name, batch, &mut next);
+                    messages.retain(|(kind, _)| *kind == topic);
+                    if !messages.is_empty() && messages.len() > queue_capacity(&tx, &channel)? {
                         break;
                     }
+                    for (_, message) in messages {
+                        enqueue(&tx, &channel, &node, &message, false)?;
+                    }
+                    cursor = next;
                 }
-                *cursor = next;
+                live.after = Some(cursor);
+            } else {
+                // First successful read on an agent, including an empty
+                // journal. Subscriptions with an offset never jump to tail.
+                live.after = Some(match events.first() {
+                    Some(row) => row["id"].as_i64().context("Нет номера события узла")?,
+                    None => 0,
+                });
+            }
+            if live.after != after {
+                crate::store::put(
+                    &tx,
+                    &format!("notify-destination:{topic}:{channel}:{node}"),
+                    &live,
+                )?;
             }
         }
-        self.latest = self.latest.max(top);
+        tx.commit()?;
         Ok(())
-    }
+    })
+    .await
 }
 
 fn append_events(
@@ -1400,7 +1499,7 @@ pub(crate) fn live_routes(
 #[derive(Default)]
 struct Enqueued {
     queued: Vec<String>,
-    full: bool,
+    full: Vec<String>,
     first: bool,
 }
 
@@ -1434,7 +1533,7 @@ fn enqueue_period<'a>(
         } else if topic == "urgent" {
             incidents::defer_once(tx, channel, server, message)?;
         } else {
-            result.full = true;
+            result.full.push(channel.clone());
             continue;
         }
         if topic == "summary" {
@@ -1443,7 +1542,7 @@ fn enqueue_period<'a>(
         crate::store::put(tx, &receipt, period)?;
         result.queued.push(channel.clone());
     }
-    if !result.full && (!result.queued.is_empty() || !result.first) {
+    if result.full.is_empty() && (!result.queued.is_empty() || !result.first) {
         crate::store::put(tx, key, period)?;
     }
     Ok(result)
@@ -1526,25 +1625,16 @@ pub(crate) async fn remote_activity(
     id: &str,
     name: &str,
     rules: &Rules,
-    cursors: &mut BTreeMap<String, EventCursor>,
 ) -> Result<()> {
     let routed = |topic| rules.has_route(topic);
     if routed("urgent") || routed("deploy") {
-        if let Some(last) = cursors.get_mut(id) {
-            for after in last.offsets() {
-                let data = fleet.call(id, "events", &json!({"after":after})).await?;
-                let entries = data.as_array().context("Нет событий узла")?;
-                last.deliver(db, rules, id, name, after, entries).await?;
-            }
-        } else {
-            // Do not announce every old deployment when enabling a channel.
-            let data = fleet.call(id, "events", &json!({})).await?;
-            let entries = data.as_array().context("Нет событий узла")?;
-            let latest = entries
-                .first()
-                .and_then(|v| v["id"].as_i64())
-                .unwrap_or_default();
-            cursors.insert(id.to_owned(), EventCursor::new(latest));
+        for (after, routes) in event_cursors(db, id).await? {
+            let query = after.map_or_else(|| json!({}), |id| json!({"after":id}));
+            let data = fleet.call(id, "events", &query).await?;
+            let Value::Array(entries) = data else {
+                bail!("Нет событий узла")
+            };
+            deliver_events(db, id, name, after, routes, entries).await?;
         }
     }
     if routed("load") && rules.traffic_gb > 0 {
@@ -1933,6 +2023,33 @@ mod delivery_regressions {
         let d = tempfile::tempdir()?;
         let db = Store::open(&d.path().join("db"))?;
         let node = Node::new(db.clone(), d.path().to_owned(), None);
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+            "rules":{"local":{"routes":{"urgent":["mail","webhook"]}}}}),
+        )
+        .await?;
+        let deliver = async |after, events: Value| -> Result<_> {
+            let routes = event_cursors(&db, "local")
+                .await?
+                .remove(&Some(after))
+                .unwrap();
+            deliver_events(
+                &db,
+                "local",
+                "box",
+                Some(after),
+                routes,
+                serde_json::from_value(events)?,
+            )
+            .await?;
+            Ok(event_cursors(&db, "local")
+                .await?
+                .into_keys()
+                .flatten()
+                .collect::<Vec<_>>())
+        };
+        event_cursors(&db, "local").await?;
         db.audit("error", "first important failure").await?;
         for _ in 0..100 {
             db.audit("network", "regular event").await?;
@@ -1943,39 +2060,23 @@ mod delivery_regressions {
         let next = node.call("events", json!({"after":100})).await?;
         assert_eq!(next.as_array().unwrap().len(), 1);
         assert_eq!(next[0]["id"], 101);
-        let rules = Rules {
-            routes: [("urgent".to_owned(), vec!["mail".into(), "webhook".into()])].into(),
-            ..Default::default()
-        };
         for _ in 0..64 {
             queue(&db, "webhook", "local", "old".into()).await?;
         }
-        let mut cursor = EventCursor::new(0);
-        cursor
-            .deliver(&db, &rules, "local", "box", 0, v.as_array().unwrap())
-            .await?;
-        assert_eq!(cursor.offsets(), [0, 100].into());
+        assert_eq!(deliver(0, v.clone()).await?, [0, 100]);
         db.audit("error", "second page").await?;
         let next = node.call("events", json!({"after":100})).await?;
-        cursor
-            .deliver(&db, &rules, "local", "box", 100, next.as_array().unwrap())
-            .await?;
-        assert_eq!(cursor.offsets(), [0, 102].into());
-        assert_eq!(cursor.channels["mail"], 102);
-        assert_eq!(cursor.channels["webhook"], 0);
+        assert_eq!(deliver(100, next.clone()).await?, [0, 102]);
+        let offsets = event_cursors(&db, "local").await?;
+        assert_eq!(offsets[&Some(102)][0].channel, "mail");
+        assert_eq!(offsets[&Some(0)][0].channel, "webhook");
         db.run(|c| {
             c.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
             Ok(())
         })
         .await?;
-        cursor
-            .deliver(&db, &rules, "local", "box", 0, v.as_array().unwrap())
-            .await?;
-        assert_eq!(cursor.offsets(), [100, 102].into());
-        cursor
-            .deliver(&db, &rules, "local", "box", 100, next.as_array().unwrap())
-            .await?;
-        assert_eq!(cursor.offsets(), [102].into());
+        assert_eq!(deliver(0, v).await?, [100, 102]);
+        assert_eq!(deliver(100, next).await?, [102]);
         let counts=db.run(|c| Ok(c.query_row(
             "SELECT count(*),count(DISTINCT channel) FROM deliveries WHERE message LIKE '%first important failure%'",
             [],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))
