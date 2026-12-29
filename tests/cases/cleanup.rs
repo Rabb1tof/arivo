@@ -458,7 +458,7 @@ async fn report_continuation_exhausts_displayed_candidates_before_seeking_furthe
     fs::create_dir(&cache)?;
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400);
     let mut created = 0;
-    for total in [1001, 10_001] {
+    for total in [1001, 11_001] {
         for i in created..total {
             fs::File::create(cache.join(format!("{i}.tmp")))?.set_modified(old)?;
         }
@@ -475,7 +475,29 @@ async fn report_continuation_exhausts_displayed_candidates_before_seeking_furthe
             for entry in entries {
                 assert!(seen.insert(field(entry, "id").to_owned()));
             }
-            policy.cursor = serde_json::from_value(preview["next_cursor"].clone())?;
+            if total - page * 1000 == 1001 {
+                // A file-only preview issued by 0.18.1-rc.1 may have
+                // both a directory position and a skip within its batch.
+                let mut basis = policy.clone();
+                basis.cursor = None;
+                let mut candidates = file_candidates(root, Path::new(APPS), &policy)?;
+                candidates.sort_by_key(|item| item.id.clone());
+                assert_eq!(candidates.len(), 1001);
+                let batch = digest(serde_json::to_vec(&(
+                    &basis,
+                    policy.positions(),
+                    &candidates,
+                    Positions::default(),
+                ))?);
+                let legacy = json!({"directories":policy.positions(),"skip":1000,"batch":batch});
+                assert_eq!(preview["next_cursor"], legacy);
+                policy.cursor = Some(serde_json::from_value(legacy)?);
+                let mut changed = policy.clone();
+                changed.approval = Some(uuid::Uuid::new_v4());
+                assert!(execute(root, changed, None).await.is_err());
+            } else {
+                policy.cursor = serde_json::from_value(preview["next_cursor"].clone())?;
+            }
             assert_eq!(preview["incomplete"], policy.cursor.is_some());
         }
         assert!(policy.cursor.is_none());

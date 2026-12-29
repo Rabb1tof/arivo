@@ -938,14 +938,25 @@ async fn inspect_and_apply(
     // report-only mode. A displayed subset never stands for the next page.
     let mut basis = rules.clone();
     let cursor = basis.cursor.take();
-    let batch = digest(serde_json::to_vec(&(
-        &basis,
-        rules.positions(),
-        image_stamp,
-        &items,
-        &next,
-        &next_images,
-    ))?);
+    // Keep file-only pages compatible with a preview opened before the
+    // upgrade. Every Docker scan also binds its listing and release pins.
+    let batch = if image_stamp.is_none() && next_images.is_none() {
+        digest(serde_json::to_vec(&(
+            &basis,
+            rules.positions(),
+            &items,
+            &next,
+        ))?)
+    } else {
+        digest(serde_json::to_vec(&(
+            &basis,
+            rules.positions(),
+            image_stamp,
+            &items,
+            &next,
+            &next_images,
+        ))?)
+    };
     let skip = cursor.as_ref().map_or(0, |c| c.skip);
     if skip > 0 {
         ensure!(
