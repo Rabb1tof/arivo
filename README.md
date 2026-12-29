@@ -6,7 +6,7 @@
 <p align="center">Управление Linux-серверами, приложениями и доступом из одной панели.</p>
 <p align="center">
   <a href="https://github.com/Rabb1tof/arivo/releases/latest"><img alt="Стабильный выпуск" src="https://img.shields.io/github/v/release/Rabb1tof/arivo?label=stable&amp;color=147d64"></a>
-  <a href="https://github.com/Rabb1tof/arivo/releases"><img alt="Тестовая версия 0.18.0-rc.2" src="https://img.shields.io/badge/preview-0.18.0--rc.2-e47634"></a>
+  <a href="https://github.com/Rabb1tof/arivo/releases"><img alt="Тестовая версия 0.18.1-rc.1" src="https://img.shields.io/badge/preview-0.18.1--rc.1-e47634"></a>
   <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Aintegration%2Froadmap"><img alt="Проверки ветки разработки" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=integration%2Froadmap"></a>
   <a href="./LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/license-MIT-465775"></a>
 </p>
@@ -23,7 +23,7 @@
 Arivo работает на вашем сервере. Панель показывает нагрузку и состояние служб, разворачивает приложения из Git, готовых образов и локальных файлов, управляет обновлениями и резервными копиями. К одной панели можно подключить несколько серверов.
 
 > [!NOTE]
-> Здесь описан **предрелиз 0.18.0-rc.2**. После обновления проверьте прежние задания резервного копирования и разрешения сервера. [Что изменилось и что проверить при переходе](docs/review-0.18-rc2.md).
+> Здесь описан **предрелиз 0.18.1-rc.1**. Сначала обновите панель, затем агенты. Ручной откат к 0.18.0-rc.2 заблокирован из-за изменения формата индекса резервных копий. [Что изменилось и что проверить при переходе](docs/review-0.18.1.md).
 
 ## Установка
 
@@ -35,10 +35,10 @@ Arivo работает на вашем сервере. Панель показы
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-**Предрелиз 0.18.0-rc.2** · для тестового сервера
+**Предрелиз 0.18.1-rc.1** · для тестового сервера
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.18.0-rc.2/install.sh | sh
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.18.1-rc.1/install.sh | sh
 ```
 
 Обе команды запускают скрипт из GitHub. Чтобы проверить файл до исполнения, используйте команду с закреплённой контрольной суммой из [описания выпуска](https://github.com/Rabb1tof/arivo/releases).
