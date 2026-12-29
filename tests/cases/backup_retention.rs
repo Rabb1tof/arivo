@@ -310,6 +310,244 @@ esac
 }
 
 #[tokio::test]
+async fn damaged_or_missing_index_preserves_unknown_history_until_a_newer_restore() -> Result<()> {
+    if !restic().is_file() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = local_repo(root, 1)?;
+    output(
+        repo.command().args(["init", "--repository-version", "2"]),
+        180,
+        16384,
+    )
+    .await?;
+    let app = deployment()?;
+    fs::create_dir_all(runtime::control_dir(root, &app))?;
+    runtime::save(root, &app)?;
+    let mut a = put_marker(root, &repo, &app, 1).await?;
+    a.verification = Some(Verification {
+        archive: now(),
+        services: now(),
+        ..Default::default()
+    });
+    repo.verified(&mut a, true).await?;
+    let b = put_marker(root, &repo, &app, 2).await?;
+    let intact = repo.entries()?;
+    assert!(intact[1].verified());
+    let indexed: Value = serde_json::from_slice(&fs::read(repo.cache())?)?;
+    let original = serde_json::to_value(&intact)?;
+    assert!(indexed[0]["index_proof"].is_string());
+    assert!(original[0].get("index_proof").is_none());
+    assert!(original[0].get("history_known").is_none());
+    // Correct old marks can be imported only after re-reading arivo-info.
+    write_atomic(&repo.cache(), serde_json::to_vec(&original)?, 0o600)?;
+    assert_eq!(status(root, &json!({}))?["index_error"], true);
+    repo.prepare_archive().await?;
+    assert!(repo.select(&a.id, &a.snapshot)?.verified());
+    assert!(!repo.select(&b.id, &b.snapshot)?.verified());
+    let mut damaged = serde_json::to_value(&intact)?;
+    damaged[0]["fingerprint"] = json!("invalid");
+    write_atomic(&repo.cache(), serde_json::to_vec(&damaged)?, 0o600)?;
+    assert!(repo.prepare_archive().await.is_err());
+    assert_eq!(status(root, &json!({}))?["index_error"], true);
+    repo.sync().await?;
+    assert!(repo.select(&a.id, &a.snapshot)?.history_uncertain());
+    // Both syntactically valid truncation and total loss of the file can
+    // happen before a scheduled backup with no explicit refresh.
+    for rows in [&intact[..1], &intact[..0]] {
+        repo.save(rows)?;
+        repo.prepare_archive().await?;
+        assert!(repo.select(&a.id, &a.snapshot)?.history_uncertain());
+    }
+    fs::remove_file(repo.cache())?;
+    assert_eq!(status(root, &json!({}))?["index_error"], true);
+    repo.prepare_archive().await?;
+    let listed = status(root, &json!({}))?;
+    assert_eq!(listed["instances"][0]["history_uncertain"], true);
+    assert_eq!(listed["items"][1]["protected"], true);
+    assert_eq!(listed["items"][1]["checked"], 0);
+    // rc.2 may already have published a valid, complete reconstructed
+    // array. Absence of both local proof and provenance is not evidence
+    // that the remote snapshot was never verified.
+    let mut legacy = repo.entries()?;
+    for row in &mut legacy {
+        row.history_known = None;
+        assert_eq!(row.checked, 0);
+    }
+    write_atomic(&repo.cache(), serde_json::to_vec(&legacy)?, 0o600)?;
+    repo.prepare_archive().await?;
+    assert!(repo.select(&a.id, &a.snapshot)?.history_uncertain());
+    // A valid JSON array is insufficient proof. Exercise both the former
+    // format and a checksummed row with a valid but unrelated ID/lineage.
+    for mut damaged in [original, indexed] {
+        let mut wrong_lineage = damaged.clone();
+        wrong_lineage[1]["lineage"] = json!("d".repeat(32));
+        damaged[0]["snapshot"] = json!(a.snapshot);
+        damaged[1]["snapshot"] = json!(b.snapshot);
+        for contents in [wrong_lineage, damaged] {
+            write_atomic(&repo.cache(), serde_json::to_vec(&contents)?, 0o600)?;
+            assert!(repo.select(&b.id, &b.snapshot).is_err());
+            repo.prepare_archive().await?;
+            let rows = repo.entries()?;
+            assert!(
+                rows.iter()
+                    .all(|row| row.lineage == a.lineage && !row.verified())
+            );
+            let recovered = repo.select(&a.id, &a.snapshot)?;
+            assert!(recovered.history_uncertain());
+            assert!(!repo.select(&b.id, &b.snapshot)?.checked_before());
+            assert!(expired(&rows, &b, 1).is_empty());
+        }
+    }
+    let first = put_marker(root, &repo, &app, 3).await?;
+    assert!(!first.index_pending && !first.retention_pending);
+    read_marker(root, &repo, &a, 1).await?;
+    // A restart / reconnect to the same repository and a failed restore
+    // cannot remove the hold. Nor can an explicit retry of an old prune.
+    let repo = local_repo(root, 1)?;
+    repo.sync().await?;
+    let mut retry = repo.select(&b.id, &b.snapshot)?;
+    retry.retention_pending = true;
+    repo.record(&retry)?;
+    assert!(repo.retry_retention(&mut retry).await.is_err());
+    assert!(execute(root, "backup-verify", &json!({
+        "id":first.id,"snapshot":first.snapshot,"confirm":true,"destination":repo.settings.destination
+    })).await.is_err());
+    put_marker(root, &repo, &app, 4).await?;
+    let mut newest = put_marker(root, &repo, &app, 5).await?;
+    assert_eq!(repo.sync().await?.len(), 5);
+    read_marker(root, &repo, &a, 1).await?;
+    read_marker(root, &repo, &newest, 5).await?;
+    newest.verification = Some(Verification {
+        archive: now(),
+        services: now(),
+        ..Default::default()
+    });
+    repo.verified(&mut newest, true).await?;
+    assert!(!newest.retention_pending && newest.verified());
+    let after = repo.sync().await?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].snapshot, newest.snapshot);
+    read_marker(root, &repo, &newest, 5).await?;
+    // Both old rows can describe identical metadata while containing
+    // different bytes. A legacy verification is ambiguous in this case.
+    let staging = stage(root)?;
+    write_atomic(&staging.path().join("proof"), "6", 0o600)?;
+    let mut same_second = newest.clone();
+    same_second.snapshot.clear();
+    same_second.checked = 0;
+    same_second.verification = None;
+    let twin = repo.archive(staging.path(), same_second).await?;
+    assert_ne!(twin.snapshot, newest.snapshot);
+    assert!(twin.same_archive(&newest));
+    let mut legacy = repo.entries()?;
+    assert_eq!(legacy.len(), 2);
+    legacy[0].snapshot.clone_from(&newest.snapshot);
+    legacy[1].snapshot.clone_from(&twin.snapshot);
+    write_atomic(&repo.cache(), serde_json::to_vec(&legacy)?, 0o600)?;
+    repo.prepare_archive().await?;
+    assert!(
+        repo.entries()?
+            .iter()
+            .all(|item| item.history_uncertain() && !item.checked_before())
+    );
+    read_marker(root, &repo, &newest, 5).await?;
+    read_marker(root, &repo, &twin, 6).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_protection_distinguishes_histories_and_equal_seconds() -> Result<()> {
+    if !restic().is_file() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let repo = local_repo(temp.path(), 1)?;
+    let app = deployment()?;
+    let mut old = row(&app, 1, false)?;
+    old.history_known = Some(false);
+    let mut other = row(&app, 2, false)?;
+    other.lineage = "f".repeat(32);
+    other.history_known = Some(false);
+    let mut restored = row(&app, 3, true)?;
+    restored.created = old.created;
+    let mut later = row(&app, 4, true)?;
+    later.verification = None;
+    later.checked = 0;
+    repo.save(&[later.clone(), other.clone(), restored.clone(), old.clone()])?;
+    repo.verified(&mut restored, false).await?;
+    assert!(repo.select(&old.id, &old.snapshot)?.history_uncertain());
+    assert!(expired(&repo.entries()?, &restored, 1).is_empty());
+    later.verification = Some(Verification {
+        archive: now(),
+        services: now(),
+        ..Default::default()
+    });
+    let mut changed = later.clone();
+    changed.fingerprint = digest("different-deployment");
+    assert!(repo.verified(&mut changed, false).await.is_err());
+    assert!(repo.select(&old.id, &old.snapshot)?.history_uncertain());
+    repo.verified(&mut later, false).await?;
+    assert!(!repo.select(&old.id, &old.snapshot)?.history_uncertain());
+    assert!(repo.select(&other.id, &other.snapshot)?.history_uncertain());
+    assert_eq!(
+        expired(&repo.entries()?, &later, 1),
+        BTreeSet::from([old.snapshot.as_str(), restored.snapshot.as_str()])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restic_receipt_survives_failed_index_publication_and_retries_only_the_same_snapshot()
+-> Result<()> {
+    if !restic().is_file() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut repo = local_repo(root, 1)?;
+    output(
+        repo.command().args(["init", "--repository-version", "2"]),
+        180,
+        16384,
+    )
+    .await?;
+    let app = deployment()?;
+    let original = repo.dir.clone();
+    // The restic password and archive remain available. Only the index
+    // publication will fail after restic has returned the snapshot ID.
+    repo.dir = root.join("missing");
+    let saved = put_marker(root, &repo, &app, 1).await?;
+    assert!(saved.index_pending && !saved.retention_pending);
+    assert!(valid_hash(&saved.snapshot));
+    let response = saved.public();
+    assert_eq!(response["index_pending"], true);
+    assert_eq!(response["snapshot"], saved.snapshot);
+    repo.dir = original;
+    assert!(repo.entries()?.is_empty());
+    let stale = json!({"id":saved.id,"snapshot":saved.snapshot,"confirm":true,"destination":"0".repeat(64)});
+    assert!(execute(root, "backup-verify", &stale).await.is_err());
+    assert!(repo.entries()?.is_empty());
+    assert!(
+        repo.for_verify(&saved.id, &saved.snapshot, false)
+            .await
+            .is_err()
+    );
+    let found = repo.for_verify(&saved.id, &saved.snapshot, true).await?;
+    assert!(found.history_uncertain() && !found.index_pending);
+    assert!(
+        repo.for_verify("other:prod", &saved.snapshot, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(repo.sync().await?.len(), 1);
+    read_marker(root, &repo, &found, 1).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_after_forget_and_refresh_prunes_unreferenced_data() -> Result<()> {
     if !restic().is_file() {
         return Ok(());

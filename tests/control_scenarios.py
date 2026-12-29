@@ -426,7 +426,7 @@ class Delegation(unittest.TestCase):
                 if op == "check_worker_source":
                     return True
                 if op == "check_instance":
-                    return dict(verified=True,images_verified=True)
+                    return dict(verified=True,images_verified=True,bindings_verified=True)
                 if op == "deploy":
                     self.actions.append(op)
                     self.item = dict(config=msg["config"],runtime=dict(release=self.release,

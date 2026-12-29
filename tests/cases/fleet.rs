@@ -180,7 +180,7 @@ impl Machine {
                             .clone()
                             .unwrap_or_else(|| {
                                 json!({"verified":active[&id].runtime.running,
-                                "images_verified":true})
+                                "images_verified":true,"bindings_verified":true})
                             })
                     }
                     Task::Lifecycle {

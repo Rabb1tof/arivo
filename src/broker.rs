@@ -99,6 +99,10 @@ pub enum Task {
     Backup {
         action: String,
         data: Value,
+        // A pre-upgrade broker rejects this field instead of performing
+        // destructive maintenance with an incomplete snapshot index.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        protect_index: bool,
     },
     Observe {
         settings: Option<bool>,
@@ -777,7 +781,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::DependencyUpdate { request } => {
             crate::dependency_update::execute(root, *request).await
         }
-        Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
+        Task::Backup { action, data, .. } => crate::backups::execute(root, &action, &data).await,
         Task::Software => Ok(json!(crate::software::scan(true).await?)),
         Task::DeploymentIndex => {
             crate::runtime::native_activation::recover(root).await?;

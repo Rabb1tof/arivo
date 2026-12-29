@@ -186,6 +186,46 @@ pub(super) struct Repository {
     location: String,
     pass: tempfile::NamedTempFile,
 }
+
+// Only this root-owned cache contains local verification receipts. The
+// checksum detects accidental edits even when every JSON field stays valid.
+// Neither the checksum nor the history flag is serialized into an archive.
+#[derive(Serialize)]
+struct Indexed<'a> {
+    #[serde(flatten)]
+    row: &'a Snapshot,
+    history_known: bool,
+    index_proof: String,
+}
+
+fn index_proof(row: &Snapshot, history_known: bool) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&(
+        "local-snapshot-v1",
+        row,
+        history_known,
+    ))?))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trust {
+    Intact,
+    Legacy,
+    Damaged,
+}
+
+fn trust(row: &Snapshot) -> Result<Trust> {
+    Ok(match (row.index_proof.as_deref(), row.history_known) {
+        (None, None) => Trust::Legacy,
+        (Some(proof), Some(known)) if proof == index_proof(row, known)? => Trust::Intact,
+        _ => Trust::Damaged,
+    })
+}
+
+fn uncertain(rows: &[Snapshot], saved: &Snapshot) -> bool {
+    rows.iter()
+        .any(|r| r.history_uncertain() && r.id == saved.id && r.lineage == saved.lineage)
+}
+
 // The index is newest first. Protect the newest restorable snapshot even
 // when it falls outside the configured limit. Never prune by tag alone.
 fn expired<'a>(rows: &'a [Snapshot], saved: &Snapshot, keep: usize) -> BTreeSet<&'a str> {
@@ -193,6 +233,9 @@ fn expired<'a>(rows: &'a [Snapshot], saved: &Snapshot, keep: usize) -> BTreeSet<
     // Never infer that relationship from a name, timestamp or filesystem path.
     let mut group = Retention::default();
     let mut old = BTreeSet::new();
+    if uncertain(rows, saved) {
+        return old;
+    }
     for row in rows
         .iter()
         .filter(|r| !saved.lineage.is_empty() && r.id == saved.id && r.lineage == saved.lineage)
@@ -294,7 +337,17 @@ impl Repository {
     }
     // Decode the array incrementally so existing indexes (including those
     // above the former 16 MiB ceiling) keep their trusted verification rows.
-    pub(super) fn scan(&self, visit: impl FnMut(Snapshot) -> Result<()>) -> Result<()> {
+    pub(super) fn scan(&self, mut visit: impl FnMut(Snapshot) -> Result<()>) -> Result<()> {
+        self.read_index(|row| {
+            ensure!(
+                trust(&row)? == Trust::Intact,
+                "Обновите список для сверки индекса копий"
+            );
+            visit(row)
+        })
+    }
+
+    fn read_index(&self, visit: impl FnMut(Snapshot) -> Result<()>) -> Result<()> {
         use serde::de::{Error as _, SeqAccess, Visitor};
         use std::{io::BufReader, os::unix::fs::OpenOptionsExt};
         struct Rows<F>(F);
@@ -360,8 +413,19 @@ impl Repository {
         }
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
         {
+            use serde::ser::{SerializeSeq, Serializer};
             let mut file = BufWriter::new(temp.as_file_mut());
-            serde_json::to_writer(&mut file, entries)?;
+            let mut writer = serde_json::Serializer::new(&mut file);
+            let mut seq = writer.serialize_seq(Some(entries.len()))?;
+            for row in entries {
+                let history_known = !row.history_uncertain();
+                seq.serialize_element(&Indexed {
+                    row,
+                    history_known,
+                    index_proof: index_proof(row, history_known)?,
+                })?;
+            }
+            seq.end()?;
             file.flush()?;
         }
         temp.as_file().sync_all()?;
@@ -369,7 +433,7 @@ impl Repository {
         fs::File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
-    pub fn select(&self, id: &str, hash: &str) -> Result<Snapshot> {
+    fn find(&self, id: &str, hash: &str) -> Result<Option<Snapshot>> {
         valid_id(id)?;
         ensure!(valid_hash(hash), "Выберите копию из списка");
         let mut found = None;
@@ -379,7 +443,34 @@ impl Repository {
             }
             Ok(())
         })?;
-        found.context("Нет такой копии в текущем хранилище. Обновите список")
+        Ok(found)
+    }
+    pub fn select(&self, id: &str, hash: &str) -> Result<Snapshot> {
+        self.find(id, hash)?
+            .context("Нет такой копии в текущем хранилище. Обновите список")
+    }
+    pub(super) async fn for_verify(&self, id: &str, hash: &str, pinned: bool) -> Result<Snapshot> {
+        if let Some(row) = self.find(id, hash)? {
+            return Ok(row);
+        }
+        // A backup may have reached restic but not the index. Reconcile
+        // only for a caller who pinned the currently configured destination.
+        ensure!(
+            pinned,
+            "Нет такой копии в текущем хранилище. Обновите список"
+        );
+        self.sync_index(false).await?;
+        self.select(id, hash)
+    }
+    pub(super) async fn prepare_archive(&self) -> Result<()> {
+        self.sync_index(false).await.map_err(|error| {
+            if invalid_index(&error) {
+                error.context("Обновите список копий. Сначала нужно восстановить индекс")
+            } else {
+                error
+            }
+        })?;
+        Ok(())
     }
     pub async fn sync(&self) -> Result<Vec<Snapshot>> {
         self.sync_index(true).await
@@ -400,8 +491,8 @@ impl Repository {
         .await
         .context("Не удалось открыть хранилище. Проверьте адрес, права и пароль")?;
         let mut current = BTreeMap::new();
-        let result = self.scan(|row| {
-            current.insert(row.snapshot.clone(), (current.len(), row));
+        let result = self.read_index(|row| {
+            current.insert(row.snapshot.clone(), (current.len(), trust(&row)?, row));
             Ok(())
         });
         let partial = match result {
@@ -410,11 +501,12 @@ impl Repository {
             Err(error) => return Err(error),
         };
         let mut rows = Vec::new();
+        let mut legacy_proofs = Vec::new();
         for entry in serde_json::from_slice::<Vec<Value>>(&raw)? {
             let hash = text(&entry, "id")?;
             ensure!(valid_hash(hash), "Некорректный номер копии");
             let (order, row) = match current.remove(hash) {
-                Some(known) if !partial => known,
+                Some((order, Trust::Intact, known)) if !partial => (order, known),
                 previous => {
                     let raw = output(
                         self.command().args(["dump", hash, "/arivo-info.json"]),
@@ -429,9 +521,16 @@ impl Repository {
                     row.checked = 0;
                     row.verification = None;
                     row.retention_pending = false;
-                    if let Some((index, known)) =
-                        previous.filter(|(_, known)| known.same_archive(&row))
-                    {
+                    row.index_proof = None;
+                    row.history_known = Some(false);
+                    if let Some((index, state, known)) = previous.filter(|(_, state, known)| {
+                        *state != Trust::Damaged && known.same_archive(&row)
+                    }) {
+                        if state == Trust::Legacy && known.checked_before() {
+                            legacy_proofs.push(rows.len());
+                        }
+                        row.history_known =
+                            Some(state == Trust::Intact && !known.history_uncertain());
                         row.checked = known.checked;
                         row.verification = known.verification;
                         row.retention_pending = known.retention_pending;
@@ -451,6 +550,25 @@ impl Repository {
             );
             rows.push((order, row));
         }
+        if !legacy_proofs.is_empty() {
+            // Before checksums a valid pair of IDs could have been swapped.
+            // Same-second siblings can have identical metadata and sizes.
+            // Do not guess which one the old local verification covered.
+            let identity = |row: &Snapshot| (row.id.clone(), row.lineage.clone(), row.created);
+            let mut counts = BTreeMap::<_, usize>::new();
+            for (_, row) in &rows {
+                *counts.entry(identity(row)).or_default() += 1;
+            }
+            for index in legacy_proofs {
+                let row = &mut rows[index].1;
+                if counts[&identity(row)] == 1 {
+                    row.history_known = Some(true);
+                } else {
+                    row.checked = 0;
+                    row.verification = None;
+                }
+            }
+        }
         // Snapshot timestamps have only second precision. Retain the local
         // order for ties instead of relying on the provider's listing order.
         rows.sort_by_key(|(index, r)| (std::cmp::Reverse(r.created), *index));
@@ -460,6 +578,8 @@ impl Repository {
     }
     pub async fn archive(&self, stage: &Path, mut row: Snapshot) -> Result<Snapshot> {
         row.validate()?;
+        row.history_known = None;
+        row.index_proof = None;
         let tag = crate::runtime::workload_id(&row.id);
         write_atomic(
             &stage.join("arivo-info.json"),
@@ -490,9 +610,24 @@ impl Repository {
             .context("Нет подтверждения записи копии")?;
         row.snapshot = text(&result, "snapshot_id")?.into();
         ensure!(valid_hash(&row.snapshot), "Неверный номер созданной копии");
-        let mut entries = self.entries()?;
-        entries.insert(0, row.clone());
-        self.commit(entries, &mut row).await?;
+        if self.settings.kind != "temporary" {
+            row.history_known = Some(true);
+        }
+        let publication = async {
+            let mut entries = self.entries()?;
+            entries.insert(0, row.clone());
+            self.commit(entries, &mut row).await
+        }
+        .await;
+        if let Err(error) = publication {
+            if self.settings.kind == "temporary" {
+                return Err(error);
+            }
+            // The archive is durable. Preserve its ID even if the local
+            // receipt could not be published. Never repeat the capture.
+            row.index_pending = true;
+            row.retention_pending = false;
+        }
         Ok(row)
     }
 
@@ -545,11 +680,15 @@ impl Repository {
     }
 
     async fn trim(&self, entries: &[Snapshot], saved: &Snapshot) -> Result<()> {
+        const UNCERTAIN: &str =
+            "История проверок неполная. Сначала проверьте восстановление более новой копии";
+        ensure!(!uncertain(entries, saved), UNCERTAIN);
         let keep = self.settings.keep as usize;
         let old = expired(entries, saved, keep);
         // A healthy index is mandatory for destructive retention. Only
         // an explicit full refresh may repair a malformed local cache.
         let current = self.sync_index(false).await?;
+        ensure!(!uncertain(&current, saved), UNCERTAIN);
         ensure!(
             current
                 .iter()
@@ -630,7 +769,7 @@ impl Repository {
     pub fn record(&self, row: &Snapshot) -> Result<Vec<Snapshot>> {
         let mut all = self.entries()?;
         *all.iter_mut()
-            .find(|i| i.snapshot == row.snapshot)
+            .find(|i| i.snapshot == row.snapshot && i.same_archive(row))
             .context("Копия больше недоступна")? = row.clone();
         self.save(&all)?;
         Ok(all)
@@ -646,8 +785,16 @@ impl Repository {
             "Проверьте время сервера и повторите восстановление"
         );
         let mut all = self.entries()?;
+        // We may have lost the true order of an equal-second pair during
+        // reconstruction. An unrelated success in that second is insufficient.
+        row.history_known = Some(true);
+        for old in &mut all {
+            if old.id == row.id && old.lineage == row.lineage && old.created < row.created {
+                old.history_known = Some(true);
+            }
+        }
         *all.iter_mut()
-            .find(|v| v.snapshot == row.snapshot)
+            .find(|v| v.snapshot == row.snapshot && v.same_archive(row))
             .context("Копия больше недоступна")? = row.clone();
         if maintain {
             self.commit(all, row).await
@@ -666,7 +813,7 @@ pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
     let mut repo = None;
     let mut keep = 0;
     let s = work(root)?.join(SETTINGS);
-    let mut result = json!({"executor":true,"backup_window":true,"data_verification":true,"backup_protocol":2,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
+    let mut result = json!({"executor":true,"backup_window":true,"data_verification":true,"backup_protocol":2,"index_protection":true,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
     result["trials"] = json!(recovery::trials(&work(root)?)?);
     if s.try_exists()? {
         let settings = Settings::load(root)?;
@@ -674,7 +821,11 @@ pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
         result["settings"] = settings.public(root);
         keep = settings.keep as usize;
         if restic().is_file() {
-            repo = Some(Repository::new(root, settings)?);
+            let source = Repository::new(root, settings)?;
+            if !source.cache().try_exists()? {
+                result["index_error"] = json!(true);
+            }
+            repo = Some(source);
         }
     }
     if let Err(error) = query.page_from(&mut result, &[], keep, repo.as_ref()) {
@@ -892,12 +1043,15 @@ mod tests {
                 id: "test:prod".into(),
                 fingerprint: digest(kind),
                 release: "b".repeat(32),
+                lineage: "a".repeat(32),
                 created: now(),
                 ..Default::default()
             };
             let saved = repo.archive(data.path(), row).await?;
+            assert!(!saved.index_pending);
             fs::remove_file(repo.cache())?;
             assert_eq!(repo.sync().await?.len(), 1);
+            assert!(repo.select(&saved.id, &saved.snapshot)?.history_uncertain());
             let restored = stage(root)?;
             repo.unpack(&saved, restored.path()).await?;
             assert_eq!(

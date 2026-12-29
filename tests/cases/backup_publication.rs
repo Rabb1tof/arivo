@@ -24,6 +24,11 @@ case "$*" in
             *) exit 2 ;;
         esac
         echo "$5|/$owner-$service-1|$owner|aaaaaaaaaaaa|$owner|$service|$(cat image)|$phase" ;;
+    "container inspect "*".NetworkSettings.Ports"*)
+        [ "$5" = "$web" ] && [ "$6" = "$api" ] || exit 1
+        printf '%s|bridge|' "$web"
+        echo '{"8443/tcp":[{"HostIp":"127.0.0.1","HostPort":"18443"}]}'
+        echo "$api|bridge|{}" ;;
     "container inspect "*".IPAddress"*)
         [ -e resumed ]
         # Leases have been swapped on restart. The worker must not leave the API on the public URL.

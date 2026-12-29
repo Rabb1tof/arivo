@@ -169,7 +169,7 @@ impl Auth {
     pub async fn run(&self, args: &[&str], secs: u64) -> Result<String> {
         Ok(String::from_utf8(
             super::output(
-                self.apply(&mut program("/usr/bin/docker")).args(args),
+                self.apply(&mut crate::containers::docker()).args(args),
                 secs,
                 4 * 1024 * 1024,
             )

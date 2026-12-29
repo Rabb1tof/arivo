@@ -350,16 +350,19 @@ class FakeExecutor:
         if op == "backup":
             action=msg["action"]
             if action=="backup-status":
-                return dict(installed=True, data_verification=True, backup_protocol=2, destination=self.destination,
+                return dict(installed=True, data_verification=True, backup_protocol=2, index_protection=True, destination=self.destination,
                             settings=dict(kind="local",namespace="private-value"))
             self.actions.append(action)
             if action=="backup-create":
+                assert msg["protect_index"] is True
                 assert msg["data"]["running"] and msg["data"]["destination"] == self.destination
                 assert msg["data"]["release"] == self.release
                 self.backup = "b"*64
-                return dict(id=msg["data"]["id"],release=self.release,snapshot=self.backup)
+                return dict(id=msg["data"]["id"],release=self.release,snapshot=self.backup,
+                            index_pending=getattr(self,"index_pending",False))
             self.verified = (msg["data"]["snapshot"]==self.backup)
-            return dict(item=dict(id=msg["data"]["id"],snapshot=self.backup))
+            return dict(item=dict(id=msg["data"]["id"],snapshot=self.backup,checked=int(time.time())),
+                        result=dict(data_verified=self.verified))
         if op == "application_update":
             if msg["refresh"] and not self.verified:
                 raise ValueError("copy missing")
@@ -689,7 +692,8 @@ class Controlled(PanelCase):
 
     def test_backup_create_asks_owner_and_rechecks_the_exact_destination(self):
         access = policy(zones=["applications", "backups"], rights=["read", "change"], mode="ask")
-        token = self.panel("api-keys", action="create", name="approve-backup", policy=access)["token"]
+        grant = self.panel("api-keys", action="create", name="approve-backup", policy=access)
+        token = grant["token"]
         path = "control/nodes/local/backup-create"
         project = self.owner.node("projects")[0]
         self.assertEqual(project["publish"], 0)
@@ -710,9 +714,19 @@ class Controlled(PanelCase):
         fresh = machine(self.owner, token, path, query, 202)
         self.assertEqual(fresh["state"], "pending")
         self.assertEqual(self.engine.actions, [])
-        self.panel("decision", id=fresh["operation_id"], approve=True)
+        self.engine.index_pending = True
+        reply = self.panel("decision", id=fresh["operation_id"], approve=True)
+        expected = dict(snapshot=self.engine.backup, index_pending=True)
+        self.assertEqual(reply["result"], expected)
         self.assertEqual(self.engine.actions, ["backup-create"])
-        self.assertEqual(machine(self.owner, token, path, query)["state"], "done")
+        repeated = machine(self.owner, token, path, query)
+        self.assertEqual(repeated["state"], "done")
+        self.assertEqual(repeated["result"], expected)
+        status = "control/operations/" + fresh["operation_id"]
+        self.assertEqual(machine(self.owner, token, status)["result"], expected)
+        access["rules"] = [dict(operation="node.backup-status", node="local", resource=project["id"], mode="deny")]
+        self.panel("api-keys", action="edit", id=grant["key"]["id"], version=grant["key"]["version"], policy=access)
+        self.assertEqual(machine(self.owner, token, status)["result"], {})
         self.assertEqual(self.engine.actions, ["backup-create"])
 
     def test_backup_create_cannot_be_reviewed_when_runtime_is_unknown(self):
@@ -1102,6 +1116,29 @@ class Controlled(PanelCase):
         cancelled=self.panel("app-update-stop",id=state["id"],generation=state["generation"],intent="cancel",confirm=True)
         self.assertEqual(cancelled["state"],"cancelled")
         self.assertEqual(self.engine.actions,["deploy"])
+
+    def test_incomplete_restore_receipt_stops_maintenance_without_recapturing(self):
+        responder = self.engine.response
+        self.engine.index_pending = True
+        def partial(msg):
+            reply = responder(msg)
+            if msg.get("action") == "backup-verify":
+                reply["result"]["data_verified"] = False
+            return reply
+        self.engine.response = partial
+        server = dict(node="local", backups=["shop:prod"], packages=["tree:amd64"])
+        draft = self.panel("care-plan", servers=[server], min_free_mib=1)
+        self.assertFalse(draft["blocked"])
+        self.panel("care-start", id=draft["id"], confirm=True, impact=True, **draft["spec"])
+        paused = self.wait_plan("paused")
+        for attempt in range(2):
+            step = next(s for s in paused["steps"] if s["kind"] == "verify")
+            self.assertEqual(step["recovery"], "unknown")
+            self.assertFalse(step["applied"])
+            self.assertEqual(self.engine.actions, ["backup-create", "backup-verify"])
+            if not attempt:
+                self.panel("care-resume", id=draft["id"], cycle=paused["cycle"], confirm=True, impact=True)
+                paused = self.wait_plan("paused")
 
     def test_ordered_copies_verification_packages_and_application(self):
         server=dict(node="local",services=["docker:fixture"],backups=["shop:prod"],

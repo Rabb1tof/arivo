@@ -466,14 +466,27 @@ impl Node {
         let result = match action {
             "backup-create" => {
                 let mut out = json!({"id":v["id"],"release":v["release"],"snapshot":v["snapshot"]});
+                if v["index_pending"] == true {
+                    out["index_pending"] = json!(true);
+                }
                 if v["retention_pending"] == true {
                     out["retention_pending"] = json!(true);
                 }
                 out
             }
             "backup-verify" => {
-                let mut out =
-                    json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"]}});
+                // A stored transport success may lack a data verification
+                // receipt. Never promote it to a completed maintenance step.
+                if !crate::backups::confirms_restore(
+                    v,
+                    field(data, "id"),
+                    field(data, "snapshot"),
+                    None,
+                ) {
+                    return Ok(json!({"state":"unknown"}));
+                }
+                let mut out = json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"],
+                    "checked":v["item"]["checked"]},"result":{"data_verified":true}});
                 if v["item"]["retention_pending"] == true {
                     out["item"]["retention_pending"] = json!(true);
                 }

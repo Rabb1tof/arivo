@@ -137,6 +137,7 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
+const OPERATION_PROTOCOL: u32 = 1;
 
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
@@ -147,6 +148,7 @@ struct Link {
     stop: watch::Sender<bool>,
     logs: std::sync::Mutex<HashMap<u64, mpsc::Sender<Arc<LogFrame>>>>,
     version: String,
+    operation_protocol: u32,
 }
 impl Link {
     fn next_id(&self) -> u64 {
@@ -161,6 +163,7 @@ impl Link {
                 payload,
                 expires_at: now() + 20,
                 accept_progress: kind == "deploy",
+                ..Default::default()
             }))
             .map_err(|_| anyhow::anyhow!("Канал агента занят"))?;
         Ok(())
@@ -365,7 +368,20 @@ impl Fleet {
         link.request("care-receipt", query).await
     }
     pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
-        self.call_guarded(id, op, data, false).await
+        self.call_guarded(id, op, data, crate::placement::MoveGuard::None)
+            .await
+    }
+
+    pub(crate) async fn check_move_destination(
+        &self,
+        id: &str,
+        guard: crate::placement::MoveGuard,
+    ) -> Result<()> {
+        if id != "local" && guard != crate::placement::MoveGuard::None {
+            let link = self.link(id).await?;
+            guard.check(&link.version, link.operation_protocol)?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn call_guarded(
@@ -373,7 +389,7 @@ impl Fleet {
         id: &str,
         op: &str,
         data: &Value,
-        private_move: bool,
+        guard: crate::placement::MoveGuard,
     ) -> Result<Value> {
         ensure!(
             !matches!(op, "transfer-source" | "transfer-data" | "care-receipt"),
@@ -385,8 +401,24 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
-        if private_move {
-            crate::placement::require_image_proof(&link.version)?;
+        guard.check(&link.version, link.operation_protocol)?;
+        // Check the link used below, never a cached node or a previous
+        // connection. An older rc.2 silently ignores new JSON fields.
+        if link.operation_protocol < 1 {
+            ensure!(
+                !matches!(
+                    op,
+                    "package-install"
+                        | "package-upgrade"
+                        | "package-configure"
+                        | "package-configure-plan"
+                ),
+                "Обновите агент на выбранном сервере для безопасного управления пакетами"
+            );
+            ensure!(
+                !matches!(op, "cleanup-preview" | "cleanup-run") || data.get("cursor").is_none(),
+                "Обновите агент на выбранном сервере для продолжения очистки"
+            );
         }
         // Check the actual connection again after an approval. A legacy
         // owner UI can still use the old contract without either guard,
@@ -410,7 +442,7 @@ impl Fleet {
                 "Для настройки ротации логов Docker обновите агент до 0.18.0-rc.2 или новее"
             );
         }
-        if !crate::backups::supports_retention(&link.version) {
+        if link.operation_protocol < 1 || !crate::backups::supports_retention(&link.version) {
             match op {
                 "backup-create" | "backup-verify" | "backup-trim" | "backup-refresh"
                 | "backup-save" => bail!(crate::backups::UPGRADE),
@@ -1094,6 +1126,7 @@ impl Service for Fleet {
             stop,
             logs: Default::default(),
             version,
+            operation_protocol: hello.operation_protocol,
         });
         if let Some(old) = self.links.write().await.insert(id.clone(), link.clone()) {
             old.stop.send_replace(true);
@@ -1406,6 +1439,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     tx.send(Frame {
         kind: "hello".into(),
         payload: serde_json::to_vec(&(&cfg.id, env!("CARGO_PKG_VERSION")))?,
+        operation_protocol: OPERATION_PROTOCOL,
         ..Default::default()
     })
     .await?;
@@ -1575,7 +1609,7 @@ mod tests {
         )
         .await?;
         let fleet = Fleet::new(db);
-        for version in ["0.17.0", "unknown", "0.18.0-rc.1"] {
+        for version in ["0.17.0", "unknown", "0.18.0-rc.1", "0.18.0-rc.2"] {
             let (tx, mut requests) = mpsc::channel(2);
             let link = Arc::new(Link {
                 tx,
@@ -1586,6 +1620,7 @@ mod tests {
                 stop: watch::channel(false).0,
                 logs: Default::default(),
                 version: version.into(),
+                operation_protocol: 0,
             });
             fleet
                 .links
@@ -1593,6 +1628,26 @@ mod tests {
                 .await
                 .insert(server.into(), link.clone());
             let mut query = json!({"id":"shop:prod","publish":0,"request_id":uuid::Uuid::new_v4()});
+            for action in [
+                "package-install",
+                "package-upgrade",
+                "package-configure",
+                "package-configure-plan",
+                "cleanup-preview",
+                "cleanup-run",
+            ] {
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &json!({"cursor":"next"})),
+                )
+                .await?
+                .unwrap_err();
+                assert!(refusal.to_string().contains("Обновите агент"));
+                assert!(
+                    requests.try_recv().is_err(),
+                    "legacy link received {action}"
+                );
+            }
             for action in [
                 "backup-create",
                 "backup-verify",
@@ -1611,6 +1666,10 @@ mod tests {
                     requests.try_recv().is_err(),
                     "an old agent received {action}"
                 );
+            }
+            if version == "0.18.0-rc.2" {
+                // The original rc.2 already supports the checks below.
+                continue;
             }
             for (action, input) in [
                 ("save-cleanup", json!({"expected_revision":"","policy":{}})),
@@ -1705,6 +1764,7 @@ mod tests {
             stop: watch::channel(false).0,
             logs: Default::default(),
             version: env!("CARGO_PKG_VERSION").into(),
+            operation_protocol: OPERATION_PROTOCOL,
         };
         for (operation, kind, unknown) in [
             ("deploy", "drop", true),
@@ -1773,6 +1833,7 @@ mod tests {
             stop: watch::channel(false).0,
             logs: Default::default(),
             version: String::new(),
+            operation_protocol: 0,
         };
         let payload = json!({});
         let work = link.request("deploy", &payload);

@@ -281,8 +281,9 @@ pub async fn prepare(
                 "Файл Compose изменился. Откройте предпросмотр заново"
             );
             let mut plan = crate::compose::plan(&source, cfg, tag)?;
-            let retained = if let Some(old) = previous.filter(|_| reviewed.is_none()) {
-                let pins = crate::versions::retained_compose(root, old, item, &source, &plan)?;
+            let retained = if let Some(old) = previous {
+                let pins =
+                    crate::versions::matching_pins(root, old, item, &source, &plan, reviewed)?;
                 item.runtime.registry_manifests = old
                     .runtime
                     .registry_manifests
@@ -449,6 +450,15 @@ pub(crate) fn sync_ports(root: &Path, item: &Deployment) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn docker_restart(policy: &str) -> &'static str {
+    match policy {
+        "no" => "no",
+        "on-failure" => "on-failure",
+        "always" => "always",
+        _ => "unless-stopped",
+    }
+}
+
 pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
     let dir = control_dir(root, item);
     let c = &item.config;
@@ -459,12 +469,7 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             let mut cmd = docker();
             let rotation = c.log_rotation.unwrap_or_default();
             rotation.validate()?;
-            let restart = match c.restart.as_str() {
-                "no" => "no",
-                "on-failure" => "on-failure",
-                "always" => "always",
-                _ => "unless-stopped",
-            };
+            let restart = docker_restart(&c.restart);
             cmd.args([
                 "run",
                 "-d",

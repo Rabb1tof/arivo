@@ -28,7 +28,7 @@ mod recovery;
 mod store;
 
 pub(crate) const RECONFIRM: &str = "Изменились хранилище, релиз или состояние запуска. Заново проверьте назначение и допустимый простой";
-pub(crate) const UPGRADE: &str = "Для безопасного хранения копий и сверки инстанса обновите агент до Arivo 0.18.0-rc.2 или новее";
+pub(crate) const UPGRADE: &str = "Обновите агент и исполнитель Arivo на выбранном сервере для защиты копий при восстановлении индекса";
 
 // Unlike the original 0.18 preview, rc.2 separates independent installations
 // which have reused the same name. The wire version must be checked again
@@ -79,6 +79,7 @@ pub(crate) fn mark_legacy(status: &mut Value) {
         obj.remove("destination");
         obj.remove("data_verification");
         obj.remove("backup_protocol");
+        obj.remove("index_protection");
     }
     for key in ["items", "instances"] {
         if let Some(rows) = status.get_mut(key).and_then(Value::as_array_mut) {
@@ -182,8 +183,21 @@ struct Snapshot {
     verification: Option<Verification>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retention_pending: bool,
+    // Local index only. An absent marker is an older index which might
+    // already have been reconstructed without its verification history.
+    #[serde(default, skip_serializing)]
+    history_known: Option<bool>,
+    #[serde(default, skip_serializing)]
+    index_proof: Option<String>,
+    // A receipt, never part of a persisted index or transfer.
+    #[serde(skip)]
+    index_pending: bool,
 }
 impl Snapshot {
+    fn history_uncertain(&self) -> bool {
+        !self.lineage.is_empty() && self.history_known == Some(false)
+    }
+
     fn same_archive(&self, other: &Self) -> bool {
         self.id == other.id
             && self.release == other.release
@@ -225,8 +239,11 @@ impl Snapshot {
                 && self.exports.len() <= 500,
             "Некорректные данные копии"
         );
-        for name in self.volumes.iter().chain(&self.exports) {
+        for name in &self.volumes {
             ident(name)?;
+        }
+        for name in &self.exports {
+            data::validate_export(name)?;
         }
         Ok(())
     }
@@ -239,7 +256,12 @@ impl Snapshot {
             "checked":if self.verified(){self.checked}else{0},"retention_pending":self.retention_pending,
             "verification":progress,"recheck":self.checked_before()&&!self.verified(),
             "volumes":self.volumes,"exports":self.exports,"bytes":self.bytes,"snapshot":self.snapshot});
-        if self.retention_pending {
+        if self.index_pending {
+            item["index_pending"] = json!(true);
+            item["warning"] = json!(
+                "Копия сохранена. Обновите список для сверки индекса. Повторно создавать копию не нужно."
+            );
+        } else if self.retention_pending {
             item["warning"] = json!(
                 "Копия сохранена. Очистка старых снимков не подтверждена. Повторите только очистку в резервных копиях."
             );
@@ -262,8 +284,9 @@ struct Retention {
 impl Retention {
     fn protected(&mut self, row: &Snapshot, keep: usize) -> bool {
         self.count += 1;
-        let protect =
-            (!self.previous && row.checked_before()) || (!self.verified && row.verified());
+        let protect = row.history_uncertain()
+            || (!self.previous && row.checked_before())
+            || (!self.verified && row.verified());
         self.previous |= row.checked_before();
         self.verified |= row.verified();
         self.count > keep && protect
@@ -277,8 +300,26 @@ fn valid_id(id: &str) -> Result<()> {
     );
     Ok(())
 }
-fn valid_hash(hash: &str) -> bool {
+pub(crate) fn valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn confirms_restore(
+    response: &Value,
+    id: &str,
+    snapshot: &str,
+    created: Option<i64>,
+) -> bool {
+    let item = &response["item"];
+    valid_hash(snapshot)
+        && item["id"] == id
+        && item["snapshot"] == snapshot
+        && item["checked"].as_i64().is_some_and(|at| {
+            at > 0
+                && created.is_none_or(|start| at >= start)
+                && item["created"].as_i64().is_none_or(|start| at >= start)
+        })
+        && response["result"]["data_verified"] == true
 }
 
 fn regular(dir: &Path, file: &str, limit: u64) -> Result<Vec<u8>> {
@@ -461,11 +502,13 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             let item = runtime::active(root, id)?;
             let settings = store::Settings::load(root)?;
             Approval::check(input, &settings.destination, &item)?;
-            let repo = store::Repository::new(root, settings)?;
-            repo.scan(|_| Ok(()))
-                .context("Обновите список копий. Сначала нужно восстановить индекс")?;
-            let stage = stage(root)?;
             let deadline = input.get("start_before");
+            data::check_window(deadline)?;
+            let repo = store::Repository::new(root, settings)?;
+            // Even a well-formed local array can be missing the last verified
+            // row. Discover gaps before withdrawing routes or stopping writers.
+            repo.prepare_archive().await?;
+            let stage = stage(root)?;
             data::check_window(deadline)?;
             let mut info =
                 data::capture(root, &item, stage.path(), data::Purpose::Backup(deadline)).await?;
@@ -493,7 +536,13 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                     .is_none_or(|d| *d == repo.settings.destination),
                 RECONFIRM
             );
-            let mut row = repo.select(id, text(input, "snapshot")?)?;
+            let mut row = repo
+                .for_verify(
+                    id,
+                    text(input, "snapshot")?,
+                    input.get("destination").is_some(),
+                )
+                .await?;
             recovery::admit(&store::work(root)?, input["keep"] == true)?;
             let stage = stage(root)?;
             let (_, _, free, _) = crate::metrics::space(stage.path())?;
@@ -557,13 +606,20 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
         Some(slot?)
     };
     let restarting = action == "backup-create" && data["running"] == true && node.broker.enabled();
-    let result = node
+    let mut result = node
         .broker
         .run(crate::broker::Task::Backup {
             action: action.into(),
             data,
+            protect_index: !matches!(action, "backup-status" | "backup-discard"),
         })
         .await;
+    if action == "backup-status"
+        && let Ok(status) = &mut result
+        && status["index_protection"] != true
+    {
+        mark_legacy(status);
+    }
     if restarting {
         // Even a failed dump or lost reply can leave new Docker addresses
         // or a pending publication. Invalidate before releasing the slot.
@@ -580,6 +636,9 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
             _ => "Чтение хранилища",
         };
         let (state, description) = match &result {
+            Ok(value) if value["index_pending"] == true => {
+                ("done", "Копия сохранена, нужно сверить индекс хранилища")
+            }
             Ok(_) => ("done", "Готово"),
             Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
                 "unknown",

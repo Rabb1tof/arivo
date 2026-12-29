@@ -213,17 +213,14 @@ on('transfer', async (id, el) => {
             </p>
             ${multiple(candidates)}
             ${
-              app.method !== 'systemd' &&
-              !app.domains?.length &&
-              !app.publish &&
-              !app.ports?.some((p) => p.public)
+              app.method !== 'systemd'
                 ? html`<label class="migration-consent" data-copy-choice hidden>
                     <input type="checkbox" name="copy_only" disabled />
                     <span
                       >Создать независимую копию без остановки исходника
                       <small
-                        >Для переноса с последующей остановкой нужен агент назначения 0.18.0-rc.2
-                        или новее.</small
+                        >Для переноса с последующей остановкой обновите агент назначения. Он должен
+                        проверять образы и привязки портов всех контейнеров.</small
                       >
                     </span>
                   </label>`

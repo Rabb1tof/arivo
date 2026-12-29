@@ -249,13 +249,41 @@ fn check_container_ports(
 /// Reserve names for stopped apps and pending panel sign-ins before touching
 /// the current release. A failed edit must not interrupt the old workload.
 pub fn check_addresses(root: &Path, config: &crate::deploy::Config) -> Result<()> {
+    check_reservations(root, config, false)
+}
+
+pub(crate) async fn check_recovered(
+    root: &Path,
+    item: &Deployment,
+    observed: &crate::containers::recovery::Observation,
+) -> Result<()> {
+    ensure!(observed.complete, "Не подтверждены контейнеры инстанса");
+    observed.verify_ports(item).await?;
+    check_reservations(root, &item.config, true)
+}
+
+fn check_reservations(root: &Path, config: &crate::deploy::Config, recovered: bool) -> Result<()> {
     let id = config.id();
-    let reservations = if config.ports.is_empty() && config.publish == 0 && config.host_port() == 0
-    {
-        vec![]
-    } else {
-        crate::runtime::reservations(root)?
-    };
+    let mut reservations =
+        if config.ports.is_empty() && config.publish == 0 && config.host_port() == 0 {
+            vec![]
+        } else {
+            crate::runtime::reservations(root)?
+        };
+    if recovered && let Some(own) = reservations.iter_mut().find(|r| r.owner == id) {
+        // active.json still records a pending launch, so the persisted
+        // running flag may be false. Do not edit it until the final inspect.
+        ensure!(
+            own.method == config.method
+                && own.host == config.host_port()
+                && own.published == config.publish
+                && own.direct_public == config.direct_public
+                && own.ports == config.ports
+                && own.dns == config.dns,
+            "Привязки инстанса изменились. Повторите сверку"
+        );
+        own.running = true;
+    }
     check_container_ports(&reservations, config)?;
     crate::network_templates::check_binding(config, &reservations)?;
     if crate::gateway::engine(root)? == crate::gateway::Engine::None {
@@ -1090,11 +1118,16 @@ pub async fn update(
             ensure!(!all.contains_key(host), "Имя принадлежит другому инстансу");
             !managed
         };
-        let target = item
-            .runtime
-            .endpoint
-            .clone()
-            .context("У проекта нет HTTP-адреса")?;
+        // A stopped replacement reserves the name without inheriting the
+        // previous container's address. Only a fresh start can enable it.
+        let target = if item.runtime.running {
+            item.runtime
+                .endpoint
+                .clone()
+                .context("У проекта нет HTTP-адреса")?
+        } else {
+            String::new()
+        };
         all.insert(
             host.clone(),
             Route {

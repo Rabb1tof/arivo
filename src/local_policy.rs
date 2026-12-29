@@ -930,6 +930,7 @@ mod tests {
             Task::Backup {
                 action: "backup-status".into(),
                 data: Value::Null,
+                protect_index: false,
             },
             Task::Network {
                 action: "ports-cancel".into(),
@@ -984,6 +985,7 @@ mod tests {
                 Task::Backup {
                     action: "backup-save".into(),
                     data: Value::Null,
+                    protect_index: true,
                 },
                 Backups,
             ),

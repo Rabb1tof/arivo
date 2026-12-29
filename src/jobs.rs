@@ -8,6 +8,21 @@ const PAUSED: &str = "Пока копия ждала запуска, задан�
 const UNREVIEWED: &str = "Откройте «Изменить» в расписании копии, проверьте хранилище и допустимый простой, затем сохраните задание";
 const REPLACED: &str = "Инстанс удалён или создан заново. Расписание приостановлено. Проверьте новую установку и сохраните задание заново";
 
+// Only constructed after validating the archive receipt. Even an unknown
+// verification outcome must not suggest recapturing a running application.
+#[derive(Debug)]
+struct SavedSnapshot(String);
+
+impl std::fmt::Display for SavedSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Копия {} записана. Восстановление не подтверждено. Обновите список, сверьте результат и при необходимости повторите только проверку этого снимка.",
+            self.0
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
 struct Job {
@@ -494,6 +509,14 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
                     Err(e) => return Err(e),
                 }
             };
+            let missing_index = saved["index_pending"] == true;
+            let hash = field(&saved, "snapshot");
+            if missing_index || j.verify {
+                ensure!(
+                    saved["id"] == j.instance && crate::backups::valid_hash(hash),
+                    crate::broker::MissingMutationReply
+                );
+            }
             let (message, pending) = if j.verify {
                 let checked = command(
                     s,
@@ -501,7 +524,15 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
                     "backup-verify",
                     json!({"id":j.instance,"snapshot":saved["snapshot"],"confirm":true,"destination":approved.destination}),
                 )
-                .await?;
+                .await
+                .and_then(|checked| {
+                    ensure!(
+                        crate::backups::confirms_restore(&checked, &j.instance, hash, saved["created"].as_i64()),
+                        crate::broker::MissingMutationReply
+                    );
+                    Ok(checked)
+                })
+                .with_context(|| SavedSnapshot(hash.to_owned()))?;
                 (
                     "копия создана и проверена",
                     checked["item"]["retention_pending"] == true,
@@ -509,6 +540,12 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
             } else {
                 ("копия создана", saved["retention_pending"] == true)
             };
+            if !j.verify && missing_index {
+                return Ok(format!(
+                    "{} · копия {hash} записана. Обновите список копий для сверки индекса",
+                    j.instance
+                ));
+            }
             let warning = if pending {
                 ". Повторите очистку старых снимков в резервных копиях"
             } else {
@@ -658,6 +695,11 @@ async fn finish(s: &Web, j: &Job, run: Uuid, at: i64, actor: &str, deadline: Opt
     for id in &j.targets {
         let result = one(s, j, id, at / 60, deadline).await;
         let ok = result.is_ok();
+        let saved = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<SavedSnapshot>())
+            .map(ToString::to_string);
         let uncertain = result.as_ref().is_err_and(|e| {
             e.is::<crate::broker::MissingMutationReply>()
                 || e.is::<std::io::Error>()
@@ -680,7 +722,7 @@ async fn finish(s: &Web, j: &Job, run: Uuid, at: i64, actor: &str, deadline: Opt
                             | "unexpected end of file"
                     ))
             {
-                message="Нет подтверждённого ответа. Откройте резервные копии инстанса и сверьте последний снимок перед повторным запуском.".into();
+                message=saved.unwrap_or_else(|| "Нет подтверждённого ответа. Откройте резервные копии инстанса и сверьте последний снимок перед повторным запуском.".into());
                 "unknown"
             } else {
                 "failed"

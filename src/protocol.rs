@@ -432,6 +432,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "access-log-clear" => &[("confirm", "boolean", true)],
         "backup-status" => &[
             ("id", "string", false),
+            ("snapshot", "string", false),
             ("offset", "integer", false),
             ("instances_offset", "integer", false),
             ("limit", "integer", false),
@@ -903,6 +904,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "backup-status" => {
             fields["instances_offset"] = json!({"type":"integer","minimum":0,"description":"Список instances с id, count, latest, checked, protected. Перейдите к next_instances_offset, пока значение не равно null."});
             fields["id"] = json!({"type":"string","description":"Инстанс для списка копий в формате проект:инстанс. В instances перечислены доступные инстансы с архивами, в том числе удалённые."});
+            fields["snapshot"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"При указанном id найдите один снимок по полному номеру. Сверьте destination с исходной версией настроек хранилища."});
             fields["offset"] = json!({"type":"integer","minimum":0,"description":"Ответ содержит items, offset, total и next_offset. Последняя страница возвращает null в next_offset. При backup_protocol=2 поле items[].lineage различает одноимённые установки. retention_pending означает сбой очистки, он не отменяет результат восстановления."});
             fields["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
         }

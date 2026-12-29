@@ -90,13 +90,28 @@ impl Receipt {
             now(),
         )
     }
-    fn public(&self, s: &Web) -> Value {
+    fn reads_backup(&self, grant: &crate::permission::Policy) -> bool {
+        self.op == "node.backup-create"
+            && !self.resource.is_empty()
+            && grant.permits(&self.node, &self.resource)
+            && crate::permission::lookup("node", "backup-status")
+                .is_some_and(|read| grant.mode_for(read, &self.node, &self.resource) == Mode::Allow)
+    }
+
+    fn public(&self, s: &Web, reads_backup: bool) -> Value {
         let state = self.effective(s);
         let mut view = json!({"operation_id":self.id,"actor":self.actor,"kind":self.kind,"operation":self.op,
             "title":self.title,"node":self.node,"resource":self.resource,"created":self.created,"expires":self.expires,
             "state":state,"summary":self.summary,"resolved_by":self.resolved_by,"result":self.result});
         if state == "unknown" {
             view["result"] = json!({"error":VERIFY_RESULT});
+        } else if self.op == "node.backup-create"
+            && !reads_backup
+            && let Some(result) = view["result"].as_object_mut()
+        {
+            // Permissions can be narrower now than when the owner approved.
+            result.remove("snapshot");
+            result.remove("index_pending");
         }
         view
     }
@@ -635,7 +650,7 @@ pub(super) async fn status(s: &Web, a: &Actor, id: Uuid) -> Result<Value> {
         .await?
         .filter(|r| r.actor_id == a.id && r.kind == a.kind)
         .context("Операция не найдена")?;
-    Ok(record.public(s))
+    Ok(record.public(s, record.reads_backup(&a.policy)))
 }
 pub(super) async fn submit(
     s: &Web,
@@ -731,7 +746,7 @@ async fn prepare(
             r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash,
             "Номер операции занят другим запросом"
         );
-        Ok(Prepared::Saved(r.public(s)))
+        Ok(Prepared::Saved(r.public(s, r.reads_backup(&a.policy))))
     };
     if let Some(existing) = load(s, id).await? {
         return repeat(existing);
@@ -1190,7 +1205,7 @@ async fn prepare(
                 )
                 .await?;
             pending.insert(id, request);
-            return Ok(Prepared::Saved(receipt.public(s)));
+            return Ok(Prepared::Saved(receipt.public(s, false)));
         }
         let executing = s.control.active.claim(id)?;
         receipt.save(s).await?;
@@ -1282,6 +1297,14 @@ async fn run(
             if value["runtime"]["release"].is_string() {
                 out["release"] = value["runtime"]["release"].clone()
             }
+            if request.operation.name == "backup-create"
+                && value["id"] == record.resource
+                && value["index_pending"] == true
+                && crate::backups::valid_hash(field(value, "snapshot"))
+            {
+                out["snapshot"] = value["snapshot"].clone();
+                out["index_pending"] = json!(true);
+            }
             if record.op == "node.dependency-branch" {
                 out = json!({"branch":value["branch"],"commit":value["commit"],
                     "verified":value["verified"],"base_current":value["base_current"]});
@@ -1304,7 +1327,7 @@ async fn run(
             super::automation::decision_result(&web, record.actor_id, record.id, &record.state)
                 .await?;
         }
-        let mut view = record.public(&web);
+        let mut view = record.public(&web, human.is_some());
         if record.state == "unknown" && (!issuing || result.is_err()) {
             return Ok(view);
         }
@@ -1396,7 +1419,7 @@ async fn decide_once(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
     if record.kind == "trigger" {
         super::automation::decision_result(s, record.actor_id, record.id, &record.state).await?;
     }
-    Ok(record.public(s))
+    Ok(record.public(s, true))
 }
 
 /// Keep session, durable receipt and in-memory revocation together even
@@ -1568,7 +1591,13 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
             decisions += 1;
         }
         if let Some(record) = notice.record {
-            let mut row = record.public(s);
+            let reads_backup = owner
+                || viewer.as_ref().is_some_and(|member| {
+                    member
+                        .assignments()
+                        .any(|(_, grant)| record.reads_backup(grant))
+                });
+            let mut row = record.public(s, reads_backup);
             row["id"] = json!(notice.id);
             row["can_decide"] = json!(notice.can_decide);
             messages.push(row);
