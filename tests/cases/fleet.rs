@@ -16,6 +16,7 @@ mod placement;
 #[derive(Default)]
 struct DeploymentGate {
     lose_stop: std::sync::atomic::AtomicBool,
+    lose_apply: std::sync::atomic::AtomicBool,
     stops: AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     publication: std::sync::Mutex<Option<Value>>,
@@ -223,6 +224,11 @@ impl Machine {
                         } else {
                             "done"
                         };
+                        if deployment_gate.lose_apply.swap(false, O::SeqCst) {
+                            // Accepted by the executor. The mTLS agent must
+                            // propagate the missing reply, not retry Apply.
+                            continue;
+                        }
                         json!({"state":"queued","request_id":attempt})
                     }
                     _ => panic!("unexpected privileged operation"),
@@ -401,6 +407,32 @@ async fn agent_failure_pauses_next_and_retry_skips_updated_hub() -> Result<()> {
     assert_eq!(c.counts(), [1, 2, 2]);
     Ok(())
 }
+#[tokio::test]
+async fn remote_apply_losing_its_reply_is_reconciled_after_hub_restart() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let rollout = c.plan().await?;
+    c.first.machine.gate.lose_apply.store(true, O::SeqCst);
+    for _ in 0..3 {
+        assert!(rollout.tick().await?);
+    }
+    let pending = c.hub.node.db.load::<Value>("rollout").await?.unwrap();
+    let step = &pending["steps"][1];
+    assert_eq!(step["id"], c.first.id);
+    assert_eq!(step["state"], "applying");
+    assert!(step["request_id"].is_string());
+    assert_eq!(c.counts(), [1, 1, 0]);
+    drop(rollout);
+    let reads = c.first.machine.status_reads.load(O::SeqCst);
+    assert!(c.driver().tick().await?);
+    assert_eq!(c.first.machine.status_reads.load(O::SeqCst), reads + 1);
+    let after = c.hub.node.db.load::<Value>("rollout").await?.unwrap();
+    assert_eq!(after["steps"][1]["state"], "done");
+    assert_eq!(after["steps"][1]["request_id"], step["request_id"]);
+    assert_eq!(after["steps"][2]["state"], "waiting");
+    assert_eq!(c.counts(), [1, 1, 0]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn disconnected_agent_does_not_get_a_queued_action() -> Result<()> {
     let c = Cluster::new(false, false).await?;

@@ -35,6 +35,7 @@ async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_pred
         switching::begin(root, &stage, id, &next, rollback)?;
         copy_binary(&next, &binary)?;
         fs::write(&db, "live changes")?;
+        switching::promoting(root, &stage)?;
         let failure = recover(root, working, async { bail!("stop timeout") }, |_| {
             panic!("must not restore on timeout")
         })
@@ -74,6 +75,133 @@ async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_pred
 }
 
 #[tokio::test]
+async fn interrupted_emergency_move_finishes_only_the_verified_pair() -> Result<()> {
+    for rollback in [false, true] {
+        for restored in [false, true] {
+            let home = tempfile::tempdir()?;
+            let root = home.path();
+            let stage = tempfile::Builder::new()
+                .prefix("update-")
+                .tempdir_in(root)?;
+            let saved = stage.path().join("before");
+            let previous = root.join("previous");
+            let emergency = root.join("update-recovery");
+            let binary = root.join("installed");
+            let db = root.join("arivo.sqlite");
+            for (name, dir) in [("A", &previous), ("B", &saved)] {
+                fs::write(&binary, name)?;
+                fs::write(&db, format!("data-{name}"))?;
+                snapshot(dir, &binary, root)?;
+                mark_compatible(dir)?;
+            }
+            let target = stage.path().join("new");
+            fs::write(&target, if rollback { "A" } else { "C" })?;
+            let id = Uuid::new_v4();
+            switching::begin(root, stage.path(), id, &target, rollback)?;
+            copy_binary(&target, &binary)?;
+            fs::write(&db, "current users")?;
+            switching::promoting(root, stage.path())?;
+            // Power loss between promotion and the service stop.
+            fs::rename(&saved, &emergency)?;
+            let proof = emergency.join("arivo.sqlite");
+            fs::write(&proof, "wrong")?;
+            assert!(switching::finish(root, &binary).is_err());
+            assert!(switching::guard(root).is_err());
+            assert_eq!(fs::read(&db)?, b"current users");
+            fs::write(&proof, "data-B")?;
+            if restored {
+                fs::write(emergency.join("arivo.sqlite-shm"), "not part of the proof")?;
+                fs::write(root.join("arivo.sqlite-shm"), "old shared memory")?;
+                switching::restore_stopped(root, &emergency, &binary, root)?;
+                assert_eq!(root.join("arivo.sqlite-shm").exists(), rollback);
+                assert_eq!(
+                    fs::read_to_string(&db)?,
+                    if rollback { "current users" } else { "data-B" }
+                );
+                assert_eq!(fs::read(&binary)?, b"B");
+                drop(stage);
+                fs::write(&db, "after restart")?;
+            }
+            switching::finish(root, &binary)?;
+            switching::guard(root)?;
+            let report = status(root)?;
+            assert_eq!(report["last"]["request_id"], json!(id));
+            let expected = if restored {
+                "reverted"
+            } else if rollback {
+                "rolled_back"
+            } else {
+                "done"
+            };
+            assert_eq!(report["last"]["state"], expected);
+            assert_eq!(
+                fs::read_to_string(&db)?,
+                if restored {
+                    "after restart"
+                } else {
+                    "current users"
+                }
+            );
+            assert_eq!(
+                fs::read_to_string(previous.join("arivo"))?,
+                if restored { "A" } else { "B" }
+            );
+            assert_eq!(check_target(&previous, None)?, VERSION);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn killed_timer_client_does_not_prove_a_refusal() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    assert!(
+        confirm_timer(ExitStatus::from_raw(libc::SIGKILL))
+            .unwrap_err()
+            .is::<crate::broker::MissingMutationReply>()
+    );
+    assert!(
+        !confirm_timer(ExitStatus::from_raw(1 << 8))
+            .unwrap_err()
+            .is::<crate::broker::MissingMutationReply>()
+    );
+    assert!(confirm_timer(ExitStatus::from_raw(0)).is_ok());
+}
+
+#[test]
+fn incomplete_data_restore_never_unlocks_an_old_executable() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let stage = tempfile::Builder::new()
+        .prefix("update-")
+        .tempdir_in(root)?;
+    let binary = root.join("installed");
+    let db = root.join("arivo.sqlite");
+    let saved = stage.path().join("before");
+    let emergency = root.join("update-recovery");
+    let target = stage.path().join("new");
+    fs::write(&binary, "B")?;
+    fs::write(&db, "before")?;
+    snapshot(&saved, &binary, root)?;
+    mark_compatible(&saved)?;
+    fs::write(&target, "C")?;
+    switching::begin(root, stage.path(), Uuid::new_v4(), &target, false)?;
+    switching::promoting(root, stage.path())?;
+    fs::rename(&saved, &emergency)?;
+    // Simulate an interrupted write after the first checkpoint.
+    fs::create_dir(root.join("arivo.sqlite-shm"))?;
+    assert!(switching::restore_stopped(root, &emergency, &binary, root).is_err());
+    for version in ["B", "C"] {
+        fs::write(&binary, version)?;
+        assert!(switching::finish(root, &binary).is_err());
+        assert!(switching::guard(root).is_err());
+    }
+    assert_eq!(fs::read(emergency.join("arivo.sqlite"))?, b"before");
+    Ok(())
+}
+
+#[tokio::test]
 async fn late_agent_reconnect_checks_the_recovered_set_without_the_staging_directory() -> Result<()>
 {
     for rollback in [false, true] {
@@ -96,13 +224,9 @@ async fn late_agent_reconnect_checks_the_recovered_set_without_the_staging_direc
         switching::begin(root, &stage, id, &next, rollback)?;
         copy_binary(&next, &binary)?;
         fs::write(&live_db, "new state")?;
+        switching::promoting(root, &stage)?;
         recover(root, working, async { Ok(()) }, |emergency| {
-            if rollback {
-                rollback_binary(emergency, &binary)?;
-            } else {
-                restore(emergency, &binary, root)?;
-            }
-            switching::restored(root)
+            switching::restore_stopped(root, emergency, &binary, root)
         })
         .await?;
         assert!(!stage.exists());

@@ -867,7 +867,8 @@ impl Node {
                     .await?;
                 self.db
                     .audit("update", format!("Обновление · {}", field(&data, "action")))
-                    .await?;
+                    .await
+                    .context(crate::broker::MissingMutationReply)?;
                 Ok(result)
             }
             "domains" => {

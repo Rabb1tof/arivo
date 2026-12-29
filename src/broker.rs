@@ -383,6 +383,7 @@ impl Client {
         } else {
             received?
         };
+        ensure!(!mutation || reply["unknown"] != true, MissingMutationReply);
         if let Some(e) = reply["error"].as_str() {
             bail!("{e}")
         }
@@ -506,6 +507,9 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     };
     let reply = match result {
         Ok(data) => json!({"data":data}),
+        Err(e) if e.is::<MissingMutationReply>() => {
+            json!({"unknown":true,"error":MissingMutationReply.to_string()})
+        }
         Err(e) => json!({"error":e.to_string().chars().take(360).collect::<String>()}),
     };
     write_packet(socket, &serde_json::to_vec(&reply)?).await
