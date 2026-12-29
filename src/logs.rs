@@ -19,6 +19,8 @@ pub struct Frame {
     pub text: String,
     pub gap: bool,
     pub end: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 impl Frame {
     pub fn gap() -> Self {
@@ -26,6 +28,7 @@ impl Frame {
             text: String::new(),
             gap: true,
             end: false,
+            error: String::new(),
         }
     }
     pub fn end() -> Self {
@@ -33,6 +36,7 @@ impl Frame {
             text: String::new(),
             gap: false,
             end: true,
+            error: String::new(),
         }
     }
 }
@@ -138,6 +142,7 @@ fn flush(src: &Source, buf: &mut Vec<u8>, finish: bool) {
             text,
             gap: false,
             end: false,
+            error: String::new(),
         },
     )
 }

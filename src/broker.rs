@@ -225,6 +225,7 @@ pub enum Task {
     ServiceControl {
         target: String,
         operation: crate::external::Operation,
+        expected: Option<crate::docker_inventory::Expected>,
         project: bool,
         check: Option<String>,
     },
@@ -277,9 +278,11 @@ pub enum Task {
     AllowRestart {
         target: String,
         allowed: bool,
+        expected: Option<crate::docker_inventory::Expected>,
     },
     Restart {
         target: String,
+        expected: Option<crate::docker_inventory::Expected>,
     },
     RouteFirewall {
         target: String,
@@ -671,16 +674,13 @@ async fn inventory(root: &Path, priority: &[String]) -> Result<Value> {
         names.insert(docker_name(name)?);
     }
     if !Path::new("/var/run/docker.sock").exists() {
-        return Ok(if names.is_empty() {
-            json!([])
-        } else {
-            json!({"items":[],"partial":true})
-        });
+        anyhow::bail!("Docker недоступен");
     }
     let mut cmd = program("/usr/bin/docker");
     cmd.args(["ps","--all","--no-trunc","--format","{{.ID}}|{{.Names}}|{{.State}}|{{.Image}}|{{.Label \"com.docker.compose.project\"}}|{{.Label \"com.docker.compose.service\"}}"]);
     let raw = output(&mut cmd, 8, 512 * 1024).await?;
-    docker_inventory(root, std::str::from_utf8(&raw)?, &names)
+    let listing = docker_inventory(root, std::str::from_utf8(&raw)?, &names)?;
+    crate::docker_inventory::inspect(listing).await
 }
 
 fn docker_inventory(
@@ -708,6 +708,19 @@ fn docker_inventory(
             partial = true;
         }
     }
+    let mut domains = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (key, route) in crate::routes::list(root).unwrap_or_default() {
+        if route.enabled
+            && key == route.host
+            && crate::bindings::custom(&route)
+            && let Some((_, target)) = route.instance.split_once(':')
+        {
+            domains
+                .entry(target.to_owned())
+                .or_default()
+                .push(route.host);
+        }
+    }
     let mut remaining = MAX_PACKET - 8192;
     for line in priority.into_iter().chain(rest) {
         if rows.len() == 1024 {
@@ -717,14 +730,21 @@ fn docker_inventory(
         let cols: Vec<_> = line.split('|').collect();
         if cols.len() != 6
             || docker_name(cols[1]).is_err()
-            || cols[0].len() != 64
-            || !cols[0].bytes().all(|b| b.is_ascii_hexdigit())
+            || !crate::docker_inventory::valid_id(cols[0])
             || cols[2].is_empty()
         {
             partial = true;
             continue;
         }
-        let row = json!({"container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],"stack":cols[4],"service":cols[5],"manage":crate::external::granted(root,&format!("docker:{}",cols[1]),cols[0])});
+        let target = format!("docker:{}", cols[1]);
+        let manage = crate::external::granted(root, &target, cols[0]);
+        let restart = std::fs::read_to_string(root.join("grants").join(digest(&target)))
+            .is_ok_and(|v| v == cols[0]);
+        let row = json!({
+            "container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],
+            "stack":cols[4],"service":cols[5],"manage":manage,"restart":restart,
+            "domains":domains.get(&target).filter(|_|manage)
+        });
         let size = serde_json::to_vec(&row)?.len() + 1;
         if size > remaining {
             partial = true;
@@ -907,7 +927,18 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             operation,
             project,
             check,
-        } => crate::external::execute(root, &target, operation, project, check.as_deref()).await,
+            expected,
+        } => {
+            crate::external::execute(
+                root,
+                &target,
+                operation,
+                project,
+                check.as_deref(),
+                expected.as_ref(),
+            )
+            .await
+        }
         Task::Deploy {
             config,
             preview,
@@ -976,7 +1007,20 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             project,
             access,
         } => crate::runtime::detect(root, &repo, &branch, &directory, &project, &access).await,
-        Task::AllowRestart { target, allowed } => {
+        Task::AllowRestart {
+            target,
+            allowed,
+            expected,
+        } => {
+            let _guard = crate::runtime::lock(root)?;
+            let mut identity = target.clone();
+            if let Some(name) = target.strip_prefix("docker:")
+                && allowed
+            {
+                let item = crate::external::find(name).await?;
+                expected.context("Обновите список Docker")?.verify(&item)?;
+                identity = crate::util::text(&item, "Id")?.to_owned();
+            }
             let (kind, id) = unit(&target)?;
             if allowed {
                 restart_target(&target)?;
@@ -988,18 +1032,19 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             std::fs::create_dir_all(&dir)?;
             let path = dir.join(digest(&target));
             if allowed {
-                write_atomic(&path, &target, 0o600)?
+                write_atomic(&path, &identity, 0o600)?
             } else if path.exists() {
                 std::fs::remove_file(path)?;
             }
             Ok(json!(true))
         }
-        Task::Restart { target } => {
+        Task::Restart { target, expected } => {
+            let _guard = crate::runtime::lock(root)?;
             let (kind, id) = restart_target(&target)?;
             let grant = std::fs::read_to_string(root.join("grants").join(digest(&target)))
                 .unwrap_or_default();
-            ensure!(grant == target, "Нет разрешения на перезапуск этой службы");
             if kind == "systemd" {
+                ensure!(grant == target, "Нет разрешения на перезапуск этой службы");
                 crate::systemd::check_target(id).await?;
                 output(
                     program("/usr/bin/systemctl").args(["restart", "--", id]),
@@ -1008,7 +1053,20 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                 )
                 .await?;
             } else {
-                output(program("/usr/bin/docker").args(["restart", id]), 90, 4096).await?;
+                let item = crate::external::find(id).await?;
+                expected.context("Обновите список Docker")?.verify(&item)?;
+                ensure!(
+                    grant == crate::util::text(&item, "Id")?
+                        && item["State"]["Status"] == "running"
+                        && item["HostConfig"]["AutoRemove"] == false,
+                    "Контейнер изменился или нет права перезапуска"
+                );
+                output(
+                    program("/usr/bin/docker").args(["restart", &grant]),
+                    90,
+                    4096,
+                )
+                .await?;
             }
             Ok(json!(true))
         }

@@ -2,6 +2,12 @@ import { $, on, html, paint, heading, button, icon, empty, dialog } from './comp
 import { state, call, stream } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
+import { allowed } from './member-access.js';
+
+export const canExport = (project = '') =>
+  !state.member ||
+  state.access?.role === 'owner' ||
+  allowed('node.service-log-export', project, !project);
 
 export function logStorage(sources, node = state.node) {
   if (node !== state.node || (state.member && state.access?.role !== 'owner')) return '';
@@ -44,7 +50,14 @@ on('system-log-storage', () => {
 const routineBroker =
   /^(?:[\w.-]+\s+)?systemd\[1\]: (?:(?:Starting|Started) arivo-broker@\d+(?:-\d+-\d+)?\.service - Arivo single operation(?: \(PID \d+\/UID \d+\))?(?:\.\.\.|…|\.)|arivo-broker@\d+(?:-\d+-\d+)?\.service: Deactivated successfully\.)\r?$/;
 
-export function logView(name, sources, header = '', node = state.node) {
+export function logView(
+  name,
+  sources,
+  header = '',
+  node = state.node,
+  containers = {},
+  project = '',
+) {
   const journal = sources.length === 1 && sources[0] === 'server:journal';
   let paused = false,
     showRoutine = false,
@@ -55,15 +68,23 @@ export function logView(name, sources, header = '', node = state.node) {
   const partial = new Map();
   const view = html`${header || heading(name, button('go', 'Все сервисы', { id: 'services', symbol: 'services' }))}
     <section class="card pad col logCard">
+      <small class="break"
+        >${sources.length === 1 ? sources[0] : name} · последние записи и новые строки · только
+        чтение</small
+      >
       <div class="spread wrap">
         <div class="row">
           <span id="live" class="good">Подключение…</span><small id="line-count"></small>
         </div>
         <div class="actions">
           ${logStorage(sources, node)}
-          <button type="button" class="btn" id="save-logs">
-            ${icon('download', 16)} Скачать логи
-          </button>
+          ${
+            canExport(project)
+              ? html`<button type="button" class="btn" id="save-logs">
+                  ${icon('download', 16)} Скачать логи
+                </button>`
+              : ''
+          }
           <button type="button" class="btn primary" id="pauseBtn">
             ${icon('pause', 16)} Пауза
           </button>
@@ -199,7 +220,9 @@ export function logView(name, sources, header = '', node = state.node) {
     let remaining = targets.length;
     stops = targets.map((source, index) =>
       stream(
-        'logs/' + encodeURIComponent(source),
+        'logs/' +
+          encodeURIComponent(source) +
+          (containers[source] ? '?container=' + encodeURIComponent(containers[source]) : ''),
         (frame) => {
           if (frame.end) {
             // A short-lived worker can exit while the main service is still streaming.
@@ -209,7 +232,10 @@ export function logView(name, sources, header = '', node = state.node) {
             stops[index]?.();
             remaining--;
             if (remaining === 0) {
-              setStatus('Поток остановлен', 'gold');
+              setStatus(
+                frame.error || (rows.length ? 'Поток остановлен' : 'Журнал пуст. Новых записей нет'),
+                frame.error ? 'bad' : 'gold',
+              );
               stop();
             } else record(source, 'INFO Источник завершил работу.');
             show();
@@ -232,6 +258,13 @@ export function logView(name, sources, header = '', node = state.node) {
           setStatus('В эфире');
         },
         (error) => {
+          if ([400, 401, 403, 404].includes(error.status)) {
+            stop();
+            rows = [];
+            setStatus(error.status === 403 ? 'Нет доступа к журналу' : error.message, 'bad');
+            show();
+            return;
+          }
           setStatus(error.message, 'bad');
           record(source, 'WARN Соединение прервано. Возможен пропуск строк.');
           show();
@@ -253,10 +286,12 @@ export function logView(name, sources, header = '', node = state.node) {
       box.onscroll = () => {
         follow = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
       };
-      $('#save-logs').onclick = () => downloadDialog(sources, $('#log-source').value, node);
+      if ($('#save-logs'))
+        $('#save-logs').onclick = () =>
+          downloadDialog(sources, $('#log-source').value, node, containers);
       $('#pauseBtn').onclick = (e) => {
         paused = !paused;
-        if (paused) show();
+        // A paused selection belongs to the existing text nodes.
         start();
         paint(
           e.currentTarget,
@@ -285,7 +320,12 @@ export function logView(name, sources, header = '', node = state.node) {
   };
 }
 export async function logs() {
-  return logView(state.id.split(':')[1] || 'Логи', [state.id]);
+  const id = state.id;
+  const container = id.startsWith('docker:') && /^[a-f0-9]{64}$/.test(state.tab) ? state.tab : '';
+  const header = html`${heading(id.split(':')[1] || 'Логи', button('services-back', 'Все сервисы', { symbol: 'services' }))}${container ? html`<small>ID ${container.slice(0, 12)}</small>` : ''}`;
+  return logView(id.split(':')[1] || 'Логи', [id], header, state.node, {
+    [id]: container || undefined,
+  });
 }
 export async function panelLogs(signal) {
   const info = await call('usage', {}, signal, 'local');

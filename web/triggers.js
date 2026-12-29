@@ -233,12 +233,15 @@ function advice(f) {
   const what = f.elements.action.value;
   const service = ctx.services.find((s) => s.id === f.elements.service?.value);
   const disabled =
-    !service || !service.manageable || service.managed_by || (!service.manage && !service.restart);
+    !service ||
+    !service.manageable ||
+    service.managed_by ||
+    (!service.manage && (!service.restart || service.kind === 'docker'));
   paint(
     f.querySelector('[data-rule-help]'),
     what === 'restart'
       ? html`
-          ${disabled ? html`<small class="warn">${!service ? 'Выберите службу с правом перезапуска.' : service.managed_by ? 'Служба принадлежит приложению. Измените настройки в его карточке.' : 'Владелец должен разрешить перезапуск в настройках этой службы.'}</small>` : ''}
+          ${disabled ? html`<small class="warn">${!service ? 'Выберите службу с правом перезапуска.' : service.managed_by ? 'Служба принадлежит приложению. Измените настройки в его карточке.' : service.kind === 'docker' ? 'Для автоматического запуска нужно управление контейнером и отдельное разрешение на узле.' : 'Владелец должен разрешить перезапуск в настройках этой службы.'}</small>` : ''}
           ${toggle('ask', 'Сначала запросить подтверждение', ctx.ask)}
           <small
             >Исполнитель ещё раз проверит остановленную службу. При неполных данных придёт только

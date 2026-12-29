@@ -305,25 +305,40 @@ fn agent_allows(server: &Value, op: &Op) -> bool {
     server["control"] == true || crate::node::Node::read_only(op.name)
 }
 
-async fn can_read_target(s: &Web, p: &Policy, node: &str, target: &str) -> Result<bool> {
-    if p.permits(node, "") {
-        return Ok(true);
-    }
+async fn can_read_target(s: &Web, p: &Policy, node: &str, target: &str, op: &Op) -> Result<bool> {
+    let whole = p.permits(node, "");
+    let allowed = |id: &str| p.permits(node, id) && p.mode_for(op, node, id) == Mode::Allow;
     if let Some(id) = target.strip_prefix("build:") {
-        return Ok(p.permits(node, id));
+        return Ok(allowed(id));
     }
     if !(target.starts_with("systemd:") || target.starts_with("docker:")) {
+        return Ok(whole);
+    }
+    if crate::broker::unit(target).is_err() {
         return Ok(false);
     }
+    if whole
+        && !p
+            .rules
+            .iter()
+            .any(|r| r.node == node && r.operation == op.id() && !r.resource.is_empty())
+    {
+        return Ok(true);
+    }
     let list = node_call(s, node, "projects", json!({})).await?;
-    Ok(list.as_array().is_some_and(|rows| {
-        rows.iter().any(|r| {
-            p.permits(node, field(r, "id"))
-                && r["runtime"]["targets"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == target))
-        })
-    }))
+    let rows = list.as_array().context("Нет списка проектов")?;
+    let mut matched = false;
+    for row in rows.iter().filter(|row| {
+        row["runtime"]["targets"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == target))
+    }) {
+        if !allowed(field(row, "id")) {
+            return Ok(false);
+        }
+        matched = true;
+    }
+    Ok(matched || (whole && allowed(target)))
 }
 
 pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Option<&str>) -> bool {
@@ -338,7 +353,9 @@ pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Optio
     }
     let Some(op) = permission::lookup(
         "node",
-        if target.is_some() {
+        if matches!(target, Some("server:journal" | "panel:arivo")) {
+            "log-export"
+        } else if target.is_some() {
             "service-log-export"
         } else {
             "overview"
@@ -347,11 +364,19 @@ pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Optio
         return false;
     };
     for (_, p) in member.assignments() {
-        if p.mode_for(op, node, "") != Mode::Allow {
+        let permission = permission::lookup("node", "service-log-read")
+            .filter(|read| {
+                target.is_some_and(|t| t.starts_with("docker:") || t.starts_with("systemd:"))
+                    && p.operations.contains(&read.id())
+            })
+            .unwrap_or(op);
+        if p.mode_for(permission, node, "") != Mode::Allow {
             continue;
         }
         if let Some(value) = target
-            && !can_read_target(s, p, node, value).await.unwrap_or(false)
+            && !can_read_target(s, p, node, value, permission)
+                .await
+                .unwrap_or(false)
         {
             continue;
         }
@@ -459,17 +484,22 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     if op.scope == "panel" && automation::handles(op.name) {
         automation::authorize(s, p, &a.workflow_origin(), op.name, data).await?;
     }
-    if matches!(op.name, "history" | "log-export" | "service-log-export") {
+    if matches!(
+        op.name,
+        "history" | "log-export" | "service-log-export" | "service-log-read"
+    ) {
         let target = field(
             data,
             if op.name == "history" {
                 "series"
+            } else if op.name == "service-log-read" {
+                "id"
             } else {
                 "target"
             },
         );
         ensure!(
-            can_read_target(s, p, node, target).await?,
+            can_read_target(s, p, node, target, op).await?,
             "Нет доступа к источнику"
         );
     }
@@ -913,6 +943,18 @@ async fn execute(
         }
     }
     match op.name {
+        "services" => {
+            let domains = permission::lookup("node", "domains").is_some_and(|read| {
+                readers().any(|grant| grant.mode_for(read, node, "") == Mode::Allow)
+            });
+            for row in value["items"].as_array_mut().into_iter().flatten() {
+                if let Some(details) = row["docker"].as_object_mut()
+                    && !domains
+                {
+                    details.remove("domains");
+                }
+            }
+        }
         "access-log" | "access-log-full" => {
             // Targets can overlap. Require one grant that covers the row
             // and its effective rule, even for an otherwise whole-node read.

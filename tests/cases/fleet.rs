@@ -590,6 +590,7 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
         stack: String::new(),
         managed_by: None,
         group: Default::default(),
+        docker: None,
         policy: Default::default(),
     };
     agent.machine.node.services.all.write().await.push(service);
@@ -618,6 +619,7 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
         .await?
         .unwrap();
     assert!(result.end && result.text.is_empty());
+    assert_eq!(result.error, "Сервис не найден");
     drop(absent);
     assert!(link.logs.lock().unwrap().is_empty());
     Ok(())

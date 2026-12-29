@@ -23,6 +23,7 @@ mod deploy;
 mod deploy_tools;
 mod diagnosis;
 mod disks;
+mod docker_inventory;
 mod external;
 mod fleet;
 mod gateway;

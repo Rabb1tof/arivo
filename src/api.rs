@@ -1135,6 +1135,7 @@ async fn stream(
 async fn logs(
     State(s): State<Web>,
     Path(Log { node, target }): Path<Log>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     h: HeaderMap,
 ) -> Response {
     let Some(g) = grant(&s, &h).await else {
@@ -1166,19 +1167,33 @@ async fn logs(
             }
         }
     }
-    let source = if node == "local" {
-        if !matches!(target.as_str(), "server:journal" | "panel:arivo")
-            && s.node.service(&target).await.is_err()
-        {
-            return error(StatusCode::NOT_FOUND, "Источник недоступен");
+    let selected = if let Some(hash) = query.get("container") {
+        if !target.starts_with("docker:") || !crate::docker_inventory::valid_id(hash) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Не удалось подтвердить ID контейнера",
+            );
         }
+        format!("{target}@{hash}")
+    } else {
+        target.clone()
+    };
+    let source = if node == "local" {
+        let reader = if matches!(target.as_str(), "server:journal" | "panel:arivo") {
+            selected
+        } else {
+            match s.node.log_target(&selected).await {
+                Ok(value) => value,
+                Err(e) => return error(StatusCode::NOT_FOUND, &e.to_string()),
+            }
+        };
         s.node
             .logs
-            .subscribe(&s.node.broker, &target)
+            .subscribe(&s.node.broker, &reader)
             .await
             .map(Journal::Here)
     } else {
-        s.fleet.log(&node, &target).await.map(Journal::Remote)
+        s.fleet.log(&node, &selected).await.map(Journal::Remote)
     };
     let mut reader = match source {
         Ok(v) => v,
@@ -1186,8 +1201,14 @@ async fn logs(
     };
     let output = async_stream::stream! {
         let _hold=permit;
+        let mut access=tokio::time::interval(Duration::from_secs(10));
+        access.tick().await;
         loop {
             let item=tokio::select!{
+                _=access.tick(), if g.member.is_some()=> {
+                    if !control::stream_allowed(&s,&g,&node,Some(&target)).await {break;}
+                    continue
+                },
                 _=g.ended()=>break,
                 _=transition.changed()=>break,
                 item=reader.next()=>item

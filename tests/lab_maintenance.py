@@ -119,7 +119,7 @@ def event_rule(panel):
                     if v["id"]==rule["id"])
     try:
         panel.node("services",{"refresh":True})
-        mutate(panel,"service-config",id=target,restart=True,monitor=True)
+        mutate(panel,"service-config",id=target,manage=True,monitor=True)
         args=dict(name=name,service=target,action="restart",signal="service",delay=0,cooldown=10,
                   ask=False,dry_run=False)
         rule=panel.send("panel/trigger-save",dict(node="local",rule=args,confirm=True))

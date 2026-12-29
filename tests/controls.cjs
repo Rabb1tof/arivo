@@ -6,6 +6,7 @@ const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 
 async function run(browser) {
+  await require('./docker_browser.cjs')(browser);
   await require('./deployment_review_controls.cjs')(browser);
   await require('./cleanup_controls.cjs')(browser);
   await require('./automation_regression.cjs')(browser);
@@ -1040,11 +1041,11 @@ async function run(browser) {
     await act('service-menu', mailer).click();
     await act('service-power', mailer).click();
     await confirm();
-    await by('[data-service="docker:mailer"]').filter({ hasText: 'Остановлен' }).waitFor();
+    await by('[data-service="docker:mailer"]').filter({ hasText: 'Завершён' }).waitFor();
     await act('service-menu', mailer).click();
     await act('service-power', mailer).click();
     await confirm();
-    await by('[data-service="docker:mailer"]').filter({ hasText: 'Работает' }).waitFor();
+    await by('[data-service="docker:mailer"]').filter({ hasText: 'Запущен' }).waitFor();
     await act('service-menu', mailer).click();
     await act('check-container', mailer).click();
     await by('#version-review').waitFor();

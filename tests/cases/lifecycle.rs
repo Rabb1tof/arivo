@@ -1499,7 +1499,7 @@ async fn external_container_grants_follow_the_full_name_and_exact_docker_id() ->
 cd "$FIXTURE"
 case "$1" in
   container) [ "$2" = inspect ] && [ "$3" = -- ] && [ "$4" = "$(cat name)" ]
-    printf '[{"Name":"/%s","Id":"%s"}]\n' "$4" "$(cat id)" ;;
+    printf '[{"Name":"/%s","Id":"%s","State":{"Status":"running"}}]\n' "$4" "$(cat id)" ;;
   stop) echo "$*" >> calls ;;
   *) exit 2 ;;
 esac"#,
@@ -1508,7 +1508,11 @@ esac"#,
         fs::write(root.join("id"), &id)?;
         SANDBOX
             .scope(root.into(), async {
-                let run = |op| execute(root, &target, op, false, None);
+                let expected = crate::docker_inventory::Expected {
+                    container: id.clone(),
+                    phase: "running".into(),
+                };
+                let run = |op| execute(root, &target, op, false, None, Some(&expected));
                 assert!(run(Operation::Stop).await.is_err());
                 run(Operation::Grant).await?;
                 assert!(granted(root, &target, &id));

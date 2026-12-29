@@ -14,6 +14,7 @@ import { state, call, mutate, go } from './client.js';
 import { submitDeployment, submitTask } from './deployments.js';
 import { reviewTemplate } from './template-update.js';
 
+import { dockerState } from './docker-state.js';
 const reviews = new WeakMap();
 const short = (sha) => sha?.replace(/^sha256:/, '').slice(0, 12) || '—';
 const stateLabel = (row) =>
@@ -92,7 +93,9 @@ on('review-settings', (_, button) => {
   go('edit-project', review.id);
 });
 
-async function check(id, external, project = false) {
+async function check(id, external, project = false, trigger) {
+  const subject = trigger?.closest('[data-container]')?.dataset;
+  const expected = subject?.container ? { container: subject.container, phase: subject.phase } : {};
   const node = state.node;
   const title = project ? 'Обновления проекта Compose' : 'Проверка обновлений';
   dialog(
@@ -109,7 +112,7 @@ async function check(id, external, project = false) {
     if (app?.template && state.accessVersion >= 3 && app.template !== 'plainstats')
       return reviewTemplate(id);
     const result = external
-      ? await mutate('service-control', { id, action: 'check', project }, node)
+      ? await mutate('service-control', { id, action: 'check', project, ...expected }, node)
       : await mutate('project-version', { id }, node);
     if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
     if (!external && result.kind === 'settings') return settings(result, app, node);
@@ -131,7 +134,7 @@ async function check(id, external, project = false) {
       </div>`,
     );
     const apply = $('#version-review [data-action=apply-version]');
-    if (apply) reviews.set(apply, { node, id, app, project, check: result.check });
+    if (apply) reviews.set(apply, { node, id, app, project, check: result.check, expected });
   } catch (error) {
     if (marker.isConnected && $('#modal').open)
       dialog(
@@ -169,8 +172,8 @@ on('update-git', async (id, el) => {
   );
 });
 on('check-project', (id) => check(id, false));
-on('check-container', (id) => check(id, true));
-on('check-stack', (id) => check(id, true, true));
+on('check-container', (id, b) => check(id, true, false, b));
+on('check-stack', (id, b) => check(id, true, true, b));
 on('apply-version', async (_, b) => {
   const review = reviews.get(b);
   if (!review || review.node !== state.node)
@@ -183,7 +186,7 @@ on('apply-version', async (_, b) => {
   } else {
     const result = await submitTask(
       'service-control',
-      { id, project, action: 'update', check: token },
+      { id, project, action: 'update', check: token, ...review.expected },
       { id, method: 'docker' },
       node,
     );
@@ -197,17 +200,25 @@ on('apply-version', async (_, b) => {
 });
 
 export const unknownService = (s) =>
-  !s || typeof s.running !== 'boolean' || ['unknown', 'not-loaded'].includes(s.state);
+  !s ||
+  s.stale ||
+  typeof s.running !== 'boolean' ||
+  (s.kind === 'docker' ? !dockerState(s).action : ['unknown', 'not-loaded'].includes(s.state));
 export function controlButtons(s) {
   if (s.managed_by) return '';
   if ((s.manage || s.restart) && unknownService(s))
     return html`<small
-        >Состояние службы неизвестно. Проверьте его перед запуском или перезапуском.</small
+        >${s.kind === 'docker' ? 'Доступна диагностика. Перед изменениями обновите данные Docker.' : 'Состояние службы неизвестно. Проверьте его перед запуском или перезапуском.'}</small
       >
       ${button('recheck-service', 'Обновить состояние', { id: s.id, symbol: 'rotate' })}`;
-  if (!s.manage) return '';
-  return html`${button('service-power', s.running ? 'Остановить' : 'Запустить', { id: s.id, kind: s.running ? 'danger' : '', symbol: s.running ? 'pause' : 'play' })}
-  ${s.running ? button('restart-service', 'Перезапустить', { id: s.id, symbol: 'rotate' }) : ''}
-  ${s.kind === 'docker' ? button('check-container', 'Проверить обновления', { id: s.id, symbol: 'cloud' }) : ''}
-  ${s.kind === 'docker' && s.stack ? button('check-stack', 'Проверить проект Compose', { id: s.id, symbol: 'layers' }) : ''}`;
+  if (!s.manage)
+    return s.restart && (s.kind !== 'docker' || s.running)
+      ? button('restart-service', 'Перезапустить', { id: s.id, symbol: 'rotate' })
+      : '';
+  return html`<div class="actions" data-container="${s.docker?.id || ''}" data-phase="${s.state}">
+    ${button('service-power', s.running ? 'Остановить' : 'Запустить', { id: s.id, kind: s.running ? 'danger' : '', symbol: s.running ? 'pause' : 'play' })}
+    ${s.running ? button('restart-service', 'Перезапустить', { id: s.id, symbol: 'rotate' }) : ''}
+    ${s.kind === 'docker' ? button('check-container', 'Проверить обновления', { id: s.id, symbol: 'cloud' }) : ''}
+    ${s.kind === 'docker' && s.stack ? button('check-stack', 'Проверить проект Compose', { id: s.id, symbol: 'layers' }) : ''}
+  </div>`;
 }

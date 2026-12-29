@@ -6,7 +6,7 @@ import tempfile
 import uuid
 from pathlib import Path
 from lab_domains import free_port
-from lab_services import connect, mutate, require_guest, root, stoppable
+from lab_services import connect, mutate, require_guest, root, stoppable, snapshot_log
 from lab_deploy import place
 from lab_dependency_update import local_compose_update
 
@@ -26,6 +26,51 @@ def build(ref, version, broken=False):
 
 def info(name):
     return json.loads(root("docker", "container", "inspect", name))[0]
+
+
+def observe_container(panel):
+    require_guest()
+    name = "probe-" + uuid.uuid4().hex[:8]
+    target = "docker:" + name
+    port = free_port()
+    marker = "frontend-" + uuid.uuid4().hex
+    cid = root("docker", "run", "-d", "--name", name, "--cap-drop=ALL", "--read-only",
+               "--health-cmd", "exit 1", "--health-interval=1s", "--health-retries=1",
+               "-p", f"127.0.0.1:{port}:80", "arivo-test:local",
+               "/bin/sh", "-ec", "echo " + marker + "; " + stoppable("/bin/busybox sleep 3600"))
+    try:
+        def current():
+            view = panel.node("services", {"refresh":True})
+            assert view["sources"]["docker"]["complete"] and view["sources"]["docker"]["at"]
+            return next(s for s in view["items"] if s["id"] == target)
+
+        import time
+        deadline = time.monotonic() + 35
+        while (item := current())["docker"]["health"] != "unhealthy":
+            assert time.monotonic() < deadline, "missing unhealthy status"
+            time.sleep(.25)
+        assert item["state"] == "running" and item["running"] and not item["manage"]
+        assert item["docker"]["id"] == cid and item["docker"]["checked"]
+        assert {"address":"127.0.0.1","host":port,"port":80,"protocol":"tcp"} in item["docker"]["ports"]
+        assert marker in snapshot_log(panel, target)
+        panel.node("service-log-export", {"target":target,"container":"0"*64,"lines":500}, expected=400)
+        with panel.stream("logs/" + target + "?container=" + cid) as journal:
+            line = next(json.loads(v[5:]) for v in journal if v.startswith(b"data:"))
+            assert marker in line["text"]
+        before = info(name)["State"]["Pid"]
+        mutate(panel, "service-config", id=target, container=cid, phase="running", manage=True)
+        root("docker", "pause", cid)
+        try:
+            mutate(panel, "service-control", 400, id=target, action="stop", container=cid, phase="running")
+            assert current()["state"] == "paused"
+            assert info(name)["State"]["Pid"] == before
+        finally:
+            root("docker", "unpause", cid)
+        assert current()["state"] == "running"
+        mutate(panel, "service-config", id=target, manage=False)
+        print("ok  docker_unhealthy_running_port_pinned_log_and_stale_command")
+    finally:
+        root("docker", "rm", "-fv", cid)
 
 
 def long_container_names(panel):
@@ -62,6 +107,7 @@ def long_container_names(panel):
 def run():
     require_guest()
     p = connect()
+    observe_container(p)
     long_container_names(p)
     prefix = "external" + uuid.uuid4().hex[:6]
     name = prefix + "-demo"
@@ -116,6 +162,10 @@ def run():
         assert not services()[target]["manage"]
         assert not any(d["id"] == target for d in p.node("projects"))
         initial = info(name)
+        first = services()[target]
+        assert first["docker"]["id"] == initial["Id"] and first["docker"]["health"] == "none"
+        assert {"address":"127.0.0.1","host":port,"port":8080,"protocol":"tcp"} in first["docker"]["ports"]
+        assert secret not in json.dumps(first)
         control(target, "stop", 400)
         control(target, "check", 400)
         assert info(name)["State"]["Pid"] == initial["State"]["Pid"]
@@ -123,6 +173,17 @@ def run():
         if "docker:arivo-panel" in services():
             allow("docker:arivo-panel", expected=400)
         allow(target)
+        control(target, "stop", 400, container="f"*64, phase="running")
+        control(target, "stop", 400, container=initial["Id"], phase="exited")
+        root("docker", "pause", name)
+        try:
+            control(target, "stop", 400, container=initial["Id"], phase="running")
+            assert services()[target]["state"] == "paused"
+            assert info(name)["State"]["Pid"] == initial["State"]["Pid"]
+        finally:
+            root("docker", "unpause", name)
+        assert services()[target]["state"] == "running"
+        print("ok  docker_port_identity_phase_and_paused_command_guard")
         control(target, "stop")
         assert not info(name)["State"]["Running"]
         control(target, "start")

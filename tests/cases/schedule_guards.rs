@@ -54,6 +54,7 @@ async fn fixture_with_store(db: Store) -> Result<(tempfile::TempDir, Web, UnixLi
                 managed_by: Some(format!("{project}:prod")),
                 policy: Default::default(),
                 group: Default::default(),
+                docker: None,
             });
         db.save(&format!("instance:{project}:prod"),&json!({
             "config":{"project":project,"instance":"prod","service":"web","method":"compose","source":"compose.yaml"},

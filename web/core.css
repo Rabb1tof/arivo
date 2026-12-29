@@ -340,6 +340,36 @@
   }
 }
 
+.dockerRow .svcActions {
+  flex-wrap: wrap;
+}
+.dockerRow .svcName .grow {
+  min-width: 0;
+}
+.dockerRow .svcName small {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 980px) {
+  .dockerRow .svcName {
+    grid-column: 1/4;
+    padding-right: 0;
+  }
+  .dockerRow .svcActions {
+    grid-column: 4;
+  }
+}
+@media (max-width: 565px) {
+  .dockerRow .svcName,
+  .dockerRow .svcActions {
+    grid-column: 1/-1;
+    grid-row: auto;
+  }
+  .dockerRow .svcActions {
+    grid-row: 2;
+    justify-content: space-between;
+  }
+}
 .setup.split {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: stretch;

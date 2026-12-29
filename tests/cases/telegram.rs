@@ -1014,6 +1014,7 @@ async fn local_projects_reflect_live_failure_and_missing_inventory() -> Result<(
             managed_by: Some("shop:prod".into()),
             policy: Default::default(),
             group: Default::default(),
+            docker: None,
         });
     let screen = node.call("projects", json!({})).await?;
     let failed = telegram_answer(&node, &fleet, "/projects").await?;

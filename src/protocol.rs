@@ -130,6 +130,9 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "log-export" | "service-log-export" => {
             required.push("target");
             fields["lines"] = json!({"enum":[500,2000,10000]});
+            if op.name == "service-log-export" {
+                fields["container"] = json!({"type":"string"});
+            }
         }
         "history" => {
             fields["range"] = json!({"type":"integer","description":"Период в секундах"});
@@ -261,8 +264,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "git-rule" => &[("project", "string", true)],
         "save-rule" => &[("project", "string", true), ("rule", "object", true)],
         "services" => &[("refresh", "boolean", false)],
-        "docker-logs" => &[("id", "string", true)],
+        "docker-logs" | "service-log-read" => &[("id", "string", true)],
+        "service-restart" => &[("container", "string", false), ("phase", "string", false)],
         "service-config" => &[
+            ("container", "string", false),
+            ("phase", "string", false),
             ("monitor", "boolean", false),
             ("restart", "boolean", false),
             ("manage", "boolean", false),
@@ -320,7 +326,12 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("plan", "string", op.name == "unit-apply"),
             ("confirm", "boolean", op.name == "unit-apply"),
         ],
-        "service-control" => &[("project", "boolean", false), ("check", "string", false)],
+        "service-control" => &[
+            ("project", "boolean", false),
+            ("check", "string", false),
+            ("container", "string", false),
+            ("phase", "string", false),
+        ],
         "timeline" => &[
             ("kind", "string", false),
             ("project", "string", false),

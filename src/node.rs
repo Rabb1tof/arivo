@@ -183,6 +183,7 @@ impl Node {
                 | "security-summary"
                 | "logs"
                 | "service-log-export"
+                | "service-log-read"
                 | "projects"
                 | "templates"
                 | "code-profiles"
@@ -352,12 +353,22 @@ impl Node {
                 .try_lock()
                 .context("Уже формируется файл журнала. Дождитесь завершения")?;
             let target = text(&data, "target")?;
+            let mut reader = target.to_owned();
             if action == "service-log-export" {
                 ensure!(
                     target.starts_with("docker:") || target.starts_with("systemd:"),
                     "Выберите службу или контейнер"
                 );
-                self.service(target).await?;
+                let selected = if let Some(hash) = data["container"].as_str() {
+                    ensure!(
+                        target.starts_with("docker:") && crate::docker_inventory::valid_id(hash),
+                        "Некорректный ID контейнера"
+                    );
+                    format!("{target}@{hash}")
+                } else {
+                    target.into()
+                };
+                reader = self.log_target(&selected).await?;
             } else {
                 ensure!(
                     matches!(target, "server:journal" | "panel:arivo")
@@ -370,7 +381,7 @@ impl Node {
             return self
                 .broker
                 .run(crate::broker::Task::ExportLogs {
-                    target: target.into(),
+                    target: reader,
                     lines,
                 })
                 .await;
@@ -855,7 +866,7 @@ impl Node {
                 Ok(result)
             }
             "services" | "service-config" | "service-restart" | "service-control"
-            | "docker-logs" => self.service_call(action, data).await,
+            | "service-log-read" | "docker-logs" => self.service_call(action, data).await,
             "security" => self.security().await,
             "security-summary" => self.db.security_summary().await,
             "deployment-tasks" => Ok(json!(self.tasks.list())),

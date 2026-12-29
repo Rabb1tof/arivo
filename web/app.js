@@ -412,6 +412,9 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
       'settings',
       'project-metrics',
       'project-logs',
+      'services',
+      'workload',
+      'logs',
       'requests',
       'infrastructure',
       'ssh-users',
@@ -443,6 +446,9 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
       isRestricted() &&
         ![
           'settings',
+          'services',
+          'workload',
+          'logs',
           'requests',
           'infrastructure',
           'ssh-users',
@@ -472,6 +478,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
         updateConnection(false);
         alert.hidden = false;
         alert.textContent = 'Данные устарели. Проверяем подключение…';
+        result.disconnected?.();
       };
       // SSE keep-alive comments can continue while the collector is stuck.
       const age = ts ? Math.max(0, Date.now() - ts * 1000) : 0;
@@ -506,6 +513,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
           const alert = $('#connection');
           alert.hidden = false;
           alert.textContent = 'Связь с сервером потеряна. Переподключение…';
+          result.disconnected?.();
         }, 4200);
       });
       stopStream = () => {

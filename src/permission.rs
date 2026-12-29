@@ -168,6 +168,7 @@ impl Op {
                     | "deployment-tasks"
                     | "log-export"
                     | "service-log-export"
+                    | "service-log-read"
                     | "access-log"
                     | "remove-instance"
             )
@@ -1379,6 +1380,13 @@ pub static OPS: &[Op] = &[
         "logs",
         "read",
         "Выгрузить разрешённый журнал",
+    ),
+    Op::new(
+        "node",
+        "service-log-read",
+        "logs",
+        "read",
+        "Читать журнал службы без выгрузки",
     ),
     Op::new(
         "node",

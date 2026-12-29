@@ -327,6 +327,7 @@ class FakeExecutor:
         self.failing = False
         self.actions = []
         self.updated = False
+        self.managed_containers = set()
         self.stop_after_upgrade = False
         self.installed = False
         self.backup = ""
@@ -344,12 +345,18 @@ class FakeExecutor:
                 raise ValueError("fixture refused systemd inventory")
             return self.units
         if op == "inventory":
-            return [dict(name=name,container="a"*64,image="example:local",manage=False,
+            return [dict(name=name,container="a"*64,image="example:local", manage="docker:"+name in self.managed_containers,
                          state="running" if up else "exited")
                     for name,up in [("fixture",self.online),("shop",True)]]
         if op == "deployment_index":
             return {}
         if op == "allow_restart":
+            return True
+        if op == "service_control" and msg["operation"] in ("grant", "revoke"):
+            if msg["operation"] == "grant":
+                self.managed_containers.add(msg["target"])
+            else:
+                self.managed_containers.discard(msg["target"])
             return True
         if op == "auto_restart":
             self.restarts += 1
@@ -461,7 +468,7 @@ class Controlled(PanelCase):
         with sqlite3.connect(self.db) as con:
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
-        self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+        self.owner.node("service-config",operation(id="docker:fixture",manage=True,monitor=True))
 
     def test_package_window_and_cancellation_commit_together(self):
         requests = []
@@ -765,6 +772,56 @@ class Controlled(PanelCase):
         self.assertTrue(machine(self.owner,key,"mcp",rpc)["result"]["isError"])
         self.assertEqual(len(requests),2)
         self.assertEqual(self.engine.actions,[])
+
+    def test_log_view_is_pinned_and_does_not_confer_export_or_control(self):
+        from http_smoke import Panel
+        from http_scenarios import raw
+        self.engine.features.append("logs")
+        calls = []
+        prior = self.engine.response
+        def respond(msg):
+            if msg["op"]=="inventory":
+                return prior(msg) + [dict(name=name,container=letter*64,image="demo/shop:1.4",
+                      state="running",ports=[dict(address="127.0.0.1",port=80,host=port,protocol="tcp")])
+                      for name,letter,port in [("db","c",5432),("backend","d",18080),("frontend","e",8080)]]
+            if msg["op"] == "logs":
+                calls.append(msg["target"])
+                return True
+            return prior(msg)
+        self.engine.response = respond
+        def guest(name, rules):
+            invited = self.panel("team", action="invite", name=name, role="viewer",
+                policy=policy(zones=["logs","services"],rules=rules))
+            member = Panel(self.owner.base)
+            member.token = member.send("auth/join", dict(name=name,code=invited["code"],
+                                      password="test-only-member-2026"))["token"]
+            return member
+        self.owner.node("services",{"refresh":True})
+        reader = guest("logviewer",[dict(node="local",operation="node.service-log-export",mode="deny")])
+        denied = guest("excluded",[dict(node="local",operation="node.service-log-read",
+                                        resource="shop:prod",mode="deny")])
+        target = "docker:shop"
+        query = "/api/v1/nodes/local/logs/"+target+"?container="
+        with raw(reader,query+"a"*64) as response:
+            self.assertEqual(response.status,200)
+            self.assertIn(b'"end":true',response.read())
+        reader.node("service-log-export", dict(target=target,lines=500),403)
+        reader.node("service-control", operation(id=target,action="stop"),403)
+        for who, key, status in [(reader,"b",404),(denied,"a",403)]:
+            with raw(who,query+key*64) as response:
+                self.assertEqual(response.status,status)
+        self.assertEqual(calls,["docker:"+"a"*64])
+        inventory = reader.node("services")["items"]
+        for name in ("db","backend","frontend"):
+            if name=="frontend":
+                calls.clear()
+                selected = next(v for v in inventory if any(b["host"]==8080 for b in v["docker"]["ports"] or []))
+                self.assertEqual(selected["id"], "docker:frontend")
+            else:
+                selected=next(v for v in inventory if v["name"]==name)
+            with reader.stream("logs/"+selected["id"]+"?container="+selected["docker"]["id"]) as response:
+                self.assertIn(b'"end":true',response.read())
+        self.assertEqual(calls,["docker:"+"e"*64])
 
     def test_direct_port_restarts_discard_inventory_taken_while_container_was_down(self):
         self.engine.features.extend(["apps","network"])
@@ -1294,7 +1351,7 @@ class Controlled(PanelCase):
 
     def test_revoked_service_grant_disables_automation(self):
         row=self.restart()
-        self.owner.node("service-config",operation(id="docker:fixture",restart=False))
+        self.owner.node("service-config",operation(id="docker:fixture",manage=False))
         row=self.check_rule(row)
         self.assertEqual(row["last"]["status"],"revoked")
         self.assertTrue(row["paused"])
@@ -1542,7 +1599,7 @@ class Controlled(PanelCase):
                 row=source.execute("SELECT k,v FROM kv WHERE k='instance:shop:prod'").fetchone()
                 db.execute("INSERT INTO kv(k,v) VALUES(?,?)",row)
             self.owner.send(prefix+"services",{"refresh":True})
-            self.owner.send(prefix+"service-config",operation(id="docker:fixture",restart=True,monitor=True))
+            self.owner.send(prefix+"service-config",operation(id="docker:fixture",manage=True,monitor=True))
             remote.online=False
             rule=dict(name="Remote",signal="service",service="docker:fixture",action="restart",
                       delay=0,cooldown=1,dry_run=False,ask=False)

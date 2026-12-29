@@ -37,7 +37,7 @@ const name = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const route = (c) =>
   (c.former_observer || name(c.observer)) + ' → ' + (c.former_target || name(c.node));
 const url = (s) => s.kind.toUpperCase() + ' · ' + s.host + ':' + s.port;
-const status = (c) =>
+export const probeStatus = (c) =>
   html`<span
     class="${c.state === 'down' ? 'bad' : ['warning', 'unknown'].includes(c.state) ? 'warn' : c.state === 'up' ? 'good' : 'muted'}"
     >${labels[c.state]}</span
@@ -51,7 +51,7 @@ function summary(c) {
     <b class="break">${url(c.site)}</b>
     <small class="break">${route(c)} · ${c.site.instance}</small>
     <div class="row wrap">
-      ${status(c)}${v ? html`<small>${stamp(v.at)}${v.ok == null ? '' : ' · ' + v.elapsed_ms + ' мс'} · ${v.detail}</small>` : ''}
+      ${probeStatus(c)}${v ? html`<small>${stamp(v.at)}${v.ok == null ? '' : ' · ' + v.elapsed_ms + ' мс'} · ${v.detail}</small>` : ''}
     </div>
     ${c.interrupted ? html`<small>Есть пропуски измерений. Точная длительность простоя неизвестна.</small>` : c.down_since ? html`<small>Начало инцидента · ${stamp(c.down_since)}</small>` : ''}
   </div>`;

@@ -457,7 +457,7 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
                 && inventory["control"] == true
                 && item["managed_by"].is_null()
                 && item["manageable"] != false
-                && (item["restart"] == true || item["manage"] == true);
+                && (item["manage"] == true || (source == "systemd" && item["restart"] == true));
             let state = field(item, "state");
             if !running {
                 ensure!(

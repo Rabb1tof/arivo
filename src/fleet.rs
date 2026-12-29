@@ -1553,20 +1553,24 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     let control = cfg.control;
                     readers.insert(id,tokio::spawn(async move{
                         let sub=async{
-                            if target=="server:journal" {
+                            let reader=if target=="server:journal" {
                                 ensure!(control,"Агент в режиме наблюдения");
+                                target.clone()
                             } else {
-                                source.service(&target).await?;
-                            }
-                            source.logs.subscribe(&source.broker,&target).await
+                                source.log_target(&target).await?
+                            };
+                            source.logs.subscribe(&source.broker,&reader).await
                         }.await;
+                        let mut end=LogFrame::end();
                         if let Ok(mut reader)=sub{
                             while let Some(row)=reader.next().await{
                                 let packet=Frame{id,kind:"log".into(),payload:serde_json::to_vec(row.as_ref()).unwrap_or_default(),..Default::default()};
                                 if channel.send(packet).await.is_err(){return}
                             }
+                        } else if let Err(error)=sub {
+                            end.error=error.to_string().chars().take(256).collect();
                         }
-                        let _=channel.send(Frame{id,kind:"log".into(),payload:serde_json::to_vec(&LogFrame::end()).unwrap(),..Default::default()}).await;
+                        let _=channel.send(Frame{id,kind:"log".into(),payload:serde_json::to_vec(&end).unwrap(),..Default::default()}).await;
                     }));
                     continue
                 }

@@ -78,6 +78,7 @@ pub async fn execute(
     op: Operation,
     project: bool,
     check: Option<&str>,
+    expected: Option<&crate::docker_inventory::Expected>,
 ) -> Result<Value> {
     let (kind, name) = if op == Operation::Revoke {
         crate::broker::unit(target)?
@@ -97,7 +98,15 @@ pub async fn execute(
         crate::systemd::check_target(name).await?;
     }
     let container = if kind == "docker" {
-        Some(find(name).await?)
+        let item = find(name).await?;
+        expected
+            .context("Обновите список Docker перед действием")?
+            .verify(&item)?;
+        ensure!(
+            crate::docker_inventory::permits(field(&item["State"], "Status"), op),
+            "Состояние контейнера не допускает это действие. Обновите список"
+        );
+        Some(item)
     } else {
         None
     };

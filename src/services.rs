@@ -30,6 +30,8 @@ pub struct Service {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub autostart: String,
     pub stack: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker: Option<Value>,
     pub running: bool,
     pub managed_by: Option<String>,
     #[serde(flatten)]
@@ -44,7 +46,29 @@ pub struct Inventory {
     pub refreshed: Arc<Notify>,
     pub lock: Arc<Mutex<()>>,
     pub warning: Arc<RwLock<String>>,
+    sources: Arc<RwLock<Sources>>,
 }
+#[derive(Default, Clone, Serialize)]
+struct Sources {
+    docker: Source,
+    systemd: Source,
+}
+
+#[derive(Default, Clone, Serialize)]
+struct Source {
+    at: Option<i64>,
+    complete: bool,
+    available: bool,
+}
+
+impl Source {
+    fn observed(&mut self, complete: bool) {
+        self.at = Some(crate::now());
+        self.complete = complete;
+        self.available = true;
+    }
+}
+
 impl Default for Inventory {
     fn default() -> Self {
         Self {
@@ -53,6 +77,7 @@ impl Default for Inventory {
             refreshed: Default::default(),
             lock: Default::default(),
             warning: Arc::new(RwLock::new("Нет данных Docker и systemd".into())),
+            sources: Default::default(),
         }
     }
 }
@@ -216,6 +241,7 @@ fn unit_rows(units: Vec<Value>) -> (Vec<Service>, bool) {
             .into(),
             autostart: unit["autostart"].as_str().unwrap_or_default().into(),
             stack: String::new(),
+            docker: None,
             running: state == "active",
             managed_by: None,
             policy: Policy::default(),
@@ -252,7 +278,7 @@ pub(crate) async fn automatic_restart(root: &std::path::Path, target: &str) -> R
         let container = crate::external::find(id).await?;
         let identity = text(&container, "Id")?;
         ensure!(
-            legacy || crate::external::granted(root, target, identity),
+            crate::external::granted(root, target, identity),
             "Нет разрешения на перезапуск этого контейнера"
         );
         ensure!(
@@ -271,14 +297,25 @@ pub(crate) async fn automatic_restart(root: &std::path::Path, target: &str) -> R
     Ok(json!({"ok":true}))
 }
 
+fn observable(service: &Service) -> bool {
+    if service.kind == "docker" {
+        matches!(service.state.as_str(), "running" | "exited")
+    } else {
+        !unknown(&service.id, Some(service), "")
+    }
+}
+
 impl Node {
     pub async fn refresh_services(&self) -> Result<()> {
         let _lock = self.services.lock.lock().await;
         let revision = self.services.invalidated.load(Ordering::Acquire);
         let mut warning = vec![];
+        let mut sources = Sources::default();
+        let mut restarts = std::collections::BTreeSet::new();
         let mut grants = std::collections::BTreeSet::new();
         let mut units = match system_units(&self.broker).await {
             Ok((items, truncated)) => {
+                sources.systemd.observed(!truncated);
                 if truncated {
                     warning.push("Список systemd неполный");
                 }
@@ -291,9 +328,19 @@ impl Node {
         };
         let policies: BTreeMap<String, Policy> =
             self.db.load("monitored").await?.unwrap_or_default();
-        let managed: BTreeMap<_, _> = self
-            .deployments()
-            .await?
+        let deployments = self.deployments().await?;
+        let domains: BTreeMap<_, _> = deployments
+            .iter()
+            .filter(|d| d.runtime.running && !d.runtime.publication_pending)
+            .filter_map(|d| {
+                let primary =
+                    d.runtime.primary.as_ref().or_else(|| {
+                        (d.runtime.targets.len() == 1).then(|| &d.runtime.targets[0])
+                    })?;
+                Some((primary.clone(), d.config.domains.clone()))
+            })
+            .collect();
+        let managed: BTreeMap<_, _> = deployments
             .into_iter()
             .flat_map(|d| {
                 let id = d.config.id();
@@ -314,6 +361,7 @@ impl Node {
                 .collect();
             match self.broker.run(Task::Inventory { priority }).await {
                 Ok(result) if result.is_array() || result["items"].is_array() => {
+                    sources.docker.observed(result.is_array());
                     let rows = if let Some(rows) = result.as_array() {
                         rows
                     } else {
@@ -323,6 +371,9 @@ impl Node {
                     for row in rows {
                         let name = text(row, "name")?;
                         let hash = text(row, "container")?;
+                        if row["restart"] == true {
+                            restarts.insert(format!("docker:{name}"));
+                        }
                         if row["manage"] == true {
                             grants.insert(format!("docker:{name}"));
                         }
@@ -340,6 +391,12 @@ impl Node {
                             state: text(row, "state")?.into(),
                             autostart: String::new(),
                             stack: row["stack"].as_str().unwrap_or_default().into(),
+                            docker:Some(json!({
+                                "id":hash, "service":row["service"], "health":row["health"],
+                                "checked":row["checked"], "started":row["started"], "driver":row["driver"],
+                                "ports":row["ports"], "domains":domains.get(&format!("docker:{name}"))
+                                    .map(|hosts|json!(hosts)).unwrap_or_else(||row["domains"].clone())
+                            })),
                             running: row["state"] == "running",
                             managed_by: None,
                             policy: Policy::default(),
@@ -366,6 +423,7 @@ impl Node {
                     state: "unknown".into(),
                     autostart: String::new(),
                     stack: String::new(),
+                    docker: None,
                     running: false,
                     managed_by: None,
                     policy: Policy::default(),
@@ -376,8 +434,9 @@ impl Node {
         let mut targets = Vec::new();
         for unit in &mut units {
             unit.policy = policies.get(&unit.id).cloned().unwrap_or_default();
-            if unit.kind == "docker" && !grants.contains(&unit.id) {
-                unit.policy.manage = false;
+            if unit.kind == "docker" {
+                unit.policy.manage &= grants.contains(&unit.id);
+                unit.policy.restart &= restarts.contains(&unit.id);
             }
             if let Some(id) = managed.get(&unit.id) {
                 unit.managed_by = Some(id.clone());
@@ -404,6 +463,17 @@ impl Node {
         let mut current = self.services.all.write().await;
         let mut previous_warning = self.services.warning.write().await;
         let warning = warning.join(". ");
+        let mut previous = self.services.sources.write().await;
+        if !sources.docker.available {
+            sources.docker.at = previous.docker.at;
+        }
+        if !sources.systemd.available {
+            sources.systemd.at = previous.systemd.at;
+        }
+        let new_sample =
+            previous.docker.at != sources.docker.at || previous.systemd.at != sources.systemd.at;
+        *previous = sources;
+        drop(previous);
         let mut observed = Vec::new();
         if warning.is_empty()
             && previous_warning.is_empty()
@@ -412,19 +482,21 @@ impl Node {
         {
             let by_id = current
                 .iter()
-                .filter(|s| !unknown(&s.id, Some(s), ""))
-                .map(|s| (s.id.as_str(), s.running))
+                .filter(|s| observable(s))
+                .map(|s| (s.id.as_str(), s))
                 .collect::<BTreeMap<_, _>>();
             for unit in units.iter().filter(|s| s.policy.monitor) {
-                if !unknown(&unit.id, Some(unit), "")
+                if observable(unit)
                     && let Some(previous) = by_id.get(unit.id.as_str())
-                    && *previous != unit.running
+                    && previous.docker.as_ref().map(|d| &d["id"])
+                        == unit.docker.as_ref().map(|d| &d["id"])
+                    && previous.running != unit.running
                 {
-                    observed.push((unit.id.clone(), *previous, unit.running));
+                    observed.push((unit.id.clone(), previous.running, unit.running));
                 }
             }
         }
-        if *current != units || *previous_warning != warning {
+        if new_sample || *current != units || *previous_warning != warning {
             *current = units;
             *previous_warning = warning;
             self.metrics
@@ -560,6 +632,32 @@ impl Node {
             tokio::time::sleep(Duration::from_millis(750)).await;
         }
     }
+    /// Keep authorization keyed by service name, but open the reader by full
+    /// immutable ID. A subscriber must never join a namesake's buffered stream.
+    pub(crate) async fn log_target(&self, target: &str) -> Result<String> {
+        let (name, expected) = if target.starts_with("docker:") {
+            target
+                .split_once('@')
+                .map_or((target, None), |(name, id)| (name, Some(id)))
+        } else {
+            (target, None)
+        };
+        let service = self.service(name).await?;
+        if let Some(details) = service.docker {
+            let hash = text(&details, "id")?;
+            ensure!(
+                crate::docker_inventory::valid_id(hash) && expected.is_none_or(|v| v == hash),
+                "Контейнер заменён. Откройте актуальную карточку"
+            );
+            ensure!(
+                details["driver"] != "none",
+                "Драйвер none не хранит журнал. Проверьте источник логов"
+            );
+            return Ok(format!("docker:{hash}"));
+        }
+        ensure!(expected.is_none(), "Не удалось подтвердить ID контейнера");
+        Ok(name.into())
+    }
     pub async fn service(&self, id: &str) -> Result<Service> {
         self.services
             .all
@@ -578,6 +676,7 @@ impl Node {
             let list = self.services.all.read().await;
             let warning = self.services.warning.read().await.clone();
             let version = self.metrics.inventory_version.load(Ordering::Acquire);
+            let sources = self.services.sources.read().await.clone();
             let mut rows = serde_json::to_value(&*list)?;
             for (row, service) in rows.as_array_mut().unwrap().iter_mut().zip(list.iter()) {
                 row["manageable"] = json!(
@@ -585,10 +684,14 @@ impl Node {
                 );
             }
             return Ok(
-                json!({"items":rows,"warning":warning,"control":self.broker.enabled(),"version":version,"guarded_restart":true}),
+                json!({"items":rows,"warning":warning,"control":self.broker.enabled(),"version":version,"guarded_restart":true,"sources":sources,"docker_guard":true}),
             );
         }
         let id = text(&data, "id")?.to_owned();
+        if action == "service-log-read" {
+            self.log_target(&id).await?;
+            return Ok(json!({"target":id,"available":self.broker.enabled()}));
+        }
         if action == "docker-logs" {
             ensure!(
                 broker::unit(&id)?.0 == "docker",
@@ -614,10 +717,30 @@ impl Node {
             service.managed_by.is_none(),
             "Управляйте службой на странице инстанса"
         );
+        let expected = if let Some(docker) = &service.docker {
+            let hash = text(docker, "id")?;
+            ensure!(
+                data.get("container").is_none_or(|v| v == hash)
+                    && data.get("phase").is_none_or(|v| v == &service.state),
+                "Контейнер заменён или состояние изменилось. Обновите список"
+            );
+            if action != "service-config" {
+                ensure!(
+                    self.services.sources.read().await.docker.complete,
+                    "Список Docker неполный. Обновите его перед действием"
+                );
+            }
+            Some(crate::docker_inventory::Expected {
+                container: hash.to_owned(),
+                phase: service.state.clone(),
+            })
+        } else {
+            None
+        };
         if action == "service-restart" && data["automatic"] == true {
             let _slot = self.write_slot().await?;
             ensure!(
-                (service.policy.manage || service.policy.restart)
+                (service.policy.manage || (service.kind == "systemd" && service.policy.restart))
                     && !service.running
                     && matches!(
                         service.state.as_str(),
@@ -680,6 +803,7 @@ impl Node {
                     operation,
                     project,
                     check: data["check"].as_str().map(str::to_owned),
+                    expected,
                 })
                 .await;
             match &result {
@@ -722,7 +846,10 @@ impl Node {
                 "Перезапуск не разрешён для этого сервиса"
             );
             self.broker
-                .run(Task::Restart { target: id.clone() })
+                .run(Task::Restart {
+                    target: id.clone(),
+                    expected,
+                })
                 .await?;
             crate::trace::Trace::reason(
                 "Для службы разрешён перезапуск. Исполнитель подтвердил команду владельца",
@@ -751,6 +878,7 @@ impl Node {
                     .run(Task::ServiceControl {
                         target: id.clone(),
                         operation,
+                        expected: expected.clone(),
                         project: false,
                         check: None,
                     })
@@ -758,12 +886,13 @@ impl Node {
                 policy.manage = allowed;
             }
             if let Some(restart) = data["restart"].as_bool()
-                && restart != policy.restart
+                && (restart != policy.restart || restart != service.policy.restart)
             {
                 self.broker
                     .run(Task::AllowRestart {
                         target: id.clone(),
                         allowed: restart,
+                        expected,
                     })
                     .await?;
                 policy.restart = restart;

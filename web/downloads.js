@@ -14,7 +14,7 @@ const label = (target) =>
         : target;
 const choices = new WeakMap();
 
-export function downloadDialog(targets, preferred = '', node = state.node) {
+export function downloadDialog(targets, preferred = '', node = state.node, containers = {}) {
   const server = state.nodes.find((n) => n.id === node);
   if (!server?.local && /^0\.(0|1)\.|^0\.2\.0$/.test(server?.version))
     throw Error('Для выгрузки обновите агент до 0.2.1 или новее.');
@@ -50,13 +50,16 @@ export function downloadDialog(targets, preferred = '', node = state.node) {
   );
   choices.set($('#modal [data-form=download-logs]'), {
     targets,
+    containers,
     node,
     host: server?.snapshot?.host?.name || node,
   });
 }
-on('download-source', (id) => downloadDialog([id]));
+on('download-source', (id, b) =>
+  downloadDialog([id], '', state.node, { [id]: b.closest('[data-container]')?.dataset.container }),
+);
 onForm('download-logs', async (data, f) => {
-  const { node, host, targets } = choices.get(f);
+  const { node, host, targets, containers } = choices.get(f);
   const selected = data.source ? [data.source] : targets;
   if (!selected.every((t) => targets.includes(t))) throw Error('Выберите источник из списка.');
   const submit = f.querySelector('button[type=submit]');
@@ -71,7 +74,12 @@ onForm('download-logs', async (data, f) => {
         target.startsWith('systemd:') || target.startsWith('docker:')
           ? 'service-log-export'
           : 'log-export';
-      const result = await call(api, { target, lines: Number(data.lines) }, undefined, node);
+      const result = await call(
+        api,
+        { target, lines: Number(data.lines), container: containers[target] },
+        undefined,
+        node,
+      );
       if (!f.isConnected) return;
       const bytes = Uint8Array.from(atob(result.gzip), (c) => c.charCodeAt(0));
       truncated ||= result.truncated;

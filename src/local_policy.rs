@@ -391,7 +391,7 @@ pub fn advertised(node: &Value, op: &crate::permission::Op) -> bool {
         | "dependency-apply" => Apps,
         "dependency-branch" => return allowed(access, Connections) && allowed(access, GitWrite),
         "bind-domains" => return allowed(access, Apps) && allowed(access, Network),
-        "log-export" | "service-log-export" | "docker-logs" => Logs,
+        "log-export" | "service-log-export" | "service-log-read" | "docker-logs" => Logs,
         "migration-start" => Migration,
         "backup-create" | "backup-save" | "backup-refresh" | "backup-verify" | "backup-discard" => {
             Backups
@@ -1147,6 +1147,7 @@ mod tests {
             ),
             (
                 Task::Restart {
+                    expected: None,
                     target: "test".into(),
                 },
                 Services,

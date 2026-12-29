@@ -803,6 +803,7 @@ onForm('change-member-password', async (data) => {
   clearSession();
 });
 
+const viewLog = (id) => can('service-log-read', id) || can('service-log-export', id);
 const can = (name, id = '') =>
   allowed('node.' + name, id, ['overview', 'ssh-users'].includes(name));
 
@@ -810,13 +811,16 @@ export async function memberPage(signal) {
   const node = state.node;
   const apps = can('projects') ? await call('projects', {}, signal) : [];
   const p = apps.find((row) => row.id === state.id);
-  if (p && state.route === 'project-logs' && can('service-log-export', p.id))
+  if (p && state.route === 'project-logs' && viewLog(p.id))
     return logView(
       p.id,
       p.runtime.targets,
       html`<div class="actions">
         ${button('go', 'Назад к проектам', { id: 'overview' })}<b>${p.id}</b>
       </div>`,
+      node,
+      {},
+      p.id,
     );
   if (p && state.route === 'project-metrics' && can('history', p.id)) {
     const target = p.runtime.targets.includes(state.tab) ? state.tab : p.runtime.targets[0];
@@ -860,6 +864,7 @@ export async function memberPage(signal) {
           'node',
         )}
       </div>
+      ${allowed('node.services', '', true) ? button('go', 'Сервисы и контейнеры', { id: 'services', symbol: 'services' }) : ''}
       ${
         overview
           ? card(
@@ -903,7 +908,7 @@ export async function memberPage(signal) {
                   <div class="actions">
                     ${clientButton(row)}
                     ${row.runtime.targets.length && can('history', row.id) ? button('member-metrics', 'Метрики', { id: row.id }) : ''}
-                    ${row.runtime.targets.length && can('service-log-export', row.id) ? button('member-logs', 'Логи', { id: row.id }) : ''}
+                    ${row.runtime.targets.length && viewLog(row.id) ? button('member-logs', 'Логи', { id: row.id }) : ''}
                     ${
                       ['unknown', 'recovery'].includes(instanceState(row))
                         ? html`<small

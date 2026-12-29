@@ -45,7 +45,7 @@ module.exports = async function operationsReview(browser) {
     snapshot: {
       ts: now,
       host: { name: 'panel-fixture', cores: 1, total: 2 ** 30, capacity: 4 * 2 ** 30 },
-      privileges: { enabled: ['apps'] },
+      privileges: { enabled: ['apps', 'services'] },
     },
   };
   const history = {

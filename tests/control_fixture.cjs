@@ -106,6 +106,7 @@ const service = {
   name: 'weather',
   kind: 'docker',
   id: 'docker:weather',
+  docker: { id: 'b'.repeat(64), health: 'none', ports: [] },
   running: true,
   monitor: true,
   restart: true,
@@ -186,6 +187,7 @@ async function fixture(page) {
     ...service,
     name: 'mailer',
     id: 'docker:mailer',
+    docker: { id: 'e'.repeat(64), health: 'none', ports: [] },
     stack: 'letters',
     restart: false,
     manage: false,
@@ -540,6 +542,7 @@ async function fixture(page) {
     events: () => [],
     services: () => ({
       control: true,
+      docker_guard: true,
       items: [
         service,
         externalApp,
@@ -547,6 +550,7 @@ async function fixture(page) {
           ...service,
           name,
           id: 'docker:' + name,
+          docker: { id: (name === 'front' ? 'c' : 'd').repeat(64), health: 'none', ports: [] },
           managed_by: 'site:prod',
           restart: false,
         })),
@@ -554,6 +558,7 @@ async function fixture(page) {
       version: 0,
       warning: '',
     }),
+    'panel/probe-list': () => ({ items: [] }),
     'service-config': ({ id, manage }) => {
       if (id === externalApp.id) externalApp.manage = manage;
       return { ok: true };

@@ -390,6 +390,7 @@ async fn every_telegram_command_reads_its_own_source_without_revealing_the_envir
             stack: String::new(),
             policy: Default::default(),
             group: Default::default(),
+            docker: None,
         });
     db.audit("deploy", "release-27").await?;
     db.audit("alert", "memory threshold").await?;
