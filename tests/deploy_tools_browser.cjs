@@ -76,7 +76,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
         choices: [pkg('openssh-client'), git],
         updates: upgraded ? [] : [git],
       });
-    if (op === 'package-refresh') return send({ refreshed: ++refreshed });
+    if (op === 'package-refresh') return send({ refreshed: ++refreshed, status_failed: true });
     if (op === 'package-install-plan' || op === 'package-upgrade-plan') {
       if (d.component === 'smartmontools' && !refreshed) {
         expectMissingIndex();
@@ -102,7 +102,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     if (op === 'package-upgrade') {
       writes.push(d);
       upgraded = true;
-      return send({ applied: true });
+      return send({
+        operation_id: d.request_id,
+        operation: 'node.package-upgrade',
+        node: 'local',
+        state: 'done',
+        result: { applied: true, status_failed: true },
+      });
     }
     if (op === 'package-install') {
       writes.push(d);
@@ -111,7 +117,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
         await wait;
         installed = true;
       }
-      return send({ applied: true });
+      return send({ applied: true, audit_failed: true });
     }
     if (op === 'disk-overview') return send({ checked: 0, items: [] });
     if (op === 'disk-devices') {
@@ -181,6 +187,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await area.getByText('Установка и проверка').waitFor();
     unlock();
     await area.getByText('Компоненты готовы').waitFor();
+    assert.match(await area.innerText(), /Не удалось сохранить запись журнала/);
     assert.equal(writes.length, 1);
     assert.equal(writes[0].confirm, true);
     assert.equal(writes[0].plan, 'checked-openssh-client');
@@ -197,6 +204,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await by('[data-form=os-approve] [type=submit]').click();
     await area.getByText('Компоненты готовы').waitFor();
     assert.equal(writes.length, 2);
+    assert.match(await area.innerText(), /Не удалось сохранить состояние операции/);
     assert.deepEqual(writes.at(-1).packages, ['git:amd64']);
     assert.equal(writes.at(-1).plan, 'checked-git');
     await area.getByRole('button', { name: /Проверить обновления Git/ }).click();
@@ -232,11 +240,16 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
       .getByText(/smartmontools · amd64/)
       .waitFor();
     assert.equal(refreshed, 1);
+    assert.match(
+      await by('dialog').innerText(),
+      /Список обновлён.+Не удалось сохранить состояние операции/,
+    );
     assert.equal(writes.length, 2);
     await by('[data-form=os-approve] [type=submit]').click();
     await by('dialog')
       .getByText(/smartmontools установлен/)
       .waitFor();
+    assert.match(await by('dialog').innerText(), /Не удалось сохранить запись журнала/);
     await by('dialog')
       .getByText(/гипервизор/)
       .waitFor();

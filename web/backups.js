@@ -21,7 +21,7 @@ import {
   facts,
 } from './components.js';
 import { state, call, mutate, go, refresh, signedIn, backgroundRefresh } from './client.js';
-import { review } from './packages.js';
+import { confirmedMutation, review, writeWarning } from './packages.js';
 import { nodeName } from './targets.js';
 import { allowed } from './member-access.js';
 
@@ -470,7 +470,7 @@ export function installRestic(node, valid, back) {
       node,
       valid,
       back,
-      async apply(operation, payload) {
+      async apply(operation, payload, current) {
         dialog(
           'Установка restic',
           html`<div role="status" id="restic-progress">
@@ -478,22 +478,24 @@ export function installRestic(node, valid, back) {
           </div>`,
         );
         const progress = $('#restic-progress');
-        let note;
+        let note, answer;
         try {
-          const answer = await mutate(operation, payload, node);
-          if (answer.state === 'pending') note = 'Установка ожидает одобрения владельца.';
+          answer = await confirmedMutation(node, operation, payload);
+          if (!answer) note = 'Установка ожидает одобрения владельца.';
           else {
+            if (!current()) return;
             const result = await call('backup-status', {}, undefined, node);
             note = result.installed
               ? 'restic установлен.'
               : 'Пакет установлен, но исполнитель не нашёл /usr/bin/restic.';
           }
         } catch (e) {
-          note = e.message;
+          note = (answer ? 'Пакет установлен. Не удалось повторить проверку. ' : '') + e.message;
         }
-        if (!signedIn() || !valid()) return;
-        if (progress.isConnected) back();
-        toast(server + ' · ' + note);
+        if (!current()) return;
+        const message = server + ' · ' + writeWarning(answer, note);
+        if (progress.closest('#modal[open]')) back(message);
+        else toast(message);
       },
     },
   );
@@ -503,9 +505,10 @@ on('backup-install', (_, b) => {
   return installRestic(
     origin.node,
     () => origin.current(b),
-    () => {
+    (message) => {
       close();
       refresh();
+      if (message) toast(message);
     },
   );
 });

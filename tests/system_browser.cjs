@@ -61,6 +61,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
     bootChecks = 0;
   const delegated = (data, result, state = 'done') => ({
     operation_id: data.request_id,
+    operation: 'node.' + (probe?.op || 'server-reboot'),
+    node: 'local',
     state,
     result,
   });
@@ -80,6 +82,32 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
   };
   const paths =
     /\/(?:nodes\/local\/(?:package-[a-z-]+|system-boot|server-reboot)|panel\/app-update-[a-z-]+)$/;
+  // Hold a real UI request until a different dialog owns the same modal.
+  const whileReplaced = async (action, op) => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const url = new RegExp('/nodes/local/' + op + '$');
+    await page.route(
+      url,
+      async (route) => {
+        await held;
+        return route.fallback();
+      },
+      { times: 1 },
+    );
+    const original = await act(action).elementHandle();
+    try {
+      await Promise.all([page.waitForRequest(url), original.click()]);
+      if (action === 'confirm') await page.keyboard.press('Escape');
+      await act('package-sync').click();
+      await by('dialog').getByText('Обновить список пакетов?').waitFor();
+    } finally {
+      release();
+    }
+    await page.waitForFunction((b) => !b.hasAttribute('data-pending'), original);
+    assert.equal(await by('dialog[open] #modal-title').innerText(), 'Обновить список пакетов?');
+    await page.keyboard.press('Escape');
+  };
   await page.route(paths, (route) => {
     const op = route.request().url().split('/').pop();
     const data = route.request().postDataJSON();
@@ -176,6 +204,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
       case 'package-cancel':
         assert.equal(data.id, 'schedule');
         response.pending = null;
+        if (upgrades === 2) return send({});
         return send({ cancelled: true });
       case 'app-update-status':
         return send({ plan: wave });
@@ -243,6 +272,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
       { operation_id: 'another-id', state: 'done', result: { applied: true } },
     ])
       await checkReply('package-install', () => bad, install);
+    for (const missing of [{ operation: null }, { node: undefined }, { node: 'other' }])
+      await checkReply(
+        'package-install',
+        (data) => ({ ...delegated(data, { applied: true }), ...missing }),
+        install,
+      );
     await checkReply(
       'package-install',
       (data) => delegated(data, {}, 'pending'),
@@ -304,7 +339,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
     await by('dialog [name=impact]').check();
     await submit('os-approve');
     await act('package-cancel').click();
-    await act('confirm').click();
+    await whileReplaced('confirm', 'package-cancel');
     await act('package-cancel').waitFor({ state: 'detached' });
     assert.equal(upgrades, 1);
     // The second response is truncated after scheduling. The refreshed
@@ -322,6 +357,11 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
     await act('confirm').click();
     await act('package-cancel').waitFor({ state: 'detached' });
     assert.equal(upgrades, 2);
+    await by('#toast.visible').filter({ hasText: 'Отмена не подтверждена' }).waitFor();
+    assert.equal(await by('dialog[open] [data-action=confirm]').count(), 0);
+    await whileReplaced('reboot-review', 'system-boot');
+    assert.equal(bootChecks, 1);
+    assert.equal(reboots, 0);
     await act('reboot-review').click();
     await by('dialog [name=host]').fill('другой-сервер');
     await by('dialog [name=confirm]').check();
@@ -348,7 +388,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
       await by('#view [role=alert]').filter({ hasText: notice }).waitFor();
       assert(await act('reboot-review').isDisabled());
       assert.equal(reboots, i + 1);
-      assert.equal(bootChecks, [1, 3, 4, 6, 8][i]);
+      assert.equal(bootChecks, [2, 4, 5, 7, 9][i]);
     }
     system.restart = null;
     response.package_states = [

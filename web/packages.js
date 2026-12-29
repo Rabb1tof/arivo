@@ -35,10 +35,12 @@ import {
 const active = new Map();
 const failures = new Map();
 const reboots = new Map();
-function writeWarning(result) {
+let session = 0;
+export function writeWarning(result, message = '') {
   return [
-    result.audit_failed ? 'Не удалось сохранить запись журнала.' : '',
-    result.status_failed ? 'Не удалось сохранить состояние операции.' : '',
+    message,
+    result?.audit_failed === true ? 'Не удалось сохранить запись журнала.' : '',
+    result?.status_failed === true ? 'Не удалось сохранить состояние операции.' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -117,47 +119,57 @@ function inPackages(node) {
 const refused = (error) => error.apiError && !error.unknownOutcome && error.status < 500;
 const awaitingOwner = 'Запрос отправлен владельцу на подтверждение.';
 
-async function confirmedMutation(node, action, request) {
+// Owner actions, inline installers, decisions and inbox rows share the
+// executor's confirmation contract. Reboot identity is checked before use.
+export function confirmation(action, result) {
+  if (!result || typeof result !== 'object' || result.error) return '';
+  if (action === 'server-reboot')
+    return result.state === 'pending'
+      ? 'Запрос перезагрузки принят. Связь с сервером может прерваться.'
+      : '';
+  if ('state' in result && result.state !== 'done') return '';
+  if (action === 'package-cancel')
+    return result.cancelled === true ? 'Окно обслуживания отменено.' : '';
+  if (action === 'package-refresh')
+    return Number.isSafeInteger(result.refreshed) && result.refreshed > 0 ? 'Список обновлён.' : '';
+  if (!['package-install', 'package-upgrade', 'package-configure'].includes(action)) return '';
+  const flags = ['scheduled', 'applied', 'unchanged'];
+  if (
+    flags.some((key) => key in result && typeof result[key] !== 'boolean') ||
+    flags.filter((key) => result[key] === true).length !== 1
+  )
+    return '';
+  if (result.scheduled) return action === 'package-upgrade' ? 'Окно обслуживания сохранено.' : '';
+  if (action === 'package-configure') return 'Настройка завершена. Состояние dpkg проверено.';
+  return result.unchanged ? 'Пакеты уже установлены.' : 'Пакеты установлены. Версии проверены.';
+}
+
+export async function confirmedMutation(node, action, request) {
   const id = requestId();
-  const reply = await mutate(action, request, node, { requestId: id });
   const invalid = Error(
     'Нет подтверждения результата. Проверьте состояние сервера перед повтором.',
   );
+  let reply;
+  try {
+    reply = await mutate(action, request, node, { requestId: id });
+  } catch (error) {
+    if (refused(error)) throw error;
+    throw invalid;
+  }
   if (!reply || typeof reply !== 'object' || reply.error) throw invalid;
   const delegated = 'operation_id' in reply;
   if (delegated) {
-    if (
-      reply.operation_id !== id ||
-      (reply.operation && reply.operation !== 'node.' + action) ||
-      (reply.node && reply.node !== node)
-    )
+    if (reply.operation_id !== id || reply.operation !== 'node.' + action || reply.node !== node)
       throw invalid;
     if (reply.state === 'pending') return null;
     if (reply.state !== 'done') throw invalid;
   }
   const result = delegated ? reply.result : reply;
-  if (!result || typeof result !== 'object' || result.error) throw invalid;
+  if (!confirmation(action, result)) throw invalid;
   if (action === 'server-reboot') {
     // The delegate's receipt omits the private boot identifier. A direct
     // acknowledgement must always confirm the reviewed boot.
-    if (
-      result.state !== 'pending' ||
-      !request.boot ||
-      ((!delegated || 'boot' in result) && result.boot !== request.boot)
-    )
-      throw invalid;
-    return result;
-  }
-  if ('state' in result && result.state !== 'done') throw invalid;
-  if (action === 'package-refresh') {
-    if (!Number.isSafeInteger(result.refreshed) || result.refreshed <= 0) throw invalid;
-  } else {
-    const flags = ['scheduled', 'applied', 'unchanged'];
-    if (
-      flags.some((key) => key in result && typeof result[key] !== 'boolean') ||
-      flags.filter((key) => result[key] === true).length !== 1 ||
-      (result.scheduled && action !== 'package-upgrade')
-    )
+    if (!request.boot || ((!delegated || 'boot' in result) && result.boot !== request.boot))
       throw invalid;
   }
   return result;
@@ -197,6 +209,7 @@ async function runPackage(node, action, request) {
   }
 }
 window.addEventListener('session-ended', () => {
+  session++;
   active.clear();
   failures.clear();
   reboots.clear();
@@ -643,18 +656,23 @@ onForm('os-preview', async (d, f) => {
 const packageActions = new WeakMap();
 on('os-back', (_, b) => packageActions.get(b)?.());
 on('os-retry-index', (_, b) => packageActions.get(b)?.());
-export async function review(mode, request, inline = null) {
+export async function review(mode, request, inline = null, warning = '') {
   const node = inline?.node || state.node;
   const configure = mode === 'configure';
-  const login = state.owner,
+  const started = session,
+    login = state.owner,
     member = state.member;
   const valid = () =>
+    signedIn() &&
+    session === started &&
     (inline ? inline.valid() : node === state.node) &&
     (!configure || (owner() && !inline && state.owner === login && state.member === member));
   if (!valid()) throw Error('Проверьте выбранный сервер и права владельца.');
+  const status = warning ? html`<p class="warn" role="alert">${warning}</p>` : '';
   dialog(
     'Проверка пакетов',
-    html`<div id="os-wait" role="status">Менеджер пакетов проверяет версии и зависимости…</div>`,
+    html`${status}
+      <div id="os-wait" role="status">Менеджер пакетов проверяет версии и зависимости…</div>`,
   );
   const marker = $('#os-wait');
   const footer = (canApply, offerIndex = false) =>
@@ -662,10 +680,10 @@ export async function review(mode, request, inline = null) {
       ${inline?.back ? button('os-back', 'Назад') : button('close', canApply ? 'Отмена' : 'Закрыть')}
       ${offerIndex && inline?.back && mode === 'install' ? button('os-retry-index', 'Обновить список из репозиториев', { symbol: 'rotate' }) : ''}
     </div>`;
-  function actions() {
-    const back = $('#modal [data-action=os-back]');
-    const index = $('#modal [data-action=os-retry-index]');
-    if (back) packageActions.set(back, inline.back);
+  function actions(holder) {
+    const back = holder.querySelector('[data-action=os-back]');
+    const index = holder.querySelector('[data-action=os-retry-index]');
+    if (back) packageActions.set(back, () => valid() && inline.back());
     if (index)
       packageActions.set(index, () =>
         confirmAction(
@@ -682,21 +700,21 @@ export async function review(mode, request, inline = null) {
             const progress = $('#os-index-progress');
             try {
               const answer = await confirmedMutation(node, 'package-refresh', {});
-              if (!progress.isConnected || !valid()) return;
+              if (!progress.closest('#modal[open]') || !valid()) return;
               if (!answer) {
                 progress.textContent = awaitingOwner;
                 return;
               }
-              if (writeWarning(answer)) toast('Список обновлён. ' + writeWarning(answer));
-              return review(mode, request, inline);
+              const notice = writeWarning(answer);
+              return review(mode, request, inline, notice && 'Список обновлён. ' + notice);
             } catch (e) {
-              if (progress.isConnected)
-                paint(
-                  progress,
-                  html`<p role="alert">${e.message}</p>
-                    ${footer(false, true)}`,
-                );
-              actions();
+              if (!progress.closest('#modal[open]') || !valid()) return;
+              paint(
+                progress,
+                html`<p role="alert">${e.message}</p>
+                  ${footer(false, refused(e))}`,
+              );
+              actions(progress);
             }
           },
           'primary',
@@ -708,17 +726,18 @@ export async function review(mode, request, inline = null) {
   try {
     r = await call(op + '-plan', request, undefined, node);
   } catch (e) {
-    if (marker.isConnected) {
+    if (marker.closest('#modal[open]') && valid()) {
       dialog(
         'Не удалось построить план',
-        html`<p role="alert">${e.message}</p>
+        html`${status}
+          <p role="alert">${e.message}</p>
           ${footer(false, true)}`,
       );
-      actions();
+      actions($('#modal'));
     }
     return;
   }
-  if (!marker.isConnected) return;
+  if (!marker.closest('#modal[open]')) return;
   if (!valid()) {
     marker.textContent = 'Изменился сервер или способ запуска. Проверьте компоненты заново.';
     return;
@@ -739,7 +758,7 @@ export async function review(mode, request, inline = null) {
   dialog(
     'План · ' + nodeName(state.nodes.find((n) => n.id === node) || { id: node }),
     html`<div class="col">
-      ${r.blocked.map((s) => html`<p class="warn" role="alert">${s}</p>`)}
+      ${status} ${r.blocked.map((s) => html`<p class="warn" role="alert">${s}</p>`)}
       ${configure && r.changes.length ? html`<p>dpkg выполнит сценарии уже распакованных пакетов и обработает ожидающие триггеры. Загрузки и обновления версий нет. Источник локальных файлов повторно не проверяется. Подтверждайте только известные изменения.</p>` : ''}
       ${!r.changes.length && !r.blocked.length ? html`<p>${configure ? 'Незавершённых изменений нет.' : 'Выбранная версия уже установлена. Изменений не требуется.'}</p>` : ''}
       ${groups.map(([label, dependency]) => {
@@ -791,7 +810,7 @@ export async function review(mode, request, inline = null) {
       ${footer(canApply, !!r.blocked.length)}
     </div>`,
   );
-  actions();
+  actions($('#modal'));
   if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request, inline, valid });
 }
 onForm('os-approve', async (d, f) => {
@@ -812,36 +831,48 @@ onForm('os-approve', async (d, f) => {
     confirm: true,
     impact: !!d.impact,
   };
-  if (inline) return inline.apply(op, payload);
+  if (inline) return inline.apply(op, payload, valid);
   const reply = await runPackage(node, op, payload);
   if (!reply || !valid()) return;
-  if (writeWarning(reply)) return toast('Операция выполнена. ' + writeWarning(reply));
-  if (op === 'package-configure') return toast('Настройка завершена. Состояние dpkg проверено.');
-  toast(
-    reply.scheduled
-      ? 'Окно обслуживания сохранено'
-      : reply.unchanged
-        ? 'Пакеты уже установлены'
-        : 'Пакеты установлены. Версии проверены.',
-  );
+  toast(writeWarning(reply, confirmation(op, reply)));
 });
-on('package-cancel', (id) => {
+on('package-cancel', (id, source) => {
   const node = state.node;
+  const started = session;
+  const current = () => started === session && signedIn() && source.isConnected && inPackages(node);
   return confirmAction(
     'Отменить окно обслуживания?',
     'Ожидающие обновления на сервере ' + target() + ' не запустятся.',
     'Отменить обновление',
     async () => {
-      if (node !== state.node) throw Error('Сервер изменился. Проверьте окно заново.');
-      await mutate('package-cancel', { id, confirm: true }, node);
-      if (node === state.node) refresh();
+      if (!current()) throw Error('Сервер изменился. Проверьте окно заново.');
+      try {
+        const result = await confirmedMutation(node, 'package-cancel', { id, confirm: true });
+        if (!current()) return;
+        if (!result) toast(awaitingOwner);
+        else if (writeWarning(result))
+          toast(writeWarning(result, confirmation('package-cancel', result)));
+      } catch (error) {
+        if (!current()) return;
+        if (refused(error)) throw error;
+        toast('Отмена не подтверждена. Сверьте окно обслуживания перед повтором.');
+      }
+      backgroundRefresh();
     },
   );
 });
-on('reboot-review', async () => {
+on('reboot-review', async (_, source) => {
   const node = state.node;
-  const system = await call('system-boot');
-  if (node !== state.node) return;
+  const started = session;
+  const current = () => started === session && signedIn() && source.isConnected && inPackages(node);
+  let system;
+  try {
+    system = await call('system-boot');
+  } catch (error) {
+    if (current() && !$('#modal').open) throw error;
+    return;
+  }
+  if (!current() || $('#modal').open) return;
   if (
     system.pending ||
     system.restart?.state === 'pending' ||
@@ -869,11 +900,11 @@ on('reboot-review', async () => {
       'Запросить перезагрузку',
     ),
   );
-  plans.set($('[data-form=reboot-approve]'), { node, system });
+  plans.set($('[data-form=reboot-approve]'), { node, system, current });
 });
 onForm('reboot-approve', async (d, f) => {
-  const { node, system } = plans.get(f);
-  if (!d.confirm || node !== state.node || d.host !== system.hostname)
+  const { node, system, current } = plans.get(f);
+  if (!d.confirm || !current() || d.host !== system.hostname)
     throw Error('Сверьте имя сервера и подтвердите время простоя.');
   if (reboots.get(node)?.boot === system.boot) throw Error('Сначала проверьте состояние сервера.');
   const request = { boot: system.boot, checking: true };
@@ -888,31 +919,33 @@ onForm('reboot-approve', async (d, f) => {
     if (!reply) {
       reboots.delete(node);
       if (f.isConnected) close();
-      return toast(awaitingOwner);
+      if (current()) toast(awaitingOwner);
+      return;
     }
     request.message = writeWarning(reply);
-    if (node === state.node)
+    if (current())
       toast('Перезагрузка запрошена. Связь прервётся примерно через 15 секунд. ' + request.message);
   } catch (error) {
     if (reboots.get(node) !== request) return;
     if (refused(error)) {
       reboots.delete(node);
+      if (!current()) return;
       throw error;
     }
     // The reply may have been lost after systemd accepted the request.
     // Only read the original node. Never submit another reboot to reconcile.
     if (f.isConnected) close();
     request.message = 'Нет подтверждения перезагрузки. Проверьте состояние сервера перед повтором.';
-    if (node === state.node) toast(request.message);
-    const current = await call('system-boot', {}, undefined, node).catch(() => null);
-    if (current?.boot && current.boot !== system.boot)
+    if (current()) toast(request.message);
+    const observed = await call('system-boot', {}, undefined, node).catch(() => null);
+    if (observed?.boot && observed.boot !== system.boot)
       request.message = 'Сервер уже вернулся после перезагрузки.';
-    else if (current?.restart?.state === 'pending' && current.restart.boot === system.boot)
+    else if (observed?.restart?.state === 'pending' && observed.restart.boot === system.boot)
       request.message =
         'Сервер ожидает перезагрузку. Связь может прерваться. Не повторяйте команду.';
   }
   if (reboots.get(node) !== request) return;
   request.checking = false;
   if (f.isConnected) close();
-  if (node === state.node) refresh();
+  if (current()) backgroundRefresh();
 });

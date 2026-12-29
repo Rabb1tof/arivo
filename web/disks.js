@@ -14,8 +14,8 @@ import {
   toast,
   empty,
 } from './components.js';
-import { state, call, mutate, refresh, signedIn } from './client.js';
-import { review } from './packages.js';
+import { state, call, mutate, refresh } from './client.js';
+import { confirmedMutation, review, writeWarning } from './packages.js';
 
 const missing = 'Нет данных';
 const fmt = (n) => (n == null ? missing : bytes(n));
@@ -339,7 +339,7 @@ on('smart-install', () => {
       back: () => {
         if (valid()) anchor.click();
       },
-      async apply(op, payload) {
+      async apply(op, payload, current) {
         dialog(
           'Диагностика дисков',
           html`<p id="smart-progress" role="status">
@@ -348,29 +348,32 @@ on('smart-install', () => {
         );
         const progress = $('#smart-progress');
         const status = (message, error = false) => {
-          if (!signedIn() || node !== state.node) return;
-          if (!progress.isConnected) return toast(message);
+          if (!current()) return;
+          if (!progress.closest('#modal[open]')) return toast(message);
           progress.setAttribute('role', error ? 'alert' : 'status');
           progress.textContent = message;
         };
-        let installed = false;
+        let installed;
         try {
-          const result = await mutate(op, payload, node);
-          if (result.state === 'pending')
-            return status('Запрос отправлен владельцу на подтверждение.');
-          installed = true;
-          if (!valid()) return;
-          status('Пакет установлен. Повторно проверяем SMART…');
+          installed = await confirmedMutation(node, op, payload);
+          if (!installed) return status('Запрос отправлен владельцу на подтверждение.');
+          if (!current()) return;
+          status(writeWarning(installed, 'Пакет установлен. Повторно проверяем SMART…'));
           const report = await mutate('disk-devices', {}, node);
-          if (!valid()) return;
-          const note = report.supported
+          if (!current()) return;
+          const message = report.supported
             ? 'smartmontools установлен. Проверка завершена.'
             : 'Пакет установлен, но smartctl не найден в /usr/sbin. Проверьте состав пакета.';
-          if (progress.isConnected) devicesReport(report, note);
+          const note = writeWarning(installed, message);
+          if (progress.closest('#modal[open]')) devicesReport(report, note);
           else toast(note);
         } catch (error) {
           status(
-            (installed ? 'Пакет установлен. Не удалось повторить проверку. ' : '') + error.message,
+            writeWarning(
+              installed,
+              (installed ? 'Пакет установлен. Не удалось повторить проверку. ' : '') +
+                error.message,
+            ),
             true,
           );
         }

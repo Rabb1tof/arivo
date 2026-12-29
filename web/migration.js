@@ -54,7 +54,7 @@ function destination({ candidates }, selected) {
     </select>
   </label>`;
 }
-export function migrationForm(context) {
+export function migrationForm(context, packageMessage = '') {
   const { app, source, candidates } = context;
   const draft = context.draft || {};
   const sourceIssue = transferIssue(state.nodes.find((n) => n.id === source));
@@ -76,6 +76,7 @@ export function migrationForm(context) {
           хранилища всех служб. Для анонимных томов сначала перенесите данные в именованные.
         </p>
         ${destination(context, selected)}
+        ${packageMessage ? html`<p class="break" role="status">${packageMessage}</p>` : ''}
         <div data-restic-check role="status" class="col" hidden></div>
         ${
           upgrade
@@ -195,8 +196,8 @@ on('migration-restic', (node, b) => {
     throw Error('Выберите сервер заново.');
   const view = $('#view').firstElementChild;
   const valid = () => signedIn() && state.node === ctx.source && view?.isConnected;
-  return installRestic(node, valid, () => {
-    if (valid()) migrationForm({ ...ctx, draft });
+  return installRestic(node, valid, (message) => {
+    if (valid()) migrationForm({ ...ctx, draft }, message);
   });
 });
 

@@ -38,6 +38,7 @@ import {
 import { state, panel, call, mutate, refresh, go, clearSession, signedIn } from './client.js';
 import { stopMessage } from './infrastructure.js';
 import { nodeName } from './targets.js';
+import { confirmation, writeWarning } from './packages.js';
 
 import {
   roles,
@@ -1138,8 +1139,30 @@ function placementReview(row) {
     ? row.summary
     : null;
 }
+const systemRequest = (row) =>
+  /^node\.(server-reboot|package-(install|upgrade|refresh|cancel))$/.test(row?.operation);
+const verifySystem = {
+  label: messageState.unknown,
+  text: 'Нет подтверждения результата. Сверьте состояние сервера. Не повторяйте команду.',
+  warning: true,
+};
+function systemNotice(row) {
+  if (!systemRequest(row)) return null;
+  if (row.state === 'unknown') return verifySystem;
+  if (row.state !== 'done') return null;
+  const action = row.operation.slice(5);
+  const message = confirmation(action, row.result);
+  if (!message) return verifySystem;
+  const reboot = action === 'server-reboot';
+  return {
+    label: reboot ? 'Запрос принят' : row.result.scheduled ? 'Запланировано' : messageState.done,
+    text: writeWarning(row.result, message),
+    warning: reboot || !!writeWarning(row.result),
+  };
+}
 function notice(row) {
   const { messages, happened } = noticeContent(row);
+  const system = systemNotice(row);
   const [main, ...lines] = messages;
   const titleText = abbreviate(main),
     detail = lines.slice(0, 2).map(abbreviate);
@@ -1155,7 +1178,7 @@ function notice(row) {
     ? 'Требует решения'
     : row.destination === 'ssh-users'
       ? 'SSH'
-      : category[row.kind] || messageState[row.state] || 'Операция';
+      : system?.label || category[row.kind] || messageState[row.state] || 'Операция';
   const meta = [
     row.actor,
     placementReview(row)?.['Инстанс'] ||
@@ -1178,6 +1201,7 @@ function notice(row) {
         >
       </div>
       <b class="break">${titleText}</b>
+      ${system ? html`<small class="break ${system.warning ? 'warn' : ''}">${system.text}</small>` : ''}
       ${detail.map((line) => html`<span class="notice-line break">${line}</span>`)}
       ${meta ? html`<small class="break">${meta}</small>` : ''}
       ${row.resource ? html`<code class="break">${abbreviate(row.resource)}</code>` : ''}
@@ -1382,6 +1406,8 @@ on('review-op', (id) => {
     expireApproval($('#modal [data-action=decide-yes]').closest('.col'), row.expires);
 });
 function impact(row) {
+  if (row.operation === 'node.server-reboot')
+    return 'После подтверждения сервер перезагрузится. Работа приложений и связь с сервером прервутся.';
   if (row.operation === 'panel.invite')
     return 'Панель откроет порт приёма агентов. Только вы увидите одноразовый код в этом окне. Не закрывайте его до получения кода.';
   if (row.operation === 'panel.disable-fleet')
@@ -1438,6 +1464,8 @@ function impact(row) {
 }
 async function decide(id, approve) {
   const plan = lastInbox?.items.find((r) => r.operation_id === id);
+  const system = approve && systemRequest(plan);
+  const session = grantSession;
   const client = plan?.operation?.startsWith('node.client-');
   if (client && approve && Date.now() >= plan.expires * 1000)
     throw Error('План истёк. Обновите список.');
@@ -1447,8 +1475,31 @@ async function decide(id, approve) {
       ? watchClientIssue(plan.node, plan.resource, buttons[0])
       : null;
   buttons.forEach((b) => (b.disabled = true));
+  const report = ({ text, warning }) => {
+    if (!signedIn() || session !== grantSession) return;
+    if (!buttons[0]?.isConnected || !$('#modal').open)
+      return toast(title(plan.node) + ' · ' + text);
+    dialog(
+      plan.title,
+      html`<div class="col">
+        <b class="break">${title(plan.node)}</b>
+        <p role="${warning ? 'alert' : 'status'}">${text}</p>
+        ${button('inbox', 'К уведомлениям')}
+      </div>`,
+    );
+    refreshBell();
+  };
   try {
     const result = await panel('decision', { id, approve });
+    if (system) {
+      if (
+        result?.operation_id !== id ||
+        result.node !== plan.node ||
+        result.operation !== plan.operation
+      )
+        return report(verifySystem);
+      return report(systemNotice(result) || verifySystem);
+    }
     if (result?.state === 'unknown')
       toast(result.result?.error || 'Проверьте фактический результат. Не повторяйте команду.');
     const reveal = track?.(result?.node === plan?.node ? result.one_time : null);
@@ -1470,6 +1521,9 @@ async function decide(id, approve) {
     await inbox('pending');
   } catch (error) {
     track?.(null);
+    if (system && (!signedIn() || session !== grantSession)) return;
+    if (system && (!error.apiError || error.status >= 500 || error.unknownOutcome))
+      return report(verifySystem);
     if (!client || !approve) throw error;
     if (!buttons[0]?.isConnected || !$('#modal').open) return;
     dialog(
