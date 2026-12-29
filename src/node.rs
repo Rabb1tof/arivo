@@ -303,11 +303,21 @@ impl Node {
                 .await;
         }
         if action == "software-snapshot" {
-            let _slot = self
-                .checks
-                .try_acquire()
-                .context("Уже выполняется проверка на этом узле")?;
-            return crate::software::collect(self).await;
+            let scheduled = data["defer_if_busy"] == true;
+            let _slot = match self.checks.try_acquire() {
+                Err(tokio::sync::TryAcquireError::NoPermits) if scheduled => {
+                    return Ok(json!({"deferred":"checks"}));
+                }
+                slot => slot.context("Уже выполняется проверка на этом узле")?,
+            };
+            let scan = crate::software::collect(self).await?;
+            // Only a refusal before collect may be retried by the scheduler.
+            // Keep the executor's payload separate from that signal.
+            return Ok(if scheduled {
+                json!({"snapshot":scan})
+            } else {
+                scan
+            });
         }
         if action == "dependency-branch-plan" {
             let _slot = self

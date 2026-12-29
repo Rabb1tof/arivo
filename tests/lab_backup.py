@@ -62,6 +62,10 @@ def rehearse(panel, app, sql=False, after_snapshot=None):
         assert "sqlite-1.db" in saved["exports"]
     request = dict(id=key, snapshot=saved["snapshot"], destination=proof["destination"], confirm=True)
     mutate(panel, "backup-verify", **(request | {"id":"another:prod"}), expected=400)
+    selected = panel.node("backup-status", {"id": key, "snapshot": saved["snapshot"], "limit": 1})
+    assert selected["destination"] == proof["destination"]
+    assert selected["items"][0]["snapshot"] == saved["snapshot"]
+    assert selected["items"][0]["keep_allowed"] is True
     result = mutate(panel, "backup-verify", keep=True, **request)
     assert result["item"]["checked"] >= saved["created"]
     checked = result["item"]["verification"]

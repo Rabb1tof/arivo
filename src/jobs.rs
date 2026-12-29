@@ -435,32 +435,58 @@ impl std::fmt::Display for SkippedScan {
 }
 impl std::error::Error for SkippedScan {}
 
-async fn scheduled_scan(s: &Web, j: &Job, id: &str, source: &str) -> Result<Value> {
+async fn scheduled_scan(
+    s: &Web,
+    j: &Job,
+    id: &str,
+    source: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Value> {
+    use tokio::time::{Instant, sleep_until, timeout_at};
+    const BUSY: SkippedScan = SkippedScan("Проверка пропущена. Сервер занят более пяти минут");
     // At most one occurrence per saved job can wait on this node. Manual
     // scans keep the immediate busy response and other nodes remain independent.
-    let permit = tokio::time::timeout(
-        Duration::from_secs(300),
-        scan_slot(s, id).await.acquire_owned(),
-    )
-    .await
-    .context(SkippedScan(
-        "Проверка пропущена. Сервер занят более пяти минут",
-    ))??;
-    let latest = s.node.db.load::<Job>(&j.key()).await?;
-    ensure!(
-        latest.is_some_and(|job| !job.paused
-            && job.running == j.running
-            && job.revision == j.revision
-            && job.boot == Some(s.maintenance.boot)
-            && job.targets.iter().any(|target| target == id)),
-        SkippedScan("Проверка пропущена. Задание изменено или приостановлено")
-    );
-    let node = target(s, id).await?;
-    ensure!(
-        node["online"] == true && node["control"] == true,
-        "Сервер недоступен для проверки"
-    );
-    scan_reserved(s, id, source, j.notify, permit).await
+    let _hold = timeout_at(deadline, scan_slot(s, id).await.acquire_owned())
+        .await
+        .context(BUSY)??;
+    let checks = if id == "local" {
+        Some(
+            timeout_at(deadline, s.node.checks.acquire())
+                .await
+                .context(BUSY)??,
+        )
+    } else {
+        None
+    };
+    let mut pause = Duration::from_millis(250);
+    let (node, snapshot) = loop {
+        ensure!(Instant::now() < deadline, BUSY);
+        let node = scan_target(s, id, source).await?;
+        let latest = s.node.db.load::<Job>(&j.key()).await?;
+        ensure!(
+            latest.is_some_and(|job| !job.paused
+                && job.running == j.running
+                && job.revision == j.revision
+                && job.boot == Some(s.maintenance.boot)
+                && job.targets.iter().any(|target| target == id)),
+            SkippedScan("Проверка пропущена. Задание изменено или приостановлено")
+        );
+        ensure!(Instant::now() < deadline, BUSY);
+        if checks.is_some() {
+            break (node, crate::software::collect(&s.node).await?);
+        }
+        // Older agents return a bare scan. Never repeat an error or an
+        // unconfirmed response, only a refusal before the agent started.
+        let mut reply = command(s, id, "software-snapshot", json!({"defer_if_busy":true})).await?;
+        if reply != json!({"deferred":"checks"}) {
+            let snapshot = reply.get_mut("snapshot").map(Value::take).unwrap_or(reply);
+            break (node, snapshot);
+        }
+        sleep_until(deadline.min(Instant::now() + pause)).await;
+        pause = (pause * 2).min(Duration::from_secs(5));
+    };
+    drop(checks);
+    scan_reserved(s, &node, source, j.notify, snapshot).await
 }
 
 async fn one(
@@ -631,7 +657,8 @@ async fn one(
                 &j.source
             };
             let v = if scheduled {
-                scheduled_scan(s, j, id, src).await?
+                let until = tokio::time::Instant::now() + Duration::from_secs(300);
+                scheduled_scan(s, j, id, src, until).await?
             } else {
                 scan(s, id, src, j.notify).await?
             };
@@ -995,36 +1022,7 @@ pub(super) async fn tick(s: &Web, minute: i64) -> Result<()> {
         let state = s.rollout.call("release", json!({})).await?;
         if state["release"]["configured"] == true {
             let new = s.rollout.call("check-release", json!({})).await?;
-            let ver = field(&new["release"], "available");
-            let previous = db
-                .load::<String>("notified-panel-version")
-                .await?
-                .unwrap_or_default();
-            if !ver.is_empty()
-                && ver != previous
-                && new["nodes"]
-                    .as_array()
-                    .is_some_and(|r| r.iter().any(|n| n["update_available"] == true))
-            {
-                let label = if crate::update::preview(ver) {
-                    "Предрелиз Arivo"
-                } else {
-                    "Обновление Arivo"
-                };
-                let message = format!("{label} · {ver}");
-                s.notify
-                    .scheduled(
-                        db,
-                        "local",
-                        "updates",
-                        "panel-update-alert".into(),
-                        json!(ver),
-                        message.clone(),
-                    )
-                    .await?;
-                db.audit("update", message).await?;
-                db.save("notified-panel-version", &ver).await?;
-            }
+            announce_panel(s, &new, false).await?;
         }
     }
     Ok(())

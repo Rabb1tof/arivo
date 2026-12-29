@@ -37,6 +37,8 @@ type Positions = [Option<Position>; 2];
 #[serde(deny_unknown_fields)]
 struct Cursor {
     directories: Option<Positions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    images: Option<Position>,
     skip: usize,
     batch: Option<String>,
 }
@@ -77,6 +79,14 @@ impl Default for Policy {
 impl Policy {
     fn positions(&self) -> Option<&Positions> {
         self.cursor.as_ref()?.directories.as_ref()
+    }
+
+    fn image_position(&self) -> Option<&Position> {
+        self.cursor.as_ref()?.images.as_ref()
+    }
+
+    fn continuing(&self) -> bool {
+        self.positions().is_some() || self.image_position().is_some()
     }
 
     fn submitted(value: &Value) -> Result<Self> {
@@ -392,7 +402,7 @@ fn discover_files(
         (2, "cache", &[".part", ".tmp"][..]),
     ] {
         let resume = rules.positions().and_then(|c| c[kind / 2].as_ref());
-        if rules.positions().is_some() && resume.is_none() {
+        if rules.continuing() && resume.is_none() {
             continue;
         }
         if !rules.selected[kind] {
@@ -486,7 +496,7 @@ fn discover_files(
             CHANGED
         );
     }
-    if rules.positions().is_some() || !rules.selected[2] && !rules.selected[3] {
+    if rules.continuing() || !rules.selected[2] && !rules.selected[3] {
         return Ok(out);
     }
     for dir in directories(&root.join("instances"))? {
@@ -658,27 +668,44 @@ fn referenced_images(root: &Path) -> Result<BTreeSet<String>> {
     for dir in directories(&root.join("instances"))? {
         for rel in directories(&dir)? {
             let image = rel.join("image");
-            if image.try_exists()? {
+            if image.is_symlink() || image.try_exists()? {
                 let id = String::from_utf8(read_limited(&image, 128)?)?;
-                referenced.insert(id.trim().to_owned());
+                referenced.insert(id.trim().to_ascii_lowercase());
             }
             let pins = rel.join("compose-images.json");
-            if pins.try_exists()? {
+            if pins.is_symlink() || pins.try_exists()? {
                 let images: BTreeMap<String, String> =
                     serde_json::from_slice(&read_limited(&pins, 64 * 1024)?)?;
-                referenced.extend(images.into_values());
+                referenced.extend(images.into_values().map(|id| id.to_ascii_lowercase()));
             }
         }
     }
+    ensure!(
+        referenced.iter().all(|id| crate::versions::image_id(id)),
+        "Повреждена ссылка на образ сохранённого релиза. Сверьте инстансы до очистки"
+    );
     Ok(referenced)
 }
 
-async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
-    if !Path::new("/var/run/docker.sock").exists() {
-        return Ok(vec![]);
+async fn images(
+    rules: &Policy,
+    root: &Path,
+    next: &mut Option<Position>,
+) -> Result<(Vec<Candidate>, Option<String>)> {
+    const LIMIT: usize = 64;
+    const CHANGED: &str =
+        "Список образов, ссылки релизов или правила изменились. Начните просмотр заново";
+    let socket = Path::new("/var/run/docker.sock");
+    #[cfg(test)]
+    let socket = crate::runtime::lifecycle_tests::SANDBOX
+        .try_with(|dir| dir.join("docker.sh"))
+        .unwrap_or_else(|_| socket.to_owned());
+    if !socket.exists() {
+        ensure!(rules.image_position().is_none(), CHANGED);
+        return Ok((vec![], None));
     }
     let ids = output(
-        program("/usr/bin/docker").args([
+        crate::containers::docker().args([
             "image",
             "ls",
             "--no-trunc",
@@ -693,13 +720,52 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
     )
     .await?;
     let referenced = referenced_images(root)?;
+    // Docker does not guarantee a stable order. Filter inexpensive local
+    // receipts before budgeting the per-image daemon queries.
+    let listed = std::str::from_utf8(&ids)?.lines().collect::<BTreeSet<_>>();
+    ensure!(
+        listed
+            .iter()
+            .all(|id| crate::versions::image_id(id) && !id.bytes().any(|b| b.is_ascii_uppercase())),
+        "Не удалось проверить список образов Docker"
+    );
+    let mut basis = rules.clone();
+    basis.cursor = None;
+    let stamp = |offset: usize| -> Result<_> {
+        Ok(digest(serde_json::to_vec(&(
+            "images",
+            &basis,
+            &listed,
+            &referenced,
+            offset,
+        ))?))
+    };
+    let candidates: Vec<_> = listed
+        .iter()
+        .copied()
+        .filter(|id| !referenced.contains(*id))
+        .collect();
+    let offset = if let Some(position) = rules.image_position() {
+        let n = position.offset.parse::<usize>().context(CHANGED)?;
+        ensure!(
+            n > 0 && n < candidates.len() && n.is_multiple_of(LIMIT) && position.stamp == stamp(n)?,
+            CHANGED
+        );
+        n
+    } else {
+        0
+    };
+    let end = (offset + LIMIT).min(candidates.len());
+    if end < candidates.len() {
+        *next = Some(Position {
+            offset: end.to_string(),
+            stamp: stamp(end)?,
+        });
+    }
     let mut rows = vec![];
-    for id in std::str::from_utf8(&ids)?.lines().take(500) {
-        if !id.starts_with("sha256:") || id.len() != 71 || referenced.contains(id) {
-            continue;
-        }
+    for &id in &candidates[offset..end] {
         let used = output(
-            program("/usr/bin/docker").args([
+            crate::containers::docker().args([
                 "ps",
                 "--all",
                 "--quiet",
@@ -714,7 +780,7 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
             continue;
         }
         let raw = output(
-            program("/usr/bin/docker").args([
+            crate::containers::docker().args([
                 "image",
                 "inspect",
                 "--format",
@@ -725,9 +791,10 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
             4096,
         )
         .await?;
-        let Some((date, size)) = std::str::from_utf8(&raw)?.trim().split_once(' ') else {
-            continue;
-        };
+        let (date, size) = std::str::from_utf8(&raw)?
+            .trim()
+            .split_once(' ')
+            .context("Не удалось проверить возраст и размер образа Docker")?;
         let days = (now()
             - time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)?
                 .unix_timestamp())
@@ -745,7 +812,7 @@ async fn images(rules: &Policy, root: &Path) -> Result<Vec<Candidate>> {
             })
         }
     }
-    Ok(rows)
+    Ok((rows, Some(stamp(offset)?)))
 }
 pub async fn execute(root: &Path, rules: Policy, confirm: Option<String>) -> Result<Value> {
     selected(root, rules, confirm, None).await
@@ -818,7 +885,8 @@ async fn inspect_and_apply(
                     .directories
                     .as_ref()
                     .is_none_or(|dirs| dirs.iter().any(Option::is_some))
-                && (cursor.directories.is_some() || cursor.skip > 0)
+                && (cursor.images.is_none() || rules.selected[1])
+                && (rules.continuing() || cursor.skip > 0)
                 && cursor.skip.is_multiple_of(1000)
                 && (cursor.skip > 0) == cursor.batch.is_some(),
             "Начните просмотр заново"
@@ -843,9 +911,15 @@ async fn inspect_and_apply(
         &mut next,
     )?;
     protected.sort();
-    if rules.positions().is_none() && rules.selected[1] {
-        items.extend(images(&rules, root).await?);
-    }
+    let mut next_images = None;
+    let image_stamp =
+        if rules.selected[1] && (!rules.continuing() || rules.image_position().is_some()) {
+            let (rows, stamp) = images(&rules, root, &mut next_images).await?;
+            items.extend(rows);
+            stamp
+        } else {
+            None
+        };
     items.retain(|v| rules.selected[v.kind]);
     #[cfg(test)]
     let base = &root.join("host");
@@ -854,7 +928,7 @@ async fn inspect_and_apply(
     let inspection = rules
         .server
         .as_ref()
-        .filter(|_| rules.positions().is_none())
+        .filter(|_| !rules.continuing())
         .map(|settings| server::scan(base, settings, &mut items))
         .transpose()?;
     // The single journal action must remain visible even on a large host.
@@ -864,12 +938,25 @@ async fn inspect_and_apply(
     // report-only mode. A displayed subset never stands for the next page.
     let mut basis = rules.clone();
     let cursor = basis.cursor.take();
-    let batch = digest(serde_json::to_vec(&(
-        &basis,
-        rules.positions(),
-        &items,
-        &next,
-    ))?);
+    // Keep file-only pages compatible with a preview opened before the
+    // upgrade. Every Docker scan also binds its listing and release pins.
+    let batch = if image_stamp.is_none() && next_images.is_none() {
+        digest(serde_json::to_vec(&(
+            &basis,
+            rules.positions(),
+            &items,
+            &next,
+        ))?)
+    } else {
+        digest(serde_json::to_vec(&(
+            &basis,
+            rules.positions(),
+            image_stamp,
+            &items,
+            &next,
+            &next_images,
+        ))?)
+    };
     let skip = cursor.as_ref().map_or(0, |c| c.skip);
     if skip > 0 {
         ensure!(
@@ -883,12 +970,14 @@ async fn inspect_and_apply(
     let next = if remaining > 0 {
         Some(Cursor {
             directories: rules.positions().cloned(),
+            images: rules.image_position().cloned(),
             skip: skip + 1000,
             batch: Some(batch),
         })
-    } else if next.iter().any(Option::is_some) {
+    } else if next_images.is_some() || next.iter().any(Option::is_some) {
         Some(Cursor {
-            directories: Some(next),
+            directories: next.iter().any(Option::is_some).then_some(next),
+            images: next_images,
             skip: 0,
             batch: None,
         })
@@ -941,7 +1030,7 @@ async fn inspect_and_apply(
             *started = true;
             if candidate.kind == 1 {
                 output(
-                    program("/usr/bin/docker").args(["image", "rm", &candidate.id]),
+                    crate::containers::docker().args(["image", "rm", "--no-prune", &candidate.id]),
                     60,
                     16384,
                 )

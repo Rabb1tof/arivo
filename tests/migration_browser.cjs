@@ -29,12 +29,16 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
   };
   const config = { arch: 'x86_64', docker: '29.1.0', compose: '2.37.1', restic: '0.16.4' };
   const installed = [];
+  let installs = 0;
+  let releaseIndex,
+    reviewing = true;
+  const index = new Promise((resolve) => (releaseIndex = resolve));
   let submitted = [],
     reviews = [],
     job,
     polls = 0;
   const routes =
-    /\/(?:nodes\/local\/projects|nodes\/(?:local|target)\/(?:backup-status|package-install(?:-plan)?)|panel\/(?:nodes|migration-(?:review|start)|placements))$/;
+    /\/(?:nodes\/local\/projects|nodes\/(?:local|target)\/(?:backup-status|package-install(?:-plan)?|package-refresh)|panel\/(?:nodes|migration-(?:review|start)|placements))$/;
   await page.route(routes, async (r) => {
     const op = r.request().url().split('/').pop();
     const data = r.request().postDataJSON();
@@ -82,6 +86,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
         items: [],
         trials: [],
       });
+    if (op === 'package-refresh') {
+      assert.equal(node, 'target');
+      reviewing = false;
+      await index;
+      return send({});
+    }
     if (op === 'package-install-plan') {
       assert.deepEqual(data, { component: 'restic' });
       return send({
@@ -94,7 +104,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
             version: '0.16.4',
           },
         ],
-        blocked: [],
+        blocked: node === 'target' && reviewing ? ['Проверьте список пакетов.'] : [],
         services: [],
         plan: 'for-' + node,
         transaction: 'fixed',
@@ -110,8 +120,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
       assert.equal(data.component, 'restic');
       assert.equal(data.plan, 'for-' + node);
       assert(!installed.includes(node));
+      if (++installs === 1) return send({});
       installed.push(node);
-      return send({ applied: true });
+      return send({ applied: true, audit_failed: true });
     }
     if (op === 'migration-review') {
       reviews.push(data);
@@ -187,7 +198,16 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await act('backup-install').click();
     assert(!installed.length);
     await send('os-approve');
+    await by('#toast').filter({ hasText: 'Нет подтверждения результата' }).waitFor();
+    assert.equal(installs, 1);
+    assert(!installed.length);
+    await act('backup-install').click();
+    await send('os-approve');
     await act('backup-setup').waitFor();
+    assert.match(
+      await by('#toast').innerText(),
+      /restic установлен.+Не удалось сохранить запись журнала/,
+    );
     assert.deepEqual(installed, ['local']);
     await nav('projects');
     await act('project', id).click();
@@ -202,6 +222,16 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await by('[data-form=transfer]').waitFor();
     await act('migration-data').click();
     await by('[data-form=migration-review]').waitFor();
+    // A late failure from a closed dialog must not rebind the new back
+    // button to this earlier transfer draft.
+    await act('migration-restic', 'target').click();
+    await act('os-retry-index').click();
+    const oldButton = await act('confirm').elementHandle();
+    await Promise.all([page.waitForRequest(/\/target\/package-refresh$/), oldButton.click()]);
+    await by('#os-index-progress').waitFor();
+    await page.keyboard.press('Escape');
+    await act('transfer', id).click();
+    await by('[data-form=migration-review]').waitFor();
     await by('dialog [name=mode][value=copy]').check();
     await by('dialog details summary').click();
     await field('as_instance').fill('copy-a');
@@ -211,11 +241,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
       .getByText(/План · Другая площадка/)
       .waitFor();
     assert.deepEqual(installed, ['local']);
+    releaseIndex();
+    await page.waitForFunction((b) => !b.hasAttribute('data-pending'), oldButton);
     await act('os-back').click();
+    assert.equal(await field('as_instance').inputValue(), 'copy-a');
     await act('migration-restic', 'target').click();
     await send('os-approve');
     await by('[data-form=migration-review]').waitFor();
     await by('[data-restic-check]').waitFor({ state: 'hidden' });
+    assert.match(await by('dialog').innerText(), /Не удалось сохранить запись журнала/);
     assert.deepEqual(installed, ['local', 'target']);
     assert.equal(await field('as_instance').inputValue(), 'copy-a');
     assert.equal(await field('bind').inputValue(), '9041');
@@ -314,6 +348,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     assert.equal(submitted.length, 1);
     await nav('overview');
   } finally {
+    releaseIndex();
     await page.unroute(routes);
     await page.setViewportSize(wide);
     await saveCoverage(true);

@@ -426,7 +426,8 @@ pub(crate) async fn require_verified(
     );
     let repo = store::Repository::open(root)?;
     if refresh {
-        repo.sync().await?;
+        // A deployment check is not a storage administrator's index repair.
+        repo.prepare_archive().await?;
     }
     let hash = item.fingerprint()?;
     let basis = recovery_basis(root, item).ok();
@@ -467,7 +468,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
         match runtime::lock(root) {
             Ok(held) => break held,
             Err(error)
-                if op == "backup-refresh"
+                if matches!(op, "backup-refresh" | "backup-restore-mode")
                     && matches!(
                         error.downcast_ref::<fs::TryLockError>(),
                         Some(fs::TryLockError::WouldBlock)
@@ -500,6 +501,14 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     }
     let id = text(input, "id")?;
     valid_id(id)?;
+    if op == "backup-restore-mode" {
+        // Private executor read under the backup permission. Only a pinned
+        // row already visible in the selected destination may be inspected.
+        let repo = store::Repository::open(root)?;
+        ensure!(input["destination"] == repo.settings.destination, RECONFIRM);
+        let row = repo.select(id, text(input, "snapshot")?)?;
+        return Ok(json!(repo.keep_allowed(&row).await?));
+    }
     ensure!(input["confirm"] == true, "Подтвердите действие с копией");
     match op {
         "backup-create" => {
@@ -532,7 +541,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             repo.retry_retention(&mut row).await?;
             Ok(json!({"item":row.public(),"trimmed":true}))
         }
-        "backup-verify" => {
+        "backup-verify" | "backup-verify-kept" => {
             let repo = store::Repository::open(root)?;
             ensure!(
                 input
@@ -540,14 +549,22 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                     .is_none_or(|d| *d == repo.settings.destination),
                 RECONFIRM
             );
-            let mut row = repo
-                .for_verify(
-                    id,
-                    text(input, "snapshot")?,
-                    input.get("destination").is_some(),
-                )
-                .await?;
-            recovery::admit(&store::work(root)?, input["keep"] == true)?;
+            let snapshot = text(input, "snapshot")?;
+            let keep = input["keep"] == true;
+            recovery::admit(&store::work(root)?, keep)?;
+            let mut row = if keep {
+                // Refuse the mode without rewriting even a legacy index.
+                let row = repo.select(id, snapshot)
+                    .context("Обновите список копий или повторите проверку без сохранения тестового инстанса")?;
+                ensure!(
+                    repo.keep_allowed(&row).await?,
+                    "Для этого шаблона выключите сохранение тестового инстанса. Проверка всегда удаляет временные данные"
+                );
+                row
+            } else {
+                repo.for_verify(id, snapshot, input.get("destination").is_some())
+                    .await?
+            };
             let stage = stage(root)?;
             let (_, _, free, _) = crate::metrics::space(stage.path())?;
             ensure!(
@@ -566,9 +583,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                 archive: now(),
                 ..Default::default()
             };
-            let result =
-                recovery::verify_saved(root, stage.path(), &row, input["keep"] == true, &mut proof)
-                    .await;
+            let result = recovery::verify_saved(root, stage.path(), &row, keep, &mut proof).await;
             row.verification = Some(proof);
             if result.is_err() {
                 repo.record(&row)?;
@@ -611,19 +626,47 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
     };
     let restarting = action == "backup-create" && data["running"] == true && node.broker.enabled();
     let expected_snapshot = field(&data, "snapshot").to_owned();
+    let restore_mode = action == "backup-status"
+        && data.get("_backup_scope").is_none()
+        && !id.is_empty()
+        && valid_hash(&expected_snapshot);
+    // Older executors must reject a retained trial before invalidating an
+    // existing verification receipt. Temporary checks keep their old wire form.
+    let executor_action = if action == "backup-verify" && data["keep"] == true {
+        "backup-verify-kept"
+    } else {
+        action
+    };
     let mut result = node
         .broker
         .run(crate::broker::Task::Backup {
-            action: action.into(),
+            action: executor_action.into(),
             data,
             protect_index: !matches!(action, "backup-status" | "backup-discard"),
         })
         .await;
     if action == "backup-status"
         && let Ok(status) = &mut result
-        && status["index_protection"] != true
     {
-        mark_legacy(status);
+        if status["index_protection"] != true {
+            mark_legacy(status);
+        } else if restore_mode
+            && valid_hash(field(status, "destination"))
+            && let Some(index) = status["items"].as_array().and_then(|items| {
+                items
+                    .iter()
+                    .position(|row| row["id"] == id && row["snapshot"] == expected_snapshot)
+            })
+        {
+            let query = crate::broker::Task::Backup {
+                action: "backup-restore-mode".into(),
+                data: json!({"id":id,"snapshot":expected_snapshot,"destination":status["destination"]}),
+                protect_index: true,
+            };
+            if let Ok(Value::Bool(allowed)) = node.broker.run(query).await {
+                status["items"][index]["keep_allowed"] = json!(allowed);
+            }
+        }
     }
     // Validate the executor receipt before recording success or caching
     // the operation. An incomplete reply never authorizes another capture.

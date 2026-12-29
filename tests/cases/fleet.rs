@@ -15,6 +15,7 @@ mod migration;
 mod placement;
 #[derive(Default)]
 struct DeploymentGate {
+    legacy_systemd: std::sync::atomic::AtomicBool,
     lose_stop: std::sync::atomic::AtomicBool,
     lose_apply: std::sync::atomic::AtomicBool,
     stops: AtomicUsize,
@@ -96,6 +97,8 @@ impl Machine {
                     active.insert(item.config.id(), item.clone());
                 }
                 let r = match call {
+                    // A scan that reached the executor loses its reply.
+                    Task::Software => continue,
                     Task::DeploymentIndex => json!(
                         active
                             .iter()
@@ -118,7 +121,13 @@ impl Machine {
                         } else {
                             "a".repeat(40)
                         };
-                        json!({"changes":[{"service":"api"}],"hash":"a".repeat(64),"missing":[],"revision":revision})
+                        let mut result = json!({"changes":[{"service":"api"}],"hash":"a".repeat(64),"missing":[],"revision":revision});
+                        if config.method == crate::deploy::Method::Systemd
+                            && !deployment_gate.legacy_systemd.load(O::SeqCst)
+                        {
+                            result["systemd_verification"] = json!(true);
+                        }
+                        result
                     }
                     Task::Deploy {
                         config,
@@ -179,8 +188,9 @@ impl Machine {
                             .unwrap()
                             .clone()
                             .unwrap_or_else(|| {
+                                let native=active[&id].config.method==crate::deploy::Method::Systemd;
                                 json!({"verified":active[&id].runtime.running,
-                                "images_verified":true,"bindings_verified":true})
+                                "systemd_verified":native,"images_verified":!native,"bindings_verified":!native})
                             })
                     }
                     Task::Lifecycle {
@@ -664,14 +674,96 @@ async fn broken_invitation_record_does_not_expose_database_details_to_a_peer() -
 }
 
 #[tokio::test]
+async fn scheduled_snapshot_only_defers_before_the_agent_dispatches() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let id = &c.first.id;
+    let hold = c.first.machine.node.checks.acquire().await?;
+    let request = json!({"defer_if_busy":true});
+    assert_eq!(
+        c.fleet.call(id, "software-snapshot", &request).await?,
+        json!({"deferred":"checks"})
+    );
+    assert!(
+        c.fleet
+            .call(id, "software-snapshot", &json!({}))
+            .await
+            .is_err()
+    );
+    drop(hold);
+    assert!(
+        c.fleet
+            .call(id, "software-snapshot", &request)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_deploy_cursor_survives_an_empty_tail_and_offline_gap() -> Result<()> {
+    use crate::notify::{Rules, remote_activity};
+    let c = Cluster::new(false, false).await?;
+    let node = &c.first.id;
+    let rules: Rules = serde_json::from_value(json!({"routes":{"deploy":["webhook"]}}))?;
+    let db = &c.hub.node.db;
+    db.save(
+        "channels",
+        &json!({
+            "channels":{"webhook":{"enabled":true}}, "rules":{(node):rules}
+        }),
+    )
+    .await?;
+    remote_activity(db, &c.fleet, node, "box", &rules).await?;
+    db.run(|c| {
+        for _ in 0..64 {
+            c.execute(
+                "INSERT INTO deliveries(ts,channel,node,message,state,due,tries)
+                VALUES(1,'webhook','local','old','waiting',1,0)",
+                [],
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    let source = &c.first.machine.node.db;
+    source.audit("deploy", "held by full queue").await?;
+    remote_activity(db, &c.fleet, node, "box", &rules).await?;
+    source.audit("project", "while hub offline").await?;
+    let db = Store::open(&c.hub._dir.path().join("state.db"))?;
+    db.run(|db| {
+        db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+        Ok(())
+    })
+    .await?;
+    for _ in 0..2 {
+        remote_activity(&db, &c.fleet, node, "box", &rules).await?;
+    }
+    let messages: String = db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT group_concat(message) FROM deliveries WHERE state='waiting'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(messages.matches("held by full queue").count(), 1);
+    assert_eq!(messages.matches("while hub offline").count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()> {
     use crate::notify::{Notifications, Rules, remote_activity};
     let c = Cluster::new(false, false).await?;
     let rules: Rules = serde_json::from_value(json!({
         "routes":{"deploy":["webhook"],"load":["mail"],"urgent":["discord"]},"traffic_gb":1
     }))?;
-    let mut cursors = std::collections::BTreeMap::new();
     let db = &c.hub.node.db;
+    db.save("channels", &json!({
+        "channels":{"webhook":{"enabled":true},"mail":{"enabled":true},"discord":{"enabled":true}},
+        "rules":{(c.first.id.clone()):rules,(c.second.id.clone()):rules}
+    })).await?;
     for agent in [&c.first, &c.second] {
         let local = &agent.machine.node;
         let mut sample = Snapshot {
@@ -681,7 +773,7 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
         sample.host.interface = "ens3".into();
         local.metrics.latest.send_replace(Arc::new(sample));
         local.db.audit("deploy", "old release").await?;
-        remote_activity(db, &c.fleet, &agent.id, "example", &rules, &mut cursors).await?;
+        remote_activity(db, &c.fleet, &agent.id, "example", &rules).await?;
     }
     let first = &c.first.machine.node;
     first.db.audit("project", "release on A").await?;
@@ -702,8 +794,8 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
         })
         .await?;
     for _ in 0..2 {
-        remote_activity(db, &c.fleet, &c.first.id, "A", &rules, &mut cursors).await?;
-        remote_activity(db, &c.fleet, &c.second.id, "B", &rules, &mut cursors).await?;
+        remote_activity(db, &c.fleet, &c.first.id, "A", &rules).await?;
+        remote_activity(db, &c.fleet, &c.second.id, "B", &rules).await?;
     }
     let entries = Notifications::default()
         .call(&c.hub.node, "deliveries", json!({}))

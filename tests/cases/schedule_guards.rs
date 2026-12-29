@@ -7,8 +7,10 @@ use tokio::{
 };
 
 pub(crate) async fn fixture() -> Result<(tempfile::TempDir, Web, UnixListener)> {
+    fixture_with_store(Store::open(std::path::Path::new(":memory:"))?).await
+}
+async fn fixture_with_store(db: Store) -> Result<(tempfile::TempDir, Web, UnixListener)> {
     let dir = tempfile::tempdir()?;
-    let db = Store::open(std::path::Path::new(":memory:"))?;
     let addr = dir.path().join("mock.sock");
     let listener = UnixListener::bind(&addr)?;
     let node = crate::node::Node::new(db.clone(), dir.path().to_owned(), None);
@@ -944,6 +946,670 @@ async fn removing_a_backup_target_cannot_be_undone_by_an_inflight_edit_or_claim(
     stale.id = Uuid::new_v4().to_string();
     assert!(stale.save(db, None).await.is_err());
     assert!(db.load::<Job>(&stale.key()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_retries_preserve_only_original_recipients_across_restart() -> Result<()> {
+    use crate::{node::Node, notify::Notifications};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("panel.db");
+    let check = async |db: &Store, revision| {
+        announce(
+            db,
+            &Notifications::default(),
+            "local",
+            Release::Catalog(revision, &format!("Label {revision}")),
+            format!("Catalog {revision}"),
+        )
+        .await
+    };
+    let db = Store::open(&path)?;
+    check(&db, 1).await?;
+    db.save(
+        "channels",
+        &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+        "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}}),
+    )
+    .await?;
+    check(&db, 1).await?;
+    db.run(|db| {
+        for channel in ["mail", "webhook"] {
+            for _ in 0..64 {
+                assert!(crate::notify::enqueue_update(db, "local", channel, "old")?);
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    for _ in 0..2 {
+        check(&db, 2).await?;
+    }
+    assert_eq!(db.load::<u64>("notified-catalog:local").await?, Some(1));
+    drop(db);
+    let db = Store::open(&path)?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let notify = Notifications::default();
+    notify
+        .call(
+            &node,
+            "rules-set",
+            json!({"rules":{"routes":{"updates":["mail"]}}}),
+        )
+        .await?;
+    notify
+        .call(
+            &node,
+            "rules-set",
+            json!({"rules":{"routes":{"updates":["mail","webhook"]}}}),
+        )
+        .await?;
+    db.run(|db| {
+        db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+        Ok(())
+    })
+    .await?;
+    for revision in [1, 2, 2, 3, 2] {
+        check(&db, revision).await?;
+    }
+    assert_eq!(db.load::<u64>("notified-catalog:local").await?, Some(3));
+    let updates = db.events(Some("update".into()), 20).await?;
+    assert_eq!(updates.len(), 3);
+    assert!(updates.iter().all(|u| u["target"] == "local"));
+    db.run(|db| {
+        let mut query =
+            db.prepare("SELECT channel,message FROM deliveries WHERE state='waiting' ORDER BY id")?;
+        let rows = query
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            [
+                ("mail".into(), "Catalog 2".into()),
+                ("mail".into(), "Catalog 3".into()),
+                ("webhook".into(), "Catalog 3".into())
+            ]
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn catalog_and_component_checks_share_recipients_and_respect_reminders() -> Result<()> {
+    let status = json!({"active":{"label":"installed","revision":4},"checked":now(),
+        "available":{"label":"winter","revision":42},"changes":["app"]});
+    let check = async |s: &Web, source: &Value, cached: bool| -> Result<()> {
+        if cached {
+            announce_cached(s, "local", &Value::Null, source).await?;
+            let inv = Inventory {
+                checked: now(),
+                node: "local".into(),
+                rows: vec![catalog_component(source)],
+                ..Default::default()
+            };
+            s.node.db.save("versions:local", &inv).await?;
+            notifications(&s.node.db, &s.notify, &inv, "box").await?;
+        } else {
+            announce_catalog(s, "local", &source["available"], &source["changes"]).await?;
+        }
+        Ok(())
+    };
+    let counts = async |db: &Store| {
+        db.run(|db| {
+        Ok(db.query_row("SELECT count(*) FILTER(WHERE channel='mail'), count(*) FILTER(WHERE channel='webhook'),
+            (SELECT count(*) FROM events WHERE kind='update') FROM deliveries WHERE message!='old'", [],
+            |r| Ok((r.get::<_,u32>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?)))?)
+    }).await
+    };
+    for (cached, backlog) in [(false, 0), (true, 0), (false, 64), (true, 64)] {
+        let home = tempfile::tempdir()?;
+        let file = home.path().join("panel.db");
+        {
+            let (_dir, s, _socket) = fixture_with_store(Store::open(&file)?).await?;
+            let db = &s.node.db;
+            db.save(
+                "channels",
+                &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}}),
+            )
+            .await?;
+            db.run(move |db| {
+                for _ in 0..backlog {
+                    assert!(crate::notify::enqueue_update(
+                        db, "local", "webhook", "old"
+                    )?);
+                }
+                Ok(())
+            })
+            .await?;
+            check(&s, &status, cached).await?;
+        }
+        let (_dir, s, _socket) = fixture_with_store(Store::open(&file)?).await?;
+        let db = &s.node.db;
+        db.run(|db| {
+            db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+            Ok(())
+        })
+        .await?;
+        let mut stale = status.clone();
+        stale["checked"] = json!(now() - 3 * 86400);
+        for unavailable in [
+            Value::Null,
+            stale,
+            json!({"checked":now(),"active":{"revision":42}}),
+        ] {
+            check(&s, &unavailable, true).await?;
+        }
+        assert_eq!(counts(db).await?, (1, u32::from(backlog == 0), 1));
+        check(&s, &status, !cached).await?;
+        check(&s, &status, cached).await?;
+        assert_eq!(counts(db).await?, (1, 1, 1));
+        let reminder = async |action: &str| {
+            super::super::call(&s,"version-reminder",json!({
+            "node":"local","key":catalog_component(&status).key(),"version":"winter","offer":"direct","action":action
+        })).await
+        };
+        reminder("skip").await?;
+        check(&s, &status, false).await?;
+        check(&s, &status, true).await?;
+        assert_eq!(counts(db).await?, (1, 1, 1));
+        reminder("resume").await?;
+        check(&s, &status, true).await?;
+        check(&s, &status, false).await?;
+        assert_eq!(counts(db).await?, (2, 2, 2));
+        reminder("day").await?;
+        check(&s, &status, false).await?;
+        assert_eq!(counts(db).await?, (2, 2, 2));
+        let mut prefs = reminders(db, "local").await?;
+        prefs.values_mut().next().unwrap().until = now() - 1;
+        db.save("reminders:local", &prefs).await?;
+        check(&s, &status, false).await?;
+        check(&s, &status, true).await?;
+        assert_eq!(counts(db).await?, (3, 3, 3));
+        reminder("skip").await?;
+        if backlog != 0 {
+            db.run(|db| {
+                while crate::notify::enqueue_update(db, "local", "webhook", "old")? {}
+                Ok(())
+            })
+            .await?;
+        }
+        let mut next = status.clone();
+        next["available"]["revision"] = json!(43);
+        check(&s, &next, false).await?;
+        assert_eq!(counts(db).await?, (4, if backlog == 0 { 4 } else { 3 }, 4));
+        // The general inventory still shows 42. Snoozing it must not
+        // reset the release or pending recipients of revision 43.
+        reminder("day").await?;
+        db.run(|db| {
+            db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+            Ok(())
+        })
+        .await?;
+        check(&s, &next, true).await?;
+        let current = super::super::call(&s, "update-center", json!({"node":"local"})).await?;
+        let view = &current["servers"][0]["rows"][0];
+        assert_eq!(view["key"], catalog_component(&next).key());
+        assert!(view.get("catalog_revision").is_none());
+        assert_eq!(view["offers"][0]["snoozed"], false);
+        assert!(reminder("skip").await.is_err());
+        check(&s, &status, true).await?;
+        assert_eq!(counts(db).await?, (4, 4, 4));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_release_adopts_old_component_receipts_without_crossing_nodes() -> Result<()> {
+    for arch in [std::env::consts::ARCH, ""] {
+        shared_release_for_arch(arch).await?;
+    }
+    Ok(())
+}
+
+async fn shared_release_for_arch(arch: &str) -> Result<()> {
+    let (_dir, s, _socket) = fixture().await?;
+    let db = &s.node.db;
+    let remote = Uuid::new_v4().simple().to_string();
+    db.save(
+        &format!("device:{remote}"),
+        &json!({"id":remote,"name":"other","fingerprint":"fixture",
+        "control":true,"updates":true,"created":now()}),
+    )
+    .await?;
+    db.save("channels",&json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+        "rules":{"local":{"routes":{"updates":["mail","webhook"]}},(remote.clone()):{"routes":{"updates":["mail"]}}}})).await?;
+    let mut panel = Component::new("panel", "Arivo", "0.18.1", "Arivo");
+    panel.arch = arch.into();
+    panel.major = "2.0.0".into();
+    panel.status = "major".into();
+    let key = format!("major|{}", panel.key());
+    db.save(
+        "available-versions:local",
+        &json!({"generation":3,"versions":{(key.clone()):"2.0.0"},
+        "pending":{"webhook":{"subscriber":Uuid::nil(),"offers":[key]}}}),
+    )
+    .await?;
+    // Both old paths are waiting for webhook, but mail has already
+    // accepted the component summary.
+    db.save(
+        "pending-release:panel-update-alert",
+        &json!({"period":"2.0.0",
+        "recipients":{"mail":Uuid::nil(),"webhook":Uuid::nil()}}),
+    )
+    .await?;
+    let inv = Inventory {
+        node: "local".into(),
+        checked: now(),
+        rows: vec![panel.clone()],
+        ..Default::default()
+    };
+    notifications(db, &s.notify, &inv, "box").await?;
+    let mut status = json!({"release":{"configured":true,"available":"2.0.0","checked":now()},
+        "nodes":[{"local":true,"update_available":false}]});
+    announce_cached(&s, "local", &status, &Value::Null).await?;
+    assert!(db.events(Some("update".into()), 20).await?.is_empty());
+    assert!(db.load::<String>("notified-panel-version").await?.is_none());
+    status["nodes"][0]["update_available"] = json!(true);
+    announce_panel(&s, &status, false).await?;
+    assert_eq!(
+        db.load::<String>("notified-panel-version")
+            .await?
+            .as_deref(),
+        Some("2.0.0")
+    );
+    db.delete("observed-release:panel-update-alert").await?;
+    announce_cached(&s, "local", &status, &Value::Null).await?;
+    notifications(db, &s.notify, &inv, "box").await?;
+    assert!(db.events(Some("update".into()), 20).await?.is_empty());
+    db.save("versions:local", &inv).await?;
+    for action in ["skip", "day"] {
+        super::super::call(
+            &s,
+            "version-reminder",
+            json!({"node":"local","key":panel.key(),
+            "version":"2.0.0","offer":"major","action":action}),
+        )
+        .await?;
+        announce_panel(&s, &status, false).await?;
+        announce_cached(&s, "local", &status, &Value::Null).await?;
+        assert!(db.events(Some("update".into()), 20).await?.is_empty());
+    }
+    panel.name = "Агент Arivo".into();
+    panel.arch = if std::env::consts::ARCH == "aarch64" {
+        "x86_64"
+    } else {
+        "aarch64"
+    }
+    .into();
+    let other = Inventory {
+        node: remote.clone(),
+        checked: now(),
+        rows: vec![panel],
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        notifications(db, &s.notify, &other, "other").await?;
+    }
+    assert_eq!(db.events(Some("update".into()), 20).await?.len(), 1);
+    db.run(move |db| {
+        let mut query = db.prepare("SELECT node,channel FROM deliveries ORDER BY id")?;
+        let rows = query
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            [("local".into(), "webhook".into()), (remote, "mail".into())]
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_old_catalog_label_cannot_suppress_a_different_known_revision() -> Result<()> {
+    for muted in [false, true] {
+        let (_dir, s, _socket) = fixture().await?;
+        let db = &s.node.db;
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true}},
+            "rules":{"local":{"routes":{"updates":["mail"]}}}}),
+        )
+        .await?;
+        db.save("notified-catalog:local", &42_u64).await?;
+        let old = "direct|catalog:Каталог шаблонов::";
+        db.save(
+            "available-versions:local",
+            &json!({"generation":1,"versions":{(old):"winter"}}),
+        )
+        .await?;
+        if muted {
+            db.save(
+                "reminders:local",
+                &json!({(old):{"version":"winter","until":i64::MAX}}),
+            )
+            .await?;
+        }
+        let candidate = json!({"revision":43,"label":"winter"});
+        for _ in 0..2 {
+            announce_catalog(&s, "local", &candidate, &json!([])).await?;
+        }
+        assert_eq!(db.load::<u64>("notified-catalog:local").await?, Some(43));
+        assert_eq!(db.events(Some("update".into()), 20).await?.len(), 1);
+        assert_eq!(
+            db.run(|db| Ok(db.query_row(
+                "SELECT count(*) FROM deliveries WHERE channel='mail'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?))
+            .await?,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delayed_scan_cannot_replace_the_latest_panel_offer_or_its_waiting_channel() -> Result<()>
+{
+    let (_dir, s, _socket) = fixture().await?;
+    let db = &s.node.db;
+    db.save(
+        "channels",
+        &json!({"channels":{"mail":{"enabled":true}},
+        "rules":{"local":{"routes":{"updates":["mail"]}}}}),
+    )
+    .await?;
+    db.run(|db| {
+        for _ in 0..64 {
+            assert!(crate::notify::enqueue_update(db, "local", "mail", "old")?);
+        }
+        Ok(())
+    })
+    .await?;
+    let status = |version: &str, at: i64, track: &str| {
+        json!({"release":{"available":version,
+        "configured":true,"checked":at,"track":track},"nodes":[{"local":true,"update_available":true}]})
+    };
+    let now = now();
+    let current = status("2.0.2", now, "installed");
+    let stale = status("2.0.1", now - 86401, "installed");
+    announce_panel(&s, &current, false).await?;
+    announce_cached(&s, "local", &stale, &Value::Null).await?;
+    announce_cached(
+        &s,
+        "local",
+        &status("2.0.1", now, "installed"),
+        &Value::Null,
+    )
+    .await?;
+    assert_eq!(
+        db.load::<PendingRelease>("pending-release:panel-update-alert")
+            .await?
+            .unwrap()
+            .period,
+        "2.0.2"
+    );
+    db.run(|db| {
+        db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+        Ok(())
+    })
+    .await?;
+    announce_panel(&s, &current, false).await?;
+    assert_eq!(db.events(Some("update".into()), 20).await?.len(), 1);
+    db.save("release-track", &crate::update::Track::Stable)
+        .await?;
+    announce_cached(
+        &s,
+        "local",
+        &status("2.0.1", now - 1, "stable"),
+        &Value::Null,
+    )
+    .await?;
+    announce_panel(&s, &current, false).await?;
+    assert_eq!(db.events(Some("update".into()), 20).await?.len(), 2);
+    assert_eq!(
+        db.load::<String>("notified-panel-version")
+            .await?
+            .as_deref(),
+        Some("2.0.1")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn daily_release_retries_only_the_busy_destination() -> Result<()> {
+    for (backlog, scan_first) in [(63, false), (64, false), (63, true), (64, true)] {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("panel.db");
+        let db = Store::open(&path)?;
+        db.save(
+            "channels",
+            &json!({
+                "channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}
+            }),
+        )
+        .await?;
+        db.run(move |db| {
+            for _ in 0..backlog {
+                db.execute(
+                    "INSERT INTO deliveries(ts,channel,node,message,state,due,tries)
+                    VALUES(1,'webhook','local','old','waiting',1,0)",
+                    [],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+        drop(db);
+        for (i, version) in ["99.0.1", "99.0.1", "99.0.1", "99.0.2"]
+            .into_iter()
+            .enumerate()
+        {
+            let (_dir, mut s, socket) = fixture_with_store(Store::open(&path)?).await?;
+            s.rollout = crate::rollout::Rollout::new(s.node.clone(), s.fleet.clone());
+            let db = &s.node.db;
+            let manual = i == usize::from(!scan_first);
+            let responder = async move {
+                let mut actions = ["status", "check", "status"].into_iter();
+                loop {
+                    let (mut client, _) = socket.accept().await?;
+                    let op: Value =
+                        serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+                    let reply = match field(&op, "op") {
+                        "software" if manual => {
+                            let mut scan = json!(crate::software::Scan::default());
+                            scan["arch"] = json!(std::env::consts::ARCH);
+                            scan
+                        }
+                        "inventory" | "system_units" if manual => json!([]),
+                        "update" => {
+                            assert_eq!(op["action"], actions.next().unwrap());
+                            json!({"current":env!("CARGO_PKG_VERSION"),"available":version,
+                                "checked":now(),"configured":true,"checked_track":"installed"})
+                        }
+                        action => bail!("unexpected command {action}"),
+                    };
+                    result(client, json!({"data":reply})).await?;
+                    if op["op"] == "update" && (manual || actions.len() == 0) {
+                        break;
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            db.save("last-update-check", &(now() - 86500)).await?;
+            let check = async {
+                if manual {
+                    super::super::call(
+                        &s,
+                        "scan-updates",
+                        json!({"node":"local","source":"packages"}),
+                    )
+                    .await?;
+                    let inv = db.load::<Inventory>("versions:local").await?.unwrap();
+                    assert!(
+                        inv.rows
+                            .iter()
+                            .any(|r| r.kind == "panel" && r.major == version)
+                    );
+                } else {
+                    tick(&s, now() / 60).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(responder, check)
+            })
+            .await??;
+            if i == 0 {
+                assert_eq!(
+                    db.load::<String>("notified-panel-version").await?.is_some(),
+                    backlog == 63
+                );
+                db.run(|db| {
+                    db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+                    Ok(())
+                })
+                .await?;
+            } else if i == 1 {
+                assert_eq!(
+                    db.load::<String>("notified-panel-version")
+                        .await?
+                        .as_deref(),
+                    Some(version)
+                );
+                assert_eq!(db.events(Some("update".into()), 20).await?.len(), 1);
+            }
+        }
+        let db = Store::open(&path)?;
+        assert_eq!(db.events(Some("update".into()), 20).await?.len(), 2);
+        assert_eq!(
+            db.load::<String>("notified-panel-version")
+                .await?
+                .as_deref(),
+            Some("99.0.2")
+        );
+        db.run(|db| {
+            for version in ["99.0.1", "99.0.2"] {
+                let counts = db.query_row(
+                    "SELECT count(*),count(DISTINCT channel) FROM deliveries
+                    WHERE instr(message, ?1)>0",
+                    [version],
+                    |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
+                )?;
+                assert_eq!(counts, (2, 2));
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_inventory_waits_for_ssh_and_rechecks_its_claim() -> Result<()> {
+    for outcome in ["ready", "paused", "edited", "expired"] {
+        let (_dir, s, socket) = fixture().await?;
+        let job = Job {
+            id: Uuid::new_v4().to_string(),
+            action: "inventory".into(),
+            targets: vec!["local".into()],
+            running: Some(Uuid::new_v4()),
+            boot: Some(s.maintenance.boot),
+            revision: 1,
+            ..Job::default()
+        };
+        s.node.db.save(&job.key(), &job).await?;
+        let observer = s.node.clone();
+        let ssh = tokio::spawn(async move {
+            observer
+                .call(
+                    "ssh-protection-sample",
+                    json!({"since":now()-600,"journal":true}),
+                )
+                .await
+        });
+        let (mut client, _) = timeout(Duration::from_secs(3), socket.accept()).await??;
+        let packet: Value =
+            serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+        assert_eq!(packet["action"], "ssh-protection-sample");
+        let manual = scan(&s, "local", "inventory", false).await.unwrap_err();
+        assert!(manual.to_string().contains("Уже выполняется проверка"));
+        let slot = scan_slot(&s, "local").await;
+        let until = tokio::time::Instant::now()
+            + if outcome == "expired" {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(300)
+            };
+        let work = scheduled_scan(&s, &job, "local", "inventory", until);
+        tokio::pin!(work);
+        if outcome == "expired" {
+            assert!(
+                timeout(Duration::from_secs(1), &mut work)
+                    .await?
+                    .unwrap_err()
+                    .is::<SkippedScan>()
+            );
+        } else {
+            // Poll until the job holds the node's scan slot, while the
+            // independent SSH reader still holds its shared check permit.
+            tokio::select! {
+                biased;
+                early = &mut work => panic!("scan finished behind SSH: {early:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(slot.available_permits(), 0);
+            if outcome != "ready" {
+                let mut changed = job.clone();
+                changed.paused = outcome == "paused";
+                changed.revision += u64::from(outcome == "edited");
+                s.node.db.save(&job.key(), &changed).await?;
+            }
+        }
+        result(
+            client,
+            json!({"data":{"at":now(),"journal":[],"partial":false}}),
+        )
+        .await?;
+        timeout(Duration::from_secs(3), ssh).await???;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let worker = tokio::spawn(async move {
+            while let Ok((mut client, _)) = socket.accept().await {
+                let packet: Value =
+                    serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+                let reply = match field(&packet, "op") {
+                    "software" => {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        json!(crate::software::Scan::default())
+                    }
+                    "system_units" | "inventory" => json!([]),
+                    next => bail!("unexpected command {next}"),
+                };
+                result(client, json!({"data":reply})).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        if outcome != "expired" {
+            let finished = timeout(Duration::from_secs(3), work).await?;
+            if outcome == "ready" {
+                finished?;
+            } else {
+                assert!(finished.unwrap_err().is::<SkippedScan>());
+            }
+        }
+        worker.abort();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(outcome == "ready")
+        );
+        assert_eq!(s.node.checks.available_permits(), 1);
+        assert_eq!(slot.available_permits(), 1);
+    }
     Ok(())
 }
 

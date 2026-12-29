@@ -1240,7 +1240,7 @@ esac
                 assert!(active(root,&id)?.runtime.publication_pending);
             }
             let valid=if inactive {report("inactive",0)}else{report("active",111)};
-            fs::write(root.join("report"),valid)?;
+            fs::write(root.join("report"),&valid)?;
             lifecycle(root,&id,Change::Reconcile).await?;
             assert_eq!(routes::list(root)?["app.example.test"].enabled,!inactive);
             let current=active(root,&id)?;
@@ -1253,11 +1253,132 @@ esac
                 routes::suspend_for_removal(root,&id,routes::apply).await?;
                 assert!(verify_release(root,&id,&item.runtime.release,&item.config_version()).await.is_err());
                 item.config.domains.clear();
+                item.config.port=0;
+                item.runtime.endpoint=None;
                 save(root,&item)?;
-                verify_release(root,&id,&item.runtime.release,&item.config_version()).await?;
+                let version=item.config_version();
+                let verify=||verify_release(root,&id,&item.runtime.release,&version);
+                for wrong in [valid.replace(&launch,"another-release"),valid.replace("DropInPaths=","DropInPaths=override.conf")] {
+                    fs::write(root.join("report"),wrong)?;
+                    assert!(verify().await.is_err());
+                }
+                fs::remove_file(root.join("report"))?;
+                assert!(verify().await.is_err());
+                fs::write(root.join("report"),valid)?;
+                assert_eq!(verify().await?["systemd_verified"],true);
             }
             Ok::<_,anyhow::Error>(())
         }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_release_rebind_retains_the_exact_intent_until_docker_confirms_it() -> Result<()> {
+    for mode in ["success", "offline", "blocked", "restore"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        SANDBOX
+            .scope(root.into(), async {
+                let mut item = prepare(root, true)?;
+                let id = item.config.id();
+                let port = 18080;
+                item.config.domains.clear();
+                item.config.direct = true;
+                item.config.bind = port;
+                item.runtime.endpoint = Some(format!("127.0.0.1:{port}"));
+                item.runtime.previous = Some("b".repeat(32));
+                save(root, &item)?;
+                fs::write(root.join("gateway"), "none")?;
+                fs::write(root.join("routes.json"), "{}")?;
+                fs::remove_file(root.join("published"))?;
+                let mapping = |ip: &str| {
+                    json!({"8080/tcp":[{"HostIp":ip,"HostPort":port.to_string()}]}).to_string()
+                };
+                fs::write(root.join("bindings"), mapping("127.0.0.1"))?;
+                fs::write(root.join("public"), mapping("0.0.0.0"))?;
+                fs::write(root.join("next-id"), "d".repeat(64))?;
+                fs::write(root.join("mode"), mode)?;
+                // Docker accepts a launch before replying. Observe the on-disk
+                // receipt at that instant, including a failed compensating launch.
+                fs::write(
+                    root.join("docker.sh"),
+                    DOCKER.replace(
+                        "if [ -e lost-run ]; then",
+                        r#"
+    cp "instances/$owner/active.json" at-launch
+    case "$*" in
+      *"--publish 0.0.0.0:18080:8080"*)
+        if [ "$(cat mode)" = restore ]; then exit 1; fi
+        cp public bindings ;;
+      *) [ "$(cat mode)" = restore ] || exit 2 ;;
+    esac
+    cp next-id id
+    touch alive
+    case "$(cat mode)" in
+      success) exit 0 ;;
+      blocked) touch blocked-stop ;;
+      *) touch unavailable ;;
+    esac
+    exit 1
+    if [ -e lost-run ]; then"#,
+                    ),
+                )?;
+                let result = bind_addresses(
+                    root,
+                    &id,
+                    BindingReview {
+                        config: &item.config_version(),
+                        direct_running: Some(true),
+                    },
+                    vec![],
+                    port,
+                    false,
+                    true,
+                )
+                .await;
+                assert_eq!(result.is_ok(), mode == "success");
+                let receipt: Deployment =
+                    serde_json::from_slice(&fs::read(root.join("at-launch"))?)?;
+                let expected = if mode == "restore" { 0 } else { port };
+                assert_eq!(receipt.config.publish, expected);
+                assert_eq!(receipt.runtime.previous, item.runtime.previous);
+                assert!(receipt.runtime.launch_unverified() && receipt.runtime.targets.is_empty());
+                assert!(root.join("alive").is_file());
+                let saved = active(root, &id)?;
+                assert_eq!(saved.runtime.publication_pending, mode != "success");
+                assert_eq!(saved.config.publish, expected);
+                if mode != "success" {
+                    let marker = if mode == "blocked" {
+                        "blocked-stop"
+                    } else {
+                        "unavailable"
+                    };
+                    assert!(lifecycle(root, &id, Change::Start).await.is_err());
+                    fs::remove_file(root.join(marker))?;
+                    for name in ["foreign", "stale-image", "stale-release"] {
+                        fs::write(root.join(name), "")?;
+                        assert!(lifecycle(root, &id, Change::Reconcile).await.is_err());
+                        assert!(lifecycle(root, &id, Change::Stop).await.is_err());
+                        fs::remove_file(root.join(name))?;
+                    }
+                    let before = fs::read(root.join("bindings"))?;
+                    fs::write(root.join("bindings"), mapping("127.0.0.2"))?;
+                    assert!(lifecycle(root, &id, Change::Reconcile).await.is_err());
+                    assert!(active(root, &id)?.runtime.publication_pending);
+                    fs::write(root.join("bindings"), before)?;
+                    lifecycle(root, &id, Change::Reconcile).await?;
+                }
+                let after = active(root, &id)?;
+                check_direct_state(root, &after, true).await?;
+                assert_eq!(after.runtime.previous, item.runtime.previous);
+                assert_eq!(after.config.publish, expected);
+                assert!(!after.runtime.publication_pending);
+                lifecycle(root, &id, Change::Stop).await?;
+                assert!(!root.join("alive").exists());
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
     }
     Ok(())
 }

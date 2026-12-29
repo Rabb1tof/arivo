@@ -111,7 +111,7 @@ async fn version(selected: Engine) -> Option<String> {
 
 pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
     if !active(all) {
-        return stop(mode, None).await;
+        return stop(root, mode, None).await;
     }
     ensure!(mode != Engine::None, "Сервер работает без прокси");
     ensure!(
@@ -128,9 +128,9 @@ pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
         Engine::None => unreachable!(),
     }
 }
-async fn stop(mode: Engine, handover: Option<&Path>) -> Result<()> {
+async fn stop(root: &Path, mode: Engine, handover: Option<&Path>) -> Result<()> {
     match mode {
-        Engine::Traefik => traefik::stop().await?,
+        Engine::Traefik => traefik::stop(root).await?,
         Engine::Caddy if routes::owned_unit() => {
             if let Some(folder) = handover {
                 ensure!(routes::exact_caddy_unit(), "Изменился владелец Caddy");
@@ -334,7 +334,7 @@ pub async fn restore(root: &Path, folder: &Path) -> Result<()> {
         let target = selected(&fs::read_to_string(desired)?)?;
         // A stopped trial may still be enabled for the next boot.
         if target != previous && (was_running || running(target)) {
-            stop(target, Some(folder)).await?;
+            stop(root, target, Some(folder)).await?;
         }
     }
     // disable --now can be interrupted between disabling boot activation and
@@ -598,7 +598,7 @@ async fn switch(root: &Path, all: &Table, from: Engine, to: Engine, data: &Value
     write_atomic(&root.join("pending-network/desired"), to.as_str(), 0o600)?;
     let start = Instant::now();
     if active(all) {
-        stop(from, Some(&root.join(netchange::STATE))).await?;
+        stop(root, from, Some(&root.join(netchange::STATE))).await?;
         apply(root, to, all).await?;
         verify(root, to, all, true).await?;
         netchange::check_deadline(root)?;

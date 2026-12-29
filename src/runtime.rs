@@ -765,6 +765,9 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
                 .await.context("Нет доступа к программе. Проверьте чтение файла и доступ к папкам для пользователя службы")?;
         }
         let mut result = json!({"changes":[], "bind":cfg.host_port(), "service":cfg.source});
+        if placement && cfg.method == Method::Systemd {
+            result["systemd_verification"] = json!(true);
+        }
         if !cfg.repo.is_empty() && cfg.method == Method::Docker {
             let (checkout, revision) = review_checkout(root, cfg).await?;
             let base = inside(&checkout.path().join("repo"), &cfg.directory)?;
@@ -1262,9 +1265,8 @@ pub(crate) async fn verify_release(
     let published =
         !cfg.domains.is_empty() || cfg.publish != 0 || cfg.ports.iter().any(|p| p.public);
     if cfg.method == Method::Systemd {
-        if published {
-            ensure!(native_state(root, &item).await?, "Служба не работает");
-        }
+        // An active worker can be running an entirely different ExecStart.
+        ensure!(native_state(root, &item).await?, "Служба не работает");
     } else {
         // A running process with a recycled name is not proof of the release.
         // Match every image and owner, including workers with no listeners.
@@ -1339,6 +1341,7 @@ pub(crate) async fn verify_release(
     ))?);
     Ok(
         json!({"verified":true,"external":external,"publication":stamp,
+        "systemd_verified": cfg.method == Method::Systemd,
         "images_verified": cfg.method != Method::Systemd, "bindings_verified":cfg.method != Method::Systemd}),
     )
 }
@@ -1471,14 +1474,22 @@ fn mark_launch(item: &mut Deployment, replacement: bool) {
 
 fn record_launch(root: &Path, item: &Deployment, stopped: Option<&Deployment>) -> Result<()> {
     let path = state_dir(root, &item.config.id()).join("active.json");
+    let replacement = stopped.is_some_and(|old| old.runtime.release != item.runtime.release);
     if let Some(old) = stopped {
         // The stopped release retains its own immutable image receipts and
         // manifest. active.json must name the candidate before Docker can
         // reuse any name, even if its first response is never delivered.
+        let predecessor = if replacement {
+            Some(&old.runtime.release)
+        } else {
+            // A restart or a port change keeps its real rollback target.
+            old.runtime.previous.as_ref()
+        };
         ensure!(
             !old.runtime.running
                 && !old.runtime.publication_pending
-                && item.runtime.previous.as_ref() == Some(&old.runtime.release)
+                && item.runtime.previous.as_ref() == predecessor
+                && predecessor != Some(&item.runtime.release)
                 && old.config.id() == item.config.id(),
             "Не подтверждён предыдущий релиз"
         );
@@ -1486,7 +1497,7 @@ fn record_launch(root: &Path, item: &Deployment, stopped: Option<&Deployment>) -
         ensure!(!path.try_exists()?, "Инстанс уже существует");
     }
     let mut pending = item.clone();
-    mark_launch(&mut pending, stopped.is_some());
+    mark_launch(&mut pending, replacement);
     // Both the deployment index and cleanup already honour this private,
     // durable receipt. Do not remove any earlier tombstone until commit.
     write_atomic(&path, serde_json::to_vec(&pending)?, 0o600)
@@ -1634,20 +1645,22 @@ async fn compensate(
     item: &mut Deployment,
     stopped: Option<&Deployment>,
 ) -> Result<()> {
-    let unconfirmed = item.config.method != Method::Systemd
-        && stopped.is_none_or(|old| old.runtime.release != item.runtime.release);
+    let unconfirmed = item.config.method != Method::Systemd;
+    let replacement = stopped.is_some_and(|old| old.runtime.release != item.runtime.release);
     if unconfirmed {
         // With a lost run/up response there may be no registered targets.
         // Discover the candidate by its immutable release and image instead.
-        mark_launch(item, stopped.is_some());
+        mark_launch(item, replacement);
     }
     if let Err(failure) = stop(root, item, true).await {
         if unconfirmed {
             let _ = crate::containers::recovery::inspect(root, item).await;
             save(root, item)
                 .context("Не удалось обновить запись прерванного запуска. Проверьте инстанс")?;
-            let message = if stopped.is_some() {
+            let message = if replacement {
                 "Смена релиза прервана, остановка новой версии не подтверждена. Сверьте инстанс или выполните «Остановить»"
+            } else if stopped.is_some() {
+                "Запуск прерван, остановка контейнеров не подтверждена. Сверьте инстанс или выполните «Остановить»"
             } else {
                 "Первый запуск прерван, остановка не подтверждена. Сверьте инстанс или выполните «Остановить»"
             };
@@ -1656,7 +1669,10 @@ async fn compensate(
         // Never start a second release if the first might still be running.
         // Leave an independently verified process addressable by Stop, while
         // keeping its routes offline until an explicit, successful activation.
-        if process_running(item).await.unwrap_or(false) {
+        if process_running(item)
+            .await
+            .context("Не удалось подтвердить остановку службы")?
+        {
             item.runtime.running = true;
             item.runtime.publication_pending = true;
             item.runtime.recovery = "publication".into();
@@ -1721,11 +1737,7 @@ async fn transition(
             .await
             .context("Не удалось остановить старую версию")?;
     }
-    if item.config.method != Method::Systemd
-        && previous
-            .as_ref()
-            .is_none_or(|old| old.runtime.release != item.runtime.release)
-    {
+    if item.config.method != Method::Systemd {
         record_launch(root, &item, previous.as_ref())?;
     }
     if let Err(error) = activate(root, &mut item).await {
@@ -1735,6 +1747,9 @@ async fn transition(
                 "Сбой нового релиза. Проверьте прежнюю конфигурацию перед восстановлением",
             )?;
             let mut recovery = old.clone();
+            if recovery.config.method != Method::Systemd {
+                record_launch(root, &recovery, Some(&old))?;
+            }
             if let Err(retry) = activate(root, &mut recovery).await {
                 compensate(root, &mut recovery, Some(&old)).await?;
                 return Err(retry.context(

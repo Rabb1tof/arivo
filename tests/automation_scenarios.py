@@ -419,7 +419,10 @@ class FakeExecutor:
                     if msg.get("op") == "packages":
                         # The mock handles only the new broker protocol. An old
                         # broker must never receive its legacy write command.
-                        assert msg["action"] not in ("package-install", "package-upgrade")
+                        assert msg["action"] not in ("package-install", "package-upgrade",
+                                                     "package-configure", "package-configure-plan")
+                        if msg["action"] in ("package-configure-checked", "package-configure-checked-plan"):
+                            msg["action"] = msg["action"].replace("-checked", "")
                         if msg["action"] in ("package-install-checked", "package-upgrade-checked"):
                             msg["action"]=msg["action"].removesuffix("-checked")
                     answer=target.response(msg)
@@ -459,6 +462,208 @@ class Controlled(PanelCase):
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+
+    def test_package_window_and_cancellation_commit_together(self):
+        requests = []
+        prior = self.engine.response
+
+        def respond(msg):
+            if msg.get("op") == "packages" and msg["action"] == "package-upgrade":
+                requests.append(msg["data"]["request_id"])
+                return dict(scheduled=True, applied=False, changes=[{"id": "tree:amd64"}])
+            return prior(msg)
+
+        self.engine.response = respond
+        start = int(time.time()) + 600
+        window = dict(packages=["tree:amd64"], start=start, end=start + 1800, confirm=True)
+        for table, condition in [("kv", "NEW.k='os-maintenance-window'"),
+                                 ("kv", "NEW.k='os-operation-status' AND json_extract(NEW.v,'$.state')='scheduled'"),
+                                 ("events", "NEW.kind='update'")]:
+            with self.subTest(condition=condition):
+                with sqlite3.connect(self.db) as db:
+                    db.execute(f"""CREATE TRIGGER reject_window BEFORE INSERT ON {table}
+                        WHEN {condition} BEGIN SELECT RAISE(FAIL,'unavailable'); END""")
+                query = operation(**window)
+                self.owner.node("package-upgrade", query, 400)
+                with sqlite3.connect(self.db) as db:
+                    db.execute("DROP TRIGGER reject_window")
+                self.owner.node("package-upgrade", query, 400)
+                listing = self.owner.node("package-list")
+                self.assertIsNone(listing["pending"])
+                self.assertEqual(listing["activity"]["state"], "failed")
+                self.assertEqual(requests.count(query["request_id"]), 1)
+
+        query = operation(**window)
+        saved = self.owner.node("package-upgrade", query)["pending"]
+        self.assertEqual(self.owner.node("package-upgrade", query)["pending"], saved)
+        self.owner.node("package-upgrade", operation(**window), 400)
+        self.owner.node("package-cancel", operation(id=str(uuid.uuid4()), confirm=True), 400)
+        for event, condition in [("INSERT ON events", "NEW.kind='update'"),
+                                 ("DELETE ON kv", "OLD.k='os-maintenance-window'")]:
+            with sqlite3.connect(self.db) as db:
+                db.execute(f"""CREATE TRIGGER reject_cancel BEFORE {event}
+                    WHEN {condition} BEGIN SELECT RAISE(FAIL,'unavailable'); END""")
+            cancel = operation(id=saved["id"], confirm=True)
+            self.owner.node("package-cancel", cancel, 400)
+            with sqlite3.connect(self.db) as db:
+                db.execute("DROP TRIGGER reject_cancel")
+            self.owner.node("package-cancel", cancel, 400)
+            listing = self.owner.node("package-list")
+            self.assertEqual(listing["pending"], saved)
+            self.assertEqual(listing["activity"]["state"], "scheduled")
+        cancel = operation(id=saved["id"], confirm=True)
+        for _ in range(2):
+            self.assertTrue(self.owner.node("package-cancel", cancel)["cancelled"])
+        listing = self.owner.node("package-list")
+        self.assertIsNone(listing["pending"])
+        self.assertNotEqual((listing["activity"] or {}).get("state"), "scheduled")
+        self.assertEqual(len(requests), 4)
+
+    def test_confirmed_package_results_survive_local_write_failures(self):
+        requests = []
+        prior = self.engine.response
+        self.engine.features += ["reboot", "packages"]
+
+        def respond(msg):
+            if msg.get("op") != "packages" or msg["action"] == "package-list":
+                return prior(msg)
+            if msg["action"] == "system-boot":
+                return dict(boot="before", restart=accepted)
+            requests.append(msg["data"]["request_id"])
+            if fault == "refused":
+                raise ValueError("fixture refused")
+            if fault == "lost":
+                return DROP_REPLY
+            if fault == "malformed":
+                if msg["action"] == "package-refresh":
+                    return dict(refreshed=0)
+                if msg["action"] == "server-reboot":
+                    return dict(state="pending", boot="another-boot")
+                return dict(applied=True, scheduled=True)
+            return accepted
+
+        self.engine.response = respond
+        for action, accepted, audit in [
+                ("server-reboot", dict(state="pending", boot="before", at=123), "update"),
+                ("package-refresh", dict(refreshed=123, updates=0), "packages"),
+                ("package-install", dict(applied=True, changes=[dict(id="tree:amd64", version="2")]), "update"),
+                ("package-upgrade", dict(applied=True, changes=[dict(id="tree:amd64", version="2")]), "update")]:
+            faults = ["ok", "refused", "lost", "audit", "receipt", "malformed"]
+            if action != "server-reboot":
+                faults.append("status")
+            if action == "package-refresh":
+                faults.append("refresh")
+            for fault in faults:
+                with self.subTest(action=action, fault=fault):
+                    trigger = {
+                        "audit": f"INSERT ON events WHEN NEW.kind='{audit}'",
+                        "status": "INSERT ON kv WHEN NEW.k='os-operation-status' AND json_extract(NEW.v,'$.state')='done'",
+                        "refresh": "INSERT ON kv WHEN NEW.k='os-last-refresh'",
+                        "receipt": "UPDATE ON operations WHEN NEW.result IS NOT NULL",
+                    }.get(fault)
+                    if trigger:
+                        with sqlite3.connect(self.db) as db:
+                            db.execute(f"""CREATE TRIGGER reject_result BEFORE {trigger}
+                                BEGIN SELECT RAISE(FAIL,'private fixture'); END""")
+                    query = operation(confirm=True, boot="before", confirmation="fixture")
+                    expected = 400 if fault in ("refused", "lost", "receipt", "malformed") else 200
+                    try:
+                        reply = self.owner.node(action, query, expected)
+                    finally:
+                        with sqlite3.connect(self.db) as db:
+                            db.execute("DROP TRIGGER IF EXISTS reject_result")
+                    replay = self.owner.node(action, query, expected)
+                    self.assertEqual(requests.count(query["request_id"]), 1)
+                    for response in (reply, replay):
+                        self.assertEqual(response.get("state") == "unknown", fault in ("lost", "receipt", "malformed"))
+                        if expected == 200:
+                            self.assertEqual(response, replay)
+                            self.assertEqual({k: response[k] for k in accepted}, accepted)
+                            self.assertEqual(response.get("audit_failed", False), fault == "audit")
+                            self.assertEqual(response.get("status_failed", False), fault in ("status", "refresh"))
+                            self.assertNotIn("private fixture", json.dumps(response))
+                    if action == "server-reboot" and fault == "audit":
+                        self.assertEqual(self.owner.node("system-boot")["restart"], accepted)
+                    if action != "server-reboot" and fault == "audit":
+                        self.assertEqual(self.owner.node("package-list")["activity"]["state"], "done")
+
+    def test_delegated_reboot_receipt_keeps_pending_and_audit_warning(self):
+        requests = []
+        prior = self.engine.response
+        self.engine.features += ["reboot"]
+
+        def respond(msg):
+            if msg.get("op") == "packages" and msg["action"] == "server-reboot":
+                requests.append(msg["data"]["request_id"])
+                return dict(boot="before", state="pending", kernel="fixture", at=123,
+                            runtime=dict(release="private"), applied=True, updated=5)
+            return prior(msg)
+
+        self.engine.response = respond
+        _, token = self.issue(["reboot"], ["read", "change"])
+        _, foreign = self.issue(["reboot"], ["read", "change"])
+        path = "control/nodes/local/server-reboot"
+        for index, fault in enumerate(("update", "operation", "both")):
+            query = operation(confirm=True, boot="before", confirmation="fixture")
+            proposal = machine(self.owner, token, path, query, 202)
+            self.assertEqual(len(requests), index)
+            condition = "NEW.kind='update'" if fault == "update" else (
+                "NEW.kind='operation' AND instr(NEW.message,'выполнено')")
+            with sqlite3.connect(self.db) as db:
+                db.execute(f"""CREATE TRIGGER reject_update BEFORE INSERT ON events WHEN {condition}
+                    BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
+                if fault == "both":
+                    db.execute("""CREATE TRIGGER reject_fallback BEFORE UPDATE ON kv
+                        WHEN OLD.k GLOB 'receipt:*' AND json_extract(NEW.v,'$.result.audit_failed')=1
+                        BEGIN SELECT RAISE(FAIL,'receipt unavailable'); END""")
+            identifier = proposal["operation_id"]
+            status = "control/operations/" + identifier
+            decision = self.panel("decision", id=identifier, approve=True)
+            with sqlite3.connect(self.db) as db:
+                db.execute("DROP TRIGGER reject_update")
+                db.execute("DROP TRIGGER IF EXISTS reject_fallback")
+            if fault == "both":
+                self.assertEqual(decision["state"], "unknown")
+                self.assertEqual(list(decision["result"]), ["error"])
+            else:
+                self.assertEqual(decision["state"], "done")
+                self.assertEqual(decision["result"], dict(state="pending", audit_failed=True))
+            self.assertEqual(machine(self.owner, token, path, query), decision)
+            self.assertEqual(machine(self.owner, token, status), decision)
+            machine(self.owner, foreign, status, expected=400)
+            machine(self.owner, foreign, path, query, 400)
+            self.assertEqual(len(requests), index + 1)
+
+    def test_delegated_refresh_keeps_the_final_audit_warning_on_replay(self):
+        requests = []
+        prior = self.engine.response
+        self.engine.features.append("packages")
+
+        def respond(msg):
+            if msg.get("op") == "packages" and msg["action"] == "package-refresh":
+                requests.append(msg["data"]["request_id"])
+                return dict(refreshed=1721599789, updates=7, runtime=dict(release="private"), applied=True)
+            return prior(msg)
+
+        self.engine.response = respond
+        _, token = self.issue(["os-updates"], ["read", "change"])
+        path = "control/nodes/local/package-refresh"
+        query = operation()
+        # Allow still requires an owner's decision for writes to the OS.
+        proposal = machine(self.owner, token, path, query, 202)
+        self.assertEqual(proposal["state"], "pending")
+        self.assertEqual(proposal["operation_id"], query["request_id"])
+        self.assertEqual(requests, [])
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER reject_refresh_audit BEFORE INSERT ON events
+                WHEN NEW.kind='operation' AND instr(NEW.message,'выполнено')
+                BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
+        decision = self.panel("decision", id=query["request_id"], approve=True)
+        self.assertEqual(decision["state"], "done")
+        self.assertEqual(decision["result"], dict(refreshed=1721599789, audit_failed=True))
+        self.assertEqual(machine(self.owner, token, path, query), decision)
+        self.assertEqual(machine(self.owner, token, "control/operations/" + query["request_id"]), decision)
+        self.assertEqual(len(requests), 1)
 
     def test_owner_recovery_notes_uncertain_outcome_without_replaying(self):
         requests=[]

@@ -163,7 +163,22 @@ class DpkgRecovery(unittest.TestCase):
                                    installed_files=["/usr/lib/systemd/system/test.service"])
         cache.get.side_effect = package
         issues = packages.recovery_issues(cache, self.state)
-        return packages.recovery_plan(self.data, cache, self.state, issues)
+        return packages.recovery_plan(self.data, cache, self.state, issues, self.state, "amd64")
+
+    def test_recovery_distinguishes_matching_versions_from_unrelated_packages(self):
+        unknown = self.plan()
+        self.assertTrue(all(row["matches_plan"] is None for row in unknown["changes"]))
+        self.data["last_plan"] = [dict(id="agent:amd64", version="1"), dict(id="curl:amd64", version="1"),
+                                  dict(id="hooks:arm64", version="3"), dict(id="waiting:amd64", version="1")]
+        review = self.plan()
+        self.assertEqual({row["id"]: row["matches_plan"] for row in review["changes"]},
+                         {"agent:all": True, "curl:amd64": False, "hooks:amd64": False, "waiting:amd64": True})
+        self.assertNotEqual(review["transaction"], unknown["transaction"])
+        with patch.object(packages, "preflight", side_effect=packages.Refused("reached preflight")):
+            request = dict(self.data, confirm=True, impact=True, apply=True, transaction=review["transaction"],
+                           start=int(time.time()) - 1, end=int(time.time()) + 600)
+            with self.assertRaisesRegex(packages.Refused, "reached preflight"):
+                packages.apply_apt(request, review, None, "amd64", None, None)
 
     def test_partial_transaction_is_visible_even_without_a_local_receipt(self):
         output = ("curl\tamd64\t2\tiU \t\t\nsudo\tamd64\t1\tii \t\t\n"

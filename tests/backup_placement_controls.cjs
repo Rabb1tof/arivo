@@ -15,6 +15,7 @@ module.exports = async function backupAndPlacement(browser) {
   const id = 'site:prod';
   const runtime = { running: false, release: 'a'.repeat(32), lineage: '8'.repeat(32) };
   let protocol = 2;
+  let indexNotice = {};
   let destination = 'd'.repeat(64),
     location = '/fixture/local';
   await page.route(origin + '/api/v1/nodes/local/projects', (route) =>
@@ -61,12 +62,20 @@ module.exports = async function backupAndPlacement(browser) {
       const request = route.request().postDataJSON();
       if (request.snapshot) {
         assert.deepEqual(request, { id, snapshot: snapshot.snapshot, limit: 1 });
-        return route.fulfill({ json: { destination, items: lookupItems } });
+        return route.fulfill({
+          json: {
+            destination,
+            data_verification: true,
+            backup_protocol: protocol,
+            items: lookupItems ?? [{ ...snapshot, keep_allowed: true }],
+          },
+        });
       }
       return route.fulfill({
         json: {
           installed: true,
           executor: true,
+          ...indexNotice,
           data_verification: true,
           backup_protocol: protocol,
           destination,
@@ -258,6 +267,20 @@ module.exports = async function backupAndPlacement(browser) {
     await page.setViewportSize({ width: 320, height: 740 });
     await act('backup-trim').waitFor();
     assert.match(await by('#view').innerText(), /Данные проверены/);
+    for (const [notice, expected] of [
+      [{ unreadable_snapshot: 'c'.repeat(64) }, /Очистка всего хранилища приостановлена/],
+      [{ partial_index: true }, /Проверен отдельный снимок/],
+    ]) {
+      indexNotice = notice;
+      await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+      await by('#view').getByText(expected).waitFor();
+      assert.equal(await act('backup-trim').count(), 0);
+      assert(await act('backup-restore').isEnabled());
+      assert(await act('backup-start').isEnabled());
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    }
+    indexNotice = {};
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
     await act('backup-trim').click();
     await act('confirm').waitFor();
     assert.match(await by('dialog').innerText(), /fixture\/replacement/);
@@ -536,7 +559,7 @@ module.exports = async function backupAndPlacement(browser) {
     await by('#backup-progress')
       .filter({ hasText: /Проверка не запущена/ })
       .waitFor();
-    await by('[data-ephemeral]').getByText('Этот снимок нужно проверить').waitFor();
+    await by('[data-backup-row]').getByText('Этот снимок нужно проверить').waitFor();
     await act('backup-restore').click();
     await by('dialog [type=submit]').click();
     await act('backup-finish').click();

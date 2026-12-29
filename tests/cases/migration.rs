@@ -16,6 +16,7 @@ pub(super) struct Counter {
     pub committed: AtomicUsize,
     pub resumed: AtomicUsize,
     pub changed: AtomicBool,
+    pub old_executor: AtomicBool,
     pub accepted: AtomicUsize,
 }
 
@@ -48,17 +49,26 @@ pub(super) async fn serve(
             let changed=c.changed.load(O::SeqCst);
             let active=if changed{"f"}else{"e"};
             let running=data["target"]!="shop:stopped" || changed;
-            answer(&mut sock,json!({
+            let mut source=json!({
                 "request":data,"running":running,"arch":std::env::consts::ARCH,"docker":"27.0.0","compose":"2.30.0","restic":"0.16.4",
                 "version":"1.0","service":"web","template":"","vars":["API_KEY"],"domains":["hidden.test"],
                 "original_ports":[],"publish":10080,"port":8080,"local_port":0,"health":"/ready",
                 "git":true,"registries":1,"volumes":{"data":2097152},"bytes":2097152,"free":999999999u64,
                 "databases":1,"release":"a".repeat(32),"identity":active.repeat(64),"stamp":"b".repeat(64),"archive_hash":"c".repeat(64),
                 "images":{"web":{"id":format!("sha256:{}","d".repeat(64)),"fetch":"","bytes":2048}}
-            })).await
+            });
+            if data["target"]=="shop:extended" {
+                let database="p".repeat(52);
+                source["images"][&database]=source["images"]["web"].clone();
+                if !c.old_executor.load(O::SeqCst) {
+                    source["long_exports"]=json!(true);
+                }
+            }
+            answer(&mut sock,source).await
         }
         "destination"|"warm"=>answer(&mut sock,json!({"arch":std::env::consts::ARCH,"docker":"27.0.0",
             "compose":"2.30.0","restic":"0.16.4","free":9876543210u64,"required":333333333,"bind":10081,
+            "transfer_v2":data["long_exports"]==true && !c.old_executor.load(O::SeqCst),
             "proxy":"none","missing":0,"protected":true})).await,
         "export"=>{
             c.started.fetch_add(1,O::SeqCst);
@@ -129,6 +139,8 @@ async fn invoke(c: &Cluster, store: &Placements, op: &str, data: Value) -> Resul
     let encoded = out.to_string();
     assert!(
         !encoded.contains("do-not-persist")
+            && !encoded.contains("registry_manifests")
+            && !encoded.contains("long_exports")
             && !encoded.contains("archive_hash")
             && !encoded.contains("stamp")
             && !encoded.contains("password")
@@ -147,6 +159,101 @@ async fn wait(c: &Cluster, store: &Placements, data: Value) -> Result<Value> {
         }
     })
     .await?
+}
+
+#[tokio::test]
+async fn long_dump_contract_is_confirmed_by_both_live_executors_before_export() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let review = json!({"source":c.first.id,"node":c.second.id,"instance":"shop:prod","as_instance":"extended","mode":"copy"});
+    let review_now = || invoke(&c, &store, "migration-review", review.clone());
+    for server in [&c.first, &c.second] {
+        server
+            .machine
+            .migrations
+            .old_executor
+            .store(true, O::SeqCst);
+        assert!(
+            review_now()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("обновите")
+        );
+        server
+            .machine
+            .migrations
+            .old_executor
+            .store(false, O::SeqCst);
+    }
+    let plan = review_now().await?;
+    let start = json!({"source":c.first.id,"node":c.second.id,"id":plan["id"],"confirm_data":true,"confirm_parallel":true,"confirm_pause":true});
+    for server in [&c.first.id, &c.second.id] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let old = Arc::new(Link {
+            tx,
+            id: AtomicU64::new(1),
+            replies: Default::default(),
+            last: watch::channel(Arc::new(Snapshot::default())).0,
+            services: watch::channel(()).0,
+            stop: watch::channel(false).0,
+            logs: Default::default(),
+            version: "0.18.0-rc.2".into(),
+            operation_protocol: 1,
+        });
+        let live = c
+            .fleet
+            .links
+            .write()
+            .await
+            .insert(server.clone(), old)
+            .unwrap();
+        let error = invoke(&c, &store, "migration-start", start.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("дампов"));
+        for op in ["destination", "warm", "export", "import"] {
+            let marker = json!({"long_exports":true});
+            let request = if op == "import" {
+                json!({"source":marker})
+            } else {
+                marker
+            };
+            let failure = Tunnel::default()
+                .request(
+                    &c.hub.node,
+                    &c.fleet,
+                    server,
+                    plan["id"].as_str().unwrap(),
+                    op,
+                    request,
+                )
+                .await
+                .unwrap_err();
+            assert!(failure.to_string().contains("дампов"));
+        }
+        assert!(rx.try_recv().is_err());
+        c.fleet.links.write().await.insert(server.clone(), live);
+    }
+    c.second
+        .machine
+        .migrations
+        .old_executor
+        .store(true, O::SeqCst);
+    invoke(&c, &store, "migration-start", start.clone()).await?;
+    assert_eq!(wait(&c, &store, start.clone()).await?["state"], "failed");
+    assert_eq!(c.first.machine.migrations.started.load(O::SeqCst), 0);
+    c.second
+        .machine
+        .migrations
+        .old_executor
+        .store(false, O::SeqCst);
+    let mut next = start;
+    next["id"] = review_now().await?["id"].clone();
+    invoke(&c, &store, "migration-start", next.clone()).await?;
+    assert_eq!(wait(&c, &store, next).await?["state"], "done");
+    assert_eq!(c.first.machine.migrations.started.load(O::SeqCst), 1);
+    Ok(())
 }
 
 #[tokio::test]

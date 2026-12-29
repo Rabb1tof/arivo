@@ -17,11 +17,75 @@ from http_smoke import Panel
 from lab_deploy import place
 from lab_published_upgrade import check_installer_failure, db_checkpoint, pid
 from lab_services import mutate, require_guest, root
-from lab_upgrade import INSTALLED, login_owner, publish_fixture, version
+from lab_upgrade import INSTALLED, login_owner, publish_fixture, version, wait_until
 
 
 def status():
     return json.loads(root("arivo", "update", "status"))
+
+
+def interrupted_return(work, installer, old, current, version_c):
+    """Stop a test-only installer at a barrier and retain a later admin decision."""
+    policy = "/etc/arivo/permissions.json"
+    backup = "/run/arivo-reinstall-policy.json"
+    ready = "/var/lib/arivo/fixture-before-failure"
+    release = "/var/lib/arivo/fixture-release-failure"
+    hold = "/run/arivo-reinstall-barrier.py"
+    dropin = "/run/systemd/system/arivo.service.d/88-arivo-reinstall-barrier.conf"
+    guard = "/etc/systemd/system/arivo.service.d/99-arivo-reinstall.conf"
+    for path in (backup, ready, release, hold, dropin, guard):
+        root("test", "!", "-e", path)
+    assert re.fullmatch(r"[a-zA-Z0-9.\-]+", version_c)
+    barrier = work / "barrier.py"
+    barrier.write_text(f"""from pathlib import Path
+import subprocess, sys, time
+if subprocess.check_output(["/usr/local/bin/arivo","--version"],text=True).strip()=="arivo "+sys.argv[1]:
+    Path({ready!r}).touch()
+    for _ in range(600):
+        if Path({release!r}).exists():
+            break
+        time.sleep(.05)
+    raise SystemExit(1)
+""")
+    config = work / "barrier.conf"
+    config.write_text(f"[Service]\nRestart=no\nExecStartPre=/usr/bin/python3 -I -B {hold} {version_c}\n")
+    root("install", "-m", "0600", policy, backup)
+    root("install", "-m", "0644", str(barrier), hold)
+    root("install", "-d", "-m", "0755", str(Path(dropin).parent))
+    root("install", "-m", "0644", str(config), dropin)
+    root("systemctl", "daemon-reload")
+    with subprocess.Popen(["sudo", "-n", "sh", str(installer), "panel", "--native", "--local", "--proxy", "none"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as command:
+        try:
+            def at_barrier():
+                assert command.poll() is None
+                return not subprocess.run(["sudo", "-n", "test", "-f", ready], check=False).returncode
+            wait_until(at_barrier)
+            root("arivo", "settings", "--disable", "requests")
+            changed = root("sha256sum", policy)
+            assert changed.split()[0] != root("sha256sum", backup).split()[0]
+        finally:
+            root("touch", release)
+        _, failure = command.communicate(timeout=150)
+        assert command.returncode and b"recover-reinstall" in failure
+    assert status()["switch_pending"] and filecmp.cmp(current, INSTALLED, shallow=False)
+    root("test", "-f", guard)
+    root("unlink", dropin)
+    root("systemctl", "daemon-reload")
+    # With the fixture removed, the application's own condition must block boot.
+    root("systemctl", "start", "arivo.service")
+    assert root("systemctl", "show", "-p", "MainPID", "--value", "arivo.service") == "0"
+    assert root("systemctl", "show", "-p", "ConditionResult", "--value", "arivo.service") == "no"
+    refused = subprocess.run(["sudo", "-n", "arivo", "recover-reinstall"], capture_output=True, timeout=90)
+    assert refused.returncode and b"permissions.json" in refused.stderr
+    assert root("sha256sum", policy) == changed
+    assert filecmp.cmp(current, INSTALLED, shallow=False)
+    root("install", "-m", "0600", backup, policy)
+    root("arivo", "recover-reinstall")
+    root("test", "!", "-e", guard)
+    assert not status().get("switch_pending") and filecmp.cmp(old, INSTALLED, shallow=False)
+    assert pid("arivo.service") > 0
+    print("ok  interrupted reinstall blocks start, preserves policy changes and resumes only with matching files")
 
 
 def run():
@@ -75,6 +139,11 @@ def run():
         assert state["current"] == b and state["rollback"] and state["rollback_version"] == a
         assert pid(unit) == original
         print("ok  failed reinstall restored the previous rollback receipt")
+
+        interrupted_return(work, installer, second, third, c)
+        assert root("sha256sum", proof) == previous
+        assert db_checkpoint() == [schema, event]
+        assert pid(unit) == original
 
         root("sh", str(installer), "panel", "--native", "--local", "--proxy", "none")
         assert filecmp.cmp(third, INSTALLED, shallow=False)

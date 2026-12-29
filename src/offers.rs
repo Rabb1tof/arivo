@@ -70,6 +70,9 @@ pub(super) fn reuse_apps(inv: &mut Inventory, apps: &Value, previous: Inventory)
             *row = saved;
         } else {
             row.checked = Some(0);
+            if let Some(key) = identities.get(row.project.as_str()) {
+                row.deployment.clone_from(key);
+            }
             row.detail = "Версии приложения не проверялись. Нажмите «Проверить версии».".into();
         }
     }

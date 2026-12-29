@@ -69,7 +69,13 @@ fn archived_instance_after_450_newer_copies_is_visible_to_its_reader_and_owner()
     let executor = Query::parse(&request)?;
     let mut reply = json!({"trials":[{"id":"other0:prod"},{"id":id}]});
     executor.page(&mut reply, &rows, 1)?;
+    reply["unreadable_snapshot"] = json!(digest("other snapshot"));
+    reply["partial_index"] = json!(true);
+    reply["items"][0]["keep_allowed"] = json!(true);
     controller.check_response(&mut reply, |id| policy.permits("local", id))?;
+    assert!(reply.get("unreadable_snapshot").is_none());
+    assert!(reply.get("partial_index").is_none());
+    assert!(reply["items"][0].get("keep_allowed").is_none());
     assert_eq!(reply["items"][0]["id"], id);
     assert_eq!(reply["items"].as_array().unwrap().len(), 2);
     assert_eq!(reply["total"], 3);

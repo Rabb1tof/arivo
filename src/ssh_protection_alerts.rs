@@ -261,7 +261,6 @@ impl Watch {
         }
         self.unavailable = false;
         if logins && let Some(ref mut events) = sample.journal {
-            let mut denied = BTreeMap::new();
             let mut windows = BTreeMap::<IpAddr, Burst>::new();
             // Old agents send second-granularity observations, never raw
             // usernames or journal lines. Keep distinct simultaneous logins
@@ -350,33 +349,30 @@ impl Watch {
                     }
                     window.attempts.push_back((e.at, e.invalid));
                     window.invalid += usize::from(e.invalid);
-                    if window.attempts.len() >= 5 && e.at >= since {
-                        denied.insert(
-                            e.ip,
-                            (
-                                window.attempts.len(),
-                                e.at,
-                                window.invalid,
-                                window.attempts[0].0,
+                    // Report at the threshold in event time. One delayed
+                    // read may cover several independent windows for this IP.
+                    let count = window.attempts.len();
+                    if count >= 5
+                        && e.at >= since
+                        && self.emit(format!("failed:{}", digest(e.ip.to_string())), e.at, WINDOW)
+                    {
+                        let extra = if window.invalid > 0 {
+                            format!(
+                                " · с неизвестным пользователем без аутентификации — {}",
+                                window.invalid
+                            )
+                        } else {
+                            String::new()
+                        };
+                        notices.push((
+                            window.attempts[0].0,
+                            format!(
+                                "{} · Отказов за 10 мин · {count} · {}{extra}",
+                                timestamp(e.at),
+                                e.ip
                             ),
-                        );
+                        ));
                     }
-                }
-            }
-            for (ip, (count, last, invalid, first)) in denied {
-                if self.emit(format!("failed:{}", digest(ip.to_string())), last, WINDOW) {
-                    let extra = if invalid > 0 {
-                        format!(" · с неизвестным пользователем без аутентификации — {invalid}")
-                    } else {
-                        String::new()
-                    };
-                    notices.push((
-                        first,
-                        format!(
-                            "{} · Отказов за 10 мин · {count} · {ip}{extra}",
-                            timestamp(last)
-                        ),
-                    ));
                 }
             }
         } else if !baseline && self.journal != Some(false) && logins {
@@ -1127,6 +1123,58 @@ mod tests {
                 Ok(())
             }).await?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_failure_windows_match_separate_reads_and_respect_external_start() -> Result<()> {
+        let base = now() - 3 * WINDOW;
+        let mut initial = watch();
+        initial.checked = base;
+        let attempts = |start: i64| {
+            (0..6).map(move |offset| Event {
+                at: start + offset,
+                ip: "192.0.2.20".parse().unwrap(),
+                accepted: false,
+                invalid: offset % 2 == 0,
+                root: false,
+                login: None,
+            })
+        };
+        let snapshot = |at, journal| Snapshot {
+            at,
+            journal,
+            keys: None,
+            partial: false,
+        };
+        let first = base + 60;
+        let second = first + 2 * WINDOW;
+        let mut regular = initial.clone();
+        let mut expected =
+            regular.collect(snapshot(first + 10, Some(attempts(first).collect())), false);
+        expected.extend(regular.collect(
+            snapshot(second + 10, Some(attempts(second).collect())),
+            false,
+        ));
+        assert_eq!(expected.len(), 2);
+        assert_eq!(expected[0].0, first);
+        assert_eq!(expected[1].0, second);
+
+        initial.collect(snapshot(base + 100, None), false);
+        let mut delayed: Watch = serde_json::from_slice(&serde_json::to_vec(&initial)?)?;
+        let batch = || Some(attempts(second).chain(attempts(first)).collect());
+        let lines = delayed.collect(snapshot(second + 10, batch()), false);
+        assert_eq!(lines, expected);
+        assert!(lines.iter().all(|(_, line)| line.contains("— 3")));
+        let external = packets(&lines, first + 1, "SSH · ", 1500)?;
+        assert_eq!(external, [format!("SSH · {}", expected[1].1)]);
+        assert!(
+            delayed
+                .collect(snapshot(second + 20, batch()), false)
+                .is_empty()
+        );
+        assert_eq!(delayed.journal_through, Some(second + 20));
+        assert!(!delayed.partial && delayed.gap == 0);
         Ok(())
     }
 

@@ -243,7 +243,8 @@ impl Rule {
         row
     }
     fn observe(&mut self, sample: &Sample, at: i64) -> bool {
-        if self.last_sample == 0 || self.last_sample > at || self.last_sample < at - 150 {
+        let clock_back = self.last_sample > at;
+        if self.last_sample == 0 || clock_back || self.last_sample < at - 150 {
             self.since = None;
         }
         self.last_sample = at;
@@ -257,12 +258,23 @@ impl Rule {
                     self.reason.push_str(" · нет нового замера диска");
                     return false;
                 }
-                Some(prev) if prev.boot == reading.boot && prev.at > reading.at => {
+                // A late sample alone is not a clock correction. Start over
+                // only when the panel clock stepped back, or the retained
+                // measurement is now outside the allowed future skew.
+                Some(prev)
+                    if prev.boot == reading.boot
+                        && prev.at > reading.at
+                        && !clock_back
+                        && prev.at <= at.saturating_add(180) =>
+                {
                     self.since = None;
                     self.reason.push_str(" · время замера вернулось назад");
                     return false;
                 }
-                Some(prev) if prev.boot == reading.boot && reading.at.abs_diff(prev.at) <= 90 => {}
+                Some(prev)
+                    if prev.boot == reading.boot
+                        && reading.at > prev.at
+                        && reading.at.abs_diff(prev.at) <= 90 => {}
                 Some(_) => {
                     self.since = None;
                     self.reason
@@ -900,9 +912,12 @@ pub(super) async fn evaluate(s: &Web) -> Result<()> {
             }
             continue;
         }
+        let at = now();
         if !rule.paused
             && rule.former_node.is_empty()
-            && (rule.last_sample <= now() - 45 || rule.pending.is_some())
+            && (rule.last_sample <= at - 45
+                || rule.spec.signal == "disk" && rule.last_sample > at
+                || rule.pending.is_some())
             && let Err(e) = Trace::default()
                 .scope(async {
                     Trace::method("scheduler");
@@ -1300,6 +1315,59 @@ mod tests {
         assert!(!r.still_active(&disk(true, 1660, 1660, "c")?));
         assert!(!r.observe(&disk(false, 1670, 1660, "b")?, 1670));
         assert!(r.latch.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disk_rule_restarts_measurement_after_clock_correction_and_keeps_latch() -> Result<()> {
+        let (_dir, s, _socket) = super::super::super::jobs::guards::fixture().await?;
+        let db = &s.node.db;
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true}},
+            "rules":{"local":{"routes":{"load":["mail"]}}}}),
+        )
+        .await?;
+        let mut r = rule();
+        r.spec.signal = "disk".into();
+        r.spec.service.clear();
+        r.spec.action = "notify".into();
+        r.spec.dry_run = false;
+        let base = now() - 120;
+        let reading = |at, active| Sample {
+            disk: Some(DiskSample {
+                at,
+                boot: "same-boot".into(),
+            }),
+            key: "disk".into(),
+            ..signal(active)
+        };
+        assert!(!r.observe(&reading(base + 3600, false), base + 3600));
+        r.save(&s).await?;
+        let mut snap = crate::metrics::Snapshot {
+            ts: base,
+            ..Default::default()
+        };
+        snap.host.capacity = 100;
+        snap.host.boot_id = "same-boot".into();
+        snap.usage.disk = Some(95);
+        s.node
+            .metrics
+            .latest
+            .send_replace(std::sync::Arc::new(snap));
+        evaluate(&s).await?;
+        let mut stored = read(&s, r.id).await?;
+        assert_eq!(stored.since, Some(base));
+        assert_eq!(stored.disk_sample.as_ref().unwrap().at, base);
+        assert!(!stored.observe(&reading(base + 60, true), now()));
+        assert!(stored.observe(&reading(base + 120, true), now()));
+        let fired = stored.last_fired;
+        assert!(!stored.observe(&reading(base + 50, false), now()));
+        assert_eq!(stored.disk_sample.as_ref().unwrap().at, base + 120);
+        assert!(stored.latch.is_some());
+        assert!(!stored.observe(&reading(base - 3600, true), base - 3600));
+        assert!(stored.latch.is_some());
+        assert_eq!(stored.last_fired, fired);
         Ok(())
     }
 

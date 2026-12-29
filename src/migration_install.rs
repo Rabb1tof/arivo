@@ -208,26 +208,55 @@ async fn discard(key: &str, created: &[Created]) -> Result<()> {
 pub(super) struct Prepared {
     pub cfg: Config,
     pub pins: crate::versions::Reviewed,
+    pub manifests: BTreeMap<String, String>,
     pub checks: Value,
 }
 
-pub(super) async fn check(dir: &Path, info: &Source, row: &Snapshot) -> Result<Prepared> {
+fn from_snapshot(dir: &Path, info: &Source, row: &Snapshot) -> Result<Prepared> {
     let (item, _, images) =
         recovery::model(dir, row).context("Проверьте описание приложения в копии")?;
     let source = regular(dir, "source.yaml", 512 * 1024)?;
-    info.validate_payload(&item, &source, &images)?;
+    let manifests = info.validate_payload(&item, &source, &images)?;
     let cfg = info.request.private_config(&item.config, &source)?;
-    let checks = recovery::verify(dir, row, false)
-        .await
-        .context("Пробная копия не прошла проверку служб, данных или HTTP")?;
     Ok(Prepared {
         cfg,
+        manifests,
         pins: crate::versions::Reviewed {
             hash: digest(source),
             images,
         },
-        checks,
+        checks: Value::Null,
     })
+}
+
+pub(super) async fn check(dir: &Path, info: &Source, row: &Snapshot) -> Result<Prepared> {
+    let mut prepared = from_snapshot(dir, info, row)?;
+    prepared.checks = recovery::verify(dir, row, false)
+        .await
+        .context("Пробная копия не прошла проверку служб, данных или HTTP")?;
+    Ok(prepared)
+}
+
+fn apply_manifests(
+    root: &Path,
+    item: &mut Deployment,
+    pins: &crate::versions::Reviewed,
+    manifests: BTreeMap<String, String>,
+) -> Result<()> {
+    if !manifests.is_empty() {
+        let (source, plan, installed) = data::frozen(root, item)?;
+        ensure!(
+            digest(&source) == pins.hash && installed == pins.images,
+            "На новом сервере изменились образы или исходный Compose"
+        );
+        item.runtime.registry_manifests = manifests;
+        ensure!(
+            super::model::registry_manifests(item, &plan, &installed)?
+                == item.runtime.registry_manifests,
+            "На новом сервере изменились источники образов"
+        );
+    }
+    Ok(())
 }
 
 async fn activation_failure(
@@ -258,8 +287,9 @@ pub(super) async fn activate(
     let result: Result<Deployment> = async {
         super::model::ensure_empty(root, info).await?;
         failed = "Не удалось подготовить проверенные образы";
-        let item = runtime::stage_received(root, prepared.cfg, &prepared.pins).await?;
+        let mut item = runtime::stage_received(root, prepared.cfg, &prepared.pins).await?;
         staged = Some(item.clone());
+        apply_manifests(root, &mut item, &prepared.pins, prepared.manifests)?;
         let release = item.runtime.release.clone();
         runtime::launch_received(root, item, async || {
             failed = "Не удалось скопировать и сверить новые тома";
@@ -346,6 +376,95 @@ mod tests {
             json!({"project":"store","instance":"prod","service":"web","source":"app.yaml","method":"compose"}),
         )?;
         Ok((meta, cfg))
+    }
+
+    #[tokio::test]
+    async fn copied_registry_pin_never_offers_an_older_local_tag() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        crate::runtime::lifecycle_tests::SANDBOX.scope(root.into(), async {
+            let (meta, cfg) = fixture()?;
+            let yaml = b"services:\n  web:\n    image: site:stable\n    pull_policy: missing\n    volumes: [data:/data]\nvolumes:\n  data: {}\n";
+            let sha = |key:&str| format!("sha256:{}",key.repeat(64));
+            let (old, installed, manifest)=(sha("a"),sha("b"),sha("f"));
+            let app = Deployment {
+                config:cfg,
+                runtime:crate::deploy::Runtime{
+                    release:meta.release.clone(),
+                    registry_manifests:BTreeMap::from([("web".to_owned(),manifest.clone())]),
+                    ..Default::default()
+                }
+            };
+            let row = Snapshot{id:app.config.id(),release:app.runtime.release.clone(),fingerprint:app.fingerprint()?,
+                volumes:vec!["data".into()],..Default::default()};
+            let dir = root.join("archive");
+            fs::create_dir(&dir)?;
+            let pins=BTreeMap::from([("web".to_owned(),installed.clone())]);
+            fs::write(dir.join("deployment.json"),serde_json::to_vec(&app)?)?;
+            fs::write(dir.join("images.json"),serde_json::to_vec(&pins)?)?;
+            fs::write(dir.join("source.yaml"),yaml)?;
+            let mut reviewed = json!(meta);
+            reviewed["request"]["target"]=json!("store:copy");
+            reviewed["images"]["web"]["id"]=json!(installed);
+            reviewed["registry_manifests"]=json!(app.runtime.registry_manifests);
+            reviewed["archive_hash"]=json!(digest(serde_json::to_vec(&(&app.config,digest(yaml),&pins))?));
+            let info:Source=serde_json::from_value(reviewed.clone())?;
+            info.validate()?;
+            let prepared=from_snapshot(&dir,&info,&row)?;
+            for wrong in [json!({"web":sha("1")}),json!({"foreign":manifest}),json!({"web":"bad"})] {
+                reviewed["registry_manifests"]=wrong;
+                let info:Source=serde_json::from_value(reviewed.clone())?;
+                assert!(from_snapshot(&dir,&info,&row).is_err());
+            }
+            let mut next=Deployment {config:prepared.cfg,runtime:crate::deploy::Runtime{
+                release:"2".repeat(32),..Default::default()}};
+            assert_eq!(next.config.id(),"store:copy");
+            fs::create_dir_all(runtime::control_dir(root,&next))?;
+            fs::write(root.join("docker.sh"),r#"set -eu
+cd "$FIXTURE"
+case "$1" in
+  tag) printf '%s' "$2" > "$3" ;;
+  compose) [ "$8 $9" = "config -q" ] || exit 3 ;;
+  manifest) cat manifest ;;
+  image)
+    [ "$2" = "inspect" ] && [ "$3" = "--" ] || exit 4
+    case "$4" in
+      sha256:*) value="$4" ;;
+      *) value=$(cat "$4") ;;
+    esac
+    printf '[{"Id":"%s","RepoDigests":[],"Architecture":"amd64"}]\n' "$value" ;;
+  *) exit 2 ;;
+esac
+"#)?;
+            fs::write(root.join("site:stable"),&old)?;
+            crate::containers::prepare(root,&mut next,Some(&prepared.pins.hash),Some(&prepared.pins),None).await?;
+            let mut wrong=crate::versions::Reviewed{hash:prepared.pins.hash.clone(),images:pins};
+            wrong.images.insert("web".into(),old.clone());
+            assert!(apply_manifests(root,&mut next,&wrong,prepared.manifests.clone()).is_err());
+            apply_manifests(root,&mut next,&prepared.pins,prepared.manifests)?;
+            runtime::save(root,&next)?;
+            let id=next.config.id();
+            let unknown=crate::versions::project(root,&id).await?;
+            assert_eq!(unknown["items"][0]["source"],"unknown");
+            assert_eq!(unknown["available"],false);
+            for (current,image,changed) in [(manifest.clone(),installed.clone(),false),(sha("c"),sha("d"),true)] {
+                fs::write(root.join("manifest"),serde_json::to_vec(&json!({
+                    "Descriptor":{"digest":current},"OCIManifest":{"config":{"digest":image}}
+                }))?)?;
+                for _ in 0..2 {
+                    let summary=crate::versions::project(root,&id).await?;
+                    let web=&summary["items"][0];
+                    assert_eq!(web["current"],installed);
+                    assert_eq!(web["source"],"registry");
+                    assert_eq!(web["available"],changed);
+                    assert_ne!(web["latest"],old);
+                }
+            }
+            let never=std::str::from_utf8(yaml)?.replace("missing","never");
+            let local=crate::compose::plan(never.as_bytes(),&app.config,"migration")?;
+            assert!(super::super::model::registry_manifests(&app,&local,&prepared.pins.images)?.is_empty());
+            Ok(())
+        }).await
     }
 
     #[tokio::test]
@@ -440,6 +559,7 @@ mod tests {
             Prepared {
                 cfg,
                 pins,
+                manifests: Default::default(),
                 checks: Value::Null,
             },
         )

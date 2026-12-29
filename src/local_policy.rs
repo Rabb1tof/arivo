@@ -56,6 +56,7 @@ features! {
     Reboot, "reboot", "Перезагрузка сервера", (0,8,0);
     Updates, "updates", "Установка версий панели и агента", (0,1,0);
     Rollback, "rollback", "Ручной возврат версии панели и агента", (0,1,0);
+    DpkgRecovery, "dpkg-recovery", "Завершение настройки всех распакованных пакетов dpkg (также нужны пакеты)", (0,18,1);
     AutoDeploy, "auto-deploy", "Автодеплой по одобренной конфигурации", (0,1,0);
     AutoCleanup, "auto-cleanup", "Автоочистка по расписанию", (0,17,0);
     AutoRestart, "auto-restart", "Автоперезапуск по правилам", (0,17,0);
@@ -146,7 +147,7 @@ impl Choice {
 impl Limits {
     fn observe() -> Self {
         Self {
-            schema: 3,
+            schema: 4,
             enabled: BTreeSet::new(),
             review: false,
             previous: None,
@@ -236,6 +237,13 @@ impl Limits {
             Task::Backup { action, .. } if action != "backup-status" => self.require(Backups),
             Task::Packages { action, .. } => match action.as_str() {
                 "server-reboot" => self.require(Reboot),
+                "package-configure-checked"
+                | "package-configure-checked-plan"
+                | "package-configure"
+                | "package-configure-plan" => {
+                    self.require(Packages)?;
+                    self.require(DpkgRecovery)
+                }
                 "package-list"
                 | "system-boot"
                 | "package-install-plan"
@@ -463,7 +471,6 @@ fn upgrade_schema(mut policy: Limits) -> Result<Limits> {
                 policy.previous = Some("0.17.x".into());
             }
             policy.review = true;
-            policy.schema = 3;
         }
         2 => {
             policy.enabled.remove(&Feature::HostCleanup);
@@ -471,11 +478,19 @@ fn upgrade_schema(mut policy: Limits) -> Result<Limits> {
                 policy.previous = Some("0.18.0-rc.1".into());
             }
             policy.review = true;
-            policy.schema = 3;
         }
-        3 => {}
+        3 => {
+            if !policy.review {
+                policy.previous = Some("0.18.x".into());
+            }
+            policy.review = true;
+        }
+        4 => return Ok(policy),
         _ => anyhow::bail!("Неподдерживаемый формат локальных разрешений"),
     }
+    // A previous file can contain only the grants known to its own schema.
+    policy.enabled.remove(&Feature::DpkgRecovery);
+    policy.schema = 4;
     Ok(policy)
 }
 
@@ -504,6 +519,12 @@ fn installed_version(bin: &Path) -> Option<String> {
     semver::Version::parse(version).ok().map(|v| v.to_string())
 }
 fn persist(dir: &Path, limits: &Limits) -> Result<()> {
+    if dir == Path::new(DIR) {
+        ensure!(
+            !crate::update::reinstall::interrupted(Path::new(crate::gateway::ROOT)),
+            "Прерван возврат переустановки. Сначала сверьте состояние Arivo и локальные разрешения"
+        );
+    }
     write_atomic(&dir.join(FILE), serde_json::to_vec_pretty(limits)?, 0o600)
 }
 
@@ -798,6 +819,53 @@ mod tests {
             .apply(baseline)
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dpkg_recovery_requires_both_explicit_grants_after_upgrade() -> Result<()> {
+        let task = |action: &str| Task::Packages {
+            action: action.to_owned(),
+            data: Value::Null,
+        };
+        for schema in 1..=3 {
+            let mut old = Limits::observe();
+            old.schema = schema;
+            old.enabled = Profile::All.selected();
+            let upgraded = upgrade_schema(old)?;
+            assert!(upgraded.review);
+            assert_eq!(upgraded.schema, 4);
+            assert!(!upgraded.enabled.contains(&DpkgRecovery));
+            upgraded.gate(&task("package-upgrade-checked"))?;
+            upgraded.gate(&task("package-list"))?;
+            for action in [
+                "package-configure-checked-plan",
+                "package-configure-checked",
+            ] {
+                let request = task(action);
+                assert!(
+                    upgraded
+                        .gate(&request)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("dpkg-recovery")
+                );
+                let mut approved = Choice {
+                    enable: vec![DpkgRecovery],
+                    ..Default::default()
+                }
+                .apply(upgraded.clone())?;
+                approved.gate(&request)?;
+                approved.enabled.remove(&Packages);
+                assert!(
+                    approved
+                        .gate(&request)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("packages")
+                );
+            }
+        }
         Ok(())
     }
 

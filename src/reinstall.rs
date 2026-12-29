@@ -11,6 +11,8 @@ const PANEL_FILES: &[&str] = &[
     "/etc/systemd/system/arivo-broker.socket",
     "/etc/arivo/panel-mode",
     "/etc/arivo/panel-container",
+    "/etc/systemd/system/arivo-cert.service",
+    "/etc/systemd/system/arivo-cert.timer",
 ];
 const AGENT_FILES: &[&str] = &[
     "/etc/systemd/system/arivo-agent.service",
@@ -53,12 +55,15 @@ fn capture(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()>
     let trusted = fs::symlink_metadata(binary)?.uid();
     for (i, file) in files.iter().enumerate() {
         let path = Path::new(file);
-        if !path.try_exists()? && i >= 4 {
+        if !path.is_symlink() && !path.try_exists()? && i >= 4 {
             continue;
         }
         let info = fs::symlink_metadata(path)?;
         ensure!(
-            info.is_file() && info.uid() == trusted && info.mode() & 0o022 == 0,
+            info.is_file()
+                && info.uid() == trusted
+                && info.mode() & 0o022 == 0
+                && info.nlink() == 1,
             "Нельзя сохранить настройки службы {file}"
         );
         let bytes = read_limited(path, 1024 * 1024)?;
@@ -69,15 +74,21 @@ fn capture(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()>
 }
 
 fn put_back(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()> {
-    restore(dir, binary, home)?;
+    ensure!(fs::symlink_metadata(dir.join("arivo"))?.is_file(), PENDING);
+    restore_data(dir, home)?;
     for (i, file) in files.iter().enumerate() {
         let path = dir.join(format!("system-{i}"));
-        if path.try_exists()? {
+        if i < 4 || path.try_exists()? {
             let mode = fs::symlink_metadata(&path)?.mode() & 0o777;
             write_atomic(Path::new(file), read_limited(&path, 1024 * 1024)?, mode)?;
+        } else if Path::new(file).try_exists()? {
+            // Optional files absent on an older installation must stay absent.
+            ensure!(fs::symlink_metadata(file)?.is_file(), PENDING);
+            fs::remove_file(file)?;
+            fs::File::open(Path::new(file).parent().context(PENDING)?)?.sync_all()?;
         }
     }
-    Ok(())
+    copy_binary(&dir.join("arivo"), binary)
 }
 
 async fn run(command: &mut Command, ready: Option<&Path>) -> Result<()> {
@@ -94,7 +105,9 @@ fn retire_proof(root: &Path, before: &Path) -> Result<()> {
     let file = root.join("previous/compatibility.json");
     if file.try_exists()? {
         ensure!(fs::symlink_metadata(&file)?.is_file(), INCOMPATIBLE);
-        fs::rename(file, before.join("former-compatibility.json"))?;
+        fs::rename(&file, before.join("former-compatibility.json"))?;
+        fs::File::open(before)?.sync_all()?;
+        fs::File::open(file.parent().context(INCOMPATIBLE)?)?.sync_all()?;
     }
     Ok(())
 }
@@ -102,10 +115,296 @@ fn restore_proof(root: &Path, before: &Path) -> Result<()> {
     let from = before.join("former-compatibility.json");
     if from.try_exists()? {
         let file = root.join("previous/compatibility.json");
-        ensure!(!file.try_exists()?, INCOMPATIBLE);
-        fs::rename(from, file)?;
+        let record = read_limited(&from, 1024)?;
+        if file.try_exists()? {
+            ensure!(read_limited(&file, 1024)? == record, INCOMPATIBLE);
+        } else {
+            write_atomic(&file, record, 0o600)?;
+        }
     }
     Ok(())
+}
+
+pub(super) const PENDING: &str = "Прерван возврат после переустановки. Сохраните update-switch.json и аварийный комплект. Не запускайте службу вручную. После проверки файлов выполните sudo arivo recover-reinstall из проверенного выпуска установщика.";
+const GUARD: &str = "[Unit]\nConditionPathExists=!/var/lib/arivo-executor/update-switch.json\n";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Saved,
+    Writing,
+    Restored,
+}
+
+// This record intentionally cannot be mistaken for an ordinary update. An
+// older worker still sees the same update-switch.json and refuses to switch.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Return {
+    reinstall: String,
+    agent: bool,
+    docker: bool,
+    running: bool,
+    original_policy: Option<String>,
+    migrated_policy: Option<String>,
+    original: String,
+    candidate: String,
+    seal: String,
+    phase: Phase,
+    installed: Vec<Option<(u32, String)>>,
+}
+
+pub(crate) fn interrupted(root: &Path) -> bool {
+    read_limited(&root.join(switching::FILE), 4096)
+        .is_ok_and(|bytes| serde_json::from_slice::<Return>(&bytes).is_ok())
+}
+
+fn policy_fingerprint(path: &Path) -> Result<Option<String>> {
+    if !path.is_symlink() && !path.try_exists()? {
+        return Ok(None);
+    }
+    let info = fs::symlink_metadata(path)?;
+    ensure!(
+        info.is_file()
+            && info.nlink() == 1
+            && info.mode() & 0o077 == 0
+            && info.uid() == fs::metadata(path.parent().context(PENDING)?)?.uid(),
+        PENDING
+    );
+    Ok(Some(crate::util::digest(read_limited(path, 8192)?)))
+}
+
+fn seal(dir: &Path, trusted: u32) -> Result<String> {
+    let owner = fs::symlink_metadata(dir)?;
+    ensure!(
+        owner.is_dir() && owner.uid() == trusted && owner.mode() & 0o022 == 0,
+        PENDING
+    );
+    let mut entries = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let info = fs::symlink_metadata(&path)?;
+        ensure!(
+            info.is_file()
+                && info.uid() == trusted
+                && info.mode() & 0o022 == 0
+                && info.nlink() == 1,
+            PENDING
+        );
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context(PENDING)?
+            .to_owned();
+        entries.insert(name, (info.mode() & 0o777, file_digest(&path)?));
+    }
+    Ok(crate::util::digest(serde_json::to_vec(&entries)?))
+}
+
+impl Return {
+    // On a retry, an individual file can be the failed candidate's or the
+    // already restored one. A third value may be an administrator's edit.
+    fn check_settings(&mut self, saved: &Path, files: &[&str]) -> Result<()> {
+        let owner = fs::symlink_metadata(saved)?.uid();
+        let fingerprint = |file: &Path| -> Result<Option<(u32, String)>> {
+            if !file.is_symlink() && !file.try_exists()? {
+                return Ok(None);
+            }
+            let info = fs::symlink_metadata(file)?;
+            ensure!(
+                info.is_file()
+                    && info.uid() == owner
+                    && info.nlink() == 1
+                    && info.mode() & 0o022 == 0,
+                PENDING
+            );
+            Ok(Some((
+                info.mode() & 0o777,
+                crate::util::digest(read_limited(file, 1024 * 1024)?),
+            )))
+        };
+        let current = files
+            .iter()
+            .map(|path| fingerprint(Path::new(path)))
+            .collect::<Result<Vec<_>>>()?;
+        if self.installed.is_empty() && self.phase == Phase::Saved {
+            self.installed = current;
+        } else {
+            ensure!(self.installed.len() == files.len(), PENDING);
+            for (i, state) in current.iter().enumerate() {
+                ensure!(
+                    *state == self.installed[i]
+                        || *state == fingerprint(&saved.join(format!("system-{i}")))?,
+                    "Настройка {} изменена после начала возврата. Сохраните изменения и сверьте её с аварийной копией",
+                    files[i]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn record(&self, root: &Path) -> Result<()> {
+        write_atomic(
+            &root.join(switching::FILE),
+            serde_json::to_vec(self)?,
+            0o600,
+        )
+    }
+
+    fn snapshot(&self, root: &Path) -> Result<PathBuf> {
+        ensure!(
+            self.reinstall
+                .strip_prefix("reinstall-")
+                .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric())),
+            PENDING
+        );
+        let stage = root.join(&self.reinstall);
+        let trusted = fs::symlink_metadata(root)?.uid();
+        let meta = fs::symlink_metadata(&stage)?;
+        ensure!(
+            meta.is_dir() && meta.uid() == trusted && meta.mode() & 0o022 == 0,
+            PENDING
+        );
+        let before = stage.join("before");
+        let saved = root.join("update-recovery");
+        if before.try_exists()? {
+            ensure!(
+                self.phase == Phase::Saved && seal(&before, trusted)? == self.seal,
+                PENDING
+            );
+            promote_recovery(root, &before)?;
+        }
+        ensure!(
+            !before.is_symlink()
+                && seal(&saved, trusted)? == self.seal
+                && file_digest(&saved.join("arivo"))? == self.original,
+            PENDING
+        );
+        Ok(saved)
+    }
+
+    // Keep settings serialized with the actual replacement of the binary.
+    // In particular a new schema could make the old worker unusable.
+    fn policy_guard(&self, policy: &Path) -> Result<fs::File> {
+        let dir = fs::File::open(policy.parent().context(PENDING)?)?;
+        dir.lock()?;
+        let current = policy_fingerprint(policy)?;
+        if self.original_policy.is_none() && current.is_some() && self.migrated_policy == current {
+            fs::remove_file(policy)?;
+            dir.sync_all()?;
+        } else {
+            ensure!(
+                self.original_policy == current,
+                "Локальные разрешения изменились. Сохраните текущий permissions.json и сверьте его с версией до переустановки"
+            );
+        }
+        Ok(dir)
+    }
+
+    async fn restore(&mut self, root: &Path, svc: &str, retry: bool) -> Result<()> {
+        ensure!(self.agent == (svc == "arivo-agent.service"), PENDING);
+        let binary = Path::new(BIN);
+        let live = file_digest(binary)?;
+        ensure!(live == self.candidate || live == self.original, PENDING);
+        let guard = Path::new("/etc/systemd/system").join(format!("{svc}.d"));
+        let saved = self.snapshot(root)?;
+        if self.phase != Phase::Restored {
+            if retry {
+                let state = output(
+                    program("/usr/bin/systemctl").args([
+                        "show",
+                        "--property=ActiveState",
+                        "--value",
+                        svc,
+                    ]),
+                    10,
+                    256,
+                )
+                .await?;
+                ensure!(
+                    matches!(std::str::from_utf8(&state)?.trim(), "inactive" | "failed"),
+                    "Сохраните рабочие данные и остановите {svc} перед продолжением возврата"
+                );
+            }
+            // PID 1 enforces this even for an old executable and for the
+            // container launcher, neither of which can read the executor root.
+            service_guard(&guard, true)?;
+            output(program("/usr/bin/systemctl").arg("daemon-reload"), 30, 2048).await?;
+            stop(svc, self.docker).await?;
+            let files = if self.agent { AGENT_FILES } else { PANEL_FILES };
+            self.check_settings(&saved, files)?;
+            self.phase = Phase::Writing;
+            self.record(root)?;
+            let _policy = self.policy_guard(Path::new("/etc/arivo/permissions.json"))?;
+            restore_proof(root, &saved)?;
+            put_back(&saved, files, binary, Path::new(HOME))?;
+            self.phase = Phase::Restored;
+            self.record(root)?;
+        }
+        // After Restored, retry only the control-plane steps. The restored
+        // service may have already accepted fresh credentials and settings.
+        ensure!(file_digest(binary)? == self.original, PENDING);
+        service_guard(&guard, false)?;
+        output(program("/usr/bin/systemctl").arg("daemon-reload"), 30, 2048).await?;
+        switching::clear(root)?;
+        let _ = fs::remove_dir(root.join(&self.reinstall));
+        if self.running {
+            control("start", svc)
+                .await
+                .with_context(|| format!("Файлы восстановлены. Проверьте запуск {svc}"))?;
+            if !self.agent {
+                healthy(svc)
+                    .await
+                    .context("Файлы восстановлены. Проверьте доступность панели")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn service_guard(dir: &Path, install: bool) -> Result<()> {
+    if !dir.try_exists()? {
+        if !install {
+            return Ok(());
+        }
+        fs::create_dir(dir)?;
+        fs::File::open(dir.parent().context(PENDING)?)?.sync_all()?;
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    ensure!(
+        meta.is_dir()
+            && meta.uid() == fs::metadata(dir.parent().context(PENDING)?)?.uid()
+            && meta.mode() & 0o022 == 0,
+        PENDING
+    );
+    let path = dir.join("99-arivo-reinstall.conf");
+    if path.try_exists()? || path.is_symlink() {
+        ensure!(
+            read_limited(&path, 1024)? == GUARD.as_bytes()
+                && fs::symlink_metadata(&path)?.uid() == meta.uid(),
+            PENDING
+        );
+        if !install {
+            fs::remove_file(path)?;
+            fs::File::open(dir)?.sync_all()?;
+        }
+    } else if install {
+        write_atomic(&path, GUARD, 0o644)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn resume() -> Result<()> {
+    ensure!(
+        crate::install::root(),
+        "Возврат выполняется только локально от root"
+    );
+    let root = Path::new(ROOT);
+    let _hold = crate::runtime::lock(root)?;
+    let mut pending: Return =
+        serde_json::from_slice(&read_limited(&root.join(switching::FILE), 4096)?)
+            .context("Нет подтверждённого возврата переустановки")?;
+    pending.restore(root, service()?, true).await
 }
 
 pub(crate) async fn execute(
@@ -115,6 +414,7 @@ pub(crate) async fn execute(
     rights: &str,
     with_tools: bool,
 ) -> Result<()> {
+    switching::guard(Path::new(ROOT))?;
     if !Path::new("/etc/arivo/role").try_exists()? {
         crate::install::tools::prepare(with_tools, false, mode == "docker").await?;
         return run(command, None).await;
@@ -124,7 +424,6 @@ pub(crate) async fn execute(
         agent == (svc == "arivo-agent.service"),
         "На сервере уже установлена другая роль Arivo"
     );
-    switching::guard(Path::new(ROOT))?;
     let old_mode = crate::install::installed_mode()?;
     let same = same_binary(&std::env::current_exe()?, Path::new(BIN))?;
     separate(&old_mode, mode, same)?;
@@ -139,11 +438,12 @@ pub(crate) async fn execute(
     let docker = old_mode == "docker";
     let files = if agent { AGENT_FILES } else { PANEL_FILES };
     let rights_path = Path::new("/etc/arivo/permissions.json");
-    let existing_policy = rights_path.try_exists()?;
+    let original_policy = policy_fingerprint(rights_path)?;
     let registered = !agent || Path::new(HOME).join("agent.json").is_file();
     let running = registered && control("is-active", svc).await.is_ok();
     let tmp = tempfile::Builder::new()
         .prefix("reinstall-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(root)?;
     let before = tmp.path().join("before");
     let ready = tmp.path().join("ready");
@@ -154,11 +454,27 @@ pub(crate) async fn execute(
         Ok(())
     };
     let (binary, home) = (Path::new(BIN), Path::new(HOME));
+    let original = file_digest(binary)?;
+    let candidate = file_digest(&std::env::current_exe()?)?;
+    let mut checksum = String::new();
     prepare_switch(
         stop(svc, docker),
         || {
             capture(&before, files, binary, home)?;
-            retire_proof(root, &before)
+            ensure!(
+                (agent && !running) || before.join("arivo.sqlite").is_file(),
+                "Нет базы действующей установки. Проверьте каталог данных"
+            );
+            let prepared = (|| {
+                retire_proof(root, &before)?;
+                checksum = seal(&before, fs::symlink_metadata(root)?.uid())?;
+                fs::File::open(tmp.path())?.sync_all()?;
+                Ok::<_, anyhow::Error>(())
+            })();
+            if prepared.is_err() {
+                restore_proof(root, &before)?;
+            }
+            prepared
         },
         resume,
     )
@@ -171,27 +487,41 @@ pub(crate) async fn execute(
         return result;
     }
     let failure = result.unwrap_err();
-    recover(root, tmp, stop(svc, docker), |dir| {
-        put_back(dir, files, binary, home)?;
-        restore_proof(root, dir)
-    })
-    .await
-    .context("Автоматический возврат не завершён. Проверьте аварийную копию панели")?;
-    // A previous installation has no policy file. Undo only the untouched
-    // migrated defaults created by this attempt, never local admin changes.
-    if !existing_policy && !rights.is_empty() {
-        let lock = fs::File::open("/etc/arivo")?;
-        lock.lock()?;
-        if fs::read_to_string(rights_path).is_ok_and(|s| s.trim() == rights) {
-            fs::remove_file(rights_path)?;
+    let folder = tmp.keep();
+    let mut recovery = Return {
+        reinstall: folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context(PENDING)?
+            .into(),
+        agent,
+        docker,
+        running,
+        original,
+        candidate,
+        seal: checksum,
+        migrated_policy: (original_policy.is_none() && !rights.is_empty())
+            .then(|| crate::util::digest(format!("{rights}\n"))),
+        original_policy,
+        phase: Phase::Saved,
+        installed: Vec::new(),
+    };
+    // Capture the failed installation now. Even an interruption in the
+    // initial promotion or stop must not turn later edits into a baseline.
+    recovery
+        .check_settings(&before, files)
+        .and_then(|_| recovery.record(root))
+        .with_context(|| {
+            format!(
+                "Сохранена аварийная копия {}. Возврат не начат",
+                before.display()
+            )
+        })?;
+    if let Err(e) = recovery.restore(root, svc, false).await {
+        if interrupted(root) {
+            return Err(e.context(PENDING));
         }
-    }
-    output(program("/usr/bin/systemctl").arg("daemon-reload"), 30, 2048).await?;
-    if running {
-        control("start", svc).await?;
-        if !agent {
-            healthy(svc).await?;
-        }
+        return Err(e);
     }
     bail!(
         "Установка не завершена. Восстановлены предыдущая программа, данные и настройки службы. {failure:#}"
@@ -201,6 +531,194 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn recovery_marker_survives_interrupted_promotion_and_protects_the_old_service()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let stage = root.join("reinstall-sample");
+        let before = stage.join("before");
+        let home = root.join("home");
+        let binary = root.join("arivo");
+        let unit = root.join("unit");
+        let paths = [unit.to_str().unwrap()];
+        fs::create_dir(&stage)?;
+        fs::create_dir(&home)?;
+        write_atomic(&binary, b"program B", 0o755)?;
+        write_atomic(&unit, b"service B", 0o644)?;
+        fs::write(home.join("arivo.sqlite"), b"db B")?;
+        capture(&before, &paths, &binary, &home)?;
+        let prior = root.join("previous");
+        fs::create_dir(&prior)?;
+        let proof = prior.join("compatibility.json");
+        write_atomic(&proof, b"previous A", 0o600)?;
+        retire_proof(root, &before)?;
+        let mut recovery = Return {
+            reinstall: "reinstall-sample".into(),
+            agent: false,
+            docker: false,
+            running: true,
+            original: file_digest(&binary)?,
+            candidate: crate::util::digest("program C"),
+            migrated_policy: Some(crate::util::digest("defaults\n")),
+            original_policy: None,
+            seal: seal(&before, root.metadata()?.uid())?,
+            phase: Phase::Saved,
+            installed: Vec::new(),
+        };
+        write_atomic(&binary, b"program C", 0o755)?;
+        write_atomic(&unit, b"service C", 0o644)?;
+        fs::write(home.join("arivo.sqlite"), b"db C")?;
+        recovery.check_settings(&before, &paths)?;
+        recovery.record(root)?;
+        write_atomic(&unit, "administrator edit before promoting", 0o644)?;
+        let mut first: Return = serde_json::from_slice(&fs::read(root.join(switching::FILE))?)?;
+        assert!(first.check_settings(&before, &paths).is_err());
+        write_atomic(&unit, b"service C", 0o644)?;
+        assert!(switching::guard(root).is_err());
+        assert_eq!(status(root)?["rollback_reason"], PENDING);
+        assert!(switching::finish(root, &binary).is_err());
+        assert!(!proof.exists());
+        let guard = root.join("arivo.service.d");
+        service_guard(&guard, true)?;
+        service_guard(&guard, true)?;
+        let file = guard.join("99-arivo-reinstall.conf");
+        assert_eq!(fs::read_to_string(&file)?, GUARD);
+        assert!(
+            recovery
+                .restore(root, "arivo-agent.service", true)
+                .await
+                .is_err()
+        );
+        if !crate::install::root() {
+            assert!(resume().await.is_err());
+        }
+        let saved = recovery.snapshot(root)?;
+        assert_eq!(saved, root.join("update-recovery"));
+        let mut resumed: Return = serde_json::from_slice(&fs::read(root.join(switching::FILE))?)?;
+        assert_eq!(resumed.snapshot(root)?, saved);
+        resumed.check_settings(&saved, &paths)?;
+        resumed.phase = Phase::Writing;
+        resumed.record(root)?;
+        write_atomic(&unit, "administrator edit", 0o644)?;
+        assert!(resumed.check_settings(&saved, &paths).is_err());
+        write_atomic(&unit, "service C", 0o644)?;
+        resumed.check_settings(&saved, &paths)?;
+        let policy = root.join("permissions.json");
+        write_atomic(&policy, "administrator updated", 0o600)?;
+        assert!(resumed.policy_guard(&policy).is_err());
+        assert_eq!(fs::read_to_string(&policy)?, "administrator updated");
+        fs::write(&policy, "defaults\n")?;
+        drop(resumed.policy_guard(&policy)?);
+        assert!(!policy.exists());
+        write_atomic(&policy, b"schema 3", 0o600)?;
+        resumed.original_policy = policy_fingerprint(&policy)?;
+        write_atomic(&policy, b"schema 4", 0o600)?;
+        assert!(resumed.policy_guard(&policy).is_err());
+        assert_eq!(fs::read(&policy)?, b"schema 4");
+        write_atomic(&policy, b"schema 3", 0o600)?;
+        drop(resumed.policy_guard(&policy)?);
+        assert_eq!(fs::read(&policy)?, b"schema 3");
+        write_atomic(&saved.join("system-0"), "wrong", 0o644)?;
+        assert!(resumed.snapshot(root).is_err());
+        write_atomic(&saved.join("system-0"), "service B", 0o644)?;
+        assert_eq!(resumed.snapshot(root)?, saved);
+        restore_proof(root, &saved)?;
+        restore_proof(root, &saved)?;
+        assert_eq!(fs::read(&proof)?, b"previous A");
+        // A failed atomic replacement of a unit cannot publish B's binary.
+        fs::remove_file(&unit)?;
+        fs::create_dir(&unit)?;
+        assert!(put_back(&saved, &paths, &binary, &home).is_err());
+        assert_eq!(fs::read(&binary)?, b"program C");
+        assert_eq!(fs::read(home.join("arivo.sqlite"))?, b"db B");
+        assert!(file.is_file() && switching::guard(root).is_err());
+        fs::remove_dir(&unit)?;
+        put_back(&resumed.snapshot(root)?, &paths, &binary, &home)?;
+        resumed.check_settings(&saved, &paths)?;
+        assert_eq!(fs::read(&binary)?, b"program B");
+        assert_eq!(fs::read(&unit)?, b"service B");
+        resumed.phase = Phase::Restored;
+        resumed.record(root)?;
+        fs::write(&file, b"unrelated configuration")?;
+        assert!(service_guard(&guard, false).is_err());
+        assert_eq!(fs::read(&file)?, b"unrelated configuration");
+        fs::write(&file, GUARD)?;
+        service_guard(&guard, false)?;
+        service_guard(&guard, false)?;
+        switching::clear(root)?;
+        switching::guard(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reinstall_restores_absence_of_old_optional_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let home = root.join("data");
+        fs::create_dir(&home)?;
+        let binary = root.join("bin");
+        write_atomic(&binary, b"original", 0o755)?;
+        let names = [
+            "unit",
+            "env",
+            "broker",
+            "socket",
+            "mode",
+            "runner",
+            "cert.service",
+            "cert.timer",
+        ]
+        .map(|name| root.join(name));
+        for file in &names[..4] {
+            write_atomic(file, "old", 0o600)?;
+        }
+        let paths = names.each_ref().map(|p| p.to_str().unwrap());
+        let saved = root.join("before");
+        capture(&saved, &paths, &binary, &home)?;
+        for file in &names {
+            write_atomic(file, "new", 0o600)?;
+        }
+        for name in ["arivo.sqlite", "agent.json"] {
+            let changed = home.join(name);
+            fs::write(&changed, "unexpected data")?;
+            assert!(put_back(&saved, &paths, &binary, &home).is_err());
+            assert_eq!(fs::read(&changed)?, b"unexpected data");
+            fs::remove_file(changed)?;
+        }
+        put_back(&saved, &paths, &binary, &home)?;
+        for file in &names[..4] {
+            assert_eq!(fs::read(file)?, b"old");
+        }
+        assert!(names[4..].iter().all(|file| !file.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_data_never_installs_the_old_binary_or_service() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let home = root.join("home");
+        let binary = root.join("arivo");
+        let unit = root.join("arivo.service");
+        let files = [unit.to_str().unwrap()];
+        fs::create_dir(&home)?;
+        write_atomic(&binary, "B", 0o755)?;
+        write_atomic(&unit, "service B", 0o644)?;
+        fs::write(home.join("arivo.sqlite"), "db B")?;
+        let saved = root.join("update-recovery");
+        capture(&saved, &files, &binary, &home)?;
+        write_atomic(&binary, "C", 0o755)?;
+        write_atomic(&unit, "service C", 0o644)?;
+        fs::write(home.join("arivo.sqlite"), "db C")?;
+        fs::rename(&home, root.join("offline"))?;
+        assert!(put_back(&saved, &files, &binary, &home).is_err());
+        assert_eq!(fs::read(&binary)?, b"C");
+        assert_eq!(fs::read(&unit)?, b"service C");
+        assert_eq!(fs::read(saved.join("arivo.sqlite"))?, b"db B");
+        Ok(())
+    }
+
     #[test]
     fn reinstall_restores_configuration_and_closed_database_together() -> Result<()> {
         let fixture = tempfile::tempdir()?;

@@ -283,6 +283,108 @@ module.exports = async function operationsReview(browser) {
     );
     console.log('ok  approving owner gets the exact invitation once and does not persist the code');
 
+    {
+      let accepted = 0,
+        answered = false;
+      const request = {
+        ...invitation,
+        id: 'reboot-review',
+        operation_id: 'reboot-review',
+        operation: 'node.server-reboot',
+        title: 'Перезагрузить сервер',
+        summary: {},
+      };
+      const receipt = {
+        ...request,
+        state: 'done',
+        can_decide: false,
+        result: { state: 'pending', audit_failed: true },
+      };
+      await intercept('panel/inbox', () => ({
+        unread: 1,
+        decisions: answered ? 0 : 1,
+        items: [answered ? receipt : request],
+      }));
+      await intercept('panel/decision', (data) => {
+        assert.deepEqual(data, { id: request.operation_id, approve: true });
+        accepted++;
+        answered = true;
+        return receipt;
+      });
+      const outcomes = [
+        [
+          'server-reboot',
+          receipt.result,
+          'Запрос принят',
+          /Запрос перезагрузки принят.+запись журнала/,
+        ],
+        [
+          'package-install',
+          { applied: true, audit_failed: true },
+          'Выполнено',
+          /Пакеты установлены.+запись журнала/,
+        ],
+        [
+          'package-upgrade',
+          { scheduled: true, status_failed: true },
+          'Запланировано',
+          /Окно обслуживания сохранено.+состояние операции/,
+        ],
+        ['package-cancel', { cancelled: true }, 'Выполнено', /Окно обслуживания отменено/],
+        ['package-refresh', {}, 'Проверьте результат', /Нет подтверждения результата/],
+        [
+          'package-upgrade',
+          { applied: true, scheduled: true },
+          'Проверьте результат',
+          /Нет подтверждения результата/,
+        ],
+      ];
+      for (const [action, result, label, text] of outcomes) {
+        answered = false;
+        request.title = receipt.title = action;
+        request.operation_id = receipt.operation_id = 'review-' + accepted;
+        request.operation = receipt.operation = 'node.' + action;
+        receipt.result = result;
+        await act('inbox').click();
+        await act('review-op').click();
+        await act('decide-yes').click();
+        await by('dialog p').filter({ hasText: text }).waitFor();
+        assert.equal(await act('decide-yes').count(), 0);
+        await close();
+        await act('inbox').click();
+        await by('.notice-item').filter({ hasText: text }).waitFor();
+        assert.equal(await by('.notice-meta small').innerText(), label);
+        await close();
+      }
+      assert.equal(accepted, outcomes.length);
+      answered = false;
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      const url = root + 'panel/decision';
+      await page.route(
+        url,
+        async (route) => {
+          await held;
+          await route.fulfill({
+            json: { ...receipt, result: { applied: true, audit_failed: true } },
+          });
+        },
+        { times: 1 },
+      );
+      await act('inbox').click();
+      await act('review-op').click();
+      const button = await act('decide-yes').elementHandle();
+      await Promise.all([page.waitForRequest(url), button.click()]);
+      await close();
+      await page.evaluate(() => window.dispatchEvent(new Event('session-ended')));
+      const previousNotice = await by('#toast').textContent();
+      release();
+      await page.waitForFunction((b) => !b.hasAttribute('data-pending'), button);
+      assert.equal(await by('#toast').textContent(), previousNotice);
+      assert.equal(await by('dialog[open]').count(), 0);
+      console.log('ok  reboot approval and inbox retain the acknowledgement and audit warning');
+    }
+
     const allDomains = Array.from({ length: 128 }, (_, i) => 'app' + i + '.example.test');
     await intercept('panel/inbox', () => ({
       unread: 0,

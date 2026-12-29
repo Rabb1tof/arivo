@@ -232,6 +232,17 @@ impl Query {
         authorized: impl Fn(&str) -> bool,
     ) -> Result<()> {
         ensure!(value.is_object(), "Сервер не вернул список копий");
+        // Storage-wide diagnostics and owner-only restore options must not
+        // be forwarded even by a mixed-version or incorrectly scoped agent.
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("unreadable_snapshot");
+            fields.remove("partial_index");
+        }
+        if let Some(rows) = value["items"].as_array_mut() {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                row.remove("keep_allowed");
+            }
+        }
         let mut legacy = value["scoped"] != true || !value["instances"].is_array();
         for key in ["items", "trials", "instances"] {
             if let Some(list) = value[key].as_array_mut() {

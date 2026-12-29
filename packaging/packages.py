@@ -275,8 +275,10 @@ def recovery_issues(cache, items):
     return issues
 
 
-def recovery_plan(data, cache, items, issues):
+def recovery_plan(data, cache, items, issues, records, native):
     changes, services = [], set()
+    reviewed = {(dpkg_key(records, row["id"], native), row["version"])
+                for row in data.get("last_plan") or []}
     for key, p in sorted(items.items())[:256]:
         name, arch = key.split(":")
         package = cache.get(name if arch == "all" else key)
@@ -288,6 +290,7 @@ def recovery_plan(data, cache, items, issues):
                    held=p["status"][0] == "h")
         # Already unpacked, no candidate lookup, download or signature claim.
         item["state"] = "configure" if p["status"][1] in "UF" else "triggers"
+        item["matches_plan"] = (key, p["version"]) in reviewed if reviewed else None
         item["status_digest"] = digest(p)
         changes.append(item)
     return details(data, changes, issues, services)
@@ -481,7 +484,7 @@ def apt_operation(data):
             os.environ["DEBIAN_FRONTEND"] = "noninteractive"
             os.environ["NEEDRESTART_MODE"] = "l"
         if data["mode"] == "configure":
-            plan = recovery_plan(data, cache, unfinished, issues)
+            plan = recovery_plan(data, cache, unfinished, issues, records, native)
             return apply_apt(data, plan, directory, native, cache,
                              lambda: configure(apt_pkg, directory, unfinished))
         def held(p):

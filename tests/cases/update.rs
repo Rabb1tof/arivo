@@ -153,6 +153,83 @@ async fn interrupted_emergency_move_finishes_only_the_verified_pair() -> Result<
 }
 
 #[test]
+fn legacy_rc2_promotion_requires_the_original_record_and_a_distinct_live_target() -> Result<()> {
+    for (active, target, rollback, version, valid_format, succeeds) in [
+        ("C", "C", false, "0.18.0-rc.2", true, true),
+        ("C", "C", true, "0.18.0-rc.2", true, true),
+        ("C", "C", false, "0.18.0-rc.1", true, false),
+        ("C", "C", false, "0.18.0-rc.2", false, false),
+        ("B", "B", false, "0.18.0-rc.2", true, false),
+        ("B", "C", false, "0.18.0-rc.2", true, false),
+        ("unknown", "C", false, "0.18.0-rc.2", true, false),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir = root.join("update-sample");
+        fs::create_dir(&dir)?;
+        let saved = dir.join("before");
+        let emergency = root.join("update-recovery");
+        let binary = root.join("bin");
+        let candidate = dir.join("candidate");
+        let db = root.join("arivo.sqlite");
+        fs::write(&candidate, target)?;
+        fs::write(&binary, "B")?;
+        fs::write(&db, "db B")?;
+        snapshot(&saved, &binary, root)?;
+        let format = crate::util::digest(concat!(
+            "arivo-grants-jobs-and-instances-v3-lineage-cleanup\n",
+            include_str!("../../schema.sql"),
+            include_str!("../../migrations/002-deliveries.sql"),
+            include_str!("../../migrations/003-project-events.sql"),
+            include_str!("../../migrations/004-audit.sql"),
+            include_str!("../../migrations/005-requests.sql"),
+            include_str!("../../migrations/006-changes.sql")
+        ));
+        write_atomic(
+            &saved.join("compatibility.json"),
+            serde_json::to_vec(&json!({
+                "version":version,"format":if valid_format {format} else {data_format()},"proof":snapshot_proof(&saved)?
+            }))?,
+            0o600,
+        )?;
+        let id = Uuid::new_v4();
+        switching::begin(root, &dir, id, &candidate, rollback)?;
+        fs::rename(&saved, &emergency)?;
+        fs::write(&binary, active)?;
+        fs::write(&db, "live")?;
+        fs::write(emergency.join("arivo.sqlite"), "damaged")?;
+        assert!(switching::finish(root, &binary).is_err());
+        fs::write(emergency.join("arivo.sqlite"), "db B")?;
+        for path in [&saved, &dir.join("older"), &root.join("previous")] {
+            std::os::unix::fs::symlink(root.join("missing"), path)?;
+            assert!(switching::finish(root, &binary).is_err());
+            fs::remove_file(path)?;
+        }
+        let result = switching::finish(root, &binary);
+        if succeeds {
+            result?;
+            switching::guard(root)?;
+            assert_eq!(fs::read(root.join("previous/arivo"))?, b"B");
+            assert_eq!(status(root)?["rollback"], false);
+            assert_eq!(status(root)?["last"]["request_id"], id.to_string());
+            assert_eq!(
+                status(root)?["last"]["state"],
+                if rollback { "rolled_back" } else { "done" }
+            );
+        } else {
+            assert!(result.is_err());
+            assert!(switching::guard(root).is_err());
+            assert!(
+                crate::util::field(&status(root)?, "rollback_reason").contains("update-recovery")
+            );
+            assert_eq!(fs::read(emergency.join("arivo"))?, b"B");
+        }
+        assert_eq!(fs::read(db)?, b"live");
+    }
+    Ok(())
+}
+
+#[test]
 fn killed_timer_client_does_not_prove_a_refusal() {
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
@@ -361,7 +438,18 @@ fn terminal_status_keeps_the_attempt_and_does_not_hide_the_next_failure() -> Res
 #[test]
 fn service_must_be_inactive_with_no_main_or_control_process() {
     let properties = "MainPID=0\nControlPID=0\nActiveState=inactive\n";
-    assert!(stopped(properties));
+    assert!(quiescent(properties, "inactive"));
+    let failed = "MainPID=0\nControlPID=0\nActiveState=failed\nSubState=failed\n";
+    assert!(!quiescent(failed, "inactive"));
+    assert!(quiescent(failed, "failed"));
+    for (from, to) in [
+        ("SubState=failed", "SubState=auto-restart"),
+        ("SubState=failed", ""),
+        ("MainPID=0", "MainPID=1"),
+        ("ControlPID=0", "ControlPID=2"),
+    ] {
+        assert!(!quiescent(&failed.replace(from, to), "failed"));
+    }
     for (from, to) in [
         ("inactive", "active"),
         ("inactive", "deactivating"),
@@ -369,9 +457,9 @@ fn service_must_be_inactive_with_no_main_or_control_process() {
         ("ControlPID=0", "ControlPID=22"),
         ("MainPID=0", ""),
     ] {
-        assert!(!stopped(&properties.replace(from, to)));
+        assert!(!quiescent(&properties.replace(from, to), "inactive"));
     }
-    assert!(!stopped(""));
+    assert!(!quiescent("", "inactive"));
 }
 
 #[tokio::test]

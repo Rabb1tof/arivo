@@ -222,10 +222,21 @@ impl Placements {
             "Исходный сервер не подтвердил цель переноса"
         );
         let target: Target = serde_json::from_value(
-            link.request(node, fleet, &q.node, &id, "destination", json!(source))
-                .await?,
+            link.request(
+                node,
+                fleet,
+                &q.node,
+                &id,
+                "destination",
+                source.destination_payload()?,
+            )
+            .await?,
         )
         .context("Обновите Arivo и restic на новом сервере")?;
+        if source.requires_v2() {
+            Tunnel::check_transfer(fleet, &q.source).await?;
+            ensure!(target.transfer_v2, Tunnel::TRANSFER_UPGRADE);
+        }
         ensure!(
             target.protected,
             "Для безопасного запуска обновите Arivo на новом сервере"
@@ -330,6 +341,14 @@ impl Placements {
         let from = plan.source.as_ref().context("Нет исходника")?;
         migration_server(&nodes, from)?;
         migration_server(&nodes, &plan.targets[0].node)?;
+        if plan
+            .migration
+            .as_ref()
+            .is_some_and(|info| info.source.requires_v2())
+        {
+            Tunnel::check_transfer(fleet, from).await?;
+            Tunnel::check_transfer(fleet, &plan.targets[0].node).await?;
+        }
         let job = Job {
             link: Tunnel::default(),
             node: node.clone(),
@@ -430,8 +449,9 @@ impl Job {
                 .await?,
         )?;
         source.unchanged(&current)?;
+        let destination = current.destination_payload()?;
         let target: Target = serde_json::from_value(
-            self.send(&self.destination, "destination", json!(current))
+            self.send(&self.destination, "destination", destination.clone())
                 .await?,
         )?;
         check_target(&self.info.target, &target)?;
@@ -441,9 +461,14 @@ impl Job {
             0,
             0,
         )?;
-        let warmed: Target =
-            serde_json::from_value(self.send(&self.destination, "warm", json!(current)).await?)?;
+        let warmed: Target = serde_json::from_value(
+            self.send(&self.destination, "warm", destination.clone())
+                .await?,
+        )?;
         check_target(&self.info.target, &warmed)?;
+        if current.requires_v2() {
+            Tunnel::check_transfer(&self.fleet, &self.destination).await?;
+        }
         self.progress(
             "pause",
             "Останавливаем запись и создаём зашифрованную копию",
@@ -461,7 +486,7 @@ impl Job {
         self.progress("copy", "Передаём копию по защищённому каналу", 0, total)?;
         self.receiving(
             "import",
-            json!({"source":current,"ticket":ticket,"target":self.info.target}),
+            json!({"source":destination,"ticket":ticket,"target":self.info.target}),
         )
         .await?;
         let started = Instant::now();

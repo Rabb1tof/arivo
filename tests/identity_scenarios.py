@@ -35,6 +35,44 @@ class Identities(unittest.TestCase):
         visitor.token = visitor.send("auth/join" if code else "auth/member-login", fields)["token"]
         return visitor
 
+    def test_job_notifications_follow_current_member_grants_before_counting_and_reading(self):
+        grants = policy(zones=["automation"], rights=["read", "change"], mode="ask")
+        for source in ("personal", "group"):
+            with self.subTest(source=source):
+                group = self.team("group-create", name="Jobs", role="operator", policy=grants)["group"] if source == "group" else None
+                limited = policy(zones=["servers"])
+                invitation = self.team("invite", name=source, role="viewer" if group else "operator",
+                                       groups=[group["id"]] if group else [], policy=limited if group else grants)
+                guest = self.sign_in(source, invitation["code"])
+                request = dict(request_id=str(uuid.uuid4()), job=dict(
+                    title="Review", action="inventory" if group else "updates",
+                    cron="11 4 * * 2", zone="UTC", targets=["local"]))
+                pending = guest.send("panel/job-save", request, 202)
+                identifier = pending["operation_id"]
+                def visible(panel):
+                    return [row for row in panel.send("panel/inbox")["items"] if row.get("operation_id") == identifier]
+
+                self.assertEqual(visible(guest)[0]["state"], "pending")
+                self.assertEqual(guest.send("panel/inbox", dict(action="read", id=identifier + "-pending"))["unread"], 0)
+                decision = self.owner.send("panel/decision", dict(id=identifier, approve=True))
+                self.assertEqual(guest.send("panel/job-save", request), decision)
+                self.assertEqual(visible(guest)[0]["state"], "done")
+                self.assertEqual(guest.send("panel/inbox", {"summary": True})["unread"], 1)
+
+                if group:
+                    self.reviewed("group-delete", id=group["id"])
+                else:
+                    self.reviewed("edit", id=invitation["member"]["id"], role="viewer", policy=limited)
+                guest.send("panel/inbox", {}, 401)
+                guest = self.sign_in(source)
+                guest.send("panel/job-save", request, 403)
+                for body in ({}, {"summary": True}, {"action": "read-all"}):
+                    reply = guest.send("panel/inbox", body)
+                    self.assertNotIn(identifier, json.dumps(reply))
+                    self.assertEqual(reply["unread"], 0)
+                guest.send("panel/inbox", dict(action="read", id=identifier + "-done"), 400)
+                self.assertEqual(visible(self.owner)[0]["state"], "done")
+
     def test_viewer_keeps_read_exclusions_on_group_downgrade_and_personal_invite(self):
         deny=dict(node="local",operation="node.overview",resource="",mode="deny")
         original=policy(zones=["servers"],rights=["read","change"],mode="allow",

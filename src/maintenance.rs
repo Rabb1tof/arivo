@@ -117,7 +117,12 @@ where
     }
 }
 
-async fn inventory(s: &Web, node: &Value) -> Result<(Inventory, Value, Value)> {
+async fn scan_target(s: &Web, id: &str, source: &str) -> Result<Value> {
+    ensure!(
+        matches!(source, "inventory" | "all" | "apps" | "packages"),
+        "Неизвестный источник"
+    );
+    let node = target(s, id).await?;
     ensure!(
         node["online"] == true,
         "Нет связи с сервером. Сохранён последний снимок"
@@ -126,10 +131,11 @@ async fn inventory(s: &Web, node: &Value) -> Result<(Inventory, Value, Value)> {
         node["control"] == true,
         "Сервер подключён только для наблюдения"
     );
+    Ok(node)
+}
+
+async fn inventory(s: &Web, node: &Value, payload: Value) -> Result<(Inventory, Value, Value)> {
     let id = text(node, "id")?;
-    let payload = command(s, id, "software-snapshot", json!({}))
-        .await
-        .context("Не удалось получить установленные пакеты. Для удалённой VPS нужен агент 0.6.0")?;
     let scan: Scan = serde_json::from_value(payload)?;
     let apps = command(s, id, "projects", json!({})).await?;
     let services = command(s, id, "services", json!({"refresh":true})).await?;
@@ -213,6 +219,23 @@ fn image_status(item: &Value, app: &str, arch: &str) -> Component {
 }
 
 fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
+    let info = info.and_then(|data| {
+        let complete = |row: &Value| {
+            ["name", "image", "current", "source"]
+                .iter()
+                .all(|key| !field(row, key).is_empty())
+                && row["available"].is_boolean()
+                && (row["available"] == false || !field(row, "latest").is_empty())
+        };
+        ensure!(
+            matches!(field(&data, "kind"), "git" | "settings")
+                || data["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(complete)),
+            "Получен неполный список образов инстанса"
+        );
+        Ok(data)
+    });
     let Ok(data) = info else {
         let message = info.unwrap_err().to_string();
         if let Some(row) = inv
@@ -255,33 +278,323 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
     }
 }
 
+enum Release<'a> {
+    Panel(&'a str, i64, crate::update::Track),
+    Catalog(u64, &'a str),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ObservedRelease {
+    period: Value,
+    checked: i64,
+    track: crate::update::Track,
+}
+
+fn release_ids(kind: &str, revision: Option<u64>) -> Vec<String> {
+    let title = if kind == "panel" {
+        "Arivo"
+    } else {
+        "Каталог шаблонов"
+    };
+    let mut row = Component::new(kind, title, "", "Arivo");
+    row.catalog_revision = revision;
+    let mut ids = Vec::new();
+    // Current local inventories include the host architecture. Old
+    // receipts also exist without it. Remote agent rows remain separate.
+    for arch in [
+        Some(""),
+        (kind == "panel").then_some(std::env::consts::ARCH),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        row.arch = arch.to_owned();
+        let key = row.key();
+        ids.extend([format!("direct|{key}"), format!("major|{key}"), key]);
+    }
+    ids
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingRelease {
+    period: Value,
+    recipients: BTreeMap<String, Uuid>,
+}
+
+fn release_keys(node: &str, kind: &str) -> Option<(String, String)> {
+    match kind {
+        "panel" if node == "local" => {
+            Some(("notified-panel-version".into(), "panel-update-alert".into()))
+        }
+        "catalog" => Some((
+            format!("notified-catalog:{node}"),
+            format!("catalog:{node}"),
+        )),
+        _ => None,
+    }
+}
+
+// Daily checks and inventory scans can see the same release. Record one
+// detection and retry only recipients that were subscribed to that release.
+async fn announce(
+    db: &Store,
+    notify: &crate::notify::Notifications,
+    node: &str,
+    release: Release<'_>,
+    message: String,
+) -> Result<()> {
+    let (kind, label, period, checked, track, subject) = match release {
+        Release::Panel(version, checked, track) => {
+            ("panel", version, json!(version), checked, track, None)
+        }
+        Release::Catalog(revision, label) => (
+            "catalog",
+            label,
+            json!(revision),
+            0,
+            crate::update::Track::default(),
+            Some((node, "check", "done")),
+        ),
+    };
+    let (marker, key) = release_keys(node, kind).context("Нет источника обновления")?;
+    let legacy = release_ids(kind, None);
+    let ids = release_ids(kind, period.as_u64());
+    let audit = Store::event_writer("update", subject, message.clone(), Value::Null);
+    let node = node.to_owned();
+    let label = label.to_owned();
+    let queued = db
+        .finish_write(move |db| {
+            let tx = db.transaction()?;
+            let waiting = format!("pending-release:{key}");
+            let prior = crate::store::get::<PendingRelease>(&tx, &waiting)?;
+            let notified = crate::store::get::<Value>(&tx, &marker)?.unwrap_or_default();
+            let previous = match &prior {
+                Some(saved) => saved.period.clone(),
+                None => notified.clone(),
+            };
+            let observed_key = format!("observed-release:{key}");
+            let observed = crate::store::get::<ObservedRelease>(&tx, &observed_key)?;
+            // A scan can finish after a newer daily check. Never let a
+            // stale result replace the new subscribers or resurrect an
+            // older version. An explicit channel change starts a new clock.
+            if kind == "panel"
+                && (crate::store::get::<crate::update::Track>(&tx, "release-track")?
+                    .unwrap_or_default()
+                    != track
+                    || observed.as_ref().is_some_and(|last| {
+                        last.track == track
+                            && last.checked <= now() + 120
+                            && (checked < last.checked
+                                || checked == last.checked
+                                    && last
+                                        .period
+                                        .as_str()
+                                        .and_then(version)
+                                        .zip(version(&label))
+                                        .is_some_and(|(old, new)| old.cmp_precedence(&new).is_gt()))
+                    }))
+            {
+                return Ok(Vec::new());
+            }
+            if matches!((previous.as_u64(), period.as_u64()), (Some(old), Some(new)) if old > new)
+                || observed
+                    .as_ref()
+                    .is_some_and(|last| last.period.as_u64() > period.as_u64())
+            {
+                return Ok(Vec::new());
+            }
+            // A label alone cannot identify a previous catalog when a
+            // recorded revision already proves it was a different one.
+            let adopt_legacy = observed.is_none()
+                && (kind != "catalog"
+                    || (previous.is_null() || previous == period)
+                        && (notified.is_null() || notified == period));
+            if observed.as_ref().is_none_or(|last| {
+                last.period != period || last.checked != checked || last.track != track
+            }) {
+                crate::store::put(
+                    &tx,
+                    &observed_key,
+                    &ObservedRelease {
+                        period: period.clone(),
+                        checked,
+                        track,
+                    },
+                )?;
+            }
+            let mut prefs =
+                crate::store::get::<BTreeMap<String, Reminder>>(&tx, &format!("reminders:{node}"))?
+                    .unwrap_or_default();
+            // A pre-upgrade catalog reminder has only its label. Pin it to
+            // the first matching revision, never to all future namesakes.
+            if adopt_legacy
+                && kind == "catalog"
+                && let Some(reminder) = legacy.iter().find_map(|id| prefs.remove(id))
+                && reminder.version == label
+            {
+                prefs.insert(ids[0].clone(), reminder);
+                crate::store::put(&tx, &format!("reminders:{node}"), &prefs)?;
+            }
+            if (previous == period && prior.is_none())
+                || ids.iter().any(|id| {
+                    prefs
+                        .get(id)
+                        .is_some_and(|p| p.version == label && p.until > now())
+                })
+            {
+                tx.commit()?;
+                return Ok(Vec::new());
+            }
+            let mut routes = crate::notify::update_recipients(&tx, &node)?;
+            let prior = prior.filter(|saved| saved.period == period);
+            if let Some(saved) = &prior {
+                routes.retain(|channel, id| saved.recipients.get(channel) == Some(id));
+            }
+            // A receipt in either pre-upgrade path proves this recipient has
+            // already been queued. Only the intersection can still be waiting.
+            if adopt_legacy
+                && let Some(old) =
+                    crate::store::get::<Seen>(&tx, &format!("available-versions:{node}"))?
+                && let Some(known) = legacy
+                    .iter()
+                    .find(|id| old.versions.get(*id) == Some(&label))
+            {
+                routes.retain(|channel, id| {
+                    old.pending
+                        .get(channel)
+                        .is_some_and(|p| p.subscriber == *id && p.offers.contains(known))
+                });
+            } else if prior.is_none() {
+                audit(&tx)?;
+            }
+            let result = crate::notify::enqueue_period(
+                &tx,
+                routes.keys(),
+                &node,
+                "updates",
+                &key,
+                &period,
+                &message,
+            )?;
+            if result.full.is_empty() {
+                crate::store::put(&tx, &marker, &period)?;
+                tx.execute("DELETE FROM kv WHERE k=?1", [&waiting])?;
+            } else {
+                routes.retain(|channel, _| result.full.contains(channel));
+                crate::store::put(
+                    &tx,
+                    &waiting,
+                    &PendingRelease {
+                        period,
+                        recipients: routes,
+                    },
+                )?;
+            }
+            tx.commit()?;
+            Ok(result.queued)
+        })
+        .await?;
+    for channel in queued {
+        notify.signal(&channel);
+    }
+    Ok(())
+}
+
+async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()> {
+    let ver = field(&status["release"], "available");
+    let Some(checked) = status["release"]["checked"]
+        .as_i64()
+        .filter(|at| offers::fresh(*at))
+    else {
+        return Ok(());
+    };
+    if ver.is_empty()
+        || status["release"]["configured"] != true
+        || !status["nodes"].as_array().is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|n| (!local_only || n["local"] == true) && n["update_available"] == true)
+        })
+    {
+        return Ok(());
+    }
+    let label = if crate::update::preview(ver) {
+        "Предрелиз Arivo"
+    } else {
+        "Обновление Arivo"
+    };
+    announce(
+        &s.node.db,
+        &s.notify,
+        "local",
+        Release::Panel(
+            ver,
+            checked,
+            crate::update::Track::parse(&status["release"])?,
+        ),
+        format!("{label} · {ver}"),
+    )
+    .await
+}
+
+async fn announce_catalog(s: &Web, id: &str, entry: &Value, changes: &Value) -> Result<()> {
+    let revision = entry["revision"].as_u64().context("Нет номера каталога")?;
+    let label = text(entry, "label")?;
+    let message = format!(
+        "Доступен каталог шаблонов {label} · изменений {}",
+        changes.as_array().map_or(0, Vec::len)
+    );
+    announce(
+        &s.node.db,
+        &s.notify,
+        id,
+        Release::Catalog(revision, label),
+        message,
+    )
+    .await
+}
+
+fn catalog_component(status: &Value) -> Component {
+    let mut row = Component::new(
+        "catalog",
+        "Каталог шаблонов",
+        field(&status["active"], "label"),
+        "Arivo",
+    );
+    let label = field(&status["available"], "label");
+    if !label.is_empty() {
+        row.candidate(label);
+        row.catalog_revision = status["available"]["revision"].as_u64();
+    }
+    row.checked = Some(status["checked"].as_i64().unwrap_or_default());
+    row.managed = true;
+    row
+}
+
+// A component check may use a recent cached catalog and/or release. Route
+// these through the same receipts as the dedicated jobs. A missing source
+// never withdraws a pending delivery or makes an old version current.
+async fn announce_cached(s: &Web, id: &str, rollout: &Value, catalog: &Value) -> Result<()> {
+    let fresh = |v: &Value| v["checked"].as_i64().is_some_and(offers::fresh);
+    if id == "local" {
+        announce_panel(s, rollout, true).await?;
+    }
+    let candidate = &catalog["available"];
+    if fresh(catalog)
+        && !field(candidate, "label").is_empty()
+        && candidate["revision"]
+            .as_u64()
+            .is_some_and(|n| n > catalog["active"]["revision"].as_u64().unwrap_or_default())
+    {
+        announce_catalog(s, id, candidate, &catalog["changes"]).await?;
+    }
+    Ok(())
+}
+
 async fn check_catalog(s: &Web, id: &str, send: bool) -> Result<Value> {
     let reply = command(s, id, "catalog-check", json!({})).await?;
     if send && reply["available"] == true {
-        let revision = reply["revision"].as_u64().context("Нет номера каталога")?;
-        let marker = format!("notified-catalog:{id}");
-        if s.node.db.load::<u64>(&marker).await?.unwrap_or_default() < revision {
-            let msg = format!(
-                "Доступен каталог шаблонов {} · изменений {}",
-                field(&reply, "label"),
-                reply["changes"].as_array().map_or(0, Vec::len)
-            );
-            s.notify
-                .scheduled(
-                    &s.node.db,
-                    id,
-                    "updates",
-                    format!("catalog:{id}"),
-                    json!(revision),
-                    msg.clone(),
-                )
-                .await?;
-            s.node
-                .db
-                .record("update", Some((id, "check", "done")), msg)
-                .await?;
-            s.node.db.save(&marker, &revision).await?;
-        }
+        announce_catalog(s, id, &reply, &reply["changes"]).await?;
     }
     Ok(reply)
 }
@@ -456,6 +769,8 @@ struct Seen {
     generation: u64,
     versions: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deployments: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending: BTreeMap<String, PendingUpdate>,
 }
 
@@ -465,6 +780,15 @@ struct Seen {
 struct PendingUpdate {
     subscriber: Uuid,
     offers: BTreeSet<String>,
+}
+
+// Component::key encodes image:name:arch:project:repository-digest.
+// The project can itself contain a colon. Include legacy unprefixed keys.
+fn image_project(offer: &str) -> Option<&str> {
+    let key = offer.split_once('|').map_or(offer, |(_, key)| key);
+    let owner = key.strip_prefix("image:")?.splitn(3, ':').nth(2)?;
+    let (project, _) = owner.rsplit_once(':')?;
+    (!project.is_empty()).then_some(project)
 }
 
 fn update_summary(
@@ -510,14 +834,73 @@ async fn notifications(
     let key = format!("available-versions:{}", inv.node);
     let muted_items = reminders(db, &inv.node).await?;
     let old: Seen = db.load(&key).await?.unwrap_or_default();
+    // A failed project-version has no image rows at all. Retain the
+    // previous offers only for the same unverified deployment and never
+    // use their old descriptions as evidence for delivery.
+    let mut deployments = BTreeMap::new();
+    let mut incomplete = BTreeSet::new();
+    for row in inv.rows.iter().filter(|row| row.kind == "app") {
+        if !row.deployment.is_empty() {
+            deployments.insert(row.project.clone(), row.deployment.clone());
+        }
+        if (matches!(row.status.as_str(), "error" | "review")
+            || !offers::fresh(row.checked.unwrap_or(inv.checked)))
+            && old
+                .deployments
+                .get(&row.project)
+                .is_none_or(|v| v == &row.deployment)
+        {
+            incomplete.insert(row.project.as_str());
+        }
+    }
     let mut next = BTreeMap::new();
+    // Keep pre-upgrade component receipts across a temporarily missing
+    // source until the first shared check can adopt them.
+    for kind in ["catalog", "panel"] {
+        let Some((_, receipt)) = release_keys(&inv.node, kind) else {
+            continue;
+        };
+        let ids = release_ids(kind, None);
+        if !ids.iter().any(|id| old.versions.contains_key(id))
+            || db
+                .load::<ObservedRelease>(&format!("observed-release:{receipt}"))
+                .await?
+                .is_some()
+        {
+            continue;
+        }
+        for id in ids {
+            if let Some(previous) = old.versions.get(&id) {
+                next.insert(id, previous.clone());
+            }
+        }
+    }
+    if !incomplete.is_empty() {
+        for (id, version) in &old.versions {
+            if image_project(id).is_some_and(|project| incomplete.contains(project)) {
+                next.insert(id.clone(), version.clone());
+            }
+        }
+    }
     let mut fresh = BTreeSet::new();
     let mut available = BTreeMap::new();
     for row in &inv.rows {
+        if release_keys(&inv.node, &row.kind).is_some() {
+            continue;
+        }
         let key = row.key();
+        let replacement = row.kind == "image"
+            && !row.deployment.is_empty()
+            && old
+                .deployments
+                .get(&row.project)
+                .is_some_and(|v| v != &row.deployment);
         if matches!(row.status.as_str(), "error" | "unknown" | "observed")
             || !offers::fresh(row.checked.unwrap_or(inv.checked))
         {
+            if replacement {
+                continue;
+            }
             for id in [
                 key.clone(),
                 format!("direct|{key}"),
@@ -538,7 +921,7 @@ async fn notifications(
                 .versions
                 .get(&offer.id)
                 .or_else(|| old.versions.get(&key));
-            if previous.map(String::as_str) != Some(offer.version) {
+            if replacement || previous.map(String::as_str) != Some(offer.version) {
                 fresh.insert(offer.id.clone());
             }
             if old.pending.is_empty() && !fresh.contains(&offer.id) {
@@ -558,8 +941,8 @@ async fn notifications(
             next.insert(offer.id, offer.version.to_owned());
         }
     }
-    let changed = next != old.versions;
-    if !changed && old.pending.is_empty() {
+    let changed = next != old.versions || !fresh.is_empty();
+    if !changed && old.pending.is_empty() && deployments == old.deployments {
         return Ok(());
     }
     let generation = old.generation + u64::from(changed);
@@ -628,6 +1011,7 @@ async fn notifications(
                 &Seen {
                     generation,
                     versions: next,
+                    deployments,
                     pending,
                 },
             )?;
@@ -651,26 +1035,24 @@ async fn scan_slot(s: &Web, id: &str) -> Arc<Semaphore> {
 }
 
 pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<Value> {
-    let permit = scan_slot(s, id)
+    let _hold = scan_slot(s, id)
         .await
         .try_acquire_owned()
         .context("Уже идёт проверка этого сервера")?;
-    scan_reserved(s, id, source, send, permit).await
+    let node = scan_target(s, id, source).await?;
+    let payload = command(s, id, "software-snapshot", json!({})).await?;
+    scan_reserved(s, &node, source, send, payload).await
 }
 
 async fn scan_reserved(
     s: &Web,
-    id: &str,
+    node: &Value,
     source: &str,
     send: bool,
-    _hold: tokio::sync::OwnedSemaphorePermit,
+    payload: Value,
 ) -> Result<Value> {
-    let node = target(s, id).await?;
-    ensure!(
-        matches!(source, "inventory" | "all" | "apps" | "packages"),
-        "Неизвестный источник"
-    );
-    let (mut inv, services, apps) = inventory(s, &node).await?;
+    let id = text(node, "id")?;
+    let (mut inv, services, apps) = inventory(s, node, payload).await?;
     let db = &s.node.db;
     if source != "inventory" {
         if source != "packages" {
@@ -684,6 +1066,7 @@ async fn scan_reserved(
             offers::reuse_apps(&mut inv, &apps, saved)?;
         }
         let mut status = s.rollout.call("release", json!({})).await?;
+        let mut failed_check = false;
         if source == "all" && id == "local" && status["release"]["configured"] == true {
             match s.rollout.call("check-release", json!({})).await {
                 Ok(checked) => {
@@ -691,6 +1074,7 @@ async fn scan_reserved(
                     db.save("last-update-check", &now()).await?;
                 }
                 Err(_) => {
+                    failed_check = true;
                     inv.warnings.push(
                         "Не удалось проверить канал Arivo. Показаны ранее полученные сведения."
                             .into(),
@@ -710,24 +1094,20 @@ async fn scan_reserved(
                     "Проверка канала Arivo ещё не выполнена или канал не настроен".into();
             }
         }
-        if let Ok(status) = command(s, id, "catalog-status", json!({})).await {
-            let mut catalog = Component::new(
-                "catalog",
-                "Каталог шаблонов",
-                field(&status["active"], "label"),
-                "Arivo",
-            );
-            let label = field(&status["available"], "label");
-            if !label.is_empty() {
-                catalog.candidate(label);
-            }
-            catalog.checked = Some(status["checked"].as_i64().unwrap_or_default());
-            catalog.managed = true;
-            inv.rows.push(catalog);
+        let catalog_status = command(s, id, "catalog-status", json!({})).await.ok();
+        if let Some(status) = &catalog_status {
+            inv.rows.push(catalog_component(status));
         }
         apply_links(&mut inv);
         db.save(&format!("versions:{id}"), &inv).await?;
         if send {
+            announce_cached(
+                s,
+                id,
+                if failed_check { &Value::Null } else { &status },
+                catalog_status.as_ref().unwrap_or(&Value::Null),
+            )
+            .await?;
             let name = node["name"]
                 .as_str()
                 .or_else(|| node["snapshot"]["host"]["name"].as_str())
@@ -764,7 +1144,7 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
             .iter()
             .map(|r| {
                 let mut v = json!(r);
-                v["key"] = json!(r.key());
+                expose_key(r, &mut v);
                 let checked = r.checked.unwrap_or(inv.checked);
                 let items = offers::offers(r, &prefs);
                 v["checked"] = json!(checked);
@@ -778,6 +1158,15 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
             "warnings":inv.warnings,"reboot":inv.reboot,"rows":rows}));
     }
     Ok(json!({"servers":results}))
+}
+
+fn expose_key(row: &Component, view: &mut Value) {
+    // The existing opaque key carries the catalog revision through the UI.
+    // The storage field is private to the saved inventory.
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove("catalog_revision");
+        fields.insert("key".into(), json!(row.key()));
+    }
 }
 
 pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
@@ -820,7 +1209,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 .iter_mut()
                 .zip(&inv.rows)
             {
-                record["key"] = json!(c.key())
+                expose_key(c, record);
             }
             v["online"] = server["online"].clone();
             Ok(v)
@@ -914,7 +1303,6 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                     },
                 );
             }
-            db.save(&format!("reminders:{id}"), &prefs).await?;
             let slot = format!("available-versions:{id}");
             let mut last: Seen = db.load(&slot).await?.unwrap_or_default();
             if last.versions.get(key).is_some_and(|v| v == offer.version) {
@@ -925,7 +1313,41 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 waiting.offers.remove(&offer.id);
                 !waiting.offers.is_empty()
             });
-            db.save(&slot, &last).await?;
+            let reminders = format!("reminders:{id}");
+            let source = release_keys(id, &item.kind);
+            let shown = if item.kind == "catalog" {
+                json!(item.catalog_revision)
+            } else {
+                json!(offer.version)
+            };
+            db.finish_write(move |db| {
+                let tx = db.transaction()?;
+                crate::store::put(&tx, &reminders, &prefs)?;
+                crate::store::put(&tx, &slot, &last)?;
+                // Rearm only this release. A newer dedicated check may
+                // already have replaced the version shown in the UI.
+                if let Some((marker, receipt)) = source
+                    && !shown.is_null()
+                {
+                    let waiting = format!("pending-release:{receipt}");
+                    let current = crate::store::get::<ObservedRelease>(
+                        &tx,
+                        &format!("observed-release:{receipt}"),
+                    )?
+                    .map(|r| r.period)
+                    .or(crate::store::get::<PendingRelease>(&tx, &waiting)?.map(|r| r.period))
+                    .or(crate::store::get::<Value>(&tx, &marker)?);
+                    if current.is_none_or(|value| value == shown) {
+                        tx.execute(
+                            "DELETE FROM kv WHERE k IN (?1,?2,?3) OR k GLOB ?4",
+                            rusqlite::params![marker, receipt, waiting, format!("{receipt}:*")],
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
             Ok(json!(true))
         }
         _ => bail!("Неизвестное действие обслуживания"),
@@ -957,9 +1379,9 @@ mod tests {
             &mut inv,
             "web:prod",
             Ok(json!({"items":[
-                {"name":"cache","current":"1","source":"fixed","image":"vendor/cache@sha256:test"},
-                {"name":"db","current":"2","source":"unknown"},
-                {"name":"web","current":"1","source":"registry","latest":"2","available":true}
+                {"name":"cache","current":"1","source":"fixed","image":"vendor/cache@sha256:test","available":false},
+                {"name":"db","current":"2","source":"unknown","image":"vendor/db","available":false},
+                {"name":"web","current":"1","source":"registry","image":"vendor/web","latest":"2","available":true}
             ]})),
         );
         assert_eq!(inv.rows[1].status, "pinned");
@@ -972,6 +1394,151 @@ mod tests {
         compare(&mut row, "nightly");
         assert_eq!(row.status, "unknown");
     }
+    #[tokio::test]
+    async fn incomplete_image_checks_preserve_only_the_same_deployment_until_verified() -> Result<()>
+    {
+        for case in [
+            "error",
+            "legacy",
+            "unknown",
+            "malformed",
+            "empty-row",
+            "partial-row",
+            "packages",
+            "changed",
+            "withdrawn",
+            "deleted",
+            "replaced",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("panel.db");
+            let notify = crate::notify::Notifications::default();
+            let db = Store::open(&path)?;
+            db.save(
+                "channels",
+                &json!({
+                    "channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                    "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}
+                }),
+            )
+            .await?;
+            db.run(|db| {
+                for _ in 0..64 {
+                    db.execute(
+                        "INSERT INTO deliveries(ts,channel,node,message,state,due,tries)
+                        VALUES(1,'webhook','local','old','waiting',1,0)",
+                        [],
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+            drop(db);
+            let withdrawn = matches!(case, "withdrawn" | "deleted" | "replaced");
+            for pass in 0..4 {
+                let db = Store::open(&path)?;
+                let release = if case == "replaced" && pass > 0 {
+                    "second"
+                } else {
+                    "first"
+                };
+                let mut apps = json!([{"id":"shop:prod","method":"docker","version":"1.0",
+                    "runtime":{"release":release}}]);
+                if pass == 0 {
+                    apps.as_array_mut()
+                        .unwrap()
+                        .push(json!({"id":"other:prod","method":"docker"}));
+                } else if pass == 1 && case == "deleted" {
+                    apps = json!([]);
+                }
+                let mut inv =
+                    Inventory::build(&json!({"id":"local"}), Scan::default(), &json!({}), &apps)?;
+                inv.checked = now();
+                let report = |tag: &str, unknown: bool| {
+                    json!({"kind":"images","items":[{
+                        "name":"web","image":"registry.test/shop/web:latest","current":"sha256:111",
+                        "latest":tag,"available":!unknown,"source":if unknown {"unknown"} else {"remote"}
+                    }]})
+                };
+                if pass == 1 && case == "packages" {
+                    offers::reuse_apps(&mut inv, &apps, Inventory::default())?;
+                } else {
+                    if pass == 0 {
+                        apply_versions(&mut inv, "other:prod", Ok(report("sha256:333", false)));
+                    }
+                    let result = if pass == 1 {
+                        match case {
+                            "unknown" => Ok(report("sha256:222", true)),
+                            "malformed" => Ok(json!({"kind":"images"})),
+                            "empty-row" => Ok(json!({"kind":"images","items":[{}]})),
+                            "partial-row" => Ok(json!({"kind":"images","items":[{
+                                "name":"web","image":"registry.test/shop/web:latest","current":"sha256:111"
+                            }]})),
+                            "withdrawn" | "deleted" => Ok(json!({"kind":"images","items":[]})),
+                            _ => Err(anyhow::anyhow!("source offline")),
+                        }
+                    } else {
+                        Ok(report(
+                            if case == "changed" && pass > 1 {
+                                "sha256:444"
+                            } else {
+                                "sha256:222"
+                            },
+                            false,
+                        ))
+                    };
+                    apply_versions(&mut inv, "shop:prod", result);
+                    offers::mark_apps(&mut inv, &apps)?;
+                }
+                notifications(&db, &notify, &inv, "box").await?;
+                if pass == 0 && case == "legacy" {
+                    db.run(|db| {
+                        db.execute("UPDATE kv SET v=json_remove(v,'$.deployments') WHERE k='available-versions:local'",[])?;
+                        Ok(())
+                    }).await?;
+                }
+                if pass == 0 {
+                    db.run(|db| {
+                        db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+                        Ok(())
+                    })
+                    .await?;
+                }
+                if pass == 1 {
+                    let seen = db.load::<Seen>("available-versions:local").await?.unwrap();
+                    assert_eq!(seen.pending.contains_key("webhook"), !withdrawn, "{case}");
+                    assert_eq!(seen.versions.len(), usize::from(!withdrawn), "{case}");
+                    assert!(offers::actionable(&inv, &BTreeMap::new()).is_empty());
+                }
+            }
+            let db = Store::open(&path)?;
+            let count = async |value: &'static str| {
+                db.run(move |db| Ok(db.query_row(
+                "SELECT count(*) FILTER(WHERE channel='mail'),count(*) FILTER(WHERE channel='webhook')
+                    FROM deliveries WHERE instr(message,?1)>0",
+                [value], |row| Ok((row.get::<_,u32>(0)?,row.get::<_,u32>(1)?))
+            )?)).await
+            };
+            assert_eq!(count("sha256:333").await?, (1, 0), "{case}");
+            assert_eq!(
+                count("sha256:222").await?,
+                (1 + u32::from(withdrawn), u32::from(case != "changed")),
+                "{case}"
+            );
+            assert_eq!(
+                count("sha256:444").await?,
+                if case == "changed" { (1, 1) } else { (0, 0) },
+                "{case}"
+            );
+            assert_eq!(
+                db.events(Some("update".into()), 20).await?.len(),
+                1 + usize::from(withdrawn || case == "changed"),
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn repeated_checks_enqueue_each_channel_once_and_report_a_new_version() -> Result<()> {
         let db = Store::open(std::path::Path::new(":memory:"))?;

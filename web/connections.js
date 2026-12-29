@@ -19,7 +19,7 @@ import {
   stamp,
 } from './components.js';
 import { state, call, mutate, requestId, signedIn } from './client.js';
-import { review } from './packages.js';
+import { confirmedMutation, review, writeWarning } from './packages.js';
 import { selected } from './placements.js';
 import { serverTitle } from './sources.js';
 import {
@@ -479,7 +479,7 @@ on('key-plan-component', (_, b) => {
       node,
       valid,
       back: () => restore(''),
-      async apply(op, payload) {
+      async apply(op, payload, stillValid) {
         dialog(
           'Установка компонента',
           html`<p id="key-install-progress" role="status">
@@ -489,18 +489,17 @@ on('key-plan-component', (_, b) => {
         const progress = $('#key-install-progress');
         let note;
         try {
-          const answer = await mutate(op, payload, node);
-          note =
-            answer.state === 'pending'
-              ? 'Запрос на установку отправлен владельцу.'
-              : pkg + ' установлен. Можно продолжить создание ключа.';
+          const answer = await confirmedMutation(node, op, payload);
+          note = answer
+            ? writeWarning(answer, pkg + ' установлен. Можно продолжить создание ключа.')
+            : 'Запрос на установку отправлен владельцу.';
         } catch (e) {
           note = e.message;
         }
-        if (!valid()) return;
+        if (!stillValid()) return;
         if (f) f.querySelector('[data-action=recheck-tools]')?.click();
-        if (progress.isConnected) restore(note);
-        else toast(note);
+        if (progress.closest('#modal[open]')) restore(note);
+        else toast(serverTitle(node) + ' · ' + note);
       },
     },
   );

@@ -26,6 +26,8 @@ struct Receipt {
     expires: i64,
     state: String,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job_grant: Option<String>,
     boot: Uuid,
     summary: Value,
     resolved_by: Option<String>,
@@ -119,12 +121,24 @@ impl Receipt {
         s.node.db.save(&format!("receipt:{}", self.id), self).await
     }
 
+    fn confirmed_os_action(&self) -> bool {
+        let Some(value) = self.result.as_ref() else {
+            return false;
+        };
+        self.state == "done"
+            && self
+                .op
+                .strip_prefix("node.")
+                .and_then(|op| crate::packages::confirmation(op, value))
+                == Some(true)
+    }
+
     async fn audited(
         &self,
         s: &Web,
         expected: Option<&'static str>,
         message: String,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = self.id.to_string();
         let actor = match self.kind.as_str() {
             "key" => "api",
@@ -137,27 +151,43 @@ impl Receipt {
             _ => None,
         };
         let append = crate::store::Store::event_writer("operation", outcome, message, Value::Null);
-        let next = self.clone();
+        let mut next = self.clone();
         let key = format!("receipt:{}", self.id);
         s.node
             .db
             .finish_write(move |db| {
+                let persist = |tx: &rusqlite::Connection, next: &Receipt| -> Result<()> {
+                    let current = crate::store::get::<Receipt>(tx, &key)?;
+                    match (current, expected) {
+                        (Some(row), Some(before)) => ensure!(
+                            row.fingerprint == next.fingerprint
+                                && row.boot == next.boot
+                                && row.state == before,
+                            "Состояние запроса изменилось"
+                        ),
+                        (None, None) => {}
+                        _ => bail!("Запрос уже рассмотрен или недоступен"),
+                    }
+                    crate::store::put(tx, &key, next)
+                };
                 let tx = db.transaction()?;
-                let current = crate::store::get::<Receipt>(&tx, &key)?;
-                match (current, expected) {
-                    (Some(row), Some(before)) => ensure!(
-                        row.fingerprint == next.fingerprint
-                            && row.boot == next.boot
-                            && row.state == before,
-                        "Состояние запроса изменилось"
-                    ),
-                    (None, None) => {}
-                    _ => bail!("Запрос уже рассмотрен или недоступен"),
+                persist(&tx, &next)?;
+                if let Err(error) = append(&tx) {
+                    if expected != Some("running") || !next.confirmed_os_action() {
+                        return Err(error);
+                    }
+                    // The node already confirmed the OS operation. Roll back
+                    // any partial journal write, then persist the sanitized
+                    // receipt alone under the same running-state guard.
+                    drop(tx);
+                    next.result.as_mut().context("Нет результата")?["audit_failed"] = json!(true);
+                    let retry = db.transaction()?;
+                    persist(&retry, &next)?;
+                    retry.commit()?;
+                    return Ok(true);
                 }
-                crate::store::put(&tx, &key, &next)?;
-                append(&tx)?;
                 tx.commit()?;
-                Ok(())
+                Ok(false)
             })
             .await
     }
@@ -181,7 +211,12 @@ impl Receipt {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
             match self.audited(s, Some("running"), message.clone()).await {
-                Ok(()) => return,
+                Ok(audit_failed) => {
+                    if audit_failed && let Some(result) = &mut self.result {
+                        result["audit_failed"] = json!(true);
+                    }
+                    return;
+                }
                 Err(e) if e.is::<rusqlite::Error>() => {}
                 Err(_) => break,
             }
@@ -647,11 +682,95 @@ pub(super) async fn replay(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value
         .is_some_and(|r| r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash))
 }
 
+const JOB_CHANGES: [&str; 3] = ["panel.job-save", "panel.job-pause", "panel.job-delete"];
+
+fn job_change(op: &str) -> bool {
+    JOB_CHANGES.contains(&op)
+}
+
+// authorize() checked both the old and proposed targets under one grant.
+// Pin that exact grant instead of retaining the deleted job or its secrets.
+fn job_grant(a: &Actor) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&(
+        a.id,
+        a.kind,
+        a.generation,
+        a.source,
+        &a.policy,
+    ))?))
+}
+
+// These panel actions require access to every current server under one
+// assignment. Read only the IDs, including offline devices, in this snapshot.
+fn job_nodes(db: &rusqlite::Connection) -> Result<Vec<String>> {
+    let mut ids = db.prepare_cached(
+        "SELECT 'local' UNION ALL SELECT substr(k,8) FROM kv WHERE k GLOB 'device:*'",
+    )?;
+    Ok(ids
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn job_allowed(policy: &crate::permission::Policy, op: &str, nodes: &[String]) -> bool {
+    op.strip_prefix("panel.")
+        .and_then(|name| crate::permission::lookup("panel", name))
+        .is_some_and(|action| policy.check(action, "local", "", &Value::Null).is_ok())
+        && nodes.iter().all(|id| policy.permits(id, ""))
+}
+
+impl Receipt {
+    async fn job_visible(&self, s: &Web, a: &Actor) -> Result<bool> {
+        if self.node != "local"
+            || !self.resource.is_empty()
+            || self.job_grant.as_ref() != Some(&job_grant(a)?)
+        {
+            return Ok(false);
+        }
+        let nodes = s.node.db.run(|db| job_nodes(db)).await?;
+        Ok(job_allowed(&a.policy, &self.op, &nodes))
+    }
+}
+
+pub(super) async fn job_replay(
+    s: &Web,
+    actors: &[Actor],
+    op: &Op,
+    node: &str,
+    data: &Value,
+) -> Result<Option<Value>> {
+    if !job_change(&op.id()) {
+        return Ok(None);
+    }
+    let Some(id) = data["request_id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(saved) = load(s, id).await? else {
+        return Ok(None);
+    };
+    for actor in actors {
+        if saved.actor_id == actor.id
+            && saved.kind == actor.kind
+            && saved.fingerprint == fingerprint(actor, node, op, data)?
+            && saved.job_visible(s, actor).await?
+        {
+            return Ok(Some(saved.public(s, false)));
+        }
+    }
+    bail!(Denied)
+}
+
 pub(super) async fn status(s: &Web, a: &Actor, id: Uuid) -> Result<Value> {
     let record = load(s, id)
         .await?
         .filter(|r| r.actor_id == a.id && r.kind == a.kind)
         .context("Операция не найдена")?;
+    ensure!(
+        !job_change(&record.op) || record.job_visible(s, a).await?,
+        "Операция не найдена"
+    );
     Ok(record.public(s, record.reads_backup(&a.policy)))
 }
 pub(super) async fn submit(
@@ -745,7 +864,10 @@ async fn prepare(
     let hash = fingerprint(a, node, op, &data)?;
     let repeat = |r: Receipt| -> Result<Prepared> {
         ensure!(
-            r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash,
+            r.actor_id == a.id
+                && r.kind == a.kind
+                && r.fingerprint == hash
+                && (!job_change(&r.op) || r.job_grant.as_ref() == Some(&job_grant(a)?)),
             "Номер операции занят другим запросом"
         );
         Ok(Prepared::Saved(r.public(s, r.reads_backup(&a.policy))))
@@ -1186,6 +1308,7 @@ async fn prepare(
         expires: deadline.unwrap_or_else(|| now() + 900),
         boot: s.control.boot.0,
         fingerprint: hash.clone(),
+        job_grant: job_change(&op.id()).then(|| job_grant(a)).transpose()?,
         summary: details,
         resolved_by: None,
         result: None,
@@ -1278,6 +1401,8 @@ async fn run(
             } else {
                 "Панель"
             });
+            let reboot = (request.operation.name == "server-reboot")
+                .then(|| field(&request.data, "boot").to_owned());
             let value = execute(
                 &web,
                 &actor,
@@ -1288,6 +1413,15 @@ async fn run(
                 &[],
             )
             .await?;
+            if request.operation.scope == "node" {
+                ensure!(
+                    crate::packages::confirmation(request.operation.name, &value) != Some(false)
+                        && reboot
+                            .as_ref()
+                            .is_none_or(|boot| crate::packages::confirms_boot(&value, boot)),
+                    crate::broker::MissingMutationReply
+                );
+            }
             if actor.kind == "trigger" && request.operation.name == "service-restart" {
                 super::automation::verify_restart(&web, actor.id).await?;
             }
@@ -1304,21 +1438,51 @@ async fn run(
             // The one-time response may include private parameters. Keep only
             // status fields and a reference to the resulting object for retries.
             let mut out = json!({});
-            for key in [
-                "ok",
-                "applied",
-                "updated",
-                "available",
-                "running",
-                "removed",
-                "cleanup_pending",
-            ] {
-                if value[key].is_boolean() || value[key].is_number() {
-                    out[key] = value[key].clone()
+            let flags: &[&str] = match request.operation.name {
+                "server-reboot" => {
+                    if value["state"] == "pending" {
+                        out["state"] = json!("pending");
+                    }
+                    &["audit_failed", "status_failed"]
                 }
-            }
-            if value["runtime"]["release"].is_string() {
-                out["release"] = value["runtime"]["release"].clone()
+                "package-refresh" => {
+                    if value["refreshed"].is_i64() {
+                        out["refreshed"] = value["refreshed"].clone();
+                    }
+                    &["audit_failed", "status_failed"]
+                }
+                "package-install" | "package-upgrade" => &[
+                    "applied",
+                    "scheduled",
+                    "unchanged",
+                    "audit_failed",
+                    "status_failed",
+                ],
+                "package-cancel" => &["cancelled", "audit_failed"],
+                _ => {
+                    for key in [
+                        "ok",
+                        "applied",
+                        "updated",
+                        "available",
+                        "running",
+                        "removed",
+                        "cleanup_pending",
+                    ] {
+                        if value[key].is_boolean() || value[key].is_number() {
+                            out[key] = value[key].clone()
+                        }
+                    }
+                    if value["runtime"]["release"].is_string() {
+                        out["release"] = value["runtime"]["release"].clone()
+                    }
+                    &[]
+                }
+            };
+            for &key in flags {
+                if value[key] == true {
+                    out[key] = json!(true);
+                }
             }
             if request.operation.name == "backup-create"
                 && value["index_pending"] == true
@@ -1350,6 +1514,11 @@ async fn run(
                 .await?;
         }
         let mut view = record.public(&web, human.is_some());
+        // Use the committed OS receipt for both approval and immediate
+        // replies. finish() may add an audit warning missing from the node.
+        if record.confirmed_os_action() {
+            return Ok(view);
+        }
         if record.state == "unknown" && (!issuing || result.is_err()) {
             return Ok(view);
         }
@@ -1470,26 +1639,56 @@ struct Notice {
     can_decide: bool,
     record: Option<Receipt>,
 }
-async fn inbox_receipts(
-    s: &Web,
-    member: Option<Uuid>,
+fn inbox_receipts(
+    db: &rusqlite::Connection,
+    control: &super::Control,
+    member: Option<&super::Member>,
     owner: bool,
     summary: bool,
 ) -> Result<Vec<Notice>> {
-    ensure!(owner || member.is_some(), Denied);
-    let viewer = member.map(|id| id.to_string());
-    let boot = s.control.boot.0.to_string();
-    let active = s.control.active.clone();
+    let viewer = member.map(|m| m.id.to_string());
+    if let Some(member) = member {
+        // A directory change can commit after the session check but before
+        // this transaction. Never mark or reveal rows using the old grant.
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE k=?1 AND COALESCE(json_extract(v,'$.version'),0)=?2)",
+            rusqlite::params![format!("member:{}", member.id), i64::try_from(member.version)?],
+            |r| r.get(0),
+        )?;
+        ensure!(current && owner == (member.role == "owner"), Denied);
+    }
+    let boot = control.boot.0.to_string();
+    let active = &control.active;
     let at = now();
-    s.node.db.run(move|db|{
-        let (index,filter)=if owner {
-            ("receipt_recent","")
-        }else{
-            ("receipt_by_actor","AND json_extract(v,'$.actor_id')=?1")
-        };
-        // Both components are fixed constants, never supplied by a caller.
-        let mut query=db.prepare_cached(&format!("
-            WITH recent AS MATERIALIZED (
+    let mut grants = Vec::new();
+    let (index, filter) = if owner {
+        ("receipt_recent", "")
+    } else {
+        let member = member.context(Denied)?;
+        let nodes = job_nodes(db)?;
+        for (source, policy) in member.assignments() {
+            if !policy.operations.iter().any(|op| job_change(op)) {
+                continue;
+            }
+            let grant = job_grant(&Actor::for_member(member, source, policy))?;
+            for op in JOB_CHANGES {
+                if job_allowed(policy, op, &nodes) {
+                    grants.push(json!([op, grant]));
+                }
+            }
+        }
+        // Apply the same predicate before LIMIT in both branches. A hidden
+        // receipt must not displace a visible one or become a markable ID.
+        ("receipt_by_actor", "AND json_extract(v,'$.actor_id')=?1 AND json_extract(v,'$.kind')='user'
+          AND (json_extract(v,'$.op') NOT IN (SELECT value FROM job_ops)
+            OR (json_extract(v,'$.node')='local' AND json_extract(v,'$.resource')=''
+              AND (json_extract(v,'$.op'),json_extract(v,'$.job_grant')) IN (SELECT op,grant_id FROM allowed_jobs)))")
+    };
+    // Both components are fixed constants, never supplied by a caller.
+    let mut query=db.prepare_cached(&format!("
+            WITH job_ops AS (SELECT value FROM json_each(?5)),
+            allowed_jobs AS (SELECT value->>0 AS op,value->>1 AS grant_id FROM json_each(?6)),
+            recent AS MATERIALIZED (
               SELECT k FROM kv INDEXED BY {index}
               WHERE k GLOB 'receipt:*' {filter}
               ORDER BY json_extract(v,'$.created') DESC,k LIMIT 120
@@ -1502,24 +1701,46 @@ async fn inbox_receipts(
             SELECT wanted.k,json_extract(v,'$.actor_id'),json_extract(v,'$.state'),
                    json_extract(v,'$.boot'),json_extract(v,'$.expires'),CASE WHEN ?4 THEN NULL ELSE v END
               FROM wanted CROSS JOIN kv ON kv.k=wanted.k ORDER BY wanted.k"))?;
-        let rows=query.query_map(rusqlite::params![viewer,boot,at,summary],|r|{
-            Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
-                r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))
-        })?;
-        rows.map(|row|{
-            let (key,actor,status,process,expires,body)=row?;
-            let state=active.state(key.trim_start_matches("receipt:"),&status,process==boot,expires,at);
-            Ok(Notice {
-                id:format!("{}-{state}",key.trim_start_matches("receipt:")),
-                can_decide:owner && viewer.as_ref()!=Some(&actor) && state=="pending",
-                record:body.as_deref().map(serde_json::from_str).transpose()?,
-            })
-        }).collect()
-    }).await
+    let rows = query.query_map(
+        rusqlite::params![
+            viewer,
+            boot,
+            at,
+            summary,
+            serde_json::to_string(&JOB_CHANGES)?,
+            serde_json::to_string(&grants)?
+        ],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        },
+    )?;
+    rows.map(|row| {
+        let (key, actor, status, process, expires, body) = row?;
+        let state = active.state(
+            key.trim_start_matches("receipt:"),
+            &status,
+            process == boot,
+            expires,
+            at,
+        );
+        Ok(Notice {
+            id: format!("{}-{state}", key.trim_start_matches("receipt:")),
+            can_decide: owner && viewer.as_ref() != Some(&actor) && state == "pending",
+            record: body.as_deref().map(serde_json::from_str).transpose()?,
+        })
+    })
+    .collect()
 }
 
-async fn inbox_events(
-    s: &Web,
+fn inbox_events(
+    db: &rusqlite::Connection,
     summary: bool,
     owner: bool,
     viewer: Option<&super::Member>,
@@ -1540,30 +1761,31 @@ async fn inbox_events(
             return Ok(Vec::new());
         }
     }
-    s.node.db.run(move |db|{
-        // The journal itself is bounded. Stop the cursor after 60 visible
-        // events, never after 60 unrelated entries or hidden servers.
-        let mut q=db.prepare_cached(
-            "SELECT id,kind,target,ts,actor,CASE WHEN ?1 THEN NULL ELSE message END
+    // The journal itself is bounded. Stop the cursor after 60 visible
+    // events, never after 60 unrelated entries or hidden servers.
+    let mut q = db.prepare_cached(
+        "SELECT id,kind,target,ts,actor,CASE WHEN ?1 THEN NULL ELSE message END
              FROM events WHERE kind='update'
              OR (?2 AND kind IN ('error','deploy','security','alert','backup','schedule'))
-             ORDER BY id DESC")?;
-        let mut cursor=q.query(rusqlite::params![summary,owner])?;
-        let mut rows = Vec::new();
-        while let Some(row) = cursor.next()? {
-            let target = row.get::<_,Option<String>>(2)?;
-            if !owner && !target.as_ref().is_some_and(|id|allowed.contains(id)) {
-                continue;
-            }
-            let id = row.get::<_,i64>(0)?;
-            rows.push(if summary {json!({"id":id})} else {
+             ORDER BY id DESC",
+    )?;
+    let mut cursor = q.query(rusqlite::params![summary, owner])?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next()? {
+        let target = row.get::<_, Option<String>>(2)?;
+        if !owner && !target.as_ref().is_some_and(|id| allowed.contains(id)) {
+            continue;
+        }
+        let id = row.get::<_, i64>(0)?;
+        rows.push(if summary {json!({"id":id})} else {
                 json!({"id":id, "kind":row.get::<_,String>(1)?, "target":target,
                     "ts":row.get::<_,i64>(3)?, "actor":row.get::<_,Option<String>>(4)?, "message":row.get::<_,String>(5)?})
             });
-            if rows.len()==60 {break}
+        if rows.len() == 60 {
+            break;
         }
-        Ok(rows)
-    }).await
+    }
+    Ok(rows)
 }
 
 pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Result<Value> {
@@ -1574,17 +1796,50 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
             .unwrap_or_else(|| "owner".into())
     );
     let summary = data["summary"] == true;
-    let records = inbox_receipts(s, g.member, owner, summary).await?;
-    let mut ids = BTreeSet::new();
-    let mut messages = Vec::new();
     let viewer = if g.member.is_some() {
         Some(s.auth.current_member(g).await?)
     } else {
         None
     };
-    for event in inbox_events(s, summary, owner, viewer.as_ref()).await? {
+    let control = s.control.clone();
+    let action = field(data, "action").to_owned();
+    let selected = field(data, "id").to_owned();
+    // Keep visibility, per-state receipt IDs and read markers in the same
+    // snapshot. An older view cannot prune a newer tab's acknowledgement.
+    let (records, events, ids, seen, viewer) = s
+        .node
+        .db
+        .run(move |db| {
+            let tx = db.transaction()?;
+            let records = inbox_receipts(&tx, &control, viewer.as_ref(), owner, summary)?;
+            let events = inbox_events(&tx, summary, owner, viewer.as_ref())?;
+            let ids = events
+                .iter()
+                .map(|event| format!("event-{}", event["id"]))
+                .chain(records.iter().map(|notice| notice.id.clone()))
+                .collect::<BTreeSet<_>>();
+            let mut seen = crate::store::get::<BTreeSet<String>>(&tx, &key)?.unwrap_or_default();
+            match action.as_str() {
+                "read-all" => {
+                    seen.clone_from(&ids);
+                    crate::store::put(&tx, &key, &seen)?;
+                }
+                "read" => {
+                    ensure!(ids.contains(&selected), "Уведомление не найдено");
+                    seen.retain(|id| ids.contains(id));
+                    seen.insert(selected);
+                    crate::store::put(&tx, &key, &seen)?;
+                }
+                "" | "list" => {}
+                _ => bail!("Неизвестное действие с уведомлением"),
+            }
+            tx.commit()?;
+            Ok((records, events, ids, seen, viewer))
+        })
+        .await?;
+    let mut messages = Vec::new();
+    for event in events {
         let id = format!("event-{}", event["id"]);
-        ids.insert(id.clone());
         if summary {
             continue;
         }
@@ -1624,28 +1879,6 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
             row["can_decide"] = json!(notice.can_decide);
             messages.push(row);
         }
-        ids.insert(notice.id);
-    }
-    let mut seen = s
-        .node
-        .db
-        .load::<BTreeSet<String>>(&key)
-        .await?
-        .unwrap_or_default();
-    seen.retain(|id| ids.contains(id));
-    match field(data, "action") {
-        "read-all" => {
-            seen.clone_from(&ids);
-            s.node.db.save(&key, &seen).await?
-        }
-        "read" => {
-            let id = text(data, "id")?;
-            ensure!(ids.contains(id), "Уведомление не найдено");
-            seen.insert(id.to_owned());
-            s.node.db.save(&key, &seen).await?
-        }
-        "" | "list" => {}
-        _ => bail!("Неизвестное действие с уведомлением"),
     }
     let unread = ids.difference(&seen).count();
     let mut reply = json!({"unread":unread,"decisions":decisions});

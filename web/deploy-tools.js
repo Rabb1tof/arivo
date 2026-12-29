@@ -1,10 +1,10 @@
 // Keep the actual deploy form mounted through package planning and execution.
 // Only capability names and node IDs leave this component; no URL or secret.
 import { $, html, paint, button, on, dialog, close, confirmAction, toast } from './components.js';
-import { state, call, mutate, signedIn } from './client.js';
+import { state, call, signedIn } from './client.js';
 import { selected } from './placements.js';
 import { nodeName } from './targets.js';
-import { needsRepair, review } from './packages.js';
+import { confirmedMutation, needsRepair, review, writeWarning } from './packages.js';
 
 const labels = {
   git: 'Git',
@@ -27,7 +27,7 @@ const active = (ctx) =>
   ctx.el.isConnected && contexts.get(ctx.el) === ctx && ctx.main === state.node;
 const spinner = (text) =>
   html`<div role="status" class="row"><i class="task-ring" aria-hidden="true"></i>${text}</div>`;
-window.addEventListener('signed-out', () => running.clear());
+window.addEventListener('session-ended', () => running.clear());
 
 function busy(ctx) {
   return ctx.nodes.find((node) => running.has(node));
@@ -197,16 +197,19 @@ async function apply(ctx, node, operation, request) {
   ctx.note = '';
   draw(ctx);
   try {
-    const result = await mutate(operation, request, node);
+    const result = await confirmedMutation(node, operation, request);
     if (!signedIn()) return;
-    if (result.state === 'pending') ctx.note = 'Запрос отправлен владельцу на подтверждение.';
+    if (!result) ctx.note = 'Запрос отправлен владельцу на подтверждение.';
+    else if (result.scheduled) ctx.note = 'Окно обслуживания сохранено.';
     else if (operation === 'package-refresh')
       ctx.note = 'Список пакетов обновлён. Проверьте установку ещё раз.';
     else
       ctx.note = result.unchanged
         ? 'Пакеты уже установлены.'
         : 'Версии пакетов проверены. Вы можете продолжить работу.';
-    ctx.error = false;
+    const warning = writeWarning(result);
+    if (warning) ctx.note += ' ' + warning;
+    ctx.error = !!warning;
   } catch (e) {
     ctx.note = e.message;
     ctx.error = true;

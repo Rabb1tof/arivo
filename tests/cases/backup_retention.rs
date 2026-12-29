@@ -310,6 +310,115 @@ esac
 }
 
 #[tokio::test]
+async fn unreadable_neighbor_cannot_block_a_good_snapshot_or_allow_retention() -> Result<()> {
+    if !restic().is_file() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = local_repo(root, 1)?;
+    output(
+        repo.command().args(["init", "--repository-version", "2"]),
+        180,
+        16384,
+    )
+    .await?;
+    let app = deployment()?;
+    let orphan = put_marker(root, &repo, &app, 0).await?;
+    output(
+        repo.command().args(["forget", "--quiet", &orphan.snapshot]),
+        180,
+        16384,
+    )
+    .await?;
+    repo.sync().await?;
+    let good = put_marker(root, &repo, &app, 1).await?;
+    // A real snapshot with a valid owner tag, but no arivo-info.json.
+    let fragment = stage(root)?;
+    fs::write(fragment.path().join("unrelated"), b"incomplete")?;
+    let other = "other:prod";
+    let tag = runtime::workload_id(other);
+    let output_bytes = output(
+        repo.command().current_dir(fragment.path()).args([
+            "backup",
+            "--json",
+            "--host",
+            &repo.settings.namespace,
+            "--tag",
+            TAG,
+            "--tag",
+            &tag,
+            ".",
+        ]),
+        180,
+        1024 * 1024,
+    )
+    .await?;
+    let summary = String::from_utf8_lossy(&output_bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["message_type"] == "summary")
+        .context("missing restic summary")?;
+    let bad = text(&summary, "snapshot_id")?;
+    repo.prepare_archive().await?;
+    assert_eq!(status(root, &json!({}))?["unreadable_snapshot"], bad);
+    let visible = status(
+        root,
+        &json!({"id":good.id,"_backup_scope":{"all":false,"projects":[],"instances":[good.id],"denied":[]}}),
+    )?;
+    assert_eq!(visible["total"], 1);
+    assert!(!visible.to_string().contains(bad));
+    let mut next = put_marker(root, &repo, &app, 2).await?;
+    assert!(next.retention_pending && !next.index_pending);
+    let mut reopened = Repository::open(root)?;
+    assert!(reopened.retry_retention(&mut next).await.is_err());
+    reopened.settings.keep = 90;
+    assert!(reopened.retry_retention(&mut next).await.is_err());
+    let blobs = output(repo.command().args(["list", "blobs"]), 90, 65536).await?;
+    assert!(String::from_utf8_lossy(&blobs).contains(&digest("0")));
+    read_marker(root, &repo, &good, 1).await?;
+    let intact = fs::read(repo.cache())?;
+    for legacy in [true, false] {
+        if legacy {
+            let mut previous = good.clone();
+            previous.checked = now();
+            let contents = serde_json::to_vec(&[previous])?;
+            write_atomic(&repo.cache(), &contents, 0o600)?;
+            let keep = json!({"id":good.id,"snapshot":good.snapshot,"destination":repo.settings.destination,
+                "keep":true,"confirm":true});
+            assert!(execute(root, "backup-verify", &keep).await.is_err());
+            assert_eq!(fs::read(repo.cache())?, contents);
+        } else {
+            fs::remove_file(repo.cache())?;
+        }
+        assert!(
+            repo.for_verify(&good.id, &good.snapshot, false)
+                .await
+                .is_err()
+        );
+        let selected = repo.for_verify(&good.id, &good.snapshot, true).await?;
+        assert!(!selected.checked_before() && selected.history_uncertain());
+        assert_eq!(repo.entries()?.len(), 1);
+        assert!(repo.select(other, &good.snapshot).is_err());
+        assert!(repo.select(&good.id, bad).is_err());
+    }
+    read_marker(root, &repo, &next, 2).await?;
+    // A provider can omit the bad ID on a later pass. Until storage has
+    // explicitly been refreshed, a valid-looking subset cannot allow prune.
+    write_atomic(&repo.cache(), intact, 0o600)?;
+    output(repo.command().args(["forget", "--quiet", bad]), 180, 16384).await?;
+    reopened.prepare_archive().await?;
+    assert!(reopened.retry_retention(&mut next).await.is_err());
+    let blobs = output(repo.command().args(["list", "blobs"]), 90, 65536).await?;
+    assert!(String::from_utf8_lossy(&blobs).contains(&digest("0")));
+    assert_eq!(status(root, &json!({}))?["unreadable_snapshot"], bad);
+    let refreshed = execute(root, "backup-refresh", &json!({})).await?;
+    assert_eq!(refreshed["total"], 2);
+    assert!(refreshed.get("unreadable_snapshot").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn damaged_or_missing_index_preserves_unknown_history_until_a_newer_restore() -> Result<()> {
     if !restic().is_file() {
         return Ok(());
@@ -536,6 +645,7 @@ async fn restic_receipt_survives_failed_index_publication_and_retries_only_the_s
             .is_err()
     );
     let found = repo.for_verify(&saved.id, &saved.snapshot, true).await?;
+    assert_eq!(status(root, &json!({}))?["partial_index"], true);
     assert!(found.history_uncertain() && !found.index_pending);
     assert!(
         repo.for_verify("other:prod", &saved.snapshot, true)
@@ -579,6 +689,13 @@ async fn retry_after_forget_and_refresh_prunes_unreferenced_data() -> Result<()>
     let before = output(repo.command().args(["list", "blobs"]), 90, 65536).await?;
     let unused = digest("1");
     assert!(String::from_utf8_lossy(&before).contains(&unused));
+    // The catalog is valid JSON but omits a locally trusted snapshot.
+    // Until explicit refresh a retry must not run even just the prune.
+    assert!(repo.prepare_archive().await.is_err());
+    assert!(repo.retry_retention(&mut saved).await.is_err());
+    assert_eq!(repo.entries()?.len(), 2);
+    let unchanged = output(repo.command().args(["list", "blobs"]), 90, 65536).await?;
+    assert!(String::from_utf8_lossy(&unchanged).contains(&unused));
     let held = runtime::lock_raw(root)?;
     let release = async {
         tokio::time::sleep(Duration::from_millis(80)).await;

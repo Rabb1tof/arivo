@@ -298,6 +298,113 @@ async fn a_saved_revision_retires_both_manual_approvals_and_a_late_auto_job_neve
 }
 
 #[tokio::test]
+async fn docker_cleanup_seeks_past_protected_images_and_confirms_one_page() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let release = root.join("instances").join("arivo-fixture").join("release");
+    fs::create_dir_all(&release)?;
+    let id = |n: u32| format!("sha256:{n:064x}");
+    let listing =
+        |range: std::ops::RangeInclusive<u32>| range.map(id).collect::<Vec<_>>().join("\n");
+    fs::write(root.join("images"), listing(1..=501))?;
+    let pins = (1..=500)
+        .map(|i| (format!("svc{i}"), id(i)))
+        .collect::<BTreeMap<_, _>>();
+    let manifest = release.join("compose-images.json");
+    fs::write(&manifest, serde_json::to_vec(&pins)?)?;
+    fs::write(
+        root.join("docker.sh"),
+        r#"
+set -eu
+case "$1 $2" in
+  'image ls') cat "$FIXTURE/images";;
+  'ps --all') echo "$5" >> "$FIXTURE/lookups"; test ! -f "$FIXTURE/used" || echo container;;
+  'image inspect') echo '2020-01-01T00:00:00Z 8192';;
+  'image rm') test "$3" = --no-prune; echo "$4" >> "$FIXTURE/deleted";;
+  *) exit 17;;
+esac
+"#,
+    )?;
+    crate::runtime::lifecycle_tests::SANDBOX
+        .scope(root.into(), async {
+            let policy = Policy {
+                selected: [false, true, false, false],
+                ..Default::default()
+            };
+            let one = execute(root, policy.clone(), None).await?;
+            assert_eq!(one["count"], 1);
+            assert_eq!(one["items"][0]["id"], id(501));
+            assert_eq!(one["incomplete"], false);
+            assert_eq!(fs::read_to_string(root.join("lookups"))?.lines().count(), 1);
+            let confirm = Some(field(&one, "confirmed").to_owned());
+            fs::write(release.join("image"), id(999))?;
+            assert!(execute(root, policy.clone(), confirm).await.is_err());
+            assert!(!root.join("deleted").exists());
+            fs::write(release.join("image"), "broken")?;
+            assert!(execute(root, policy.clone(), None).await.is_err());
+            fs::remove_file(release.join("image"))?;
+            fs::write(&manifest, br#"{"web":"sha256:truncated"}"#)?;
+            assert!(execute(root, policy.clone(), None).await.is_err());
+            fs::write(&manifest, serde_json::to_vec(&pins)?)?;
+
+            // A whole scan window may be in use. Continue even with no visible rows.
+            fs::write(root.join("images"), listing(1..=565))?;
+            fs::write(root.join("used"), "")?;
+            let first = execute(root, policy.clone(), None).await?;
+            assert_eq!(first["count"], 0);
+            assert_eq!(first["incomplete"], true);
+            // An images-only continuation must not scan the archive directory
+            // or propose the system journal action a second time.
+            for name in [
+                "host/usr/bin/journalctl",
+                "host/run/systemd/journal/socket",
+                "archives/old.log.gz",
+            ] {
+                let path = root.join(name);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::File::create(path)?.set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400),
+                )?;
+            }
+            let mut mixed: Policy = serde_json::from_value(json!({"mode":"report",
+              "selected":[true,true,false,false],"server":{"journal":7}}))?;
+            let mixed_page = execute(root, mixed.clone(), None).await?;
+            assert_eq!(mixed_page["journal"], true);
+            assert_eq!(mixed_page["count"], 2);
+            mixed.cursor = serde_json::from_value(mixed_page["next_cursor"].clone())?;
+            let mut more = policy.clone();
+            more.cursor = serde_json::from_value(first["next_cursor"].clone())?;
+            assert!(more.cursor.is_some());
+            fs::remove_file(root.join("used"))?;
+            let last = execute(root, mixed, None).await?;
+            assert_eq!(last["journal"], false);
+            assert_eq!(last["count"], 1);
+            assert_eq!(last["items"][0]["id"], id(565));
+            let second = execute(root, more.clone(), None).await?;
+            assert_eq!(second["count"], 1);
+            assert_eq!(second["items"][0]["id"], id(565));
+            assert!(second["next_cursor"].is_null());
+            let hash = Some(field(&second, "confirmed").to_owned());
+            assert!(execute(root, policy.clone(), hash.clone()).await.is_err());
+            let mut changed = more.clone();
+            changed.days[1] += 1;
+            assert!(execute(root, changed, None).await.is_err());
+            fs::write(root.join("images"), listing(1..=566))?;
+            assert!(execute(root, more.clone(), hash.clone()).await.is_err());
+            fs::write(root.join("images"), listing(1..=565))?;
+            fs::write(release.join("image"), id(565))?;
+            assert!(execute(root, more.clone(), hash.clone()).await.is_err());
+            assert!(!root.join("deleted").exists());
+            fs::remove_file(release.join("image"))?;
+            let done = execute(root, more, hash).await?;
+            assert_eq!(done["count"], 1);
+            assert_eq!(fs::read_to_string(root.join("deleted"))?.trim(), id(565));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn cleanup_continues_after_ten_thousand_recent_files_and_binds_the_page() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -351,7 +458,7 @@ async fn report_continuation_exhausts_displayed_candidates_before_seeking_furthe
     fs::create_dir(&cache)?;
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400);
     let mut created = 0;
-    for total in [1001, 10_001] {
+    for total in [1001, 11_001] {
         for i in created..total {
             fs::File::create(cache.join(format!("{i}.tmp")))?.set_modified(old)?;
         }
@@ -368,7 +475,29 @@ async fn report_continuation_exhausts_displayed_candidates_before_seeking_furthe
             for entry in entries {
                 assert!(seen.insert(field(entry, "id").to_owned()));
             }
-            policy.cursor = serde_json::from_value(preview["next_cursor"].clone())?;
+            if total - page * 1000 == 1001 {
+                // A file-only preview issued by 0.18.1-rc.1 may have
+                // both a directory position and a skip within its batch.
+                let mut basis = policy.clone();
+                basis.cursor = None;
+                let mut candidates = file_candidates(root, Path::new(APPS), &policy)?;
+                candidates.sort_by_key(|item| item.id.clone());
+                assert_eq!(candidates.len(), 1001);
+                let batch = digest(serde_json::to_vec(&(
+                    &basis,
+                    policy.positions(),
+                    &candidates,
+                    Positions::default(),
+                ))?);
+                let legacy = json!({"directories":policy.positions(),"skip":1000,"batch":batch});
+                assert_eq!(preview["next_cursor"], legacy);
+                policy.cursor = Some(serde_json::from_value(legacy)?);
+                let mut changed = policy.clone();
+                changed.approval = Some(uuid::Uuid::new_v4());
+                assert!(execute(root, changed, None).await.is_err());
+            } else {
+                policy.cursor = serde_json::from_value(preview["next_cursor"].clone())?;
+            }
             assert_eq!(preview["incomplete"], policy.cursor.is_some());
         }
         assert!(policy.cursor.is_none());

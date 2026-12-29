@@ -51,6 +51,9 @@ def verified_snapshot(panel, app):
     assert set(saved["volumes"]) == volumes[app["template"]] and not saved["checked"]
     if app["template"] == "headscale":
         assert any(name.endswith(".db") for name in saved["exports"])
+    selected = panel.node("backup-status", {"id": target, "snapshot": saved["snapshot"], "limit": 1})
+    assert selected["destination"] == info["destination"]
+    assert selected["items"][0]["keep_allowed"] is False
     verified = mutate(panel, "backup-verify", id=target, snapshot=saved["snapshot"], confirm=True)
     assert verified["item"]["checked"] >= saved["created"]
     assert verified["result"]["data_verified"]

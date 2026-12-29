@@ -60,7 +60,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     assert.equal(data.plan, 'ssh-client');
     assert.equal(data.confirm, true);
     hasSSH = true;
-    return send({ applied: true });
+    return send({ applied: true, audit_failed: true });
   });
   await page.route(routes, async (r) => {
     const data = r.request().postDataJSON();
@@ -154,6 +154,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('key-plan-component').click();
     await submit('os-approve');
     await by('[data-progress]').filter({ hasText: 'openssh-client установлен' }).waitFor();
+    assert.match(await by('[data-progress]').innerText(), /Не удалось сохранить запись журнала/);
     assert.equal(await dlg('remember').isChecked(), true);
     assert.equal(await dlg('url').inputValue(), 'https://github.com/group/private');
     assert(hasSSH && saved.length === 0);

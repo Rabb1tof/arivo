@@ -131,8 +131,8 @@ async fn probe(
 
 type Restored = (Deployment, Value, BTreeMap<String, String>);
 
-fn payload(dir: &Path, row: &Snapshot) -> Result<Restored> {
-    let item: Deployment = serde_json::from_slice(&regular(dir, "deployment.json", 1024 * 1024)?)?;
+fn deployment(raw: &[u8], row: &Snapshot) -> Result<Deployment> {
+    let item: Deployment = serde_json::from_slice(raw)?;
     let cfg = &item.config;
     ensure!(
         cfg.id() == row.id
@@ -143,6 +143,17 @@ fn payload(dir: &Path, row: &Snapshot) -> Result<Restored> {
         "Не совпадают настройки инстанса в копии"
     );
     cfg.validate()?;
+    Ok(item)
+}
+
+pub(super) fn keep_allowed(raw: &[u8], row: &Snapshot) -> Result<bool> {
+    let item = deployment(raw, row)?;
+    Ok(network::Check::for_template(&item.config.template)?.is_none())
+}
+
+fn payload(dir: &Path, row: &Snapshot) -> Result<Restored> {
+    let item = deployment(&regular(dir, "deployment.json", 1024 * 1024)?, row)?;
+    let cfg = &item.config;
     let source = regular(dir, "source.yaml", 512 * 1024)?;
     let model = crate::compose::plan(&source, cfg, "recovery")?.model;
     let images: BTreeMap<String, String> =

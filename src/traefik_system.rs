@@ -473,7 +473,7 @@ pub async fn remove() -> Result<()> {
         return Ok(());
     }
     check_removal()?;
-    super::stop().await?;
+    super::stop(Path::new(crate::gateway::ROOT)).await?;
     check_removal()?;
     for path in [UNIT, BRIDGE_UNIT, BRIDGE_SOCKET, PROXY, BRIDGE] {
         if owned(Path::new(path), false)? {

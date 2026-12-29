@@ -81,7 +81,44 @@ class Delegation(unittest.TestCase):
         self.assertEqual([row["title"] for row in bell(guest)["items"]], ["visible"])
         self.assertEqual(bell(guest, summary=True)["unread"], 1)
         self.assertEqual(len(bell(self.owner)["items"]), 60)
+        hidden = bell(self.owner)["items"][0]["id"]
+        guest.send("panel/inbox", dict(action="read", id=hidden), 400)
+        self.assertEqual(bell(guest, summary=True)["unread"], 1)
         self.assertEqual(bell(guest, action="read-all")["unread"], 0)
+
+    def test_inbox_merges_two_tabs_without_marking_later_events(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        def bell(**body):
+            return self.owner.send("panel/inbox", body)
+
+        def mark(command):
+            barrier.wait(timeout=5)
+            return bell(**command)
+
+        bell(action="read-all")
+        for action in ("read", "read-all"):
+            with sqlite3.connect(self.db) as db:
+                ids = ["event-" + str(db.execute(
+                    "INSERT INTO events(ts,kind,message) VALUES(?,'alert',?)",
+                    (int(time.time()), message)).lastrowid) for message in ("A", "B")]
+            self.assertEqual(bell(summary=True)["unread"], 2)
+            barrier = Barrier(2)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(mark, [dict(action="read", id=ids[0]), dict(action=action, id=ids[1])]))
+            self.assertEqual(bell(summary=True)["unread"], 0)
+            self.assertTrue(all(row["read"] for row in bell()["items"]))
+        # A new alert arriving after the snapshot must not be acknowledged
+        # even if it is inserted before the transaction commits.
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER later_event AFTER UPDATE ON kv WHEN NEW.k='inbox-seen:owner'
+                BEGIN INSERT INTO events(ts,kind,message) VALUES(unixepoch(),'alert','later'); END""")
+        self.assertEqual(bell(action="read-all")["unread"], 0)
+        listing = bell()
+        self.assertEqual([row["title"] for row in listing["items"] if not row["read"]], ["later"])
+        self.assertEqual(listing["unread"], 1)
+        self.assertEqual(bell(summary=True)["unread"], 1)
 
     def test_schedule_review_covers_all_deletions_and_expires_on_resave(self):
         before=self.owner.node("cleanup-policy")
@@ -867,7 +904,8 @@ class Delegation(unittest.TestCase):
         def call(key,name,arguments):
             body=dict(jsonrpc="2.0",id=5,method="tools/call",params=dict(name=name,arguments=arguments))
             return machine(self.owner,key,"mcp",body)["result"]
-        for op in ("package-configure-plan", "package-configure", "package-install-checked", "package-upgrade-checked"):
+        for op in ("package-configure-plan", "package-configure", "package-configure-checked-plan",
+                   "package-configure-checked", "package-install-checked", "package-upgrade-checked"):
             self.assertNotIn("/nodes/{node}/"+op,spec)
             machine(self.owner,token,"control/nodes/local/"+op,{},403)
             self.assertTrue(call(token,"node_"+op.replace("-","_"),{"node":"local"})["isError"])
@@ -1007,6 +1045,60 @@ class Delegation(unittest.TestCase):
             for table, field in [("kv", "v"), ("events", "message"), ("operations", "result")]:
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table} WHERE instr({field},?)",
                                             (issued["token"],)).fetchone()[0], 0)
+
+    def test_job_receipt_replay_survives_revision_change_and_deletion(self):
+        access = policy(zones=["automation"], rights=["read", "change", "delete"], mode="ask")
+        identifier, key = self.issue(access)
+        _, other = self.issue(access)
+        saved = self.owner.send("panel/job-save", {"job": dict(title="Review", action="inventory",
+            cron=f"0 {(time.gmtime().tm_hour + 6) % 24} * * *", zone="UTC", targets=["local"])})
+        requests = []
+        for action in ("job-save", "job-pause", "job-delete"):
+            path = "control/panel/" + action
+            job = self.owner.send("panel/jobs")["jobs"][0]
+            body = operation(id=job["id"], revision=job["revision"])
+            if action == "job-save":
+                body = operation(job=job | dict(title="Revised"))
+            if action == "job-pause":
+                body["paused"] = True
+            queued = machine(self.owner, key, path, body, 202)
+            status = "control/operations/" + queued["operation_id"]
+            self.assertEqual(machine(self.owner, key, path, body, 202)["state"], "pending")
+            done = self.owner.send("panel/decision", dict(id=queued["operation_id"], approve=True))
+            self.assertEqual(done["state"], "done")
+            requests.append((path, body, status, done))
+            self.assertEqual(machine(self.owner, key, path, body), done)
+            self.assertEqual(machine(self.owner, key, status), done)
+            machine(self.owner, key, path, body | {"request_id": str(uuid.uuid4())}, 403)
+            machine(self.owner, other, path, body, 403)
+            machine(self.owner, key, path, body | {"extra": True}, 403)
+            machine(self.owner, other, status, expected=400)
+        self.assertEqual(self.owner.send("panel/jobs")["jobs"], [])
+        for path, body, status, done in requests:
+            self.assertEqual(machine(self.owner, key, path, body), done)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events WHERE kind='schedule'").fetchone()[0], 4)
+            self.assertIsNone(db.execute("SELECT v FROM kv WHERE k=?", ("job:" + saved["id"],)).fetchone())
+            # Narrow a grant without changing the generation or the right to
+            # perform these three actions. Only the original scope matches.
+            slot = "api-key:" + identifier
+            original = db.execute("SELECT json_extract(v,'$.policy.operations') FROM kv WHERE k=?",
+                                  (slot,)).fetchone()[0]
+            narrower = ["panel.job-save", "panel.job-pause", "panel.job-delete"]
+            self.assertTrue(set(narrower) < set(json.loads(original)))
+            db.execute("UPDATE kv SET v=json_set(v,'$.policy.operations',json(?)) WHERE k=?",
+                       (json.dumps(narrower), slot))
+        for path, body, status, done in requests:
+            machine(self.owner, key, path, body, 403)
+            machine(self.owner, key, status, expected=400)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE kv SET v=json_set(v,'$.policy.operations',json(?)) WHERE k=?", (original, slot))
+        self.assertEqual(machine(self.owner, key, status), done)
+        # A rotated key has the same ID but a different authorization generation.
+        new_key = self.owner.send("panel/api-keys", dict(action="rotate", id=identifier))["token"]
+        for path, body, status, done in requests:
+            machine(self.owner, new_key, path, body, 403)
+            machine(self.owner, new_key, status, expected=400)
 
     def test_schedule_audit_failure_preserves_approved_job_and_its_revision(self):
         key, action, query, decision = self.pause_plan()

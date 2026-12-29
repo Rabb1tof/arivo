@@ -137,7 +137,7 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
-const OPERATION_PROTOCOL: u32 = 1;
+const OPERATION_PROTOCOL: u32 = 2;
 
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
@@ -264,21 +264,23 @@ impl Fleet {
         Ok(a)
     }
     pub async fn resume(&self) -> Result<()> {
+        let _admit = self.admission.lock().await;
         if let Some(addr) = self.db.load::<SocketAddr>("fleet-address").await? {
-            self.enable(addr).await?;
+            let mut server = self.server.lock().await;
+            if server.as_ref().is_none_or(|task| task.is_finished()) {
+                let authority = self.authority().await?;
+                *server = Some(tokio::spawn(self.listener(addr, &authority).await?));
+            }
         }
         Ok(())
     }
-    async fn enable(&self, addr: SocketAddr) -> Result<Authority> {
-        let mut server = self.server.lock().await;
-        let a = self.authority().await?;
-        if server.as_ref().is_some_and(|t| !t.is_finished()) {
-            ensure!(
-                self.db.load::<SocketAddr>("fleet-address").await? == Some(addr),
-                "Для смены порта сначала выключите подключение агентов"
-            );
-            return Ok(a);
-        }
+    // Reserve the port and validate TLS without accepting registrations.
+    // Dropping this future on a failed commit releases only the new socket.
+    async fn listener(
+        &self,
+        addr: SocketAddr,
+        a: &Authority,
+    ) -> Result<impl Future<Output = ()> + Send + 'static + use<>> {
         ensure!(
             addr.port() >= 1024,
             "Для агентов нужен непривилегированный порт"
@@ -301,8 +303,7 @@ impl Fleet {
         let api = FleetServer::new(self.clone())
             .max_decoding_message_size(LIMIT + 512)
             .max_encoding_message_size(LIMIT + 512);
-        self.db.save("fleet-address", &addr).await?;
-        *server = Some(tokio::spawn(async move {
+        Ok(async move {
             if let Err(e) = grpc
                 .add_service(api)
                 .serve_with_incoming(TcpListenerStream::new(listener))
@@ -310,8 +311,7 @@ impl Fleet {
             {
                 eprintln!("Fleet transport: {e}")
             }
-        }));
-        Ok(a)
+        })
     }
     async fn device(&self, id: &str) -> Result<Device> {
         self.db
@@ -406,15 +406,15 @@ impl Fleet {
         guard.check(&link.version, link.operation_protocol)?;
         // Check the link used below, never a cached node or a previous
         // connection. An older rc.2 silently ignores new JSON fields.
+        if matches!(op, "package-configure" | "package-configure-plan") {
+            ensure!(
+                link.operation_protocol >= 2,
+                "Обновите агент на выбранном сервере для проверки разрешения dpkg-recovery"
+            );
+        }
         if link.operation_protocol < 1 {
             ensure!(
-                !matches!(
-                    op,
-                    "package-install"
-                        | "package-upgrade"
-                        | "package-configure"
-                        | "package-configure-plan"
-                ),
+                !matches!(op, "package-install" | "package-upgrade"),
                 "Обновите агент на выбранном сервере для безопасного управления пакетами"
             );
             ensure!(
@@ -442,6 +442,12 @@ impl Fleet {
             ensure!(
                 crate::containers::logs::supported(&link.version),
                 "Для настройки ротации логов Docker обновите агент до 0.18.0-rc.2 или новее"
+            );
+        }
+        if op == "backup-verify" && data["keep"] == true {
+            ensure!(
+                link.operation_protocol >= 2,
+                "Чтобы оставить тестовый инстанс, обновите агент и исполнитель или выполните временную проверку"
             );
         }
         if link.operation_protocol < 1 || !crate::backups::supports_retention(&link.version) {
@@ -898,50 +904,101 @@ impl Fleet {
         Ok(port)
     }
 
+    async fn invite(&self, data: Value) -> Result<Value> {
+        let _guard = self.admission.lock().await;
+        let (name, address, port) = Self::invitation(&data)?;
+        let name = name.to_owned();
+        if let Some(expected) = data.get("revision") {
+            ensure!(
+                expected == &self.listener_status().await?["revision"],
+                "Состав подключений изменился. Проверьте приглашение заново"
+            );
+        }
+        let ip = if data["local"] == true {
+            "127.0.0.1"
+        } else {
+            "0.0.0.0"
+        };
+        let addr = format!("{ip}:{port}").parse()?;
+        let mut server = self.server.lock().await;
+        let existing = self.db.load::<Authority>("authority").await?;
+        let fresh = existing.is_none();
+        let a = match existing {
+            Some(authority) => authority,
+            None => Authority::new()?,
+        };
+        let start = if server.as_ref().is_some_and(|task| !task.is_finished()) {
+            ensure!(
+                !fresh && self.db.load::<SocketAddr>("fleet-address").await? == Some(addr),
+                "Для смены порта сначала выключите подключение агентов"
+            );
+            None
+        } else {
+            Some(self.listener(addr, &a).await?)
+        };
+        let code = Invitation {
+            address: address.to_string(),
+            local: data["local"] == true,
+            ca: a.ca.cert.clone(),
+            secret: random_token(32),
+            expires: now() + 600,
+        };
+        let hash = digest(&code.secret);
+        let grant = Pending {
+            name,
+            control: data["control"] == true,
+            updates: data["control"] == true && data["updates"] == true,
+            expires: code.expires,
+        };
+        let result = json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,
+                    "fingerprint":digest(&a.ca.cert),"port":port,"local":code.local});
+        let save_address = start.is_some();
+        let audit = Store::event_writer(
+            "agent",
+            None,
+            "Создано приглашение для нового сервера".into(),
+            Value::Null,
+        );
+        self.db
+            .run(move |c| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "DELETE FROM kv WHERE k LIKE 'invite:%' AND json_extract(v,'$.expires')<=?",
+                    [now()],
+                )?;
+                let n =
+                    tx.query_row("SELECT count(*) FROM kv WHERE k LIKE 'invite:%'", [], |r| {
+                        r.get::<_, u32>(0)
+                    })?;
+                ensure!(n < 20, "Слишком много активных приглашений");
+                if fresh {
+                    put(&tx, "authority", &a)?;
+                }
+                if save_address {
+                    put(&tx, "fleet-address", &addr)?;
+                }
+                put(&tx, &format!("invite:{hash}"), &grant)?;
+                audit(&tx)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        if let Some(listener) = start {
+            *server = Some(tokio::spawn(listener));
+        }
+        Ok(result)
+    }
+
     pub async fn manage(&self, op: &str, data: Value) -> Result<Value> {
         match op {
             "invite" => {
-                let _guard = self.admission.lock().await;
-                let (name, address, port) = Self::invitation(&data)?;
-                let name = name.to_owned();
-                if let Some(expected) = data.get("revision") {
-                    ensure!(
-                        expected == &self.listener_status().await?["revision"],
-                        "Состав подключений изменился. Проверьте приглашение заново"
-                    );
-                }
-                let ip = if data["local"] == true {
-                    "127.0.0.1"
-                } else {
-                    "0.0.0.0"
-                };
-                let a = self.enable(format!("{ip}:{port}").parse()?).await?;
-                let code = Invitation {
-                    address: address.to_string(),
-                    local: data["local"] == true,
-                    ca: a.ca.cert.clone(),
-                    secret: random_token(32),
-                    expires: now() + 600,
-                };
-                let hash = digest(&code.secret);
-                let grant = Pending {
-                    name,
-                    control: data["control"] == true,
-                    updates: data["control"] == true && data["updates"] == true,
-                    expires: code.expires,
-                };
-                self.db.run(move|c|{
-                    c.execute("DELETE FROM kv WHERE k LIKE 'invite:%' AND json_extract(v,'$.expires')<=?",[now()])?;
-                    let n=c.query_row("SELECT count(*) FROM kv WHERE k LIKE 'invite:%'",[],|r|r.get::<_,u32>(0))?;
-                    ensure!(n<20,"Слишком много активных приглашений");put(c,&format!("invite:{hash}"),&grant)
-                }).await?;
-                self.db
-                    .audit("agent", "Создано приглашение для нового сервера")
-                    .await?;
-                Ok(
-                    json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,
-                        "fingerprint":digest(&a.ca.cert),"port":port,"local":code.local}),
+                // Once SQLite starts the commit, an HTTP disconnect must not
+                // strand a durable address without its listener.
+                let fleet = self.clone();
+                tokio::spawn(
+                    crate::trace::Trace::current().scope(async move { fleet.invite(data).await }),
                 )
+                .await?
             }
             "revoke" => {
                 let _guard = self.admission.lock().await;
@@ -1611,7 +1668,13 @@ mod tests {
         )
         .await?;
         let fleet = Fleet::new(db);
-        for version in ["0.17.0", "unknown", "0.18.0-rc.1", "0.18.0-rc.2"] {
+        for (version, protocol) in [
+            ("0.17.0", 0),
+            ("unknown", 0),
+            ("0.18.0-rc.1", 0),
+            ("0.18.0-rc.2", 0),
+            ("0.18.1-rc.1", 1),
+        ] {
             let (tx, mut requests) = mpsc::channel(2);
             let link = Arc::new(Link {
                 tx,
@@ -1622,7 +1685,7 @@ mod tests {
                 stop: watch::channel(false).0,
                 logs: Default::default(),
                 version: version.into(),
-                operation_protocol: 0,
+                operation_protocol: protocol,
             });
             fleet
                 .links
@@ -1630,11 +1693,25 @@ mod tests {
                 .await
                 .insert(server.into(), link.clone());
             let mut query = json!({"id":"shop:prod","publish":0,"request_id":uuid::Uuid::new_v4()});
+            for action in ["package-configure", "package-configure-plan"] {
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &json!({})),
+                )
+                .await?
+                .unwrap_err();
+                assert!(refusal.to_string().contains("dpkg-recovery"));
+                assert!(
+                    requests.try_recv().is_err(),
+                    "legacy link received {action}"
+                );
+            }
+            if protocol == 1 {
+                continue;
+            }
             for action in [
                 "package-install",
                 "package-upgrade",
-                "package-configure",
-                "package-configure-plan",
                 "cleanup-preview",
                 "cleanup-run",
             ] {
@@ -1873,6 +1950,75 @@ mod tests {
             true
         );
         assert!(link.replies.lock().await.is_empty() && requests.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_invitation_neither_opens_a_listener_nor_disrupts_an_existing_one() -> Result<()>
+    {
+        let db = Store::open(Path::new(":memory:"))?;
+        let fleet = Fleet::new(db.clone());
+        let busy = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = busy.local_addr()?;
+        let request = json!({"address":address.to_string(),"local":true,"name":"lab"});
+        let initial = fleet.status().await?;
+        assert!(fleet.manage("invite", request.clone()).await.is_err());
+        assert_eq!(fleet.status().await?, initial);
+        drop(busy);
+        for condition in [
+            "kv WHEN NEW.k='fleet-address'",
+            "kv WHEN NEW.k GLOB 'invite:*'",
+            "events WHEN NEW.kind='agent'",
+        ] {
+            db.run(move |c| {
+                c.execute_batch(&format!(
+                    "CREATE TRIGGER reject_invitation BEFORE INSERT ON {condition}
+                    BEGIN SELECT RAISE(FAIL,'invitation unavailable'); END"
+                ))?;
+                Ok(())
+            })
+            .await?;
+            assert!(fleet.manage("invite", request.clone()).await.is_err());
+            assert_eq!(fleet.status().await?, initial, "{condition}");
+            assert!(db.load::<SocketAddr>("fleet-address").await?.is_none());
+            let restarted = Fleet::new(db.clone());
+            restarted.resume().await?;
+            assert_eq!(restarted.status().await?, initial);
+            assert!(std::net::TcpListener::bind(address).is_ok());
+            db.run(|c| {
+                c.execute_batch("DROP TRIGGER reject_invitation")?;
+                Ok(())
+            })
+            .await?;
+        }
+        fleet.manage("invite", request.clone()).await?;
+        let opened = fleet.status().await?;
+        assert_eq!(opened["listening"], true);
+        assert_eq!(opened["invitations"], 1);
+        db.run(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER reject_invitation BEFORE INSERT ON events
+                WHEN NEW.kind='agent' BEGIN SELECT RAISE(FAIL,'audit unavailable'); END",
+            )?;
+            Ok(())
+        })
+        .await?;
+        assert!(fleet.manage("invite", request.clone()).await.is_err());
+        assert_eq!(fleet.status().await?, opened);
+        db.run(|c| {
+            c.execute_batch("DROP TRIGGER reject_invitation")?;
+            Ok(())
+        })
+        .await?;
+        for _ in 1..20 {
+            fleet.manage("invite", request.clone()).await?;
+        }
+        assert!(fleet.manage("invite", request).await.is_err());
+        assert_eq!(fleet.status().await?["invitations"], 20);
+        assert_eq!(db.events(Some("agent".into()), 30).await?.len(), 20);
+        fleet.manage("disable-fleet", json!({})).await?;
+        fleet.resume().await?;
+        assert_eq!(fleet.status().await?, initial);
         Ok(())
     }
 

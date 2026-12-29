@@ -431,6 +431,150 @@ async fn every_telegram_command_reads_its_own_source_without_revealing_the_envir
 }
 
 #[tokio::test]
+async fn journal_delivery_and_offsets_survive_restart_and_failed_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("panel.db");
+    let cfg: Config = serde_json::from_value(json!({
+        "channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+        "rules":{"local":{"routes":{"urgent":["mail","webhook"]}}}
+    }))?;
+    let count = async |db: &Store, text: &'static str| {
+        db.run(move |db| {
+            Ok(db.query_row(
+            "SELECT count(*) FILTER(WHERE channel='mail'), count(*) FILTER(WHERE channel='webhook')
+             FROM deliveries WHERE instr(message, ?1)>0",
+            [text], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,u32>(1)?))
+        )?)
+        })
+        .await
+    };
+    let poll = async |db: &Store| {
+        let node = Node::new(db.clone(), dir.path().into(), None);
+        node.metrics.latest.send_replace(Arc::new(Snapshot {
+            ts: now(),
+            ..Default::default()
+        }));
+        Notifications::default()
+            .evaluate(&node, &cfg, &mut BTreeMap::new())
+            .await
+    };
+    let db = Store::open(&file)?;
+    db.save("channels", &cfg).await?;
+    poll(&db).await?;
+    db.run(|db| {
+        for _ in 0..64 {
+            enqueue(db, "webhook", "local", "old", false)?;
+        }
+        db.execute_batch("CREATE TEMP TRIGGER fail_cursor BEFORE UPDATE ON kv
+            WHEN NEW.k='notify-destination:urgent:mail:local' BEGIN SELECT RAISE(ABORT,'fixture'); END;")?;
+        Ok(())
+    }).await?;
+    db.audit("error", "before restart").await?;
+    assert!(poll(&db).await.is_err());
+    assert_eq!(count(&db, "before restart").await?, (0, 0));
+    drop(db);
+    let db = Store::open(&file)?;
+    poll(&db).await?;
+    assert_eq!(count(&db, "before restart").await?, (1, 0));
+    drop(db);
+    let db = Store::open(&file)?;
+    db.run(|db| {
+        db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+        Ok(())
+    })
+    .await?;
+    db.audit("error", "during restart").await?;
+    // Start the production monitor without senders. A new monitor must
+    // not replace an older offset with the current tail.
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    node.metrics.latest.send_replace(Arc::new(Snapshot {
+        ts: now(),
+        ..Default::default()
+    }));
+    let (active, _rx) = tokio::sync::watch::channel([false; 4]);
+    let monitor = Notifications::default();
+    tokio::select! {
+        _ = monitor.monitor(node, crate::fleet::Fleet::new(db.clone()), active) => bail!("monitor exited"),
+        result = tokio::time::timeout(Duration::from_secs(3), async {
+            while count(&db, "during restart").await? != (1, 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        }) => result??,
+    }
+    assert_eq!(count(&db, "before restart").await?, (1, 1));
+    drop(db);
+    let db = Store::open(&file)?;
+    poll(&db).await?;
+    for text in ["before restart", "during restart"] {
+        assert_eq!(count(&db, text).await?, (1, 1));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacing_an_event_recipient_or_resubscribing_does_not_inherit_a_page() -> Result<()> {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(&dir.path().join("db"))?;
+        let node = Node::new(db.clone(), dir.path().into(), None);
+        let notify = Notifications::default();
+        let channel = async |url: &str| {
+            notify
+                .call(
+                    &node,
+                    "channel-set",
+                    json!({"channel":"webhook","config":{"enabled":true,"secret":url}}),
+                )
+                .await
+        };
+        channel("https://old.example.test").await?;
+        let rules = json!({"rules":{"routes":{"deploy":["webhook"],"urgent":["webhook"]}}});
+        notify.call(&node, "rules-set", rules.clone()).await?;
+        let (after, stale) = event_cursors(&db, "local").await?.pop_first().unwrap();
+        db.audit("deploy", "old deployment").await?;
+        db.audit("error", "old incident").await?;
+        let entries = db.event_list(None, None, 100, after).await?;
+        if replace {
+            channel("https://new.example.test").await?;
+        } else {
+            notify
+                .call(
+                    &node,
+                    "rules-set",
+                    json!({"rules":{"routes":{"urgent":["webhook"]}}}),
+                )
+                .await?;
+            notify.call(&node, "rules-set", rules).await?;
+        }
+        deliver_events(&db, "local", "box", after, stale, entries).await?;
+        db.audit("deploy", "new deployment").await?;
+        db.audit("error", "new incident").await?;
+        for (after, routes) in event_cursors(&db, "local").await? {
+            let entries = db.event_list(None, None, 100, after).await?;
+            deliver_events(&db, "local", "box", after, routes, entries).await?;
+        }
+        let messages: String = db
+            .run(|db| {
+                Ok(db.query_row(
+                    "SELECT group_concat(message) FROM deliveries WHERE state='waiting'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        assert!(!messages.contains("old deployment"));
+        assert_eq!(
+            messages.matches("old incident").count(),
+            usize::from(!replace)
+        );
+        assert_eq!(messages.matches("new deployment").count(), 1);
+        assert_eq!(messages.matches("new incident").count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn traffic_threshold_deploy_and_login_errors_go_only_to_their_intended_channels_once()
 -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -452,10 +596,6 @@ async fn traffic_threshold_deploy_and_login_errors_go_only_to_their_intended_cha
         Ok(())
     })
     .await?;
-    db.audit("deploy", "example version").await?;
-    db.audit("security", "Вход владельца").await?;
-    db.audit("security", "Неудачная попытка входа").await?;
-    db.audit("error", "duplicate urgent event").await?;
     let rules = Rules {
         traffic_gb: 1,
         routes: [
@@ -468,10 +608,24 @@ async fn traffic_threshold_deploy_and_login_errors_go_only_to_their_intended_cha
     };
     let mut cfg = Config::default();
     cfg.rules.insert("local".into(), rules);
+    for channel in ["webhook", "mail", "discord"] {
+        cfg.channels.insert(
+            channel.into(),
+            Channel {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+    }
+    db.save("channels", &cfg).await?;
+    event_cursors(&db, "local").await?;
+    db.audit("deploy", "example version").await?;
+    db.audit("security", "Вход владельца").await?;
+    db.audit("security", "Неудачная попытка входа").await?;
+    db.audit("error", "duplicate urgent event").await?;
     let mut states = BTreeMap::new();
-    let mut last = EventCursor::new(0);
     for _ in 0..2 {
-        notify.evaluate(&node, &cfg, &mut states, &mut last).await?;
+        notify.evaluate(&node, &cfg, &mut states).await?;
     }
     let deliveries = notify.call(&node, "deliveries", json!({})).await?;
     let rows = deliveries.as_array().unwrap();
