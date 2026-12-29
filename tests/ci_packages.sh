@@ -80,11 +80,13 @@ done
 if [[ $suite == server || $suite == quality || $suite == core || ${#missing[@]} -gt 0 ]]; then
     timed "APT indexes" sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=2 update -qq
 fi
-if [[ $suite == apps || $suite == data || $suite == core ]]; then
-    missing+=("$bundle/restic.deb")
-fi
 if (( ${#missing[@]} )); then
     timed "Install $suite" sudo apt-get install -y --no-install-recommends --no-upgrade "${missing[@]}"
+fi
+if [[ $suite == apps || $suite == data || $suite == core ]]; then
+    # apt-get can fetch the same version from its preferred mirror even
+    # when passed a local path. Install only the verified same-run file.
+    timed "Local Restic" sudo dpkg --install "$bundle/restic.deb"
 fi
 case "$suite" in
     apps|data|core|quality) /usr/bin/restic version ;;

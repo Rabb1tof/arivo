@@ -80,6 +80,25 @@ echo 'exit 0' >> busy/busybox""")
         self.invoke("prepare", False)
         self.assertFalse(self.bundle.exists())
 
+    def test_restic_install_uses_local_file_and_never_retries_with_apt(self):
+        self.prepare()
+        # Stop just before a real install. No host files, sudo or network.
+        self.fake("sudo", """
+echo "$*" >> "$RUNNER_TEMP/installs"
+case "$*" in *"update -qq") exit 0 ;; esac
+exit 1
+""")
+        for suite in ("apps", "data", "core"):
+            with self.subTest(suite=suite):
+                log = self.work / "installs"
+                log.write_text("")
+                self.invoke(suite, False)
+                commands = log.read_text().splitlines()
+                self.assertEqual(commands[-1], f"dpkg --install {self.bundle}/restic.deb")
+                self.assertEqual(len(commands), 2 if suite == "core" else 1)
+                if suite == "core":
+                    self.assertIn("update -qq", commands[0])
+
 
 if __name__ == "__main__":
     unittest.main()
