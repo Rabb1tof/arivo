@@ -18,7 +18,7 @@ async function capture(browser, dpr) {
   });
   page.setDefaultTimeout(11000);
   const api = await fixture(page);
-  api.upgrade('0.18.1-rc.1');
+  api.upgrade('0.18.1-rc.2');
   const now = Math.floor(Date.now() / 1000);
   const GiB = 1024 ** 3;
   const host = {
@@ -65,7 +65,7 @@ async function capture(browser, dpr) {
     control: true,
     local: true,
     updates: true,
-    version: '0.18.1-rc.1',
+    version: '0.18.1-rc.2',
     snapshot,
   };
   const services = [

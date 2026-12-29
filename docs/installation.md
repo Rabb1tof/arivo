@@ -1,6 +1,6 @@
 # Установка
 
-Подключитесь к серверу по SSH. Команда ниже выбирает последний **стабильный** выпуск. Для тестовой версии откройте [выпуски Arivo](https://github.com/Rabb1tof/arivo/releases) и возьмите команду с нужным тегом. Возможности этой ветки входят в накопительный предрелиз **0.18.1-rc.1**. [Сравнить каналы и проверить совместимость](release-channels.md).
+Подключитесь к серверу по SSH. Команда ниже выбирает последний **стабильный** выпуск. Для тестовой версии откройте [выпуски Arivo](https://github.com/Rabb1tof/arivo/releases) и возьмите команду с нужным тегом. Возможности этой ветки входят в накопительный предрелиз **0.18.1-rc.2**. [Сравнить каналы и проверить совместимость](release-channels.md).
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
@@ -42,7 +42,7 @@ curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh
 Пример для первой установки предрелиза с полным набором прав и инструментов. Панель будет доступна через локальный вход или SSH-туннель.
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.18.1-rc.1/install.sh | sh -s -- panel --native --local --profile all --with-tools
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.18.1-rc.2/install.sh | sh -s -- panel --native --local --profile all --with-tools
 ```
 
 На каждом узле права меняются локально через `sudo arivo settings`. [Профили, отдельные действия и переход с прежней версии](server-permissions.md).
