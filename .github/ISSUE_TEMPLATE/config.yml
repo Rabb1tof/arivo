@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Сообщить об уязвимости приватно
+    url: https://github.com/Rabb1tof/arivo/security/advisories/new
+    about: Отчёт увидят только те, кто занимается безопасностью проекта.
+  - name: Выпуски Arivo
+    url: https://github.com/Rabb1tof/arivo/releases
+    about: Найдите свою версию, список изменений и инструкции по обновлению.

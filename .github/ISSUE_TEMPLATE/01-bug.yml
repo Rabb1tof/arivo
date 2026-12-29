@@ -1,0 +1,54 @@
+name: Ошибка
+description: Что-то не работает, работает нестабильно или сломалось после обновления.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Эта заявка будет публичной. Удалите из текста и снимков экрана адреса серверов, пароли, ключи, cookies и коды подключения.
+        Об уязвимости [сообщите приватно](https://github.com/Rabb1tof/arivo/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: Версия Arivo
+      description: Укажите версию из меню «О панели» или тег сборки. Если задействован агент, добавьте его версию.
+      placeholder: "Панель 0.18.0-rc.2, агент 0.18.0-rc.1"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Окружение
+      description: Укажите ОС, архитектуру и способ установки. Для проблем с интерфейсом добавьте браузер.
+      placeholder: "Ubuntu 24.04, ARM64, панель в Docker, прокси Caddy"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как воспроизвести ошибку
+      description: Что вы сделали и как часто это повторяется? Если ошибка появилась после обновления, укажите предыдущую версию.
+      placeholder: |
+        1. Открываю раздел «Проекты».
+        2. Выбираю приложение и нажимаю…
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Какого результата вы ожидали?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Что произошло?
+      description: Приведите точный текст ошибки и опишите состояние приложения после сбоя.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Фрагмент журнала
+      description: Достаточно нескольких строк вокруг ошибки. Проверьте, что в них нет секретов и личных данных.
+      render: text
