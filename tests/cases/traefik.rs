@@ -651,6 +651,46 @@ async fn traefik_live() -> Result<()> {
         .find(|e| e.port == Some(18080) && e.host == "panel.test")
         .context("Missing Traefik port request")?;
     assert_eq!(event.instance, "second:prod");
+    // Reach the rollover boundary without generating thousands of requests.
+    // The pinned Traefik process must release the original inode.
+    use std::io::Write;
+    let remaining = 1024 * 1024 - requests.metadata()?.len() as usize;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&requests)?
+        .write_all(&vec![b'\n'; remaining])?;
+    let stream = crate::requests::proxy::spool::Source {
+        root: dir,
+        all: &all,
+        filter: None,
+        config: &config.startup,
+    };
+    let rotated = stream
+        .traefik(&requests, async |signal: bool| {
+            let id = pid.unwrap();
+            if !signal {
+                return Ok(id);
+            }
+            assert!(
+                std::process::Command::new("/usr/bin/kill")
+                    .args(["-USR1", &id.to_string()])
+                    .status()?
+                    .success()
+            );
+            Ok(id)
+        })
+        .await?;
+    assert_eq!(rotated["missing"], 0);
+    assert!(
+        rotated["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["instance"] == "second:prod")
+    );
+    assert!(!dir.join("access.previous").exists());
+    assert!(requests.is_file());
+    assert_eq!(process.id(), pid);
     assert_eq!(
         http.get(&direct)
             .header("Cookie", "arivo_ab=hidden")

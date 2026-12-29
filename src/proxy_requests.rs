@@ -9,19 +9,15 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{Read, Seek, SeekFrom},
-    net::SocketAddr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path};
+
+#[path = "proxy_spool.rs"]
+pub(crate) mod spool;
 
 const FLAG: &str = "capture-http";
 const CURSOR: &str = "capture-cursor";
 const CADDY: &str = "/run/arivo-caddy/access.jsonl";
-const TRAEFIK: &str = "/run/arivo-traefik/access.jsonl";
+pub(crate) const TRAEFIK: &str = "/run/arivo-traefik/access.jsonl";
 
 pub fn enabled(root: &Path) -> bool {
     root.join(FLAG).is_file()
@@ -197,18 +193,24 @@ fn traefik_route(
     let Some(route) = all.get(&host) else {
         return Some(());
     };
-    if route.external || !route.enabled || route.tcp || route.instance == "@panel" {
-        return None;
+    // The response may already be buffered when the last backend stops.
+    // A disabled route still proves its identity. If it changed hands,
+    // retain only an unattributed event for the unfiltered owner view.
+    if route.external || route.tcp || route.instance == "@panel" {
+        return Some(());
     }
     if !field(raw, "ServiceAddr").is_empty() && event.backend.is_empty() {
         return Some(());
     }
     let redirect = entry == "web" || route.redirect_to.is_some();
+    if !redirect && event.backend.is_empty() {
+        return Some(());
+    }
     let mut paths = std::iter::once(("", &route.target))
         .chain(route.paths.iter().map(|(p, a)| (p.as_str(), a)));
     if let Some((path, _)) = paths.find(|(path, target)| {
         crate::traefik::router_name(route, entry, path) == name
-            && (redirect || event.backend.is_empty() || event.backend == target.as_str())
+            && (redirect || event.backend == target.as_str())
     }) {
         event.instance = route.instance.clone();
         if !path.is_empty() {
@@ -367,7 +369,7 @@ pub(crate) fn parse(
     Some(event)
 }
 
-fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) -> Result<Value> {
+async fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) -> Result<Value> {
     let empty = |msg: &str| json!({"events":[],"missing":0,"warning":msg});
     if !enabled(root) {
         return Ok(empty("Сбор у прокси выключен"));
@@ -383,12 +385,10 @@ fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) -> Resul
             Path::new(crate::traefik::FILE),
             1024 * 1024,
         )?)?;
-        let fields = &config["accessLog"]["fields"]["names"];
-        if fields["RouterName"] != "keep" || fields["entryPointName"] != "keep" {
-            return Ok(empty(
-                "Устарел формат журнала Traefik. Выключите и заново включите сбор обращений прокси. При сохранении Traefik может кратковременно перезапуститься.",
-            ));
-        }
+        ensure!(
+            config["accessLog"]["filePath"] == TRAEFIK,
+            "Не подтверждён путь журнала Traefik"
+        );
         config
     } else {
         Value::Null
@@ -398,28 +398,23 @@ fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) -> Resul
     } else {
         TRAEFIK
     });
-    if !path.try_exists()? {
-        return Ok(empty("Пока нет записей управляемого прокси"));
-    }
-    let directory = fs::symlink_metadata(path.parent().context("Нет каталога прокси")?)?;
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    ensure!(
-        directory.is_dir()
-            && directory.uid() != 0
-            && meta.uid() == directory.uid()
-            && meta.nlink() == 1
-            && meta.is_file(),
-        "Не удалось подтвердить владельца журнала прокси"
-    );
     let all = routes::list(root)?;
-    consume(root, &mut file, &all, filter, &config)
+    let source = spool::Source {
+        root,
+        all: &all,
+        filter,
+        config: &config,
+    };
+    if mode == Engine::Traefik {
+        return source.traefik(path, crate::traefik::reopen_log).await;
+    }
+    let Some(mut file) = spool::open(path)? else {
+        return Ok(empty("Пока нет записей управляемого прокси"));
+    };
+    source.consume(&mut file)
 }
 
+#[cfg(test)]
 fn consume(
     root: &Path,
     file: &mut fs::File,
@@ -427,73 +422,13 @@ fn consume(
     filter: Option<&super::ProxyFilter>,
     config: &Value,
 ) -> Result<Value> {
-    let meta = file.metadata()?;
-    let cursor = root.join(CURSOR);
-    let prior = fs::read(&cursor)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<u64>>(&b).ok())
-        .unwrap_or_default();
-    // Older cursors lack the observed length. Record it for new ones so a
-    // partially written first line is distinct from a fully drained file.
-    let (mut pos, mut missing) = match prior.as_slice() {
-        [dev, ino, off, rest @ ..]
-            if *dev == meta.dev()
-                && *ino == meta.ino()
-                && *off <= meta.len()
-                && rest.first().is_none_or(|len| *len <= meta.len()) =>
-        {
-            (*off, 0u64)
-        }
-        [_, _, off, rest @ ..] if *off > 0 || rest.first().is_some_and(|len| *len > 0) => (0, 1),
-        _ => (0, 0),
-    };
-    let mut fragment = false;
-    if meta.len().saturating_sub(pos) > 1024 * 1024 {
-        pos = meta.len() - 1024 * 1024;
-        file.seek(SeekFrom::Start(pos - 1))?;
-        let mut previous = [0; 1];
-        file.read_exact(&mut previous)?;
-        fragment = previous[0] != b'\n';
-        missing += 1;
+    spool::Source {
+        root,
+        all,
+        filter,
+        config,
     }
-    file.seek(SeekFrom::Start(pos))?;
-    let mut buf = Vec::new();
-    (&mut *file).take(1024 * 1024).read_to_end(&mut buf)?;
-    let mut events = vec![];
-    let with_header = headers(root);
-    for line in buf.split_inclusive(|v| *v == b'\n') {
-        if !line.ends_with(b"\n") {
-            break;
-        }
-        if !fragment
-            && let Some(event) = std::str::from_utf8(line)
-                .ok()
-                .and_then(|line| parse(line, all, with_header, config))
-            && filter.is_none_or(|f| f.accepts(&event))
-        {
-            if events.len() == 400 {
-                // This matching event is the first line of the next batch.
-                break;
-            }
-            events.push(event)
-        }
-        fragment = false;
-        pos += line.len() as u64;
-    }
-    // Drop consumed raw metadata from the proxy's private /run spool as
-    // soon as we have a complete batch. Both gateways reopen in append mode.
-    if pos > 0 && file.metadata()?.len() == pos {
-        file.set_len(0)?;
-        pos = 0;
-    }
-    if !buf.is_empty() || missing > 0 {
-        write_atomic(
-            &cursor,
-            serde_json::to_vec(&(meta.dev(), meta.ino(), pos, file.metadata()?.len()))?,
-            0o600,
-        )?;
-    }
-    Ok(json!({"events":events,"missing":missing}))
+    .consume(file)
 }
 
 pub async fn handle(
@@ -522,7 +457,7 @@ pub async fn handle(
     }
     let mode = gateway::engine(root)?;
     let Some(want) = change else {
-        return read(root, mode, filter.as_ref());
+        return spool::report_gap(root, read(root, mode, filter.as_ref())).await;
     };
     let _hold = crate::runtime::lock(root)?;
     let original = enabled(root);
@@ -571,6 +506,7 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
     fn parse(input: &str, routes: &BTreeMap<String, Route>, headers: bool) -> Option<Event> {
         super::parse(
             input,
@@ -652,6 +588,86 @@ mod tests {
         row["RouterName"] = json!("control-123@file");
         assert!(parse(&row.to_string(), &all, false).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn slow_reader_releases_consumed_blocks_without_overwriting_the_tail() -> Result<()> {
+        use std::io::Write;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let all = routes();
+        let path = root.join("access.jsonl");
+        let mut writer = fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)?;
+        let mut reader = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        let config = json!({"entryPoints":{"secure":{"address":":443"}}});
+        let router = crate::traefik::router_name(&all["app.example.org"], "secure", "");
+        let mut record = json!({"StartUTC":jiff::Timestamp::now().to_string(),"RequestHost":"app.example.org",
+            "ClientAddr":"192.0.2.9:1234","entryPointName":"secure","RouterName":format!("{router}@file"),
+            "ServiceAddr":"127.0.0.1:8080","DownstreamStatus":200});
+        let mut read = 0;
+        for i in 1..=4801 {
+            record["Duration"] = json!(i * 1_000_000u64);
+            writeln!(writer, "{record}")?;
+            if i > 1 && (i - 1) % 400 == 0 {
+                let b = super::consume(root, &mut reader, &all, None, &config)?;
+                assert_eq!(b["missing"], 0);
+                assert_eq!(b["events"].as_array().unwrap().len(), 400);
+                for e in b["events"].as_array().unwrap() {
+                    read += 1;
+                    assert_eq!(e["duration_ms"], read);
+                }
+                // /run is normally tmpfs. The logical append offset can grow
+                // until rollover, but only the tail should occupy blocks.
+                assert!(reader.metadata()?.blocks() * 512 < 64 * 1024);
+            }
+        }
+        let b = super::consume(root, &mut reader, &all, None, &config)?;
+        assert_eq!(b["events"].as_array().unwrap().len(), 1);
+        assert_eq!(b["events"][0]["duration_ms"], 4801);
+        assert_eq!(b["missing"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn traefik_records_the_last_503_after_a_route_is_disabled() {
+        let mut table = routes();
+        let entry = table.get_mut("app.example.org").unwrap();
+        let router = crate::traefik::router_name(entry, "secure", "");
+        let line=json!({"StartUTC":jiff::Timestamp::now().to_string(),"RequestHost":entry.host,
+            "ClientAddr":"192.0.2.9:1234","entryPointName":"secure","RouterName":format!("{router}@file"),
+            "ServiceAddr":entry.target,"DownstreamStatus":503}).to_string();
+        entry.enabled = false;
+        let last = parse(&line, &table, false).unwrap();
+        assert_eq!(last.status, 503);
+        assert_eq!(last.instance, "shop:prod");
+        for replacement in ["", "127.0.0.1:8808"] {
+            let mut raw: Value = serde_json::from_str(&line).unwrap();
+            raw["ServiceAddr"] = json!(replacement);
+            assert_eq!(
+                parse(&raw.to_string(), &table, false).unwrap().instance,
+                "@unknown"
+            );
+        }
+        table.get_mut("app.example.org").unwrap().enabled = true;
+        let mut missing: Value = serde_json::from_str(&line).unwrap();
+        missing["ServiceAddr"] = Value::Null;
+        assert_eq!(
+            parse(&missing.to_string(), &table, false).unwrap().instance,
+            "@unknown"
+        );
+        table.get_mut("app.example.org").unwrap().instance = "another:prod".into();
+        let unknown = parse(&line, &table, false).unwrap();
+        assert_eq!(unknown.instance, "@unknown");
+        assert!(!super::super::selected(&unknown, &["another".into()], &[]));
+        assert!(!super::super::selected(
+            &unknown,
+            &[],
+            &["app.example.org".into()]
+        ));
+        assert!(super::super::selected(&unknown, &[], &[]));
     }
 
     #[test]
@@ -819,8 +835,33 @@ mod tests {
                 .get("RequestPath")
                 .is_none()
         );
-        routes.get_mut("app.example.org").unwrap().tcp = true;
-        assert!(parse(&row.to_string(), &routes, false).is_none());
+        // Old app traffic can outlive a domain reassignment. Never grant
+        // it to the new route or confuse it with a real internal router.
+        for kind in ["tcp", "external", "panel"] {
+            let current = routes.get_mut("app.example.org").unwrap();
+            current.tcp = kind == "tcp";
+            current.external = kind == "external";
+            if kind == "panel" {
+                current.instance = "@panel".into();
+            }
+            let event = parse(&row.to_string(), &routes, false).unwrap();
+            assert_eq!(event.instance, "@unknown");
+            assert!(!super::super::selected(
+                &event,
+                &[],
+                &["app.example.org".into()]
+            ));
+        }
+        for router in [
+            "r0@file".to_owned(),
+            format!(
+                "{}@file",
+                crate::traefik::router_name(&routes["app.example.org"], "secure", "")
+            ),
+        ] {
+            row["RouterName"] = json!(router);
+            assert!(parse(&row.to_string(), &routes, false).is_none());
+        }
     }
     #[tokio::test]
     async fn disabled_reader_needs_no_proxy_service() -> Result<()> {

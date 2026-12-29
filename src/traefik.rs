@@ -272,10 +272,54 @@ pub async fn verify() -> Result<()> {
     check_bridge().await
 }
 
-pub async fn stop() -> Result<()> {
+pub(crate) async fn reopen_log(signal: bool) -> Result<u32> {
+    ensure!(
+        crate::install::root(),
+        "Переоткрыть журнал может только системный исполнитель"
+    );
+    ensure!(
+        owned_unit() && system::inspect().await?,
+        "Проверьте службу Traefik"
+    );
+    let raw = crate::broker::output(
+        crate::broker::program("/usr/bin/systemctl").args([
+            "show",
+            "--property=MainPID",
+            "--value",
+            SERVICE,
+        ]),
+        5,
+        128,
+    )
+    .await?;
+    let pid = std::str::from_utf8(&raw)?.trim().parse::<u32>()?;
+    ensure!(pid > 1, "Не найден процесс Traefik");
+    if signal {
+        systemctl(&["kill", "--kill-who=main", "--signal=USR1", SERVICE]).await?;
+    }
+    Ok(pid)
+}
+
+// A static entry-point change can stop the writer even with other sites
+// still active. Preserve the same loss signal on handover and compensation.
+async fn stop_writer(root: &Path, disable: bool) -> Result<()> {
+    let args: &[&str] = if disable {
+        &["disable", "--now", SERVICE]
+    } else {
+        &["stop", SERVICE]
+    };
+    crate::requests::proxy::spool::on_stop(
+        root,
+        Path::new(crate::requests::proxy::TRAEFIK),
+        systemctl(args),
+    )
+    .await
+}
+
+pub async fn stop(root: &Path) -> Result<()> {
     if owned_unit() {
         system::inspect().await?;
-        systemctl(&["disable", "--now", SERVICE]).await?;
+        stop_writer(root, true).await?;
         systemctl(&["stop", "arivo-bridge.socket", "arivo-bridge.service"]).await?;
     }
     Ok(())
@@ -431,7 +475,7 @@ impl Snapshot {
 
 pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()> {
     if !all.values().any(|r| r.enabled && !r.external) {
-        return stop().await;
+        return stop(root).await;
     }
     let running = system::inspect().await?;
     if !running {
@@ -472,7 +516,7 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
     let restart = running && changed && !previous.only_throttle_changed(&config.startup);
     let result = async {
         if restart {
-            systemctl(&["stop", SERVICE]).await?;
+            stop_writer(root, false).await?;
         }
         if changed {
             write_atomic(Path::new(FILE), startup, 0o444)?;
@@ -512,9 +556,9 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
     if let Err(error) = result {
         let restored: Result<()> = async {
             if !running {
-                stop().await?;
+                stop(root).await?;
             } else if restart {
-                systemctl(&["stop", SERVICE]).await?;
+                stop_writer(root, false).await?;
             }
             previous.restore(Path::new(FILE), Path::new(DYNAMIC))?;
             if running {
