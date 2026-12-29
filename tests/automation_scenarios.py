@@ -416,6 +416,12 @@ class FakeExecutor:
                     return
                 msg=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
                 try:
+                    if msg.get("op") == "packages":
+                        # The mock handles only the new broker protocol. An old
+                        # broker must never receive its legacy write command.
+                        assert msg["action"] not in ("package-install", "package-upgrade")
+                        if msg["action"] in ("package-install-checked", "package-upgrade-checked"):
+                            msg["action"]=msg["action"].removesuffix("-checked")
                     answer=target.response(msg)
                     if answer is DROP_REPLY:
                         return
@@ -453,6 +459,46 @@ class Controlled(PanelCase):
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+
+    def test_owner_recovery_notes_uncertain_outcome_without_replaying(self):
+        requests=[]
+        respond=self.engine.response
+
+        def partial(msg):
+            if msg.get("op") == "packages":
+                previous=dict(mode="configure",packages=[dict(id="private:amd64",version="2")])
+                if msg["action"] == "package-list":
+                    return dict(choices=[],updates=[],manager="apt",recovery=dict(count=1,blocked=[]),
+                                system=dict(last=previous),
+                                package_states=[dict(id="private:amd64",state="configure")])
+                if msg["action"] == "system-boot":
+                    return dict(last=previous)
+                if msg["action"] == "package-configure-plan":
+                    return dict(changes=[dict(id="private:amd64",state="configure")],blocked=[])
+                if msg["action"] == "package-configure":
+                    requests.append(msg["data"]["request_id"])
+                    return DROP_REPLY
+            return respond(msg)
+
+        self.engine.response=partial
+        _,token=self.issue(["components","os-updates","servers"],["read","change"])
+        delegated=machine(self.owner,token,"control/nodes/local/package-list",{})
+        self.assertNotIn("recovery",delegated)
+        self.assertNotIn("package_states",delegated)
+        self.assertTrue(delegated["repair_needed"])
+        self.assertNotIn("private:amd64",json.dumps(delegated))
+        self.assertIsNone(machine(self.owner,token,"control/nodes/local/system-boot",{})["last"])
+        self.assertEqual(self.owner.node("package-list")["recovery"]["count"],1)
+        options=self.panel("care-options",node="local")
+        self.assertEqual(options["packages"],[])
+        self.assertTrue(any("dpkg" in reason for reason in options["warnings"]))
+        self.assertEqual(self.owner.node("package-configure-plan")["changes"][0]["id"],"private:amd64")
+        query=operation(confirm=True,impact=True)
+        for _ in range(2):
+            self.assertEqual(self.owner.node("package-configure",query,400)["state"],"unknown")
+        self.assertEqual(requests,[query["request_id"]])
+        self.assertEqual(self.owner.node("package-list")["activity"]["state"],"unknown")
+        self.assertIsNone(machine(self.owner,token,"control/nodes/local/package-list",{})["activity"])
 
     def test_failed_cleanup_commit_and_replay_cannot_enable_deletion(self):
         before = self.owner.node("cleanup-policy")

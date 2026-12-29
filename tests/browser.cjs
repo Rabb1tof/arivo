@@ -37,17 +37,17 @@ async function run(browser) {
     page.setDefaultTimeout(7500);
     page.on('pageerror', (err) => consoleErrors.push(err.message));
     let checkingInvalidCode = false;
-    let expectingMissingIndex = false;
+    let expectedPackageError = '';
     const expectMissingIndex = () => {
-      expectingMissingIndex = true;
+      expectedPackageError = 'package-install-plan';
     };
     page.on('console', (msg) => {
       if (
-        expectingMissingIndex &&
-        msg.location().url.endsWith('/nodes/local/package-install-plan') &&
+        expectedPackageError &&
+        msg.location().url.endsWith('/nodes/local/' + expectedPackageError) &&
         /Failed to load resource.*400/.test(msg.text())
       ) {
-        expectingMissingIndex = false;
+        expectedPackageError = '';
         return;
       }
       if (
@@ -464,7 +464,16 @@ async function run(browser) {
       saveCoverage,
     });
     await require('./personal_browser.cjs')({ page, nav, shot, assertNoOverflow });
-    await require('./system_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await require('./system_browser.cjs')({
+      page,
+      nav,
+      shot,
+      assertNoOverflow,
+      expectRecoveryFailure: () => {
+        expectedPackageError = 'package-configure';
+      },
+    });
+    assert.equal(expectedPackageError, '');
     await require('./hardware_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./deploy_tools_browser.cjs')({
       page,
@@ -473,7 +482,7 @@ async function run(browser) {
       assertNoOverflow,
       expectMissingIndex,
     });
-    assert.equal(expectingMissingIndex, false);
+    assert.equal(expectedPackageError, '');
     await require('./dependency_update_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./server_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./linux_browser.cjs')({ page, nav, shot, assertNoOverflow });

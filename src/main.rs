@@ -252,6 +252,8 @@ enum Command {
     #[command(hide = true)]
     PasswordWorker,
     #[command(hide = true)]
+    AptWorker,
+    #[command(hide = true)]
     Bridge,
     #[command(hide = true)]
     SshConfigRecover {
@@ -311,6 +313,7 @@ fn main() -> Result<()> {
 async fn start(args: Cli) -> Result<()> {
     match args.command {
         Command::PasswordWorker => unreachable!(),
+        Command::AptWorker => packages::apt_worker().await?,
         Command::Settings { choice, show } => local_policy::settings(choice, show)?,
         Command::Removals {
             finish,

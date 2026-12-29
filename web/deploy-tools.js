@@ -4,7 +4,7 @@ import { $, html, paint, button, on, dialog, close, confirmAction, toast } from 
 import { state, call, mutate, signedIn } from './client.js';
 import { selected } from './placements.js';
 import { nodeName } from './targets.js';
-import { review } from './packages.js';
+import { needsRepair, review } from './packages.js';
 
 const labels = {
   git: 'Git',
@@ -255,6 +255,15 @@ on('deploy-tool', async (id, b) => {
     return;
   }
   if (!slot.isConnected || !active(ctx)) return;
+  if (needsRepair(available)) {
+    paint(
+      slot,
+      html`<p role="alert">
+        Сначала завершите настройку dpkg в системных пакетах выбранного сервера.
+      </p>`,
+    );
+    return;
+  }
   if (available.busy || !available.available || available.pending) {
     paint(
       slot,

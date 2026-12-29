@@ -900,6 +900,16 @@ async fn execute(
     } else {
         panel_call(s, human, op.name, data).await?
     };
+    // A previous owner-only repair is also visible in the shared boot
+    // summary. Do not return that package list via a different read grant.
+    if op.name.starts_with("package-") || op.name == "system-boot" {
+        if value["system"]["last"]["mode"] == "configure" {
+            value["system"]["last"] = Value::Null;
+        }
+        if value["last"]["mode"] == "configure" {
+            value["last"] = Value::Null;
+        }
+    }
     match op.name {
         "access-log" | "access-log-full" => {
             // Targets can overlap. Require one grant that covers the row
@@ -992,6 +1002,17 @@ async fn execute(
             }
         }
         "package-list" => {
+            // The full recovery set can include packages outside a delegated allowlist.
+            if crate::packages::needs_repair(&value) {
+                value["repair_needed"] = json!(true);
+            }
+            if value["activity"]["action"] == "package-configure" {
+                value["activity"] = Value::Null;
+            }
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("package_states");
+                fields.remove("recovery");
+            }
             if let Some(list) = value["choices"].as_array_mut() {
                 list.retain(|pck| {
                     readers().any(|p| p.packages.iter().any(|id| pck["name"] == *id))

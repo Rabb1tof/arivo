@@ -970,7 +970,28 @@ mod tests {
             ),
             (
                 Task::Packages {
-                    action: "package-upgrade".into(),
+                    action: "package-upgrade-checked".into(),
+                    data: Value::Null,
+                },
+                Packages,
+            ),
+            (
+                Task::Packages {
+                    action: "package-install-checked".into(),
+                    data: Value::Null,
+                },
+                Packages,
+            ),
+            (
+                Task::Packages {
+                    action: "package-configure".into(),
+                    data: Value::Null,
+                },
+                Packages,
+            ),
+            (
+                Task::Packages {
+                    action: "package-configure-plan".into(),
                     data: Value::Null,
                 },
                 Packages,

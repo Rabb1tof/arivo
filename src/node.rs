@@ -213,6 +213,7 @@ impl Node {
                 | "package-requirements"
                 | "package-install-plan"
                 | "package-upgrade-plan"
+                | "package-configure-plan"
                 | "installed-recipe"
                 | "personal-preview"
                 | "dependencies"
@@ -732,6 +733,7 @@ impl Node {
                         "package-refresh" => "Обновление списков репозиториев",
                         "package-install" => "Установка компонента",
                         "package-upgrade" => "Обновление системных пакетов",
+                        "package-configure" => "Завершение настройки пакетов",
                         "client-issue" | "client-user" | "client-revoke" => {
                             "Управление клиентами сервиса"
                         }
@@ -989,9 +991,11 @@ impl Node {
             "package-list"
             | "package-install-plan"
             | "package-upgrade-plan"
+            | "package-configure-plan"
             | "package-refresh"
             | "package-install"
             | "package-upgrade"
+            | "package-configure"
             | "package-cancel"
             | "system-boot"
             | "server-reboot" => crate::packages::call(self, action, data).await,

@@ -178,9 +178,11 @@ impl Link {
             replies.insert(id, reply);
         }
         let seconds = match op {
-            "package-list" | "package-install-plan" | "package-upgrade-plan" | "template-plan" => {
-                220
-            }
+            "package-list"
+            | "package-install-plan"
+            | "package-upgrade-plan"
+            | "package-configure-plan"
+            | "template-plan" => 220,
             "transfer-data" => match crate::util::field(data, "op") {
                 "pull" | "block" | "pulse" => 45,
                 _ => 7500,
@@ -188,7 +190,7 @@ impl Link {
             "care-receipt" => 25,
             "dependency-plan" => 900,
             "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
-            | "package-install" => 7500,
+            | "package-install" | "package-configure" => 7500,
             _ if Node::read_only(op) => 25,
             _ => 900,
         };
@@ -208,7 +210,7 @@ impl Link {
             .and_then(|result| result.context("Связь с агентом потеряна"));
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
-        let mutation = op == "backup-trim"
+        let mutation = matches!(op, "backup-trim" | "package-configure")
             || !matches!(op, "preview" | "detect" | "source-files")
                 && !(op == "service-control" && data["action"] == "check")
                 && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
@@ -1773,6 +1775,9 @@ mod tests {
             ("backup-create", "unknown", true),
             ("backup-verify", "drop", true),
             ("backup-trim", "drop", true),
+            ("package-configure", "drop", true),
+            ("package-configure", "error", false),
+            ("package-configure-plan", "drop", false),
             ("backup-status", "drop", false),
             ("bind-domains", "result", true),
             ("preview", "drop", false),

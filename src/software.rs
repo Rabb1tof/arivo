@@ -38,7 +38,7 @@ fn packages(source: &str, deb: bool) -> Vec<(String, String, String)> {
         .lines()
         .filter_map(|line| {
             let mut parts = line.split('\t');
-            if deb && parts.next()?.as_bytes().get(1) != Some(&b'i') {
+            if deb && !parts.next()?.ends_with("i ") {
                 return None;
             }
             let (name, version, arch) = (parts.next()?, parts.next()?, parts.next()?);
@@ -149,7 +149,21 @@ pub async fn scan(system: bool) -> Result<Scan> {
             )
         };
         match read(tool, args).await {
-            Ok(rows) => report.packages = packages(&rows, deb),
+            Ok(rows) => {
+                if deb
+                    && rows.lines().any(|line| {
+                        matches!(
+                            line.as_bytes(),
+                            [_, b'U' | b'F' | b'H' | b't' | b'W', ..] | [_, _, b'R', ..]
+                        )
+                    })
+                {
+                    report.warnings.push(
+                        "Есть незавершённые изменения dpkg. Откройте системные пакеты.".into(),
+                    );
+                }
+                report.packages = packages(&rows, deb);
+            }
             Err(_) => report
                 .warnings
                 .push("Не удалось получить установленные пакеты".into()),
@@ -507,7 +521,7 @@ mod tests {
     #[test]
     fn only_installed_packages_and_exact_architectures_are_compared() -> Result<()> {
         let packages = packages(
-            "ii \tapp\t1:2.0\tamd64\nrc \tremoved\t1\tall\nhi \tother\t3\tall",
+            "ii \tapp\t1:2.0\tamd64\nrc \tremoved\t1\tall\nhi \tother\t3\tall\niU \tunpacked\t2\tamd64\nit \ttrigger\t2\tamd64\niiR\tbroken\t2\tamd64",
             true,
         );
         assert_eq!(packages.len(), 2);

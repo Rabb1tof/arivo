@@ -2,7 +2,7 @@
 //! Only known component names can be installed. An upgrade requires installed
 //! package identities from the host, plus a second identical native resolution.
 use crate::{
-    broker::{Task, output, program},
+    broker::{MissingMutationReply, Task, output, program},
     node::Node,
     now, runtime,
     util::{digest, field, text, write_atomic},
@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path};
 use uuid::Uuid;
+
+#[path = "packages_apt.rs"]
+mod apt;
+pub(crate) use apt::apt_worker;
 
 pub const COMPONENTS: &[&str] = &[
     "restic",
@@ -57,6 +61,31 @@ const PENDING: &str = "os-maintenance-window";
 const RECEIPT: &str = "packages-last.json";
 const RESTART: &str = "requested-restart.json";
 
+// Old brokers reject these verbs before unpacking anything, even when a
+// scheduled operation was approved on a previous version of the panel.
+fn executor_action(action: &str) -> &str {
+    match action {
+        "package-install" => "package-install-checked",
+        "package-upgrade" => "package-upgrade-checked",
+        _ => action,
+    }
+}
+
+pub(crate) fn mutation(action: &str) -> bool {
+    matches!(
+        action,
+        "package-install-checked" | "package-upgrade-checked" | "package-configure"
+    ) || crate::permission::lookup("node", action).is_some_and(|op| op.right != "read")
+}
+
+pub(crate) fn needs_repair(report: &Value) -> bool {
+    let recovery = &report["recovery"];
+    recovery["count"].as_u64().is_some_and(|n| n > 0)
+        || recovery["blocked"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+}
+
 pub(crate) fn manager() -> Result<&'static str> {
     if Path::new("/usr/bin/apt-get").is_file() && Path::new("/var/lib/dpkg/status").is_file() {
         return Ok("apt");
@@ -92,7 +121,10 @@ fn stored(root: &Path, name: &str) -> Result<Value> {
     }
 }
 fn boot_status(root: &Path) -> Result<Value> {
-    let last = stored(root, RECEIPT)?;
+    let mut last = stored(root, RECEIPT)?;
+    if let Some(fields) = last.as_object_mut() {
+        fields.remove("apt_approval");
+    }
     let mut restart = stored(root, RESTART)?;
     let current = boot();
     let kernel = read("/proc/sys/kernel/osrelease");
@@ -163,7 +195,11 @@ struct Selection {
 }
 impl Selection {
     fn names(&self, mode: &str) -> Result<Vec<String>> {
-        if mode == "list" {
+        if matches!(mode, "list" | "configure") {
+            ensure!(
+                self.component.is_empty() && self.packages.is_empty(),
+                "Список для настройки определяется по состоянию dpkg"
+            );
             return Ok(vec![]);
         }
         if mode == "install" {
@@ -237,25 +273,40 @@ async fn resolve(
     selection: &Selection,
     apply: bool,
     notices: &[Value],
+    expected: &Value,
 ) -> Result<Value> {
     let exe = ["/usr/bin/python3", "/usr/libexec/platform-python"]
         .into_iter()
         .find(|p| Path::new(p).is_file())
         .context("Нужен системный Python 3 с модулем пакетного менеджера")?;
-    let request = json!({"manager":manager,"mode":mode,"names":names,"catalog":COMPONENTS,"notices":notices,
+    let request = json!({"manager":manager,"mode":mode,"names":names,"catalog":COMPONENTS,"notices":notices,"expected":expected,
             "apply":apply,"transaction":selection.transaction,"start":selection.start,"end":selection.end,"confirm":selection.confirm,"impact":selection.impact});
-    let raw = output(
-        program(exe)
-            .kill_on_drop(!apply)
-            .env("LANG", "C.UTF-8")
-            .args(["-I", "-B", "-c", PYTHON, &request.to_string()]),
-        if apply { 7200 } else { 180 },
-        800 * 1024,
-    )
-    .await
-    .context("Нет ответа пакетного менеджера. Проверьте его состояние перед повторной попыткой")?;
-    let result: Value = serde_json::from_slice(&raw)
-        .context("Проверьте установленный модуль пакетного менеджера")?;
+    let mut cmd = program(exe);
+    cmd.kill_on_drop(!apply)
+        .env("LANG", "C.UTF-8")
+        .args(["-I", "-B", "-c", PYTHON]);
+    let result = if manager == "apt" {
+        // The worker retains its lock until dpkg exits, even when its caller
+        // has already timed out. Never put the input in the process list.
+        let response = apt::exchange(&mut cmd, &request, (!apply).then_some(180)).await;
+        if apply {
+            response.context(MissingMutationReply)?
+        } else {
+            response.context("Нет ответа системного модуля APT. Проверьте python3-apt")?
+        }
+    } else {
+        let raw = output(
+            cmd.arg(request.to_string()),
+            if apply { 7200 } else { 180 },
+            800 * 1024,
+        )
+        .await
+        .context(
+            "Нет ответа пакетного менеджера. Проверьте его состояние перед повторной попыткой",
+        )?;
+        serde_json::from_slice(&raw)
+            .context("Проверьте установленный модуль пакетного менеджера")?
+    };
     if let Some(message) = result["error"].as_str() {
         bail!("{}", message.chars().take(300).collect::<String>())
     }
@@ -263,15 +314,27 @@ async fn resolve(
 }
 pub(crate) async fn advisories(notices: &[Value]) -> Result<Value> {
     let manager = manager()?;
-    resolve(manager, "list", &[], &Selection::default(), false, notices).await
+    resolve(
+        manager,
+        "list",
+        &[],
+        &Selection::default(),
+        false,
+        notices,
+        &Value::Null,
+    )
+    .await
 }
-async fn transact(
-    root: &Path,
-    manager: &str,
-    mode: &str,
-    data: &Value,
-    apply: bool,
-) -> Result<Value> {
+
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    Plan,
+    Apply,
+    AptWorker,
+}
+
+async fn transact(root: &Path, manager: &str, mode: &str, data: &Value, run: Run) -> Result<Value> {
+    let apply = run != Run::Plan;
     let mut choice: Selection =
         serde_json::from_value(data.clone()).context("Проверьте параметры пакетов")?;
     let selected = choice.names(mode)?;
@@ -296,9 +359,34 @@ async fn transact(
             !scheduled || mode == "upgrade",
             "Первичная установка выполняется сразу"
         );
+        if manager == "apt" {
+            ensure!(
+                !current.is_empty()
+                    && choice.transaction.len() == 64
+                    && choice.transaction.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Проверьте загрузку сервера и повторите расчёт плана APT"
+            );
+        }
     }
     let change = apply && !scheduled;
-    let mut result = resolve(manager, mode, &selected, &choice, change, &[]).await?;
+    let expected = if run == Run::AptWorker {
+        ensure!(
+            change && manager == "apt",
+            "Окно запуска APT ещё не открыто"
+        );
+        apt::prepare(root, mode, &selected, &choice).await?
+    } else if change && manager == "apt" {
+        ensure!(
+            root == Path::new(crate::gateway::ROOT),
+            "Проверьте каталог исполнителя Arivo"
+        );
+        return apt::launch(mode, choice).await;
+    } else if mode == "list" && manager == "apt" {
+        apt::expected(root)?
+    } else {
+        Value::Null
+    };
+    let mut result = resolve(manager, mode, &selected, &choice, change, &[], &expected).await?;
     if mode != "list" {
         if apply {
             let empty = result["changes"].as_array().is_some_and(|s| s.is_empty());
@@ -306,7 +394,10 @@ async fn transact(
                 result["blocked"].as_array().is_some_and(|s| s.is_empty()),
                 "Выполнение заблокировано. Откройте актуальный план."
             );
-            if !empty {
+            // A disappearing APT candidate must also invalidate a future
+            // window. Only a locked check of a prior success may accept a
+            // previously non-empty plan as an idempotent no-op.
+            if !empty || manager == "apt" {
                 ensure!(
                     result["transaction"] == choice.transaction,
                     "Изменились версии пакетов или зависимости. Проверьте план повторно."
@@ -324,14 +415,18 @@ async fn transact(
                     "Проверка результата пакетного менеджера не пройдена"
                 );
                 let changes = result["changes"].as_array().context("Нет результата")?;
-                let previous = stored(root, RECEIPT)?;
+                let previous = stored(root, RECEIPT).context(MissingMutationReply)?;
                 let kernel_pending =
                     previous["kernel_update"] == true && previous["boot"] == current;
-                let record = json!({"at":now,"boot":current,"mode":mode,"state":"done",
+                let mut record = json!({"at":now,"boot":current,"mode":mode,"state":"done",
                     "kernel_update":kernel_pending||changes.iter().any(|r|r["kernel"]==true),
                     "packages":changes.iter().map(|r|json!({"id":r["id"],"version":r["version"]})).collect::<Vec<_>>(),
                     "services":result["services"],"possible_reboot":result["possible_reboot"]});
-                write_atomic(&root.join(RECEIPT), serde_json::to_vec(&record)?, 0o600)?;
+                if manager == "apt" && mode != "configure" {
+                    record["apt_approval"] = json!(choice.plan);
+                }
+                write_atomic(&root.join(RECEIPT), serde_json::to_vec(&record)?, 0o600)
+                    .context(MissingMutationReply)?;
             }
         }
         choice.transaction = text(&result, "transaction")?.to_owned();
@@ -339,7 +434,11 @@ async fn transact(
         result["start"] = json!(choice.start);
         result["end"] = json!(choice.end);
     }
-    result["system"] = boot_status(root)?;
+    result["system"] = if change {
+        boot_status(root).context(MissingMutationReply)?
+    } else {
+        boot_status(root)?
+    };
     result["manager"] = json!(manager);
     Ok(result)
 }
@@ -386,11 +485,18 @@ async fn package_action(node: &Node, action: &str, data: &Value) -> Result<Value
             record["count"] = json!(v["changes"].as_array().map_or(0, Vec::len));
         }
         Err(e) => {
-            record["state"] = json!("failed");
+            record["state"] = json!(if e.is::<MissingMutationReply>() {
+                "unknown"
+            } else {
+                "failed"
+            });
             record["message"] = json!(e.to_string().chars().take(360).collect::<String>());
         }
     }
-    node.db.save(ACTIVITY, &record).await?;
+    node.db
+        .save(ACTIVITY, &record)
+        .await
+        .context(MissingMutationReply)?;
     if action == "package-refresh" && result.is_ok() {
         node.db
             .record(
@@ -498,10 +604,17 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
         return Ok(ticket);
     }
     let manager = manager()?;
-    let _hold = if matches!(
-        action,
-        "package-install" | "package-upgrade" | "package-refresh"
-    ) {
+    let run = if action.ends_with("-plan") {
+        Run::Plan
+    } else {
+        Run::Apply
+    };
+    let _hold = if action == "package-refresh"
+        || manager != "apt"
+            && matches!(
+                action,
+                "package-install-checked" | "package-upgrade-checked"
+            ) {
         Some(runtime::lock(root)?)
     } else {
         None
@@ -531,7 +644,7 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
                 dnf
             };
             refresh_metadata(&mut cmd).await?;
-            let catalog=resolve(manager,"list",&[],&Selection::default(),false,&[]).await
+            let catalog=resolve(manager,"list",&[],&Selection::default(),false,&[],&Value::Null).await
                 .context("Списки получены, но перечитать их не удалось. Проверьте состояние пакетного менеджера.")?;
             ensure!(
                 catalog["indexed"] != false,
@@ -541,12 +654,37 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
                 json!({"refreshed":now(),"manager":manager,"updates":catalog["updates"].as_array().map_or(0,Vec::len)}),
             )
         }
-        "package-list" => transact(root, manager, "list", &json!({}), false).await,
-        "package-install-plan" | "package-install" => {
-            transact(root, manager, "install", data, action == "package-install").await
+        "package-list" => transact(root, manager, "list", &json!({}), Run::Plan).await,
+        "package-install-plan" | "package-install-checked" => {
+            transact(root, manager, "install", data, run).await
         }
-        "package-upgrade-plan" | "package-upgrade" => {
-            transact(root, manager, "upgrade", data, action == "package-upgrade").await
+        "package-upgrade-plan" | "package-upgrade-checked" => {
+            transact(root, manager, "upgrade", data, run).await
+        }
+        "package-configure-plan" | "package-configure" => {
+            ensure!(
+                manager == "apt",
+                "Завершение настройки доступно только для dpkg"
+            );
+            ensure!(
+                data.as_object()
+                    .is_some_and(|fields| fields.keys().all(|key| run == Run::Apply
+                        && matches!(
+                            key.as_str(),
+                            "request_id"
+                                | "confirm"
+                                | "plan"
+                                | "transaction"
+                                | "start"
+                                | "end"
+                                | "impact"
+                        ))),
+                "Завершение настройки принимает только подтверждение проверенного плана"
+            );
+            transact(root, manager, "configure", data, run).await
+        }
+        "package-upgrade" | "package-install" => {
+            bail!("Обновите панель и агент перед изменением системных пакетов")
         }
         _ => bail!("Неизвестная операция с пакетами"),
     }
@@ -565,7 +703,7 @@ impl Pending {
 async fn dispatch(node: &Node, action: &str, data: Value) -> Result<Value> {
     node.broker
         .run(Task::Packages {
-            action: action.to_owned(),
+            action: executor_action(action).to_owned(),
             data,
         })
         .await
@@ -575,6 +713,7 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
         action,
         "package-install"
             | "package-upgrade"
+            | "package-configure"
             | "package-cancel"
             | "server-reboot"
             | "package-refresh"
@@ -603,7 +742,7 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
     }
     if matches!(
         action,
-        "package-install" | "package-upgrade" | "server-reboot"
+        "package-install" | "package-upgrade" | "package-configure" | "server-reboot"
     ) {
         ensure!(
             pending.is_none(),
@@ -612,7 +751,7 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
     }
     let mut result = if matches!(
         action,
-        "package-install" | "package-upgrade" | "package-refresh"
+        "package-install" | "package-upgrade" | "package-configure" | "package-refresh"
     ) {
         package_action(node, action, &data).await?
     } else if action == "package-list" {
@@ -657,7 +796,8 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
                 ),
                 crate::timeline::delta(&values("current"), &values("version")),
             )
-            .await?;
+            .await
+            .context(MissingMutationReply)?;
     } else if action == "server-reboot" {
         node.db
             .audit("update", "Владелец подтвердил перезагрузку сервера")
@@ -694,7 +834,11 @@ pub async fn tick(node: &Node) -> Result<()> {
     } else {
         dispatch(node, "package-upgrade", json!(job.selection)).await
     };
-    let state = if result.is_ok() { "done" } else { "failed" };
+    let state = match &result {
+        Ok(_) => "done",
+        Err(e) if e.is::<MissingMutationReply>() => "unknown",
+        Err(_) => "failed",
+    };
     let reason = result.err().map(|e| e.to_string()).unwrap_or_else(|| {
         "Запланированное обновление ОС завершено. Проверьте ядро и службы.".into()
     });

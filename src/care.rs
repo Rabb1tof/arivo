@@ -460,8 +460,12 @@ async fn options(s: &Web, source: &Origin, node: &str) -> Result<Value> {
             && v["available"] == true
             && v["pending"].is_null()
         {
-            packages=v["updates"].as_array().into_iter().flatten().filter(|p|p["trusted"]==true&&p["held"]!=true)
-                .map(|p|json!({"id":p["id"],"current":p["current"],"version":p["version"],"security":p["security"]})).collect();
+            if crate::packages::needs_repair(&v) {
+                warnings.push("Сначала завершите настройку dpkg в системных пакетах");
+            } else {
+                packages=v["updates"].as_array().into_iter().flatten().filter(|p|p["trusted"]==true&&p["held"]!=true)
+                    .map(|p|json!({"id":p["id"],"current":p["current"],"version":p["version"],"security":p["security"]})).collect();
+            }
             reboot = v["system"]["reboot_required"] == true;
         } else {
             warnings.push("Обновления ОС недоступны или уже запланированы");

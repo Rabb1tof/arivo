@@ -867,6 +867,16 @@ class Delegation(unittest.TestCase):
         def call(key,name,arguments):
             body=dict(jsonrpc="2.0",id=5,method="tools/call",params=dict(name=name,arguments=arguments))
             return machine(self.owner,key,"mcp",body)["result"]
+        for op in ("package-configure-plan", "package-configure", "package-install-checked", "package-upgrade-checked"):
+            self.assertNotIn("/nodes/{node}/"+op,spec)
+            machine(self.owner,token,"control/nodes/local/"+op,{},403)
+            self.assertTrue(call(token,"node_"+op.replace("-","_"),{"node":"local"})["isError"])
+        guest=Panel(self.owner.base)
+        code=self.owner.send("panel/team",dict(action="invite",name="package-operator",role="operator",
+            policy=policy(zones=["components","os-updates"],rights=["read","change"],mode="allow")))["code"]
+        guest.token=guest.send("auth/join",dict(name="package-operator",password="test-only-member-2026",code=code))["token"]
+        for op in ("package-configure-plan", "package-configure"):
+            guest.node(op,operation(),403)
         for op,args in [("node_package_list",{"node":"local"}),("node_package_requirements",dict(node="local",**check)),
                         ("node_system_boot",{"node":"local"}),("panel_app_update_status",{})]:
             self.assertTrue(call(apps,op,args)["isError"])

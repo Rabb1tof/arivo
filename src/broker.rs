@@ -341,8 +341,9 @@ impl Task {
             }
             // Owner-only backup-trim is intentionally absent from the API registry.
             Task::Backup { action, .. } => action != "backup-status",
-            Task::Packages { action, .. }
-            | Task::Network { action, .. }
+            // Internal writes and owner-only recovery aren't delegated API operations.
+            Task::Packages { action, .. } => crate::packages::mutation(action),
+            Task::Network { action, .. }
             | Task::Disks { action, .. }
             | Task::Systemd { action, .. }
             | Task::ClientAccess { action, .. }
