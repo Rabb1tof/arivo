@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
 const { installedOtp } = require('./otp.cjs');
+const { captureScreen, failureEvidence } = require('./ui_runner.cjs');
 async function run() {
   const hosted =
     process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_ENVIRONMENT === 'github-hosted';
@@ -47,14 +48,10 @@ async function run() {
   }
   async function save(instance) {
     await by('#deploy-form button[type=submit]').click();
-    await Promise.race([
-      act('redeploy', project + ':' + instance).waitFor(),
-      by('#deploy-form [role=alert]:not(:empty)')
-        .waitFor()
-        .then(async () => {
-          throw Error('Deploy failed: ' + (await by('#deploy-form [role=alert]').textContent()));
-        }),
-    ]);
+    const ready = act('redeploy', project + ':' + instance);
+    const error = by('#deploy-form [role=alert]:not(:empty):visible');
+    await ready.or(error).first().waitFor();
+    if (await error.isVisible()) throw Error('Deploy failed: ' + (await error.textContent()));
     await by('.projectHeader .status').filter({ hasText: 'Работает' }).waitFor();
   }
   async function stop(instance) {
@@ -76,11 +73,7 @@ async function run() {
     if (instance === 'nightly')
       console.log('ok  stopped native unit has a verified state and offers Start');
   }
-  const shot = async (label) => {
-    await by('#toast.show').waitFor({ state: 'hidden' });
-    if (process.env.ARIVO_SCREENSHOTS)
-      await page.screenshot({ path: path.join(process.env.ARIVO_SCREENSHOTS, label + '.png') });
-  };
+  const shot = (label) => captureScreen(page, label);
   try {
     await page.goto(origin);
     await by('[data-form=login] [name=name]').fill('owner');
@@ -149,12 +142,9 @@ async function run() {
       await by('#map-preview')
         .filter({ hasText: 'store-' + project + '.test/api' })
         .waitFor();
-      assert.ok((await by('#map-preview').innerText()).includes('/hubs'));
-      assert.ok(
-        !(await by('#map-preview').innerText()).includes(
-          await input('compose.JWT_SECRET').inputValue(),
-        ),
-      );
+      const previewText = await by('#map-preview').innerText();
+      assert.ok(previewText.includes('/hubs'));
+      assert.ok(!previewText.includes(await input('compose.JWT_SECRET').inputValue()));
       assert.equal(await by('#deploy-dock [data-state=running]').count(), 0);
       await page.setViewportSize({ width: 390, height: 844 });
       assert.ok(
@@ -672,8 +662,8 @@ async function run() {
     await page.mouse.move(400, 90);
     await shot('live-overview');
     await page.setViewportSize({ width: 1366, height: 900 });
+    await nav('projects');
     for (const instance of ['nightly', 'test', 'prod']) {
-      await nav('projects');
       await by('button.dName[data-id="' + project + ':' + instance + '"]').click();
       await stop(instance);
       if (instance !== 'prod') {
@@ -753,7 +743,7 @@ async function run() {
     await saveCoverage();
     console.log('ok  browser_stop_and_remove_child_keep_parent');
   } catch (error) {
-    await require('./ui_runner.cjs').failureEvidence(browser, 'installed');
+    await failureEvidence(browser, 'installed');
     throw error;
   } finally {
     await browser.close();

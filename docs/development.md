@@ -42,7 +42,7 @@ npm run test:browser
 
 </details>
 
-[Карта сценариев и отчёты](../tests/README.md) · [GitHub Actions](https://github.com/Rabb1tof/arivo/actions) · [Лицензия MIT](../LICENSE)
+[Карта сценариев и отчёты](../tests/README.md) · [Время тестов и CI](testing-ci.md) · [GitHub Actions](https://github.com/Rabb1tof/arivo/actions) · [Лицензия MIT](../LICENSE)
 
 ## Обновление снимков для документации
 

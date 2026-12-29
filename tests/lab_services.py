@@ -41,7 +41,8 @@ def root(*args):
     cli = args[0] == "arivo" or (args[0] == "sh" and Path(args[1]).name == "uninstall.sh")
     if cli and os.environ.get("ARIVO_CLI_PROFILE"):
         extra = ["env", "LLVM_PROFILE_FILE=" + os.environ["ARIVO_CLI_PROFILE"]]
-    return subprocess.check_output(["sudo", "-n", *extra, *args], text=True).strip()
+    with measure("docker" if args[0] == "docker" else None):
+        return subprocess.check_output(["sudo", "-n", *extra, *args], text=True).strip()
 
 
 def require_guest():

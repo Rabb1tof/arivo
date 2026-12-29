@@ -19,6 +19,18 @@ async function withPage(browser, width, height, check) {
   await page.close();
 }
 
+// A transient toast is not part of the screenshot. Keep the actual page
+// and its timers intact so assertions can still observe notifications.
+async function captureScreen(page, name) {
+  const dir = process.env.ARIVO_SCREENSHOTS;
+  if (!dir) return;
+  await page.screenshot({
+    path: path.join(dir, name + '.png'),
+    style: '#toast { visibility: hidden !important; }',
+    animations: 'disabled',
+  });
+}
+
 async function failureEvidence(browser, name) {
   const dir = process.env.ARIVO_FAILURE_SCREENSHOTS || process.env.ARIVO_SCREENSHOTS;
   if (!dir) return;
@@ -100,5 +112,5 @@ function main(only) {
   });
 }
 
-module.exports = { main, runGroups, withPage, failureEvidence };
+module.exports = { main, runGroups, withPage, captureScreen, failureEvidence };
 if (require.main === module) main();

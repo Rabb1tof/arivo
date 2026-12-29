@@ -11,6 +11,7 @@ const assertNoOverflow = async (page) =>
   );
 
 const { totp } = require('./otp.cjs');
+const { captureScreen } = require('./ui_runner.cjs');
 async function run(browser) {
   const win = process.platform === 'win32';
   const binary = process.argv[2] || 'target/debug/arivo';
@@ -57,19 +58,7 @@ async function run(browser) {
         return;
       if (msg.type() === 'error') consoleErrors.push(msg.text().slice(0, 200));
     });
-    const shot = async (name) => {
-      await by('#toast.show').waitFor({ state: 'hidden' });
-      await page.evaluate(() =>
-        Promise.all(
-          document
-            .getAnimations()
-            .filter((x) => Number.isFinite(x.effect.getTiming().iterations))
-            .map((x) => x.finished.catch(() => {})),
-        ),
-      );
-      if (process.env.ARIVO_SCREENSHOTS)
-        await page.screenshot({ path: path.join(process.env.ARIVO_SCREENSHOTS, name + '.png') });
-    };
+    const shot = (name) => captureScreen(page, name);
     const nav = async (k) => {
       await require('./navigate.cjs')(page, k);
       await page.waitForFunction(() => !document.querySelector('#view[aria-busy]'));

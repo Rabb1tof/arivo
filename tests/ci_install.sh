@@ -11,7 +11,7 @@ binary=$(realpath "$1")
 suite=${2:-all}
 case "$suite" in
     all) ;;
-    apps|server|data|ssh|proxy-none|proxy-caddy|proxy-traefik)
+    apps|server|lifecycle|data|ssh|proxy-none|proxy-caddy|proxy-traefik)
         [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]] ;;
     *) echo "Unknown installer suite: $suite" >&2; exit 2 ;;
 esac
@@ -22,6 +22,11 @@ if [[ -n "${ARIVO_CLI_PROFILE:-}" ]]; then
 fi
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"; rm -f -- "$RUNNER_TEMP/.owner-fixture"' EXIT
+# The standalone hosted lab does not have the matrix's download step.
+if [[ $suite == all && ${ARIVO_LAB_VM:-} != yes && ! -f $RUNNER_TEMP/lab-tools/busybox ]]; then
+    bash tests/ci_packages.sh prepare
+fi
+
 prepare_docker() {
     sudo systemctl start docker
     sudo docker compose version
@@ -29,13 +34,9 @@ prepare_docker() {
     if [[ "${ARIVO_LAB_VM:-}" != yes ]]; then
         (
             cd "$scratch"
-            if ! apt-get download busybox-static; then
-                sudo apt-get -o Acquire::Languages=none -o Acquire::Retries=2 update -qq
-                apt-get download busybox-static
-            fi
-            dpkg-deb -x busybox-static*.deb busy
+            # The same-run bundle is checked before modifying the host.
             mkdir -p image/bin image/tmp
-            cp "$(find busy -type f -name busybox -print -quit)" image/bin/busybox
+            cp "$RUNNER_TEMP/lab-tools/busybox" image/bin/busybox
             ln -s busybox image/bin/sh
             # Keep credentials private but make the fixture executable without CAP_DAC_OVERRIDE.
             chmod 0755 image image/bin image/bin/busybox
@@ -123,22 +124,29 @@ if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
     fi
 fi
 run_lab server python3 -u tests/lab_control.py
-run_lab apps python3 -u tests/lab_domains.py
+run_lab lifecycle python3 -u tests/lab_domains.py
 if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
     run_lab data python3 -u tests/lab_network_templates.py
 fi
-run_lab apps python3 -u tests/lab_remove_instance.py
-run_lab apps python3 -u tests/lab_access.py
+run_lab lifecycle python3 -u tests/lab_remove_instance.py
+run_lab lifecycle python3 -u tests/lab_access.py
 run_lab server python3 -u tests/lab_git.py
 if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
     run_lab server /usr/bin/python3 -u tests/lab_ssh_git.py
 fi
 run_lab server python3 -u tests/lab_cleanup.py
-run_lab apps python3 -u tests/lab_examples.py
-run_lab server python3 -u tests/lab_external.py
+# The API exercises Compose rollbacks and restarts the panel twice. The
+# browser only needs its own Git origins and the apps group's local fixtures.
+if [[ $suite == all ]]; then
+    python3 -u tests/lab_examples.py
+else
+    run_lab apps python3 -u tests/lab_examples.py browser
+    run_lab lifecycle python3 -u tests/lab_examples.py compose
+fi
+run_lab lifecycle python3 -u tests/lab_external.py
 run_lab server python3 -u tests/lab_registry.py
 
-if [[ $suite == server || $suite == data || $suite == ssh ]]; then
+if [[ $suite == server || $suite == lifecycle || $suite == data || $suite == ssh ]]; then
     "${installer[@]}" arivo uninstall --yes >/dev/null
     [[ ! -e /etc/arivo && ! -e /var/lib/arivo ]]
     exit 0

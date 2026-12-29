@@ -30,7 +30,7 @@ if [[ $phase == local ]]; then bin="$work/bin"; fi
 app="$bin/arivo"
 tests="$bin/arivo-tests"
 export LLVM_PROFILE_FILE="$work/%m-%p.profraw"
-parts=(core browser apps server data ssh proxy-none proxy-caddy proxy-traefik)
+parts=(core browser apps server lifecycle data ssh proxy-none proxy-caddy proxy-traefik)
 
 build() {
     mkdir -p "$bin"
@@ -105,7 +105,11 @@ core() {
     root=$PWD
     (
         cd "$work"
-        "$tests"
+        if [[ $phase == run ]]; then
+            python3 -B "$root/tests/ci_rust.py" "$tests"
+        else
+            "$tests"
+        fi
         if [[ -n "${ARIVO_PROXY_CACHE:-}" ]]; then
             ARIVO_TEST_CADDY="$ARIVO_PROXY_CACHE/caddy" ARIVO_TEST_TRAEFIK="$ARIVO_PROXY_CACHE/traefik" \
                 "$tests" --ignored --test-threads=1 caddy_live traefik_live
@@ -137,7 +141,7 @@ case "$phase" in
             browser)
                 ARIVO_UI_COVERAGE="$part/browser" node tests/ui_runner.cjs "$app"
                 ;;
-            apps|server|data|ssh|proxy-none|proxy-caddy|proxy-traefik)
+            apps|server|lifecycle|data|ssh|proxy-none|proxy-caddy|proxy-traefik)
                 ARIVO_UI_COVERAGE="$part/browser" bash tests/coverage_services.sh "$app" "$work" "$suite"
                 ;;
             *) echo "Unexpected coverage suite: $suite" >&2; exit 2 ;;

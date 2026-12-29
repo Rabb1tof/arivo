@@ -13,6 +13,7 @@ import uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib import error, request, parse
+from ci_timing import measure
 from lab_services import connect, root, mutate, snapshot_log
 from lab_personal import polling, compose
 from lab_remove_instance import remove
@@ -108,7 +109,8 @@ class GitEndpoint(BaseHTTPRequestHandler):
 
 
 def run(path, *args):
-    return subprocess.check_output(args, cwd=path, stderr=subprocess.DEVNULL).decode().strip()
+    with measure("git" if args[0] == "git" else None):
+        return subprocess.check_output(args, cwd=path, stderr=subprocess.DEVNULL).decode().strip()
 
 
 def notify(p, hook, url, branch, oid, provider="github", expected=200, updates=1, blocked_id=None):

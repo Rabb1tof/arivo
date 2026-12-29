@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 
+from ci_timing import measure
 from control_scenarios import machine, policy
 from lab_domains import free_port
 from lab_services import connect, mutate, root
@@ -146,7 +147,8 @@ AllowTcpForwarding no
             assert login("temporary")
             remaining = plan["expires"] - time.time()
             assert 0 < remaining <= 88
-            time.sleep(remaining + 1)
+            with measure("ssh_expiry"):
+                time.sleep(remaining + 1)
             assert not login("temporary") and login("baseline")
             assert inspect()["grants"][0]["expired"]
             assert root("cat", normal) == main

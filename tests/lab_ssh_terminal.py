@@ -16,6 +16,7 @@ import tempfile
 import time
 import uuid
 
+from ci_timing import measure
 from lab_domains import free_port
 from lab_os_access import ssh_public
 from lab_services import require_guest, root, mutate
@@ -199,12 +200,13 @@ def run():
                 with isolated_server(name, Path(work)) as port:
                     exercise(panel, name, uid, port)
             finally:
-                subprocess.run(["sudo","-n","loginctl","terminate-user",name],capture_output=True,timeout=15)
-                for _ in range(40):
-                    if subprocess.run(["pgrep","-u",name],capture_output=True).returncode==1:
-                        break
-                    time.sleep(.25)
-                account(panel,"user-delete",name)
+                with measure("pam_cleanup"):
+                    subprocess.run(["sudo","-n","loginctl","terminate-user",name],capture_output=True,timeout=15)
+                    for _ in range(40):
+                        if subprocess.run(["pgrep","-u",name],capture_output=True).returncode==1:
+                            break
+                        time.sleep(.25)
+                    account(panel,"user-delete",name)
         finally:
             account(panel,"group-delete",group)
 

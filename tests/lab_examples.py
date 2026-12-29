@@ -1,5 +1,6 @@
 """Two real Compose deployments from disposable HTTPS Git origins."""
 
+import argparse
 import json
 import os
 import secrets
@@ -14,6 +15,7 @@ from http.client import HTTPSConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from ci_timing import measure
 from lab_git import GitEndpoint, run
 from lab_domains import assert_closed, fetch_ip, free_port
 from lab_proxy_wire import eventually
@@ -296,7 +298,23 @@ def lifecycle(p, base):
     print("ok  registry_stack_routes_frontend_and_api_without_database_exposure")
 
 
-def main():
+def run_scenarios(panel, url, mode):
+    if mode in ("all", "compose"):
+        with measure("git_compose"):
+            lifecycle(panel, url)
+    if mode == "browser" or (mode == "all" and os.environ.get("ARIVO_INSTALLED_UI") == "yes"):
+        with hold_build() as marker, measure("playwright"):
+            subprocess.run(
+                ["node", "tests/installed_browser.cjs"],
+                env=os.environ | {"ARIVO_EXAMPLES": url, "ARIVO_TEST_PORT": str(free_port()),
+                                  "ARIVO_BUILD_COMMAND": build_command(marker),
+                                  "ARIVO_BUILD_HOLD": str(marker)},
+                check=True,
+                timeout=360,
+            )
+
+
+def main(mode="all"):
     require_guest()
     panel = connect()
     with tempfile.TemporaryDirectory() as loc:
@@ -352,17 +370,7 @@ def main():
                 worker.start()
                 try:
                     url = f"https://localhost:{server.server_port}"
-                    lifecycle(panel, url)
-                    if os.environ.get("ARIVO_INSTALLED_UI") == "yes":
-                        with hold_build() as marker:
-                            subprocess.run(
-                                ["node", "tests/installed_browser.cjs"],
-                                env=os.environ | {"ARIVO_EXAMPLES": url, "ARIVO_TEST_PORT": str(free_port()),
-                                                  "ARIVO_BUILD_COMMAND": build_command(marker),
-                                                  "ARIVO_BUILD_HOLD": str(marker)},
-                                check=True,
-                                timeout=360,
-                            )
+                    run_scenarios(panel, url, mode)
                 finally:
                     server.shutdown()
                     worker.join()
@@ -372,4 +380,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", choices=("all", "browser", "compose"), default="all")
+    main(parser.parse_args().mode)

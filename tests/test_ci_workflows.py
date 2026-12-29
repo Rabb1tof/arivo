@@ -1,9 +1,13 @@
-"""Static checks for CI trust boundaries. No tokens or workflow commands are used."""
+"""Check CI structure and the predecessor guard with a credential-free fixture."""
 
+import hashlib
+import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import yaml
@@ -47,30 +51,75 @@ class Workflows(unittest.TestCase):
         self.assertEqual(set(matrix["arch"]), {"x86_64", "aarch64"})
         self.assertEqual(set(matrix["baseline"]), {"v0.3.3", "v0.14.0-rc.1"})
 
-    def test_release_artifacts_are_available_before_native_upgrade(self):
+    def test_predecessor_and_release_build_independently_on_matching_runners(self):
         jobs = CI["jobs"]
         for arch, suffix in (("x86_64", ""), ("aarch64", "-arm")):
             build = jobs["build" + suffix]
             self.assertEqual(build["env"]["ARCH"], arch)
+            self.assertEqual(build["needs"], "revision")
             self.assertNotIn("build_baseline.sh", str(build))
             self.assertIn("tests/load_scenarios.py", str(build))
             self.assertIn("arivo-linux-", str(build))
+            producer = jobs["dependencies" + suffix]
+            self.assertEqual(producer["needs"], "revision")
+            self.assertEqual(producer["runs-on"], build["runs-on"])
+            self.assertEqual(producer["env"]["ARCH"], arch)
+            self.assertIn("tests/audit_proxies.py", str(producer))
+            self.assertIn("tests/build_baseline.sh", str(producer))
+            self.assertIn("cargo fetch --locked", str(producer))
+            self.assertIn("prior_sha256", producer["outputs"])
             native = jobs["native-upgrade" + suffix]
-            self.assertEqual(native["needs"], ["revision", "build" + suffix])
+            self.assertEqual(native["needs"], ["revision", "build" + suffix, "dependencies" + suffix])
             self.assertEqual(native["runs-on"], build["runs-on"])
+            self.assertEqual(native["env"]["ARCH"], arch)
+            self.assertIn(f"needs.dependencies{suffix}.outputs.prior_sha256", native["env"]["PRIOR_SHA256"])
+            self.assertNotIn("build_baseline.sh", str(native))
+            self.assertNotIn("cargo ", str(native))
+            prior = "arivo-prior-${{ env.ARCH }}"
+            for job, action in [(producer, "upload"), (native, "download")]:
+                transfers = [step["with"] for step in job["steps"]
+                             if step.get("uses", "").startswith(f"actions/{action}-artifact@")
+                             and step["with"].get("name") == prior]
+                self.assertEqual(len(transfers), 1)
+                self.assertNotIn("run-id", transfers[0])
+                self.assertNotIn("dist", transfers[0]["path"])
+            self.assertNotIn("arivo-prior", str(jobs["release"]))
+            self.assertIn("arivo-linux-*", str(jobs["release"]))
             self.assertIn("tests/lab_upgrade.py", str(native))
-            self.assertIn("sha256sum -c arivo.sha256", str(native))
-        self.assertEqual(jobs["install"]["needs"], ["revision", "build"])
+            self.assertEqual(str(native).count("sha256sum -c arivo.sha256"), 2)
+        self.assertEqual(jobs["install"]["needs"], ["revision", "build", "lab-tools"])
+
+    @unittest.skipUnless(sys.platform == "linux", "the native jobs run on Linux")
+    def test_prior_is_checked_before_it_becomes_executable(self):
+        steps = CI["jobs"]["native-upgrade"]["steps"]
+        check = next(s["run"] for s in steps if s.get("name") == "Verify synthetic predecessor")
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "prior"
+            path.mkdir()
+            binary = path / "arivo-prior"
+            binary.write_bytes(b"fixture")
+            env = dict(PATH=os.defpath, ARCH=platform.machine(), RUNNER_TEMP=work,
+                       PRIOR_SHA256=hashlib.sha256(binary.read_bytes()).hexdigest())
+            for case, changes in (("foreign architecture", {"ARCH":"other"}),
+                                  ("missing digest", {"PRIOR_SHA256":""}),
+                                  ("damaged file", {"PRIOR_SHA256":"0"*64}),
+                                  ("original", {})):
+                with self.subTest(case=case):
+                    result = subprocess.run(["bash", "-e", "-c", check], cwd=work,
+                                            env=env | changes, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode == 0, not changes)
+                    self.assertEqual(os.access(binary, os.X_OK), not changes)
 
     def test_both_binaries_run_every_install_group_and_proxy(self):
         jobs = CI["jobs"]
-        required = {"apps", "server", "data", "ssh", "proxy-none", "proxy-caddy", "proxy-traefik"}
+        required = {"apps", "server", "lifecycle", "data", "ssh", "proxy-none", "proxy-caddy", "proxy-traefik"}
         for job, parts in (("install", required), ("coverage-tests", required | {"core", "browser"})):
             strategy = jobs[job]["strategy"]
             suites = strategy["matrix"]["suite"]
             self.assertEqual(strategy["fail-fast"], "false")
             self.assertCountEqual(suites, parts)
-        self.assertEqual(jobs["coverage-tests"]["needs"], ["revision", "coverage-build"])
+            self.assertLessEqual(int(strategy["max-parallel"]), 6 if job == "coverage-tests" else 5)
+        self.assertEqual(jobs["coverage-tests"]["needs"], ["revision", "coverage-build", "lab-tools"])
         self.assertEqual(jobs["coverage"]["needs"], ["revision", "coverage-build", "coverage-tests"])
         self.assertNotIn("arivo-linux-", str(jobs["coverage-tests"]))
         self.assertNotIn("arivo-instrumented", str(jobs["install"]))
@@ -83,15 +132,37 @@ class Workflows(unittest.TestCase):
         calls = re.findall(r"^\s*(?:run_lab (\w+) )?(?:/usr/bin/)?python3 -u tests/lab_(\w+)\.py",
                            source, re.M)
         expected = {
-            "apps": "services ports monitoring stream deploy domains remove_instance access examples",
-            "server": "catalog maintenance systemd control git ssh_git cleanup external registry",
+            "apps": "services ports monitoring stream deploy examples",
+            "lifecycle": "domains remove_instance access examples external",
+            "server": "catalog maintenance systemd control git ssh_git cleanup registry",
             "data": "clients migration backup network_templates",
             "ssh": "os_access ssh_keys ssh_terminal linux_accounts",
-            "": "bootstrap lan ssh_config uninstall panel_container",
+            "": "bootstrap lan ssh_config examples uninstall panel_container",
         }
         self.assertEqual({group for group, _ in calls}, set(expected))
         for group, scripts in expected.items():
             self.assertEqual([name for key, name in calls if key == group], scripts.split())
+        self.assertIn("run_lab apps python3 -u tests/lab_examples.py browser", source)
+        self.assertIn("run_lab lifecycle python3 -u tests/lab_examples.py compose", source)
+        self.assertEqual(source.count("tests/lab_examples.py"), 3)
+
+    def test_lab_packages_come_from_the_same_run(self):
+        jobs = CI["jobs"]
+        self.assertEqual(jobs["lab-tools"]["needs"], "revision")
+        for key in ["install", "coverage-tests"]:
+            downloads = [step for step in jobs[key]["steps"]
+                         if step.get("with", {}).get("name") == "arivo-lab-tools"]
+            self.assertEqual(len(downloads), 1)
+            self.assertTrue(downloads[0]["uses"].startswith("actions/download-artifact@"))
+            self.assertNotIn("run-id", downloads[0]["with"])
+            self.assertIn("tests/ci_packages.sh", str(jobs[key]))
+        self.assertNotIn("apt-get download busybox", Path(__file__).with_name("ci_install.sh").read_text())
+
+    def test_both_rust_runs_keep_single_threaded_processes(self):
+        for name in ("quality", "coverage-tests"):
+            self.assertEqual(CI["jobs"][name]["env"]["RUST_TEST_THREADS"], "1")
+        self.assertIn("ci_rust.py", str(CI["jobs"]["quality"]))
+        self.assertIn("ci_rust.py", Path(__file__).with_name("coverage.sh").read_text())
 
     def test_new_ssh_controls_and_isolated_coverage_remain_in_the_gate(self):
         tests = Path(__file__).parent

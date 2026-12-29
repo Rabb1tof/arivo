@@ -51,6 +51,8 @@ class Panel:
         action = body.get("action") if op == "lifecycle" and isinstance(body, dict) else op
         kind = {"deploy": "launch", "start": "launch", "restart": "launch",
                 "stop": "stop", "remove-instance": "stop"}.get(action) if isinstance(action, str) else None
+        if isinstance(op, str) and op.startswith("backup-"):
+            kind = "backup"
         with measure(kind):
             return self.send("nodes/local/" + op, body, expected, **kw)
 

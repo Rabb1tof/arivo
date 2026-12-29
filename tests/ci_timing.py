@@ -36,6 +36,13 @@ def stop_counts(events):
             "sigkill": sum(row.strip() in ("kill 9", "kill SIGKILL") for row in rows)}
 
 
+def record_duration(name, seconds):
+    if directory:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{name}-{os.getpid()}.json").write_text(
+            json.dumps({"suite": name, "wall": round(seconds, 3)}))
+
+
 def save(name):
     row = {"suite": name, "wall": round(time.monotonic() - started, 3),
            "cpu": round(time.process_time() - started_cpu, 3),
@@ -75,6 +82,11 @@ if __name__ == "__main__":
             cells = [row.get(k, "—") for k in ("suite", "wall", "cpu", "http", "commands", "launch", "stop")]
             print("|", " | ".join(map(str, [*cells, pairs, row.get("sigkill", "—")])), "|")
         print("\nЗапуск и остановка входят в HTTP. Время операций может пересекаться.")
+        details = ("docker", "git", "git_compose", "playwright", "backup", "ssh_expiry", "pam_ready", "pam_cleanup")
+        for row in rows:
+            parts = [f"{key} {row[key]} с" for key in details if key in row]
+            if parts:
+                print(f"\n- {row['suite']} · " + " · ".join(parts))
 elif directory:
     # Import probes and inline helpers can set argv without running that file.
     suite = Path(getattr(sys.modules["__main__"], "__file__", "") or "").stem
