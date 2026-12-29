@@ -82,6 +82,52 @@ fn tls(dir: &Path, names: &[&str]) -> Result<Certificates> {
 }
 
 #[test]
+fn log_migration_waits_for_confirmed_capture_change_or_required_restart() -> Result<()> {
+    let mut desired = json!({"entryPoints":{"web":{"address":":80"}}});
+    crate::requests::proxy::traefik(&mut desired, false);
+    let mut old = desired.clone();
+    let fields = old["accessLog"]["fields"]["names"].as_object_mut().unwrap();
+    fields.remove("RouterName");
+    fields.remove("entryPointName");
+    fields.insert("RequestPort".into(), json!("keep"));
+    fields.insert("RequestScheme".into(), json!("keep"));
+    let snapshot = Snapshot {
+        startup: Some(serde_json::to_vec(&old)?),
+        rules: None,
+    };
+    let mut same = desired.clone();
+    snapshot.defer_log_migration(&mut same);
+    assert_eq!(same, old);
+    let mut disabled = desired.clone();
+    disabled.as_object_mut().unwrap().remove("accessLog");
+    snapshot.defer_log_migration(&mut disabled);
+    assert!(disabled.get("accessLog").is_none());
+    let off = Snapshot {
+        startup: Some(serde_json::to_vec(&disabled)?),
+        rules: None,
+    };
+    let mut reenabled = desired.clone();
+    off.defer_log_migration(&mut reenabled);
+    assert_eq!(reenabled, desired);
+    let mut restart = desired.clone();
+    restart["entryPoints"]["web"]["address"] = json!(":8080");
+    snapshot.defer_log_migration(&mut restart);
+    assert_eq!(restart["accessLog"], desired["accessLog"]);
+    let mut with_client = desired.clone();
+    crate::requests::proxy::traefik(&mut with_client, true);
+    snapshot.defer_log_migration(&mut with_client);
+    assert_eq!(
+        with_client["accessLog"]["fields"]["names"]["RouterName"],
+        "keep"
+    );
+    assert_eq!(
+        with_client["accessLog"]["fields"]["headers"]["names"]["User-Agent"],
+        "keep"
+    );
+    Ok(())
+}
+
+#[test]
 fn tls_rules_load_without_delay_and_only_the_throttle_migration_can_defer_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = route("site.example.org", "127.0.0.1:8080");
@@ -177,7 +223,7 @@ fn active_sites_share_https_with_exact_sni_without_fallback() -> Result<()> {
         config.rules["tcp"]["services"]["r1"]["loadBalancer"]["servers"],
         json!([{"address":"[::1]:8700"}])
     );
-    let http = &config.rules["http"]["routers"]["r0-0"];
+    let http = &config.rules["http"]["routers"][router_name(&app, "secure", "")];
     assert_eq!(http["entryPoints"], matcher["entryPoints"]);
     assert_eq!(http["tls"]["certResolver"], "arivo");
     assert!(!config.rules["http"].to_string().contains("sni.example.org"));
@@ -203,7 +249,8 @@ fn active_sites_share_https_with_exact_sni_without_fallback() -> Result<()> {
         ":18080"
     );
     assert_eq!(
-        ports.rules["http"]["routers"]["r0-0"]["middlewares"],
+        ports.rules["http"]["routers"][router_name(&route(":18080", &app.target), "port18080", "")]
+            ["middlewares"],
         json!(["authenticate", "cookies", "strip"])
     );
     Ok(())
@@ -485,7 +532,10 @@ async fn traefik_live() -> Result<()> {
         alias,
         alias_app,
         tcp,
-        route(":18080", &app.target),
+        Route {
+            instance: "second:prod".into(),
+            ..route(":18080", &app.target)
+        },
         app,
     ]);
     let hosts = ["panel.test", "alias.test", "web.test", "app.test"];
@@ -594,6 +644,13 @@ async fn traefik_live() -> Result<()> {
             .await?,
         "app / own=keep"
     );
+    let access = fs::read_to_string(&requests)?;
+    let event = access
+        .lines()
+        .filter_map(|row| crate::requests::proxy::parse(row, &all, false, &config.startup))
+        .find(|e| e.port == Some(18080) && e.host == "panel.test")
+        .context("Missing Traefik port request")?;
+    assert_eq!(event.instance, "second:prod");
     assert_eq!(
         http.get(&direct)
             .header("Cookie", "arivo_ab=hidden")
@@ -657,7 +714,8 @@ async fn traefik_live() -> Result<()> {
     );
     assert_eq!(process.id(), pid);
     let mut bad = changed.clone();
-    bad["http"]["routers"]["r0-0"]["rule"] = json!("Host(");
+    let invalid = router_name(&all["app.test"], "secure", "");
+    bad["http"]["routers"][&invalid]["rule"] = json!("Host(");
     write_atomic(&file, serde_json::to_vec(&bad)?, 0o600)?;
     let mut rejected = false;
     for _ in 0..50 {
@@ -669,7 +727,7 @@ async fn traefik_live() -> Result<()> {
             .await?
             .json()
             .await?;
-        if raw["routers"]["r0-0@file"]["status"] == "disabled" {
+        if raw["routers"][format!("{invalid}@file")]["status"] == "disabled" {
             assert!(accepted(&bad, &raw).is_err());
             rejected = true;
             break;

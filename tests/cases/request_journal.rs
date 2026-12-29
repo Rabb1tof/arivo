@@ -197,6 +197,140 @@ async fn a_failed_flush_or_manual_clear_preserves_the_pending_batch() -> Result<
 }
 
 #[tokio::test]
+async fn increasing_only_retention_keeps_in_flight_requests() -> Result<()> {
+    for (days, mib, enabled, keep) in [
+        (14, 100, true, true),
+        (7, 200, true, true),
+        (14, 200, true, true),
+        (3, 100, true, false),
+        (7, 50, true, false),
+        (14, 200, false, false),
+    ] {
+        let (log, db, _) = loaded().await?;
+        let pending = log.clone();
+        let (start, ready) = tokio::sync::oneshot::channel();
+        let (release, end) = tokio::sync::oneshot::channel();
+        let capture = tokio::spawn(async move {
+            capture(&pending, sample(), async {
+                identity("during-change");
+                start.send(()).unwrap();
+                end.await.unwrap();
+                axum::response::Response::new(axum::body::Body::empty())
+            })
+            .await
+        });
+        ready.await?;
+        let mut next = log.active.read().unwrap().settings.clone();
+        next.days = days;
+        next.mib = mib;
+        next.enabled = enabled;
+        log.call(
+            &db,
+            &Client(None),
+            "access-log-save",
+            json!({"settings":next,"confirm":true}),
+        )
+        .await?;
+        release.send(()).unwrap();
+        assert!(capture.await?.status().is_success());
+        let rows = log
+            .call(&db, &Client(None), "access-log", json!({}))
+            .await?;
+        assert_eq!(
+            rows["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["actor"] == "during-change"),
+            keep
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn domain_view_ignores_dedicated_ports_and_unknown_projects_after_global_collection()
+-> Result<()> {
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    let settings = Settings {
+        enabled: true,
+        proxy: true,
+        ..Default::default()
+    };
+    db.save("request-policy", &settings).await?;
+    let log = Journal::default();
+    log.start(db.clone(), Client(None)).await?;
+    for (instance, port_route) in [
+        ("first:prod", false),
+        ("second:prod", true),
+        ("@unknown", false),
+    ] {
+        log.accept(Event {
+            origin: "traefik".into(),
+            instance: instance.into(),
+            host: "app.example.org".into(),
+            port_route,
+            ..sample()
+        });
+    }
+    let all = log
+        .call(&db, &Client(None), "access-log", json!({}))
+        .await?;
+    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+    let domain = log
+        .call(
+            &db,
+            &Client(None),
+            "access-log",
+            json!({"host":"app.example.org"}),
+        )
+        .await?;
+    assert_eq!(domain["items"].as_array().unwrap().len(), 1);
+    assert_eq!(domain["items"][0]["instance"], "first:prod");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_project_filter_never_admits_a_delayed_proxy_event_from_the_old_scope()
+-> Result<()> {
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    let mut settings = Settings {
+        enabled: true,
+        proxy: true,
+        projects: vec!["old".into()],
+        ..Default::default()
+    };
+    db.save("request-policy", &settings).await?;
+    let log = Journal::default();
+    log.start(db.clone(), Client(None)).await?;
+    settings.projects = vec!["new".into()];
+    log.call(
+        &db,
+        &Client(None),
+        "access-log-save",
+        json!({"settings":settings,"confirm":true}),
+    )
+    .await?;
+    let cutoff = db.load::<i64>("request-proxy-through").await?.unwrap();
+    let reloaded = Journal::default();
+    reloaded.start(db.clone(), Client(None)).await?;
+    for ts in [cutoff - 1, cutoff, cutoff + 1] {
+        reloaded.accept(Event {
+            origin: "traefik".into(),
+            instance: "new:prod".into(),
+            ts,
+            ..sample()
+        });
+    }
+    let reply = reloaded
+        .call(&db, &Client(None), "access-log", json!({}))
+        .await?;
+    assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["items"][0]["ts"], cutoff + 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn in_flight_panel_calls_and_delayed_proxy_rows_cannot_undo_a_reset() -> Result<()> {
     for clear in [true, false] {
         let (log, db, reset) = loaded().await?;
@@ -432,6 +566,7 @@ async fn failed_reset_compensates_a_proxy_switch_even_if_the_http_client_leaves(
                 let task: Task = serde_json::from_slice(&read_packet(&mut socket).await?)?;
                 let Task::Observe {
                     settings,
+                    filter: None,
                     user_agent,
                     user_agent_raw: false,
                 } = task

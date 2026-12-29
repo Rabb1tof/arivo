@@ -31,8 +31,13 @@ const name = (id) => id.replace(':', ' / ');
 const order = (a, b) => b.created - a.created;
 const supported = (info) => info.backup_protocol === 2 && info.data_verification === true;
 const upgrade =
-  'Обновите агент Arivo до 0.18.0-rc.2 или новее. До обновления доступен просмотр прежних копий.';
+  'Обновите агент и исполнитель Arivo на сервере для защиты копий при восстановлении индекса. До обновления доступен просмотр прежних копий.';
 const trimWarning = 'Очистка старых снимков не завершена. Повторите только очистку.';
+const needsReview = (copy) => !!(copy?.uncertain || copy?.indexPending);
+const indexWarning = (snapshot) =>
+  'Снимок ' +
+  snapshot +
+  ' записан. Обновите список для сверки индекса. Повторно создавать копию не нужно.';
 
 // Keep a confirmed copy independent of the dialog, but never start a second
 // action under a different server selection or a new login in the same tab.
@@ -54,8 +59,10 @@ function updateCopy(copy, message, busy = false) {
     notice.hidden = !message;
     notice.textContent = message;
     notice.classList.toggle('gold', !busy);
-    const action = $('#view [data-action=backup-start]');
-    if (action) action.disabled = busy || !!copy.uncertain;
+    for (const action of document.querySelectorAll(
+      '#view [data-action=backup-start], #view [data-action=backup-restore]',
+    ))
+      action.disabled = busy || (!!message && needsReview(copy));
   }
 }
 
@@ -72,7 +79,7 @@ function reviewUnknown(origin, copy) {
   dialog(
     origin.title('Сверьте результат'),
     html`<p class="break"><b>${name(copy.id)}</b></p>
-      <p class="gold" role="status">${copy.message}</p>
+      <p class="gold break" role="status">${copy.message}</p>
       ${button('backup-finish', 'К списку копий', { id: copy.id, kind: 'primary' })}`,
   );
   $('#modal [data-action=backup-finish]').focus();
@@ -80,9 +87,11 @@ function reviewUnknown(origin, copy) {
 
 function unconfirmed(origin, form, copy) {
   copy.uncertain = true;
-  const warning = copy.snapshot
-    ? 'Результат проверки неизвестен. Нажмите «Обновить список», сверьте отметку снимка и тестовые инстансы.'
-    : 'Результат создания неизвестен. Нажмите «Обновить список», сверьте последний снимок и состояние приложения.';
+  const warning =
+    (copy.indexPending ? indexWarning(copy.snapshot) + ' ' : '') +
+    (copy.snapshot
+      ? 'Результат проверки неизвестен. Нажмите «Обновить список», сверьте отметку снимка и тестовые инстансы.'
+      : 'Результат создания неизвестен. Нажмите «Обновить список», сверьте последний снимок и состояние приложения.');
   updateCopy(copy, warning);
   if (origin.current(form) && $('#modal').open) reviewUnknown(origin, copy);
   else notifyCopy(copy, warning);
@@ -288,16 +297,20 @@ export async function backups(signal) {
   const confirmed =
     copy?.snapshot &&
     !copy.busy &&
-    !copy.uncertain &&
+    !needsReview(copy) &&
     rows.some((r) => r.snapshot === copy.snapshot && r.checked);
   const sameDestination = copy?.destination === info.destination;
   const message = sameDestination
     ? (!confirmed && copy?.message) || ''
-    : copy?.uncertain
-      ? 'Результат для прежнего хранилища неизвестен. Сверьте его снимки и журнал сервера. Для работы с текущим хранилищем нажмите «Обновить список».'
-      : copy?.busy
-        ? 'Дождитесь завершения операции в прежнем хранилище.'
-        : '';
+    : copy?.indexPending
+      ? 'В прежнем хранилище записан снимок ' +
+        copy.snapshot +
+        '. Сверьте его индекс отдельно. Для работы с текущим хранилищем нажмите «Обновить список».'
+      : copy?.uncertain
+        ? 'Результат для прежнего хранилища неизвестен. Сверьте его снимки и журнал сервера. Для работы с текущим хранилищем нажмите «Обновить список».'
+        : copy?.busy
+          ? 'Дождитесь завершения операции в прежнем хранилище.'
+          : '';
   const notice =
     id && !readOnly
       ? html`<small
@@ -313,7 +326,7 @@ export async function backups(signal) {
   const controls =
     current && !readOnly && info.settings && info.installed && ready
       ? html`<div class="actions">
-          ${button('backup-start', 'Создать копию', { kind: 'primary', symbol: 'plus', id, disabled: !!copy?.busy || !!copy?.uncertain })}${button('backup-schedule', 'По расписанию', { id })}
+          ${button('backup-start', 'Создать копию', { kind: 'primary', symbol: 'plus', id, disabled: !!copy?.busy || needsReview(copy) })}${button('backup-schedule', 'По расписанию', { id })}
         </div>`
       : '';
   const row = (r) =>
@@ -334,7 +347,7 @@ export async function backups(signal) {
         ${r.protected ? html`<small>Сохранена сверх лимита до проверки более новой копии.</small>` : ''}
         ${r.retention_pending && current && r.lineage === current.runtime?.lineage ? html`<small class="gold" role="status">${trimWarning}</small>${!readOnly && ready ? button('backup-trim', 'Повторить очистку старых снимков', { id: r.snapshot }) : ''}` : ''}
       </div>
-      ${readOnly || !ready ? '' : button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, disabled: !!copy?.uncertain, title: 'Восстановить для проверки от ' + stamp(r.created) })}
+      ${readOnly || !ready ? '' : button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, disabled: !!copy?.busy || needsReview(copy), title: 'Восстановить для проверки от ' + stamp(r.created) })}
     </div>`;
   const older = next != null && next > offset && next < total;
   const navigation =
@@ -349,7 +362,7 @@ export async function backups(signal) {
       ${readOnly ? html`<small>Доступен просмотр резервных копий. Для проверки восстановления обратитесь к владельцу сервера.</small>` : ''}
       ${info.installed && !modern(info) ? html`<p class="gold">Обновите агент Arivo на сервере. Старая версия может показывать неполный список и удалять последнюю проверенную копию при достижении лимита.</p>` : ''}
       ${info.installed && !supported(info) ? html`<p class="gold">${upgrade}</p>` : ''}
-      ${info.index_error ? html`<p class="gold">Список копий повреждён. Архивы сохранены. ${readOnly ? 'Попросите владельца обновить список.' : 'Нажмите «Обновить список», чтобы восстановить индекс.'}</p>` : ''}
+      ${info.index_error ? html`<p class="gold">Индекс копий требует сверки. ${readOnly ? 'Попросите владельца обновить список.' : 'Нажмите «Обновить список», чтобы свериться с хранилищем.'}</p>` : ''}
       <div class="${readOnly ? 'col' : 'split setup'}">
         ${!info.settings && !readOnly ? setup(info) : ''}
         ${card(
@@ -378,7 +391,7 @@ export async function backups(signal) {
                     copyDate(checked),
                   ],
                 ])}
-                ${summary?.protected ? html`<small>Ранее проверенная копия занимает дополнительное место сверх лимита. Arivo сохранит её до успешной проверки более новой.</small>` : ''}
+                ${summary?.history_uncertain ? html`<small class="gold">История проверок неполная. Автоматическая очистка затронутых копий приостановлена. Проверьте восстановление более новой копии этой установки.</small>` : summary?.protected ? html`<small>Ранее проверенная копия занимает дополнительное место сверх лимита. Arivo сохранит её до успешной проверки более новой.</small>` : ''}
                 ${notice}${controls}
                 ${!current && !readOnly ? html`<small>Остались только копии. Для тестового запуска нужны исходные образы Docker на этом сервере.</small>` : ''}
               </div>`,
@@ -497,11 +510,51 @@ on('backup-read', async (_, action) => {
   const origin = originOf(action);
   const key = copyKey(origin.node, $('#backup-progress')?.dataset.id);
   const pending = copies.get(key);
-  const review = pending?.uncertain;
-  const latest = await mutate('backup-refresh', {}, origin.node);
-  if (!origin.current(action)) return;
+  if (pending?.busy) return toast(pending.message);
+  const review = needsReview(pending);
+  let latest = await mutate('backup-refresh', {}, origin.node);
+  if (!origin.ready() || copies.get(key) !== pending) return;
   if (latest?.index_error) throw Error('Не удалось сверить индекс хранилища.');
-  if (review && copies.get(key) === pending) copies.delete(key);
+  if (pending?.indexPending && !pending.busy) {
+    // Refresh returns the first page for the whole server. A successful
+    // read of other snapshots says nothing about this particular receipt.
+    const found = (reply) =>
+      reply?.destination === pending.destination &&
+      !reply.index_error &&
+      reply.items?.some((row) => row.id === pending.id && row.snapshot === pending.snapshot);
+    if (!found(latest) && latest?.destination === pending.destination) {
+      latest = await call(
+        'backup-status',
+        { id: pending.id, snapshot: pending.snapshot, limit: 1 },
+        undefined,
+        origin.node,
+      );
+      if (!origin.ready() || copies.get(key) !== pending) return;
+    }
+    if (!found(latest)) {
+      const reason =
+        latest?.destination === pending.destination
+          ? 'Снимок пока не найден в индексе.'
+          : 'Настройки хранилища изменились. Проверьте прежнее хранилище.';
+      let confirmation;
+      confirmAction(
+        origin.title('Сверьте сохранённый снимок'),
+        html`<span class="break">${name(pending.id)} · ${pending.snapshot}</span> <br />${reason}
+          Новая копия может повторно остановить приложение. Разрешить её создание в этой вкладке?
+          Для запуска потребуется отдельное подтверждение.`,
+        'Разрешить новую копию',
+        () => {
+          if (!origin.current(confirmation) || !$('#modal').open || copies.get(key) !== pending)
+            return;
+          updateCopy(pending, '');
+          refresh();
+        },
+      );
+      confirmation = $('#modal [data-action=confirm]');
+      return;
+    }
+  }
+  if (review && !pending.busy) copies.delete(key);
   toast(review ? 'Список обновлён. Сверьте снимки и журнал сервера.' : 'Список обновлён');
   refresh();
 });
@@ -674,7 +727,7 @@ on('backup-start', async (id, action) => {
   const origin = originOf(action);
   const pending = copies.get(copyKey(origin.node, id));
   if (pending?.busy) return toast(pending.message);
-  if (pending?.uncertain) return reviewUnknown(origin, pending);
+  if (needsReview(pending)) return reviewUnknown(origin, pending);
   const target = await inspectBackup(origin.node, id);
   if (origin.ready()) prepareCopy(origin, id, target);
 });
@@ -687,13 +740,14 @@ function retryCheck(origin, id, saved, reason) {
     form(
       'backup-recover',
       html`<p class="break">${name(id)} · ${stamp(saved.created)}</p>
-        <p class="gold break">Восстановление не подтверждено. ${reason}</p>
+        ${saved.index_pending ? html`<p class="gold break">${indexWarning(saved.snapshot)}</p>` : ''}
+        ${reason ? html`<p class="gold break">Восстановление не подтверждено. ${reason}</p>` : ''}
         <small>Проверим тот же снимок в отдельной сети. Рабочее приложение продолжит работу.</small>
         ${saved.retention_pending ? html`<small class="gold">${trimWarning}</small>` : ''}
         <input type="hidden" name="instance" value="${id}" />
         <span role="status"></span>
         ${button('backup-finish', 'К списку копий', { id })}`,
-      'Повторить проверку',
+      saved.index_pending ? 'Сверить и проверить снимок' : 'Повторить проверку',
       saved.snapshot,
     ),
   );
@@ -723,7 +777,7 @@ onForm('backup-create', async (d, f, id) => {
   )
     return prepareCopy(origin, id, current, true);
   if (copies.get(key)?.busy) throw Error('Копирование уже выполняется.');
-  if (copies.get(key)?.uncertain) return reviewUnknown(origin, copies.get(key));
+  if (needsReview(copies.get(key))) return reviewUnknown(origin, copies.get(key));
   const copy = { node, id, key, destination: expected.destination };
   copies.set(key, copy);
   const active = () => copies.get(key) === copy && signedIn();
@@ -740,9 +794,18 @@ onForm('backup-create', async (d, f, id) => {
     if (saved?.id !== id || !/^[0-9a-f]{64}$/.test(saved?.snapshot || ''))
       throw Error('Нет номера снимка.');
     copy.snapshot = saved.snapshot;
+    copy.indexPending = saved.index_pending === true;
+    if (copy.indexPending && !d.verify) {
+      const warning = indexWarning(saved.snapshot);
+      updateCopy(copy, warning);
+      if (visible()) retryCheck(origin, id, saved);
+      else notify(warning);
+      return;
+    }
     if (d.verify) {
       if (copy.switched || node !== state.node || restricted()) {
         const warning =
+          (copy.indexPending ? indexWarning(saved.snapshot) + ' ' : '') +
           'Проверка не запущена после смены сервера или доступа. Выберите «Восстановить для проверки» у копии от ' +
           stamp(saved.created) +
           '.';
@@ -762,7 +825,13 @@ onForm('backup-create', async (d, f, id) => {
         node,
       );
       if (!active()) return;
-      if (!verified.result?.data_verified)
+      if (
+        verified.result?.data_verified !== true ||
+        verified.item?.id !== id ||
+        verified.item.snapshot !== saved.snapshot ||
+        !Number.isSafeInteger(verified.item.checked) ||
+        verified.item.checked <= 0
+      )
         throw Error('Сервер не подтвердил восстановление данных.');
       if (verified.item) saved = verified.item;
     }
@@ -770,7 +839,9 @@ onForm('backup-create', async (d, f, id) => {
     if (!active()) return;
     if (unknownOutcome(e)) return unconfirmed(origin, f, copy);
     if (copy.snapshot) {
-      const warning = 'Копия сохранена. Повторите проверку снимка от ' + stamp(saved.created) + '.';
+      const warning = copy.indexPending
+        ? indexWarning(saved.snapshot)
+        : 'Копия сохранена. Повторите проверку снимка от ' + stamp(saved.created) + '.';
       updateCopy(copy, warning);
       if (visible()) retryCheck(origin, id, saved, e.message);
       else notify(warning);
@@ -846,7 +917,7 @@ on('backup-restore', async (snapshot, action) => {
   const row = action.closest('[data-ephemeral]').dataset;
   const creating = copies.get(copyKey(origin.node, row.instance));
   if (creating?.busy) return toast(creating.message);
-  if (creating?.uncertain) return reviewUnknown(origin, creating);
+  if (needsReview(creating)) return reviewUnknown(origin, creating);
   const isolated = row.ephemeral === 'yes';
   const info = await call(
     'backup-status',
@@ -900,12 +971,18 @@ onForm('backup-recover', async (d, f, snapshot) => {
   const key = copyKey(origin.node, d.instance);
   const previous = copies.get(key);
   if (previous?.busy) return toast(previous.message);
-  if (previous?.uncertain) return reviewUnknown(origin, previous);
+  if (
+    previous?.uncertain ||
+    (previous?.indexPending &&
+      (previous.snapshot !== snapshot || previous.destination !== origin.destination))
+  )
+    return reviewUnknown(origin, previous);
   const copy = {
     key,
     node: origin.node,
     id: d.instance,
     snapshot,
+    indexPending: previous?.indexPending && previous.snapshot === snapshot,
     destination: origin.destination,
   };
   copies.set(key, copy);
@@ -925,11 +1002,18 @@ onForm('backup-recover', async (d, f, snapshot) => {
       },
       origin.node,
     ));
-    if (!result?.data_verified) throw Error('Сервер не подтвердил восстановление данных.');
+    if (
+      result?.data_verified !== true ||
+      item?.id !== d.instance ||
+      item.snapshot !== snapshot ||
+      !Number.isSafeInteger(item.checked) ||
+      item.checked <= 0
+    )
+      throw Error('Сервер не подтвердил восстановление данных.');
   } catch (error) {
     if (copies.get(key) !== copy || !signedIn()) return;
     if (unknownOutcome(error)) return unconfirmed(origin, f, copy);
-    updateCopy(copy, '');
+    updateCopy(copy, copy.indexPending ? indexWarning(snapshot) : '');
     if (origin.current(f) && $('#modal').open) throw error;
     return notifyCopy(copy, 'Не удалось проверить восстановление. Сверьте журнал сервера.');
   } finally {

@@ -452,10 +452,7 @@ fn apt_lock(base: &Path) -> Result<fs::File> {
     lock.l_type = libc::F_WRLCK as _;
     lock.l_whence = libc::SEEK_SET as _;
     let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
-    ensure!(
-        result == 0,
-        "Кэш APT занят. Дождитесь окончания работы с пакетами и повторите просмотр"
-    );
+    ensure!(result == 0, super::Failure::AptBusy);
     Ok(fd)
 }
 
@@ -479,7 +476,12 @@ fn checked(
     Ok((dir, file))
 }
 
-pub(super) fn remove(base: &Path, items: &[Candidate], deadline: Option<i64>) -> Result<bool> {
+pub(super) fn remove(
+    base: &Path,
+    items: &[Candidate],
+    deadline: Option<i64>,
+    started: &mut bool,
+) -> Result<bool> {
     let files = items.iter().filter(|c| c.kind > JOURNAL);
     if files.clone().next().is_none() {
         return Ok(true);
@@ -500,6 +502,7 @@ pub(super) fn remove(base: &Path, items: &[Candidate], deadline: Option<i64>) ->
     for c in files {
         let (_dir, file) = checked(base, c, &busy, &mounts)?;
         fs::remove_file(file).with_context(|| format!("Не удалось удалить {}", c.name))?;
+        *started = true;
     }
     Ok(true)
 }

@@ -1,7 +1,7 @@
 //! Evaluate local facts without opening a connection, guessing credentials
 //! or forwarding raw authentication logs.
 use crate::{
-    broker::{output, program, security_event},
+    broker::{output, program, security_event, ssh_journal},
     runtime,
 };
 use anyhow::{Context, Result, ensure};
@@ -147,7 +147,7 @@ fn recent(raw: &[u8], q: &Query) -> Vec<Value> {
         // The port in OpenSSH's 'from ... port' message is the client's
         // ephemeral port. It cannot confirm which listener received the call.
         .map(|r|json!({"time":r["ts"],"method":r["method"],"reason":r["reason"],"outcome":r["outcome"]}))
-        .rev().take(10).collect()
+        .take(10).collect()
 }
 
 pub async fn inspect(data: &Value) -> Result<Value> {
@@ -167,18 +167,7 @@ pub async fn inspect(data: &Value) -> Result<Value> {
     cmd.args(["-T", "-C", &criteria]);
     let mut passwd = program("/usr/bin/passwd");
     passwd.args(["--status", "--", &q.user]);
-    let mut journal = program("/usr/bin/journalctl");
-    journal.args([
-        "--no-pager",
-        "--output=json",
-        "--lines=500",
-        "--since=-24h",
-        "--output-fields=MESSAGE",
-        "-u",
-        "ssh.service",
-        "-u",
-        "sshd.service",
-    ]);
+    let mut journal = ssh_journal(500, "-24h", "MESSAGE");
     let (effective, password, history) = tokio::join!(
         output(&mut cmd, 5, 256 * 1024),
         output(&mut passwd, 4, 8192),
@@ -243,6 +232,25 @@ mod tests {
                 .any(|r| r["state"] == "blocked")
         );
     }
+    #[test]
+    fn diagnostics_keep_the_ten_newest_relevant_rows() {
+        let raw = (1..=25)
+            .rev()
+            .map(|i| {
+                json!({
+                    "MESSAGE":"Accepted password for alice from 192.0.2.1 port 5022 ssh2",
+                    "__REALTIME_TIMESTAMP":(i * 1_000_000).to_string()
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = recent(raw.as_bytes(), &query());
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[0]["time"], 25);
+        assert_eq!(rows[9]["time"], 16);
+    }
+
     #[test]
     fn only_returns_sanitized_events_for_this_source_and_login() {
         let lines = [

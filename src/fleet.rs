@@ -98,6 +98,8 @@ impl Authority {
 #[derive(Clone, Serialize, Deserialize)]
 struct Invitation {
     address: String,
+    #[serde(default)]
+    local: bool,
     ca: String,
     secret: String,
     expires: i64,
@@ -135,6 +137,7 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
+const OPERATION_PROTOCOL: u32 = 1;
 
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
@@ -145,6 +148,7 @@ struct Link {
     stop: watch::Sender<bool>,
     logs: std::sync::Mutex<HashMap<u64, mpsc::Sender<Arc<LogFrame>>>>,
     version: String,
+    operation_protocol: u32,
 }
 impl Link {
     fn next_id(&self) -> u64 {
@@ -159,6 +163,7 @@ impl Link {
                 payload,
                 expires_at: now() + 20,
                 accept_progress: kind == "deploy",
+                ..Default::default()
             }))
             .map_err(|_| anyhow::anyhow!("Канал агента занят"))?;
         Ok(())
@@ -173,9 +178,11 @@ impl Link {
             replies.insert(id, reply);
         }
         let seconds = match op {
-            "package-list" | "package-install-plan" | "package-upgrade-plan" | "template-plan" => {
-                220
-            }
+            "package-list"
+            | "package-install-plan"
+            | "package-upgrade-plan"
+            | "package-configure-plan"
+            | "template-plan" => 220,
             "transfer-data" => match crate::util::field(data, "op") {
                 "pull" | "block" | "pulse" => 45,
                 _ => 7500,
@@ -183,7 +190,7 @@ impl Link {
             "care-receipt" => 25,
             "dependency-plan" => 900,
             "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
-            | "package-install" => 7500,
+            | "package-install" | "package-configure" => 7500,
             _ if Node::read_only(op) => 25,
             _ => 900,
         };
@@ -203,7 +210,7 @@ impl Link {
             .and_then(|result| result.context("Связь с агентом потеряна"));
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
-        let mutation = op == "backup-trim"
+        let mutation = matches!(op, "backup-trim" | "package-configure")
             || !matches!(op, "preview" | "detect" | "source-files")
                 && !(op == "service-control" && data["action"] == "check")
                 && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
@@ -363,7 +370,20 @@ impl Fleet {
         link.request("care-receipt", query).await
     }
     pub async fn call(&self, id: &str, op: &str, data: &Value) -> Result<Value> {
-        self.call_guarded(id, op, data, false).await
+        self.call_guarded(id, op, data, crate::placement::MoveGuard::None)
+            .await
+    }
+
+    pub(crate) async fn check_move_destination(
+        &self,
+        id: &str,
+        guard: crate::placement::MoveGuard,
+    ) -> Result<()> {
+        if id != "local" && guard != crate::placement::MoveGuard::None {
+            let link = self.link(id).await?;
+            guard.check(&link.version, link.operation_protocol)?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn call_guarded(
@@ -371,7 +391,7 @@ impl Fleet {
         id: &str,
         op: &str,
         data: &Value,
-        private_move: bool,
+        guard: crate::placement::MoveGuard,
     ) -> Result<Value> {
         ensure!(
             !matches!(op, "transfer-source" | "transfer-data" | "care-receipt"),
@@ -383,8 +403,24 @@ impl Fleet {
             "Агент в режиме наблюдения"
         );
         let link = self.link(id).await?;
-        if private_move {
-            crate::placement::require_image_proof(&link.version)?;
+        guard.check(&link.version, link.operation_protocol)?;
+        // Check the link used below, never a cached node or a previous
+        // connection. An older rc.2 silently ignores new JSON fields.
+        if link.operation_protocol < 1 {
+            ensure!(
+                !matches!(
+                    op,
+                    "package-install"
+                        | "package-upgrade"
+                        | "package-configure"
+                        | "package-configure-plan"
+                ),
+                "Обновите агент на выбранном сервере для безопасного управления пакетами"
+            );
+            ensure!(
+                !matches!(op, "cleanup-preview" | "cleanup-run") || data.get("cursor").is_none(),
+                "Обновите агент на выбранном сервере для продолжения очистки"
+            );
         }
         // Check the actual connection again after an approval. A legacy
         // owner UI can still use the old contract without either guard,
@@ -408,7 +444,7 @@ impl Fleet {
                 "Для настройки ротации логов Docker обновите агент до 0.18.0-rc.2 или новее"
             );
         }
-        if !crate::backups::supports_retention(&link.version) {
+        if link.operation_protocol < 1 || !crate::backups::supports_retention(&link.version) {
             match op {
                 "backup-create" | "backup-verify" | "backup-trim" | "backup-refresh"
                 | "backup-save" => bail!(crate::backups::UPGRADE),
@@ -834,9 +870,14 @@ impl Fleet {
             "Некорректное имя узла"
         );
         let address = text(data, "address")?;
+        Ok((name, address, Self::invitation_port(address)?))
+    }
+
+    fn invitation_port(address: &str) -> Result<u16> {
         ensure!(
             address.len() <= 320
-                && !address.chars().any(char::is_whitespace)
+                && !address.chars().any(|c| c.is_control() || c.is_whitespace())
+                && address.parse::<axum::http::uri::Authority>().is_ok()
                 && !address.contains(['@', '/', '\\', '#', '?']),
             "Укажите адрес панели и порт агентов"
         );
@@ -854,7 +895,7 @@ impl Fleet {
             .port()
             .context("Укажите фактический порт подключения агентов")?;
         ensure!(port >= 1024, "Для агентов нужен непривилегированный порт");
-        Ok((name, address, port))
+        Ok(port)
     }
 
     pub async fn manage(&self, op: &str, data: Value) -> Result<Value> {
@@ -877,6 +918,7 @@ impl Fleet {
                 let a = self.enable(format!("{ip}:{port}").parse()?).await?;
                 let code = Invitation {
                     address: address.to_string(),
+                    local: data["local"] == true,
                     ca: a.ca.cert.clone(),
                     secret: random_token(32),
                     expires: now() + 600,
@@ -897,7 +939,8 @@ impl Fleet {
                     .audit("agent", "Создано приглашение для нового сервера")
                     .await?;
                 Ok(
-                    json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,"fingerprint":digest(&a.ca.cert)}),
+                    json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,
+                        "fingerprint":digest(&a.ca.cert),"port":port,"local":code.local}),
                 )
             }
             "revoke" => {
@@ -1085,6 +1128,7 @@ impl Service for Fleet {
             stop,
             logs: Default::default(),
             version,
+            operation_protocol: hello.operation_protocol,
         });
         if let Some(old) = self.links.write().await.insert(id.clone(), link.clone()) {
             old.stop.send_replace(true);
@@ -1157,9 +1201,83 @@ fn endpoint(address: &str, ca: &str, identity: Option<&IdentityFiles>) -> Result
         .keep_alive_timeout(Duration::from_secs(8))
         .tls_config(tls)?)
 }
+const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn join_tcp_error(code: &Invitation, error: std::io::ErrorKind) -> anyhow::Error {
+    let address = &code.address;
+    let problem = match error {
+        std::io::ErrorKind::TimedOut => format!(
+            "За {} секунд не удалось подключиться к панели {address} по TCP",
+            JOIN_TIMEOUT.as_secs()
+        ),
+        std::io::ErrorKind::ConnectionRefused => {
+            format!("Адрес {address} отклонил TCP-подключение к панели")
+        }
+        _ => format!("Не удалось установить TCP-соединение с панелью {address}"),
+    };
+    if code.local {
+        anyhow::anyhow!("{problem}. Проверьте локальный туннель и порт приёма агентов на панели")
+    } else {
+        anyhow::anyhow!(
+            "{problem}. На панели откройте «Сеть → Порты → Проверить IP» и проверьте доступ с исходящего IP этого сервера. Если доступ разрешён, проверьте сетевой экран провайдера и маршрут"
+        )
+    }
+}
+
+async fn join_channel(code: &Invitation) -> Result<tonic::transport::Channel> {
+    use hyper_util::client::legacy::connect::{HttpConnector, dns::Name};
+    use std::{error::Error as _, io::ErrorKind};
+    use tower::{ServiceExt, service_fn};
+
+    let address = &code.address;
+    let endpoint = endpoint(address, &code.ca, None)
+        .map_err(|_| anyhow::anyhow!("Проверьте адрес и сертификат TLS в приглашении"))?;
+    let addresses: Vec<_> = tokio::time::timeout(JOIN_TIMEOUT, tokio::net::lookup_host(address))
+        .await
+        .map_err(|_| anyhow::anyhow!("Истекло время проверки DNS для {address}"))?
+        .map_err(|_| {
+            anyhow::anyhow!("Не удалось определить адрес панели {address}. Проверьте DNS")
+        })?
+        .collect();
+    ensure!(
+        !addresses.is_empty(),
+        "Нет адресов DNS для панели {address}"
+    );
+    // Keep the normal IPv4/IPv6 fallback. Hand the *same* TCP stream to
+    // tonic's TLS connector, without a second probe or enrolment attempt.
+    let mut tcp = HttpConnector::new_with_resolver(service_fn(move |_: Name| {
+        std::future::ready(Ok::<_, std::io::Error>(addresses.clone().into_iter()))
+    }));
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    tcp.set_connect_timeout(Some(JOIN_TIMEOUT));
+    let stream = tokio::time::timeout(JOIN_TIMEOUT, tcp.oneshot(endpoint.uri().clone()))
+        .await
+        .map_err(|_| join_tcp_error(code, ErrorKind::TimedOut))?
+        .map_err(|e| {
+            join_tcp_error(
+                code,
+                e.source()
+                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                    .map_or(ErrorKind::Other, std::io::Error::kind),
+            )
+        })?;
+    let mut once = Some(stream);
+    let connector = service_fn(move |_| {
+        std::future::ready(
+            once.take()
+                .ok_or_else(|| std::io::Error::from(ErrorKind::NotConnected)),
+        )
+    });
+    endpoint.connect_with_connector(connector).await.map_err(|_| {
+        anyhow::anyhow!("Панель {address} доступна по TCP. Проверьте TLS, отпечаток, время на серверах и порт gRPC")
+    })
+}
+
 async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentConfig> {
     ensure!(code.expires > now(), "Приглашение истекло");
-    let channel = endpoint(&code.address, &code.ca, None)?.connect().await?;
+    let channel = join_channel(&code).await?;
+    ensure!(code.expires > now(), "Приглашение истекло");
     let mut client = FleetClient::new(channel);
     let response = client
         .enroll(Frame {
@@ -1167,11 +1285,24 @@ async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentC
             kind: "enroll".into(),
             payload: code.secret.into_bytes(),
             expires_at: code.expires,
-            accept_progress: false,
+            ..Default::default()
         })
-        .await?
+        .await
+        .map_err(|status| match status.code() {
+            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => anyhow::anyhow!(
+                "Приглашение недействительно, истекло или уже использовано. Создайте новое приглашение на панели"
+            ),
+            _ => anyhow::anyhow!(
+                "Нет подтверждения регистрации агента. Сверьте список серверов на панели"
+            ),
+        })?
         .into_inner();
-    let (device, identity): (Device, IdentityFiles) = serde_json::from_slice(&response.payload)?;
+    let (device, identity): (Device, IdentityFiles) = serde_json::from_slice(&response.payload)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Не удалось прочитать ответ регистрации. Сверьте список серверов на панели"
+            )
+        })?;
     Ok(AgentConfig {
         address: code.address,
         ca: code.ca,
@@ -1235,7 +1366,12 @@ pub async fn join(
     let mut input = std::io::stdin().lock().lines();
     let line = input.next().context("Требуется приглашение")??;
     ensure!(line.len() < 8192, "Слишком длинное приглашение");
-    let invitation: Invitation = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(line.trim())?)?;
+    let invitation: Invitation = URL_SAFE_NO_PAD
+        .decode(line.trim())
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .context("Неверное приглашение. Скопируйте его с панели заново")?;
+    Fleet::invitation_port(&invitation.address)?;
     eprintln!(
         "Панель: {}\nОтпечаток: {}",
         invitation.address,
@@ -1305,6 +1441,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     tx.send(Frame {
         kind: "hello".into(),
         payload: serde_json::to_vec(&(&cfg.id, env!("CARGO_PKG_VERSION")))?,
+        operation_protocol: OPERATION_PROTOCOL,
         ..Default::default()
     })
     .await?;
@@ -1474,7 +1611,7 @@ mod tests {
         )
         .await?;
         let fleet = Fleet::new(db);
-        for version in ["0.17.0", "unknown", "0.18.0-rc.1"] {
+        for version in ["0.17.0", "unknown", "0.18.0-rc.1", "0.18.0-rc.2"] {
             let (tx, mut requests) = mpsc::channel(2);
             let link = Arc::new(Link {
                 tx,
@@ -1485,6 +1622,7 @@ mod tests {
                 stop: watch::channel(false).0,
                 logs: Default::default(),
                 version: version.into(),
+                operation_protocol: 0,
             });
             fleet
                 .links
@@ -1492,6 +1630,26 @@ mod tests {
                 .await
                 .insert(server.into(), link.clone());
             let mut query = json!({"id":"shop:prod","publish":0,"request_id":uuid::Uuid::new_v4()});
+            for action in [
+                "package-install",
+                "package-upgrade",
+                "package-configure",
+                "package-configure-plan",
+                "cleanup-preview",
+                "cleanup-run",
+            ] {
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fleet.call(server, action, &json!({"cursor":"next"})),
+                )
+                .await?
+                .unwrap_err();
+                assert!(refusal.to_string().contains("Обновите агент"));
+                assert!(
+                    requests.try_recv().is_err(),
+                    "legacy link received {action}"
+                );
+            }
             for action in [
                 "backup-create",
                 "backup-verify",
@@ -1510,6 +1668,10 @@ mod tests {
                     requests.try_recv().is_err(),
                     "an old agent received {action}"
                 );
+            }
+            if version == "0.18.0-rc.2" {
+                // The original rc.2 already supports the checks below.
+                continue;
             }
             for (action, input) in [
                 ("save-cleanup", json!({"expected_revision":"","policy":{}})),
@@ -1604,6 +1766,7 @@ mod tests {
             stop: watch::channel(false).0,
             logs: Default::default(),
             version: env!("CARGO_PKG_VERSION").into(),
+            operation_protocol: OPERATION_PROTOCOL,
         };
         for (operation, kind, unknown) in [
             ("deploy", "drop", true),
@@ -1612,6 +1775,9 @@ mod tests {
             ("backup-create", "unknown", true),
             ("backup-verify", "drop", true),
             ("backup-trim", "drop", true),
+            ("package-configure", "drop", true),
+            ("package-configure", "error", false),
+            ("package-configure-plan", "drop", false),
             ("backup-status", "drop", false),
             ("bind-domains", "result", true),
             ("preview", "drop", false),
@@ -1672,6 +1838,7 @@ mod tests {
             stop: watch::channel(false).0,
             logs: Default::default(),
             version: String::new(),
+            operation_protocol: 0,
         };
         let payload = json!({});
         let work = link.request("deploy", &payload);

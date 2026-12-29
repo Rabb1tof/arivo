@@ -45,10 +45,57 @@ class Delegation(unittest.TestCase):
         self.assertNotIn(reply["token"],json.dumps(self.owner.send("panel/api-keys",dict(action="list"))))
         return reply["key"]["id"],reply["token"]
 
+    def test_bell_window_counts_visible_events_for_each_recipient(self):
+        invitation = self.owner.send("panel/team", dict(action="invite", name="notices", role="viewer",
+            policy=policy(zones=["updates"], mode="allow")))
+        guest = Panel(self.owner.base)
+        guest.token = guest.send("auth/join", dict(name="notices", password="test-only-member-2026",
+                                                  code=invitation["code"]))["token"]
+        def bell(panel, **args):
+            return panel.send("panel/inbox", args)
+
+        bell(self.owner, action="read-all")
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO kv(k,v) VALUES('ssh-watch:local', ?)",
+                       [json.dumps({"settings":{"enabled":True,"failures":True}})])
+            event = db.execute("INSERT INTO events(ts,kind,target,actor,message) VALUES(?, 'security','local','ssh','SSH fixture')",
+                               [int(time.time())]).lastrowid
+        for n in (59, 1, 150):
+            with sqlite3.connect(self.db) as db:
+                db.executemany("INSERT INTO events(ts,kind,message) VALUES(?,'service','service change')",
+                               [(int(time.time()),)] * n)
+            for summary in (False, True):
+                reply = bell(self.owner, summary=summary)
+                self.assertEqual((reply["unread"], reply["latest_event"]), (1, event))
+                if not summary:
+                    item = next(row for row in reply["items"] if row["id"] == "event-" + str(event))
+                    self.assertEqual((item["node"],item["destination"]), ("local","ssh-users"))
+        self.assertEqual(bell(self.owner, action="read", id="event-" + str(event))["unread"], 0)
+        self.assertEqual(bell(self.owner, summary=True)["unread"], 0)
+        self.assertEqual(bell(guest)["items"], [])
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO events(ts,kind,target,message) VALUES(?,'update','local','visible')",
+                       [int(time.time())])
+            db.executemany("INSERT INTO events(ts,kind,target,message) VALUES(?,'update',?,'hidden')",
+                           [(int(time.time()), str(uuid.uuid4())) for _ in range(80)])
+        self.assertEqual([row["title"] for row in bell(guest)["items"]], ["visible"])
+        self.assertEqual(bell(guest, summary=True)["unread"], 1)
+        self.assertEqual(len(bell(self.owner)["items"]), 60)
+        self.assertEqual(bell(guest, action="read-all")["unread"], 0)
+
     def test_schedule_review_covers_all_deletions_and_expires_on_resave(self):
         before=self.owner.node("cleanup-policy")
         access=policy(zones=["servers"],rights=["read","change"],mode="ask")
         _, key=self.issue(access)
+        _, review=self.issue(policy(zones=["servers"],rights=["read","delete"],mode="ask"))
+        spec=machine(self.owner,review,"openapi.json")["paths"]
+        tools=machine(self.owner,review,"mcp",dict(jsonrpc="2.0",id=3,method="tools/list"))["result"]["tools"]
+        for action in ("cleanup-preview","cleanup-run"):
+            schema=spec["/nodes/{node}/"+action]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            command=next(t for t in tools if t["name"]=="node_"+action.replace("-","_"))
+            self.assertEqual(schema["properties"]["cursor"],command["inputSchema"]["properties"]["cursor"])
+            self.assertIn("next_cursor",schema["properties"]["cursor"]["description"])
+            self.assertNotIn("cursor",schema["required"])
         path="control/nodes/local/save-cleanup"
         for mode in ["off","report","auto"]:
             settings=before["policy"] | dict(mode=mode,hour=17,minute=47,weekday=0,
@@ -162,6 +209,7 @@ class Delegation(unittest.TestCase):
         approved=self.owner.send("panel/decision",dict(id=pending["operation_id"],approve=True))
         invite=approved["one_time"]
         self.assertTrue(invite["code"] and invite["control"] and invite["updates"])
+        self.assertEqual((invite["port"],invite["local"]), (int(addr.split(":")[-1]),True))
         self.assertEqual(invite["kind"],"agent")
         replay=machine(self.owner,key,path,request)
         self.assertEqual(replay["state"],"done")
@@ -387,7 +435,7 @@ class Delegation(unittest.TestCase):
                 if op == "check_worker_source":
                     return True
                 if op == "check_instance":
-                    return dict(verified=True,images_verified=True)
+                    return dict(verified=True,images_verified=True,bindings_verified=True)
                 if op == "deploy":
                     self.actions.append(op)
                     self.item = dict(config=msg["config"],runtime=dict(release=self.release,
@@ -819,6 +867,16 @@ class Delegation(unittest.TestCase):
         def call(key,name,arguments):
             body=dict(jsonrpc="2.0",id=5,method="tools/call",params=dict(name=name,arguments=arguments))
             return machine(self.owner,key,"mcp",body)["result"]
+        for op in ("package-configure-plan", "package-configure", "package-install-checked", "package-upgrade-checked"):
+            self.assertNotIn("/nodes/{node}/"+op,spec)
+            machine(self.owner,token,"control/nodes/local/"+op,{},403)
+            self.assertTrue(call(token,"node_"+op.replace("-","_"),{"node":"local"})["isError"])
+        guest=Panel(self.owner.base)
+        code=self.owner.send("panel/team",dict(action="invite",name="package-operator",role="operator",
+            policy=policy(zones=["components","os-updates"],rights=["read","change"],mode="allow")))["code"]
+        guest.token=guest.send("auth/join",dict(name="package-operator",password="test-only-member-2026",code=code))["token"]
+        for op in ("package-configure-plan", "package-configure"):
+            guest.node(op,operation(),403)
         for op,args in [("node_package_list",{"node":"local"}),("node_package_requirements",dict(node="local",**check)),
                         ("node_system_boot",{"node":"local"}),("panel_app_update_status",{})]:
             self.assertTrue(call(apps,op,args)["isError"])
@@ -924,6 +982,57 @@ class Delegation(unittest.TestCase):
         proposal = machine(self.owner, key, action, query, 202)
         self.assertEqual(proposal["state"], "pending")
         return key, action, query, dict(id=proposal["operation_id"], approve=True)
+
+    def test_key_rotation_and_its_audit_commit_together(self):
+        identifier, original = self.issue(policy())
+        def current():
+            return self.owner.send("panel/api-keys", {"action":"list"})["keys"][0]
+        before = current()
+        rotate = dict(action="rotate", id=identifier, version=before["version"])
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER reject_rotation BEFORE INSERT ON events
+                WHEN NEW.kind='security' BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
+        failed = self.owner.send("panel/api-keys", rotate, 400)
+        self.assertNotIn("token", failed)
+        self.assertEqual(current(), before)
+        machine(self.owner, original, "control/capabilities")
+        with sqlite3.connect(self.db) as db:
+            db.execute("DROP TRIGGER reject_rotation")
+        issued = self.owner.send("panel/api-keys", rotate)
+        self.assertEqual(current()["version"], before["version"] + 1)
+        self.owner.send("panel/api-keys", rotate, 400)
+        machine(self.owner, original, "control/capabilities", expected=401)
+        machine(self.owner, issued["token"], "control/capabilities")
+        with sqlite3.connect(self.db) as db:
+            for table, field in [("kv", "v"), ("events", "message"), ("operations", "result")]:
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table} WHERE instr({field},?)",
+                                            (issued["token"],)).fetchone()[0], 0)
+
+    def test_schedule_audit_failure_preserves_approved_job_and_its_revision(self):
+        key, action, query, decision = self.pause_plan()
+        self.owner.send("panel/decision", decision)
+        def current():
+            return self.owner.send("panel/jobs")["jobs"][0]
+        paused = current()
+        self.assertTrue(paused["paused"])
+        # Older callers may omit revision. Approval still binds this exact job.
+        resume = operation(id=query["id"], paused=False)
+        proposal = machine(self.owner, key, action, resume, 202)
+        decision = dict(id=proposal["operation_id"], approve=True)
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER reject_schedule BEFORE INSERT ON events
+                WHEN NEW.kind='schedule' BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
+        self.owner.send("panel/decision", decision, 400)
+        self.assertEqual(machine(self.owner, key, action, resume)["state"], "failed")
+        self.assertEqual(current(), paused)
+        self.owner.send("panel/job-save", {"job":paused | {"title":"Edited"}}, 400)
+        self.owner.send("panel/job-delete", {"id":paused["id"]}, 400)
+        self.assertEqual(current(), paused)
+        with sqlite3.connect(self.db) as db:
+            db.execute("DROP TRIGGER reject_schedule")
+        self.owner.send("panel/decision", decision, 400)
+        self.assertEqual(machine(self.owner, key, action, resume)["state"], "failed")
+        self.assertEqual(current(), paused)
 
     def test_decision_audit_failure_never_consumes_or_starts_the_approval(self):
         key, action, query, decision = self.pause_plan()

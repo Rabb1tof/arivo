@@ -22,6 +22,25 @@ mod schedule;
 #[path = "cleanup_server.rs"]
 mod server;
 
+// An opaque directory cookie can exceed JavaScript's safe integer range.
+// The client never supplies a path. Each position belongs to one directory
+// and to the exact settings under which it was inspected.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    offset: String,
+    stamp: String,
+}
+type Positions = [Option<Position>; 2];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    directories: Option<Positions>,
+    skip: usize,
+    batch: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Policy {
@@ -34,6 +53,8 @@ pub struct Policy {
     // from a client or persisted as part of the settings.
     #[serde(rename = "_approval", skip_serializing_if = "Option::is_none")]
     approval: Option<uuid::Uuid>,
+    #[serde(rename = "_cursor", skip_serializing_if = "Option::is_none")]
+    cursor: Option<Cursor>,
     weekday: u8,
     hour: u8,
     minute: u8,
@@ -46,6 +67,7 @@ impl Default for Policy {
             selected: [true, false, true, false],
             server: None,
             approval: None,
+            cursor: None,
             weekday: 7,
             hour: 4,
             minute: 0,
@@ -53,9 +75,13 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    fn positions(&self) -> Option<&Positions> {
+        self.cursor.as_ref()?.directories.as_ref()
+    }
+
     fn submitted(value: &Value) -> Result<Self> {
         ensure!(
-            value.get("_approval").is_none(),
+            value.get("_approval").is_none() && value.get("_cursor").is_none(),
             "Запросите актуальные правила очистки"
         );
         let p: Self = serde_json::from_value(value.clone())
@@ -337,7 +363,14 @@ fn pending_migration(dir: &Path) -> Result<bool> {
 
 #[cfg(test)]
 fn file_candidates(root: &Path, apps: &Path, rules: &Policy) -> Result<Vec<Candidate>> {
-    discover_files(root, apps, rules, &mut Vec::new(), &mut 0)
+    discover_files(
+        root,
+        apps,
+        rules,
+        &mut Vec::new(),
+        &mut 0,
+        &mut Positions::default(),
+    )
 }
 
 fn discover_files(
@@ -346,28 +379,85 @@ fn discover_files(
     rules: &Policy,
     protected_migrations: &mut Vec<String>,
     protected_work: &mut usize,
+    next: &mut Positions,
 ) -> Result<Vec<Candidate>> {
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    const LIMIT: usize = 10_000;
+    const CHANGED: &str = "Каталог или правила изменились. Начните просмотр заново";
+    let mut basis = rules.clone();
+    basis.cursor = None;
     let mut out = vec![];
     for (kind, folder, suffixes) in [
         (0, "archives", &[".log.gz", ".log.old"][..]),
         (2, "cache", &[".part", ".tmp"][..]),
     ] {
+        let resume = rules.positions().and_then(|c| c[kind / 2].as_ref());
+        if rules.positions().is_some() && resume.is_none() {
+            continue;
+        }
         if !rules.selected[kind] {
+            ensure!(resume.is_none(), CHANGED);
             continue;
         }
         let dir = root.join(folder);
-        if !dir.is_dir() {
+        if !dir.try_exists()? {
+            ensure!(resume.is_none(), CHANGED);
             continue;
         }
         ensure!(dir.canonicalize()? == dir, "Каталог очистки перенаправлен");
-        for e in fs::read_dir(dir)?.take(10000) {
-            let f = e?;
-            let name = f.file_name().to_string_lossy().to_string();
-            if !f.file_type()?.is_file() || !suffixes.iter().any(|suffix| name.ends_with(suffix)) {
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&dir)?;
+        let stamp = |m: &fs::Metadata, offset: i64| -> Result<_> {
+            Ok(digest(serde_json::to_vec(&(
+                &basis,
+                kind,
+                offset,
+                m.dev(),
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ))?))
+        };
+        let before = handle.metadata()?;
+        let mut entries = rustix::fs::Dir::read_from(&handle)?;
+        if let Some(position) = resume {
+            let offset = position.offset.parse::<i64>().context(CHANGED)?;
+            ensure!(
+                offset > 0 && position.stamp == stamp(&before, offset)?,
+                CHANGED
+            );
+            entries.seek(offset)?;
+        }
+        let mut seen = 0;
+        let mut offset = 0;
+        while let Some(entry) = entries.read() {
+            let entry = entry?;
+            let raw = entry.file_name().to_bytes();
+            if matches!(raw, b"." | b"..") {
                 continue;
             }
-            let m = f.metadata()?;
-            if age(&m) < rules.days[kind] {
+            if seen == LIMIT {
+                ensure!(offset > 0, CHANGED);
+                next[kind / 2] = Some(Position {
+                    offset: offset.to_string(),
+                    stamp: stamp(&before, offset)?,
+                });
+                break;
+            }
+            seen += 1;
+            offset = entry.offset();
+            let name = std::ffi::OsStr::from_bytes(raw);
+            let Some(name) = name.to_str() else { continue };
+            if !suffixes.iter().any(|suffix| name.ends_with(suffix)) {
+                continue;
+            }
+            let path = dir.join(name);
+            let m = fs::symlink_metadata(&path)?;
+            if !m.is_file() || age(&m) < rules.days[kind] {
                 continue;
             }
             let id = digest(format!(
@@ -382,17 +472,21 @@ fn discover_files(
             ));
             out.push(Candidate {
                 kind,
-                name,
+                name: name.into(),
                 bytes: m.len(),
                 age: age(&m),
                 id,
-                paths: vec![f.path()],
+                paths: vec![path],
                 native: false,
                 tags: BTreeMap::new(),
             });
         }
+        ensure!(
+            stamp(&before, 0)? == stamp(&fs::symlink_metadata(&dir)?, 0)?,
+            CHANGED
+        );
     }
-    if !rules.selected[2] && !rules.selected[3] {
+    if rules.positions().is_some() || !rules.selected[2] && !rules.selected[3] {
         return Ok(out);
     }
     for dir in directories(&root.join("instances"))? {
@@ -673,7 +767,63 @@ pub(crate) async fn before_deadline(
     only: Option<Vec<String>>,
     deadline: Option<i64>,
 ) -> Result<Value> {
+    let mut started = false;
+    let result = inspect_and_apply(root, rules, confirm, only, deadline, &mut started).await;
+    match result {
+        Err(_) if started => Err(Failure::Partial.into()),
+        Err(e) if deadline.is_some() && !e.is::<Failure>() => Err(Failure::Rejected.into()),
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Failure {
+    Denied,
+    Changed,
+    AptBusy,
+    Rejected,
+    Partial,
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Denied => "Исполнитель не разрешил очистку. Проверьте локальные разрешения",
+            Self::Changed => "Список изменился. Откройте предпросмотр заново",
+            Self::AptBusy => {
+                "Кэш APT занят. Дождитесь окончания работы с пакетами и повторите просмотр"
+            }
+            Self::Rejected => "Проверка перед удалением не пройдена. Повторите предпросмотр",
+            Self::Partial => {
+                "Очистка прервана. Часть действий могла выполниться. Сверьте результат на сервере"
+            }
+        })
+    }
+}
+impl std::error::Error for Failure {}
+
+async fn inspect_and_apply(
+    root: &Path,
+    rules: Policy,
+    confirm: Option<String>,
+    only: Option<Vec<String>>,
+    deadline: Option<i64>,
+    started: &mut bool,
+) -> Result<Value> {
     rules.validate()?;
+    if let Some(cursor) = &rules.cursor {
+        ensure!(
+            deadline.is_none()
+                && cursor
+                    .directories
+                    .as_ref()
+                    .is_none_or(|dirs| dirs.iter().any(Option::is_some))
+                && (cursor.directories.is_some() || cursor.skip > 0)
+                && cursor.skip.is_multiple_of(1000)
+                && (cursor.skip > 0) == cursor.batch.is_some(),
+            "Начните просмотр заново"
+        );
+    }
     let guard = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -683,15 +833,17 @@ pub(crate) async fn before_deadline(
         .context("Уже выполняется задание на узле")?;
     let mut protected = Vec::new();
     let mut protected_work = 0;
+    let mut next = Positions::default();
     let mut items = discover_files(
         root,
         Path::new(APPS),
         &rules,
         &mut protected,
         &mut protected_work,
+        &mut next,
     )?;
     protected.sort();
-    if rules.selected[1] {
+    if rules.positions().is_none() && rules.selected[1] {
         items.extend(images(&rules, root).await?);
     }
     items.retain(|v| rules.selected[v.kind]);
@@ -702,12 +854,47 @@ pub(crate) async fn before_deadline(
     let inspection = rules
         .server
         .as_ref()
+        .filter(|_| rules.positions().is_none())
         .map(|settings| server::scan(base, settings, &mut items))
         .transpose()?;
     // The single journal action must remain visible even on a large host.
     items.sort_by_key(|item| (item.kind != server::JOURNAL, item.id.clone()));
+    // Exhaust the sorted candidates from this scan before seeking further
+    // into the directories. Recheck the entire batch on every page, even in
+    // report-only mode. A displayed subset never stands for the next page.
+    let mut basis = rules.clone();
+    let cursor = basis.cursor.take();
+    let batch = digest(serde_json::to_vec(&(
+        &basis,
+        rules.positions(),
+        &items,
+        &next,
+    ))?);
+    let skip = cursor.as_ref().map_or(0, |c| c.skip);
+    if skip > 0 {
+        ensure!(
+            skip < items.len() && cursor.as_ref().and_then(|c| c.batch.as_ref()) == Some(&batch),
+            Failure::Changed
+        );
+        items.drain(..skip);
+    }
     let remaining = items.len().saturating_sub(1000);
-    let all = digest(serde_json::to_vec(&(&rules, &items))?);
+    let all = digest(format!("{batch}:{skip}"));
+    let next = if remaining > 0 {
+        Some(Cursor {
+            directories: rules.positions().cloned(),
+            skip: skip + 1000,
+            batch: Some(batch),
+        })
+    } else if next.iter().any(Option::is_some) {
+        Some(Cursor {
+            directories: Some(next),
+            skip: 0,
+            batch: None,
+        })
+    } else {
+        None
+    };
     items.truncate(1000);
     // A selected preview is tied to both the full candidate snapshot and
     // the exact selected IDs. Dropping "only" invalidates its token.
@@ -733,10 +920,7 @@ pub(crate) async fn before_deadline(
         .map(|c| c.bytes)
         .fold(0u64, u64::saturating_add);
     if let Some(expected) = confirm {
-        ensure!(
-            hash == expected,
-            "Список изменился. Откройте предпросмотр заново"
-        );
+        ensure!(hash == expected, Failure::Changed);
         ensure!(rules.mode != "report", "В режиме отчёта удаление отключено");
         for candidate in &items {
             if let Some(dir) = candidate.paths.first().and_then(|p| p.parent())
@@ -748,10 +932,13 @@ pub(crate) async fn before_deadline(
                 );
             }
         }
-        if deadline.is_some_and(|end| now() >= end) || !server::remove(base, &items, deadline)? {
+        if deadline.is_some_and(|end| now() >= end)
+            || !server::remove(base, &items, deadline, started)?
+        {
             return Ok(json!({"expired":true}));
         }
         for candidate in items.iter().filter(|c| c.kind < server::JOURNAL) {
+            *started = true;
             if candidate.kind == 1 {
                 output(
                     program("/usr/bin/docker").args(["image", "rm", &candidate.id]),
@@ -774,16 +961,17 @@ pub(crate) async fn before_deadline(
             }
         }
         let journal_freed = if let Some(action) = journal {
+            *started = true;
             server::rotate(base, action.age).await?
         } else {
             None
         };
         return Ok(
-            json!({"count":items.len(),"bytes":bytes,"remaining":remaining,"journal_done":journal.is_some(),"journal_freed":journal_freed}),
+            json!({"count":items.len(),"bytes":bytes,"remaining":remaining,"incomplete":next.is_some(),"journal_done":journal.is_some(),"journal_freed":journal_freed}),
         );
     }
     Ok(
-        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"selectable":true,"protected":protected,"protected_work":protected_work,"server":inspection,"journal":journal.is_some()}),
+        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"incomplete":next.is_some(),"next_cursor":next,"selectable":true,"protected":protected,"protected_work":protected_work,"server":inspection,"journal":journal.is_some()}),
     )
 }
 impl Node {
@@ -833,30 +1021,33 @@ impl Node {
                     self.require_feature(crate::local_policy::Feature::AutoCleanup)
                         .await?;
                 }
-                let revision = uuid::Uuid::new_v4();
-                let next = policy.clone();
+                let event = crate::store::Store::event_writer(
+                    "cleanup",
+                    None,
+                    format!(
+                        "Расписание очистки · {}",
+                        match policy.mode.as_str() {
+                            "auto" => "автоматическое удаление",
+                            "report" => "только отчёт",
+                            _ => "выключено",
+                        }
+                    ),
+                    Value::Null,
+                );
                 self.db
                     .run(move |db| {
                         let tx = db.transaction()?;
-                        crate::store::put(&tx, "cleanup", &next)?;
-                        crate::store::put(&tx, "cleanup-revision", &revision)?;
+                        ensure!(
+                            crate::store::get::<uuid::Uuid>(&tx, "cleanup-revision")? == revision,
+                            "Настройки уже изменились. Обновите страницу и сверьте правила"
+                        );
+                        crate::store::put(&tx, "cleanup", &policy)?;
+                        crate::store::put(&tx, "cleanup-revision", &uuid::Uuid::new_v4())?;
                         crate::store::put(&tx, "cleanup-since", &now())?;
+                        event(&tx)?;
                         tx.commit()?;
                         Ok(())
                     })
-                    .await?;
-                self.db
-                    .audit(
-                        "cleanup",
-                        format!(
-                            "Расписание очистки · {}",
-                            match policy.mode.as_str() {
-                                "auto" => "автоматическое удаление",
-                                "report" => "только отчёт",
-                                _ => "выключено",
-                            }
-                        ),
-                    )
                     .await?;
                 Ok(json!(true))
             }
@@ -872,6 +1063,15 @@ impl Node {
                     policy
                 };
                 policy.approval = revision;
+                if let Some(value) = data.get("cursor") {
+                    ensure!(
+                        draft.is_none(),
+                        "Сначала сохраните правила и откройте предпросмотр"
+                    );
+                    policy.cursor = Some(
+                        serde_json::from_value(value.clone()).context("Начните просмотр заново")?,
+                    );
+                }
                 let _slot = self.jobs.try_acquire().context("Задание уже выполняется")?;
                 let confirm = if op == "cleanup-run" {
                     Some(field(&data, "confirmed").to_owned())
@@ -918,7 +1118,10 @@ impl Node {
                             ));
                         }
                     }
-                    self.db.audit("cleanup", message).await?;
+                    self.db
+                        .audit("cleanup", message)
+                        .await
+                        .context(crate::broker::MissingMutationReply)?;
                 }
                 Ok(r)
             }

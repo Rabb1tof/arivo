@@ -247,6 +247,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detected_version_waits_only_for_the_original_full_recipient() -> Result<()> {
+        let notify = crate::notify::Notifications::default();
+        for (used, replace) in [(63, false), (64, false), (64, true)] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("updates.db");
+            let db = Store::open(&path)?;
+            let mut row = Component::new("image", "app", "sha256:1", "example:1.0");
+            row.next_tag = "1.1".into();
+            row.status = "available".into();
+            let mut inv = Inventory {
+                checked: now(),
+                node: "local".into(),
+                rows: vec![row],
+                ..Default::default()
+            };
+            db.save("channels",&json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true,"secret":"https://example.invalid/a"}},
+                "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}})).await?;
+            db.run(move |db|{
+                for _ in 0..used{
+                    db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(1,'webhook','local','old','waiting',1,0)",[])?;
+                }
+                Ok(())
+            }).await?;
+            notifications(&db, &notify, &inv, "Test box").await?;
+            assert_eq!(
+                db.load::<String>("available-sent:local").await?.is_some(),
+                used == 63
+            );
+            drop(db);
+            let db = Store::open(&path)?;
+            if replace {
+                let node = crate::node::Node::new(db.clone(), tmp.path().into(), None);
+                for address in ["b", "a"] {
+                    notify.call(&node,"channel-set",json!({"channel":"webhook","config":{"enabled":true,"secret":format!("https://example.invalid/{address}")}})).await?;
+                }
+            }
+            db.run(|db| {
+                db.execute(
+                    "UPDATE deliveries SET state='sent' WHERE message='old' AND state='waiting'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await?;
+            for _ in 0..2 {
+                notifications(&db, &notify, &inv, "Test box").await?;
+            }
+            inv.rows[0].next_tag = "1.2".into();
+            notifications(&db, &notify, &inv, "Test box").await?;
+            assert_eq!(db.events(Some("update".into()), 20).await?.len(), 2);
+            db.run(move |db|{
+                for dest in ["webhook","mail"] {
+                    for version in ["1.1","1.2"] {
+                        let n=db.query_row("SELECT COUNT(*) FROM deliveries WHERE channel=?1 AND instr(message,?2)>0",
+                            rusqlite::params![dest,version],|row|row.get::<_,i64>(0))?;
+                        assert_eq!(n,i64::from(!replace || dest=="mail" || version=="1.2"),"{dest}/{version}");
+                    }
+                }
+                Ok(())
+            }).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_updates_survive_a_sibling_appearing_or_disappearing_and_restart() -> Result<()>
+    {
+        let notify = crate::notify::Notifications::default();
+        for scenario in ["withdraw", "add", "temporarily-stale"] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("updates.db");
+            let db = Store::open(&path)?;
+            let mut inv = Inventory {
+                checked: now(),
+                node: "local".into(),
+                rows: vec![application("alpha"), application("bravo")],
+                ..Default::default()
+            };
+            inv.rows[0].candidate("7.4.1");
+            if scenario == "withdraw" {
+                inv.rows[1].candidate("8.3.2");
+            }
+            db.save(
+                "channels",
+                &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}}),
+            )
+            .await?;
+            db.run(|db|{
+                for _ in 0..64 {
+                    db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(1,'webhook','local','old','waiting',1,0)",[])?;
+                }
+                Ok(())
+            }).await?;
+            notifications(&db, &notify, &inv, "Test box").await?;
+            if scenario == "withdraw" {
+                inv.rows.pop();
+            } else {
+                inv.rows[1].candidate("8.3.2");
+                if scenario == "temporarily-stale" {
+                    inv.rows[0].status = "error".into();
+                }
+            }
+            notifications(&db, &notify, &inv, "Test box").await?;
+            drop(db);
+            let db = Store::open(&path)?;
+            db.run(|db| {
+                db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+                Ok(())
+            })
+            .await?;
+            notifications(&db, &notify, &inv, "Test box").await?;
+            inv.rows[0].candidate("7.4.1");
+            for _ in 0..2 {
+                notifications(&db, &notify, &inv, "Test box").await?;
+            }
+            let audits = db.events(Some("update".into()), 20).await?;
+            assert_eq!(audits.len(), if scenario == "withdraw" { 1 } else { 2 });
+            assert_eq!(
+                audits
+                    .iter()
+                    .filter(|row| row["message"].as_str().unwrap().contains("7.4.1"))
+                    .count(),
+                1
+            );
+            db.run(move |db|{
+                for channel in ["mail","webhook"] {
+                    let count=|version:&str|db.query_row("SELECT COUNT(*) FROM deliveries WHERE channel=?1 AND instr(message,?2)>0",
+                        rusqlite::params![channel,version],|row|row.get::<_,i64>(0));
+                    assert_eq!(count("7.4.1")?,1,"{scenario} {channel}");
+                    assert_eq!(count("8.3.2")?,i64::from(channel=="mail" || scenario!="withdraw"),"{scenario} {channel}");
+                }
+                Ok(())
+            }).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ignoring_major_still_reports_digest_and_compatible_tag_once() -> Result<()> {
         let db = Store::open(std::path::Path::new(":memory:"))?;
         let notify = crate::notify::Notifications::default();

@@ -48,6 +48,27 @@ pub(crate) fn script(path: &Path, text: &str) -> Result<()> {
 }
 
 #[test]
+fn agent_port_hint_uses_the_first_applicable_ipv4_ufw_rule_only() {
+    let check = |rules: &[&str]| {
+        agent_access(
+            &Firewall::parse(ACTIVE, true, [file(rules), file(&[V6])]),
+            9472,
+        )
+    };
+    let allow = "### tuple ### allow tcp 9471:9474 0.0.0.0/0 any 0.0.0.0/0 in";
+    let deny = "### tuple ### deny any 9472 0.0.0.0/0 any 0.0.0.0/0 in";
+    let narrow = "### tuple ### allow tcp 9472 0.0.0.0/0 any 192.0.2.5 in";
+    assert_eq!(check(&[]), "blocked");
+    assert_eq!(check(&[SSH, UDP]), "blocked");
+    assert_eq!(check(&[deny, allow]), "blocked");
+    assert_eq!(check(&[allow, deny]), "allow");
+    assert_eq!(check(&[narrow, deny]), "conditional");
+    assert_eq!(check(&[&allow.replace(" in", " in_eth0")]), "conditional");
+    assert_eq!(check(&["### tuple ### malformed"]), "unknown");
+    assert_eq!(agent_access(&Firewall::default(), 8732), "unknown");
+}
+
+#[test]
 fn validate_only_explicit_numbers_protocols_and_canonical_networks() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fw = firewall();

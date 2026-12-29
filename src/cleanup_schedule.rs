@@ -143,7 +143,10 @@ impl Run {
         let count = result["count"].as_u64().context("Нет числа объектов")?;
         let bytes = result["bytes"].as_u64().context("Нет размера объектов")?;
         let size = crate::util::format_size(bytes);
-        let mut detail = if count == 0 {
+        let incomplete = result["incomplete"] == true;
+        let mut detail = if count == 0 && incomplete {
+            "В просмотренной части подходящих файлов нет.".to_string()
+        } else if count == 0 {
             "Нет объектов для очистки.".to_string()
         } else if count == 1 && result["journal_done"] == true {
             "Ротация завершена.".to_string()
@@ -174,11 +177,22 @@ impl Run {
                 );
             }
         }
-        let mut out = self.record(at, if count == 0 { "empty" } else { "done" }, &detail);
+        if incomplete {
+            detail.push_str(" Просмотр неполный. Продолжите проверку в предпросмотре очистки.");
+        }
+        let state = if incomplete {
+            "incomplete"
+        } else if count == 0 {
+            "empty"
+        } else {
+            "done"
+        };
+        let mut out = self.record(at, state, &detail);
         for key in [
             "count",
             "bytes",
             "remaining",
+            "incomplete",
             "journal",
             "journal_done",
             "journal_freed",
@@ -196,7 +210,7 @@ impl Run {
 fn finish(db: &Connection, record: &Value) -> Result<()> {
     put(db, "cleanup-result", record)?;
     let state = match field(record, "state") {
-        "failed" => "failed",
+        "failed" | "partial" => "failed",
         "unknown" => "unknown",
         "busy" | "skipped" | "cancelled" => "skipped",
         _ => "done",
@@ -257,16 +271,20 @@ impl Node {
         let mut dispatched = false;
         let record = match self.run_cleanup(&run, &clock, &mut dispatched).await {
             Ok(out) => out,
-            Err(_) if dispatched => run.record(
-                clock(),
-                "unknown",
-                "Нет подтверждённого результата удаления. Проверьте сервер вручную. Повтора не будет.",
-            ),
-            Err(_) => run.record(
-                clock(),
-                "failed",
-                "Проверка не удалась. Проверьте подключение исполнителя и разрешения на очистку.",
-            ),
+            Err(error) => match error.downcast_ref::<Failure>() {
+                Some(Failure::Partial) => run.record(clock(),"partial",&format!("{}. Повтора не будет.",Failure::Partial)),
+                Some(failure) => run.record(clock(),"failed",&format!("{failure}. Удаление не начато.")),
+                None if dispatched => run.record(
+                    clock(),
+                    "unknown",
+                    "Нет подтверждённого результата удаления. Проверьте сервер вручную. Повтора не будет.",
+                ),
+                None => run.record(
+                    clock(),
+                    "failed",
+                    "Удаление не начато. Проверьте подключение исполнителя и разрешения на очистку.",
+                ),
+            },
         };
         self.db
             .finish_write(move |db| {
@@ -347,13 +365,20 @@ impl Node {
         if run.expired(clock()) {
             return Ok(skipped());
         }
-        *dispatched = true;
-        let result = self
-            .broker
-            .run(Task::AutoCleanup {
-                rules: run.policy.clone(),
-                confirm,
-                deadline: run.slot + 60,
+        // The preview used a different socket. Only the mutation's own
+        // transport can establish that a command may have reached the broker.
+        let result = crate::broker::SENT
+            .scope(std::cell::Cell::new(false), async {
+                let reply = self
+                    .broker
+                    .run(Task::AutoCleanup {
+                        rules: run.policy.clone(),
+                        confirm,
+                        deadline: run.slot + 60,
+                    })
+                    .await;
+                *dispatched = crate::broker::SENT.with(std::cell::Cell::get);
+                reply
             })
             .await?;
         if result["expired"] == true {

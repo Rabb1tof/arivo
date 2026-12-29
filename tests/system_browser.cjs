@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 
 // UI only. Package writes and reboot controls never reach the host.
-module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
+module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailure }) => {
   const by = (s) => page.locator(s);
   const act = (a, id) =>
     by('[data-action="' + a + '"]' + (id ? '[data-id="' + id + '"]' : '') + ':visible').first();
@@ -55,7 +55,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   }));
   let wave = null,
     installed = false,
-    upgrade = false;
+    upgrade = false,
+    repairs = 0;
   const paths =
     /\/(?:nodes\/local\/(?:package-[a-z-]+|system-boot|server-reboot)|panel\/app-update-[a-z-]+)$/;
   await page.route(paths, (route) => {
@@ -103,6 +104,32 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
           end: data.end,
         };
         return send({ scheduled: true });
+      case 'package-configure-plan':
+        assert.deepEqual(data, {});
+        return send({
+          ...plan,
+          download: 0,
+          space: 0,
+          changes: response.package_states.filter((p) =>
+            ['configure', 'triggers'].includes(p.state),
+          ),
+        });
+      case 'package-configure':
+        assert(data.confirm && data.impact && data.request_id);
+        assert.equal(data.packages, undefined);
+        assert.equal(data.plan, plan.plan);
+        assert.equal(data.transaction, plan.transaction);
+        repairs++;
+        if (repairs === 1)
+          return route.fulfill({
+            status: 400,
+            json: { error: 'Состав триггеров изменился. Откройте новый план.' },
+          });
+        response.recovery = { count: 0, blocked: [] };
+        response.package_states[1].state = 'installed';
+        response.package_states[2].state = 'installed';
+        response.activity = { state: 'done', action: op, count: 2, finished: plan.start };
+        return send({ applied: true });
       case 'package-cancel':
         assert.equal(data.id, 'schedule');
         response.pending = null;
@@ -203,7 +230,46 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await submit('reboot-approve');
     await by('dialog [role=alert]').filter({ hasText: 'Сверьте имя' }).waitFor();
     await page.keyboard.press('Escape');
+    response.package_states = [
+      row('sudo', { state: 'unchanged' }),
+      row('nginx', { state: 'configure', current: '1.1' }),
+      row('libc-bin', { state: 'triggers', current: '1.1' }),
+      row('curl', { state: 'installed', current: '1.1' }),
+    ];
+    response.recovery = { count: 2, blocked: [] };
+    response.activity = {
+      state: 'failed',
+      message: 'Настройка · nginx. Проверьте состояние пакетов.',
+    };
+    await act('package-reload').click();
+    await act('configure-preview').waitFor();
+    assert.equal(await by('[data-form=os-preview]').count(), 0);
+    for (const label of ['Не обновлено', 'Требуется настройка', 'Ожидает обработки', 'Установлено'])
+      await by('#view').getByText(label, { exact: true }).first().waitFor();
+    await act('configure-preview').click();
+    await by('dialog').getByText('nginx.service').waitFor();
+    assert.equal(await by('dialog').getByText('sudo:amd64').count(), 0);
+    await submit('os-approve');
+    await by('dialog [role=alert]').filter({ hasText: 'Подтвердите' }).waitFor();
+    assert.equal(repairs, 0);
+    await assertNoOverflow(page);
+    await shot('package-recovery-mobile');
+    expectRecoveryFailure();
+    await by('dialog [name=impact]').check();
+    await submit('os-approve');
+    await by('#view [role=alert]').filter({ hasText: 'Состав триггеров' }).waitFor();
     await page.setViewportSize(view);
+    await nav('updates');
+    await act('os-target').click();
+    await act('configure-preview').click();
+    assert.equal(repairs, 1);
+    await by('dialog [name=impact]').check();
+    await submit('os-approve');
+    await by('#view')
+      .getByText(/Настройка завершена и проверена/)
+      .waitFor();
+    assert.equal(await act('configure-preview').count(), 0);
+    assert.equal(repairs, 2);
     await nav('updates');
     await act('wave-open').click();
     for (let i = 0; i < 3; i++) await act('wave-add').click();

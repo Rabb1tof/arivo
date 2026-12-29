@@ -61,6 +61,9 @@ pub(crate) async fn fixture() -> Result<(tempfile::TempDir, Web, UnixListener)> 
     Ok((dir, web, listener))
 }
 async fn queue(s: &Web, project: &str, due: i64, window: u16) -> Result<Job> {
+    queue_backup(s, project, due, window, false).await
+}
+async fn queue_backup(s: &Web, project: &str, due: i64, window: u16, verify: bool) -> Result<Job> {
     let job = Job {
         id: Uuid::new_v4().to_string(),
         title: project.into(),
@@ -78,6 +81,7 @@ async fn queue(s: &Web, project: &str, due: i64, window: u16) -> Result<Job> {
         next: vec![due, due + 86400, due + 2 * 86400],
         window_minutes: Some(window),
         notify: true,
+        verify,
         ..Job::default()
     };
     validate(s, &job).await?;
@@ -117,6 +121,7 @@ async fn next(listener: &UnixListener, project: &str) -> Result<UnixStream> {
     };
     assert_eq!(cmd["op"], "backup");
     assert_eq!(cmd["action"], "backup-create");
+    assert_eq!(cmd["protect_index"], true);
     assert_eq!(cmd["data"]["id"], format!("{project}:prod"));
     assert_eq!(cmd["data"]["release"], "a".repeat(32));
     assert_eq!(cmd["data"]["lineage"], "b".repeat(32));
@@ -133,6 +138,33 @@ async fn result(mut client: UnixStream, data: Value) -> Result<()> {
     let payload = serde_json::to_vec(&data)?;
     client.write_u32(payload.len() as u32).await?;
     client.write_all(&payload).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_status_from_pre_protection_broker_is_read_only() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let read = crate::backups::call(&s.node, "backup-status", json!({}));
+    let legacy = async {
+        let (mut client, _) = socket.accept().await?;
+        let cmd: Value = serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+        assert_eq!(cmd["action"], "backup-status");
+        assert!(cmd.get("protect_index").is_none());
+        result(
+            client,
+            json!({"data":{"installed":true, "backup_protocol":2,
+            "data_verification":true, "destination":"a".repeat(64),
+            "items":[{"id":"first:prod", "checked":42}]}}),
+        )
+        .await
+    };
+    let (view, ()) = timeout(Duration::from_secs(3), async {
+        tokio::try_join!(read, legacy)
+    })
+    .await??;
+    assert!(view.get("backup_protocol").is_none() && view.get("destination").is_none());
+    assert_eq!(view["items"][0]["checked"], 0);
+    assert_eq!(view["items"][0]["recheck"], true);
     Ok(())
 }
 
@@ -160,8 +192,11 @@ async fn backup_operations_serialize_with_manifest_import_but_never_queue_anothe
             packet=timeout(Duration::from_secs(3),incoming())=>packet??,
         };
         assert_eq!(request["op"], "deployment_index");
-        let operation =
-            crate::backups::call(&s.node, action, json!({"id":"first:prod","running":true}));
+        let mut data = json!({"id":"first:prod","running":true});
+        if action == "backup-verify" {
+            data["snapshot"] = json!("f".repeat(64));
+        }
+        let operation = crate::backups::call(&s.node, action, data);
         tokio::pin!(operation);
         tokio::select! {
             res=&mut operation=>panic!("action completed during inventory: {res:?}"),
@@ -175,6 +210,7 @@ async fn backup_operations_serialize_with_manifest_import_but_never_queue_anothe
             packet=timeout(Duration::from_secs(3),incoming())=>packet??,
         };
         assert_eq!(request["action"], action);
+        assert_eq!(request["protect_index"], true);
         assert!(s.node.jobs.try_acquire().is_err());
         let next = crate::backups::call(
             &s.node,
@@ -183,11 +219,15 @@ async fn backup_operations_serialize_with_manifest_import_but_never_queue_anothe
         );
         let error = timeout(Duration::from_secs(1), next).await?.unwrap_err();
         assert_eq!(error.to_string(), "Узел занят");
-        result(command, json!({"data":{"accepted":true}})).await?;
-        assert_eq!(
-            timeout(Duration::from_secs(3), operation).await??["accepted"],
-            true
-        );
+        let receipt = match action {
+            "backup-create" => json!({"id":"first:prod","snapshot":"f".repeat(64)}),
+            "backup-verify" => {
+                json!({"item":{"id":"first:prod","snapshot":"f".repeat(64),"checked":now()},"result":{"data_verified":true}})
+            }
+            _ => json!({"accepted":true}),
+        };
+        result(command, json!({"data":receipt})).await?;
+        assert_eq!(timeout(Duration::from_secs(3), operation).await??, receipt);
         assert!(s.node.jobs.try_acquire().is_ok());
         assert!(
             timeout(Duration::from_millis(50), socket.accept())
@@ -275,7 +315,7 @@ async fn backup_window_skips_stale_slot_and_preserves_a_future_run() -> Result<(
     let active = queue(&s, "second", now() - 75, 5).await?;
     result(
         next(&socket, "second").await?,
-        json!({"data":{"snapshot":"verified"}}),
+        json!({"data":{"id":"second:prod","snapshot":"b".repeat(64)}}),
     )
     .await?;
     assert_eq!(complete(&s, &active).await?.last["state"], "done");
@@ -316,9 +356,17 @@ async fn backups_are_serial_per_node_and_a_queued_timeout_never_reaches_the_exec
             .await
             .is_err()
     );
-    result(busy, json!({"data":{"snapshot":"one"}})).await?;
+    result(
+        busy,
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
+    )
+    .await?;
     let later = next(&socket, "second").await?;
-    result(later, json!({"data":{"snapshot":"two"}})).await?;
+    result(
+        later,
+        json!({"data":{"id":"second:prod","snapshot":"b".repeat(64)}}),
+    )
+    .await?;
     for j in [first, second] {
         assert_eq!(complete(&s, &j).await?.last["state"], "done");
     }
@@ -347,6 +395,153 @@ async fn backups_are_serial_per_node_and_a_queued_timeout_never_reaches_the_exec
     .await??;
     assert_eq!(notices.len(), 1);
     assert!(notices[0].contains("third:prod") && notices[0].contains(WINDOW_END));
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_verification_keeps_the_known_receipt_after_lost_or_mismatched_results()
+-> Result<()> {
+    for outcome in [
+        "lost",
+        "other-hash",
+        "other-instance",
+        "unchecked",
+        "unverified",
+        "verified",
+    ] {
+        let (_dir, s, socket) = fixture().await?;
+        s.node
+            .db
+            .save(
+                "channels",
+                &json!({
+                    "channels":{"webhook":{"enabled":true}},
+                    "rules":{"local":{"routes":{"urgent":["webhook"]}}}
+                }),
+            )
+            .await?;
+        let job = queue_backup(&s, "first", now(), 5, true).await?;
+        let hash = "f".repeat(64);
+        result(
+            next(&socket, "first").await?,
+            json!({"data":{
+                "id":"first:prod", "snapshot":hash, "index_pending":true
+            }}),
+        )
+        .await?;
+        let (mut client, _) = timeout(Duration::from_secs(3), socket.accept()).await??;
+        let cmd: Value = serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+        assert_eq!(cmd["action"], "backup-verify");
+        assert_eq!(cmd["data"]["snapshot"], hash);
+        assert_eq!(cmd["data"]["id"], "first:prod");
+        assert_eq!(cmd["data"]["destination"], "d".repeat(64));
+        if outcome == "lost" {
+            drop(client);
+        } else {
+            let mut item = json!({"id":"first:prod", "snapshot":hash, "checked":now()});
+            match outcome {
+                "other-hash" => item["snapshot"] = json!("c".repeat(64)),
+                "other-instance" => item["id"] = json!("other:prod"),
+                "unchecked" => item["checked"] = json!(0),
+                _ => {}
+            }
+            result(
+                client,
+                json!({"data":{"item":item, "result":{"data_verified":outcome!="unverified"}}}),
+            )
+            .await?;
+        }
+        let last = complete(&s, &job).await?.last;
+        let audit = s.node.db.events(Some("backup".into()), 2).await?;
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[1]["outcome"], "done");
+        assert_eq!(
+            audit[0]["outcome"],
+            if outcome == "verified" {
+                "done"
+            } else {
+                "unknown"
+            }
+        );
+        if outcome == "verified" {
+            assert_eq!(last["state"], "done");
+            assert_eq!(last["targets"][0]["success"], true);
+        } else {
+            assert_eq!(last["state"], "unknown", "{outcome}");
+            let message = field(&last["targets"][0], "message");
+            assert!(message.contains(&hash) && message.contains("только проверку"));
+            assert!(!message.contains("создана и проверена"));
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let notices = s.notify.call(&s.node, "deliveries", json!({})).await?;
+                    if let Some(sent) = notices.as_array().and_then(|rows| rows.first()) {
+                        assert_eq!(sent["channel"], "webhook");
+                        assert!(field(sent, "message").contains(message));
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+        }
+        assert!(
+            timeout(Duration::from_millis(75), socket.accept())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_backup_preserves_an_unindexed_receipt_without_recapture() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let job = queue(&s, "first", now(), 5).await?;
+    let hash = "f".repeat(64);
+    result(
+        next(&socket, "first").await?,
+        json!({"data":{
+            "id":"first:prod", "snapshot":hash, "index_pending":true
+        }}),
+    )
+    .await?;
+    let state = complete(&s, &job).await?;
+    assert_eq!(state.last["state"], "done");
+    let message = field(&state.last["targets"][0], "message");
+    assert!(message.contains(&hash) && message.contains("сверки индекса"));
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_capture_requires_a_matching_receipt_even_without_verification() -> Result<()> {
+    for data in [
+        json!({}),
+        json!({"id":"first:prod","snapshot":"invalid"}),
+        json!({"id":"second:prod","snapshot":"b".repeat(64)}),
+    ] {
+        let (_dir, s, socket) = fixture().await?;
+        let job = queue(&s, "first", now(), 5).await?;
+        assert!(!job.verify);
+        result(next(&socket, "first").await?, json!({"data":data})).await?;
+        let completed = complete(&s, &job).await?;
+        assert_eq!(completed.last["state"], "unknown");
+        assert_eq!(completed.last["targets"][0]["success"], false);
+        assert!(
+            timeout(Duration::from_millis(100), socket.accept())
+                .await
+                .is_err()
+        );
+        for kind in ["backup", "schedule"] {
+            let rows = s.node.db.events(Some(kind.into()), 10).await?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["outcome"], "unknown");
+        }
+    }
     Ok(())
 }
 
@@ -388,7 +583,11 @@ async fn audit_or_final_save_failure_cannot_repeat_a_backup_or_stick_running() -
             Ok(())
         })
         .await?;
-    result(client, json!({"data":{"snapshot":"only"}})).await?;
+    result(
+        client,
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
+    )
+    .await?;
     sleep(Duration::from_millis(200)).await;
     assert!(
         s.node
@@ -452,7 +651,7 @@ async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_ret
     .await?;
     result(
         next(&socket, "first").await?,
-        json!({"data":{"snapshot":"verified"}}),
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
     )
     .await?;
     assert_eq!(complete(&s, &first).await?.last["state"], "done");
@@ -490,7 +689,7 @@ async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_e
             assert_eq!(request["action"], "backup-status");
             result(
                 client,
-                json!({"data":{"installed":true,"data_verification":true,"backup_protocol":2,
+                json!({"data":{"installed":true,"data_verification":true,"backup_protocol":2,"index_protection":true,
                 "destination":"d".repeat(64)}}),
             )
             .await
@@ -599,6 +798,16 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
 #[tokio::test]
 async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
     let (_dir, s, socket) = fixture().await?;
+    s.node
+        .db
+        .save(
+            "channels",
+            &json!({
+                "channels":{"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{"urgent":["webhook"]}}}
+            }),
+        )
+        .await?;
     let at = now() / 60 * 60;
     let due = at - 60;
     let clock = jiff::Timestamp::from_second(due)?.to_zoned(jiff::tz::TimeZone::UTC);
@@ -619,18 +828,31 @@ async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
             running: true,
         }),
         next: Schedule::parse(&cron, "UTC")?.next(old - 60)?,
+        notify: true,
         ..Job::default()
     };
     s.node.db.save(&job.key(), &job).await?;
     start(&s, &job.id, at, false, None).await?;
     result(
         next(&socket, "first").await?,
-        json!({"data":{"snapshot":"verified"}}),
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
     )
     .await?;
     let saved = complete(&s, &job).await?;
     assert_eq!(saved.last["state"], "done");
     assert_eq!(saved.skipped, 2);
+    let key = format!("backup-skipped:{}", job.id);
+    assert_eq!(s.node.db.load::<i64>(&key).await?, Some(old));
+    let message = s
+        .node
+        .db
+        .run(|db| {
+            Ok(db.query_row("SELECT message FROM deliveries", [], |row| {
+                row.get::<_, String>(0)
+            })?)
+        })
+        .await?;
+    assert!(message.contains("пропущено запусков до последнего срока: 2"));
     assert_eq!(saved.next[0], due + 86400);
     assert_eq!(
         start(&s, &job.id, at, false, None).await?["state"],
@@ -726,6 +948,141 @@ async fn removing_a_backup_target_cannot_be_undone_by_an_inflight_edit_or_claim(
 }
 
 #[tokio::test]
+async fn simultaneous_daily_scans_wait_for_the_node_and_respect_pause() -> Result<()> {
+    for pause in [false, true] {
+        let (_dir, s, socket) = fixture().await?;
+        let db = &s.node.db;
+        db.save("check-updates", &false).await?;
+        let at = now() / 60 * 60 + 180;
+        let cron = format!("{} {} * * *", (at / 60) % 60, (at / 3600) % 24);
+        let save = async |action: &str, source: &str| -> Result<Job> {
+            let request = json!({"job":{"title":action, "action":action,"targets":["local"],
+                "zone":"UTC","cron":cron,"source":source}});
+            Ok(serde_json::from_value(
+                manage(&s, "job-save", request).await?,
+            )?)
+        };
+        let inventory = save("inventory", "").await?;
+        let packages = save("updates", "packages").await?;
+        assert_eq!((inventory.next[0], packages.next[0]), (at, at));
+        // This is the same semaphore a running manual scan holds. No sleeps
+        // or assumptions about which of the two workers gets scheduled first.
+        let permit = scan_slot(&s, "local").await.acquire_owned().await?;
+        tick(&s, at / 60).await?;
+        assert!(scan(&s, "local", "inventory", false).await.is_err());
+        if pause {
+            manage(&s, "job-pause", json!({"id":inventory.id, "paused":true})).await?;
+        }
+        let broker = tokio::spawn(async move {
+            let mut scans = 0;
+            while let Ok((mut client, _)) = socket.accept().await {
+                let request: Value =
+                    serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+                let reply = match field(&request, "op") {
+                    "software" => {
+                        scans += 1;
+                        json!(crate::software::Scan::default())
+                    }
+                    "system_units" | "inventory" => json!([]),
+                    "update" => json!({"configured":false,"current":env!("CARGO_PKG_VERSION")}),
+                    other => bail!("unexpected command {other}"),
+                };
+                result(client, json!({"data":reply})).await?;
+                if scans > 2 {
+                    bail!("extra scan")
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        drop(permit);
+        let inventory = complete(&s, &inventory).await?;
+        let packages = complete(&s, &packages).await?;
+        broker.abort();
+        assert_eq!(
+            inventory.last["state"],
+            if pause { "skipped" } else { "done" },
+            "{}",
+            inventory.last
+        );
+        assert_eq!(inventory.skipped, u32::from(pause));
+        assert_eq!(packages.last["state"], "done", "{}", packages.last);
+        assert_eq!(
+            (inventory.next[0], packages.next[0]),
+            (at + 86400, at + 86400)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_manual_copy_keeps_its_own_result_and_notifies_once_per_missed_slot() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let db = &s.node.db;
+    db.save(
+        "channels",
+        &json!({
+            "channels":{"webhook":{"enabled":true}},
+            "rules":{"local":{"routes":{"urgent":["webhook"]}}}
+        }),
+    )
+    .await?;
+    let at = now() / 60 * 60;
+    let job = Job {
+        id: Uuid::new_v4().to_string(),
+        title: "Nightly".into(),
+        action: "backup".into(),
+        backup: Some(crate::backups::Approval {
+            destination: "d".repeat(64),
+            release: "a".repeat(32),
+            lineage: "b".repeat(32),
+            running: true,
+        }),
+        targets: vec!["local".into()],
+        instance: "first:prod".into(),
+        zone: "UTC".into(),
+        next: vec![at],
+        cron: format!("{} {} * * *", (at / 60) % 60, (at / 3600) % 24),
+        window_minutes: Some(5),
+        notify: true,
+        ..Job::default()
+    };
+    validate(&s, &job).await?;
+    db.save(&job.key(), &job).await?;
+    let run = start(&s, &job.id, at - 1, true, None).await?;
+    let held = next(&socket, "first").await?;
+    for _ in 0..2 {
+        assert_eq!(
+            start(&s, &job.id, at, false, None).await?["state"],
+            "skipped"
+        );
+    }
+    let busy = db.load::<Job>(&job.key()).await?.unwrap();
+    assert_eq!(json!(busy.running), run["id"]);
+    assert_eq!(busy.skipped, 1);
+    assert_eq!(busy.next[0], at + 86400);
+    result(
+        held,
+        json!({"data":{"id":"first:prod","snapshot":"a".repeat(64)}}),
+    )
+    .await?;
+    let ended = complete(&s, &job).await?;
+    assert_eq!(ended.last["state"], "done");
+    assert_eq!(ended.skipped, 1);
+    let count = db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM deliveries WHERE channel='webhook' AND state='waiting'
+         AND message LIKE '%Пропуск резервной копии%first:prod%'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn scheduled_journal_report_does_not_promise_space_before_rotation() -> Result<()> {
     let (_dir, s, server) = fixture().await?;
     let job = Job {
@@ -746,7 +1103,7 @@ async fn scheduled_journal_report_does_not_promise_space_before_rotation() -> Re
         .await
     };
     let (message, _) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::try_join!(one(&s, &job, "local", now() / 60, None), worker)
+        tokio::try_join!(one(&s, &job, "local", now() / 60, None, true), worker)
     })
     .await??;
     assert!(message.contains("42 байт") && message.contains("заранее неизвестен"));

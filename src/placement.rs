@@ -136,12 +136,17 @@ pub(crate) fn identity(item: &Deployment) -> Result<String> {
     ))?))
 }
 
-async fn command(
+async fn command(node: &Node, fleet: &Fleet, server: &str, op: &str, data: Value) -> Result<Value> {
+    guarded_command(node, fleet, server, op, data, MoveGuard::None).await
+}
+
+async fn guarded_command(
     node: &Node,
     fleet: &Fleet,
     server: &str,
     op: &str,
     mut data: Value,
+    guard: MoveGuard,
 ) -> Result<Value> {
     if data["request_id"].is_null() {
         data["request_id"] = json!(Uuid::new_v4().to_string());
@@ -149,7 +154,7 @@ async fn command(
     if server == "local" {
         node.call(op, data).await
     } else {
-        fleet.call(server, op, &data).await
+        fleet.call_guarded(server, op, &data, guard).await
     }
 }
 
@@ -275,36 +280,47 @@ fn confirmed_release(out: &Value, id: &str, revision: &str) -> Result<String> {
     Ok(release.to_owned())
 }
 
-fn private_containers(
-    method: Method,
-    domains: &[String],
-    publish: u16,
-    ports: &[crate::deploy::ContainerPort],
-) -> bool {
-    method != Method::Systemd
-        && domains.is_empty()
-        && publish == 0
-        && !ports.iter().any(|port| port.public)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveGuard {
+    None,
+    Publication,
+    Images,
 }
 
-pub(crate) fn require_image_proof(version: &str) -> Result<()> {
-    let required = semver::Version::parse("0.18.0-rc.2")?;
-    ensure!(
-        semver::Version::parse(version).is_ok_and(|v| v >= required),
-        "Для переноса контейнеров без публичных адресов обновите агент назначения до 0.18.0-rc.2 или новее. Для независимого запуска выберите копирование"
-    );
-    Ok(())
-}
+const CHECK_BINDINGS: &str = "Обновите агент и исполнитель назначения для сверки образов и портов всех контейнеров. В исходной сборке 0.18.0-rc.2 нет полной проверки. Для независимого запуска выберите копирование";
 
-fn check_move_destination(nodes: &Value, id: &str) -> Result<()> {
-    if id != "local" {
-        let row = nodes
-            .as_array()
-            .and_then(|list| list.iter().find(|r| r["id"] == id))
-            .context("Сервер не подключён")?;
-        require_image_proof(field(row, "version"))?;
+impl MoveGuard {
+    fn for_target(method: Method, domains: &[String], publish: u16) -> Self {
+        if method != Method::Systemd {
+            // Even a worker with no declared mappings must prove the
+            // absence of extra host ports before the source is stopped.
+            Self::Images
+        } else if !domains.is_empty() || publish != 0 {
+            Self::Publication
+        } else {
+            Self::None
+        }
     }
-    Ok(())
+
+    pub(crate) fn check(self, version: &str, protocol: u32) -> Result<()> {
+        match self {
+            Self::Images => {
+                let required = semver::Version::parse("0.18.0-rc.2")?;
+                ensure!(
+                    protocol >= 1
+                        && semver::Version::parse(version)
+                            .is_ok_and(|v| v.cmp_precedence(&required).is_ge()),
+                    CHECK_BINDINGS
+                )
+            }
+            Self::Publication => ensure!(
+                Fleet::at_least(version, (0, 18, 0)),
+                "Для проверки публикации обновите агент назначения до версии 0.18 или новее. Источник продолжает работать"
+            ),
+            Self::None => {}
+        }
+        Ok(())
+    }
 }
 
 impl Plan {
@@ -338,19 +354,22 @@ impl Plan {
     ) -> Result<Option<(String, Vec<String>)>> {
         let public =
             !self.domains.is_empty() || self.publish != 0 || self.ports.iter().any(|p| p.public);
-        let current = step.node == "local"
+        let guard = if self.mode == Mode::Move {
+            MoveGuard::for_target(self.method, &self.domains, self.publish)
+        } else if public {
+            MoveGuard::Publication
+        } else {
+            MoveGuard::None
+        };
+        let current = guard != MoveGuard::None
+            || step.node == "local"
             || fleet
                 .connected_version(&step.node)
                 .await
                 .is_some_and(|v| (v.major, v.minor) >= (0, 18));
-        ensure!(
-            current || !public,
-            "Для проверки публикации обновите агент назначения до версии 0.18 или новее. Источник продолжает работать"
-        );
         let needs_image_proof =
-            private_containers(self.method, &self.domains, self.publish, &self.ports);
-        let upgrade = "Обновите агент назначения до 0.18.0-rc.2 или новее для проверки образов. Источник продолжает работать";
-        ensure!(current || !needs_image_proof, upgrade);
+            guard == MoveGuard::Images || !public && self.method != Method::Systemd;
+        ensure!(current || !needs_image_proof, CHECK_BINDINGS);
         let mut query = json!({"id":self.instance,"release":release});
         if current {
             query["expected_publication"] = json!([self.domains, self.publish, self.ports]);
@@ -358,15 +377,20 @@ impl Plan {
                 query["review_external"] = json!(true);
             }
         }
-        let verified = command(node, fleet, &step.node, "verify-instance", query).await?;
+        let verified =
+            guarded_command(node, fleet, &step.node, "verify-instance", query, guard).await?;
         if needs_image_proof {
             // Previous agents only confirmed the process name for private
             // workers. Never stop the source on such an acknowledgement.
             ensure!(
-                verified["verified"] == true && verified["images_verified"] == true,
-                upgrade
+                verified["verified"] == true
+                    && verified["images_verified"] == true
+                    && (guard != MoveGuard::Images || verified["bindings_verified"] == true),
+                CHECK_BINDINGS
             );
-            return Ok(None);
+            if self.domains.is_empty() {
+                return Ok(None);
+            }
         }
         if self.domains.is_empty() {
             ensure!(
@@ -549,25 +573,23 @@ impl Placements {
             input.config,
         )
         .await?;
-        if input.mode == Mode::Move
-            && private_containers(
-                config.method,
-                &config.domains,
-                config.publish,
-                &config.ports,
-            )
-        {
-            check_move_destination(&nodes, &steps[0].node)?;
-        }
+        let guard = if input.mode == Mode::Move {
+            let guard = MoveGuard::for_target(config.method, &config.domains, config.publish);
+            fleet.check_move_destination(&steps[0].node, guard).await?;
+            guard
+        } else {
+            MoveGuard::None
+        };
         let mut failures = Vec::new();
         let mut ready = Vec::new();
         for step in &mut steps {
-            let review = command(
+            let review = guarded_command(
                 node,
                 fleet,
                 &step.node,
                 "preview",
                 json!({"config":config,"placement":true}),
+                guard,
             )
             .await;
             let review = match review {
@@ -796,13 +818,14 @@ impl Placements {
             "Проверка устарела. Проверьте серверы заново"
         );
         let nodes = fleet.nodes(node).await?;
-        let private_move = plan.mode == Mode::Move
-            && private_containers(plan.method, &plan.domains, plan.publish, &plan.ports);
+        let guard = if plan.mode == Mode::Move {
+            MoveGuard::for_target(plan.method, &plan.domains, plan.publish)
+        } else {
+            MoveGuard::None
+        };
         for dest in &plan.targets {
             server_name(&nodes, &dest.node)?;
-            if private_move {
-                check_move_destination(&nodes, &dest.node)?;
-            }
+            fleet.check_move_destination(&dest.node, guard).await?;
         }
         if let Some(src) = &plan.source {
             server_name(&nodes, src)?;
@@ -855,15 +878,8 @@ impl Placements {
                 let mut receipt = None;
                 let result = async {
                     let fingerprint = Node::operation_hash("deploy", &data)?;
-                    let answer = if private_move && target.node != "local" {
-                        // This last check is bound to the exact link carrying
-                        // the deployment, not to an earlier inventory.
-                        fleet
-                            .call_guarded(&target.node, "deploy", &data, true)
-                            .await
-                    } else {
-                        command(&node, &fleet, &target.node, "deploy", data).await
-                    };
+                    let answer =
+                        guarded_command(&node, &fleet, &target.node, "deploy", data, guard).await;
                     if answer
                         .as_ref()
                         .is_err_and(|e| e.is::<crate::broker::MissingMutationReply>())

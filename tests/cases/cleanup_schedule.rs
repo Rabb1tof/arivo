@@ -287,6 +287,81 @@ async fn expired_preview_and_empty_auto_never_dispatch_delete_but_journal_action
 }
 
 #[tokio::test]
+async fn empty_page_and_typed_cleanup_failures_do_not_hide_the_outcome() -> Result<()> {
+    let (_dir, node, server) = fixture("auto").await?;
+    tokio::try_join!(
+        node.cleanup_at(SLOT),
+        answer(
+            &server,
+            false,
+            json!({"count":0,"bytes":0,"incomplete":true})
+        ),
+    )?;
+    let report = node.cleanup_status(SLOT).await?;
+    assert_eq!(report["schedule"]["last"]["state"], "incomplete");
+    for (i, (failure, state)) in [
+        (Failure::Changed, "failed"),
+        (Failure::Denied, "failed"),
+        (Failure::AptBusy, "failed"),
+        (Failure::Partial, "partial"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let next = SLOT + DAY * (1 + i as i64);
+        let worker = async {
+            answer(
+                &server,
+                false,
+                json!({"count":1,"bytes":1,"confirmed":"receipt"}),
+            )
+            .await?;
+            let (mut client, _) = server.accept().await?;
+            assert!(matches!(
+                serde_json::from_slice::<Task>(&read_packet(&mut client).await?)?,
+                Task::AutoCleanup { .. }
+            ));
+            let reply =
+                json!({"error":"identical text for all outcomes","cleanup_failure":failure});
+            write_packet(&mut client, &serde_json::to_vec(&reply)?).await
+        };
+        tokio::try_join!(node.cleanup_at(next), worker)?;
+        node.cleanup_at(next + 1).await?;
+        let status = node.cleanup_status(next).await?;
+        let last = &status["schedule"]["last"];
+        assert_eq!(last["state"], state);
+        assert!(field(last, "message").contains(&failure.to_string()));
+        assert_eq!(
+            field(last, "message").contains("Удаление не начато"),
+            state == "failed"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn executor_offline_after_preview_is_a_confirmed_non_start() -> Result<()> {
+    let (_dir, node, server) = fixture("auto").await?;
+    let preview = async move {
+        let (mut client, _) = server.accept().await?;
+        let task: Task = serde_json::from_slice(&read_packet(&mut client).await?)?;
+        assert!(matches!(task, Task::Cleanup { confirm: None, .. }));
+        drop(server);
+        write_packet(
+            &mut client,
+            &serde_json::to_vec(&json!({"data":{"count":1,"bytes":42,"confirmed":"receipt"}}))?,
+        )
+        .await
+    };
+    tokio::try_join!(node.cleanup_at(SLOT), preview)?;
+    let status = node.cleanup_status(SLOT).await?;
+    let last = &status["schedule"]["last"];
+    assert_eq!(last["state"], "failed");
+    assert!(field(last, "message").contains("Удаление не начато"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn failure_interruption_and_missing_ack_are_visible_after_a_restart() -> Result<()> {
     let (dir, node, server) = fixture("auto").await?;
     let offline = Node::new(node.db.clone(), dir.path().to_owned(), None);

@@ -230,18 +230,41 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
         "revoke" => "Отозван",
         _ => bail!("Неизвестное действие с ключом"),
     };
+    let expected = (action != "create").then_some((key.id, key.version));
     key.version = key
         .version
         .checked_add(1)
         .context("Исчерпан номер версии ключа")?;
-    if action == "revoke" {
-        db.delete(&slot).await?;
-    } else {
-        db.save(&slot, &key).await?;
-    }
-    db.audit("security", format!("{label} ключ API · {}", key.name))
-        .await?;
-    Ok(json!({"key":key.public(),"token":secret}))
+    let public = key.public();
+    let revoke = action == "revoke";
+    let event = Store::event_writer(
+        "security",
+        None,
+        format!("{label} ключ API · {}", key.name),
+        Value::Null,
+    );
+    // A failed audit must never invalidate a key without issuing its replacement.
+    // The single-use secret stays out of the database closure and receipts.
+    db.run(move |db| {
+        let tx = db.transaction()?;
+        // A cancelled HTTP task can release the administration guard while
+        // its blocking SQLite closure still waits for the connection.
+        let current = crate::store::get::<Key>(&tx, &slot)?;
+        ensure!(
+            current.map(|k| (k.id, k.version)) == expected,
+            "Ключ изменён или отозван. Обновите список ключей"
+        );
+        if revoke {
+            tx.execute("DELETE FROM kv WHERE k=?1", [slot])?;
+        } else {
+            crate::store::put(&tx, &slot, &key)?;
+        }
+        event(&tx)?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    Ok(json!({"key":public,"token":secret}))
 }
 
 #[cfg(test)]

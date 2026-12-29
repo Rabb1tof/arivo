@@ -17,6 +17,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     upgraded = false,
     smartReads = 0,
     refreshed = 0,
+    repair = true,
     blocked = true,
     unlock;
   const wait = new Promise((resolve) => {
@@ -71,6 +72,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     if (op === 'package-list')
       return send({
         available: true,
+        recovery: { count: repair ? 1 : 0, blocked: [] },
         choices: [pkg('openssh-client'), git],
         updates: upgraded ? [] : [git],
       });
@@ -153,6 +155,13 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
         .getByText(/libfixture/)
         .waitFor();
     };
+    await area.getByRole('button', { name: /Проверить установку Клиент OpenSSH/ }).click();
+    await by('dialog')
+      .getByText(/Сначала завершите настройку dpkg/)
+      .waitFor();
+    assert.equal(await act('deploy-package-plan').count(), 0);
+    await page.keyboard.press('Escape');
+    repair = false;
     await choose();
     await by('dialog').getByText('Источник не подтверждён.').waitFor();
     assert.equal(await by('[data-form=os-approve]').count(), 0);

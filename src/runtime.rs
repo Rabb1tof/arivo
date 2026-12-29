@@ -1280,8 +1280,8 @@ pub(crate) async fn verify_release(
                     .all(|t| item.runtime.targets.contains(t)),
             "Не все контейнеры инстанса работают"
         );
+        state.verify_ports(&observed).await?;
         if published {
-            state.verify_ports(&observed).await?;
             crate::containers::resolve_endpoints(&mut observed).await?;
             ensure!(
                 observed.runtime.endpoint == item.runtime.endpoint
@@ -1339,7 +1339,7 @@ pub(crate) async fn verify_release(
     ))?);
     Ok(
         json!({"verified":true,"external":external,"publication":stamp,
-        "images_verified": cfg.method != Method::Systemd}),
+        "images_verified": cfg.method != Method::Systemd, "bindings_verified":cfg.method != Method::Systemd}),
     )
 }
 
@@ -1392,6 +1392,11 @@ pub(crate) async fn application_http(endpoint: &str, health: &str) -> Result<()>
     bail!("Приложение не прошло проверку HTTP. Нужен ответ 2xx без перенаправления")
 }
 fn check_launch(root: &Path, item: &Deployment) -> Result<()> {
+    check_launch_files(root, item)?;
+    crate::routes::check_addresses(root, &item.config)
+}
+
+fn check_launch_files(root: &Path, item: &Deployment) -> Result<()> {
     ensure!(
         !state_dir(root, &item.config.id())
             .join(native_activation::PENDING)
@@ -1422,7 +1427,7 @@ fn check_launch(root: &Path, item: &Deployment) -> Result<()> {
             );
         }
     }
-    crate::routes::check_addresses(root, &item.config)
+    Ok(())
 }
 
 async fn process_running(item: &Deployment) -> Result<bool> {
@@ -1523,19 +1528,22 @@ async fn reconcile(root: &Path, mut item: Deployment) -> Result<Value> {
                 "Запущены не все контейнеры. Маршруты отключены. Выполните «Остановить» перед новым запуском"
             );
         }
-        Some(state.ids)
+        Some(state)
     };
     if item.runtime.running {
-        check_launch(root, &item)?;
-        if observed.is_some() {
+        if let Some(state) = &observed {
+            check_launch_files(root, &item)?;
+            crate::routes::check_recovered(root, &item, state).await?;
             crate::containers::resolve_endpoints(&mut item).await?;
+        } else {
+            check_launch(root, &item)?;
         }
         verify_running(&item).await?;
-        if let Some(ids) = observed {
+        if let Some(before) = observed {
             let mut actual = item.clone();
             let state = crate::containers::recovery::inspect(root, &mut actual).await?;
             ensure!(
-                state.complete && state.ids == ids,
+                state.complete && state.ids == before.ids,
                 "Контейнеры изменились. Повторите сверку"
             );
             state.verify_ports(&actual).await?;
@@ -1551,15 +1559,29 @@ async fn reconcile(root: &Path, mut item: Deployment) -> Result<Value> {
             );
         }
     }
+    finish_recovery(root, &mut item).await?;
+    Ok(json!(item))
+}
+
+async fn finish_recovery(root: &Path, item: &mut Deployment) -> Result<()> {
+    let pending = item.runtime.launch_unverified();
     item.runtime.publication_pending = false;
     item.runtime.recovery.clear();
     item.runtime.changed = now();
-    if item.runtime.running {
-        crate::routes::update(root, &item, || save(root, &item)).await?;
-    } else {
-        save(root, &item)?;
+    if !item.runtime.running && !pending {
+        return save(root, item);
     }
-    Ok(json!(item))
+    // The disabled routes can still belong to the previous release. Keep
+    // the pending receipt until the new reservations and manifest agree.
+    let before = active(root, &item.config.id())?;
+    crate::routes::update(root, item, || {
+        if let Err(error) = save(root, item) {
+            save(root, &before)?;
+            return Err(error);
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn quiesce(root: &Path, item: &mut Deployment, disable: bool) -> Result<()> {
@@ -1590,10 +1612,7 @@ async fn quiesce(root: &Path, item: &mut Deployment, disable: bool) -> Result<()
         return Err(failure);
     }
     item.runtime.running = false;
-    item.runtime.publication_pending = false;
-    item.runtime.recovery.clear();
-    item.runtime.changed = now();
-    save(root, item)
+    finish_recovery(root, item).await
 }
 
 async fn activate(root: &Path, item: &mut Deployment) -> Result<()> {

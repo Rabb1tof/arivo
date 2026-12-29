@@ -213,6 +213,7 @@ impl Node {
                 | "package-requirements"
                 | "package-install-plan"
                 | "package-upgrade-plan"
+                | "package-configure-plan"
                 | "installed-recipe"
                 | "personal-preview"
                 | "dependencies"
@@ -465,15 +466,31 @@ impl Node {
         let v = &record["ok"];
         let result = match action {
             "backup-create" => {
+                if !crate::backups::confirms_archive(v, field(data, "id")) {
+                    return Ok(json!({"state":"unknown"}));
+                }
                 let mut out = json!({"id":v["id"],"release":v["release"],"snapshot":v["snapshot"]});
+                if v["index_pending"] == true {
+                    out["index_pending"] = json!(true);
+                }
                 if v["retention_pending"] == true {
                     out["retention_pending"] = json!(true);
                 }
                 out
             }
             "backup-verify" => {
-                let mut out =
-                    json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"]}});
+                // A stored transport success may lack a data verification
+                // receipt. Never promote it to a completed maintenance step.
+                if !crate::backups::confirms_restore(
+                    v,
+                    field(data, "id"),
+                    field(data, "snapshot"),
+                    None,
+                ) {
+                    return Ok(json!({"state":"unknown"}));
+                }
+                let mut out = json!({"item":{"id":v["item"]["id"],"snapshot":v["item"]["snapshot"],
+                    "checked":v["item"]["checked"]},"result":{"data_verified":true}});
                 if v["item"]["retention_pending"] == true {
                     out["item"]["retention_pending"] = json!(true);
                 }
@@ -719,6 +736,7 @@ impl Node {
                         "package-refresh" => "Обновление списков репозиториев",
                         "package-install" => "Установка компонента",
                         "package-upgrade" => "Обновление системных пакетов",
+                        "package-configure" => "Завершение настройки пакетов",
                         "client-issue" | "client-user" | "client-revoke" => {
                             "Управление клиентами сервиса"
                         }
@@ -867,7 +885,8 @@ impl Node {
                     .await?;
                 self.db
                     .audit("update", format!("Обновление · {}", field(&data, "action")))
-                    .await?;
+                    .await
+                    .context(crate::broker::MissingMutationReply)?;
                 Ok(result)
             }
             "domains" => {
@@ -975,9 +994,11 @@ impl Node {
             "package-list"
             | "package-install-plan"
             | "package-upgrade-plan"
+            | "package-configure-plan"
             | "package-refresh"
             | "package-install"
             | "package-upgrade"
+            | "package-configure"
             | "package-cancel"
             | "system-boot"
             | "server-reboot" => crate::packages::call(self, action, data).await,

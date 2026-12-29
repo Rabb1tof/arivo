@@ -28,6 +28,12 @@ use tokio::sync::{Mutex, Notify};
 
 const IDS: [&str; 4] = ["telegram", "discord", "mail", "webhook"];
 const TOPICS: [&str; 5] = ["urgent", "load", "deploy", "summary", "updates"];
+
+enum Delivery {
+    Sent,
+    Menu(Arc<telegram::Menu>),
+    RetryAfter(i64),
+}
 // A channel edit may have been prepared before a simultaneous revocation.
 // Filter on the connection that reads or commits the config in both cases.
 fn active_rules(db: &rusqlite::Connection, cfg: &mut Config) -> Result<()> {
@@ -44,6 +50,107 @@ pub(crate) fn retire_node(db: &rusqlite::Connection, node: &str) -> Result<()> {
         && cfg.rules.remove(node).is_some()
     {
         crate::store::put(db, "channels", &cfg)?;
+    }
+    db.execute("DELETE FROM kv WHERE k GLOB 'urgent-overflow:*:'||?1 OR k GLOB 'notify-destination:*:'||?1",[node])?;
+    Ok(())
+}
+
+// Never identify a recipient by the channel name alone. A route removed
+// and re-added (even to the original address) is a new subscription.
+#[derive(Default, Serialize, Deserialize)]
+struct Destination {
+    id: uuid::Uuid,
+    since: i64,
+}
+
+pub(crate) fn update_recipients(
+    db: &rusqlite::Connection,
+    node: &str,
+) -> Result<BTreeMap<String, uuid::Uuid>> {
+    live_routes(db, node, "updates")?
+        .into_iter()
+        .map(|channel| {
+            let subscriber = destination(db, "updates", &channel, node)?.id;
+            Ok((channel, subscriber))
+        })
+        .collect()
+}
+
+pub(crate) fn enqueue_update(
+    db: &rusqlite::Connection,
+    node: &str,
+    channel: &str,
+    message: &str,
+) -> Result<bool> {
+    if !queue_has_room(db, channel)? {
+        return Ok(false);
+    }
+    enqueue(db, channel, node, message, false)?;
+    Ok(true)
+}
+
+fn destination(
+    db: &rusqlite::Connection,
+    topic: &str,
+    channel: &str,
+    node: &str,
+) -> Result<Destination> {
+    Ok(
+        crate::store::get(db, &format!("notify-destination:{topic}:{channel}:{node}"))?
+            .unwrap_or_default(),
+    )
+}
+
+fn reconcile_destinations(
+    db: &rusqlite::Connection,
+    old: &Config,
+    next: &Config,
+    replaced: Option<&str>,
+) -> Result<()> {
+    for (node, rules) in &next.rules {
+        for topic in ["urgent", "updates"] {
+            for dest in rules.routes.get(topic).into_iter().flatten() {
+                let unchanged = replaced != Some(dest)
+                    && old
+                        .rules
+                        .get(node)
+                        .and_then(|r| r.routes.get(topic))
+                        .is_some_and(|routes| routes.contains(dest));
+                if !unchanged {
+                    crate::store::put(
+                        db,
+                        &format!("notify-destination:{topic}:{dest}:{node}"),
+                        &Destination {
+                            id: uuid::Uuid::new_v4(),
+                            since: now().saturating_add(1),
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+    for (node, rules) in &old.rules {
+        for topic in ["urgent", "updates"] {
+            for dest in rules.routes.get(topic).into_iter().flatten() {
+                let retained = next
+                    .rules
+                    .get(node)
+                    .and_then(|r| r.routes.get(topic))
+                    .is_some_and(|routes| routes.contains(dest));
+                if !retained {
+                    db.execute(
+                        "DELETE FROM kv WHERE k=?1",
+                        [format!("notify-destination:{topic}:{dest}:{node}")],
+                    )?;
+                }
+                if topic == "urgent" && (!retained || replaced == Some(dest)) {
+                    db.execute(
+                        "DELETE FROM kv WHERE k=?1",
+                        [format!("urgent-overflow:{dest}:{node}")],
+                    )?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -408,12 +515,19 @@ impl Notifications {
         period: Value,
         message: String,
     ) -> Result<()> {
-        let cfg = db.load::<Config>("channels").await?.unwrap_or_default();
-        if let Some(rules) = cfg.rules.get(server) {
-            queue_periodic(db, rules, server, topic, key, period, message).await?;
-            for dest in rules.routes.get(topic).into_iter().flatten() {
-                self.signal(dest);
-            }
+        let server = server.to_owned();
+        let routes = db
+            .finish_write(move |db| {
+                let tx = db.transaction()?;
+                let routes = live_routes(&tx, &server, topic)?;
+                let result =
+                    enqueue_period(&tx, routes.iter(), &server, topic, &key, &period, &message)?;
+                tx.commit()?;
+                Ok(result.queued)
+            })
+            .await?;
+        for route in routes {
+            self.signal(&route);
         }
         Ok(())
     }
@@ -573,7 +687,7 @@ impl Notifications {
                 }else{
                     if ch.secret.is_empty(){ch.secret=cfg.channels.get(k).context("Укажите данные подключения")?.secret.clone()}
                     ch.validate(k)?;
-                    if let Some(old)=cfg.channels.get(k) && (old.address!=ch.address || old.secret!=ch.secret || old.server!=ch.server) {
+                    if let Some(old)=cfg.channels.get(k) && (old.address!=ch.address || old.secret!=ch.secret || old.server!=ch.server || old.user!=ch.user || old.port!=ch.port) {
                         reset_recipient=true;
                         reset_bot=k=="telegram" && old.secret!=ch.secret;
                     }
@@ -639,6 +753,7 @@ impl Notifications {
                 }
             }
             let previous=crate::store::get::<Config>(&tx,"channels")?.unwrap_or_default();
+            reconcile_destinations(&tx, &previous, &value, reset_recipient.then_some(key.as_str()))?;
             for (server,rules) in &previous.rules {
                 for topic in ["load","urgent"] {
                     for channel in rules.routes.get(topic).into_iter().flatten() {
@@ -878,6 +993,7 @@ impl Notifications {
         };
         let mut delay = if tries == 0 { 15 } else { 90 };
         let mut rate_limited = false;
+        let mut menu = None;
         let state = if let Some(c) = channel.filter(|c| c.enabled) {
             let send = async {
                 if key == "telegram" {
@@ -890,11 +1006,16 @@ impl Notifications {
                     };
                     self.deliver(key, &c, &message, (ts, id), picture.as_deref())
                         .await
+                        .map(|delay| delay.map_or(Delivery::Sent, Delivery::RetryAfter))
                 }
             };
             match tokio::time::timeout(Duration::from_secs(12), send).await {
-                Ok(Ok(None)) => "sent",
-                Ok(Ok(Some(seconds))) => {
+                Ok(Ok(Delivery::Sent)) => "sent",
+                Ok(Ok(Delivery::Menu(ack))) => {
+                    menu = Some(ack);
+                    "sent"
+                }
+                Ok(Ok(Delivery::RetryAfter(seconds))) => {
                     delay = seconds;
                     rate_limited = true;
                     if tries < 2 { "waiting" } else { "failed" }
@@ -911,18 +1032,32 @@ impl Notifications {
         let due = now() + delay;
         let mut pause = Duration::from_millis(100);
         loop {
-            let committed=db.finish_write(move|c|{
-            let tx=c.transaction()?;
-            let changed=tx.execute("UPDATE deliveries SET state=?1,tries=tries+1,due=?2 WHERE id=?3 AND state='waiting'",
-                rusqlite::params![state,due,id])?;
-            if changed==1 && rate_limited {
-                crate::store::put(&tx,limit_key(key),&due)?;
-                tx.execute("UPDATE deliveries SET due=?1 WHERE channel=?2 AND state='waiting' AND due<?1",rusqlite::params![due,key])?;
-            }
-            tx.commit()?;
-            Ok(())
+            let ack = menu.clone();
+            let committed = db.finish_write(move |c| {
+                let tx = c.transaction()?;
+                let changed = tx.execute(
+                    "UPDATE deliveries SET state=?1,tries=tries+1,due=?2 WHERE id=?3 AND state='waiting'",
+                    rusqlite::params![state,due,id],
+                )?;
+                if changed == 1 && rate_limited {
+                    crate::store::put(&tx, limit_key(key), &due)?;
+                    tx.execute(
+                        "UPDATE deliveries SET due=?1 WHERE channel=?2 AND state='waiting' AND due<?1",
+                        rusqlite::params![due,key],
+                    )?;
+                }
+                let cleanup = if changed == 1 && let Some(ack) = ack {
+                    ack.record(&tx)?
+                } else {
+                    None
+                };
+                tx.commit()?;
+                Ok(cleanup)
             }).await;
-            if committed.is_ok() {
+            if let Ok(cleanup) = committed {
+                if let (Some(task), Some(ack)) = (cleanup, menu) {
+                    ack.cleanup(self, task).await;
+                }
                 return Ok(!rate_limited);
             }
             tokio::time::sleep(pause).await;
@@ -1244,8 +1379,76 @@ fn append_events(
     }
 }
 
+pub(crate) fn live_routes(
+    db: &rusqlite::Connection,
+    node: &str,
+    topic: &str,
+) -> Result<Vec<String>> {
+    let mut cfg = crate::store::get::<Config>(db, "channels")?.unwrap_or_default();
+    active_rules(db, &mut cfg)?;
+    Ok(cfg
+        .rules
+        .get(node)
+        .and_then(|r| r.routes.get(topic))
+        .into_iter()
+        .flatten()
+        .filter(|dest| cfg.channels.get(*dest).is_some_and(|c| c.enabled))
+        .cloned()
+        .collect())
+}
+
+#[derive(Default)]
+struct Enqueued {
+    queued: Vec<String>,
+    full: bool,
+    first: bool,
+}
+
 // Store the period in the same transaction as the delivery. Keep a receipt
 // per destination so a full queue cannot suppress or duplicate another one.
+fn enqueue_period<'a>(
+    tx: &rusqlite::Connection,
+    routes: impl Iterator<Item = &'a String>,
+    server: &str,
+    topic: &str,
+    key: &str,
+    period: &Value,
+    message: &str,
+) -> Result<Enqueued> {
+    // Also honor the single receipt saved by earlier versions.
+    if crate::store::get::<Value>(tx, key)?.as_ref() == Some(period) {
+        return Ok(Enqueued::default());
+    }
+    let mut result = Enqueued {
+        first: true,
+        ..Default::default()
+    };
+    for channel in routes {
+        let receipt = format!("{key}:{channel}");
+        if crate::store::get::<Value>(tx, &receipt)?.as_ref() == Some(period) {
+            result.first = false;
+            continue;
+        }
+        if queue_has_room(tx, channel)? {
+            enqueue(tx, channel, server, message, false)?;
+        } else if topic == "urgent" {
+            incidents::defer_once(tx, channel, server, message)?;
+        } else {
+            result.full = true;
+            continue;
+        }
+        if topic == "summary" {
+            report_metadata(tx, channel, server, false)?;
+        }
+        crate::store::put(tx, &receipt, period)?;
+        result.queued.push(channel.clone());
+    }
+    if !result.full && (!result.queued.is_empty() || !result.first) {
+        crate::store::put(tx, key, period)?;
+    }
+    Ok(result)
+}
+
 async fn queue_periodic(
     db: &Store,
     rules: &Rules,
@@ -1262,38 +1465,10 @@ async fn queue_periodic(
     let audit = db
         .finish_write(move |c| {
             let tx = c.transaction()?;
-            // Also honor the single receipt saved by earlier versions.
-            if crate::store::get::<Value>(&tx, &key)?.as_ref() == Some(&period) {
-                return Ok(None);
-            }
-            let mut complete = true;
-            let mut first = true;
-            let mut queued = false;
-            for channel in routes {
-                let receipt = format!("{key}:{channel}");
-                if crate::store::get::<Value>(&tx, &receipt)?.as_ref() == Some(&period) {
-                    first = false;
-                    continue;
-                }
-                if queue_has_room(&tx, &channel)? {
-                    enqueue(&tx, &channel, &server, &message, false)?;
-                } else if topic == "urgent" {
-                    incidents::defer_once(&tx, &channel, &server, &message)?;
-                } else {
-                    complete = false;
-                    continue;
-                }
-                if topic == "summary" {
-                    report_metadata(&tx, &channel, &server, false)?;
-                }
-                crate::store::put(&tx, &receipt, &period)?;
-                queued = true;
-            }
-            if complete {
-                crate::store::put(&tx, &key, &period)?;
-            }
+            let result =
+                enqueue_period(&tx, routes.iter(), &server, topic, &key, &period, &message)?;
             tx.commit()?;
-            Ok((first && queued && topic == "load").then_some(message))
+            Ok((result.first && !result.queued.is_empty() && topic == "load").then_some(message))
         })
         .await?;
     if let Some(message) = audit {

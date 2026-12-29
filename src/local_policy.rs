@@ -930,6 +930,7 @@ mod tests {
             Task::Backup {
                 action: "backup-status".into(),
                 data: Value::Null,
+                protect_index: false,
             },
             Task::Network {
                 action: "ports-cancel".into(),
@@ -937,6 +938,7 @@ mod tests {
             },
             Task::Observe {
                 settings: Some(false),
+                filter: None,
                 user_agent: false,
                 user_agent_raw: false,
             },
@@ -968,7 +970,28 @@ mod tests {
             ),
             (
                 Task::Packages {
-                    action: "package-upgrade".into(),
+                    action: "package-upgrade-checked".into(),
+                    data: Value::Null,
+                },
+                Packages,
+            ),
+            (
+                Task::Packages {
+                    action: "package-install-checked".into(),
+                    data: Value::Null,
+                },
+                Packages,
+            ),
+            (
+                Task::Packages {
+                    action: "package-configure".into(),
+                    data: Value::Null,
+                },
+                Packages,
+            ),
+            (
+                Task::Packages {
+                    action: "package-configure-plan".into(),
                     data: Value::Null,
                 },
                 Packages,
@@ -984,6 +1007,7 @@ mod tests {
                 Task::Backup {
                     action: "backup-save".into(),
                     data: Value::Null,
+                    protect_index: true,
                 },
                 Backups,
             ),
@@ -1077,6 +1101,7 @@ mod tests {
             (
                 Task::Observe {
                     settings: Some(true),
+                    filter: None,
                     user_agent: true,
                     user_agent_raw: false,
                 },

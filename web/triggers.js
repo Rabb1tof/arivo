@@ -344,7 +344,7 @@ function showMode(f) {
   const submit = f.querySelector('[type=submit]');
   if (submit) submit.disabled = blocked;
   f.querySelector('[data-rule-mode]').textContent = f.elements.dry_run.checked
-    ? 'Запишем результат в журнал. Ничего не изменится, уведомления не отправятся.'
+    ? 'Запишем результат в журнал. Тест не отправит уведомление и не изменит интервал рабочих срабатываний.'
     : blocked
       ? 'Выберите «Уведомить» или включите тестовый режим.'
       : 'При выполнении условия действие будет запущено с проверкой прав автора.';

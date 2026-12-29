@@ -451,10 +451,54 @@ async fn reminders(db: &Store, id: &str) -> Result<BTreeMap<String, Reminder>> {
         .await?
         .unwrap_or_default())
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Seen {
     generation: u64,
     versions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, PendingUpdate>,
+}
+
+// Pending offer IDs refer to the exact versions in Seen. They never grow
+// beyond that inventory, regardless of how long a channel stays full.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct PendingUpdate {
+    subscriber: Uuid,
+    offers: BTreeSet<String>,
+}
+
+fn update_summary(
+    name: &str,
+    selected: &BTreeSet<String>,
+    available: &BTreeMap<String, (String, bool)>,
+) -> Option<String> {
+    let rows = selected
+        .iter()
+        .filter_map(|id| available.get(id))
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return None;
+    }
+    let important = if rows.iter().any(|row| row.1) {
+        " · есть важные"
+    } else {
+        ""
+    };
+    let details = rows
+        .iter()
+        .take(8)
+        .map(|row| row.0.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(
+        format!(
+            "{name} · Доступно обновлений: {}{important}\n{details}",
+            rows.len()
+        )
+        .chars()
+        .take(1500)
+        .collect(),
+    )
 }
 
 async fn notifications(
@@ -467,8 +511,8 @@ async fn notifications(
     let muted_items = reminders(db, &inv.node).await?;
     let old: Seen = db.load(&key).await?.unwrap_or_default();
     let mut next = BTreeMap::new();
-    let mut fresh = Vec::new();
-    let mut important = false;
+    let mut fresh = BTreeSet::new();
+    let mut available = BTreeMap::new();
     for row in &inv.rows {
         let key = row.key();
         if matches!(row.status.as_str(), "error" | "unknown" | "observed")
@@ -495,68 +539,133 @@ async fn notifications(
                 .get(&offer.id)
                 .or_else(|| old.versions.get(&key));
             if previous.map(String::as_str) != Some(offer.version) {
-                fresh.push(format!(
-                    "{} · {} · {} → {}",
-                    row.name, offer.label, row.version, offer.version
-                ));
-                important |= row.important;
+                fresh.insert(offer.id.clone());
             }
+            if old.pending.is_empty() && !fresh.contains(&offer.id) {
+                next.insert(offer.id, offer.version.to_owned());
+                continue;
+            }
+            available.insert(
+                offer.id.clone(),
+                (
+                    format!(
+                        "{} · {} · {} → {}",
+                        row.name, offer.label, row.version, offer.version
+                    ),
+                    row.important,
+                ),
+            );
             next.insert(offer.id, offer.version.to_owned());
         }
     }
-    if next == old.versions {
+    let changed = next != old.versions;
+    if !changed && old.pending.is_empty() {
         return Ok(());
     }
-    let generation = old.generation + 1;
-    if !fresh.is_empty() {
-        let summary = format!(
-            "{} · Доступно обновлений: {}{}\n{}",
-            name,
-            fresh.len(),
-            if important {
-                " · есть важные"
-            } else {
-                ""
-            },
-            fresh.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
-        );
-        let period = digest(serde_json::to_vec(&(generation, &next))?);
-        notify
-            .scheduled(
-                db,
-                &inv.node,
-                "updates",
-                format!("available-sent:{}", inv.node),
-                json!(period),
-                summary.clone(),
-            )
-            .await?;
-        db.record("update", Some((&inv.node, "check", "done")), summary)
-            .await?;
+    let generation = old.generation + u64::from(changed);
+    let name = name.to_owned();
+    let period = digest(serde_json::to_vec(&(generation, &next))?);
+    let node = inv.node.clone();
+    let audit = update_summary(&name, &fresh, &available).map(|message| {
+        Store::event_writer(
+            "update",
+            Some((&node, "check", "done")),
+            message,
+            Value::Null,
+        )
+    });
+    // Detection, local history and per-recipient acknowledgements advance
+    // in the same commit, including when a channel has no free slots.
+    let queued = db
+        .finish_write(move |db| {
+            let tx = db.transaction()?;
+            ensure!(
+                crate::store::get::<Seen>(&tx, &key)?.unwrap_or_default() == old,
+                "Список обновлений изменился. Проверьте версии заново"
+            );
+            let mut queued = Vec::new();
+            let mut pending = BTreeMap::new();
+            let sent = format!("available-sent:{node}");
+            for (channel, subscriber) in crate::notify::update_recipients(&tx, &node)? {
+                let receipt = format!("{sent}:{channel}");
+                if crate::store::get::<String>(&tx, &receipt)?.as_deref() == Some(&period) {
+                    continue;
+                }
+                let mut offers = old
+                    .pending
+                    .get(&channel)
+                    .filter(|waiting| waiting.subscriber == subscriber)
+                    .map(|waiting| waiting.offers.clone())
+                    .unwrap_or_default();
+                // A sibling can change or disappear while this update is
+                // still offered. Drop only withdrawn and superseded IDs.
+                offers.retain(|id| next.contains_key(id) && next.get(id) == old.versions.get(id));
+                offers.extend(fresh.iter().cloned());
+                if let Some(message) = update_summary(&name, &offers, &available)
+                    && crate::notify::enqueue_update(&tx, &node, &channel, &message)?
+                {
+                    // A stale or failed source has no fresh description.
+                    // Keep its offer pending until the next successful read.
+                    offers.retain(|id| !available.contains_key(id));
+                    if offers.is_empty() {
+                        crate::store::put(&tx, &receipt, &period)?;
+                    }
+                    queued.push(channel.clone());
+                }
+                if !offers.is_empty() {
+                    pending.insert(channel, PendingUpdate { subscriber, offers });
+                }
+            }
+            if pending.is_empty() {
+                crate::store::put(&tx, &sent, &period)?;
+            }
+            if let Some(record) = audit {
+                record(&tx)?;
+            }
+            crate::store::put(
+                &tx,
+                &key,
+                &Seen {
+                    generation,
+                    versions: next,
+                    pending,
+                },
+            )?;
+            tx.commit()?;
+            Ok(queued)
+        })
+        .await?;
+    for channel in queued {
+        notify.signal(&channel);
     }
-    db.save(
-        &key,
-        &Seen {
-            generation,
-            versions: next,
-        },
-    )
-    .await
+    Ok(())
+}
+
+async fn scan_slot(s: &Web, id: &str) -> Arc<Semaphore> {
+    let mut scans = s.maintenance.scans.lock().await;
+    scans.retain(|_, slot| Arc::strong_count(slot) > 1);
+    scans
+        .entry(id.to_owned())
+        .or_insert_with(|| Arc::new(Semaphore::new(1)))
+        .clone()
 }
 
 pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<Value> {
-    let node = target(s, id).await?;
-    let guard = s
-        .maintenance
-        .scans
-        .lock()
+    let permit = scan_slot(s, id)
         .await
-        .entry(id.to_owned())
-        .or_insert_with(|| Arc::new(Semaphore::new(1)))
-        .clone();
-    let _hold = guard
-        .try_acquire()
+        .try_acquire_owned()
         .context("Уже идёт проверка этого сервера")?;
+    scan_reserved(s, id, source, send, permit).await
+}
+
+async fn scan_reserved(
+    s: &Web,
+    id: &str,
+    source: &str,
+    send: bool,
+    _hold: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Value> {
+    let node = target(s, id).await?;
     ensure!(
         matches!(source, "inventory" | "all" | "apps" | "packages"),
         "Неизвестный источник"
@@ -769,14 +878,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             Ok(json!(true))
         }
         "version-reminder" => {
-            let guard = s
-                .maintenance
-                .scans
-                .lock()
-                .await
-                .entry(id.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(1)))
-                .clone();
+            let guard = scan_slot(s, id).await;
             let _hold = guard
                 .try_acquire()
                 .context("Дождитесь окончания проверки и обновите список")?;
@@ -819,6 +921,10 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 last.versions.remove(key);
             }
             last.versions.remove(&offer.id);
+            last.pending.retain(|_, waiting| {
+                waiting.offers.remove(&offer.id);
+                !waiting.offers.is_empty()
+            });
             db.save(&slot, &last).await?;
             Ok(json!(true))
         }

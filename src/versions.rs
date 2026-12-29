@@ -378,6 +378,17 @@ pub(crate) fn retained_compose(
     source: &[u8],
     plan: &crate::compose::Plan,
 ) -> Result<std::collections::BTreeMap<String, String>> {
+    matching_pins(root, old, next, source, plan, None)
+}
+
+pub(crate) fn matching_pins(
+    root: &Path,
+    old: &Deployment,
+    next: &Deployment,
+    source: &[u8],
+    plan: &crate::compose::Plan,
+    reviewed: Option<&Reviewed>,
+) -> Result<std::collections::BTreeMap<String, String>> {
     use crate::compose::Pull;
     let cfg = &next.config;
     let prior = &old.config;
@@ -392,6 +403,7 @@ pub(crate) fn retained_compose(
         || cfg.repo != prior.repo
         || cfg.directory != prior.directory
         || cfg.compose_yaml != prior.compose_yaml
+        || (reviewed.is_some() && old.runtime.registry_manifests.is_empty())
     {
         return Ok(Default::default());
     }
@@ -416,10 +428,12 @@ pub(crate) fn retained_compose(
     );
     // Never defeat an explicit pull_policy: always. A changed image selector
     // invalidates only its own pin; unrelated services keep their versions.
-    pins.retain(|name, _| {
+    pins.retain(|name, pin| {
         let current = &plan.model["services"][name]["image"];
         let policy = plan.pull.get(name).copied().unwrap_or_default();
-        policy != Pull::Always
+        // For a checked deployment the resolver already selected every
+        // immutable ID. A changed pin invalidates only its own manifest.
+        reviewed.map_or(policy != Pull::Always, |r| r.images.get(name) == Some(pin))
             && before.pull.get(name).copied().unwrap_or_default() == policy
             && before.model["services"][name]["image"] == *current
             && !before.builds.iter().any(|(image, _, _)| current == image)

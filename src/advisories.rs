@@ -222,6 +222,9 @@ pub async fn host(remote: bool) -> Result<Value> {
     };
     match crate::packages::advisories(&records).await {
         Ok(report) => {
+            if crate::packages::needs_repair(&report) {
+                warnings.push("Настройка dpkg не завершена. Проверьте системные пакеты.");
+            }
             let mut covered = BTreeSet::new();
             for entry in report["notices"].as_array().into_iter().flatten() {
                 let mut row = entry.clone();

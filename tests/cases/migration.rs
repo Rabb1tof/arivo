@@ -169,6 +169,7 @@ async fn migration_checks_both_peer_versions_before_review_start_and_each_transf
             stop: watch::channel(false).0,
             logs: Default::default(),
             version: "0.17.0-rc.1".into(),
+            operation_protocol: 0,
         });
         let saved = c
             .fleet
@@ -212,6 +213,7 @@ async fn migration_checks_both_peer_versions_before_review_start_and_each_transf
             stop: watch::channel(false).0,
             logs: Default::default(),
             version: "0.18.0-rc.1".into(),
+            operation_protocol: 0,
         });
         c.fleet.links.write().await.insert(server.clone(), previous);
         for op in ["destination", "warm", "export", "import"] {

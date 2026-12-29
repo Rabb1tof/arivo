@@ -11,7 +11,7 @@ module.exports = async function backupAndPlacement(browser) {
   const act = (name) => by('[data-action="' + name + '"]:visible').first();
   const go = (route) => page.goto(origin + '/#' + route);
   const writes = [];
-  let unknown, acknowledge;
+  let unknown, acknowledge, lookupItems, unverified;
   const id = 'site:prod';
   const runtime = { running: false, release: 'a'.repeat(32), lineage: '8'.repeat(32) };
   let protocol = 2;
@@ -58,6 +58,11 @@ module.exports = async function backupAndPlacement(browser) {
     const [node, op] = route.request().url().split('/').slice(-2);
     if (op === 'backup-status') {
       if (hold && node === 'local') await hold;
+      const request = route.request().postDataJSON();
+      if (request.snapshot) {
+        assert.deepEqual(request, { id, snapshot: snapshot.snapshot, limit: 1 });
+        return route.fulfill({ json: { destination, items: lookupItems } });
+      }
       return route.fulfill({
         json: {
           installed: true,
@@ -117,10 +122,10 @@ module.exports = async function backupAndPlacement(browser) {
       assert.equal(body.destination, destination);
       assert.equal(body.running, runtime.running);
       assert(body.confirm);
-      snapshot.retention_pending = !creating && !unknown;
+      snapshot.retention_pending = !creating && !unknown && !snapshot.index_pending;
       snapshot.checked = 0;
       if (creating) await creating;
-      else if (!failCheck && !unknown) snapshot.checked = 1770000030;
+      else if (!failCheck && !unknown && !snapshot.index_pending) snapshot.checked = 1770000030;
     }
     if (op === 'backup-verify') {
       const body = route.request().postDataJSON();
@@ -131,6 +136,11 @@ module.exports = async function backupAndPlacement(browser) {
       writes.push({ node, op });
       if (failCheck)
         return route.fulfill({ status: 400, json: { error: 'Временная ошибка проверки' } });
+      if (unverified)
+        return route.fulfill({
+          json: { item: { ...snapshot, checked: 0 }, result: { data_verified: true } },
+        });
+      delete snapshot.index_pending;
       snapshot.checked = 1770000040;
       return route.fulfill({
         json: {
@@ -148,7 +158,8 @@ module.exports = async function backupAndPlacement(browser) {
       snapshot.retention_pending = false;
     }
     writes.push({ node, op });
-    if (op === 'backup-refresh') return route.fulfill({ json: { destination, items: [snapshot] } });
+    if (op === 'backup-refresh')
+      return route.fulfill({ json: { destination, items: lookupItems ? [] : [snapshot] } });
     return route.fulfill({
       json: op === 'backup-trim' ? { trimmed: true, item: snapshot } : snapshot,
     });
@@ -275,6 +286,111 @@ module.exports = async function backupAndPlacement(browser) {
     assert.deepEqual(
       writes.map((r) => r.op),
       ['backup-create', 'backup-verify', 'backup-verify'],
+    );
+    for (const verify of [false, true]) {
+      writes.length = 0;
+      snapshot.index_pending = true;
+      failCheck = verify;
+      await by('#view[aria-busy]').waitFor({ state: 'detached' });
+      await act('backup-start').click();
+      await by('dialog [name=verify]').setChecked(verify);
+      await by('dialog [type=submit]').click();
+      const retry = by('dialog').getByRole('button', { name: 'Сверить и проверить снимок' });
+      await retry.waitFor();
+      assert((await by('dialog').innerText()).includes(snapshot.snapshot));
+      assert.equal(await by('[data-form=backup-create]').count(), 0);
+      assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      failCheck = false;
+      await retry.click();
+      await act('backup-finish').click();
+      assert.deepEqual(
+        writes.map((r) => r.op),
+        verify
+          ? ['backup-create', 'backup-verify', 'backup-verify']
+          : ['backup-create', 'backup-verify'],
+      );
+    }
+    writes.length = 0;
+    snapshot.index_pending = true;
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await act('backup-start').click();
+    await by('dialog [name=verify]').uncheck();
+    await by('dialog [type=submit]').click();
+    await by('dialog').getByRole('button', { name: 'Сверить и проверить снимок' }).waitFor();
+    await act('backup-finish').click();
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await by('#backup-progress').filter({ hasText: snapshot.snapshot }).waitFor();
+    assert(await act('backup-start').isDisabled());
+    assert(await act('backup-restore').isDisabled());
+    delete snapshot.index_pending;
+    for (const match of [
+      [],
+      [{ ...snapshot, id: 'other:prod' }],
+      [{ ...snapshot, snapshot: 'c'.repeat(64) }],
+    ]) {
+      lookupItems = match;
+      await act('backup-read').click();
+      await by('dialog')
+        .getByText(/Снимок пока не найден/)
+        .waitFor();
+      assert((await by('dialog').innerText()).includes(snapshot.snapshot));
+      assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await page.keyboard.press('Escape');
+      assert(await act('backup-start').isDisabled());
+    }
+    // The target can appear behind the first page after indexing.
+    lookupItems = [snapshot];
+    await act('backup-read').click();
+    await by('#backup-progress').waitFor({ state: 'hidden' });
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', ...Array(4).fill('backup-refresh')],
+    );
+    lookupItems = undefined;
+    writes.length = 0;
+    unverified = true;
+    await act('backup-start').click();
+    await by('dialog [type=submit]').click();
+    await by('dialog')
+      .getByText(/Результат проверки неизвестен/)
+      .waitFor();
+    await act('backup-finish').click();
+    unverified = false;
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await act('backup-read').click();
+    await by('#backup-progress').waitFor({ state: 'hidden' });
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', 'backup-verify', 'backup-refresh'],
+    );
+    writes.length = 0;
+    snapshot.index_pending = true;
+    unknown = 'backup-verify';
+    await act('backup-start').click();
+    await by('dialog [type=submit]').click();
+    await by('dialog')
+      .getByText(/Результат проверки неизвестен/)
+      .waitFor();
+    assert((await by('dialog').innerText()).includes(snapshot.snapshot));
+    await act('backup-finish').click();
+    unknown = null;
+    delete snapshot.index_pending;
+    // A changed revision of the same location cannot confirm the receipt.
+    destination = '7'.repeat(64);
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+    await act('backup-read').click();
+    await by('dialog')
+      .getByText(/Настройки хранилища изменились/)
+      .waitFor();
+    await page.keyboard.press('Escape');
+    assert(await act('backup-start').isDisabled());
+    await act('backup-read').click();
+    await by('dialog').getByRole('button', { name: 'Разрешить новую копию' }).click();
+    await by('#backup-progress').waitFor({ state: 'hidden' });
+    assert(!(await act('backup-start').isDisabled()));
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['backup-create', 'backup-verify', 'backup-refresh', 'backup-refresh'],
     );
     for (const [action, operation] of [
       ['backup-start', 'backup-create'],
@@ -447,7 +563,7 @@ module.exports = async function backupAndPlacement(browser) {
     protocol = undefined;
     await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
     await by('#view')
-      .getByText(/0\.18\.0-rc\.2/)
+      .getByText(/Обновите агент и исполнитель/)
       .waitFor();
     for (const action of [
       'backup-setup',

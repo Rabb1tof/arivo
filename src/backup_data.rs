@@ -107,9 +107,26 @@ pub(super) async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     .context("Не удалось скопировать том. Проверьте свободное место")?;
     Ok(())
 }
-async fn dump(service: &str, id: &str, db: &str, dir: &Path) -> Result<String> {
+pub(super) fn validate_export(file: &str) -> Result<()> {
+    // The limit applies to the service, not to the fixed suffix. Keep
+    // SQLite and any older short names under the original validation.
+    let name = file
+        .strip_suffix("-postgres.sql")
+        .or_else(|| file.strip_suffix("-mariadb.sql"))
+        .unwrap_or(file);
+    ident(name)?;
+    Ok(())
+}
+
+fn dump_name(service: &str, db: &str) -> Result<String> {
+    ensure!(matches!(db, "postgres" | "mariadb"), "Неизвестный тип базы");
     let file = format!("{service}-{db}.sql");
-    ident(&file)?;
+    validate_export(&file)?;
+    Ok(file)
+}
+
+async fn dump(service: &str, id: &str, db: &str, dir: &Path) -> Result<String> {
+    let file = dump_name(service, db)?;
     let dest = dir.join(&file);
     let stream = fs::File::create_new(&dest)?;
     let script = if db == "postgres" {
@@ -634,6 +651,12 @@ pub(super) async fn capture(
     check_storage(&key, &model, &recorded, &running, &cfg.template).await?;
     check_live_sources(&key, &model, &running, &docker).await?;
     let engine = |name: &str| database(field(&model["services"][name], "image"));
+    // Validate all derived filenames before suspending any route or service.
+    for name in running.keys() {
+        if let Some(db) = engine(name) {
+            dump_name(name, db)?;
+        }
+    }
     let mut exports = Vec::new();
     with_paused_routes(root, item, &running, deadline, async {
         stop(
@@ -703,6 +726,45 @@ mod publication_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sql_export_keeps_the_complete_service_name_at_compose_boundaries() -> Result<()> {
+        let mut files = BTreeSet::new();
+        for db in ["postgres", "mariadb"] {
+            for width in [51, 52, 53, 64] {
+                let name = "s".repeat(width);
+                let cfg: crate::deploy::Config = serde_json::from_value(json!({
+                    "project":"site","instance":"prod","service":"web","method":"compose","source":"compose.yaml"
+                }))?;
+                let yaml = format!(
+                    "services:\n  web: {{image: nginx:alpine}}\n  {name}: {{image: {db}:latest}}\n"
+                );
+                let plan = crate::compose::plan(yaml.as_bytes(), &cfg, "preview")?;
+                assert_eq!(
+                    database(field(&plan.model["services"][&name], "image")),
+                    Some(db)
+                );
+                let file = dump_name(&name, db)?;
+                assert_eq!(file, format!("{name}-{db}.sql"));
+                assert!(files.insert(file.clone()));
+                let row = Snapshot {
+                    id: cfg.id(),
+                    release: "d".repeat(32),
+                    fingerprint: digest("deployment"),
+                    created: 1,
+                    exports: vec![file, "sqlite-1.db".into()],
+                    ..Default::default()
+                };
+                serde_json::from_slice::<Snapshot>(&serde_json::to_vec(&row)?)?.validate()?;
+            }
+            for name in ["..", "../outside", "/absolute", "a/b", &"s".repeat(65)] {
+                assert!(dump_name(name, db).is_err());
+            }
+        }
+        assert!(validate_export(&format!("{}-other.sql", "x".repeat(64))).is_err());
+        assert!(dump_name("site", "../path").is_err());
+        Ok(())
+    }
+
     #[test]
     fn backup_and_transfer_do_not_capture_an_unconfirmed_release() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -932,11 +994,10 @@ mod tests {
     #[tokio::test]
     async fn dump_target_is_validated_before_the_docker_call() -> Result<()> {
         let root = tempfile::tempdir()?;
-        assert!(
-            dump("../foreign", "none", "postgres", root.path())
-                .await
-                .is_err()
-        );
+        let error = dump("../foreign", "none", "postgres", root.path())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Недопустимое имя");
         Ok(())
     }
 }

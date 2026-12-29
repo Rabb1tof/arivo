@@ -384,6 +384,9 @@ async function run(browser) {
     );
     assert.doesNotMatch(await by('dialog pre').innerText(), /latest/);
     assert.match(await by('dialog').innerText(), /Предрелиз/);
+    await by('#invite-ufw').filter({ hasText: 'вход на этот порт закрыт' }).waitFor();
+    assert.match(await by('dialog').innerText(), /на панели нужен входящий TCP 8732/i);
+    assert.match(await by('#invite-ufw').innerText(), /Проверить IP/);
     await dismiss();
     await act('revoke', 'watch').click();
     await dismiss();
@@ -750,8 +753,18 @@ async function run(browser) {
     await act('service-menu', 'docker:weather').click();
     await act('restart-service').click();
     assert.equal(api.commands('service-restart').length, 0);
-    await confirm();
-    assert.equal(api.commands('service-restart')[0].id, 'docker:weather');
+    // The dialog closes before the restart request reaches the server.
+    const [restart] = await Promise.all([
+      page.waitForResponse(
+        (r) => r.request().method() === 'POST' && r.url().endsWith('/service-restart'),
+      ),
+      confirm(),
+    ]);
+    assert.equal(restart.status(), 200);
+    assert.deepEqual(
+      api.commands('service-restart').map(({ id }) => id),
+      ['docker:weather'],
+    );
     assert.ok(api.commands('services').some((v) => v.refresh));
     await act('service-menu', 'docker:weather').click();
     await act('show-logs', 'docker:weather').click();

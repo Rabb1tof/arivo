@@ -377,12 +377,15 @@ async function fixture(page) {
       pending = '';
       return {};
     },
-    'panel/invite': () => ({
+    'panel/invite': ({ address, local }) => ({
       code: 'test-invitation',
+      local,
+      port: Number(address.split(':').at(-1)),
       expires: ts + 600,
       fingerprint: 'fixture',
       installer: { version: '0.17.0-rc.1', source: 'official', published: true, prerelease: true },
     }),
+    ports: ({ agent_port }) => ({ port: agent_port, access: 'blocked' }),
     'panel/fleet-status': () => ({
       listening: true,
       port: 8732,

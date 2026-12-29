@@ -67,11 +67,13 @@ struct Summary {
     latest: i64,
     checked: i64,
     protected: bool,
+    history_uncertain: bool,
     histories: BTreeMap<String, Retention>,
 }
 
 pub(crate) struct Query {
     id: Option<String>,
+    snapshot: Option<String>,
     scope: Option<Scope>,
     offset: usize,
     limit: usize,
@@ -84,6 +86,16 @@ impl Query {
         if let Some(id) = id {
             valid_id(id)?;
         }
+        let snapshot = data
+            .get("snapshot")
+            .map(|_| text(data, "snapshot"))
+            .transpose()?;
+        if let Some(hash) = snapshot {
+            ensure!(
+                id.is_some() && valid_hash(hash),
+                "Укажите инстанс и полный номер копии"
+            );
+        }
         let number = |name: &str, default| {
             data.get(name)
                 .map_or(Some(default), |v| {
@@ -95,6 +107,7 @@ impl Query {
         ensure!((1..=100).contains(&limit), "На странице от 1 до 100 копий");
         Ok(Self {
             id: id.map(str::to_owned),
+            snapshot: snapshot.map(str::to_owned),
             scope: data
                 .get("_backup_scope")
                 .cloned()
@@ -157,10 +170,16 @@ impl Query {
                 .or_default()
                 .protected(row, keep);
             group.protected |= protected;
+            group.history_uncertain |= row.history_uncertain();
             if row.verified() {
                 group.checked = group.checked.max(row.checked);
             }
-            if self.id.as_ref().is_some_and(|wanted| wanted != &row.id) {
+            if self.id.as_ref().is_some_and(|wanted| wanted != &row.id)
+                || self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|hash| hash != &row.snapshot)
+            {
                 return Ok(());
             }
             total += 1;
@@ -184,6 +203,9 @@ impl Query {
         let summaries:Vec<_> = groups.into_iter().skip(self.instances_offset).take(SUMMARY_PAGE)
             .map(|(id,g)|{
                 let mut summary=json!({"id":id,"count":g.count,"latest":g.latest,"checked":g.checked,"protected":g.protected});
+                if g.history_uncertain {
+                    summary["history_uncertain"] = json!(true);
+                }
                 if g.histories.len()==1 && let Some(key)=g.histories.keys().next().filter(|k|!k.is_empty()){
                     summary["lineage"]=json!(key);
                 }
@@ -246,7 +268,13 @@ impl Query {
         } else if let Some(id) = &self.id
             && let Some(items) = value["items"].as_array_mut()
         {
-            items.retain(|row| row["id"] == *id);
+            items.retain(|row| {
+                row["id"] == *id
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_none_or(|hash| row["snapshot"] == *hash)
+            });
         }
         value.as_object_mut().unwrap().remove("scoped");
         Ok(())

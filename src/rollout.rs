@@ -501,13 +501,20 @@ impl Rollout {
                     )
                     .await;
                 let target = &mut p.steps[index];
-                target.legacy_pending = false;
                 match response {
                     Ok(ack) => {
+                        target.legacy_pending = false;
                         target.legacy_queued =
                             ack["state"] == "queued" && ack.get("request_id").is_none();
                     }
+                    Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
+                        // Keep the durable applying claim, including the legacy
+                        // acknowledgement gap. The next tick reads status only.
+                        target.message =
+                            "Нет подтверждения запуска. Проверяем состояние узла".into();
+                    }
                     Err(e) => {
+                        target.legacy_pending = false;
                         target.state = "failed".into();
                         target.message = e.to_string();
                     }
@@ -526,8 +533,17 @@ impl Rollout {
                     };
                 p.steps[index].state = state.into();
                 p.steps[index].message = detail.into();
-                db.audit("update", format!("{} · {detail}", step.name))
-                    .await?;
+                // A failed journal write cannot undo an external update or
+                // leave an already confirmed step waiting indefinitely.
+                if db
+                    .audit("update", format!("{} · {detail}", step.name))
+                    .await
+                    .is_err()
+                {
+                    p.steps[index]
+                        .message
+                        .push_str(". Не удалось записать событие в журнал");
+                }
             }
             _ => return Ok(false),
         }
@@ -548,6 +564,92 @@ impl Rollout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lost_apply_or_audit_uses_only_status_for_the_same_attempt() -> Result<()> {
+        use crate::broker::{read_packet, write_packet};
+        use tokio::net::UnixListener;
+        for fault in ["refused", "disconnect", "uncertain", "audit", "timeout"] {
+            let home = tempfile::tempdir()?;
+            let path = home.path().join("test.sock");
+            let server = UnixListener::bind(&path)?;
+            let db = crate::store::Store::open(std::path::Path::new(":memory:"))?;
+            let node = Node::new(db.clone(), home.path().into(), Some(path));
+            let fleet = Fleet::new(db.clone());
+            let nodes = fleet.nodes(&node).await?;
+            let version = "99.0.0";
+            let plan = order(nodes.as_array().unwrap(), &["local".into()], version)?;
+            db.save("rollout", &plan).await?;
+            if fault == "audit" {
+                db.run(|db| {
+                    db.execute_batch(
+                        "CREATE TEMP TRIGGER reject_update BEFORE INSERT ON events
+                        WHEN NEW.kind='update' BEGIN SELECT RAISE(FAIL,'audit unavailable'); END;",
+                    )?;
+                    Ok(())
+                })
+                .await?;
+            }
+            let driver = Rollout::new(node, fleet);
+            let launch = async {
+                let (mut client, _) = server.accept().await?;
+                let request: Value = serde_json::from_slice(&read_packet(&mut client).await?)?;
+                assert_eq!(request["action"], "apply");
+                let id = Uuid::parse_str(text(&request, "request_id")?)?;
+                let reply = match fault {
+                    "refused" => json!({"error":"denied"}),
+                    "disconnect" | "timeout" => return Ok::<_, anyhow::Error>(id),
+                    "uncertain" => json!({"error":"no acknowledgement","unknown":true}),
+                    _ => json!({"data":{"state":"queued","request_id":id}}),
+                };
+                write_packet(&mut client, &serde_json::to_vec(&reply)?).await?;
+                Ok(id)
+            };
+            let (_, id) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::try_join!(driver.tick(), launch)
+            })
+            .await??;
+            let mut active = db.load::<Plan>("rollout").await?.unwrap();
+            assert_eq!(active.steps[0].request_id, Some(id));
+            if fault == "refused" {
+                assert_eq!(active.steps[0].state, "failed");
+                assert!(!driver.tick().await?);
+                continue;
+            }
+            assert_eq!(active.steps[0].state, "applying");
+            for attempt in [Uuid::new_v4(), id] {
+                if fault == "timeout" && attempt == id {
+                    active.steps[0].since = now() - 301;
+                    db.save("rollout", &active).await?;
+                }
+                let status = async {
+                    let (mut client, _) = server.accept().await?;
+                    let req: Value = serde_json::from_slice(&read_packet(&mut client).await?)?;
+                    assert_eq!(req["action"], "status");
+                    let last = json!({"state":if fault=="timeout" {"queued"} else {"done"},"request_id":attempt});
+                    let reply = json!({"data":{"current":version,"last":last}});
+                    write_packet(&mut client, &serde_json::to_vec(&reply)?).await
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::try_join!(driver.tick(), status)
+                })
+                .await??;
+                let step = db.load::<Plan>("rollout").await?.unwrap().steps.remove(0);
+                let expected = if attempt != id {
+                    "applying"
+                } else if fault == "timeout" {
+                    "unknown"
+                } else {
+                    "done"
+                };
+                assert_eq!(step.state, expected, "{fault}");
+                assert_eq!(step.request_id, Some(id));
+            }
+            assert!(!driver.tick().await?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn interrupted_legacy_dispatch_only_accepts_untagged_success_on_the_target() -> Result<()> {
         let target = "0.3.2";

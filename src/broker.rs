@@ -99,9 +99,15 @@ pub enum Task {
     Backup {
         action: String,
         data: Value,
+        // A pre-upgrade broker rejects this field instead of performing
+        // destructive maintenance with an incomplete snapshot index.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        protect_index: bool,
     },
     Observe {
         settings: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<crate::requests::ProxyFilter>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         user_agent: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -335,8 +341,9 @@ impl Task {
             }
             // Owner-only backup-trim is intentionally absent from the API registry.
             Task::Backup { action, .. } => action != "backup-status",
-            Task::Packages { action, .. }
-            | Task::Network { action, .. }
+            // Internal writes and owner-only recovery aren't delegated API operations.
+            Task::Packages { action, .. } => crate::packages::mutation(action),
+            Task::Network { action, .. }
             | Task::Disks { action, .. }
             | Task::Systemd { action, .. }
             | Task::ClientAccess { action, .. }
@@ -383,7 +390,15 @@ impl Client {
         } else {
             received?
         };
+        ensure!(!mutation || reply["unknown"] != true, MissingMutationReply);
         if let Some(e) = reply["error"].as_str() {
+            if matches!(task, Task::AutoCleanup { .. })
+                && let Ok(failure) = serde_json::from_value::<crate::cleanup::Failure>(
+                    reply["cleanup_failure"].clone(),
+                )
+            {
+                bail!(failure);
+            }
             bail!("{e}")
         }
         ensure!(
@@ -438,11 +453,11 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
     if let Err(e) = crate::local_policy::authorize(&task) {
-        return write_packet(
-            socket,
-            &serde_json::to_vec(&json!({"error":e.to_string()}))?,
-        )
-        .await;
+        let mut reply = json!({"error":e.to_string()});
+        if matches!(task, Task::AutoCleanup { .. }) {
+            reply["cleanup_failure"] = json!(crate::cleanup::Failure::Denied);
+        }
+        return write_packet(socket, &serde_json::to_vec(&reply)?).await;
     }
     if let Task::SshTerminal(start) = task {
         return crate::ssh_terminal::serve(socket, root, start).await;
@@ -506,6 +521,12 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     };
     let reply = match result {
         Ok(data) => json!({"data":data}),
+        Err(e) if e.is::<MissingMutationReply>() => {
+            json!({"unknown":true,"error":MissingMutationReply.to_string()})
+        }
+        Err(e) if e.is::<crate::cleanup::Failure>() => {
+            json!({"error":e.to_string(),"cleanup_failure":e.downcast_ref::<crate::cleanup::Failure>()})
+        }
         Err(e) => json!({"error":e.to_string().chars().take(360).collect::<String>()}),
     };
     write_packet(socket, &serde_json::to_vec(&reply)?).await
@@ -735,7 +756,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             settings,
             user_agent,
             user_agent_raw,
-        } => crate::requests::proxy::handle(root, settings, user_agent, user_agent_raw).await,
+            filter,
+        } => {
+            crate::requests::proxy::handle(root, settings, user_agent, user_agent_raw, filter).await
+        }
         Task::ApplicationUpdate {
             id,
             refresh,
@@ -773,7 +797,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::DependencyUpdate { request } => {
             crate::dependency_update::execute(root, *request).await
         }
-        Task::Backup { action, data } => crate::backups::execute(root, &action, &data).await,
+        Task::Backup { action, data, .. } => crate::backups::execute(root, &action, &data).await,
         Task::Software => Ok(json!(crate::software::scan(true).await?)),
         Task::DeploymentIndex => {
             crate::runtime::native_activation::recover(root).await?;
@@ -810,10 +834,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             confirm,
             deadline,
         } => {
-            ensure!(rules.automatic(), "Автоматическая очистка отключена");
+            ensure!(rules.automatic(), crate::cleanup::Failure::Rejected);
             ensure!(
                 deadline <= crate::now().saturating_add(60),
-                "Неверное время окончания очистки"
+                crate::cleanup::Failure::Rejected
             );
             crate::cleanup::before_deadline(root, rules, Some(confirm), None, Some(deadline)).await
         }
@@ -992,6 +1016,23 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         Task::Security => security().await,
     }
 }
+// A rejected username may itself contain " from " or " port ". Only the
+// final connection description is supplied by OpenSSH.
+pub(crate) fn ssh_peer(message: &str) -> Option<(std::net::IpAddr, u16)> {
+    let mut fields = message.rsplit_once(" from ")?.1.split_ascii_whitespace();
+    let ip = fields.next()?.parse::<std::net::IpAddr>().ok()?;
+    if fields.next()? != "port" {
+        return None;
+    }
+    let port = fields.next()?.parse::<u16>().ok()?;
+    match (message.starts_with("Invalid user "), fields.next()) {
+        (true, None | Some("[preauth]")) | (false, Some("ssh2" | "ssh2:")) if port > 0 => {
+            Some((ip, port))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     let v: Value = serde_json::from_slice(line).ok()?;
     let msg = v["MESSAGE"].as_str()?;
@@ -1019,12 +1060,17 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
         msg.split_once(mark)
             .and_then(|(_, part)| part.split_ascii_whitespace().next())
     };
-    let ip = if kind == "ssh" {
-        after(" from ").or_else(|| value("rhost="))
+    let peer = ssh_peer(msg);
+    let ip = if kind != "ssh" {
+        value("SRC=").and_then(|v| v.parse().ok())
+    } else if msg.starts_with("pam_") && msg.contains("authentication failure") {
+        value("rhost=").and_then(|v| v.parse().ok())
     } else {
-        value("SRC=")
-    }
-    .and_then(|v| v.parse::<std::net::IpAddr>().ok());
+        // Some older OpenSSH diagnostics omit the client port. Retain the
+        // address for display, but never correlate a connection by IP alone.
+        peer.map(|(ip, _)| ip)
+            .or_else(|| msg.rsplit_once(" from ")?.1.parse().ok())
+    };
     let login = if kind == "ssh" {
         after("invalid user ")
             .or_else(|| after("Invalid user "))
@@ -1044,11 +1090,10 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
         Some("SSH")
     };
     let port = if kind == "firewall" {
-        value("DPT=")
+        value("DPT=").and_then(|v| v.parse::<u16>().ok())
     } else {
-        after(" port ")
-    }
-    .and_then(|v| v.parse::<u16>().ok());
+        peer.map(|(_, port)| port)
+    };
     let (result, reason) = if kind == "firewall" {
         if msg.contains("BLOCK") || msg.contains("DROP") || msg.contains("REJECT") {
             ("blocked", "Межсетевой экран заблокировал пакет")
@@ -1070,21 +1115,42 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     }))
 }
 
+pub(crate) fn ssh_journal(limit: u16, since: &str, fields: &str) -> Command {
+    let mut command = program("/usr/bin/journalctl");
+    // On systemd 249, --since and --lines alone can return the oldest
+    // part of the interval. Always select the newest records at the source.
+    command.args([
+        "--no-pager",
+        "--reverse",
+        "--output=json",
+        &format!("--lines={limit}"),
+        "--since",
+        since,
+        &format!("--output-fields={fields}"),
+        "--unit=ssh.service",
+        "--unit=sshd.service",
+        "--unit=ssh@*.service",
+    ]);
+    command
+}
+
 async fn security() -> Result<Value> {
     let mut rows = vec![];
-    for (kind, args) in [
-        ("ssh", vec!["-u", "ssh.service", "-u", "sshd.service"]),
-        ("firewall", vec!["-k", "--grep=IN=.*(SRC=|DPT=)"]),
+    let mut firewall = program("/usr/bin/journalctl");
+    firewall.args([
+        "--no-pager",
+        "--reverse",
+        "--output=json",
+        "--lines=120",
+        "--since=-24h",
+        "--output-fields=MESSAGE",
+        "-k",
+        "--grep=IN=.*(SRC=|DPT=)",
+    ]);
+    for (kind, mut c) in [
+        ("ssh", ssh_journal(120, "-24h", "MESSAGE")),
+        ("firewall", firewall),
     ] {
-        let mut c = program("/usr/bin/journalctl");
-        c.args([
-            "--no-pager",
-            "--output=json",
-            "--lines=120",
-            "--since=-24h",
-            "--output-fields=MESSAGE",
-        ])
-        .args(args);
         let Ok(raw) = output(&mut c, 5, 512 * 1024).await else {
             continue;
         };

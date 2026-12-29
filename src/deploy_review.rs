@@ -359,6 +359,60 @@ fn add(fields: &mut Fields, title: &str, value: String) {
     fields.insert(title.into(), (value.clone(), value));
 }
 
+fn compose_restart(fields: &mut Fields, name: &str, raw: &Value, env: &str) -> Result<()> {
+    let title = format!("Перезапуск · {name}");
+    match raw.as_str() {
+        Some(policy @ ("always" | "on-failure" | "unless-stopped" | "no")) => {
+            add(fields, &title, policy.into())
+        }
+        Some(policy)
+            if policy
+                .strip_prefix("on-failure:")
+                .is_some_and(|n| n.parse::<u32>().is_ok()) =>
+        {
+            add(fields, &title, policy.into())
+        }
+        _ if raw.is_null() => add(fields, &title, "no".into()),
+        Some(policy) if policy.contains('$') => {
+            // Compose resolves this expression later with --env-file. Compare
+            // only its inputs, including nested defaults, without publishing
+            // the variable names, their values or the comparison digest.
+            let names = policy
+                .split('$')
+                .skip(1)
+                .map(|rest| {
+                    let part = rest.strip_prefix('{').unwrap_or(rest);
+                    part.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("")
+                })
+                .collect::<BTreeSet<_>>();
+            let inputs = env
+                .lines()
+                .filter(|line| {
+                    line.split_once('=')
+                        .is_some_and(|(key, _)| names.contains(key))
+                })
+                .collect::<Vec<_>>();
+            fields.insert(
+                title,
+                (
+                    "Зависит от переменных Compose, значения скрыты".into(),
+                    digest(serde_json::to_vec(&(policy, inputs))?),
+                ),
+            );
+        }
+        _ => {
+            // Do not copy expressions or arbitrary YAML values to approvals.
+            fields.insert(
+                title,
+                ("По настройкам Compose".into(), digest(raw.to_string())),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn addresses(cfg: &Config) -> String {
     let mut lines = cfg
         .domains
@@ -460,6 +514,13 @@ fn fields(
         add(&mut fields, "Ротация логов Docker", rotation.summary());
     }
     if cfg.method != Method::Compose {
+        if cfg.method == Method::Docker {
+            add(
+                &mut fields,
+                "Перезапуск",
+                crate::containers::docker_restart(&cfg.restart).into(),
+            );
+        }
         if cfg.method == Method::Docker && !cfg.repo.is_empty() {
             let stamp = file_field(
                 &mut fields,
@@ -505,7 +566,9 @@ fn fields(
             services.keys().cloned().collect::<Vec<_>>().join(", "),
         );
         add(&mut fields, "Основной сервис", plan.selected.clone());
+        let env = cfg.env_text();
         for (name, service) in services {
+            compose_restart(&mut fields, name, &service["restart"], &env)?;
             if plan.declared_logs.contains(name) {
                 use crate::util::field;
                 let v = &service["logging"];

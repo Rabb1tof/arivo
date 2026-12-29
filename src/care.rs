@@ -460,8 +460,12 @@ async fn options(s: &Web, source: &Origin, node: &str) -> Result<Value> {
             && v["available"] == true
             && v["pending"].is_null()
         {
-            packages=v["updates"].as_array().into_iter().flatten().filter(|p|p["trusted"]==true&&p["held"]!=true)
-                .map(|p|json!({"id":p["id"],"current":p["current"],"version":p["version"],"security":p["security"]})).collect();
+            if crate::packages::needs_repair(&v) {
+                warnings.push("Сначала завершите настройку dpkg в системных пакетах");
+            } else {
+                packages=v["updates"].as_array().into_iter().flatten().filter(|p|p["trusted"]==true&&p["held"]!=true)
+                    .map(|p|json!({"id":p["id"],"current":p["current"],"version":p["version"],"security":p["security"]})).collect();
+            }
             reboot = v["system"]["reboot_required"] == true;
         } else {
             warnings.push("Обновления ОС недоступны или уже запланированы");
@@ -857,12 +861,15 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
     let (reference, message) = match action.as_str() {
         "backup-create" => {
             ensure!(
-                actual["id"] == step.object && actual["release"] == step.proof,
-                "Получена копия другого инстанса"
+                crate::backups::confirms_archive(&actual, &step.object)
+                    && actual["release"] == step.proof,
+                "Не подтверждён снимок нужного инстанса"
             );
             (
                 text(&actual, "snapshot")?,
-                if actual["retention_pending"] == true {
+                if actual["index_pending"] == true {
+                    "Копия сохранена. Требуется сверка индекса"
+                } else if actual["retention_pending"] == true {
                     "Копия создана. Проверьте очистку старых снимков"
                 } else {
                     "Копия создана"
@@ -870,13 +877,13 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
             )
         }
         "backup-verify" => {
+            let snapshot = text(payload, "snapshot")?;
             ensure!(
-                actual["item"]["snapshot"] == payload["snapshot"]
-                    && actual["item"]["id"] == step.object,
+                crate::backups::confirms_restore(&actual, &step.object, snapshot, None),
                 "Не подтверждена проверка нужной копии"
             );
             (
-                text(payload, "snapshot")?,
+                snapshot,
                 if actual["item"]["retention_pending"] == true {
                     "Восстановление проверено. Повторите очистку старых снимков"
                 } else {

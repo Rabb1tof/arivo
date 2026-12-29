@@ -41,6 +41,7 @@ case "$*" in
     fi ;;
   "container inspect "*".NetworkSettings.Ports"*)
     [ "$5" = "$id" ] || exit 1
+    printf '%s|bridge|' "$id"
     cat bindings ;;
   "container inspect "*)
     [ -e alive ] || exit 1
@@ -97,6 +98,7 @@ fn prepare(root: &Path, running: bool) -> Result<Deployment> {
     fs::write(meta.join("env"), "")?;
     save(root, &item)?;
     fs::write(root.join("docker.sh"), DOCKER)?;
+    fs::write(root.join("bindings"), r#"{"9010/tcp":null}"#)?;
     fs::write(root.join("owner"), &owner)?;
     fs::write(root.join("id"), "c".repeat(64))?;
     fs::write(root.join("tag"), &item.runtime.release)?;
@@ -534,6 +536,155 @@ fn template_domains_distinguish_fixed_primary_local_panel_and_allowed_aliases() 
 }
 
 #[tokio::test]
+async fn rotation_keeps_docker_and_compose_restarts_and_the_review_shows_actual_overrides()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    SANDBOX.scope(root.into(), async {
+        let original = prepare(root, false)?;
+        assert!(original.config.restart.is_empty());
+        let rotation = crate::containers::logs::Rotation { size_mib: 12, files: 4 };
+        let mut next = original.clone();
+        next.config.log_rotation = Some(rotation);
+        for (setting, policy) in [("", "unless-stopped"), ("on-failure", "on-failure"), ("always", "always")] {
+            next.config.restart = setting.into();
+            let (review, _) = deploy_review::describe(root, &next.config, None, None)?;
+            assert!(review["Ротация логов Docker"].as_str().is_some_and(|s| s.contains("12")));
+            if setting.is_empty() {
+                assert!(review.get("Перезапуск").is_none());
+            } else {
+                assert_eq!(review["Перезапуск"], format!("unless-stopped → {policy}"));
+            }
+            fs::write(root.join("calls"), "")?;
+            crate::containers::start(root, &mut next).await?;
+            let calls = fs::read_to_string(root.join("calls"))?;
+            assert!(calls.contains(&format!("--restart {policy} ")));
+            assert!(calls.contains("--log-opt max-size=12m --log-opt max-file=4"));
+            crate::containers::stop(root, &next).await?;
+        }
+        let yaml = b"services:\n  web: {image: site:stable, restart: always}\n  helper: {image: redis:alpine, restart: 'on-failure:5'}\n";
+        let mut stack = original;
+        stack.config.method = Method::Compose;
+        stack.config.source = "compose.yaml".into();
+        stack.config.service = "web".into();
+        stack.config.compose_yaml = std::str::from_utf8(yaml)?.into();
+        save(root, &stack)?;
+        let before = crate::compose::plan(yaml, &stack.config, "preview")?;
+        stack.config.log_rotation = Some(rotation);
+        let preserved = crate::compose::plan(yaml, &stack.config, "preview")?;
+        let mut expected = before.model;
+        for name in ["web", "helper"] {
+            expected["services"][name]["logging"] = preserved.model["services"][name]["logging"].clone();
+        }
+        assert_eq!(preserved.model, expected);
+        let (review, _) = deploy_review::describe(root, &stack.config, Some(yaml), None)?;
+        assert!(review.get("Перезапуск · web").is_none());
+        stack.config.restart = "no".into();
+        let (changed, _) = deploy_review::describe(root, &stack.config, Some(yaml), None)?;
+        assert_eq!(changed["Перезапуск · web"], "always → no");
+        assert!(changed.get("Перезапуск · helper").is_none());
+        let edited = std::str::from_utf8(yaml)?.replace("on-failure:5", "private-restart-expression");
+        let (review, _) = deploy_review::describe(root, &stack.config, Some(edited.as_bytes()), None)?;
+        assert!(review["Перезапуск · helper"].as_str().is_some_and(|v| v.starts_with("on-failure:5 → ")));
+        assert!(!review.to_string().contains("private-restart-expression"));
+        let variable = std::str::from_utf8(yaml)?.replace("on-failure:5", "${RESTART_POLICY}");
+        stack.config.compose_yaml.clone_from(&variable);
+        stack.config.env.insert("RESTART_POLICY".into(), "always".into());
+        save(root, &stack)?;
+        let plan = crate::compose::plan(variable.as_bytes(), &stack.config, "preview")?;
+        assert_eq!(plan.model["services"]["helper"]["restart"], "${RESTART_POLICY}");
+        stack.config.env.insert("UNRELATED".into(), "fixture-secret".into());
+        let (unchanged, _) = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?;
+        assert!(unchanged.get("Перезапуск · helper").is_none());
+        stack.config.env.insert("RESTART_POLICY".into(), "no".into());
+        let (changed, _) = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?;
+        let description = changed["Перезапуск · helper"].as_str().unwrap();
+        assert!(description.contains("переменных Compose") && description.contains("изменились"));
+        for secret in ["RESTART_POLICY", "always", "no", "fixture-secret"] {
+            assert!(!changed.to_string().contains(secret));
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn checked_compose_update_preserves_unmodified_registry_service_across_checks() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    SANDBOX.scope(root.into(), async {
+        let yaml = "services:\n  web: {image: site:stable}\n  db: {image: data:local, pull_policy: never}\n";
+        let image = |c: &str| format!("sha256:{}", c.repeat(64));
+        let (stale, active, prior_db, new_db, manifest) =
+            (image("a"), image("b"), image("c"), image("d"), image("f"));
+        let old = Deployment {
+            config: serde_json::from_value(json!({"project":"dual","instance":"prod","method":"compose",
+                "source":"compose.yaml","compose_yaml":yaml,"service":"web"}))?,
+            runtime: Runtime { release:"1".repeat(32), running:true,
+                registry_manifests:BTreeMap::from([("web".to_string(),manifest.clone())]), ..Default::default() },
+        };
+        old.config.validate()?;
+        let initial = control_dir(root, &old);
+        fs::create_dir_all(&initial)?;
+        fs::write(initial.join("compose-images.json"), serde_json::to_vec(&json!({"web":active, "db":prior_db}))?)?;
+        fs::write(initial.join("compose.json"), serde_json::to_vec(&json!({"services":{"web":{"image":active},"db":{"image":prior_db}}}))?)?;
+        fs::write(initial.join("compose-source.yaml"), yaml)?;
+        save(root,&old)?;
+        fs::write(root.join("docker.sh"), r#"set -eu
+cd "$FIXTURE"
+case "$1" in
+  tag) printf '%s' "$2" > "$3" ;;
+  compose) [ "$8 $9" = "config -q" ] || exit 3 ;;
+  manifest) cat manifest ;;
+  image)
+    [ "$2" = "inspect" ] && [ "$3" = "--" ] || exit 4
+    case "$4" in
+      sha256:*) value="$4" ;;
+      *) value=$(cat "$4") ;;
+    esac
+    printf '[{"Id":"%s","RepoDigests":[],"Architecture":"amd64"}]\n' "$value" ;;
+  *) exit 2 ;;
+esac
+"#)?;
+        fs::write(root.join("manifest"), serde_json::to_vec(&json!({
+            "Descriptor":{"digest":manifest}, "OCIManifest":{"config":{"digest":active}}
+        }))?)?;
+        fs::write(root.join("site:stable"), &stale)?;
+        fs::write(root.join("data:local"), &new_db)?;
+        let id = old.config.id();
+        let initial = crate::versions::project(root, &id).await?;
+        let checked = crate::versions::prepare_project(root, &old, initial["check"].as_str().unwrap()).await?;
+        assert_eq!(checked.images["web"], active);
+        assert_eq!(checked.images["db"], new_db);
+        let mut next = Deployment {
+            config: old.config.clone(),
+            runtime: Runtime {release:"2".repeat(32), previous: Some(old.runtime.release.clone()), ..Default::default()},
+        };
+        fs::create_dir_all(control_dir(root, &next))?;
+        crate::containers::prepare(root, &mut next, Some(&checked.hash), Some(&checked), Some(&old)).await?;
+        assert_eq!(next.runtime.registry_manifests["web"], manifest);
+        save(root,&next)?;
+        for _ in 0..2 {
+            let summary = crate::versions::project(root,&id).await?;
+            assert_eq!(summary["available"], false);
+            let web = summary["items"].as_array().unwrap().iter().find(|r| r["name"]=="web").unwrap();
+            assert_eq!(web["current"], active);
+            assert_eq!(web["source"], "registry");
+        }
+        let source = yaml.as_bytes();
+        let plan = crate::compose::plan(source, &next.config, "preview")?;
+        let mut moved = checked;
+        moved.images.insert("web".into(), image("e"));
+        assert!(crate::versions::matching_pins(root, &old, &next, source, &plan, Some(&moved))?.is_empty());
+        let changed = yaml.replace("site:stable", "site:new");
+        moved.images.insert("web".into(), active);
+        let changed_plan = crate::compose::plan(changed.as_bytes(), &next.config, "preview")?;
+        assert!(crate::versions::matching_pins(root, &old, &next, changed.as_bytes(), &changed_plan, Some(&moved))?.is_empty());
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
 async fn git_compose_keeps_installed_image_after_env_edit_and_readme_only_push() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -683,6 +834,169 @@ esac
             Ok::<(), anyhow::Error>(())
         })
         .await
+}
+
+#[tokio::test]
+async fn reconciliation_recognizes_only_the_observed_container_and_exact_private_ports()
+-> Result<()> {
+    for replacing in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        SANDBOX.scope(root.into(), async {
+            let old = prepare(root, false)?;
+            let id = old.config.id();
+            fs::write(root.join("gateway"), "none")?;
+            fs::write(root.join("routes.json"), "{}")?;
+            let tcp = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            let udp = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
+            let tcp_port = tcp.local_addr()?.port();
+            let udp_port = udp.local_addr()?.port();
+            let mut item = old.clone();
+            item.config.domains.clear();
+            item.config.direct = true;
+            item.config.bind = tcp_port;
+            item.config.ports = serde_json::from_value(json!([{"host":udp_port,"protocol":"udp","target":51820}]))?;
+            if replacing {
+                item.runtime.release = "b".repeat(32);
+                item.runtime.previous = Some(old.runtime.release.clone());
+                let dir = control_dir(root, &item);
+                fs::create_dir_all(&dir)?;
+                fs::copy(root.join("image"), dir.join("image"))?;
+                fs::write(dir.join("env"), "")?;
+            } else {
+                fs::remove_file(state_dir(root, &id).join("active.json"))?;
+                fs::remove_file(control_dir(root, &item).join("manifest.json"))?;
+            }
+            item.config.validate()?;
+            record_launch(root, &item, replacing.then_some(&old))?;
+            fs::write(root.join("tag"), &item.runtime.release)?;
+            fs::write(root.join("alive"), "")?;
+            let bindings = root.join("bindings");
+            let http = json!({"HostIp":"127.0.0.1","HostPort":tcp_port.to_string()});
+            let datagram = json!({"HostIp":"127.0.0.1","HostPort":udp_port.to_string()});
+            for wrong in [
+                json!({}),
+                json!({"8080/tcp":[http]}),
+                json!({"8080/tcp":[http],"51820/tcp":[datagram]}),
+                json!({"8080/tcp":[{"HostIp":"0.0.0.0","HostPort":tcp_port.to_string()}],"51820/udp":[datagram]}),
+                json!({"8080/tcp":[http,http],"51820/udp":[datagram]}),
+            ] {
+                fs::write(&bindings, wrong.to_string())?;
+                assert!(lifecycle(root, &id, Change::Reconcile).await.is_err());
+                assert!(active(root,&id)?.runtime.publication_pending);
+                assert!(!reservations(root)?[0].running);
+            }
+            fs::write(&bindings, json!({"8080/tcp":[http],"51820/udp":[datagram],"9000/tcp":null}).to_string())?;
+            fs::write(root.join("docker.sh"), DOCKER.replace("cat bindings ;;", "cat bindings; cp new-id id ;;"))?;
+            fs::write(root.join("new-id"), "e".repeat(64))?;
+            assert!(lifecycle(root, &id, Change::Reconcile).await.unwrap_err().to_string().contains("Контейнеры изменились"));
+            assert!(active(root,&id)?.runtime.publication_pending);
+            fs::write(root.join("docker.sh"), DOCKER)?;
+            let restored = lifecycle(root, &id, Change::Reconcile).await?;
+            assert_eq!(restored["runtime"]["running"], true);
+            assert!(!active(root, &id)?.runtime.publication_pending);
+            assert_eq!(tcp.local_addr()?.port(), tcp_port);
+            assert_eq!(udp.local_addr()?.port(), udp_port);
+            Ok::<_,anyhow::Error>(())
+        }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_replacement_commits_only_its_current_disabled_reservations() -> Result<()> {
+    for stop in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        SANDBOX
+            .scope(root.into(), async {
+                let old = prepare(root, false)?;
+                let id = old.config.id();
+                let former = &old.config.domains[0];
+                let reserved = "new.example.test";
+                let edited = "edited.example.test";
+                let mut next = old.clone();
+                next.config.domains = vec![reserved.into()];
+                next.runtime.release = "b".repeat(32);
+                next.runtime.previous = Some(old.runtime.release.clone());
+                let dir = control_dir(root, &next);
+                fs::create_dir_all(&dir)?;
+                fs::copy(root.join("image"), dir.join("image"))?;
+                fs::write(dir.join("env"), "")?;
+                record_launch(root, &next, Some(&old))?;
+                fs::write(root.join("tag"), &next.runtime.release)?;
+                if stop {
+                    fs::write(root.join("alive"), "")?;
+                }
+                let finish = || {
+                    lifecycle(
+                        root,
+                        &id,
+                        if stop {
+                            Change::Stop
+                        } else {
+                            Change::Reconcile
+                        },
+                    )
+                };
+                let mut before = routes::list(root)?;
+                let mut neighbor = before[former].clone();
+                neighbor.host = "panel.example.test".into();
+                neighbor.instance = "@panel".into();
+                neighbor.enabled = true;
+                before.insert(neighbor.host.clone(), neighbor.clone());
+                let mut conflict = before.clone();
+                let mut other = neighbor.clone();
+                other.host = reserved.into();
+                conflict.insert(reserved.into(), other);
+                fs::write(root.join("routes.json"), serde_json::to_vec(&conflict)?)?;
+                assert!(finish().await.is_err());
+                assert!(active(root, &id)?.runtime.publication_pending);
+                assert_eq!(routes::list(root)?, conflict);
+                fs::write(root.join("routes.json"), serde_json::to_vec(&before)?)?;
+                fs::write(root.join("blocked-proxy"), "")?;
+                assert!(finish().await.is_err());
+                assert!(active(root, &id)?.runtime.publication_pending);
+                assert_eq!(routes::list(root)?, before);
+                fs::remove_file(root.join("blocked-proxy"))?;
+                finish().await?;
+                routes::refresh(root).await?;
+                let saved = active(root, &id)?;
+                assert_eq!(saved.runtime.release, next.runtime.release);
+                assert!(!saved.runtime.running && !saved.runtime.publication_pending);
+                let table = routes::list(root)?;
+                assert!(!table.contains_key(former));
+                assert!(!table[reserved].enabled && table[reserved].target.is_empty());
+                assert_eq!(table[&neighbor.host], neighbor);
+                let mut reuse = old.config.clone();
+                reuse.project = "other".into();
+                routes::check_addresses(root, &reuse)?;
+                reuse.domains = vec![reserved.into()];
+                assert!(routes::check_addresses(root, &reuse).is_err());
+                bind_addresses(
+                    root,
+                    &id,
+                    BindingReview {
+                        config: &saved.config_version(),
+                        direct_running: None,
+                    },
+                    vec![edited.into()],
+                    0,
+                    false,
+                    false,
+                )
+                .await?;
+                assert!(!routes::list(root)?[edited].enabled);
+                lifecycle(root, &id, Change::Start).await?;
+                let active = routes::list(root)?;
+                assert!(active[edited].enabled && !active[edited].target.is_empty());
+                assert!(!active.contains_key(reserved) && !active.contains_key(former));
+                assert_eq!(active[&neighbor.host], neighbor);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -965,6 +1279,11 @@ async fn direct_publication_never_uses_an_old_stop_decision_or_a_partial_docker_
                 item.config.direct = true;
                 item.config.bind = port;
                 item.runtime.endpoint = Some(format!("127.0.0.1:{port}"));
+                fs::write(
+                    root.join("bindings"),
+                    json!({"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":port.to_string()}]})
+                        .to_string(),
+                )?;
                 save(root, &item)?;
                 fs::write(root.join("routes.json"), "{}")?;
                 fs::write(root.join("gateway"), "none")?;
@@ -1124,6 +1443,13 @@ case "$*" in
     case "$5" in a*) service=$(cat main) ;; b*) service=$(cat worker) ;; *) exit 2 ;; esac
     [ ! -e stale-image ] || image=other
     echo "$5|/$key-$service-1|$key|dddddddddddd|$key|$service|$image|running" ;;
+  "container inspect "*".NetworkSettings.Ports"*)
+    echo "$5|default|{}"
+    if [ -e extra ]; then
+      echo "$6|default|$(cat extra)"
+    else
+      echo "$6|default|{}"
+    fi ;;
   "container inspect "*)
     for service in $(cat main) $(cat worker); do echo "/$key-$service-1|$key|$service|true|172.18.0.4"; done ;;
   "inspect --format "*".State.Status"*) echo 'running 0 healthy' ;;
@@ -1145,6 +1471,9 @@ esac
             }
             verify_release(root, &id, &live.runtime.release, &live.config_version()).await?;
             if size == 64 {
+                fs::write(root.join("extra"),r#"{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"9443"}]}"#)?;
+                assert!(verify_release(root, &id, &live.runtime.release, &live.config_version()).await.is_err());
+                fs::remove_file(root.join("extra"))?;
                 fs::write(root.join("stale-image"), "")?;
                 assert!(verify_release(root, &id, &live.runtime.release, &live.config_version()).await.is_err());
                 fs::remove_file(root.join("stale-image"))?;
@@ -1234,6 +1563,16 @@ async fn worker_and_published_destination_both_require_the_installed_image() -> 
                 let id = item.config.id();
                 let expected = item.config_version();
                 verify_release(root, &id, &item.runtime.release, &expected).await?;
+                fs::write(
+                    root.join("bindings"),
+                    r#"{"5010/udp":[{"HostIp":"0.0.0.0","HostPort":"15010"}]}"#,
+                )?;
+                assert!(
+                    verify_release(root, &id, &item.runtime.release, &expected)
+                        .await
+                        .is_err()
+                );
+                fs::write(root.join("bindings"), r#"{"5010/udp":null}"#)?;
                 for flag in ["stale-image", "foreign", "stale-release", "unavailable"] {
                     fs::write(root.join(flag), "")?;
                     assert!(
@@ -1268,7 +1607,8 @@ async fn destination_requires_live_docker_bindings_for_public_http_and_udp() -> 
             fs::write(root.join("routes.json"), "{}")?;
             save(root, &item)?;
             let id = item.config.id();
-            let http = json!([{"HostIp":"0.0.0.0","HostPort":"18080"}]);
+            let http = json!([{"HostIp":"0.0.0.0","HostPort":"18080"},
+                              {"HostIp":"127.0.0.1","HostPort":"8080"}]);
             let udp = json!([{"HostIp":"0.0.0.0","HostPort":"18520"}]);
             for invalid in [
                 json!({"8080/tcp":http}),
@@ -1287,10 +1627,27 @@ async fn destination_requires_live_docker_bindings_for_public_http_and_udp() -> 
             let live = json!({"8080/tcp":http,"51820/udp":udp});
             fs::write(root.join("bindings"), serde_json::to_vec(&live)?)?;
             verify_release(root, &id, &item.runtime.release, &item.config_version()).await?;
+            // Sharing the public and local TCP port produces a single
+            // wildcard mapping. A stale second local binding is not current.
+            item.config.bind = item.config.publish;
+            item.runtime.endpoint = Some("127.0.0.1:18080".into());
+            save(root, &item)?;
+            assert!(
+                verify_release(root, &id, &item.runtime.release, &item.config_version())
+                    .await
+                    .is_err()
+            );
+            fs::write(
+                root.join("bindings"),
+                json!({"8080/tcp":[http[0]],"51820/udp":udp}).to_string(),
+            )?;
+            verify_release(root, &id, &item.runtime.release, &item.config_version()).await?;
             item.config.direct_public = false;
             item.config.publish = 0;
+            item.config.bind = 0;
             item.config.port = 0;
             item.runtime.endpoint = None;
+            fs::write(root.join("bindings"), json!({"51820/udp":udp}).to_string())?;
             save(root, &item)?;
             verify_release(root, &id, &item.runtime.release, &item.config_version()).await?;
             Ok::<_, anyhow::Error>(())

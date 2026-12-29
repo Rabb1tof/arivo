@@ -91,6 +91,33 @@ class Workflow(PanelCase):
         self.api(granted,"care-plan",403, servers=[dict(node="local",services=["docker:other"])])
         self.api(granted,"care-options",403,node="other")
 
+    def test_profile_keeps_concurrent_retention_change_between_steps(self):
+        profile = self.panel("profile-save",settings=dict(name="Retention",minutes=5,retention=14))
+        target = dict(node="local",id=profile["id"])
+        for days in (60, 30, 14):
+            self.owner.node("save-storage",operation(minutes=1))
+            self.owner.node("save-cleanup",operation(policy=dict(mode="report",days=[30]*4)))
+            review = self.panel("profile-review",**target)
+            changed = str(uuid.uuid4())
+            # Commit a competing edit as soon as the first step is persisted.
+            with sqlite3.connect(self.db) as db:
+                db.execute(f"""CREATE TRIGGER change_retention AFTER UPDATE OF v ON kv WHEN NEW.k='flush'
+                    BEGIN
+                        UPDATE kv SET v=json_set(v,'$.days',json('{json.dumps([days]*4)}')) WHERE k='cleanup';
+                        UPDATE kv SET v='"{changed}"' WHERE k='cleanup-revision';
+                    END""")
+            try:
+                result = self.panel("profile-apply",400,**target,plan=review["plan"],created=review["created"],
+                                    only=["metrics","retention"],confirm=True)
+                self.assertIn("Уже проверено · 1",result["error"])
+                self.assertEqual(self.owner.node("storage")["minutes"],5)
+                current = self.owner.node("cleanup-policy")
+                self.assertEqual(current["revision"],changed)
+                self.assertEqual(current["policy"]["days"],[days]*4)
+            finally:
+                with sqlite3.connect(self.db) as db:
+                    db.execute("DROP TRIGGER change_retention")
+
     def test_profile_local_exceptions_drift_and_stale_review(self):
         settings = dict(name="Workers", minutes=5,retention=35,thresholds=[80,85,90],proxy="caddy",
                         managed_ssh=True,backup=dict(cron="0 5 * * 1",zone="UTC",verify=True),
@@ -350,16 +377,19 @@ class FakeExecutor:
         if op == "backup":
             action=msg["action"]
             if action=="backup-status":
-                return dict(installed=True, data_verification=True, backup_protocol=2, destination=self.destination,
+                return dict(installed=True, data_verification=True, backup_protocol=2, index_protection=True, destination=self.destination,
                             settings=dict(kind="local",namespace="private-value"))
             self.actions.append(action)
             if action=="backup-create":
+                assert msg["protect_index"] is True
                 assert msg["data"]["running"] and msg["data"]["destination"] == self.destination
                 assert msg["data"]["release"] == self.release
                 self.backup = "b"*64
-                return dict(id=msg["data"]["id"],release=self.release,snapshot=self.backup)
+                return dict(id=msg["data"]["id"],release=self.release,snapshot=self.backup,
+                            index_pending=getattr(self,"index_pending",False))
             self.verified = (msg["data"]["snapshot"]==self.backup)
-            return dict(item=dict(id=msg["data"]["id"],snapshot=self.backup))
+            return dict(item=dict(id=msg["data"]["id"],snapshot=self.backup,checked=int(time.time())),
+                        result=dict(data_verified=self.verified))
         if op == "application_update":
             if msg["refresh"] and not self.verified:
                 raise ValueError("copy missing")
@@ -386,6 +416,12 @@ class FakeExecutor:
                     return
                 msg=json.loads(self.rfile.read(struct.unpack(">I",size)[0]))
                 try:
+                    if msg.get("op") == "packages":
+                        # The mock handles only the new broker protocol. An old
+                        # broker must never receive its legacy write command.
+                        assert msg["action"] not in ("package-install", "package-upgrade")
+                        if msg["action"] in ("package-install-checked", "package-upgrade-checked"):
+                            msg["action"]=msg["action"].removesuffix("-checked")
                     answer=target.response(msg)
                     if answer is DROP_REPLY:
                         return
@@ -423,6 +459,63 @@ class Controlled(PanelCase):
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+
+    def test_owner_recovery_notes_uncertain_outcome_without_replaying(self):
+        requests=[]
+        respond=self.engine.response
+
+        def partial(msg):
+            if msg.get("op") == "packages":
+                previous=dict(mode="configure",packages=[dict(id="private:amd64",version="2")])
+                if msg["action"] == "package-list":
+                    return dict(choices=[],updates=[],manager="apt",recovery=dict(count=1,blocked=[]),
+                                system=dict(last=previous),
+                                package_states=[dict(id="private:amd64",state="configure")])
+                if msg["action"] == "system-boot":
+                    return dict(last=previous)
+                if msg["action"] == "package-configure-plan":
+                    return dict(changes=[dict(id="private:amd64",state="configure")],blocked=[])
+                if msg["action"] == "package-configure":
+                    requests.append(msg["data"]["request_id"])
+                    return DROP_REPLY
+            return respond(msg)
+
+        self.engine.response=partial
+        _,token=self.issue(["components","os-updates","servers"],["read","change"])
+        delegated=machine(self.owner,token,"control/nodes/local/package-list",{})
+        self.assertNotIn("recovery",delegated)
+        self.assertNotIn("package_states",delegated)
+        self.assertTrue(delegated["repair_needed"])
+        self.assertNotIn("private:amd64",json.dumps(delegated))
+        self.assertIsNone(machine(self.owner,token,"control/nodes/local/system-boot",{})["last"])
+        self.assertEqual(self.owner.node("package-list")["recovery"]["count"],1)
+        options=self.panel("care-options",node="local")
+        self.assertEqual(options["packages"],[])
+        self.assertTrue(any("dpkg" in reason for reason in options["warnings"]))
+        self.assertEqual(self.owner.node("package-configure-plan")["changes"][0]["id"],"private:amd64")
+        query=operation(confirm=True,impact=True)
+        for _ in range(2):
+            self.assertEqual(self.owner.node("package-configure",query,400)["state"],"unknown")
+        self.assertEqual(requests,[query["request_id"]])
+        self.assertEqual(self.owner.node("package-list")["activity"]["state"],"unknown")
+        self.assertIsNone(machine(self.owner,token,"control/nodes/local/package-list",{})["activity"])
+
+    def test_failed_cleanup_commit_and_replay_cannot_enable_deletion(self):
+        before = self.owner.node("cleanup-policy")
+        for table, condition in [("kv", "NEW.k='cleanup-since'"), ("events", "NEW.kind='cleanup'")]:
+            change = operation(policy=before["policy"] | dict(mode="auto"),expected_revision=before["revision"])
+            with sqlite3.connect(self.db) as db:
+                db.execute(f"""CREATE TRIGGER reject_policy BEFORE INSERT ON {table} WHEN {condition}
+                    BEGIN SELECT RAISE(FAIL,'write unavailable'); END""")
+            self.owner.node("save-cleanup",change,400)
+            with sqlite3.connect(self.db) as db:
+                db.execute("DROP TRIGGER reject_policy")
+            self.owner.node("save-cleanup",change,400)
+            current = self.owner.node("cleanup-policy")
+            self.assertEqual(current["revision"],before["revision"])
+            self.assertEqual(current["policy"],before["policy"])
+            self.assertIsNone(current["schedule"]["next"])
+            self.assertIsNone(current["schedule"]["active_since"])
 
     def test_log_rotation_is_read_only_scoped_and_excluded_from_old_grants(self):
         requests = []
@@ -689,7 +782,8 @@ class Controlled(PanelCase):
 
     def test_backup_create_asks_owner_and_rechecks_the_exact_destination(self):
         access = policy(zones=["applications", "backups"], rights=["read", "change"], mode="ask")
-        token = self.panel("api-keys", action="create", name="approve-backup", policy=access)["token"]
+        grant = self.panel("api-keys", action="create", name="approve-backup", policy=access)
+        token = grant["token"]
         path = "control/nodes/local/backup-create"
         project = self.owner.node("projects")[0]
         self.assertEqual(project["publish"], 0)
@@ -710,9 +804,19 @@ class Controlled(PanelCase):
         fresh = machine(self.owner, token, path, query, 202)
         self.assertEqual(fresh["state"], "pending")
         self.assertEqual(self.engine.actions, [])
-        self.panel("decision", id=fresh["operation_id"], approve=True)
+        self.engine.index_pending = True
+        reply = self.panel("decision", id=fresh["operation_id"], approve=True)
+        expected = dict(snapshot=self.engine.backup, index_pending=True)
+        self.assertEqual(reply["result"], expected)
         self.assertEqual(self.engine.actions, ["backup-create"])
-        self.assertEqual(machine(self.owner, token, path, query)["state"], "done")
+        repeated = machine(self.owner, token, path, query)
+        self.assertEqual(repeated["state"], "done")
+        self.assertEqual(repeated["result"], expected)
+        status = "control/operations/" + fresh["operation_id"]
+        self.assertEqual(machine(self.owner, token, status)["result"], expected)
+        access["rules"] = [dict(operation="node.backup-status", node="local", resource=project["id"], mode="deny")]
+        self.panel("api-keys", action="edit", id=grant["key"]["id"], version=grant["key"]["version"], policy=access)
+        self.assertEqual(machine(self.owner, token, status)["result"], {})
         self.assertEqual(self.engine.actions, ["backup-create"])
 
     def test_backup_create_cannot_be_reviewed_when_runtime_is_unknown(self):
@@ -1102,6 +1206,29 @@ class Controlled(PanelCase):
         cancelled=self.panel("app-update-stop",id=state["id"],generation=state["generation"],intent="cancel",confirm=True)
         self.assertEqual(cancelled["state"],"cancelled")
         self.assertEqual(self.engine.actions,["deploy"])
+
+    def test_incomplete_restore_receipt_stops_maintenance_without_recapturing(self):
+        responder = self.engine.response
+        self.engine.index_pending = True
+        def partial(msg):
+            reply = responder(msg)
+            if msg.get("action") == "backup-verify":
+                reply["result"]["data_verified"] = False
+            return reply
+        self.engine.response = partial
+        server = dict(node="local", backups=["shop:prod"], packages=["tree:amd64"])
+        draft = self.panel("care-plan", servers=[server], min_free_mib=1)
+        self.assertFalse(draft["blocked"])
+        self.panel("care-start", id=draft["id"], confirm=True, impact=True, **draft["spec"])
+        paused = self.wait_plan("paused")
+        for attempt in range(2):
+            step = next(s for s in paused["steps"] if s["kind"] == "verify")
+            self.assertEqual(step["recovery"], "unknown")
+            self.assertFalse(step["applied"])
+            self.assertEqual(self.engine.actions, ["backup-create", "backup-verify"])
+            if not attempt:
+                self.panel("care-resume", id=draft["id"], cycle=paused["cycle"], confirm=True, impact=True)
+                paused = self.wait_plan("paused")
 
     def test_ordered_copies_verification_packages_and_application(self):
         server=dict(node="local",services=["docker:fixture"],backups=["shop:prod"],

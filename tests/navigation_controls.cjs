@@ -203,6 +203,33 @@ module.exports = async function navigationControls(browser) {
     await by('[data-fleet-label]').filter({ hasText: 'Приём выключен' }).waitFor();
     assert.equal(await by('[data-action=stop-fleet]').count(), 0);
     await shot('server-single');
+    let queries = 0;
+    await page.route(base + 'nodes/local/ports', (route) => {
+      queries++;
+      assert.deepEqual(route.request().postDataJSON(), { agent_port: 9445 });
+      return queries === 1
+        ? route.fulfill({ json: { port: 9445, access: 'conditional' } })
+        : route.fulfill({ status: 503, json: { error: 'unavailable' } });
+    });
+    for (const [tunnel, text] of [
+      [false, 'проверьте исходящий IP агента'],
+      [false, 'Не удалось подтвердить доступ'],
+      [true, 'Проверьте локальный туннель'],
+    ]) {
+      await action('invite').click();
+      await field('name').fill('qa');
+      await field('address').fill('panel.example.test:9445');
+      await field('local').setChecked(tunnel);
+      await submit();
+      await by('dialog').filter({ hasText: text }).waitFor();
+      assert.match(await by('dialog').innerText(), /TCP 9445/);
+      assert.equal(await by('#invite-ufw').count(), tunnel ? 0 : 1);
+      await noOverflow();
+      await close();
+    }
+    assert.equal(queries, 2);
+    assert.equal(api.commands('ports-apply').length, 0);
+    await page.unroute(base + 'nodes/local/ports');
     await action('linux-open').click();
     await page.waitForURL(/#linux-users$/);
     await by('[data-id=user-create]').click();

@@ -507,7 +507,7 @@ const INCOMPATIBLE: &str = "Ручной откат недоступен. Сов
 // rollback. Change the epoch for incompatible formats outside the SQL schema.
 fn data_format() -> String {
     crate::util::digest(concat!(
-        "arivo-grants-jobs-and-instances-v3-lineage-cleanup\n",
+        "arivo-grants-jobs-and-instances-v4-retention-history\n",
         include_str!("../schema.sql"),
         include_str!("../migrations/002-deliveries.sql"),
         include_str!("../migrations/003-project-events.sql"),
@@ -615,6 +615,10 @@ fn snapshot(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
 fn restore(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
     ensure!(dir.join("arivo").is_file(), "Предыдущий релиз отсутствует");
     copy_binary(&dir.join("arivo"), binary)?;
+    restore_data(dir, home)
+}
+
+fn restore_data(dir: &Path, home: &Path) -> Result<()> {
     let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(home)?);
     let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(home)?);
     for name in [
@@ -625,11 +629,13 @@ fn restore(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
     ] {
         let dest = home.join(name);
         let source = dir.join(name);
-        if source.is_file() {
+        // SHM is derived from the closed DB and WAL, and is never part of
+        // the authenticated snapshot. Do not copy it from a recovery folder.
+        if name != "arivo.sqlite-shm" && source.is_file() {
             let mut tmp = tempfile::NamedTempFile::new_in(home)?;
             std::io::copy(&mut fs::File::open(source)?, tmp.as_file_mut())?;
-            tmp.as_file().sync_all()?;
             std::os::unix::fs::fchown(tmp.as_file(), Some(uid), Some(gid))?;
+            tmp.as_file().sync_all()?;
             tmp.persist(dest)?;
         } else if matches!(name, "arivo.sqlite-shm" | "arivo.sqlite-wal") && dest.exists() {
             fs::remove_file(dest)?;
@@ -720,28 +726,13 @@ async fn recover(
         bail!("Не удалось переместить копию из {}: {e}", saved.display());
     }
     if let Err(error) = stop.await {
-        // No restore has started. Keep the saved predecessor reachable
-        // through the original switch record if the target later boots.
-        // Both folders are on root's filesystem. Link only closed snapshot
-        // files, never the live database. No second database copy is needed.
-        let stage = tmp.keep();
-        let retain = || -> Result<()> {
-            fs::create_dir(&saved)?;
-            for item in fs::read_dir(&emergency)? {
-                let item = item?;
-                ensure!(item.file_type()?.is_file(), switching::PENDING);
-                fs::hard_link(item.path(), saved.join(item.file_name()))?;
-            }
-            fs::File::open(&saved)?.sync_all()?;
-            fs::File::open(&stage)?.sync_all()?;
-            Ok(())
-        };
-        let details = format!(
+        // Keep a single verified directory. An interrupted hard-link copy
+        // could leave a partial 'before' hiding the complete emergency set.
+        let _ = tmp.keep();
+        bail!(
             "Остановка не подтверждена. Файлы не заменены. Копия в {}. {error:#}",
             emergency.display()
         );
-        retain().with_context(|| details.clone())?;
-        bail!("{details}");
     }
     restore(&emergency)
 }
@@ -901,13 +892,14 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     }
     .await;
     if let Err(e) = switch {
+        // The installer also calls recover(), but only a version switch owns
+        // the durable intent. Record the move before either directory rename.
+        if let Err(error) = switching::promoting(root, tmp.path()) {
+            let _ = tmp.keep();
+            return Err(error.context(switching::PENDING));
+        }
         recover(root, tmp, stop(svc, docker), |emergency| {
-            if op == Op::Rollback {
-                rollback_binary(emergency, Path::new(BIN))?;
-            } else {
-                restore(emergency, Path::new(BIN), Path::new(HOME))?;
-            }
-            switching::restored(root)
+            switching::restore_stopped(root, emergency, Path::new(BIN), Path::new(HOME))
         })
         .await?;
         control("start", svc).await?;
@@ -963,9 +955,25 @@ pub async fn broker(
         semver::Version::parse(&ver)?;
         run.arg("--expected").arg(ver);
     }
-    output(&mut run, 12, 1024).await?;
-    report(root, id, "queued", "Задание принято")?;
+    // Once systemd-run has started, a lost reply or timeout cannot prove
+    // the timer was not registered. Never submit the same switch to find out.
+    let mut child = run
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("Не удалось запустить systemd-run")?;
+    let status = tokio::time::timeout(Duration::from_secs(12), child.wait())
+        .await
+        .context(crate::broker::MissingMutationReply)?
+        .context(crate::broker::MissingMutationReply)?;
+    confirm_timer(status)?;
+    report(root, id, "queued", "Задание принято").context(crate::broker::MissingMutationReply)?;
     Ok(json!({"state":"queued","request_id":id}))
+}
+fn confirm_timer(status: std::process::ExitStatus) -> Result<()> {
+    ensure!(status.code().is_some(), crate::broker::MissingMutationReply);
+    ensure!(status.success(), "systemd не принял задание обновления");
+    Ok(())
 }
 fn record_failure(root: &Path, id: Uuid, e: &anyhow::Error) -> Result<()> {
     let reverted = status(root)

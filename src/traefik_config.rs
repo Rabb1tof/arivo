@@ -63,7 +63,7 @@ impl Config {
                 );
                 let entry = format!("port{port}");
                 config.startup["entryPoints"][&entry] = json!({"address":route.host});
-                config.application(route, &name, &entry, "PathPrefix(`/`)", None, settings)?;
+                config.application(route, &entry, "PathPrefix(`/`)", None, settings)?;
                 continue;
             }
 
@@ -132,16 +132,16 @@ impl Config {
             };
             let middleware = format!("redirect-{name}");
             config.bridge(settings, &middleware, &format!("{kind}:{destination}"));
-            config.rules["http"]["routers"][format!("http-{name}")] = json!({
+            config.rules["http"]["routers"][router_name(route, "web", "")] = json!({
                 "entryPoints":["web"], "rule":rule, "service":"bridge", "middlewares":[middleware]
             });
             if route.redirect_to.is_some() {
-                config.rules["http"]["routers"][&name] = json!({
+                config.rules["http"]["routers"][router_name(route, "secure", "")] = json!({
                     "entryPoints":["secure"], "rule":rule, "service":"bridge",
                     "middlewares":[middleware], "tls":tls
                 });
             } else {
-                config.application(route, &name, "secure", &rule, Some(&tls), settings)?;
+                config.application(route, "secure", &rule, Some(&tls), settings)?;
             }
         }
         if sites {
@@ -185,7 +185,6 @@ impl Config {
     fn application(
         &mut self,
         route: &Route,
-        name: &str,
         entry: &str,
         rule: &str,
         tls: Option<&Value>,
@@ -213,9 +212,9 @@ impl Config {
         // prefixes in order regardless of Traefik's rule length heuristics.
         let targets = std::iter::once(("", &route.target))
             .chain(route.paths.iter().map(|(p, a)| (p.as_str(), a)));
-        for (i, (path, target)) in targets.enumerate() {
+        for (path, target) in targets {
             let addr = upstream(target)?;
-            let id = format!("{name}-{i}");
+            let id = router_name(route, entry, path);
             let predicate = if path.is_empty() {
                 rule.to_string()
             } else {

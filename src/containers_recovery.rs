@@ -2,60 +2,122 @@
 //! reusable, a failed inspect is not evidence that a container disappeared,
 //! and a partial Compose project must never be treated as healthy.
 use super::*;
+use std::collections::BTreeSet;
+
+const MISMATCH: &str =
+    "Docker не подтвердил внешний порт или локальную привязку. Сверьте публикацию";
 
 pub(crate) struct Observation {
     pub ids: Vec<String>,
     pub complete: bool,
-    primary: Option<String>,
+    publisher: Option<String>,
+    shared: Option<String>,
 }
 
 impl Observation {
     pub(crate) async fn verify_ports(&self, item: &Deployment) -> Result<()> {
         let cfg = &item.config;
-        if !cfg.direct_public && !cfg.ports.iter().any(|port| port.public) {
-            return Ok(());
+        // Compare the exact mappings used by Docker/Compose. When the
+        // public and local TCP port coincide there is only one wildcard
+        // binding. A different interface or an extra publication is unsafe.
+        let mut expected = cfg
+            .mappings()
+            .into_iter()
+            .map(|mapping| {
+                if mapping.contains('/') {
+                    mapping
+                } else {
+                    format!("{mapping}/tcp")
+                }
+            })
+            .collect::<BTreeSet<_>>();
+        if let Some(dns) = &cfg.dns {
+            for protocol in ["tcp", "udp"] {
+                expected.insert(format!("{}:53:1053/{protocol}", dns.address));
+            }
         }
-        let id = self
-            .primary
+        let publisher = self
+            .publisher
             .as_deref()
-            .context("Не определён основной контейнер")?;
+            .context("Не определён контейнер с опубликованными портами")?;
+        // Check every observed ID, including side services with no bindings.
+        // Inspect only the port table and namespace, never the environment.
         let raw = command(
-            docker().args([
-                "container",
-                "inspect",
-                "--format",
-                "{{json .NetworkSettings.Ports}}",
-                id,
-            ]),
+            docker()
+                .args([
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{.Id}}|{{.HostConfig.NetworkMode}}|{{json .NetworkSettings.Ports}}",
+                ])
+                .args(&self.ids),
             8,
         )
         .await?;
-        let ports: serde_json::Value = serde_json::from_str(&raw)?;
-        let check = |target: u16, host: u16, protocol: &str| -> Result<()> {
-            let key = format!("{target}/{protocol}");
-            let expected = host.to_string();
-            ensure!(
-                ports[&key].as_array().is_some_and(|bindings| bindings
-                    .iter()
-                    .any(|v| v["HostIp"] == "0.0.0.0" && v["HostPort"] == expected)),
-                "Docker не подтвердил внешний порт {host}/{protocol}. Сверьте публикацию"
-            );
-            Ok(())
-        };
-        if cfg.direct_public {
-            check(cfg.port, cfg.publish, "tcp")?;
+        self.check_bindings(&raw, publisher, &expected)
+    }
+
+    fn check_bindings(
+        &self,
+        raw: &str,
+        publisher: &str,
+        expected: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut remaining = self.ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        ensure!(
+            remaining.contains(publisher) && remaining.len() == self.ids.len(),
+            MISMATCH
+        );
+        for line in raw.lines() {
+            let (id, fields) = line.split_once('|').context(MISMATCH)?;
+            let (mode, ports) = fields.split_once('|').context(MISMATCH)?;
+            ensure!(remaining.remove(id), MISMATCH);
+            let ports: serde_json::Value = serde_json::from_str(ports).context(MISMATCH)?;
+            let shared = Some(id) == self.shared.as_deref();
+            if shared {
+                ensure!(mode.strip_prefix("container:") == Some(publisher), MISMATCH);
+                if ports.is_null() {
+                    continue;
+                }
+            } else {
+                ensure!(
+                    !mode.is_empty() && mode != "host" && !mode.starts_with("container:"),
+                    MISMATCH
+                );
+            }
+            let actual = Self::port_table(&ports)?;
+            if id == publisher || (shared && !actual.is_empty()) {
+                ensure!(&actual == expected, MISMATCH);
+            } else {
+                ensure!(actual.is_empty(), MISMATCH);
+            }
         }
-        for port in cfg.ports.iter().filter(|port| port.public) {
-            check(
-                port.target,
-                port.host,
-                match port.protocol {
-                    crate::deploy::Protocol::Udp => "udp",
-                    crate::deploy::Protocol::Tcp => "tcp",
-                },
-            )?;
-        }
+        ensure!(remaining.is_empty(), MISMATCH);
         Ok(())
+    }
+
+    fn port_table(ports: &serde_json::Value) -> Result<BTreeSet<String>> {
+        let mut actual = BTreeSet::new();
+        for (target, bindings) in ports.as_object().context(MISMATCH)? {
+            if bindings.is_null() {
+                // EXPOSE alone does not publish on the host.
+                continue;
+            }
+            for binding in bindings.as_array().context(MISMATCH)? {
+                let ip = binding["HostIp"]
+                    .as_str()
+                    .context(MISMATCH)?
+                    .parse::<std::net::Ipv4Addr>()
+                    .context(MISMATCH)?;
+                let port = binding["HostPort"]
+                    .as_str()
+                    .context(MISMATCH)?
+                    .parse::<u16>()
+                    .context(MISMATCH)?;
+                ensure!(actual.insert(format!("{ip}:{port}:{target}")), MISMATCH);
+            }
+        }
+        Ok(actual)
     }
 }
 
@@ -117,7 +179,15 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
         "Обнаружены посторонние контейнеры проекта"
     );
     let mut targets = BTreeMap::new();
-    let mut primary = None;
+    let mut publisher = None;
+    let mut shared = None;
+    // AdGuard Home shares the DNS gateway's network namespace. Only the
+    // gateway owns host mappings, including the loopback management port.
+    let publishes = if item.config.template == "adguard-home" {
+        "dns"
+    } else {
+        &item.config.service
+    };
     let mut complete = ids.len() == images.len();
     for id in &ids {
         ensure!(
@@ -155,8 +225,10 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
                 && targets.insert(expected.to_owned(), target).is_none(),
             "Контейнер не соответствует инстансу, релизу или образу. Проверьте Docker вручную"
         );
-        if single || expected == item.config.service {
-            primary = Some(id.to_owned());
+        if single || expected == publishes {
+            publisher = Some(id.to_owned());
+        } else if item.config.template == "adguard-home" && expected == "app" {
+            shared = Some(id.to_owned());
         }
         complete &= *status == "running";
     }
@@ -169,7 +241,8 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
     Ok(Observation {
         ids,
         complete,
-        primary,
+        publisher,
+        shared,
     })
 }
 
@@ -190,4 +263,43 @@ pub(super) async fn stop(root: &Path, item: &Deployment) -> Result<()> {
         "Не все контейнеры прерванного запуска остановлены"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_namespace_can_only_mirror_the_verified_dns_publisher() -> Result<()> {
+        let state = Observation {
+            ids: vec!["dns-id".into(), "app-id".into()],
+            complete: true,
+            publisher: Some("dns-id".into()),
+            shared: Some("app-id".into()),
+        };
+        let ports = r#"{"1053/udp":[{"HostIp":"192.168.10.2","HostPort":"53"}]}"#;
+        let expected = BTreeSet::from(["192.168.10.2:53:1053/udp".to_owned()]);
+        let check = |peer: &str| {
+            state.check_bindings(
+                &format!("dns-id|default|{ports}\n{peer}"),
+                "dns-id",
+                &expected,
+            )
+        };
+        for shared in ["{}", "null", ports, r#"{"3000/tcp":null}"#] {
+            check(&format!("app-id|container:dns-id|{shared}"))?;
+        }
+        for other in [
+            "app-id|container:other|{}",
+            "app-id|host|{}",
+            "app-id|default|{}",
+            "other|container:dns-id|{}",
+            "dns-id|default|{}",
+            "",
+            r#"app-id|container:dns-id|{"3000/tcp":[{"HostIp":"0.0.0.0","HostPort":"3000"}]}"#,
+        ] {
+            assert!(check(other).is_err());
+        }
+        Ok(())
+    }
 }

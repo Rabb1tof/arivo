@@ -13,4 +13,7 @@ message Frame {
   int64 expires_at = 4;
   // Only a caller that opted in can distinguish progress from the final reply.
   bool accept_progress = 5;
+  // Advertised only in hello. A previous build of the same prerelease
+  // has no field here, so its mutations cannot be mistaken for new ones.
+  uint32 operation_protocol = 6;
 }

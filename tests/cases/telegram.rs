@@ -7,6 +7,34 @@ use axum::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
+async fn menu_delivery(
+    sender: &Notifications,
+    node: &Node,
+    fleet: &crate::fleet::Fleet,
+    id: i64,
+    ch: &Channel,
+    message: &str,
+) -> Result<()> {
+    let Delivery::Menu(ack) = sender
+        .deliver_telegram(node, fleet, id, ch, message)
+        .await?
+    else {
+        bail!("Test menu not confirmed")
+    };
+    let metadata = ack.clone();
+    let task = node
+        .db
+        .finish_write(move |db| {
+            let tx = db.transaction()?;
+            let task = metadata.record(&tx)?.context("menu recipient changed")?;
+            tx.commit()?;
+            Ok(task)
+        })
+        .await?;
+    ack.cleanup(sender, task).await;
+    Ok(())
+}
+
 #[test]
 fn projects_distinguish_recovery_unknown_and_confirmed_state() {
     let runtimes = [
@@ -350,13 +378,13 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
             c.execute("INSERT INTO samples(resolution,ts,series,cpu,ram,elapsed) VALUES (60,?,'host',25,1200,60)",[now()/60*60-i*60])?;
         }Ok(())
     }).await?;
-    n.deliver_telegram(&node, &fleet, 1, &ch, "CPU 25%").await?;
+    menu_delivery(&n, &node, &fleet, 1, &ch, "CPU 25%").await?;
     assert_eq!(rx.try_recv()?.0, "sendMessage");
     assert_eq!(db.load::<i64>("tg-menu").await?, Some(34));
     ch.charts = true;
     cfg.channels.insert("telegram".into(), ch.clone());
     db.save("channels", &cfg).await?;
-    n.deliver_telegram(&node, &fleet, 1, &ch, "CPU 25%").await?;
+    menu_delivery(&n, &node, &fleet, 1, &ch, "CPU 25%").await?;
     let (op, data) = rx.try_recv()?;
     assert_eq!(op, "editMessageMedia");
     let form = String::from_utf8_lossy(&data);
@@ -368,7 +396,7 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
     assert!(data.windows(8).any(|s| s == b"\x89PNG\r\n\x1a\n"));
     assert!(form.contains("name=\"message_id\"\r\n\r\n34"));
     assert_eq!(db.load::<i64>("tg-menu").await?, Some(34));
-    n.deliver_telegram(&node, &fleet, 1, &ch, "CPU 26%").await?;
+    menu_delivery(&n, &node, &fleet, 1, &ch, "CPU 26%").await?;
     let (op, data) = rx.try_recv()?;
     assert!(op == "editMessageMedia" || op == "editMessageCaption");
     if op == "editMessageCaption" {
@@ -419,6 +447,121 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
         "sent"
     );
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_menu_ack_survives_metadata_failure_and_slow_cleanup() -> Result<()> {
+    for (photo, replaced, keep_command) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(&dir.path().join("db"))?;
+        let node = Node::new(db.clone(), dir.path().into(), None);
+        let fleet = crate::fleet::Fleet::new(db.clone());
+        node.metrics
+            .latest
+            .send_replace(Arc::new(super::super::channels::sample(now())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bot = Notifications {
+            test_origin: Some(format!("http://{}", listener.local_addr()?)),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel::<String>(10);
+        let router = Router::new().fallback(post(move |uri: Uri, body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let op = uri.path().rsplit('/').next().unwrap();
+                if op == "deleteMessage" {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(parsed["message_id"], 44);
+                }
+                tx.send(op.to_owned()).await.unwrap();
+                if op.starts_with("delete") {
+                    std::future::pending::<()>().await;
+                }
+                Json(json!({"ok":true,"result":{"message_id":88}}))
+            }
+        }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        db.save("channels",&json!({"rules":{},"channels":{"telegram":{"enabled":true,"charts":photo,"secret":"123:test-only-bot-fixture","address":"123"}}})).await?;
+        db.run(move |db| {
+            enqueue(db, "telegram", "local", "Menu", true)?;
+            crate::store::put(db, "tg-reply:1", &"/start")?;
+            crate::store::put(db, "tg-fresh:1", &true)?;
+            crate::store::put(db, "tg-menu", &44)?;
+            if keep_command {
+                crate::store::put(db, "tg-clean:1", &77)?;
+            }
+            let target = if photo { "tg-photo" } else { "tg-menu" };
+            db.execute_batch(&format!(
+                "CREATE TRIGGER blocked BEFORE INSERT ON kv WHEN NEW.k='{target}'
+                BEGIN SELECT raise(ABORT,'temporary metadata failure'); END;"
+            ))?;
+            Ok(())
+        })
+        .await?;
+        let drain = bot.drain(&node, &fleet, "telegram");
+        tokio::pin!(drain);
+        tokio::select! {
+            ready=&mut drain => bail!("Delivery finished before writing metadata: {ready:?}"),
+            op=timeout(Duration::from_secs(5), rx.recv()) => assert_eq!(op?.unwrap(), if photo {"sendPhoto"} else {"sendMessage"}),
+        }
+        // Force two rounds of local backoff, checking the externally
+        // observable invariant throughout rather than altering the timeout.
+        tokio::select! {
+            ready=&mut drain => bail!("The sender released an acknowledged delivery: {ready:?}"),
+            op=rx.recv() => bail!("Second send or premature cleanup: {op:?}"),
+            _=tokio::time::sleep(Duration::from_millis(380)) => {}
+        }
+        assert_eq!(db.load::<i64>("tg-menu").await?, Some(44));
+        if keep_command {
+            bot.call(
+                &node,
+                "channel-set",
+                json!({"channel":"telegram","config":{
+                    "enabled":true,"address":"123","delete_commands":false
+                }}),
+            )
+            .await?;
+        }
+        if replaced {
+            bot.call(
+                &node,
+                "channel-set",
+                json!({"channel":"telegram","config":{"enabled":false}}),
+            )
+            .await?;
+        }
+        db.run(|db| Ok(db.execute_batch("DROP TRIGGER blocked")?))
+            .await?;
+        assert!(timeout(Duration::from_secs(2), &mut drain).await??);
+        let all = bot.call(&node, "deliveries", json!({})).await?;
+        if replaced {
+            assert_eq!(all[0]["state"], "cancelled");
+            assert!(db.load::<i64>("tg-menu").await?.is_none());
+            assert!(rx.try_recv().is_err());
+        } else {
+            assert_eq!(all[0]["state"], "sent");
+            assert_eq!(all[0]["tries"], 1);
+            assert_eq!(db.load::<i64>("tg-menu").await?, Some(88));
+            assert_eq!(
+                db.load::<Value>("tg-photo").await?.map(|p| p[0].clone()),
+                photo.then_some(json!(88))
+            );
+            assert_eq!(
+                timeout(Duration::from_secs(2), rx.recv()).await?.unwrap(),
+                "deleteMessage"
+            );
+        }
+        assert!(!bot.drain(&node, &fleet, "telegram").await?);
+        server.abort();
+    }
     Ok(())
 }
 
@@ -750,7 +893,7 @@ async fn photo_menu_start_ignores_stale_media_and_switching_metrics_changes_the_
         test_origin: Some(base),
         ..Default::default()
     };
-    bot.deliver_telegram(&node, &fleet, 7, &ch, "Arivo").await?;
+    menu_delivery(&bot, &node, &fleet, 7, &ch, "Arivo").await?;
     let (op, body) = rx.try_recv()?;
     assert_eq!(op, "sendPhoto");
     assert!(body.windows(8).any(|s| s == b"\x89PNG\r\n\x1a\n"));
@@ -768,7 +911,7 @@ async fn photo_menu_start_ignores_stale_media_and_switching_metrics_changes_the_
     for page in ["/status", "/cpu", "/ram", "/disk", "/traffic", "/start"] {
         db.save("tg-reply:8", &page).await?;
         let text = telegram_answer(&node, &fleet, page).await?;
-        bot.deliver_telegram(&node, &fleet, 8, &ch, &text).await?;
+        menu_delivery(&bot, &node, &fleet, 8, &ch, &text).await?;
         let (op, body) = rx.try_recv()?;
         assert_eq!(op, "editMessageMedia");
         let caption = String::from_utf8_lossy(&body);

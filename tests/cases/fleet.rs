@@ -16,6 +16,7 @@ mod placement;
 #[derive(Default)]
 struct DeploymentGate {
     lose_stop: std::sync::atomic::AtomicBool,
+    lose_apply: std::sync::atomic::AtomicBool,
     stops: AtomicUsize,
     armed: std::sync::atomic::AtomicBool,
     publication: std::sync::Mutex<Option<Value>>,
@@ -179,7 +180,7 @@ impl Machine {
                             .clone()
                             .unwrap_or_else(|| {
                                 json!({"verified":active[&id].runtime.running,
-                                "images_verified":true})
+                                "images_verified":true,"bindings_verified":true})
                             })
                     }
                     Task::Lifecycle {
@@ -223,6 +224,11 @@ impl Machine {
                         } else {
                             "done"
                         };
+                        if deployment_gate.lose_apply.swap(false, O::SeqCst) {
+                            // Accepted by the executor. The mTLS agent must
+                            // propagate the missing reply, not retry Apply.
+                            continue;
+                        }
                         json!({"state":"queued","request_id":attempt})
                     }
                     _ => panic!("unexpected privileged operation"),
@@ -402,6 +408,32 @@ async fn agent_failure_pauses_next_and_retry_skips_updated_hub() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn remote_apply_losing_its_reply_is_reconciled_after_hub_restart() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let rollout = c.plan().await?;
+    c.first.machine.gate.lose_apply.store(true, O::SeqCst);
+    for _ in 0..3 {
+        assert!(rollout.tick().await?);
+    }
+    let pending = c.hub.node.db.load::<Value>("rollout").await?.unwrap();
+    let step = &pending["steps"][1];
+    assert_eq!(step["id"], c.first.id);
+    assert_eq!(step["state"], "applying");
+    assert!(step["request_id"].is_string());
+    assert_eq!(c.counts(), [1, 1, 0]);
+    drop(rollout);
+    let reads = c.first.machine.status_reads.load(O::SeqCst);
+    assert!(c.driver().tick().await?);
+    assert_eq!(c.first.machine.status_reads.load(O::SeqCst), reads + 1);
+    let after = c.hub.node.db.load::<Value>("rollout").await?.unwrap();
+    assert_eq!(after["steps"][1]["state"], "done");
+    assert_eq!(after["steps"][1]["request_id"], step["request_id"]);
+    assert_eq!(after["steps"][2]["state"], "waiting");
+    assert_eq!(c.counts(), [1, 1, 0]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn disconnected_agent_does_not_get_a_queued_action() -> Result<()> {
     let c = Cluster::new(false, false).await?;
     let r = c.plan().await?;
@@ -415,10 +447,42 @@ async fn disconnected_agent_does_not_get_a_queued_action() -> Result<()> {
     assert!(r.call("retry-release", json!({})).await.is_err());
     Ok(())
 }
+#[test]
+fn join_timeout_describes_the_actual_destination_without_exposing_the_invitation() -> Result<()> {
+    let mut code: Invitation = serde_json::from_value(json!({
+        "address":"edge.example.test:9542","ca":"test-ca","secret":"test-only-secret","expires":now()+60
+    }))?;
+    assert!(!code.local);
+    for local in [false, true] {
+        code.local = local;
+        let message = join_tcp_error(&code, std::io::ErrorKind::TimedOut).to_string();
+        assert!(
+            message.contains("10 секунд")
+                && message.contains(&code.address)
+                && message.contains("TCP")
+        );
+        assert_eq!(message.contains("туннель"), local);
+        assert_eq!(message.contains("Проверить IP"), !local);
+        assert!(!message.contains(&code.secret) && !message.contains(&code.ca));
+        let refusal = join_tcp_error(&code, std::io::ErrorKind::ConnectionRefused).to_string();
+        assert!(refusal.contains("отклонил") && !refusal.contains("10 секунд"));
+    }
+    for invalid in [
+        "host\nsecret:8732",
+        "user:credential@host:8732",
+        "host/path:8732",
+        "host:8732?secret",
+    ] {
+        assert!(Fleet::invitation_port(invalid).is_err());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn expired_invite_is_rejected_before_connection() -> Result<()> {
     let invite = Invitation {
         address: "127.0.0.1:1".into(),
+        local: true,
         ca: String::new(),
         secret: String::new(),
         expires: now() - 1,

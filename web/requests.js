@@ -102,7 +102,7 @@ function list(rows) {
           <b>${address(entry.host || entry.address, entry.port)}</b>
           <small>${entry.method} ${many ? pageName(entry) : entry.asset || entry.path}</small>
           <small
-            >${[clients[entry.origin] || entry.origin, entry.instance === '@panel' ? '' : entry.instance].filter(Boolean).join(' · ')}</small
+            >${[clients[entry.origin] || entry.origin, entry.instance === '@panel' ? '' : entry.instance === '@unknown' ? 'Проект неизвестен' : entry.instance].filter(Boolean).join(' · ')}</small
           >
         </span>
         <span class="break">
@@ -217,7 +217,7 @@ export async function requests(signal) {
           >${limited ? 'Только доступные вам источники на выбранном сервере.' : policy.enabled ? 'Источники · ' + [policy.panel ? 'Arivo' : '', policy.proxy ? 'Управляемый прокси' : ''].filter(Boolean).join(', ') + ' · до ' + policy.days + ' дн. или ' + policy.mib + ' МиБ' : 'Сбор выключен. История входов в Arivo ведётся отдельно.'}</small
         >
         ${result.warning ? html`<small class="warn">${result.warning}</small>` : ''}
-        ${result.missing ? html`<small class="warn">Есть пропуски · ${result.missing}</small>` : ''}
+        ${result.missing ? html`<small class="warn">Есть пропуски по серверу · ${result.missing}</small>` : ''}
         <form class="col" data-form="request-filters">
           <div class="component-filters">
             ${field('host', 'Домен', domain || '', { placeholder: 'api.example.org' })}
@@ -320,7 +320,14 @@ on('request-detail', (idx) => {
       <h3>Куда</h3>
       ${facts([
         ['Адрес запроса', address(r.host || r.address, r.port)],
-        ['Приложение', r.instance === '@panel' ? 'Панель Arivo' : r.instance || '—'],
+        [
+          'Приложение',
+          r.instance === '@panel'
+            ? 'Панель Arivo'
+            : r.instance === '@unknown'
+              ? 'Проект неизвестен'
+              : r.instance || '—',
+        ],
         ['Запрос', r.protocol + ' · ' + r.method + ' ' + (r.asset ? '/' + r.asset : r.path)],
         ...(r.asset ? [['Тип запроса', 'Файл интерфейса Arivo']] : []),
         [

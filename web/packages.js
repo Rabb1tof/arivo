@@ -28,6 +28,7 @@ const failures = new Map();
 const stageNames = {
   'package-refresh': 'Загружаем списки из репозиториев и проверяем доступные версии…',
   'package-upgrade': 'Обновляем выбранные пакеты и проверяем результат…',
+  'package-configure': 'Завершаем настройку и проверяем состояние dpkg…',
   'package-install': 'Устанавливаем компонент и проверяем версии…',
   'package-reload': 'Проверяем состояние сервера и читаем локальный список пакетов…',
 };
@@ -44,6 +45,7 @@ function outcome(data) {
       ${r.state === 'failed' ? 'Не удалось завершить операцию' : 'Нет подтверждения результата'} ·
       ${r.message}${r.finished ? ' · ' + stamp(r.finished) : ''}
     </p>`;
+  if (needsRepair(data)) return '';
   if (data.indexed === false)
     return html`<p class="os-result warn" role="alert">
       Нет индексов пакетов. Проверьте подключённые репозитории и обновите список.
@@ -60,7 +62,8 @@ function outcome(data) {
     </p>`;
   if (r?.state === 'done')
     return html`<p class="os-result" role="status">
-      Пакеты установлены и проверены · ${r.count} · ${stamp(r.finished)}
+      ${r.action === 'package-configure' ? 'Настройка завершена и проверена' : 'Пакеты установлены и проверены'}
+      · ${r.count} · ${stamp(r.finished)}
     </p>`;
   return '';
 }
@@ -96,23 +99,32 @@ function inPackages(node) {
 async function runPackage(node, action, request) {
   if (active.has(node)) throw Error('На этом сервере уже выполняется операция.');
   failures.delete(node);
-  active.set(node, action);
+  const operation = { action };
+  active.set(node, operation);
   close();
   if (inPackages(node)) refresh();
   try {
     const result = await mutate(action, request, node);
+    if (active.get(node) !== operation) return null;
     if (result.refreshed && node === state.node) toast('Список обновлён. Проверяем предложения.');
     return result;
   } catch (error) {
-    if (signedIn()) failures.set(node, { state: 'failed', message: error.message });
+    if (active.get(node) !== operation) return null;
+    if (signedIn())
+      failures.set(node, {
+        state: error.unknownOutcome || error instanceof TypeError ? 'unknown' : 'failed',
+        message: error.message,
+      });
     if (!inPackages(node)) toast(error.message);
     return null;
   } finally {
-    active.delete(node);
-    if (inPackages(node)) backgroundRefresh();
+    if (active.get(node) === operation) {
+      active.delete(node);
+      if (inPackages(node)) backgroundRefresh();
+    }
   }
 }
-window.addEventListener('signed-out', () => {
+window.addEventListener('session-ended', () => {
   active.clear();
   failures.clear();
 });
@@ -158,6 +170,54 @@ const labels = {
   'ca-certificates': 'Системные сертификаты',
 };
 const plans = new WeakMap();
+const owner = () => !state.member || state.access?.role === 'owner';
+export const needsRepair = (data) =>
+  !!(data.repair_needed || data.recovery?.count || data.recovery?.blocked?.length);
+const packageState = {
+  installed: 'Установлено',
+  configure: 'Требуется настройка',
+  triggers: 'Ожидает обработки',
+  unchanged: 'Не обновлено',
+  broken: 'Требуется ручная проверка',
+};
+
+function packageStatus(data) {
+  if (!owner() || (!data.package_states?.length && !needsRepair(data))) return '';
+  const pending = needsRepair(data);
+  const blocked = data.recovery?.blocked || [];
+  const states = data.package_states || [];
+  return card(
+    'Состояние пакетов dpkg',
+    html`<div class="col">
+      ${pending ? html`<p role="alert" class="warn">Настройка пакетов не завершена. Новая установка приостановлена. Перезагрузка не завершит настройку.</p>` : ''}
+      ${blocked.map((issue) => html`<p class="warn">${issue}</p>`)}
+      ${
+        pending && !blocked.length
+          ? data.pending
+            ? html`<p>Перед настройкой отмените запланированное окно.</p>`
+            : button('configure-preview', 'Завершить настройку…', { kind: 'primary' })
+          : ''
+      }
+      <details ${states.length <= 6 || pending ? 'open' : ''}>
+        <summary>Проверено пакетов · ${states.length}</summary>
+        ${states.map(
+          (p) =>
+            html`<div class="spread wrap grant-row">
+              <span class="break"
+                >${p.id} ·
+                ${p.current || 'Нет установленной версии'}${p.version && p.version !== p.current ? ' · в плане ' + p.version : ''}</span
+              >
+              <b class="${p.state === 'installed' ? 'good' : 'warn'}"
+                >${packageState[p.state] || 'Сверьте состояние'}</b
+              >
+            </div>`,
+        )}
+      </details>
+    </div>`,
+  );
+}
+
+on('configure-preview', () => review('configure', {}));
 const target = () => nodeName(state.nodes.find((n) => n.id === state.node) || { id: state.node });
 const kind = (p) =>
   [
@@ -234,6 +294,7 @@ function systemCard(system, pending, windowResult, refreshed) {
 }
 
 function componentAction(data, p) {
+  if (needsRepair(data)) return html`<span class="warn">Сверьте состояние dpkg</span>`;
   const next = (data.updates || []).find((change) => change.id === p.id);
   if (!p.current)
     return button('install-preview', 'Проверить', {
@@ -285,6 +346,18 @@ function upgradeList(data) {
   const updates = data.updates
     .slice()
     .sort((a, b) => Number(b.security) - Number(a.security) || a.name.localeCompare(b.name));
+  if (needsRepair(data))
+    return card(
+      'Оставшиеся обновления',
+      html`<div class="col">
+        <small
+          >Завершите настройку перед новым обновлением. В текущем списке · ${updates.length}</small
+        >
+        <div class="os-picks">
+          ${updates.map((p) => html`<div class="grant-row">${name(p)}${p.current !== p.version ? html`<b class="warn">Не обновлено</b>` : ''}</div>`)}
+        </div>
+      </div>`,
+    );
   return card(
     'Обновить установленные пакеты',
     updates.length
@@ -362,7 +435,7 @@ function upgradeList(data) {
 
 export async function systemPackages(signal, install = false) {
   const node = state.node;
-  if (active.has(node)) return pendingView(active.get(node), true);
+  if (active.has(node)) return pendingView(active.get(node).action, true);
   const back = install ? 'components' : 'updates';
   const actions = html`<div class="actions">
     ${button('go', install ? 'К компонентам' : 'К обновлениям', { id: back })}
@@ -394,6 +467,7 @@ export async function systemPackages(signal, install = false) {
     view: html`<div class="col">
       <div class="spread wrap"><b>${target()} · ${data.manager.toUpperCase()}</b>${actions}</div>
       <div data-package-outcome>${outcome(data)}</div>
+      ${packageStatus(data)}
       <div class="split setup">
         ${install ? installOptions(data) : upgradeList(data)}
         <div class="col">
@@ -481,7 +555,13 @@ on('os-back', (_, b) => packageActions.get(b)?.());
 on('os-retry-index', (_, b) => packageActions.get(b)?.());
 export async function review(mode, request, inline = null) {
   const node = inline?.node || state.node;
-  const valid = () => (inline ? inline.valid() : node === state.node);
+  const configure = mode === 'configure';
+  const login = state.owner,
+    member = state.member;
+  const valid = () =>
+    (inline ? inline.valid() : node === state.node) &&
+    (!configure || (owner() && !inline && state.owner === login && state.member === member));
+  if (!valid()) throw Error('Проверьте выбранный сервер и права владельца.');
   dialog(
     'Проверка пакетов',
     html`<div id="os-wait" role="status">Менеджер пакетов проверяет версии и зависимости…</div>`,
@@ -554,22 +634,29 @@ export async function review(mode, request, inline = null) {
   }
   const later = !!request.start;
   const canApply = r.changes.length > 0 && r.blocked.length === 0;
-  const text = later ? 'Запланировать' : mode === 'install' ? 'Установить' : 'Обновить';
+  const text = configure
+    ? 'Завершить настройку'
+    : later
+      ? 'Запланировать'
+      : mode === 'install'
+        ? 'Установить'
+        : 'Обновить';
   const groups = [
-    ['Выбрано', false],
+    [configure ? 'Настройка и триггеры' : 'Выбрано', false],
     ['Зависимости', true],
   ];
   dialog(
     'План · ' + nodeName(state.nodes.find((n) => n.id === node) || { id: node }),
     html`<div class="col">
       ${r.blocked.map((s) => html`<p class="warn" role="alert">${s}</p>`)}
-      ${!r.changes.length && !r.blocked.length ? html`<p>Выбранная версия уже установлена. Изменений не требуется.</p>` : ''}
+      ${configure && r.changes.length ? html`<p>dpkg выполнит сценарии уже распакованных пакетов и обработает ожидающие триггеры. Загрузки и обновления версий нет. Источник локальных файлов повторно не проверяется. Подтверждайте только известные изменения.</p>` : ''}
+      ${!r.changes.length && !r.blocked.length ? html`<p>${configure ? 'Незавершённых изменений нет.' : 'Выбранная версия уже установлена. Изменений не требуется.'}</p>` : ''}
       ${groups.map(([label, dependency]) => {
         const list = r.changes.filter((c) => Boolean(c.dependency) === dependency);
         return list.length
           ? html`<details ${list.length < 6 ? 'open' : ''}>
               <summary>${label} · ${list.length}</summary>
-              ${list.map((p) => html`<div class="grant-row">${name(p)}</div>`)}
+              ${list.map((p) => html`<div class="grant-row break">${configure ? html`<b>${p.id}</b> · ${p.version} · ${packageState[p.state]}` : name(p)}</div>`)}
             </details>`
           : '';
       })}
@@ -592,7 +679,7 @@ export async function review(mode, request, inline = null) {
                   >При установке могут перезапуститься и зависимые службы. Не выключайте сервер во
                   время работы менеджера пакетов. Универсального отката нет.</small
                 >
-                ${r.possible_reboot ? toggle('impact', 'Учитываю, что может понадобиться перезагрузка. Запрошу её отдельно.', false) : ''}
+                ${configure ? toggle('impact', 'Проверил список и учитываю возможный перезапуск служб. Перезагрузку запрошу отдельно.', false) : r.possible_reboot ? toggle('impact', 'Учитываю, что может понадобиться перезагрузка. Запрошу её отдельно.', false) : ''}
                 <span role="status"></span>`,
               text,
             )
@@ -602,14 +689,16 @@ export async function review(mode, request, inline = null) {
     </div>`,
   );
   actions();
-  if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request, inline });
+  if (canApply) plans.set($('[data-form=os-approve]'), { node, r, op, request, inline, valid });
 }
 onForm('os-approve', async (d, f) => {
   const scope = plans.get(f);
   if (!scope) throw Error('Откройте расчёт повторно.');
-  const { node, r, op, request, inline } = scope;
-  if (inline ? !inline.valid() : node !== state.node)
+  const { node, r, op, request, inline, valid } = scope;
+  if (!valid() || !f.isConnected)
     throw Error('Сервер или способ запуска изменился. Проверьте компоненты заново.');
+  if (op === 'package-configure' && !d.impact)
+    throw Error('Подтвердите проверку пакетов и возможный перезапуск служб.');
   if (r.possible_reboot && !d.impact) throw Error('Подтвердите, что учли возможную перезагрузку.');
   const payload = {
     ...request,
@@ -622,7 +711,8 @@ onForm('os-approve', async (d, f) => {
   };
   if (inline) return inline.apply(op, payload);
   const reply = await runPackage(node, op, payload);
-  if (!reply || node !== state.node) return;
+  if (!reply || !valid()) return;
+  if (op === 'package-configure') return toast('Настройка завершена. Состояние dpkg проверено.');
   toast(
     reply.scheduled
       ? 'Окно обслуживания сохранено'

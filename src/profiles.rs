@@ -401,8 +401,8 @@ async fn compare(
             r
         }
         "retention" => {
-            let mut current =
-                command(s, node, "cleanup-policy", json!({})).await?["policy"].clone();
+            let saved = command(s, node, "cleanup-policy", json!({})).await?;
+            let mut current = saved["policy"].clone();
             let days = settings.retention.context("Не указан срок хранения")?;
             let periods = current["days"].as_array().context("Нет правил хранения")?;
             let desired = format!("{days} дн.");
@@ -423,8 +423,12 @@ async fn compare(
                     "На узле включено удаление по расписанию. Проверьте сроки отдельно",
                 ));
             }
+            let Some(revision) = saved["revision"].as_str() else {
+                return Ok(r.manual("cleanup", "Обновите агент для сверки правил хранения"));
+            };
             current["days"] = json!([days, days, days, days]);
-            r.request = json!({"policy":current});
+            r.request =
+                json!({"policy":current, "expected":saved["policy"], "expected_revision":revision});
             r
         }
         "alerts" => {
@@ -622,7 +626,7 @@ async fn apply_one(s: &Web, source: &Origin, data: &Value, plan: &Review, row: &
     );
     let settings = &plan.profile.settings;
     let actual = compare(s, node, id, settings, &row.key, plan.created).await?;
-    if actual.state == "matched" {
+    if actual.state == "matched" && row.key != "retention" {
         return Ok(());
     }
     ensure!(

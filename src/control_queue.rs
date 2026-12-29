@@ -90,13 +90,28 @@ impl Receipt {
             now(),
         )
     }
-    fn public(&self, s: &Web) -> Value {
+    fn reads_backup(&self, grant: &crate::permission::Policy) -> bool {
+        self.op == "node.backup-create"
+            && !self.resource.is_empty()
+            && grant.permits(&self.node, &self.resource)
+            && crate::permission::lookup("node", "backup-status")
+                .is_some_and(|read| grant.mode_for(read, &self.node, &self.resource) == Mode::Allow)
+    }
+
+    fn public(&self, s: &Web, reads_backup: bool) -> Value {
         let state = self.effective(s);
         let mut view = json!({"operation_id":self.id,"actor":self.actor,"kind":self.kind,"operation":self.op,
             "title":self.title,"node":self.node,"resource":self.resource,"created":self.created,"expires":self.expires,
             "state":state,"summary":self.summary,"resolved_by":self.resolved_by,"result":self.result});
         if state == "unknown" {
             view["result"] = json!({"error":VERIFY_RESULT});
+        } else if self.op == "node.backup-create"
+            && !reads_backup
+            && let Some(result) = view["result"].as_object_mut()
+        {
+            // Permissions can be narrower now than when the owner approved.
+            result.remove("snapshot");
+            result.remove("index_pending");
         }
         view
     }
@@ -294,6 +309,7 @@ struct Checked {
     stamp: String,
     revision: String,
     cleanup_revision: Option<String>,
+    job_revision: Option<u64>,
     deadline: Option<i64>,
     review: Value,
     builds: Option<String>,
@@ -598,6 +614,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         stamp: digest(state.to_string()),
         revision: state["review"][1].as_str().unwrap_or_default().into(),
         cleanup_revision: state["cleanup_revision"].as_str().map(str::to_owned),
+        job_revision: state["job"][1].as_u64(),
         deadline,
         review: state["launch"].take(),
         builds: state["builds"].as_str().map(str::to_owned),
@@ -635,7 +652,7 @@ pub(super) async fn status(s: &Web, a: &Actor, id: Uuid) -> Result<Value> {
         .await?
         .filter(|r| r.actor_id == a.id && r.kind == a.kind)
         .context("Операция не найдена")?;
-    Ok(record.public(s))
+    Ok(record.public(s, record.reads_backup(&a.policy)))
 }
 pub(super) async fn submit(
     s: &Web,
@@ -731,7 +748,7 @@ async fn prepare(
             r.actor_id == a.id && r.kind == a.kind && r.fingerprint == hash,
             "Номер операции занят другим запросом"
         );
-        Ok(Prepared::Saved(r.public(s)))
+        Ok(Prepared::Saved(r.public(s, r.reads_backup(&a.policy))))
     };
     if let Some(existing) = load(s, id).await? {
         return repeat(existing);
@@ -770,6 +787,7 @@ async fn prepare(
         stamp,
         revision,
         cleanup_revision,
+        job_revision,
         mut deadline,
         review,
         builds,
@@ -951,6 +969,9 @@ async fn prepare(
     }
     if op.name == "cleanup-run" {
         let mut query = json!({});
+        if let Some(cursor) = data.get("cursor") {
+            query["cursor"] = cursor.clone();
+        }
         if let Some(only) = data.get("only") {
             query["only"] = only.clone();
         }
@@ -967,6 +988,11 @@ async fn prepare(
             .as_array()
             .context("Требуется предпросмотр очистки")?;
         details["Будет удалено объектов"] = json!(files.len());
+        if preview["incomplete"] == true || data.get("cursor").is_some() {
+            details["Область очистки"] = json!(
+                "Только выбранные объекты этой части списка. Остальные файлы требуют отдельной проверки."
+            );
+        }
         details["Оценка в байтах"] = preview["bytes"].clone();
         let names = files
             .iter()
@@ -1100,6 +1126,18 @@ async fn prepare(
             details["Каталог"] = state["available"]["label"].clone();
         }
     }
+    // Legacy callers may omit the revision. Pin the reviewed job all the way
+    // through the scheduler lock, even if it changes after the final snapshot.
+    if let Some(revision) = job_revision
+        && matches!(op.name, "job-pause" | "job-run" | "job-delete")
+    {
+        ensure!(
+            data.get("revision")
+                .is_none_or(|v| v.as_u64() == Some(revision)),
+            "Задание изменилось"
+        );
+        data["revision"] = json!(revision);
+    }
     if let Some(revision) = cleanup_revision {
         // Compare again while committing on the executor. Another tab can
         // change the policy after the approval snapshot was read.
@@ -1190,7 +1228,7 @@ async fn prepare(
                 )
                 .await?;
             pending.insert(id, request);
-            return Ok(Prepared::Saved(receipt.public(s)));
+            return Ok(Prepared::Saved(receipt.public(s, false)));
         }
         let executing = s.control.active.claim(id)?;
         receipt.save(s).await?;
@@ -1282,6 +1320,13 @@ async fn run(
             if value["runtime"]["release"].is_string() {
                 out["release"] = value["runtime"]["release"].clone()
             }
+            if request.operation.name == "backup-create"
+                && value["index_pending"] == true
+                && crate::backups::confirms_archive(value, &record.resource)
+            {
+                out["snapshot"] = value["snapshot"].clone();
+                out["index_pending"] = json!(true);
+            }
             if record.op == "node.dependency-branch" {
                 out = json!({"branch":value["branch"],"commit":value["commit"],
                     "verified":value["verified"],"base_current":value["base_current"]});
@@ -1304,7 +1349,7 @@ async fn run(
             super::automation::decision_result(&web, record.actor_id, record.id, &record.state)
                 .await?;
         }
-        let mut view = record.public(&web);
+        let mut view = record.public(&web, human.is_some());
         if record.state == "unknown" && (!issuing || result.is_err()) {
             return Ok(view);
         }
@@ -1396,7 +1441,7 @@ async fn decide_once(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
     if record.kind == "trigger" {
         super::automation::decision_result(s, record.actor_id, record.id, &record.state).await?;
     }
-    Ok(record.public(s))
+    Ok(record.public(s, true))
 }
 
 /// Keep session, durable receipt and in-memory revocation together even
@@ -1473,14 +1518,51 @@ async fn inbox_receipts(
     }).await
 }
 
-async fn inbox_events(s: &Web, summary: bool) -> Result<Vec<Value>> {
-    if !summary {
-        return s.node.db.events(None, 60).await;
+async fn inbox_events(
+    s: &Web,
+    summary: bool,
+    owner: bool,
+    viewer: Option<&super::Member>,
+) -> Result<Vec<Value>> {
+    let mut allowed = BTreeSet::new();
+    if !owner {
+        let viewer = viewer.context(Denied)?;
+        let op = crate::permission::lookup("panel", "update-center").context(Denied)?;
+        for (_, policy) in viewer.assignments() {
+            for target in &policy.targets {
+                if target.project.is_empty() && policy.mode_for(op, &target.node, "") == Mode::Allow
+                {
+                    allowed.insert(target.node.clone());
+                }
+            }
+        }
+        if allowed.is_empty() {
+            return Ok(Vec::new());
+        }
     }
-    s.node.db.run(|db|{
-        let mut q=db.prepare_cached("SELECT id,kind,target FROM events ORDER BY id DESC LIMIT 60")?;
-        let rows=q.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"target":r.get::<_,Option<String>>(2)?})))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    s.node.db.run(move |db|{
+        // The journal itself is bounded. Stop the cursor after 60 visible
+        // events, never after 60 unrelated entries or hidden servers.
+        let mut q=db.prepare_cached(
+            "SELECT id,kind,target,ts,actor,CASE WHEN ?1 THEN NULL ELSE message END
+             FROM events WHERE kind='update'
+             OR (?2 AND kind IN ('error','deploy','security','alert','backup','schedule'))
+             ORDER BY id DESC")?;
+        let mut cursor=q.query(rusqlite::params![summary,owner])?;
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next()? {
+            let target = row.get::<_,Option<String>>(2)?;
+            if !owner && !target.as_ref().is_some_and(|id|allowed.contains(id)) {
+                continue;
+            }
+            let id = row.get::<_,i64>(0)?;
+            rows.push(if summary {json!({"id":id})} else {
+                json!({"id":id, "kind":row.get::<_,String>(1)?, "target":target,
+                    "ts":row.get::<_,i64>(3)?, "actor":row.get::<_,Option<String>>(4)?, "message":row.get::<_,String>(5)?})
+            });
+            if rows.len()==60 {break}
+        }
+        Ok(rows)
     }).await
 }
 
@@ -1500,50 +1582,30 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     } else {
         None
     };
-    {
-        for event in inbox_events(s, summary).await? {
-            if !owner
-                && !(event["kind"] == "update"
-                    && viewer.as_ref().is_some_and(|viewer| {
-                        let id = field(&event, "target");
-                        viewer.assignments().any(|(_, p)| {
-                            p.permits(id, "")
-                                && crate::permission::lookup("panel", "update-center")
-                                    .is_some_and(|op| p.mode_for(op, id, "") == Mode::Allow)
-                        })
-                    }))
-            {
-                continue;
-            }
-            if matches!(
-                field(&event, "kind"),
-                "update" | "error" | "deploy" | "security" | "alert" | "backup" | "schedule"
-            ) {
-                let id = format!("event-{}", event["id"]);
-                ids.insert(id.clone());
-                if summary {
-                    continue;
-                }
-                let target = field(&event, "target");
-                let ssh = (event["kind"] == "security" && event["actor"] == "ssh")
-                    || (event["kind"] == "alert" && event["actor"] == "ssh-identity");
-                let node = if (event["kind"] == "update" || ssh)
-                    && (target == "local" || Uuid::parse_str(target).is_ok())
-                {
-                    target
-                } else {
-                    ""
-                };
-                let destination = if ssh {
-                    "ssh-users"
-                } else if event["actor"] == "advisory" {
-                    "security"
-                } else {
-                    ""
-                };
-                messages.push(json!({"id":id,"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
-            }
+    for event in inbox_events(s, summary, owner, viewer.as_ref()).await? {
+        let id = format!("event-{}", event["id"]);
+        ids.insert(id.clone());
+        if summary {
+            continue;
         }
+        let target = field(&event, "target");
+        let ssh = (event["kind"] == "security" && event["actor"] == "ssh")
+            || (event["kind"] == "alert" && event["actor"] == "ssh-identity");
+        let node = if (event["kind"] == "update" || ssh)
+            && (target == "local" || Uuid::parse_str(target).is_ok())
+        {
+            target
+        } else {
+            ""
+        };
+        let destination = if ssh {
+            "ssh-users"
+        } else if event["actor"] == "advisory" {
+            "security"
+        } else {
+            ""
+        };
+        messages.push(json!({"id":id,"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
     }
     let mut decisions = 0;
     for notice in records {
@@ -1551,7 +1613,13 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
             decisions += 1;
         }
         if let Some(record) = notice.record {
-            let mut row = record.public(s);
+            let reads_backup = owner
+                || viewer.as_ref().is_some_and(|member| {
+                    member
+                        .assignments()
+                        .any(|(_, grant)| record.reads_backup(grant))
+                });
+            let mut row = record.public(s, reads_backup);
             row["id"] = json!(notice.id);
             row["can_decide"] = json!(notice.can_decide);
             messages.push(row);

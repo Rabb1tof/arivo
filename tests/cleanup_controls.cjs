@@ -200,6 +200,82 @@ module.exports = async function run(browser) {
       [30, 15, 31],
     );
     assert.equal(api.commands('cleanup-run').length, 0);
+    await action('cleanup-config').click();
+    await field('at').fill('');
+    await field('mode').selectOption('off');
+    assert(await field('at').isDisabled());
+    await field('mode').selectOption('auto');
+    assert(!(await field('at').isDisabled()));
+    assert(!(await field('at').evaluate((input) => input.validity.valid)));
+    await field('mode').selectOption('off');
+    await submit();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    assert.equal(saves.length, 3);
+    assert.equal(saves[2].policy.mode, 'off');
+    assert.equal(saves[2].policy.hour, saves[1].policy.hour);
+    assert.equal(saves[2].policy.minute, saves[1].policy.minute);
+    await action('cleanup-config').click();
+    assert.equal(await field('mode').inputValue(), 'off');
+    await page.keyboard.press('Escape');
+    const cursor = {
+      directories: [{ offset: '8900000000000000111', stamp: 'fixture' }, null],
+      skip: 0,
+      batch: null,
+    };
+    const attempts = [];
+    await on('nodes/local/cleanup-preview', (body) => {
+      if (attempts.length)
+        return {
+          count: 1,
+          bytes: 0,
+          items: [{ name: 'Ротация журнала', kind: 4, age: 31, id: 'journal', bytes: 0 }],
+          selectable: true,
+          confirmed: 'checked-journal',
+          journal: true,
+        };
+      if (!body.cursor)
+        return {
+          count: 0,
+          bytes: 0,
+          items: [],
+          selectable: true,
+          incomplete: true,
+          next_cursor: cursor,
+        };
+      assert.deepEqual(body.cursor, cursor);
+      return {
+        count: 1,
+        bytes: 42,
+        items: [{ name: 'archive.log.gz', kind: 0, age: 31, id: 'log', bytes: 42 }],
+        selectable: true,
+        confirmed: 'checked-page',
+      };
+    });
+    await page.route(origin + '/api/v1/nodes/local/cleanup-run', (route) => {
+      attempts.push(route.request().postDataJSON());
+      return attempts.length === 1
+        ? route.fulfill({ status: 400, json: { state: 'unknown', error: 'Проверьте результат' } })
+        : route.abort('connectionclosed');
+    });
+    for (let i = 0; i < 2; i++) {
+      await action('preview-clean').click();
+      if (!i) {
+        await action('next-clean').waitFor();
+        assert.equal(await action('remove-files').count(), 0);
+        await action('next-clean').click();
+      }
+      await action('remove-files').click();
+      await action('confirm').click();
+      await action('cleanup-verify').waitFor();
+      assert.equal(await action('confirm').count(), 0);
+      assert.equal(attempts.length, i + 1);
+      assert.equal(attempts[i].confirmed, i ? 'checked-journal' : 'checked-page');
+      assert.deepEqual(attempts[i].cursor, i ? undefined : cursor);
+      assert.match(attempts[i].request_id, /^[0-9a-f-]{36}$/);
+      await action('cleanup-verify').click();
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+    }
+    assert.notEqual(attempts[0].request_id, attempts[1].request_id);
     inbox.decisions = inbox.unread = 1;
     inbox.items.push({
       id: 'check-cleanup',

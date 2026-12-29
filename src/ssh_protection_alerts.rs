@@ -48,6 +48,8 @@ struct Watch {
     node: String,
     revision: Uuid,
     settings: Settings,
+    #[serde(default)]
+    starts: Starts,
     checked: i64,
     // Agent clocks and successful source reads are independent. Retain the
     // old checked value as a compatibility cursor on the first rc.2 read.
@@ -65,6 +67,23 @@ struct Watch {
     partial: bool,
     seen: BTreeMap<String, i64>,
     sent: BTreeMap<String, i64>,
+}
+
+// A single journal may be needed for several independent subscriptions.
+// Retaining an unread interval for one must not subscribe another to it.
+#[derive(Default, Serialize, Deserialize, Clone)]
+struct Starts {
+    all_logins: i64,
+    root: i64,
+    new_ip: i64,
+    failures: i64,
+    external: i64,
+}
+
+#[derive(Default)]
+struct Burst {
+    attempts: VecDeque<(i64, bool)>,
+    invalid: usize,
 }
 
 fn timestamp(at: i64) -> String {
@@ -103,6 +122,69 @@ impl Settings {
 }
 
 impl Watch {
+    fn configured(mut self, node: &str, settings: Settings, baseline: Option<Snapshot>) -> Self {
+        let revision = Uuid::new_v4();
+        let Some(snapshot) = baseline else {
+            return Self {
+                node: node.into(),
+                settings,
+                revision,
+                ..Default::default()
+            };
+        };
+        let old = &self.settings;
+        let keep_journal = old.enabled && old.logins() && settings.logins();
+        let keep_keys = old.enabled && old.expiry && settings.expiry;
+        let at = snapshot.at.max(self.checked);
+        let keys_through = if keep_keys {
+            self.keys_through.unwrap_or(self.checked)
+        } else {
+            at
+        };
+        let start = |was_enabled: bool, prior| {
+            if old.enabled && was_enabled {
+                prior
+            } else {
+                at.saturating_add(1)
+            }
+        };
+        // A complete first journal already seeds exact login ordinals and
+        // known IPs. A second login after saving, in the same second, must
+        // still reach the local inbox. Other opt-ins use the next full second.
+        let seed_logins = !keep_journal && snapshot.journal.is_some() && !snapshot.partial;
+        self.starts = Starts {
+            all_logins: if seed_logins {
+                at
+            } else {
+                start(old.all_logins, self.starts.all_logins)
+            },
+            root: start(old.root, self.starts.root),
+            new_ip: if seed_logins {
+                at
+            } else {
+                start(old.new_ip, self.starts.new_ip)
+            },
+            failures: start(old.failures, self.starts.failures),
+            external: start(old.external, self.starts.external),
+        };
+        self.node = node.into();
+        self.revision = revision;
+        self.settings = settings;
+        self.unavailable = false;
+        self.keys = self.settings.expiry.then_some(snapshot.keys.is_some());
+        if keep_journal {
+            // Even a successful probe can contain unreported events. Let
+            // commit() acknowledge them atomically with the next batch.
+            self.journal_through = Some(self.journal_through.unwrap_or(self.checked));
+        } else {
+            self.collect(snapshot, true);
+        }
+        self.checked = at;
+        self.keys_through = self.settings.expiry.then_some(keys_through);
+        self.polled = if keep_keys || keep_journal { 0 } else { now() };
+        self
+    }
+
     fn interval(&self) -> i64 {
         if self.settings.enabled && self.settings.logins() && !self.unavailable {
             CHECK
@@ -147,7 +229,9 @@ impl Watch {
         true
     }
 
-    fn collect(&mut self, mut sample: Snapshot, baseline: bool) -> Vec<String> {
+    // Each line carries its earliest contributing observation. A destination
+    // added during an outage cannot receive even a summary of earlier events.
+    fn collect(&mut self, mut sample: Snapshot, baseline: bool) -> Vec<(i64, String)> {
         let mut notices = Vec::new();
         let clock = sample.at;
         let logins = self.settings.logins();
@@ -163,19 +247,22 @@ impl Watch {
             || (self.settings.expiry && sample.keys.is_some() && keys_since < floor);
         if !baseline && lost {
             self.gap = clock;
-            notices.push(format!("{} · Доступны только последние сутки. Более ранние события SSH за время сбоя могли быть пропущены",timestamp(clock)));
+            notices.push((clock, format!("{} · Доступны только последние сутки. Более ранние события SSH за время сбоя могли быть пропущены",timestamp(clock))));
         }
         if !baseline && logins && sample.partial && !self.partial {
             self.gap = clock;
-            notices.push(format!(
-                "{} · Получена только часть журнала SSH. Сверьте события на сервере",
-                timestamp(clock)
+            notices.push((
+                clock,
+                format!(
+                    "{} · Получена только часть журнала SSH. Сверьте события на сервере",
+                    timestamp(clock)
+                ),
             ));
         }
         self.unavailable = false;
         if logins && let Some(ref mut events) = sample.journal {
-            let mut denied = BTreeMap::<IpAddr, (usize, i64)>::new();
-            let mut windows = BTreeMap::<IpAddr, VecDeque<i64>>::new();
+            let mut denied = BTreeMap::new();
+            let mut windows = BTreeMap::<IpAddr, Burst>::new();
             // Old agents send second-granularity observations, never raw
             // usernames or journal lines. Keep distinct simultaneous logins
             // by ordinal, including when a poll repeats the boundary second.
@@ -193,7 +280,16 @@ impl Watch {
                     if e.at < since {
                         continue;
                     }
-                    if self.settings.all_logins {
+                    let all = self.settings.all_logins && e.at >= self.starts.all_logins;
+                    // Track the root-only cooldown even when all logins
+                    // are being reported. Turning off all-logins must not
+                    // re-announce a root session on the overlapping read.
+                    let root_notice = !baseline
+                        && e.root
+                        && self.settings.root
+                        && e.at >= self.starts.root
+                        && self.emit(format!("root:{addr}"), e.at, WINDOW);
+                    if all {
                         // Old agents omit the login. On recent agents two
                         // users at the same NAT address can reconnect within
                         // one second, even in a different journal order.
@@ -218,12 +314,9 @@ impl Watch {
                     if baseline {
                         continue;
                     }
-                    let root = e.root
-                        && (self.settings.all_logins
-                            || self.settings.root
-                                && self.emit(format!("root:{addr}"), e.at, WINDOW));
-                    let new = fresh && self.settings.new_ip;
-                    if new || root || self.settings.all_logins {
+                    let root = (all && e.root) || root_notice;
+                    let new = fresh && self.settings.new_ip && e.at >= self.starts.new_ip;
+                    if new || root || all {
                         let why = match (root, new) {
                             (true, true) => "Вход root с нового адреса",
                             (true, false) => "Вход root",
@@ -233,41 +326,66 @@ impl Watch {
                         let account = e
                             .login
                             .as_deref()
-                            .filter(|name| {
-                                self.settings.all_logins
-                                    && !e.root
-                                    && crate::ssh_access::valid_login(name)
-                            })
+                            .filter(|name| all && !e.root && crate::ssh_access::valid_login(name))
                             .map(|name| format!(" · {name}"))
                             .unwrap_or_default();
-                        notices.push(format!("{} · {why}{account} · {}", timestamp(e.at), e.ip));
+                        notices.push((
+                            e.at,
+                            format!("{} · {why}{account} · {}", timestamp(e.at), e.ip),
+                        ));
                     }
                 } else if self.settings.failures
                     && !baseline
-                    && e.at >= since.saturating_sub(WINDOW)
+                    && e.at >= since.saturating_sub(WINDOW).max(self.starts.failures)
                 {
                     let window = windows.entry(e.ip).or_default();
-                    while window.front().is_some_and(|at| *at < e.at - WINDOW) {
-                        window.pop_front();
+                    while window
+                        .attempts
+                        .front()
+                        .is_some_and(|(at, _)| *at < e.at - WINDOW)
+                    {
+                        if let Some((_, true)) = window.attempts.pop_front() {
+                            window.invalid -= 1;
+                        }
                     }
-                    window.push_back(e.at);
-                    if window.len() >= 5 && e.at >= since {
-                        denied.insert(e.ip, (window.len(), e.at));
+                    window.attempts.push_back((e.at, e.invalid));
+                    window.invalid += usize::from(e.invalid);
+                    if window.attempts.len() >= 5 && e.at >= since {
+                        denied.insert(
+                            e.ip,
+                            (
+                                window.attempts.len(),
+                                e.at,
+                                window.invalid,
+                                window.attempts[0].0,
+                            ),
+                        );
                     }
                 }
             }
-            for (ip, (count, last)) in denied {
+            for (ip, (count, last, invalid, first)) in denied {
                 if self.emit(format!("failed:{}", digest(ip.to_string())), last, WINDOW) {
-                    notices.push(format!(
-                        "{} · Отказов за 10 мин · {count} · {ip}",
-                        timestamp(last)
+                    let extra = if invalid > 0 {
+                        format!(" · с неизвестным пользователем без аутентификации — {invalid}")
+                    } else {
+                        String::new()
+                    };
+                    notices.push((
+                        first,
+                        format!(
+                            "{} · Отказов за 10 мин · {count} · {ip}{extra}",
+                            timestamp(last)
+                        ),
                     ));
                 }
             }
         } else if !baseline && self.journal != Some(false) && logins {
-            notices.push(format!(
-                "{} · Журнал SSH недоступен. Входы пока не проверяются",
-                timestamp(clock)
+            notices.push((
+                clock,
+                format!(
+                    "{} · Журнал SSH недоступен. Входы пока не проверяются",
+                    timestamp(clock)
+                ),
             ));
         }
         self.partial = logins && sample.partial;
@@ -304,9 +422,12 @@ impl Watch {
                         } else {
                             "истекает"
                         };
-                        notices.push(format!(
-                            "{} · Срок ключа пользователя {user} {state}",
-                            timestamp(expires)
+                        notices.push((
+                            expires.min(clock),
+                            format!(
+                                "{} · Срок ключа пользователя {user} {state}",
+                                timestamp(expires)
+                            ),
                         ));
                     }
                 }
@@ -326,7 +447,7 @@ async fn read_sample(
     since: i64,
     settings: &Settings,
 ) -> Result<Snapshot> {
-    let query = json!({"since":since,"journal":settings.logins(),"keys":settings.expiry,"login_names":settings.all_logins});
+    let query = json!({"since":since,"journal":settings.logins(),"keys":settings.expiry,"login_names":settings.all_logins,"failure_details":settings.failures});
     let raw = if id == "local" {
         node.call("ssh-protection-sample", query).await?
     } else {
@@ -344,14 +465,9 @@ async fn read_sample(
 }
 
 async fn routes(db: &Store, id: &str) -> Result<usize> {
-    let config = db.load::<Value>("channels").await?.unwrap_or_default();
-    Ok(config["rules"][id]["routes"]["urgent"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|dest| config["channels"][*dest]["enabled"] == true)
-        .count())
+    let node = id.to_owned();
+    db.run(move |db| Ok(crate::notify::live_routes(db, &node, "urgent")?.len()))
+        .await
 }
 
 pub(crate) async fn alerts(
@@ -403,42 +519,51 @@ pub(crate) async fn alerts(
         data["revision"] == json!(old.revision),
         "Настройки изменились. Откройте защиту SSH заново"
     );
-    let mut watch = Watch {
-        node: id.into(),
-        settings,
-        revision: Uuid::new_v4(),
-        ..Default::default()
-    };
-    if let Some(snapshot) = baseline {
-        watch.seen = old.seen;
-        watch.sent = old.sent;
-        watch.collect(snapshot, true);
-        watch.polled = now();
-    }
-    node.db.save(&key, &watch).await?;
-    WAKE.notify_one();
-    node.db
-        .record(
-            "ssh-admin",
-            Some((id, "owner", "done")),
-            if watch.settings.enabled {
-                "Настроены уведомления SSH"
-            } else {
-                "Уведомления SSH отключены"
-            },
-        )
+    let watch = old.configured(id, settings, baseline);
+    let record = Store::event_writer(
+        "ssh-admin",
+        Some((id, "owner", "done")),
+        if watch.settings.enabled {
+            "Настроены уведомления SSH"
+        } else {
+            "Уведомления SSH отключены"
+        }
+        .into(),
+        Value::Null,
+    );
+    let result = node
+        .db
+        .finish_write(move |db| {
+            let tx = db.transaction()?;
+            ensure!(
+                watch.node == "local"
+                    || crate::store::get::<Value>(&tx, &format!("device:{}", watch.node))?
+                        .is_some(),
+                "Сервер уже отключён"
+            );
+            let current = crate::notify::live_routes(&tx, &watch.node, "urgent")?.len();
+            ensure!(
+                !watch.settings.enabled || !watch.settings.external || current > 0,
+                "Получатели срочных сообщений изменились. Проверьте интеграции"
+            );
+            crate::store::put(&tx, &key, &watch)?;
+            record(&tx)?;
+            tx.commit()?;
+            Ok(watch.visible(current))
+        })
         .await?;
-    Ok(watch.visible(count))
+    WAKE.notify_one();
+    Ok(result)
 }
 
 // Keep each event intact. The journal and outbound transports have distinct
 // character limits, including the prefix and every joining newline.
-fn packets(rows: &[String], prefix: &str, limit: usize) -> Result<Vec<String>> {
+fn packets(rows: &[(i64, String)], since: i64, prefix: &str, limit: usize) -> Result<Vec<String>> {
     let head = prefix.chars().count();
     let mut result = Vec::new();
     let mut current = String::new();
     let mut used = 0;
-    for row in rows {
+    for (_, row) in rows.iter().filter(|(at, _)| *at >= since) {
         let length = row.chars().count();
         ensure!(
             head + length <= limit,
@@ -467,6 +592,7 @@ async fn commit(
     db: &Store,
     notify: &Notifications,
     watch: &Watch,
+    started: i64,
     reading: Result<Snapshot>,
     name: &str,
 ) -> Result<()> {
@@ -492,16 +618,19 @@ async fn commit(
     if rows.is_empty() {
         return db.save(&key, &live).await;
     }
-    let local = packets(&rows, "SSH · ", 640)?;
-    let external = if live.settings.external {
-        let server = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(72)
-            .collect::<String>();
-        packets(&rows, &format!("SSH · {server} · "), 1500)?
+    let local = packets(&rows, 0, "SSH · ", 640)?;
+    let server = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(72)
+        .collect::<String>();
+    // The sample clock is captured before the journal read. Estimating
+    // skew at commit time would expose earlier logins to recipients added
+    // while the read was outstanding. Request start is the safe bound.
+    let offset = if live.node == "local" {
+        0
     } else {
-        Vec::new()
+        live.checked.saturating_sub(started)
     };
     // A cancelled poll or a failed write halfway through the burst must
     // commit all of the messages and the cursor together, or none of them.
@@ -518,7 +647,14 @@ async fn commit(
             }) {
                 return Ok(Vec::new());
             }
-            let (channels, full) = Notifications::enqueue_ssh(&tx, &live.node, &external)?;
+            let (channels, full) = if live.settings.external {
+                Notifications::enqueue_ssh(&tx, &live.node, |from| {
+                    let since = live.starts.external.max(from.saturating_add(offset));
+                    packets(&rows, since, &format!("SSH · {server} · "), 1500)
+                })?
+            } else {
+                (Vec::new(),false)
+            };
             let record = |message| {
                 let subject = Some((live.node.as_str(), "ssh", "done"));
                 Store::event_writer("security", subject, message, Value::Null)(&tx)
@@ -583,13 +719,14 @@ async fn tick(node: &Node, fleet: &Fleet, notify: &Notifications) -> Result<i64>
                 .filter(|s| !s.is_empty())
                 .or_else(|| server["snapshot"]["host"]["name"].as_str())
                 .unwrap_or(&watch.node);
+            let started = now();
             let sample = tokio::time::timeout(
                 Duration::from_secs(12),
                 read_sample(node, fleet, &watch.node, watch.since(), &watch.settings),
             )
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Проверка SSH задерживается")));
-            if let Err(e) = commit(&node.db, notify, &watch, sample, name).await {
+            if let Err(e) = commit(&node.db, notify, &watch, started, sample, name).await {
                 crate::trace::Trace::failure("ssh-alerts", &e);
             }
         })
@@ -631,6 +768,7 @@ mod tests {
             at,
             ip: ip.parse().unwrap(),
             accepted,
+            invalid: false,
             root,
             login: None,
         };
@@ -653,7 +791,7 @@ mod tests {
         assert!(state.settings.logins());
         let mut baseline = sample(at, "192.0.2.1", true, false);
         baseline.journal.as_mut().unwrap().truncate(1);
-        assert!(state.collect(baseline, true).is_empty());
+        state = Watch::default().configured("local", state.settings, Some(baseline));
         let mut another = sample(at, "192.0.2.1", true, false);
         another.at += 1;
         another.journal.as_mut().unwrap().truncate(3);
@@ -661,7 +799,7 @@ mod tests {
         let mut resumed: Watch = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
         let mut next = sample(at + 2, "192.0.2.1", true, true);
         next.journal.as_mut().unwrap().truncate(1);
-        assert!(resumed.collect(next, false)[0].contains("root"));
+        assert!(resumed.collect(next, false)[0].1.contains("root"));
         let mut duplicate = sample(at + 2, "192.0.2.1", true, true);
         duplicate.at += 1;
         duplicate.journal.as_mut().unwrap().truncate(1);
@@ -742,6 +880,425 @@ mod tests {
     }
 
     #[test]
+    fn resaving_enabled_sources_never_consumes_the_unread_window() -> Result<()> {
+        let at = now() - 180;
+        for (miss_log, miss_keys) in [(true, true), (false, true), (true, false)] {
+            for restored_in_form in [false, true] {
+                let mut state = watch();
+                state.settings.failures = false;
+                state.settings.external = false;
+                let mut start = sample(at, "192.0.2.1", true, false);
+                start.journal.as_mut().unwrap().truncate(1);
+                state.collect(start, true);
+                let key = Uuid::new_v4();
+                let reading = |clock, log, keys| Snapshot {
+                    at: clock,
+                    journal: if log {
+                        Some(vec![
+                            Event {
+                                at: at + 10,
+                                ip: "192.0.2.10".parse().unwrap(),
+                                root: false,
+                                accepted: true,
+                                invalid: false,
+                                login: Some("demo".into()),
+                            },
+                            Event {
+                                at: at + 12,
+                                ip: "192.0.2.1".parse().unwrap(),
+                                root: false,
+                                accepted: true,
+                                invalid: false,
+                                login: Some("demo".into()),
+                            },
+                        ])
+                    } else {
+                        None
+                    },
+                    keys: if keys {
+                        Some(vec![("demo".into(), key, at + 15)])
+                    } else {
+                        None
+                    },
+                    partial: false,
+                };
+                let mut notices = state.collect(reading(at + 30, !miss_log, !miss_keys), false);
+                state.gap = at - 20;
+                let last = (state.journal_through, state.keys_through);
+                let baseline = || {
+                    reading(
+                        at + 80,
+                        restored_in_form || !miss_log,
+                        restored_in_form || !miss_keys,
+                    )
+                };
+                let same = state.settings.clone();
+                state = state.configured("local", same, Some(baseline()));
+                let extended = Settings {
+                    all_logins: true,
+                    failures: true,
+                    external: true,
+                    ..state.settings.clone()
+                };
+                state = state.configured("local", extended, Some(baseline()));
+                let mut state: Watch = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
+                assert_eq!((state.journal_through, state.keys_through), last);
+                assert_eq!(state.gap, at - 20);
+                assert_eq!(state.starts.external, at + 81);
+                let mut restored = reading(at + 120, true, true);
+                restored
+                    .journal
+                    .as_mut()
+                    .unwrap()
+                    .extend(sample(at + 25, "192.0.2.42", false, false).journal.unwrap());
+                notices.extend(state.collect(restored, false));
+                assert!(
+                    state
+                        .collect(reading(at + 121, true, true), false)
+                        .is_empty()
+                );
+                assert_eq!(
+                    notices
+                        .iter()
+                        .filter(|(_, s)| s.contains("192.0.2.10"))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    notices.iter().filter(|(_, s)| s.contains("истёк")).count(),
+                    1
+                );
+                assert!(!notices.iter().any(|(_, s)| s.contains("Успешный вход")
+                    || s.contains("Отказов")
+                    || s.contains("demo · 192")));
+                assert!(
+                    packets(&notices, state.starts.external, "SSH · test · ", 1500)?.is_empty()
+                );
+                assert_eq!(
+                    state
+                        .collect(sample(at + 122, "192.0.2.42", false, false), false)
+                        .len(),
+                    1
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changing_all_logins_never_replays_a_root_login_to_the_inbox_or_routes() -> Result<()> {
+        let notify = Notifications::default();
+        let at = now() - 2 * WINDOW;
+        for all in [true, false] {
+            for partial in [false, true] {
+                let db = Store::open(std::path::Path::new(":memory:"))?;
+                let mut watch = watch();
+                watch.checked = at - 10;
+                watch.settings.new_ip = false;
+                watch.settings.all_logins = all;
+                let reading = |clock, when, names, count| {
+                    let mut data = sample(when, "192.0.2.3", true, true);
+                    data.at = clock;
+                    data.partial = partial;
+                    let entries = data.journal.as_mut().unwrap();
+                    entries.truncate(count);
+                    for event in entries {
+                        if names {
+                            event.login = Some("root".into());
+                        }
+                    }
+                    data
+                };
+                let routes = |list: Vec<&str>| {
+                    json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                    "rules":{"local":{"routes":{"urgent":list}}}})
+                };
+                db.save("channels", &routes(vec!["mail"])).await?;
+                db.save("ssh-watch:local", &watch).await?;
+                commit(&db, &notify, &watch, at, Ok(reading(at, at, all, 1)), "Lab").await?;
+                let before = db.events(None, 10).await?;
+                assert_eq!(field(&before[0], "message").matches("Вход root").count(), 1);
+                let saved: Watch = db.load("ssh-watch:local").await?.unwrap();
+                let next = Settings {
+                    all_logins: !all,
+                    ..saved.settings.clone()
+                };
+                watch = saved.configured("local", next, Some(reading(at + 1, at, !all, 1)));
+                db.save("ssh-watch:local", &watch).await?;
+                db.save("channels", &routes(vec!["mail", "webhook"]))
+                    .await?;
+                db.save(
+                    "notify-destination:urgent:webhook:local",
+                    &json!({
+                    "id":Uuid::new_v4(),"since":at+2}),
+                )
+                .await?;
+                commit(
+                    &db,
+                    &notify,
+                    &watch,
+                    at + 2,
+                    Ok(reading(at + 2, at, !all, 1)),
+                    "Lab",
+                )
+                .await?;
+                assert_eq!(
+                    db.events(None, 10).await?,
+                    before,
+                    "all={all} partial={partial}"
+                );
+                // Root-only grouping expires normally. All-logins delivers
+                // even separate sessions from the same IP in the same second.
+                let next = if all { at + WINDOW } else { at + 3 };
+                commit(
+                    &db,
+                    &notify,
+                    &watch,
+                    next,
+                    Ok(reading(next, next, !all, 2)),
+                    "Lab",
+                )
+                .await?;
+                db.run(move |db| {
+                    let text = |channel: &str| {
+                        db.query_row(
+                            "SELECT group_concat(message) FROM deliveries WHERE channel=?1",
+                            [channel],
+                            |row| row.get::<_, String>(0),
+                        )
+                    };
+                    let count = if all { 1 } else { 2 };
+                    assert_eq!(text("mail")?.matches("Вход root").count(), 1 + count);
+                    let new = text("webhook")?;
+                    assert_eq!(new.matches("Вход root").count(), count);
+                    assert!(!new.contains(&timestamp(at)));
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changing_recipient_while_a_remote_or_local_journal_read_is_delayed() -> Result<()> {
+        let notify = Notifications::default();
+        let started = now() - 60;
+        for (remote, skew) in [(false, 0), (true, 0), (true, -120), (true, 120)] {
+            let db = Store::open(std::path::Path::new(":memory:"))?;
+            let mut current = watch();
+            if remote {
+                current.node = Uuid::new_v4().simple().to_string();
+                db.save(
+                    &format!("device:{}", current.node),
+                    &json!({"id":current.node}),
+                )
+                .await?;
+            }
+            let id = current.node.as_str();
+            current.checked = started - 20 + skew;
+            db.save(&format!("{PREFIX}{id}"), &current).await?;
+            db.save(
+                "channels",
+                &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                "rules":{id:{"routes":{"urgent":["mail","webhook"]}}}}),
+            )
+            .await?;
+            let mut old = sample(started - 4 + skew, "192.0.2.100", true, false);
+            old.at = started + skew;
+            // A new recipient subscribed three seconds after the query was
+            // sent. Its first permitted full second is started + 4.
+            db.save(
+                &format!("notify-destination:urgent:webhook:{id}"),
+                &json!({
+                "id":Uuid::new_v4(),"since":started+4}),
+            )
+            .await?;
+            commit(&db, &notify, &current, started, Ok(old), "Lab").await?;
+            let late = sample(started + 30 + skew, "192.0.2.101", true, false);
+            commit(&db, &notify, &current, started + 30, Ok(late), "Lab").await?;
+            db.run(|db|{
+                for channel in ["mail","webhook"] {
+                    for ip in ["192.0.2.100","192.0.2.101"] {
+                        let count:i64=db.query_row("SELECT count(*) FROM deliveries WHERE channel=?1 AND instr(message,?2)>0",rusqlite::params![channel,ip],|r|r.get(0))?;
+                        assert_eq!(count,i64::from(channel=="mail" || ip=="192.0.2.101"));
+                    }
+                }
+                Ok(())
+            }).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failure_window_correlates_invalid_reports_from_before_the_poll_boundary() {
+        let base = now() - 700;
+        let mut current = watch();
+        current.checked = base + 610;
+        let since = current.since();
+        let clock = base + 620;
+        let start = journal_start(since, clock);
+        assert!(start <= base && start >= clock - DAY);
+        let mut lines = Vec::new();
+        for n in 0..5 {
+            let port = 50000 + n;
+            let mut add = |at: i64, msg: String| {
+                if at >= start {
+                    lines.push(json!({"_COMM":"sshd","_BOOT_ID":"1".repeat(32),
+                        "_PID":(500+n).to_string(),"__REALTIME_TIMESTAMP":(at*1_000_000).to_string(),"MESSAGE":msg}).to_string());
+                }
+            };
+            add(
+                if n == 4 { base + 615 } else { base },
+                format!("Invalid user example from 192.0.2.91 port {port}"),
+            );
+            add(
+                if n == 4 { clock } else { base + 30 },
+                format!(
+                    "Connection closed by invalid user example 192.0.2.91 port {port} [preauth]"
+                ),
+            );
+        }
+        lines.reverse();
+        let (events, partial) = observations(lines.join("\n").as_bytes(), false);
+        assert_eq!(events.len(), 5);
+        let notices = current.collect(
+            Snapshot {
+                at: clock,
+                journal: Some(events),
+                partial,
+                keys: None,
+            },
+            false,
+        );
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].1.contains("— 5"));
+    }
+
+    #[tokio::test]
+    async fn completed_unknown_users_reach_only_the_subscribed_node_and_channel() -> Result<()> {
+        use axum::{Json, Router, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/fixture", listener.local_addr()?);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Value>(2);
+        let app = Router::new().route(
+            "/fixture",
+            post(move |Json(body): Json<Value>| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(body).await.unwrap();
+                    Json(json!({"ok":true}))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = Notifications::default();
+        let mut current = watch();
+        let at = now() - 180;
+        current.checked = at;
+        current.node = Uuid::new_v4().simple().to_string();
+        let id = current.node.as_str();
+        db.save(&format!("device:{id}"), &json!({"id":id})).await?;
+        db.save(&format!("{PREFIX}{id}"), &current).await?;
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true,"secret":endpoint}},
+           "rules":{id:{"routes":{"urgent":["webhook"]}},"local":{"routes":{"urgent":["mail"]}}}}),
+        )
+        .await?;
+        let mut lines = Vec::new();
+        for i in 1..=6 {
+            let ip = if i == 5 { "192.0.2.56" } else { "192.0.2.55" };
+            let port = 41110 + i;
+            let mut add = |message: String| {
+                lines.push(
+                    json!({"_COMM":"sshd","_BOOT_ID":"1".repeat(32),
+                "_PID":(500+i).to_string(),"__REALTIME_TIMESTAMP":((at+i)*1_000_000).to_string(),
+                "MESSAGE":message})
+                    .to_string(),
+                )
+            };
+            add(format!(
+                "Invalid user private-fixture from {ip} port {port}"
+            ));
+            add(format!(
+                "Disconnected from invalid user private-fixture {ip} port {port} [preauth]"
+            ));
+            let raw = lines
+                .iter()
+                .rev()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let (events, partial) = observations(raw.as_bytes(), true);
+            for tick in [i, i + 1] {
+                commit(
+                    &db,
+                    &notify,
+                    &current,
+                    at + tick,
+                    Ok(Snapshot {
+                        at: at + tick,
+                        journal: Some(events.clone()),
+                        partial,
+                        keys: Some(vec![]),
+                    }),
+                    "Test edge",
+                )
+                .await?;
+            }
+            assert_eq!(db.events(None, 10).await?.len(), usize::from(i == 6));
+        }
+        let rows = db.events(None, 10).await?;
+        assert_eq!(rows[0]["target"], id);
+        assert_eq!(rows[0]["actor"], "ssh");
+        let body = field(&rows[0], "message");
+        assert!(
+            body.contains("неизвестным пользователем")
+                && body.contains("192.0.2.55")
+                && body.contains("— 5")
+        );
+        assert!(!body.contains("private-fixture") && !body.contains("192.0.2.56"));
+        db.run(|db| {
+            let (n, dest, text): (i64, String, String) = db.query_row(
+                "SELECT count(*),channel,message FROM deliveries",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!((n, dest.as_str()), (1, "webhook"));
+            assert!(
+                text.contains("Test edge")
+                    && text.contains("192.0.2.55")
+                    && !text.contains("private-fixture")
+            );
+            Ok(())
+        })
+        .await?;
+        let home = tempfile::tempdir()?;
+        let node = Node::new(db.clone(), home.path().into(), None);
+        let sender = tokio::spawn(notify.run(node, Fleet::new(db.clone())));
+        let delivered = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await?
+            .context("Нет вебхука")?;
+        let text = field(&delivered, "message");
+        assert!(
+            text.contains("Test edge")
+                && text.contains("192.0.2.55")
+                && text.contains("неизвестным пользователем")
+        );
+        assert!(
+            !delivered.to_string().contains("private-fixture")
+                && !delivered.to_string().contains("MESSAGE")
+        );
+        sender.abort();
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
     fn recovery_reads_each_source_from_its_own_last_good_observation() {
         let at = now();
         let key = Uuid::new_v4();
@@ -749,6 +1306,7 @@ mod tests {
             let mut state = watch();
             let event = Event {
                 at: at + 30,
+                invalid: false,
                 ip: "192.0.2.31".parse().unwrap(),
                 accepted: true,
                 root: false,
@@ -780,12 +1338,15 @@ mod tests {
             notices.extend(restored.collect(late(120), false));
             assert!(restored.collect(late(180), false).is_empty());
             assert_eq!(
-                notices.iter().filter(|s| s.contains("192.0.2.31")).count(),
+                notices
+                    .iter()
+                    .filter(|s| s.1.contains("192.0.2.31"))
+                    .count(),
                 1,
                 "{miss_log}/{miss_keys}: {notices:?}"
             );
             assert_eq!(
-                notices.iter().filter(|s| s.contains("истёк")).count(),
+                notices.iter().filter(|s| s.1.contains("истёк")).count(),
                 1,
                 "{miss_log}/{miss_keys}: {notices:?}"
             );
@@ -817,15 +1378,16 @@ mod tests {
         old.at = at + 3 * WINDOW;
         let events = state.collect(old, false);
         assert_eq!(events.len(), 1);
-        assert!(events[0].contains("Отказов") && events[0].contains(&timestamp(at + 80)));
+        assert!(events[0].1.contains("Отказов") && events[0].1.contains(&timestamp(at + 80)));
         let mut part = sample(at + 3 * WINDOW + 5, "192.0.2.3", true, true);
         part.partial = true;
         let partial = state.collect(part, false);
-        assert!(partial.iter().any(|s| s.contains("часть")));
-        assert_eq!(partial.iter().filter(|s| s.contains("root")).count(), 1);
+        assert!(partial.iter().any(|s| s.1.contains("часть")));
+        assert_eq!(partial.iter().filter(|s| s.1.contains("root")).count(), 1);
         let mut full = sample(at + 3 * WINDOW + 5, "192.0.2.3", true, true);
         full.journal.as_mut().unwrap().push(Event {
             at: at + 3 * WINDOW + 1,
+            invalid: false,
             ip: "192.0.2.7".parse().unwrap(),
             accepted: true,
             root: false,
@@ -834,10 +1396,10 @@ mod tests {
         full.at += 5;
         let recovered = state.collect(full, false);
         assert_eq!(recovered.len(), 1, "{recovered:?}");
-        assert!(recovered[0].contains("192.0.2.7"));
+        assert!(recovered[0].1.contains("192.0.2.7"));
         let lost = state.collect(empty(at + 2 * DAY), false);
         assert_eq!(lost.len(), 1);
-        assert!(lost[0].contains("сутки"));
+        assert!(lost[0].1.contains("сутки"));
         assert!(state.collect(empty(at + 2 * DAY + 5), false).is_empty());
     }
 
@@ -856,9 +1418,11 @@ mod tests {
                 .is_empty()
         );
         let next = state.collect(sample(start + 2, "192.0.2.2", true, false), false);
-        assert!(next.len() == 1 && next[0].contains("нового адреса") && next[0].contains("UTC"));
+        assert!(
+            next.len() == 1 && next[0].1.contains("нового адреса") && next[0].1.contains("UTC")
+        );
         let root = state.collect(sample(start + 3, "192.0.2.2", true, true), false);
-        assert!(root.len() == 1 && root[0].contains("root"));
+        assert!(root.len() == 1 && root[0].1.contains("root"));
         assert!(
             state
                 .collect(sample(start + 4, "192.0.2.2", true, true), false)
@@ -866,7 +1430,9 @@ mod tests {
         );
         let failures = state.collect(sample(start + 5, "192.0.2.3", false, false), false);
         assert!(
-            failures.len() == 1 && failures[0].contains("192.0.2.3") && failures[0].contains("5")
+            failures.len() == 1
+                && failures[0].1.contains("192.0.2.3")
+                && failures[0].1.contains("5")
         );
         assert!(
             state
@@ -899,15 +1465,15 @@ mod tests {
         let both = state.collect(reading(0), false);
         assert_eq!(both.len(), 2);
         assert!(
-            both[0].contains("недоступен")
-                && both[1].contains("anna")
-                && both[1].contains("истекает")
+            both[0].1.contains("недоступен")
+                && both[1].1.contains("anna")
+                && both[1].1.contains("истекает")
         );
         assert_eq!(state.journal, Some(false));
         assert!(state.collect(reading(12), false).is_empty());
         let expired = state.collect(reading(301), false);
         assert_eq!(expired.len(), 1);
-        assert!(expired[0].contains("истёк"));
+        assert!(expired[0].1.contains("истёк"));
         assert!(state.collect(reading(360), false).is_empty());
         assert!(
             state
@@ -958,6 +1524,7 @@ mod tests {
                     .iter()
                     .map(|name| Event {
                         at,
+                        invalid: false,
                         ip: ip.parse().unwrap(),
                         root: false,
                         accepted: true,
@@ -986,7 +1553,7 @@ mod tests {
             })
             .await?;
             assert!(
-                commit(&db, &notify, &current, Ok(entries(at)), &host)
+                commit(&db, &notify, &current, at, Ok(entries(at)), &host)
                     .await
                     .is_err()
             );
@@ -999,7 +1566,7 @@ mod tests {
             db.run(|db| Ok(db.execute_batch("DROP TRIGGER reject_late_report")?))
                 .await?;
         }
-        commit(&db, &notify, &current, Ok(entries(at)), &host).await?;
+        commit(&db, &notify, &current, at, Ok(entries(at)), &host).await?;
         let saved = read().await?;
         let notices = db.events(None, 99).await?;
         assert!(notices.len() > 1 && saved.len() > 2);
@@ -1030,7 +1597,7 @@ mod tests {
         }
         // A restart and another poll can include the same boundary second.
         let prior = db.load::<Watch>("ssh-watch:local").await?.unwrap();
-        commit(&db, &notify, &prior, Ok(entries(at + 5)), &host).await?;
+        commit(&db, &notify, &prior, at + 5, Ok(entries(at + 5)), &host).await?;
         assert_eq!(db.events(None, 99).await?, notices);
         assert_eq!(read().await?, saved);
         Ok(())
@@ -1055,7 +1622,7 @@ mod tests {
             Ok(())
         }).await?;
         let item = sample(at, "192.0.2.1", true, false);
-        commit(&db, &notify, &current, Ok(item), "Lab").await?;
+        commit(&db, &notify, &current, at, Ok(item), "Lab").await?;
         let deferred = async || {
             db.run(|db| {
                 let mut rows = db
@@ -1081,6 +1648,7 @@ mod tests {
             &db,
             &notify,
             &current,
+            at + 1,
             Ok(sample(at + 1, "192.0.2.7", true, false)),
             "Lab",
         )
@@ -1103,6 +1671,7 @@ mod tests {
             &db,
             &notify,
             &current,
+            at + 2,
             Ok(sample(at + 2, "192.0.2.9", true, false)),
             "Detached",
         )
@@ -1133,6 +1702,7 @@ mod tests {
                 &db,
                 &notify,
                 &current,
+                at,
                 Ok(sample(at, "192.0.2.8", true, true)),
                 "test-node",
             )
@@ -1160,6 +1730,7 @@ mod tests {
             &db,
             &notify,
             &current,
+            at + 60,
             Ok(sample(at + 60, "192.0.2.10", true, true)),
             "test-node",
         )

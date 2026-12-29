@@ -428,12 +428,21 @@ async fn move_between_agents_never_returns_variables_and_requires_confirmed_heal
 }
 
 #[tokio::test]
-async fn private_move_refuses_an_old_destination_before_preview_and_after_reconnect() -> Result<()>
-{
+async fn worker_move_checks_image_support_even_with_a_public_udp_port() -> Result<()> {
+    for udp in [false, true] {
+        require_worker_support(udp).await?;
+    }
+    Ok(())
+}
+
+async fn require_worker_support(udp: bool) -> Result<()> {
     let c = Cluster::new(false, false).await?;
     let store = Placements::default();
     let mut config = draft();
     config["port"] = json!(0);
+    if udp {
+        config["ports"] = json!([{"host":19053,"target":5053,"protocol":"udp","public":true}]);
+    }
     let initial = invoke(
         &c,
         &store,
@@ -451,6 +460,7 @@ async fn private_move_refuses_an_old_destination_before_preview_and_after_reconn
     assert_eq!(done(&c, &store, &initial["id"]).await?["state"], "done");
     let review = json!({"source":c.first.id,"targets":[c.second.id],"instance":"site:prod","mode":"move","data_ready":true});
     let plan = invoke(&c, &store, "placement-review", review.clone()).await?;
+    assert_eq!(plan["parallel_required"], true);
     let start = json!({"id":plan["id"],"confirm_parallel":true});
     let (tx, mut rx) = mpsc::channel(2);
     let old = Arc::new(Link {
@@ -461,7 +471,8 @@ async fn private_move_refuses_an_old_destination_before_preview_and_after_reconn
         services: watch::channel(()).0,
         stop: watch::channel(false).0,
         logs: Default::default(),
-        version: "0.18.0-rc.1".into(),
+        version: if udp { "0.18.0-rc.2" } else { "0.18.0-rc.1" }.into(),
+        operation_protocol: 0,
     });
     let target = &c.second.id;
     let saved = c
@@ -493,8 +504,12 @@ async fn private_move_refuses_an_old_destination_before_preview_and_after_reconn
     assert_eq!(c.second.machine.gate.calls.load(O::SeqCst), 0);
     let late = tokio::time::timeout(
         Duration::from_secs(2),
-        c.fleet
-            .call_guarded(target, "deploy", &json!({"config":config}), true),
+        c.fleet.call_guarded(
+            target,
+            "deploy",
+            &json!({"config":config}),
+            crate::placement::MoveGuard::Images,
+        ),
     )
     .await?
     .unwrap_err();
@@ -526,9 +541,44 @@ async fn private_move_refuses_an_old_destination_before_preview_and_after_reconn
     let independent = inspect.await?;
     assert_eq!(independent["mode"], "copy");
     assert_eq!(independent["parallel_required"], true);
-    c.fleet.links.write().await.insert(target.clone(), saved);
+    c.fleet
+        .links
+        .write()
+        .await
+        .insert(target.clone(), saved.clone());
+    assert!(
+        invoke(&c, &store, "placement-start", json!({"id":plan["id"]}))
+            .await
+            .is_err()
+    );
     invoke(&c, &store, "placement-start", start).await?;
     assert_eq!(done(&c, &store, &plan["id"]).await?["state"], "done");
+    // A reconnect after a successful deploy must not downgrade the proof
+    // required to turn off the source.
+    let stop = json!({"id":plan["id"],"confirm_stop":true});
+    c.fleet.links.write().await.insert(target.clone(), old);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(2),
+        invoke(&c, &store, "placement-stop", stop.clone()),
+    )
+    .await?
+    .unwrap_err();
+    assert!(refused.to_string().contains("0.18.0-rc.2") && rx.try_recv().is_err());
+    c.fleet.links.write().await.insert(target.clone(), saved);
+    for incomplete in [json!(true), json!({"verified":true,"images_verified":true})] {
+        *c.second.machine.gate.publication.lock().unwrap() = Some(incomplete);
+        assert!(
+            invoke(&c, &store, "placement-stop", stop.clone())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(c.first.machine.gate.stops.load(O::SeqCst), 0);
+    *c.second.machine.gate.publication.lock().unwrap() = None;
+    assert_eq!(
+        invoke(&c, &store, "placement-stop", stop).await?["state"],
+        "stopped"
+    );
     Ok(())
 }
 
@@ -826,8 +876,9 @@ async fn external_route_handover_requires_explicit_owner_attestation_for_exact_f
             .is_err()
     );
     let response = &c.second.machine.gate.publication;
-    *response.lock().unwrap() =
-        Some(json!({"verified":true,"external":["app.example.test"],"publication":"a".repeat(64)}));
+    *response.lock().unwrap() = Some(
+        json!({"verified":true,"images_verified":true,"bindings_verified":true,"external":["app.example.test"],"publication":"a".repeat(64)}),
+    );
     let refused = store
         .delegated_stop(&c.hub.node, &c.fleet, id.as_str().unwrap())
         .await
@@ -861,15 +912,16 @@ async fn external_route_handover_requires_explicit_owner_attestation_for_exact_f
     confirm["external_ticket"] = next["stop_check"]["ticket"].clone();
     let ordinary = invoke(&c, &store, "placements", json!({"id":id})).await?;
     assert!(ordinary["stop_check"].is_null());
-    *response.lock().unwrap() =
-        Some(json!({"verified":true,"external":["app.example.test"],"publication":"b".repeat(64)}));
+    *response.lock().unwrap() = Some(
+        json!({"verified":true,"images_verified":true,"bindings_verified":true,"external":["app.example.test"],"publication":"b".repeat(64)}),
+    );
     assert!(
         invoke(&c, &store, "placement-stop", confirm.clone())
             .await
             .is_err()
     );
     *response.lock().unwrap() = Some(
-        json!({"verified":true,"external":["alias.example.test"],"publication":"a".repeat(64)}),
+        json!({"verified":true,"images_verified":true,"bindings_verified":true,"external":["alias.example.test"],"publication":"a".repeat(64)}),
     );
     assert!(
         invoke(&c, &store, "placement-stop", confirm.clone())

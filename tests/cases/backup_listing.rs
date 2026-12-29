@@ -32,6 +32,30 @@ fn grant(op: &Op, project: &str, instance: &str) -> Policy {
 }
 
 #[test]
+fn receipt_lookup_is_bound_to_the_exact_instance_and_reader() -> Result<()> {
+    let rows = (1..=140)
+        .map(|n| snapshot("archive:prod", n, 0))
+        .collect::<Vec<_>>();
+    let wanted = &rows[139].snapshot;
+    let query = json!({"id":"archive:prod","snapshot":wanted,"limit":1});
+    let mut reply = json!({});
+    Query::parse(&query)?.page(&mut reply, &rows, 3)?;
+    assert_eq!(reply["items"][0]["snapshot"], *wanted);
+    assert_eq!(reply["total"], 1);
+    let mut other = query.clone();
+    other["id"] = json!("another:prod");
+    Query::parse(&other)?.page(&mut reply, &rows, 3)?;
+    assert_eq!(reply["total"], 0);
+    assert!(Query::parse(&json!({"snapshot":wanted})).is_err());
+    assert!(Query::parse(&json!({"id":"archive:prod","snapshot":"invalid"})).is_err());
+    let op = lookup("node", "backup-status").unwrap();
+    let grant = grant(op, "another", "prod");
+    let mut forbidden = query;
+    assert!(!Query::restrict(&mut forbidden, "local", op, [&grant].into_iter())?.allowed());
+    Ok(())
+}
+
+#[test]
 fn archived_instance_after_450_newer_copies_is_visible_to_its_reader_and_owner() -> Result<()> {
     let mut rows: Vec<_> = (0..450)
         .map(|n| snapshot(&format!("other{}:prod", n / 90), 1000 - n, 0))

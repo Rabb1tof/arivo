@@ -572,6 +572,7 @@ module.exports = async function deploymentReview(browser) {
         service: '',
         method: 'docker',
         config_version: 'a'.repeat(64),
+        restart: '',
         log_rotation: { size_mib: 7, files: 4 },
       };
       const stack = {
@@ -708,6 +709,7 @@ module.exports = async function deploymentReview(browser) {
       await size.waitFor();
       assert.equal(await size.inputValue(), '7');
       assert.equal(await amount.inputValue(), '4');
+      assert.equal(await by('#deploy-form [name=restart]').inputValue(), '');
       await size.fill('12');
       await amount.fill('2');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
@@ -716,6 +718,7 @@ module.exports = async function deploymentReview(browser) {
       await deploy.filter({ hasText: 'Подтвердить запуск' }).waitFor();
       assert.equal(deployments.length, 0);
       assert.deepEqual(previews.at(-1).config.log_rotation, { size_mib: 12, files: 2 });
+      assert.equal(previews.at(-1).config.restart, '');
       assert.match(await by('#map-preview').innerText(), /Старые логи/);
       await page.setViewportSize({ width: 1280, height: 840 });
       await amount.fill('3');
@@ -727,6 +730,7 @@ module.exports = async function deploymentReview(browser) {
       await by('#view:not([aria-busy]) .projectHeader').waitFor();
       assert.equal(deployments.length, 1);
       assert.deepEqual(deployments[0].config.log_rotation, { size_mib: 12, files: 3 });
+      assert.equal(deployments[0].config.restart, '');
       await page.route(
         origin + '/api/v1/panel/nodes',
         (r) =>
@@ -736,7 +740,7 @@ module.exports = async function deploymentReview(browser) {
               { id: 'edge', name: 'Edge', control: true, online: true, version: '0.18.0-rc.1' },
             ],
           }),
-        { times: 1 },
+        { times: 2 },
       );
       await click('transfer');
       const transfer = by('[data-form=transfer]');
@@ -750,8 +754,15 @@ module.exports = async function deploymentReview(browser) {
       await by('[data-form=start-placement]').filter({ hasText: 'Независимая копия' }).waitFor();
       assert.equal(api.commands('panel/placement-review').at(-1).mode, 'copy');
       await page.keyboard.press('Escape');
+      single.ports = [{ host: 19053, target: 5053, protocol: 'udp', public: true }];
+      single.port = 0;
+      await click('transfer');
+      await transfer.locator('[name=additional][value=edge]').check();
+      await copy.waitFor();
+      assert.equal(await copy.isChecked(), false);
+      await page.keyboard.press('Escape');
       console.log(
-        'ok  a private app on an earlier agent can be copied without offering a source stop',
+        'ok  independent copies are available for private apps and workers with a public UDP port',
       );
       assert.deepEqual(reads, ['docker:external', 'docker:web', 'docker:helper', 'docker:front']);
       console.log(

@@ -330,6 +330,40 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
                 self.assertEqual(events[0]["login"],"both")
                 self.assertIn("UTC",events[0]["message"])
 
+    def test_join_failure_stage_hides_invite_and_permits_later_registration(self):
+        import base64
+        invite = self.invite()
+        data = json.loads(base64.urlsafe_b64decode(invite + "==="))
+        def verify(fields, reason):
+            wire = base64.urlsafe_b64encode(json.dumps(data | fields).encode()).decode().rstrip("=")
+            result = subprocess.run([BINARY, "--home", self.home, "join", "--yes"],
+                                    text=True, capture_output=True, input=wire + "\n", timeout=15)
+            output = result.stdout + result.stderr
+            self.assertTrue(result.returncode != 0 and reason in output)
+            self.assertTrue(wire not in output and data["secret"] not in output)
+            self.assertFalse((self.home / "agent.json").exists())
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{sock.getsockname()[1]}"
+            verify({"address":address}, "Проверьте локальный туннель")
+            verify({"address":address, "local":False}, "Проверить IP")
+            sock.listen()
+            def no_tls():
+                with sock.accept()[0] as stream:
+                    stream.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            worker = threading.Thread(target=no_tls, daemon=True)
+            worker.start()
+            verify({"address":address}, "TLS")
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+        verify({"expires":1}, "истекло")
+        verify({"address":data["secret"] + "@localhost:8732"}, "адрес")
+        verify({"expires":data["secret"]}, "Неверное приглашение")
+        join(self.home, invite, "--control")
+        with agent(self.home):
+            self.assertTrue(self.wait_for()["online"])
+
     def test_one_time_invite_local_grants_stream_and_revocation(self):
         invite = self.invite()
         join(self.home, invite)

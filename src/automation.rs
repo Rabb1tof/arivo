@@ -254,24 +254,29 @@ mod tests {
         let db = Store::open(&dir.path().join("receipts.sqlite"))?;
         let node = Node::new(db.clone(), dir.path().to_owned(), None);
         assert!(permission::lookup("node", "care-receipt").is_none());
+        let snapshot = "b".repeat(64);
         for (action, expected) in [
             ("deploy", json!({"runtime":{"release":"next"}})),
             ("template-apply", json!({"release":"next"})),
             (
                 "backup-create",
-                json!({"id":"shop:prod","release":"next","snapshot":"fresh"}),
+                json!({"id":"shop:prod","release":"next","snapshot":snapshot}),
             ),
             (
                 "backup-verify",
-                json!({"item":{"id":"shop:prod","snapshot":"fresh"}}),
+                json!({"item":{"id":"shop:prod","snapshot":snapshot,"checked":12},"result":{"data_verified":true}}),
             ),
         ] {
             let key = Uuid::new_v4().to_string();
-            let payload = json!({"request_id":key,"id":"shop:prod"});
+            let mut payload = json!({"request_id":key,"id":"shop:prod"});
+            if action == "backup-verify" {
+                payload["snapshot"] = json!(snapshot);
+            }
             let hash = digest(serde_json::to_vec(&(action, &payload))?);
-            let record = json!({"ok":{"id":"shop:prod","release":"next","snapshot":"fresh",
+            let record = json!({"ok":{"id":"shop:prod","release":"next","snapshot":snapshot,
                 "env":{"PASSWORD":"never-return"},"runtime":{"release":"next","private":"never-return"},
-                "item":{"id":"shop:prod","snapshot":"fresh","password":"never-return"}}});
+                "result":{"data_verified":true,"private":"never-return"},
+                "item":{"id":"shop:prod","snapshot":snapshot,"checked":12,"password":"never-return"}}});
             db.run(move |c| {
                 c.execute(
                     "INSERT INTO operations(id,ts,fingerprint,result) VALUES(?,?,?,?)",
@@ -283,6 +288,23 @@ mod tests {
             let mut query = json!({"action":action,"payload":payload});
             let receipt = node.care_receipt(&query).await?;
             assert_eq!(receipt, json!({"state":"done","result":expected}));
+            if matches!(action, "backup-create" | "backup-verify") {
+                let id = field(&query["payload"], "request_id").to_owned();
+                let path = if action == "backup-create" {
+                    "$.ok.snapshot"
+                } else {
+                    "$.ok.item.checked"
+                };
+                db.run(move |db| {
+                    db.execute(
+                        "UPDATE operations SET result=json_remove(result, ?) WHERE id=?",
+                        rusqlite::params![path, id],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+                assert_eq!(node.care_receipt(&query).await?, json!({"state":"unknown"}));
+            }
             query["payload"]["id"] = json!("other:prod");
             assert_eq!(node.care_receipt(&query).await?, json!({"state":"unknown"}));
             query["action"] = json!("settings");

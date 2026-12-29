@@ -148,9 +148,9 @@ pub fn traefik(config: &mut Value, with_agent: bool) {
         "ClientPort",
         "RequestHost",
         "RequestMethod",
-        "RequestPort",
-        "RequestScheme",
         "RequestProtocol",
+        "entryPointName",
+        "RouterName",
         "ServiceAddr",
         "DownstreamStatus",
         "OriginStatus",
@@ -164,7 +164,66 @@ pub fn traefik(config: &mut Value, with_agent: bool) {
         config["accessLog"]["fields"]["headers"]["names"] = json!({"User-Agent":"keep"});
     }
 }
-fn parse(input: &str, all: &BTreeMap<String, Route>, with_header: bool) -> Option<Event> {
+fn traefik_route(
+    event: &mut Event,
+    raw: &Value,
+    all: &BTreeMap<String, Route>,
+    config: &Value,
+) -> Option<()> {
+    let entry = field(raw, "entryPointName");
+    let name = field(raw, "RouterName").strip_suffix("@file")?;
+    // Omit panel, bridge probes, control and old ordinal routers. They
+    // cannot be identified safely by an untrusted request Host header.
+    let stamp = name.strip_prefix("app-")?;
+    if stamp.len() != 64 || !stamp.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let host = match entry {
+        "web" | "secure" => {
+            let address = field(&config["entryPoints"][entry], "address");
+            let port = address.rsplit_once(':')?.1.parse::<u16>().ok()?;
+            event.port = Some(port);
+            event.host.trim_end_matches('.').to_owned()
+        }
+        _ => {
+            let port = entry.strip_prefix("port")?.parse::<u16>().ok()?;
+            event.port = Some(port);
+            event.port_route = true;
+            format!(":{port}")
+        }
+    };
+    event.instance = "@unknown".into();
+    event.path = "/…".into();
+    let Some(route) = all.get(&host) else {
+        return Some(());
+    };
+    if route.external || !route.enabled || route.tcp || route.instance == "@panel" {
+        return None;
+    }
+    if !field(raw, "ServiceAddr").is_empty() && event.backend.is_empty() {
+        return Some(());
+    }
+    let redirect = entry == "web" || route.redirect_to.is_some();
+    let mut paths = std::iter::once(("", &route.target))
+        .chain(route.paths.iter().map(|(p, a)| (p.as_str(), a)));
+    if let Some((path, _)) = paths.find(|(path, target)| {
+        crate::traefik::router_name(route, entry, path) == name
+            && (redirect || event.backend.is_empty() || event.backend == target.as_str())
+    }) {
+        event.instance = route.instance.clone();
+        if !path.is_empty() {
+            event.path = format!("{path}/…");
+        }
+    }
+    Some(())
+}
+
+pub(crate) fn parse(
+    input: &str,
+    all: &BTreeMap<String, Route>,
+    with_header: bool,
+    config: &Value,
+) -> Option<Event> {
     let raw: Value = serde_json::from_str(input).ok()?;
     let request = &raw["request"];
     let mut event = if request.is_object() {
@@ -177,7 +236,7 @@ fn parse(input: &str, all: &BTreeMap<String, Route>, with_header: bool) -> Optio
             .to_canonical();
         Event {
             origin: "caddy".into(),
-            ts: raw["ts"].as_f64().map(|t| t as i64).unwrap_or_else(now),
+            ts: raw["ts"].as_f64()? as i64,
             peer: ip.to_string(),
             client: ip.to_string(),
             peer_port: field(request, "remote_port").parse().ok(),
@@ -199,13 +258,12 @@ fn parse(input: &str, all: &BTreeMap<String, Route>, with_header: bool) -> Optio
             origin: "traefik".into(),
             ts: field(&raw, "StartUTC")
                 .parse::<jiff::Timestamp>()
-                .map(|t| t.as_second())
-                .unwrap_or_else(|_| now()),
+                .ok()?
+                .as_second(),
             peer: ip.clone(),
             client: ip,
             peer_port: Some(peer.port()),
             host: field(&raw, "RequestHost").to_lowercase(),
-            port: field(&raw, "RequestPort").parse().ok(),
             protocol: field(&raw, "RequestProtocol").chars().take(16).collect(),
             method: field(&raw, "RequestMethod").chars().take(12).collect(),
             backend: backend.map(|a| a.to_string()).unwrap_or_default(),
@@ -236,6 +294,7 @@ fn parse(input: &str, all: &BTreeMap<String, Route>, with_header: bool) -> Optio
         if let Ok(local) = field(&raw, "arivo_local").parse::<SocketAddr>() {
             event.address = local.ip().to_string();
             event.port = Some(local.port());
+            event.port_route = all.contains_key(&format!(":{}", local.port()));
         }
         let status = raw["arivo_status"]
             .as_u64()
@@ -248,15 +307,8 @@ fn parse(input: &str, all: &BTreeMap<String, Route>, with_header: bool) -> Optio
     } else {
         event.read_agent(field(&raw, "request_User-Agent"), with_header);
     }
-    if event.port.is_none() {
-        event.port = match field(
-            &raw,
-            if event.origin == "caddy" {
-                "arivo_scheme"
-            } else {
-                "RequestScheme"
-            },
-        ) {
+    if event.origin == "caddy" && event.port.is_none() {
+        event.port = match field(&raw, "arivo_scheme") {
             "https" => Some(443),
             "http" => Some(80),
             _ => None,
@@ -268,12 +320,28 @@ fn parse(input: &str, all: &BTreeMap<String, Route>, with_header: bool) -> Optio
     if event.host.len() > 255 || event.host.contains(['?', '/', '@']) || event.ts > now() + 60 {
         return None;
     }
-    let port = event.port.map(|p| format!(":{p}")).unwrap_or_default();
-    let route = all.get(&event.host).or_else(|| all.get(&port))?;
+    if event.origin == "traefik" {
+        traefik_route(&mut event, &raw, all, config)?;
+        super::describe_result(&mut event);
+        return Some(event);
+    }
+    // The local socket, not a port in the client-supplied Host header,
+    // identifies a dedicated Caddy listener.
+    let route = if event.port_route {
+        all.get(&format!(":{}", event.port?))?
+    } else {
+        all.get(&event.host)?
+    };
     if route.external || !route.enabled || route.tcp || route.instance == "@panel" {
         return None;
     }
     event.instance = route.instance.clone();
+    if !event.backend.is_empty()
+        && event.backend != route.target
+        && !route.paths.values().any(|target| *target == event.backend)
+    {
+        event.instance = "@unknown".into();
+    }
     if event.backend.is_empty() && route.paths.is_empty() && route.redirect_to.is_none() {
         event.backend = route.target.clone()
     }
@@ -299,7 +367,7 @@ fn parse(input: &str, all: &BTreeMap<String, Route>, with_header: bool) -> Optio
     Some(event)
 }
 
-fn read(root: &Path, mode: Engine) -> Result<Value> {
+fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) -> Result<Value> {
     let empty = |msg: &str| json!({"events":[],"missing":0,"warning":msg});
     if !enabled(root) {
         return Ok(empty("Сбор у прокси выключен"));
@@ -310,6 +378,21 @@ fn read(root: &Path, mode: Engine) -> Result<Value> {
     if !gateway::running(mode) {
         return Ok(empty("Нет активного прокси или доступных маршрутов"));
     }
+    let config = if mode == Engine::Traefik {
+        let config: Value = serde_json::from_slice(&crate::runtime::read_limited(
+            Path::new(crate::traefik::FILE),
+            1024 * 1024,
+        )?)?;
+        let fields = &config["accessLog"]["fields"]["names"];
+        if fields["RouterName"] != "keep" || fields["entryPointName"] != "keep" {
+            return Ok(empty(
+                "Устарел формат журнала Traefik. Выключите и заново включите сбор обращений прокси. При сохранении Traefik может кратковременно перезапуститься.",
+            ));
+        }
+        config
+    } else {
+        Value::Null
+    };
     let path = Path::new(if mode == Engine::Caddy {
         CADDY
     } else {
@@ -334,38 +417,68 @@ fn read(root: &Path, mode: Engine) -> Result<Value> {
         "Не удалось подтвердить владельца журнала прокси"
     );
     let all = routes::list(root)?;
+    consume(root, &mut file, &all, filter, &config)
+}
+
+fn consume(
+    root: &Path,
+    file: &mut fs::File,
+    all: &BTreeMap<String, Route>,
+    filter: Option<&super::ProxyFilter>,
+    config: &Value,
+) -> Result<Value> {
+    let meta = file.metadata()?;
     let cursor = root.join(CURSOR);
-    let mut pos = fs::read(&cursor)
+    let prior = fs::read(&cursor)
         .ok()
-        .and_then(|b| serde_json::from_slice::<(u64, u64, u64)>(&b).ok())
-        .filter(|(dev, ino, off)| *dev == meta.dev() && *ino == meta.ino() && *off <= meta.len())
-        .map(|r| r.2)
+        .and_then(|b| serde_json::from_slice::<Vec<u64>>(&b).ok())
         .unwrap_or_default();
-    let mut missing = 0u64;
+    // Older cursors lack the observed length. Record it for new ones so a
+    // partially written first line is distinct from a fully drained file.
+    let (mut pos, mut missing) = match prior.as_slice() {
+        [dev, ino, off, rest @ ..]
+            if *dev == meta.dev()
+                && *ino == meta.ino()
+                && *off <= meta.len()
+                && rest.first().is_none_or(|len| *len <= meta.len()) =>
+        {
+            (*off, 0u64)
+        }
+        [_, _, off, rest @ ..] if *off > 0 || rest.first().is_some_and(|len| *len > 0) => (0, 1),
+        _ => (0, 0),
+    };
+    let mut fragment = false;
     if meta.len().saturating_sub(pos) > 1024 * 1024 {
         pos = meta.len() - 1024 * 1024;
+        file.seek(SeekFrom::Start(pos - 1))?;
+        let mut previous = [0; 1];
+        file.read_exact(&mut previous)?;
+        fragment = previous[0] != b'\n';
         missing += 1;
     }
     file.seek(SeekFrom::Start(pos))?;
     let mut buf = Vec::new();
-    (&mut file).take(1024 * 1024).read_to_end(&mut buf)?;
+    (&mut *file).take(1024 * 1024).read_to_end(&mut buf)?;
     let mut events = vec![];
     let with_header = headers(root);
     for line in buf.split_inclusive(|v| *v == b'\n') {
         if !line.ends_with(b"\n") {
             break;
         }
-        pos += line.len() as u64;
-        if let Some(event) = std::str::from_utf8(line)
-            .ok()
-            .and_then(|line| parse(line, &all, with_header))
+        if !fragment
+            && let Some(event) = std::str::from_utf8(line)
+                .ok()
+                .and_then(|line| parse(line, all, with_header, config))
+            && filter.is_none_or(|f| f.accepts(&event))
         {
-            if events.len() < 400 {
-                events.push(event)
-            } else {
-                missing += 1
+            if events.len() == 400 {
+                // This matching event is the first line of the next batch.
+                break;
             }
+            events.push(event)
         }
+        fragment = false;
+        pos += line.len() as u64;
     }
     // Drop consumed raw metadata from the proxy's private /run spool as
     // soon as we have a complete batch. Both gateways reopen in append mode.
@@ -373,10 +486,10 @@ fn read(root: &Path, mode: Engine) -> Result<Value> {
         file.set_len(0)?;
         pos = 0;
     }
-    if !buf.is_empty() {
+    if !buf.is_empty() || missing > 0 {
         write_atomic(
             &cursor,
-            serde_json::to_vec(&(meta.dev(), meta.ino(), pos))?,
+            serde_json::to_vec(&(meta.dev(), meta.ino(), pos, file.metadata()?.len()))?,
             0o600,
         )?;
     }
@@ -388,14 +501,28 @@ pub async fn handle(
     change: Option<bool>,
     with_agent: bool,
     with_header: bool,
+    filter: Option<super::ProxyFilter>,
 ) -> Result<Value> {
     ensure!(
         !with_header || with_agent && change == Some(true),
         "Включите распознавание User-Agent"
     );
+    if let Some(filter) = &filter {
+        ensure!(
+            change.is_none()
+                && filter.projects.len() <= 128
+                && filter.domains.len() <= 128
+                && filter.projects.iter().all(|p| crate::deploy::slug(p))
+                && filter
+                    .domains
+                    .iter()
+                    .all(|d| crate::util::hostname(d).is_ok()),
+            "Проверьте фильтр журнала обращений"
+        );
+    }
     let mode = gateway::engine(root)?;
     let Some(want) = change else {
-        return read(root, mode);
+        return read(root, mode, filter.as_ref());
     };
     let _hold = crate::runtime::lock(root)?;
     let original = enabled(root);
@@ -444,6 +571,24 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(input: &str, routes: &BTreeMap<String, Route>, headers: bool) -> Option<Event> {
+        super::parse(
+            input,
+            routes,
+            headers,
+            &json!({"entryPoints":{"web":{"address":":19080"},"secure":{"address":":19443"}}}),
+        )
+    }
+
+    fn consume(
+        root: &Path,
+        file: &mut fs::File,
+        routes: &BTreeMap<String, Route>,
+        filter: Option<&super::super::ProxyFilter>,
+    ) -> Result<Value> {
+        super::consume(root, file, routes, filter, &Value::Null)
+    }
+
     fn routes() -> BTreeMap<String, Route> {
         let route = Route {
             host: "app.example.org".into(),
@@ -459,16 +604,189 @@ mod tests {
         [(route.host.clone(), route)].into_iter().collect()
     }
     #[test]
+    fn traefik_binds_the_actual_entry_and_path_and_does_not_infer_a_new_owner() -> Result<()> {
+        let mut all = routes();
+        let mut service = all["app.example.org"].clone();
+        service.host = ":18080".into();
+        service.instance = "second:prod".into();
+        service.paths.insert("/api".into(), service.target.clone());
+        let router = crate::traefik::router_name(&service, "port18080", "/api");
+        all.insert(service.host.clone(), service.clone());
+        let mut row = json!({"StartUTC":jiff::Timestamp::now().to_string(),"RequestHost":"app.example.org","RequestPort":"443","RequestMethod":"GET",
+            "ClientAddr":"192.0.2.9:1234","DownstreamStatus":200,"ServiceAddr":service.target,
+            "entryPointName":"port18080","RouterName":format!("{router}@file")});
+        let event = parse(&row.to_string(), &all, false).unwrap();
+        assert_eq!(event.instance, service.instance);
+        assert_eq!(event.port, Some(18080));
+        assert_eq!(event.path, "/api/…");
+        assert!(!super::super::selected(
+            &event,
+            &[],
+            &["app.example.org".into()]
+        ));
+        assert!(super::super::selected(&event, &["second".into()], &[]));
+        let mut undated = row.clone();
+        undated["StartUTC"] = json!("invalid");
+        assert!(parse(&undated.to_string(), &all, false).is_none());
+        row["ServiceAddr"] = json!("127.0.0.1:8081");
+        assert_eq!(
+            parse(&row.to_string(), &all, false).unwrap().instance,
+            "@unknown"
+        );
+        row["ServiceAddr"] = json!(service.target);
+        all.get_mut(":18080").unwrap().instance = "replacement:prod".into();
+        let unknown = parse(&row.to_string(), &all, false).unwrap();
+        assert_eq!(unknown.instance, "@unknown");
+        assert!(!super::super::selected(
+            &unknown,
+            &["replacement".into()],
+            &[]
+        ));
+        assert!(!super::super::selected(
+            &unknown,
+            &[],
+            &["app.example.org".into()]
+        ));
+        row["RouterName"] = json!("r0-0@file");
+        assert!(parse(&row.to_string(), &all, false).is_none());
+        row["RouterName"] = json!("control-123@file");
+        assert!(parse(&row.to_string(), &all, false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn caddy_uses_only_the_actual_socket_to_select_an_independent_port() {
+        let mut all = routes();
+        let mut port = all["app.example.org"].clone();
+        port.host = ":18080".into();
+        port.instance = "other:prod".into();
+        port.target = "127.0.0.1:8081".into();
+        all.insert(port.host.clone(), port);
+        let mut row = json!({"ts":now(),"status":200,"arivo_local":"127.0.0.1:18080","arivo_backend":"127.0.0.1:8081",
+            "request":{"host":"app.example.org:443","remote_ip":"192.0.2.1"}});
+        let event = parse(&row.to_string(), &all, false).unwrap();
+        assert_eq!(event.instance, "other:prod");
+        assert!(event.port_route);
+        assert!(!super::super::selected(
+            &event,
+            &[],
+            &["app.example.org".into()]
+        ));
+        row["arivo_local"] = json!("127.0.0.1:443");
+        row["request"]["host"] = json!("app.example.org:18080");
+        assert_eq!(
+            parse(&row.to_string(), &all, false).unwrap().instance,
+            "@unknown"
+        );
+        row["arivo_backend"] = json!("127.0.0.1:8080");
+        assert_eq!(
+            parse(&row.to_string(), &all, false).unwrap().instance,
+            "shop:prod"
+        );
+        row["ts"] = Value::Null;
+        assert!(parse(&row.to_string(), &all, false).is_none());
+    }
+
+    #[test]
+    fn project_selection_precedes_the_batch_cap_and_unread_lines_survive() -> Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut all = routes();
+        let mut second = all["app.example.org"].clone();
+        second.host = "second.example.org".into();
+        second.instance = "second:prod".into();
+        all.insert(second.host.clone(), second);
+        let row = |host: &str| {
+            format!(
+                "{}\n",
+                json!({"ts":now(),"status":200,
+            "request":{"host":host,"remote_ip":"192.0.2.1","method":"GET"}})
+            )
+        };
+        let excluded = row("app.example.org");
+        let wanted = row("second.example.org");
+        let root_log = root.join("spool");
+        let open = || {
+            fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&root_log)
+        };
+        let mut spool = open()?;
+        let filter = super::super::ProxyFilter {
+            projects: vec!["second".into()],
+            domains: vec![],
+            through: 0,
+        };
+        write!(spool, "{}{wanted}", excluded.repeat(400))?;
+        let batch = consume(root, &mut spool, &all, Some(&filter))?;
+        assert_eq!(batch["events"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["events"][0]["instance"], "second:prod");
+        assert_eq!(batch["missing"], 0);
+        write!(spool, "{}{}", wanted.repeat(401), &wanted[..10])?;
+        let full = consume(root, &mut spool, &all, Some(&filter))?;
+        assert_eq!(full["events"].as_array().unwrap().len(), 400);
+        assert_eq!(full["missing"], 0);
+        assert_eq!(
+            consume(root, &mut spool, &all, Some(&filter))?["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        write!(spool, "{}", &wanted[10..])?;
+        assert_eq!(
+            consume(root, &mut spool, &all, Some(&filter))?["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(spool.metadata()?.len(), 0);
+        write!(spool, "{}", wanted.repeat(401))?;
+        consume(root, &mut spool, &all, Some(&filter))?;
+        fs::rename(&root_log, root.join("rotated"))?;
+        let mut fresh = open()?;
+        write!(fresh, "{wanted}")?;
+        let rotated = consume(root, &mut fresh, &all, Some(&filter))?;
+        assert_eq!(rotated["missing"], 1);
+        assert_eq!(rotated["events"].as_array().unwrap().len(), 1);
+        write!(fresh, "{{")?;
+        assert_eq!(
+            consume(root, &mut fresh, &all, Some(&filter))?["events"],
+            json!([])
+        );
+        fs::rename(&root_log, root.join("fragment"))?;
+        let mut next = open()?;
+        write!(next, "{wanted}")?;
+        let after = consume(root, &mut next, &all, Some(&filter))?;
+        assert_eq!(after["missing"], 1);
+        assert_eq!(after["events"].as_array().unwrap().len(), 1);
+        assert_eq!(consume(root, &mut next, &all, Some(&filter))?["missing"], 0);
+        write!(next, "{}\n{wanted}", "x".repeat(1024 * 1024))?;
+        let rotated = consume(root, &mut next, &all, Some(&filter))?;
+        assert_eq!(rotated["missing"], 1);
+        assert_eq!(rotated["events"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn both_gateways_retain_only_observed_metadata_and_drop_header_claims() {
         let mut routes = routes();
-        let event=parse(&json!({"request":{"proto":"HTTP/2","method":"GET","host":"app.example.org:443","remote_ip":"192.0.2.31","remote_port":"9123","uri":"/secret?x=sample","client_ip":"203.0.113.12"},"status":502,"duration":0.012}).to_string(),&routes,false).unwrap();
+        let event=parse(&json!({"ts":now(),"request":{"proto":"HTTP/2","method":"GET","host":"app.example.org:443","remote_ip":"192.0.2.31","remote_port":"9123","uri":"/secret?x=sample","client_ip":"203.0.113.12"},"status":502,"duration":0.012}).to_string(),&routes,false).unwrap();
         assert_eq!(event.client, "192.0.2.31");
         assert_eq!(event.status, 502);
         assert!(event.upstream.is_none());
         assert_eq!(event.instance, "shop:prod");
         assert!(!json!(event).to_string().contains("secret"));
-        let row = json!({"RequestHost":"app.example.org","RequestMethod":"HEAD","ClientAddr":"192.0.2.42:1500","ClientHost":"malicious","OriginStatus":404,"DownstreamStatus":404,"ServiceAddr":"127.0.0.1:8080","Duration":1_000_000});
+        let row = json!({"StartUTC":jiff::Timestamp::now().to_string(),"RequestHost":"app.example.org","RequestMethod":"HEAD","ClientAddr":"192.0.2.42:1500","ClientHost":"malicious","OriginStatus":404,"DownstreamStatus":404,"ServiceAddr":"127.0.0.1:8080","Duration":1_000_000,
+            "entryPointName":"secure","RouterName":format!("{}@file",crate::traefik::router_name(&routes["app.example.org"],"secure",""))});
+        let mut row = row;
+        row["RequestPort"] = json!("18080");
         let event = parse(&row.to_string(), &routes, false).unwrap();
+        assert_eq!(event.port, Some(19443));
         assert_eq!(event.peer, "192.0.2.42");
         assert_eq!(event.upstream, Some(404));
         let mut source = row.clone();
@@ -508,10 +826,13 @@ mod tests {
     async fn disabled_reader_needs_no_proxy_service() -> Result<()> {
         let d = tempfile::tempdir()?;
         assert_eq!(
-            handle(d.path(), None, false, false).await?["events"],
+            handle(d.path(), None, false, false, None).await?["events"],
             json!([])
         );
-        assert_eq!(handle(d.path(), Some(false), false, false).await?, true);
+        assert_eq!(
+            handle(d.path(), Some(false), false, false, None).await?,
+            true
+        );
         Ok(())
     }
 

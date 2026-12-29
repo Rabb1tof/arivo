@@ -35,6 +35,7 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     },
   };
   const calls = [];
+  let loseRotation = false;
   const handle = async (r) => {
     const body = r.request().postDataJSON();
     if (body.action === 'list') return r.fulfill({ json: { keys: [key], operations: ops } });
@@ -42,6 +43,7 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     if (body.version !== key.version)
       return r.fulfill({ status: 400, json: { error: 'Ключ изменён. Обновите список ключей.' } });
     key.version++;
+    if (loseRotation && body.action === 'rotate') return r.abort('connectionclosed');
     if (body.policy) {
       key.policy = { ...body.policy, operations: ['node.services'] };
     }
@@ -120,11 +122,19 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     await page.locator('#new-access').waitFor();
     assert.equal(calls[4].version, 6);
     await page.keyboard.press('Escape');
+    loseRotation = true;
     await act(page, 'manage-api').click();
+    await act(page, 'grant-rotate').click();
+    await act(page, 'confirm').click();
+    await page.locator('dialog [role=alert]').filter({ hasText: 'Текущая версия · 8' }).waitFor();
+    assert.equal(await act(page, 'confirm').count(), 0);
+    assert.equal(await page.locator('#new-access').count(), 0);
+    assert.equal(calls.length, 6);
+    await page.locator('dialog [data-action=manage-api]').click();
     await act(page, 'grant-revoke').click();
     await act(page, 'confirm').click();
     await page.locator('#delegation').waitFor();
-    assert.equal(calls[5].version, 7);
+    assert.equal(calls[6].version, 8);
     await page.keyboard.press('Escape');
     await tab.keyboard.press('Escape');
     await require('./late_grant_controls.cjs')(tab, key, ops);

@@ -432,6 +432,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "access-log-clear" => &[("confirm", "boolean", true)],
         "backup-status" => &[
             ("id", "string", false),
+            ("snapshot", "string", false),
             ("offset", "integer", false),
             ("instances_offset", "integer", false),
             ("limit", "integer", false),
@@ -579,8 +580,16 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("expected", "object", false),
             ("expected_revision", "string", false),
         ],
-        "cleanup-preview" => &[("only", "strings", false), ("policy", "object", false)],
-        "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
+        "cleanup-preview" => &[
+            ("only", "strings", false),
+            ("policy", "object", false),
+            ("cursor", "object", false),
+        ],
+        "cleanup-run" => &[
+            ("confirmed", "string", true),
+            ("only", "strings", false),
+            ("cursor", "object", false),
+        ],
         "release-track" => &[("track", "string", true)],
         "start-release" => &[
             ("track", "string", false),
@@ -897,12 +906,16 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "package-install-plan" | "package-install" => {
             fields["component"] = json!({"type":"string","enum":crate::packages::COMPONENTS});
         }
+        "cleanup-preview" | "cleanup-run" => {
+            fields["cursor"] = json!({"type":"object","description":"Для продолжения просмотра передайте next_cursor из предыдущей страницы без изменений. При подтверждении используйте cursor и confirmed проверенной страницы. После удаления начните просмотр заново."});
+        }
         "app-update-stop" => {
             fields["intent"] = json!({"type":"string","enum":["pause","cancel"],"description":"Приостановить или явно завершить очередь после паузы. Используйте generation из app-update-status."});
         }
         "backup-status" => {
             fields["instances_offset"] = json!({"type":"integer","minimum":0,"description":"Список instances с id, count, latest, checked, protected. Перейдите к next_instances_offset, пока значение не равно null."});
             fields["id"] = json!({"type":"string","description":"Инстанс для списка копий в формате проект:инстанс. В instances перечислены доступные инстансы с архивами, в том числе удалённые."});
+            fields["snapshot"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"При указанном id найдите один снимок по полному номеру. Сверьте destination с исходной версией настроек хранилища."});
             fields["offset"] = json!({"type":"integer","minimum":0,"description":"Ответ содержит items, offset, total и next_offset. Последняя страница возвращает null в next_offset. При backup_protocol=2 поле items[].lineage различает одноимённые установки. retention_pending означает сбой очистки, он не отменяет результат восстановления."});
             fields["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
         }

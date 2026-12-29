@@ -160,25 +160,72 @@ struct Rule {
     since: Option<i64>,
     last_sample: i64,
     #[serde(default)]
+    disk_sample: Option<DiskSample>,
+    #[serde(default)]
     missing: bool,
     last_fired: i64,
+    #[serde(default)]
+    last_test: i64,
     latch: Option<String>,
     pending: Option<Reservation>,
     /// Information about current observation is separate from the last action.
     reason: String,
     last: Value,
 }
+#[derive(Clone, Serialize, Deserialize)]
+struct DiskSample {
+    at: i64,
+    boot: String,
+}
+
+impl DiskSample {
+    fn read(data: &Value, at: i64) -> Result<Self> {
+        let summary = data["ts"].as_i64().context("Нет времени измерения")?;
+        // A fresh overview can contain the very same cached host measurement.
+        // Only a native measurement without a host report uses the outer ts.
+        let measured = if data["filesystems"].is_null() {
+            summary
+        } else {
+            data["filesystems"]["ts"]
+                .as_i64()
+                .context("Нет времени замера диска")?
+        };
+        ensure!(
+            summary.abs_diff(at) <= 180
+                && measured.abs_diff(at) <= 180
+                && measured <= summary.saturating_add(10),
+            "Нет свежего замера диска"
+        );
+        Ok(Self {
+            at: measured,
+            boot: field(&data["host"], "boot_id").into(),
+        })
+    }
+}
+
 struct Sample {
     active: bool,
+    disk: Option<DiskSample>,
     key: String,
     reason: String,
     allowed: bool,
 }
 impl Rule {
+    fn still_active(&self, sample: &Sample) -> bool {
+        sample.active
+            && sample.allowed
+            && self.latch.as_ref() == Some(&sample.key)
+            && match (&self.disk_sample, &sample.disk) {
+                (Some(previous), Some(now)) => previous.boot == now.boot && now.at >= previous.at,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     fn public(&self) -> Value {
         json!({"id":self.id,"name":self.spec.name,"node":self.node,"rule":self.spec,
             "generation":self.generation,"paused":self.paused,"since":self.since,"last_sample":self.last_sample,
-            "last_fired":self.last_fired,"reason":self.reason,"last":self.last,
+            "last_fired":self.last_fired,"last_test":self.last_test,"reason":self.reason,"last":self.last,
             "author":self.author.name,"pending":self.pending.as_ref().map(|p|p.operation),"description":self.spec.description()})
     }
     fn retired(&self) -> Value {
@@ -200,8 +247,35 @@ impl Rule {
             self.since = None;
         }
         self.last_sample = at;
-        self.missing = false;
         self.reason = sample.reason.clone();
+        let measured = if let Some(reading) = &sample.disk {
+            match self.disk_sample.as_ref() {
+                Some(prev) if prev.boot == reading.boot && prev.at == reading.at => {
+                    if at.saturating_sub(reading.at) > 90 {
+                        self.since = None;
+                    }
+                    self.reason.push_str(" · нет нового замера диска");
+                    return false;
+                }
+                Some(prev) if prev.boot == reading.boot && prev.at > reading.at => {
+                    self.since = None;
+                    self.reason.push_str(" · время замера вернулось назад");
+                    return false;
+                }
+                Some(prev) if prev.boot == reading.boot && reading.at.abs_diff(prev.at) <= 90 => {}
+                Some(_) => {
+                    self.since = None;
+                    self.reason
+                        .push_str(" · перерыв в измерениях диска, отсчёт начат заново");
+                }
+                None => self.since = None,
+            }
+            self.disk_sample = Some(reading.clone());
+            reading.at
+        } else {
+            at
+        };
+        self.missing = false;
         if !sample.active {
             self.latch = None;
             self.since = None;
@@ -215,17 +289,22 @@ impl Rule {
             self.since = None;
             self.latch = None;
         }
-        let since = *self.since.get_or_insert(at);
-        if at - since < i64::from(self.spec.delay) * 60 {
+        let since = *self.since.get_or_insert(measured);
+        if measured.saturating_sub(since) < i64::from(self.spec.delay) * 60 {
             self.reason.push_str(" · идёт ожидание");
             return false;
         }
-        if self.last_fired > 0 && at - self.last_fired < i64::from(self.spec.cooldown) * 60 {
+        let last = if self.spec.dry_run {
+            &mut self.last_test
+        } else {
+            &mut self.last_fired
+        };
+        if *last > 0 && at - *last < i64::from(self.spec.cooldown) * 60 {
             self.reason.push_str(" · не истёк интервал");
             return false;
         }
         self.latch = Some(sample.key.clone());
-        self.last_fired = at;
+        *last = at;
         self.generation += 1;
         true
     }
@@ -336,6 +415,7 @@ pub(super) async fn describe(
 async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
     let host = target(s, node).await?;
     ensure!(host["online"] == true, "Нет связи с сервером");
+    let mut disk = None;
     let (active, key, reason, allowed) = match spec.signal.as_str() {
         "service" => {
             let inventory = command(s, node, "services", json!({"refresh":true})).await?;
@@ -395,11 +475,7 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
                 .filter(|v| *v > 0)
                 .context("Нет данных корневого раздела сервера (/)")?;
             let used = data["disk"].as_u64().context("Нет показаний диска")?;
-            let stamp = data["ts"].as_i64().unwrap_or_default();
-            ensure!(
-                (now() - 180..=now() + 180).contains(&stamp),
-                "Нет свежего замера диска"
-            );
+            disk = Some(DiskSample::read(&data, now())?);
             let percent = (u128::from(used) * 100 / u128::from(capacity)).min(100);
             (
                 percent >= u128::from(spec.threshold),
@@ -430,6 +506,7 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
     };
     Ok(Sample {
         active,
+        disk,
         key,
         reason,
         allowed: allowed || spec.action == "notify",
@@ -458,7 +535,7 @@ pub(in crate::api) async fn check_proposal(s: &Web, id: Uuid, generation: u64) -
     r.spec.permission(s, &r.node).await?;
     let live = sample(s, &r.node, &r.spec).await?;
     ensure!(
-        live.active && live.allowed && r.latch.as_ref() == Some(&live.key),
+        r.still_active(&live),
         "Условие больше не выполняется или право отозвано"
     );
     Ok(())
@@ -563,10 +640,7 @@ async fn act(s: &Web, r: &Rule, pending: &Reservation) -> Result<Firing> {
     ensure!(!ask || pending.approval, "Изменились условия подтверждения");
     r.spec.permission(s, &r.node).await?;
     let live = sample(s, &r.node, &r.spec).await?;
-    ensure!(
-        live.active && live.allowed && r.latch.as_ref() == Some(&live.key),
-        "Условие или разрешение изменилось"
-    );
+    ensure!(r.still_active(&live), "Условие или разрешение изменилось");
     if pending.approval {
         let (operation, data) = if r.spec.action == "cleanup" {
             let rules = command(s, &r.node, "cleanup-policy", json!({})).await?;
@@ -575,6 +649,10 @@ async fn act(s: &Web, r: &Rule, pending: &Reservation) -> Result<Firing> {
                 "Режим отчёта запрещает очистку"
             );
             let plan = command(s, &r.node, "cleanup-preview", json!({})).await?;
+            ensure!(
+                plan["incomplete"] != true,
+                "Просмотр неполный. Проверьте остальные файлы в разделе очистки"
+            );
             if plan["count"] == 0 {
                 return Ok(Firing::Completed("Подходящих объектов для очистки нет"));
             }
@@ -921,8 +999,10 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
                 paused: false,
                 since: None,
                 last_sample: 0,
+                disk_sample: None,
                 missing: false,
                 last_fired: 0,
+                last_test: 0,
                 latch: None,
                 pending: None,
                 reason: String::new(),
@@ -950,6 +1030,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         r.generation += 1;
         r.since = None;
         r.last_sample = 0;
+        r.disk_sample = None;
         r.missing = false;
         r.latch = None;
         r.reason = "Ожидаем проверку".into();
@@ -1065,8 +1146,10 @@ mod tests {
                 ..Default::default()
             },
             last_sample: 0,
+            disk_sample: None,
             missing: false,
             last_fired: 0,
+            last_test: 0,
             since: None,
             latch: None,
             reason: String::new(),
@@ -1178,11 +1261,106 @@ mod tests {
     fn signal(active: bool) -> Sample {
         Sample {
             active,
+            disk: None,
             allowed: true,
             key: "stopped".into(),
             reason: "Fixture".into(),
         }
     }
+    #[test]
+    fn cached_storage_cannot_extend_a_disk_alarm_or_rearm_it() -> Result<()> {
+        let disk = |active, overview, at, boot| -> Result<_> {
+            let data = json!({"ts":overview, "filesystems":{"ts":at},"host":{"boot_id":boot}});
+            Ok(Sample {
+                disk: Some(DiskSample::read(&data, overview)?),
+                ..signal(active)
+            })
+        };
+        let mut r = rule();
+        r.spec.signal = "disk".into();
+        assert!(!r.observe(&disk(true, 1000, 1000, "a")?, 1000));
+        assert!(!r.observe(&disk(true, 1060, 1000, "a")?, 1060));
+        let mut r: Rule = serde_json::from_slice(&serde_json::to_vec(&r)?)?;
+        assert!(!r.observe(&disk(true, 1120, 1000, "a")?, 1120));
+        assert!(r.since.is_none() && r.reason.contains("нет нового"));
+        assert!(disk(true, 1181, 1000, "a").is_err());
+        assert!(!r.observe(&disk(true, 1180, 1180, "a")?, 1180));
+        assert!(!r.observe(&disk(true, 1240, 1240, "a")?, 1240));
+        assert!(!r.observe(&disk(true, 1300, 1300, "b")?, 1300));
+        assert!(r.reason.contains("перерыв в измерениях"));
+        assert!(!r.observe(&disk(true, 1360, 1299, "b")?, 1360));
+        assert!(!r.observe(&disk(true, 1420, 1420, "b")?, 1420));
+        assert!(r.reason.contains("перерыв в измерениях"));
+        assert!(!r.observe(&disk(false, 1480, 1480, "b")?, 1480));
+        assert!(r.since.is_none());
+        assert!(!r.observe(&disk(true, 1540, 1540, "b")?, 1540));
+        assert!(!r.observe(&disk(true, 1600, 1600, "b")?, 1600));
+        assert!(r.observe(&disk(true, 1660, 1660, "b")?, 1660));
+        assert!(r.still_active(&disk(true, 1660, 1660, "b")?));
+        assert!(!r.still_active(&disk(true, 1660, 1660, "c")?));
+        assert!(!r.observe(&disk(false, 1670, 1660, "b")?, 1670));
+        assert!(r.latch.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_saved_test_never_spends_or_resets_the_working_notification_interval() -> Result<()> {
+        let (_dir, s, _socket) = super::super::super::jobs::guards::fixture().await?;
+        let db = &s.node.db;
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true}},
+            "rules":{"local":{"routes":{"load":["mail"]}}}}),
+        )
+        .await?;
+        let owner = rule().author;
+        let publish = |used, at| {
+            let mut snap = crate::metrics::Snapshot {
+                ts: at,
+                ..Default::default()
+            };
+            snap.host.capacity = 100;
+            snap.usage.disk = Some(used);
+            s.node
+                .metrics
+                .latest
+                .send_replace(std::sync::Arc::new(snap));
+        };
+        let count = async || {
+            db.run(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM deliveries WHERE channel='mail'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+        };
+        let mut current = json!({});
+        for (i, dry) in [true, false, false].into_iter().enumerate() {
+            let ts = now() - 15 + i as i64 * 4;
+            let spec = json!({"name":"Disk","signal":"disk","action":"notify","threshold":90,
+                "delay":0,"cooldown":60,"dry_run":dry});
+            let query =
+                |r: &Value| json!({"node":"local","id":r["id"],"generation":r["generation"]});
+            publish(50, ts);
+            let mut edit = query(&current);
+            edit["rule"] = spec;
+            let saved = call(&s, owner.clone(), "trigger-save", edit).await?;
+            let normal = call(&s, owner.clone(), "trigger-check", query(&saved)).await?;
+            assert!(normal["since"].is_null());
+            publish(95, ts + 1);
+            current = call(&s, owner.clone(), "trigger-check", query(&normal)).await?;
+            assert_eq!(count().await?, i64::from(!dry));
+            assert_eq!(
+                field(&current, "reason").contains("не истёк интервал"),
+                i == 2
+            );
+            assert_eq!(current["last"]["status"], if dry { "test" } else { "done" });
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_a_continuous_signal_with_recovery_can_fire_again() -> Result<()> {
         let mut r = rule();
