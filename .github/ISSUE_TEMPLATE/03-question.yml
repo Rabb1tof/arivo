@@ -1,0 +1,26 @@
+name: Вопрос по настройке
+description: Помощь с установкой, подключением сервера, прокси или запуском приложений.
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Это публичное обсуждение. Замените домены на `example.com`, скройте адреса, ключи и коды подключения.
+        Не прикладывайте файлы `.env`, базы данных и резервные копии.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Что вы хотите настроить?
+      description: Опишите задачу и шаг, на котором нужна помощь.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Версия Arivo и окружение
+      description: Укажите ОС, способ установки и режим прокси, если они известны.
+      placeholder: "0.3.3, Ubuntu 24.04, нативная установка, без прокси"
+  - type: textarea
+    id: attempts
+    attributes:
+      label: Что вы уже пробовали и какой получили результат?

@@ -1,0 +1,28 @@
+name: Предложение
+description: Новая возможность или улучшение существующего сценария.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Проверьте [открытые предложения](https://github.com/Rabb1tof/arivo/issues?q=is%3Aissue%20is%3Aopen%20label%3Aenhancement).
+        Для примеров используйте вымышленные адреса и данные.
+  - type: textarea
+    id: need
+    attributes:
+      label: Какую задачу вы решаете?
+      description: Опишите конкретный случай. Что приходится делать вручную или где возникает сложность?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Как должен выглядеть результат?
+      description: Приведите пример действия в панели, CLI или API и объясните, как проверить результат.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Какие варианты вы уже пробовали?
+      description: Если есть обходной путь, расскажите, в чём его ограничения.

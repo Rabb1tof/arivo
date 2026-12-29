@@ -1,0 +1,22 @@
+name: Документация
+description: Ошибка в инструкции, неработающая ссылка или недостающий шаг.
+labels: [documentation]
+body:
+  - type: input
+    id: page
+    attributes:
+      label: Страница и раздел
+      description: Дайте ссылку на руководство или укажите файл, заголовок и версию Arivo.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Что нужно уточнить?
+      description: Опишите, где инструкция расходится с поведением Arivo. Уберите из примеров реальные адреса и секреты.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Как бы вы исправили этот фрагмент?
