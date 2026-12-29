@@ -91,6 +91,33 @@ class Workflow(PanelCase):
         self.api(granted,"care-plan",403, servers=[dict(node="local",services=["docker:other"])])
         self.api(granted,"care-options",403,node="other")
 
+    def test_profile_keeps_concurrent_retention_change_between_steps(self):
+        profile = self.panel("profile-save",settings=dict(name="Retention",minutes=5,retention=14))
+        target = dict(node="local",id=profile["id"])
+        for days in (60, 30, 14):
+            self.owner.node("save-storage",operation(minutes=1))
+            self.owner.node("save-cleanup",operation(policy=dict(mode="report",days=[30]*4)))
+            review = self.panel("profile-review",**target)
+            changed = str(uuid.uuid4())
+            # Commit a competing edit as soon as the first step is persisted.
+            with sqlite3.connect(self.db) as db:
+                db.execute(f"""CREATE TRIGGER change_retention AFTER UPDATE OF v ON kv WHEN NEW.k='flush'
+                    BEGIN
+                        UPDATE kv SET v=json_set(v,'$.days',json('{json.dumps([days]*4)}')) WHERE k='cleanup';
+                        UPDATE kv SET v='"{changed}"' WHERE k='cleanup-revision';
+                    END""")
+            try:
+                result = self.panel("profile-apply",400,**target,plan=review["plan"],created=review["created"],
+                                    only=["metrics","retention"],confirm=True)
+                self.assertIn("Уже проверено · 1",result["error"])
+                self.assertEqual(self.owner.node("storage")["minutes"],5)
+                current = self.owner.node("cleanup-policy")
+                self.assertEqual(current["revision"],changed)
+                self.assertEqual(current["policy"]["days"],[days]*4)
+            finally:
+                with sqlite3.connect(self.db) as db:
+                    db.execute("DROP TRIGGER change_retention")
+
     def test_profile_local_exceptions_drift_and_stale_review(self):
         settings = dict(name="Workers", minutes=5,retention=35,thresholds=[80,85,90],proxy="caddy",
                         managed_ssh=True,backup=dict(cron="0 5 * * 1",zone="UTC",verify=True),
@@ -426,6 +453,23 @@ class Controlled(PanelCase):
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
         self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+
+    def test_failed_cleanup_commit_and_replay_cannot_enable_deletion(self):
+        before = self.owner.node("cleanup-policy")
+        for table, condition in [("kv", "NEW.k='cleanup-since'"), ("events", "NEW.kind='cleanup'")]:
+            change = operation(policy=before["policy"] | dict(mode="auto"),expected_revision=before["revision"])
+            with sqlite3.connect(self.db) as db:
+                db.execute(f"""CREATE TRIGGER reject_policy BEFORE INSERT ON {table} WHEN {condition}
+                    BEGIN SELECT RAISE(FAIL,'write unavailable'); END""")
+            self.owner.node("save-cleanup",change,400)
+            with sqlite3.connect(self.db) as db:
+                db.execute("DROP TRIGGER reject_policy")
+            self.owner.node("save-cleanup",change,400)
+            current = self.owner.node("cleanup-policy")
+            self.assertEqual(current["revision"],before["revision"])
+            self.assertEqual(current["policy"],before["policy"])
+            self.assertIsNone(current["schedule"]["next"])
+            self.assertIsNone(current["schedule"]["active_since"])
 
     def test_log_rotation_is_read_only_scoped_and_excluded_from_old_grants(self):
         requests = []

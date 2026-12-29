@@ -79,7 +79,14 @@ fn old_releases_exclude_current_previous_and_three_latest_even_after_rollback() 
         assert!(remove_native(folder).is_err());
     }
     let mut protected = 0;
-    let keep = discover_files(root, &applications, &rules, &mut vec![], &mut protected)?;
+    let keep = discover_files(
+        root,
+        &applications,
+        &rules,
+        &mut vec![],
+        &mut protected,
+        &mut Positions::default(),
+    )?;
     assert!(keep.is_empty());
     assert_eq!(protected, 2);
     for folder in [&old_work, &interrupted] {
@@ -291,6 +298,86 @@ async fn a_saved_revision_retires_both_manual_approvals_and_a_late_auto_job_neve
 }
 
 #[tokio::test]
+async fn cleanup_continues_after_ten_thousand_recent_files_and_binds_the_page() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let archives = root.join("archives");
+    fs::create_dir(&archives)?;
+    for i in 0..10_003 {
+        fs::File::create(archives.join(format!("{i}.log.gz")))?;
+    }
+    // Use this filesystem's iteration order, independent of inode or name sort.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400);
+    for file in fs::read_dir(&archives)?.skip(10_000) {
+        fs::File::open(file?.path())?.set_modified(old)?;
+    }
+    let rules = Policy::default();
+    let first = execute(root, rules.clone(), None).await?;
+    assert_eq!(first["count"], 0);
+    assert_eq!(first["incomplete"], true);
+    let mut more = rules.clone();
+    more.cursor = Some(serde_json::from_value(first["next_cursor"].clone())?);
+    assert!(Policy::submitted(&json!(more)).is_err());
+    let second = execute(root, more.clone(), None).await?;
+    assert_eq!(second["count"], 3);
+    assert_eq!(second["incomplete"], false);
+    assert!(second["next_cursor"].is_null());
+    let confirm = Some(field(&second, "confirmed").to_owned());
+    assert!(execute(root, rules.clone(), confirm.clone()).await.is_err());
+    let mut changed = more.clone();
+    changed.days[0] += 1;
+    assert!(execute(root, changed, None).await.is_err());
+    let id = field(&second["items"][0], "id").to_owned();
+    let picked = selected(root, more.clone(), None, Some(vec![id.clone()])).await?;
+    assert_eq!(picked["snapshot"], second["confirmed"]);
+    let done = selected(
+        root,
+        more.clone(),
+        Some(field(&picked, "confirmed").into()),
+        Some(vec![id]),
+    )
+    .await?;
+    assert_eq!(done["count"], 1);
+    assert!(execute(root, more, confirm).await.is_err());
+    assert_eq!(fs::read_dir(archives)?.count(), 10_002);
+    Ok(())
+}
+
+#[tokio::test]
+async fn report_continuation_exhausts_displayed_candidates_before_seeking_further() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let cache = root.join("cache");
+    fs::create_dir(&cache)?;
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400);
+    let mut created = 0;
+    for total in [1001, 10_001] {
+        for i in created..total {
+            fs::File::create(cache.join(format!("{i}.tmp")))?.set_modified(old)?;
+        }
+        created = total;
+        let mut policy = Policy {
+            mode: "report".into(),
+            ..Default::default()
+        };
+        let mut seen = BTreeSet::new();
+        for page in 0..=total / 1000 {
+            let preview = execute(root, policy.clone(), None).await?;
+            let entries = preview["items"].as_array().unwrap();
+            assert_eq!(entries.len(), if page == total / 1000 { 1 } else { 1000 });
+            for entry in entries {
+                assert!(seen.insert(field(entry, "id").to_owned()));
+            }
+            policy.cursor = serde_json::from_value(preview["next_cursor"].clone())?;
+            assert_eq!(preview["incomplete"], policy.cursor.is_some());
+        }
+        assert!(policy.cursor.is_none());
+        assert_eq!(seen.len(), total);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn selected_preview_binds_all_candidates_policy_and_exact_subset() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -396,6 +483,44 @@ async fn save_during_preview(
         Ok::<_, anyhow::Error>(())
     };
     Ok(tokio::try_join!(save, permission)?.0)
+}
+
+#[tokio::test]
+async fn rejected_cleanup_audit_leaves_no_schedule_for_the_next_tick() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("audit.sock");
+    let server = UnixListener::bind(&socket)?;
+    let store = Store::open(&dir.path().join("state.db"))?;
+    let node = Node::new(store.clone(), dir.path().into(), Some(socket));
+    let policy = Policy {
+        mode: "auto".into(),
+        weekday: 0,
+        ..Default::default()
+    };
+    store
+        .run(|db| {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER reject_cleanup BEFORE INSERT ON events
+            WHEN NEW.kind='cleanup' BEGIN SELECT RAISE(FAIL,'audit unavailable'); END;",
+            )?;
+            Ok(())
+        })
+        .await?;
+    let error = save_during_preview(&node, &server, &policy, true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("audit unavailable"));
+    store
+        .run(|db| {
+            db.execute_batch("DROP TRIGGER reject_cleanup")?;
+            Ok(())
+        })
+        .await?;
+    let next = policy.slot(now()).unwrap() + 86400;
+    tokio::time::timeout(std::time::Duration::from_secs(2), node.cleanup_at(next)).await??;
+    assert_eq!(node.cleanup_settings().await?, (Policy::default(), None));
+    assert!(store.load::<i64>("last_cleanup").await?.is_none());
+    Ok(())
 }
 
 #[tokio::test]

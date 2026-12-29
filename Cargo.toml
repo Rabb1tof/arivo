@@ -32,6 +32,7 @@ rand = "0.8"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+rustix = { version = "1.1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

@@ -49,6 +49,13 @@ struct Job {
     last: Value,
     skipped: u32,
 }
+
+enum JobWrite {
+    Progress,
+    Settings(String),
+    Delete,
+}
+
 impl Job {
     fn check_revision(&self, revision: &Value) -> Result<()> {
         ensure!(
@@ -99,21 +106,30 @@ impl Job {
     // Instance removal also edits jobs. Its transaction cannot take the hub
     // scheduler lock while the hub is waiting for a node or an approval.
     async fn save(&self, db: &Store, expected: Option<u64>) -> Result<()> {
+        self.persist(db, expected, JobWrite::Progress).await
+    }
+
+    async fn persist(&self, db: &Store, expected: Option<u64>, change: JobWrite) -> Result<()> {
         let key = self.key();
-        if self.action != "backup" {
-            return db.save(&key, self).await;
-        }
+        let delete = matches!(change, JobWrite::Delete);
+        let message = match change {
+            JobWrite::Progress => None,
+            JobWrite::Settings(message) => Some(message),
+            JobWrite::Delete => Some(format!("{} · Удалено", self.title)),
+        };
+        let event = message.map(|msg| Store::event_writer("schedule", None, msg, Value::Null));
         let job = self.clone();
         db.run(move |db| {
             let tx = db.transaction()?;
             let current = crate::store::get::<Job>(&tx, &key)?;
             ensure!(
                 current.as_ref().map(|j| j.revision) == expected,
-                "Согласие на копирование изменилось. Обновите список заданий"
+                "Задание изменилось. Обновите список заданий"
             );
             // A new local schedule was not in the database yet if deletion
             // finished between the backup review and this transaction.
-            if expected.is_none()
+            if job.action == "backup"
+                && expected.is_none()
                 && job.targets.first().is_some_and(|id| id == "local")
                 && let Some(approval) = &job.backup
             {
@@ -125,7 +141,14 @@ impl Job {
                     crate::backups::RECONFIRM
                 );
             }
-            crate::store::put(&tx, &key, &job)?;
+            if delete {
+                tx.execute("DELETE FROM kv WHERE k=?1", [key])?;
+            } else {
+                crate::store::put(&tx, &key, &job)?;
+            }
+            if let Some(append) = event {
+                append(&tx)?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -348,10 +371,12 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
         j.skipped = prior.skipped;
         j.last = prior.last;
         j.last_slot = prior.last_slot;
-        j.save(db, (!prior.id.is_empty()).then_some(prior.revision))
-            .await?;
-        db.audit("schedule", format!("Сохранено расписание · {}", j.title))
-            .await?;
+        j.persist(
+            db,
+            (!prior.id.is_empty()).then_some(prior.revision),
+            JobWrite::Settings(format!("Сохранено расписание · {}", j.title)),
+        )
+        .await?;
         return Ok(json!(j));
     }
     let id = Uuid::parse_str(text(&data, "id")?)?;
@@ -361,7 +386,8 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
     if let Some(revision) = data.get("revision") {
         job.check_revision(revision)?;
     }
-    match action {
+    let revision = job.revision;
+    let change = match action {
         "job-pause" => {
             let paused = data["paused"]
                 .as_bool()
@@ -371,7 +397,6 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 UNREVIEWED
             );
             if job.paused != paused {
-                let revision = job.revision;
                 job.paused = paused;
                 job.revision = job
                     .revision
@@ -380,34 +405,72 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 if !job.paused {
                     job.next = schedule(&job.cron, &job.zone)?;
                 }
-                job.save(db, Some(revision)).await?;
             }
+            JobWrite::Settings(format!(
+                "{} · {}",
+                job.title,
+                if paused {
+                    "На паузе"
+                } else {
+                    "Включено"
+                }
+            ))
         }
         "job-delete" => {
             ensure!(job.running.is_none(), "Дождитесь завершения задания");
-            db.delete(&key).await?;
+            JobWrite::Delete
         }
         _ => bail!("Неизвестное действие задания"),
-    }
-    db.audit(
-        "schedule",
-        format!(
-            "{} · {}",
-            job.title,
-            if action == "job-delete" {
-                "Удалено"
-            } else if job.paused {
-                "На паузе"
-            } else {
-                "Включено"
-            }
-        ),
-    )
-    .await?;
+    };
+    job.persist(db, Some(revision), change).await?;
     Ok(json!({"ok":true}))
 }
 
-async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> Result<String> {
+#[derive(Debug)]
+struct SkippedScan(&'static str);
+impl std::fmt::Display for SkippedScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for SkippedScan {}
+
+async fn scheduled_scan(s: &Web, j: &Job, id: &str, source: &str) -> Result<Value> {
+    // At most one occurrence per saved job can wait on this node. Manual
+    // scans keep the immediate busy response and other nodes remain independent.
+    let permit = tokio::time::timeout(
+        Duration::from_secs(300),
+        scan_slot(s, id).await.acquire_owned(),
+    )
+    .await
+    .context(SkippedScan(
+        "Проверка пропущена. Сервер занят более пяти минут",
+    ))??;
+    let latest = s.node.db.load::<Job>(&j.key()).await?;
+    ensure!(
+        latest.is_some_and(|job| !job.paused
+            && job.running == j.running
+            && job.revision == j.revision
+            && job.boot == Some(s.maintenance.boot)
+            && job.targets.iter().any(|target| target == id)),
+        SkippedScan("Проверка пропущена. Задание изменено или приостановлено")
+    );
+    let node = target(s, id).await?;
+    ensure!(
+        node["online"] == true && node["control"] == true,
+        "Сервер недоступен для проверки"
+    );
+    scan_reserved(s, id, source, j.notify, permit).await
+}
+
+async fn one(
+    s: &Web,
+    j: &Job,
+    id: &str,
+    minute: i64,
+    deadline: Option<i64>,
+    scheduled: bool,
+) -> Result<String> {
     ensure!(deadline.is_none_or(|end| now() <= end), WINDOW_END);
     let node = target(s, id).await?;
     ensure!(node["online"] == true, "Сервер не в сети");
@@ -569,7 +632,11 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
             } else {
                 &j.source
             };
-            let v = scan(s, id, src, j.notify).await?;
+            let v = if scheduled {
+                scheduled_scan(s, j, id, src).await?
+            } else {
+                scan(s, id, src, j.notify).await?
+            };
             Ok(format!("Проверено компонентов · {}", v["count"]))
         }
         "summary" => {
@@ -620,6 +687,9 @@ async fn one(s: &Web, j: &Job, id: &str, minute: i64, deadline: Option<i64>) -> 
             );
             if v["journal"] == true {
                 result.push_str(" Объём после ротации системного журнала заранее неизвестен.");
+            }
+            if v["incomplete"] == true {
+                result.push_str(" Просмотр неполный. Продолжите проверку в предпросмотре очистки.");
             }
             if j.notify {
                 s.notify
@@ -689,17 +759,26 @@ async fn finalize(s: &Web, j: &Job, run: Uuid, last: Value) {
     }
 }
 
-async fn finish(s: &Web, j: &Job, run: Uuid, at: i64, actor: &str, deadline: Option<i64>) {
+async fn finish(
+    s: &Web,
+    j: &Job,
+    run: Uuid,
+    at: i64,
+    manual_actor: Option<&str>,
+    deadline: Option<i64>,
+) {
+    let actor = manual_actor.unwrap_or("scheduler");
     let mut rows = Vec::new();
     let mut state = "done";
     for id in &j.targets {
-        let result = one(s, j, id, at / 60, deadline).await;
+        let result = one(s, j, id, at / 60, deadline, manual_actor.is_none()).await;
         let ok = result.is_ok();
         let saved = result
             .as_ref()
             .err()
             .and_then(|error| error.downcast_ref::<SavedSnapshot>())
             .map(ToString::to_string);
+        let skipped = result.as_ref().is_err_and(|e| e.is::<SkippedScan>());
         let uncertain = result.as_ref().is_err_and(|e| {
             e.is::<crate::broker::MissingMutationReply>()
                 || e.is::<std::io::Error>()
@@ -708,7 +787,9 @@ async fn finish(s: &Web, j: &Job, run: Uuid, at: i64, actor: &str, deadline: Opt
         });
         let mut message = result.unwrap_or_else(|e| e.to_string().chars().take(240).collect());
         if !ok {
-            state = if j.action == "backup" && matches!(message.as_str(), WINDOW_END | PAUSED) {
+            state = if skipped && state != "failed"
+                || j.action == "backup" && matches!(message.as_str(), WINDOW_END | PAUSED)
+            {
                 "skipped"
             } else if j.action == "backup"
                 && (uncertain
@@ -747,7 +828,7 @@ async fn finish(s: &Web, j: &Job, run: Uuid, at: i64, actor: &str, deadline: Opt
                 "schedule",
                 Some((
                     id,
-                    if actor == "scheduler" {
+                    if manual_actor.is_none() {
                         "scheduler"
                     } else {
                         "user"
@@ -786,6 +867,28 @@ async fn finish(s: &Web, j: &Job, run: Uuid, at: i64, actor: &str, deadline: Opt
     }
 }
 
+async fn notify_skipped(s: &Web, job: &Job, slot: Option<i64>, reason: &str) -> Result<()> {
+    if job.action == "backup"
+        && job.notify
+        && let (Some(slot), Some(node)) = (slot, job.targets.first())
+    {
+        s.notify
+            .scheduled(
+                &s.node.db,
+                node,
+                "urgent",
+                format!("backup-skipped:{}", job.id),
+                json!(slot),
+                format!(
+                    "Пропуск резервной копии · {} · {node} · {reason}",
+                    job.instance
+                ),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 async fn start(
     s: &Web,
     id: &str,
@@ -805,6 +908,7 @@ async fn start(
         UNREVIEWED
     );
     let old = job.skipped;
+    let first_slot = job.next.first().copied();
     let mut missed = 0;
     if job.action == "backup"
         && !manual
@@ -822,43 +926,46 @@ async fn start(
     let deadline = job.deadline(at, manual);
     let Some(run) = job.claim(at, manual, s.maintenance.boot)? else {
         if old != job.skipped {
-            job.save(&s.node.db, Some(job.revision)).await?;
-            s.node
-                .db
-                .audit(
-                    "schedule",
-                    format!(
-                        "Пропуск · {} · предыдущее выполнение не завершено",
-                        job.title
-                    ),
-                )
-                .await?;
+            let reason = format!(
+                "предыдущее выполнение не завершено · пропущено запусков {}",
+                job.skipped - old
+            );
+            job.persist(
+                &s.node.db,
+                Some(job.revision),
+                JobWrite::Settings(format!("Пропуск · {} · {reason}", job.title)),
+            )
+            .await?;
+            drop(_hold);
+            notify_skipped(s, &job, first_slot, &reason).await?;
         }
         return Ok(json!({"state":"skipped"}));
     };
     job.save(&s.node.db, Some(job.revision)).await?;
-    if missed > 0 {
-        let _ = s
-            .node
-            .db
-            .record(
-                "schedule",
-                Some((&job.targets[0], "scheduler", "skipped")),
-                format!(
-                    "{} · пропущено запусков до последнего срока: {}",
-                    job.title, missed
-                ),
-            )
-            .await;
-    }
-    let actor = if manual {
-        Trace::current().login.unwrap_or_else(|| "owner".into())
-    } else {
-        "scheduler".into()
-    };
+    drop(_hold);
+    let actor = manual.then(|| Trace::current().login.unwrap_or_else(|| "owner".into()));
     let worker = s.clone();
     tokio::spawn(Trace::current().scope(async move {
-        finish(&worker, &job, run, at, &actor, deadline).await;
+        if missed > 0 {
+            let reason = format!("пропущено запусков до последнего срока: {missed}");
+            let _ = worker
+                .node
+                .db
+                .record(
+                    "schedule",
+                    Some((&job.targets[0], "scheduler", "skipped")),
+                    format!("{} · {reason}", job.title),
+                )
+                .await;
+            if let Err(e) = notify_skipped(&worker, &job, first_slot, &reason).await {
+                let _ = worker
+                    .node
+                    .db
+                    .audit("error", format!("Уведомление о пропуске копии · {e}"))
+                    .await;
+            }
+        }
+        finish(&worker, &job, run, at, actor.as_deref(), deadline).await;
     }));
     Ok(json!({"state":"running","id":run}))
 }

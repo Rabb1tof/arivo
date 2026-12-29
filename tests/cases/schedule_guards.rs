@@ -740,6 +740,16 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
 #[tokio::test]
 async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
     let (_dir, s, socket) = fixture().await?;
+    s.node
+        .db
+        .save(
+            "channels",
+            &json!({
+                "channels":{"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{"urgent":["webhook"]}}}
+            }),
+        )
+        .await?;
     let at = now() / 60 * 60;
     let due = at - 60;
     let clock = jiff::Timestamp::from_second(due)?.to_zoned(jiff::tz::TimeZone::UTC);
@@ -760,6 +770,7 @@ async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
             running: true,
         }),
         next: Schedule::parse(&cron, "UTC")?.next(old - 60)?,
+        notify: true,
         ..Job::default()
     };
     s.node.db.save(&job.key(), &job).await?;
@@ -772,6 +783,18 @@ async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
     let saved = complete(&s, &job).await?;
     assert_eq!(saved.last["state"], "done");
     assert_eq!(saved.skipped, 2);
+    let key = format!("backup-skipped:{}", job.id);
+    assert_eq!(s.node.db.load::<i64>(&key).await?, Some(old));
+    let message = s
+        .node
+        .db
+        .run(|db| {
+            Ok(db.query_row("SELECT message FROM deliveries", [], |row| {
+                row.get::<_, String>(0)
+            })?)
+        })
+        .await?;
+    assert!(message.contains("пропущено запусков до последнего срока: 2"));
     assert_eq!(saved.next[0], due + 86400);
     assert_eq!(
         start(&s, &job.id, at, false, None).await?["state"],
@@ -867,6 +890,137 @@ async fn removing_a_backup_target_cannot_be_undone_by_an_inflight_edit_or_claim(
 }
 
 #[tokio::test]
+async fn simultaneous_daily_scans_wait_for_the_node_and_respect_pause() -> Result<()> {
+    for pause in [false, true] {
+        let (_dir, s, socket) = fixture().await?;
+        let db = &s.node.db;
+        db.save("check-updates", &false).await?;
+        let at = now() / 60 * 60 + 180;
+        let cron = format!("{} {} * * *", (at / 60) % 60, (at / 3600) % 24);
+        let save = async |action: &str, source: &str| -> Result<Job> {
+            let request = json!({"job":{"title":action, "action":action,"targets":["local"],
+                "zone":"UTC","cron":cron,"source":source}});
+            Ok(serde_json::from_value(
+                manage(&s, "job-save", request).await?,
+            )?)
+        };
+        let inventory = save("inventory", "").await?;
+        let packages = save("updates", "packages").await?;
+        assert_eq!((inventory.next[0], packages.next[0]), (at, at));
+        // This is the same semaphore a running manual scan holds. No sleeps
+        // or assumptions about which of the two workers gets scheduled first.
+        let permit = scan_slot(&s, "local").await.acquire_owned().await?;
+        tick(&s, at / 60).await?;
+        assert!(scan(&s, "local", "inventory", false).await.is_err());
+        if pause {
+            manage(&s, "job-pause", json!({"id":inventory.id, "paused":true})).await?;
+        }
+        let broker = tokio::spawn(async move {
+            let mut scans = 0;
+            while let Ok((mut client, _)) = socket.accept().await {
+                let request: Value =
+                    serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
+                let reply = match field(&request, "op") {
+                    "software" => {
+                        scans += 1;
+                        json!(crate::software::Scan::default())
+                    }
+                    "system_units" | "inventory" => json!([]),
+                    "update" => json!({"configured":false,"current":env!("CARGO_PKG_VERSION")}),
+                    other => bail!("unexpected command {other}"),
+                };
+                result(client, json!({"data":reply})).await?;
+                if scans > 2 {
+                    bail!("extra scan")
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        drop(permit);
+        let inventory = complete(&s, &inventory).await?;
+        let packages = complete(&s, &packages).await?;
+        broker.abort();
+        assert_eq!(
+            inventory.last["state"],
+            if pause { "skipped" } else { "done" },
+            "{}",
+            inventory.last
+        );
+        assert_eq!(inventory.skipped, u32::from(pause));
+        assert_eq!(packages.last["state"], "done", "{}", packages.last);
+        assert_eq!(
+            (inventory.next[0], packages.next[0]),
+            (at + 86400, at + 86400)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_manual_copy_keeps_its_own_result_and_notifies_once_per_missed_slot() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let db = &s.node.db;
+    db.save(
+        "channels",
+        &json!({
+            "channels":{"webhook":{"enabled":true}},
+            "rules":{"local":{"routes":{"urgent":["webhook"]}}}
+        }),
+    )
+    .await?;
+    let at = now() / 60 * 60;
+    let job = Job {
+        id: Uuid::new_v4().to_string(),
+        title: "Nightly".into(),
+        action: "backup".into(),
+        backup: Some(crate::backups::Approval {
+            destination: "d".repeat(64),
+            release: "a".repeat(32),
+            lineage: "b".repeat(32),
+            running: true,
+        }),
+        targets: vec!["local".into()],
+        instance: "first:prod".into(),
+        zone: "UTC".into(),
+        next: vec![at],
+        cron: format!("{} {} * * *", (at / 60) % 60, (at / 3600) % 24),
+        window_minutes: Some(5),
+        notify: true,
+        ..Job::default()
+    };
+    validate(&s, &job).await?;
+    db.save(&job.key(), &job).await?;
+    let run = start(&s, &job.id, at - 1, true, None).await?;
+    let held = next(&socket, "first").await?;
+    for _ in 0..2 {
+        assert_eq!(
+            start(&s, &job.id, at, false, None).await?["state"],
+            "skipped"
+        );
+    }
+    let busy = db.load::<Job>(&job.key()).await?.unwrap();
+    assert_eq!(json!(busy.running), run["id"]);
+    assert_eq!(busy.skipped, 1);
+    assert_eq!(busy.next[0], at + 86400);
+    result(held, json!({"data":{"snapshot":"verified"}})).await?;
+    let ended = complete(&s, &job).await?;
+    assert_eq!(ended.last["state"], "done");
+    assert_eq!(ended.skipped, 1);
+    let count = db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM deliveries WHERE channel='webhook' AND state='waiting'
+         AND message LIKE '%Пропуск резервной копии%first:prod%'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn scheduled_journal_report_does_not_promise_space_before_rotation() -> Result<()> {
     let (_dir, s, server) = fixture().await?;
     let job = Job {
@@ -887,7 +1041,7 @@ async fn scheduled_journal_report_does_not_promise_space_before_rotation() -> Re
         .await
     };
     let (message, _) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::try_join!(one(&s, &job, "local", now() / 60, None), worker)
+        tokio::try_join!(one(&s, &job, "local", now() / 60, None, true), worker)
     })
     .await??;
     assert!(message.contains("42 байт") && message.contains("заранее неизвестен"));

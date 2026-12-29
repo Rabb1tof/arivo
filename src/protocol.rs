@@ -580,8 +580,16 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("expected", "object", false),
             ("expected_revision", "string", false),
         ],
-        "cleanup-preview" => &[("only", "strings", false), ("policy", "object", false)],
-        "cleanup-run" => &[("confirmed", "string", true), ("only", "strings", false)],
+        "cleanup-preview" => &[
+            ("only", "strings", false),
+            ("policy", "object", false),
+            ("cursor", "object", false),
+        ],
+        "cleanup-run" => &[
+            ("confirmed", "string", true),
+            ("only", "strings", false),
+            ("cursor", "object", false),
+        ],
         "release-track" => &[("track", "string", true)],
         "start-release" => &[
             ("track", "string", false),
@@ -897,6 +905,9 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "package-install-plan" | "package-install" => {
             fields["component"] = json!({"type":"string","enum":crate::packages::COMPONENTS});
+        }
+        "cleanup-preview" | "cleanup-run" => {
+            fields["cursor"] = json!({"type":"object","description":"Для продолжения просмотра передайте next_cursor из предыдущей страницы без изменений. При подтверждении используйте cursor и confirmed проверенной страницы. После удаления начните просмотр заново."});
         }
         "app-update-stop" => {
             fields["intent"] = json!({"type":"string","enum":["pause","cancel"],"description":"Приостановить или явно завершить очередь после паузы. Используйте generation из app-update-status."});

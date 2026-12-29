@@ -52,11 +52,13 @@ async fn only_reviewed_inactive_files_are_removed_across_sources() -> Result<()>
     let hash = field(&preview, "confirmed").to_owned();
     {
         let _busy = apt_lock(&host)?;
-        assert!(
-            execute(root, rules.clone(), Some(hash.clone()))
-                .await
-                .is_err()
-        );
+        let error = execute(root, rules.clone(), Some(hash.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::super::Failure>(),
+            Some(super::super::Failure::AptBusy)
+        ));
         assert!(gz.exists() && logs.exists() && apt.exists());
     }
     {
@@ -135,6 +137,30 @@ async fn journal_is_a_separate_operation_not_an_estimate_or_part_of_an_old_sched
             .is_err()
     );
     assert!(rotate(&host, 7).await.is_err());
+    // The test root permits a closed fixture file, but cannot rotate a
+    // system journal. A post-removal failure is not a preflight refusal.
+    let file = expired(&host, "var/log/partial.log.1")?;
+    let partial: Policy =
+        serde_json::from_value(json!({"mode":"auto","selected":[false,false,false,false],
+        "server":{"journal":7,"rotated":7}}))?;
+    let plan = execute(root, partial.clone(), None).await?;
+    assert_eq!(plan["count"], 2);
+    let stale = execute(root, partial.clone(), Some("stale".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale.downcast_ref::<super::super::Failure>(),
+        Some(super::super::Failure::Changed)
+    ));
+    assert!(file.is_file());
+    let err = execute(root, partial, Some(field(&plan, "confirmed").into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<super::super::Failure>(),
+        Some(super::super::Failure::Partial)
+    ));
+    assert!(!file.exists());
     Ok(())
 }
 

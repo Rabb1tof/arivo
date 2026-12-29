@@ -14,7 +14,7 @@ import {
   empty,
   bytes,
 } from './components.js';
-import { state, call, mutate, refresh, go } from './client.js';
+import { state, call, mutate, refresh, go, requestId } from './client.js';
 import { diskPanel, refreshDisks } from './disks.js';
 import {
   categories,
@@ -46,6 +46,8 @@ const statuses = {
   cancelled: 'Отменено',
   skipped: 'Пропущено',
   unknown: 'Требуется сверка',
+  partial: 'Очистка прервана',
+  incomplete: 'Просмотр неполный',
 };
 
 // The durable notification also includes the time, shown separately here.
@@ -249,7 +251,13 @@ export async function cleanup(signal) {
 }
 on('clean-docker', () => go('services', 'docker'));
 on('cleanup-config', () => editRules(policy, supported, revision));
-on('preview-clean', async (_, buttonEl) => {
+on('preview-clean', (_, b) => showPreview(b));
+on('next-clean', (_, b) => {
+  if (!report?.next_cursor || report.node !== state.node)
+    throw Error('Обновите список на выбранном сервере.');
+  return showPreview(b, report.next_cursor);
+});
+async function showPreview(buttonEl, cursor) {
   const node = state.node;
   const before = $('#modal').firstElementChild;
   let preview;
@@ -258,7 +266,7 @@ on('preview-clean', async (_, buttonEl) => {
   buttonEl.textContent = 'Проверяем файлы…';
   $('#available-clean').textContent = 'Ищем файлы, срок хранения которых истёк…';
   try {
-    preview = await call('cleanup-preview', {}, undefined, node);
+    preview = await call('cleanup-preview', cursor ? { cursor } : {}, undefined, node);
   } catch (error) {
     if (!buttonEl.isConnected || node !== state.node) return;
     $('#available-clean').textContent = 'Проверка не завершена. ' + error.message;
@@ -286,10 +294,12 @@ on('preview-clean', async (_, buttonEl) => {
   ) {
     throw Error('Состав или правила изменились. Обновите страницу и проверьте список ещё раз.');
   }
-  report = { ...preview, items, node, selection: 0 };
+  report = { ...preview, items, node, cursor, selection: 0 };
   $('#available-clean').textContent = items.length
     ? summaryBytes(report.bytes, report.journal)
-    : 'Подходящих файлов нет';
+    : report.incomplete || cursor
+      ? 'В этой части подходящих файлов нет'
+      : 'Подходящих файлов нет';
   const selectItems = report.selectable && policy.mode !== 'report' && items.length > 0;
   dialog(
     'Предпросмотр очистки',
@@ -312,7 +322,8 @@ on('preview-clean', async (_, buttonEl) => {
       </div>
       ${report.protected_work ? html`<small>Рабочие каталоги systemd с возможными данными · ${report.protected_work}. Они исключены из очистки.</small>` : ''}
       ${extra(report)}
-      ${report.remaining ? html`<small>Осталось ещё ${report.remaining}. После очистки откройте следующий предпросмотр.</small>` : ''}
+      ${report.incomplete || cursor ? html`<p class="gold">Показана часть списка. Выбор и удаление относятся только к этой странице.</p>` : ''}
+      ${report.remaining ? html`<small>В этой части осталось ещё ${report.remaining}. После удаления начните просмотр заново.</small>` : ''}
       ${items.length && policy.mode === 'report' ? html`<small>В режиме отчёта удаление отключено.</small>` : ''}
       ${selectItems ? html`<label class="cleanFile"><input type="checkbox" data-change="clean-all" checked />Выбрать всё</label>` : ''}
       ${
@@ -330,17 +341,20 @@ on('preview-clean', async (_, buttonEl) => {
                   </label>`,
               )}
             </div>`
-          : empty(
-              'Подходящих файлов нет. Измените источники или срок хранения и повторите проверку.',
-              button('cleanup-config', 'Настроить очистку', { symbol: 'settings' }),
-            )
+          : report.incomplete || cursor
+            ? html`<small>В этой части подходящих файлов нет.</small>`
+            : empty(
+                'Подходящих файлов нет. Измените источники или срок хранения и повторите проверку.',
+                button('cleanup-config', 'Настроить очистку', { symbol: 'settings' }),
+              )
       }
       <div class="actions end">
+        ${report.next_cursor ? button('next-clean', 'Продолжить просмотр') : ''}
         ${button('close', 'Закрыть')}${items.length && policy.mode !== 'report' ? button('remove-files', 'Очистить…', { kind: 'danger' }) : ''}
       </div>
     </div>`,
   );
-});
+}
 const boxes = () => Array.from(document.querySelectorAll('#modal [data-change=clean-one]'));
 function recalculate() {
   report.selection++;
@@ -371,7 +385,10 @@ on('remove-files', async (_, b) => {
     .map((el) => el.value);
   if (snapshot.selectable && !ids.length) throw Error('Выберите хотя бы один объект.');
   const subset = snapshot.selectable && ids.length !== snapshot.items.length;
-  const pick = subset ? { only: ids } : {};
+  const pick = {
+    ...(subset ? { only: ids } : {}),
+    ...(snapshot.cursor ? { cursor: snapshot.cursor } : {}),
+  };
   const chosen = subset ? await call('cleanup-preview', pick, undefined, snapshot.node) : snapshot;
   if (state.node !== snapshot.node) throw Error('Сервер изменился. Откройте предпросмотр заново.');
   if (!b.isConnected || !$('#modal').open || snapshot !== report) return;
@@ -389,18 +406,49 @@ on('remove-files', async (_, b) => {
   const node = state.nodes.find((n) => n.id === snapshot.node);
   const description = html`Сервер · ${node?.name || node?.snapshot?.host?.name || snapshot.node}.
   Выбрано действий · ${chosen.count}. ${summaryBytes(chosen.bytes, chosen.journal)}.
+  ${snapshot.incomplete || snapshot.cursor ? 'Подтверждается только эта часть списка.' : ''}
   ${chosen.journal ? 'В системном журнале это затронет историю всех служб, включая SSH. Удаляются целые архивные файлы по сроку хранения.' : ''}
   Перед удалением состав будет проверен ещё раз. Отменить удаление нельзя.`;
+  const attempt = requestId();
   confirmAction('Подтвердите очистку', description, 'Удалить', async () => {
     if (state.node !== snapshot.node)
       throw Error('Сервер изменился. Откройте предпросмотр заново.');
     if (snapshot !== report || snapshot.selection !== selection)
       throw Error('Выбор изменился. Откройте предпросмотр и сверьте список объектов.');
-    const result = await mutate(
-      'cleanup-run',
-      { confirmed: chosen.confirmed, ...pick },
-      snapshot.node,
-    );
+    if (!files.isConnected || !$('#modal').open) return;
+    let result;
+    try {
+      result = await mutate(
+        'cleanup-run',
+        { confirmed: chosen.confirmed, ...pick },
+        snapshot.node,
+        { requestId: attempt },
+      );
+      if (result?.state === 'unknown') throw Error('Нет подтверждения результата');
+    } catch (error) {
+      if (
+        !files.isConnected ||
+        !$('#modal').open ||
+        snapshot !== report ||
+        state.node !== snapshot.node
+      )
+        return;
+      const uncertain = error.unknownOutcome || !error.apiError || error.status >= 500;
+      dialog(
+        uncertain ? 'Проверьте результат очистки' : 'Очистка не завершена',
+        html`<div class="col" role="alert">
+          <p>
+            ${uncertain ? 'Нет подтверждения результата. Часть действий могла выполниться.' : error.message}
+          </p>
+          <p>
+            Проверьте историю очистки и состояние сервера. Для нового удаления потребуется новый
+            предпросмотр.
+          </p>
+          <div class="actions end">${button('cleanup-verify', 'Обновить состояние')}</div>
+        </div>`,
+      );
+      return;
+    }
     if (
       state.node !== snapshot.node ||
       snapshot !== report ||
@@ -428,4 +476,8 @@ on('remove-files', async (_, b) => {
       </ul>`,
   );
   $('#modal [data-action=confirm]').closest('.actions').before(files);
+});
+on('cleanup-verify', () => {
+  close();
+  refresh();
 });

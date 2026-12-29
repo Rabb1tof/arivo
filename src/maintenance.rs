@@ -641,19 +641,31 @@ async fn notifications(
     Ok(())
 }
 
-pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<Value> {
-    let node = target(s, id).await?;
-    let guard = s
-        .maintenance
-        .scans
-        .lock()
-        .await
+async fn scan_slot(s: &Web, id: &str) -> Arc<Semaphore> {
+    let mut scans = s.maintenance.scans.lock().await;
+    scans.retain(|_, slot| Arc::strong_count(slot) > 1);
+    scans
         .entry(id.to_owned())
         .or_insert_with(|| Arc::new(Semaphore::new(1)))
-        .clone();
-    let _hold = guard
-        .try_acquire()
+        .clone()
+}
+
+pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<Value> {
+    let permit = scan_slot(s, id)
+        .await
+        .try_acquire_owned()
         .context("Уже идёт проверка этого сервера")?;
+    scan_reserved(s, id, source, send, permit).await
+}
+
+async fn scan_reserved(
+    s: &Web,
+    id: &str,
+    source: &str,
+    send: bool,
+    _hold: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Value> {
+    let node = target(s, id).await?;
     ensure!(
         matches!(source, "inventory" | "all" | "apps" | "packages"),
         "Неизвестный источник"
@@ -866,14 +878,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             Ok(json!(true))
         }
         "version-reminder" => {
-            let guard = s
-                .maintenance
-                .scans
-                .lock()
-                .await
-                .entry(id.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(1)))
-                .clone();
+            let guard = scan_slot(s, id).await;
             let _hold = guard
                 .try_acquire()
                 .context("Дождитесь окончания проверки и обновите список")?;

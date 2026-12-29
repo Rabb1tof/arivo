@@ -138,7 +138,7 @@ async function directory(type) {
         <small class="break"
           >${row.role === 'owner' ? 'Управление установкой' : row.policy.targets.map((t) => [title(t.node), t.project, t.instance].filter(Boolean).join(' / ')).join(', ')}</small
         >
-        ${api ? html`<small>${row.policy.zones.map((z) => zones[z] || z).join(' · ')}</small>` : effective(row, groups)}
+        ${api ? html`<small>Версия ${row.version} · ${row.policy.zones.map((z) => zones[z] || z).join(' · ')}</small>` : effective(row, groups)}
         ${
           state.member === row.id || (!api && state.member && row.role === 'owner')
             ? ''
@@ -724,15 +724,35 @@ on('grant-rotate', (id) => {
     async () => {
       const visible = grantWindow($('#modal[open] [data-action=confirm]'));
       if (!visible()) return;
-      secretResult(
-        type,
-        await panel(type, {
+      let result;
+      try {
+        result = await panel(type, {
           id: row.id,
           version: row.version,
           action: api ? 'rotate' : 'reinvite',
-        }),
-        visible,
-      );
+        });
+      } catch (error) {
+        if (!visible()) return;
+        if (!api || (error.apiError && !error.unknownOutcome && error.status < 500)) throw error;
+        // A lost response must not turn a second click into a fresh rotation.
+        const latest = await panel(type, { action: 'list' }).catch(() => null);
+        if (!visible()) return;
+        const current = latest?.keys?.find((key) => key.id === row.id);
+        dialog(
+          'Проверьте ключ API',
+          html`<div class="col" role="alert">
+            <p>Ответ на замену ключа «${row.name}» потерян. Прежняя версия · ${row.version}.</p>
+            <p>
+              ${current ? `Текущая версия · ${current.version}.` : 'Не удалось подтвердить текущую версию.'}
+              Если версия изменилась, получить выданное значение повторно нельзя. Для нового
+              значения замените ключ ещё раз.
+            </p>
+            ${button('manage-api', 'Открыть список ключей')}
+          </div>`,
+        );
+        return;
+      }
+      secretResult(type, result, visible);
     },
   );
 });

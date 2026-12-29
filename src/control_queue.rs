@@ -309,6 +309,7 @@ struct Checked {
     stamp: String,
     revision: String,
     cleanup_revision: Option<String>,
+    job_revision: Option<u64>,
     deadline: Option<i64>,
     review: Value,
     builds: Option<String>,
@@ -613,6 +614,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         stamp: digest(state.to_string()),
         revision: state["review"][1].as_str().unwrap_or_default().into(),
         cleanup_revision: state["cleanup_revision"].as_str().map(str::to_owned),
+        job_revision: state["job"][1].as_u64(),
         deadline,
         review: state["launch"].take(),
         builds: state["builds"].as_str().map(str::to_owned),
@@ -785,6 +787,7 @@ async fn prepare(
         stamp,
         revision,
         cleanup_revision,
+        job_revision,
         mut deadline,
         review,
         builds,
@@ -966,6 +969,9 @@ async fn prepare(
     }
     if op.name == "cleanup-run" {
         let mut query = json!({});
+        if let Some(cursor) = data.get("cursor") {
+            query["cursor"] = cursor.clone();
+        }
         if let Some(only) = data.get("only") {
             query["only"] = only.clone();
         }
@@ -982,6 +988,11 @@ async fn prepare(
             .as_array()
             .context("Требуется предпросмотр очистки")?;
         details["Будет удалено объектов"] = json!(files.len());
+        if preview["incomplete"] == true || data.get("cursor").is_some() {
+            details["Область очистки"] = json!(
+                "Только выбранные объекты этой части списка. Остальные файлы требуют отдельной проверки."
+            );
+        }
         details["Оценка в байтах"] = preview["bytes"].clone();
         let names = files
             .iter()
@@ -1114,6 +1125,18 @@ async fn prepare(
         if state["available"]["hash"] == data["hash"] {
             details["Каталог"] = state["available"]["label"].clone();
         }
+    }
+    // Legacy callers may omit the revision. Pin the reviewed job all the way
+    // through the scheduler lock, even if it changes after the final snapshot.
+    if let Some(revision) = job_revision
+        && matches!(op.name, "job-pause" | "job-run" | "job-delete")
+    {
+        ensure!(
+            data.get("revision")
+                .is_none_or(|v| v.as_u64() == Some(revision)),
+            "Задание изменилось"
+        );
+        data["revision"] = json!(revision);
     }
     if let Some(revision) = cleanup_revision {
         // Compare again while committing on the executor. Another tab can

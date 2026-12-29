@@ -389,6 +389,13 @@ impl Client {
         };
         ensure!(!mutation || reply["unknown"] != true, MissingMutationReply);
         if let Some(e) = reply["error"].as_str() {
+            if matches!(task, Task::AutoCleanup { .. })
+                && let Ok(failure) = serde_json::from_value::<crate::cleanup::Failure>(
+                    reply["cleanup_failure"].clone(),
+                )
+            {
+                bail!(failure);
+            }
             bail!("{e}")
         }
         ensure!(
@@ -443,11 +450,11 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
     if let Err(e) = crate::local_policy::authorize(&task) {
-        return write_packet(
-            socket,
-            &serde_json::to_vec(&json!({"error":e.to_string()}))?,
-        )
-        .await;
+        let mut reply = json!({"error":e.to_string()});
+        if matches!(task, Task::AutoCleanup { .. }) {
+            reply["cleanup_failure"] = json!(crate::cleanup::Failure::Denied);
+        }
+        return write_packet(socket, &serde_json::to_vec(&reply)?).await;
     }
     if let Task::SshTerminal(start) = task {
         return crate::ssh_terminal::serve(socket, root, start).await;
@@ -513,6 +520,9 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
         Ok(data) => json!({"data":data}),
         Err(e) if e.is::<MissingMutationReply>() => {
             json!({"unknown":true,"error":MissingMutationReply.to_string()})
+        }
+        Err(e) if e.is::<crate::cleanup::Failure>() => {
+            json!({"error":e.to_string(),"cleanup_failure":e.downcast_ref::<crate::cleanup::Failure>()})
         }
         Err(e) => json!({"error":e.to_string().chars().take(360).collect::<String>()}),
     };
@@ -818,10 +828,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             confirm,
             deadline,
         } => {
-            ensure!(rules.automatic(), "Автоматическая очистка отключена");
+            ensure!(rules.automatic(), crate::cleanup::Failure::Rejected);
             ensure!(
                 deadline <= crate::now().saturating_add(60),
-                "Неверное время окончания очистки"
+                crate::cleanup::Failure::Rejected
             );
             crate::cleanup::before_deadline(root, rules, Some(confirm), None, Some(deadline)).await
         }

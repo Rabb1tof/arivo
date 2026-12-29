@@ -87,6 +87,15 @@ class Delegation(unittest.TestCase):
         before=self.owner.node("cleanup-policy")
         access=policy(zones=["servers"],rights=["read","change"],mode="ask")
         _, key=self.issue(access)
+        _, review=self.issue(policy(zones=["servers"],rights=["read","delete"],mode="ask"))
+        spec=machine(self.owner,review,"openapi.json")["paths"]
+        tools=machine(self.owner,review,"mcp",dict(jsonrpc="2.0",id=3,method="tools/list"))["result"]["tools"]
+        for action in ("cleanup-preview","cleanup-run"):
+            schema=spec["/nodes/{node}/"+action]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            command=next(t for t in tools if t["name"]=="node_"+action.replace("-","_"))
+            self.assertEqual(schema["properties"]["cursor"],command["inputSchema"]["properties"]["cursor"])
+            self.assertIn("next_cursor",schema["properties"]["cursor"]["description"])
+            self.assertNotIn("cursor",schema["required"])
         path="control/nodes/local/save-cleanup"
         for mode in ["off","report","auto"]:
             settings=before["policy"] | dict(mode=mode,hour=17,minute=47,weekday=0,
@@ -963,6 +972,57 @@ class Delegation(unittest.TestCase):
         proposal = machine(self.owner, key, action, query, 202)
         self.assertEqual(proposal["state"], "pending")
         return key, action, query, dict(id=proposal["operation_id"], approve=True)
+
+    def test_key_rotation_and_its_audit_commit_together(self):
+        identifier, original = self.issue(policy())
+        def current():
+            return self.owner.send("panel/api-keys", {"action":"list"})["keys"][0]
+        before = current()
+        rotate = dict(action="rotate", id=identifier, version=before["version"])
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER reject_rotation BEFORE INSERT ON events
+                WHEN NEW.kind='security' BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
+        failed = self.owner.send("panel/api-keys", rotate, 400)
+        self.assertNotIn("token", failed)
+        self.assertEqual(current(), before)
+        machine(self.owner, original, "control/capabilities")
+        with sqlite3.connect(self.db) as db:
+            db.execute("DROP TRIGGER reject_rotation")
+        issued = self.owner.send("panel/api-keys", rotate)
+        self.assertEqual(current()["version"], before["version"] + 1)
+        self.owner.send("panel/api-keys", rotate, 400)
+        machine(self.owner, original, "control/capabilities", expected=401)
+        machine(self.owner, issued["token"], "control/capabilities")
+        with sqlite3.connect(self.db) as db:
+            for table, field in [("kv", "v"), ("events", "message"), ("operations", "result")]:
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table} WHERE instr({field},?)",
+                                            (issued["token"],)).fetchone()[0], 0)
+
+    def test_schedule_audit_failure_preserves_approved_job_and_its_revision(self):
+        key, action, query, decision = self.pause_plan()
+        self.owner.send("panel/decision", decision)
+        def current():
+            return self.owner.send("panel/jobs")["jobs"][0]
+        paused = current()
+        self.assertTrue(paused["paused"])
+        # Older callers may omit revision. Approval still binds this exact job.
+        resume = operation(id=query["id"], paused=False)
+        proposal = machine(self.owner, key, action, resume, 202)
+        decision = dict(id=proposal["operation_id"], approve=True)
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER reject_schedule BEFORE INSERT ON events
+                WHEN NEW.kind='schedule' BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
+        self.owner.send("panel/decision", decision, 400)
+        self.assertEqual(machine(self.owner, key, action, resume)["state"], "failed")
+        self.assertEqual(current(), paused)
+        self.owner.send("panel/job-save", {"job":paused | {"title":"Edited"}}, 400)
+        self.owner.send("panel/job-delete", {"id":paused["id"]}, 400)
+        self.assertEqual(current(), paused)
+        with sqlite3.connect(self.db) as db:
+            db.execute("DROP TRIGGER reject_schedule")
+        self.owner.send("panel/decision", decision, 400)
+        self.assertEqual(machine(self.owner, key, action, resume)["state"], "failed")
+        self.assertEqual(current(), paused)
 
     def test_decision_audit_failure_never_consumes_or_starts_the_approval(self):
         key, action, query, decision = self.pause_plan()

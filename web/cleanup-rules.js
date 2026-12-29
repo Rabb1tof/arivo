@@ -170,6 +170,8 @@ function invalidate(f) {
   ];
   const missing = required.filter((k) => ctx.enabled && !ctx.enabled.includes(k));
   f.querySelector('#schedule-fields').hidden = mode === 'off';
+  f.elements.at.disabled = mode === 'off';
+  f.elements.weekday.disabled = mode === 'off';
   const clock = f.elements.at.value;
   f.querySelector('#mode-help').textContent =
     (mode !== 'off' && clock
@@ -279,10 +281,11 @@ export function editRules(policy, supported, revision) {
 function collect(f) {
   const { policy } = editors.get(f);
   const data = Object.fromEntries(new FormData(f));
-  const [hour, minute] = data.at.split(':').map(Number);
+  const [hour, minute] =
+    data.mode === 'off' ? [policy.hour, policy.minute] : data.at.split(':').map(Number);
   const draft = {
     mode: data.mode,
-    weekday: Number(data.weekday),
+    weekday: data.mode === 'off' ? policy.weekday : Number(data.weekday),
     hour,
     minute,
     selected: policy.selected.map((_, i) => !!data['pick' + i]),
@@ -330,6 +333,7 @@ async function previewDraft(f, draft) {
     box,
     html`<b>Запланировано действий · ${plan.count}</b>
       <small>${summaryBytes(plan.bytes, plan.journal)}. Файлы пока не удалены.</small>
+      ${plan.incomplete ? html`<p class="gold">Показана только часть файлов. После сохранения правил продолжите проверку в предпросмотре.</p>` : ''}
       ${extra(plan)}
       ${
         plan.count
@@ -341,7 +345,7 @@ async function previewDraft(f, draft) {
             </details>`
           : ''
       }
-      ${auto ? html`<p class="gold">${days[draft.weekday]} · ${timeOf(draft)} МСК. Каждый раз будут удалены все файлы, которые подойдут под эти правила на момент запуска. Дополнительного подтверждения не будет.</p>` : ''}`,
+      ${auto ? html`<p class="gold">${days[draft.weekday]} · ${timeOf(draft)} МСК. Каждый раз будут удалены подходящие файлы из проверенной части списка на момент запуска. Дополнительного подтверждения не будет.</p>` : ''}`,
   );
   if (auto) f.querySelector('[type=submit]').textContent = 'Сохранить автоочистку';
   box.scrollIntoView({ block: 'start' });
