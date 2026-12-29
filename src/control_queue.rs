@@ -762,13 +762,44 @@ pub(super) async fn job_replay(
     bail!(Denied)
 }
 
+fn operation_visible(
+    policy: &crate::permission::Policy,
+    operation: &str,
+    node: &str,
+    target: &str,
+) -> bool {
+    let Some(name) = operation.strip_prefix("node.") else {
+        return true;
+    };
+    if !matches!(
+        name,
+        "deploy"
+            | "lifecycle"
+            | "service-restart"
+            | "service-control"
+            | "bind-domains"
+            | "remove-instance"
+            | "dependency-apply"
+            | "template-apply"
+            | "package-upgrade"
+            | "package-install"
+            | "cleanup-run"
+    ) {
+        return true;
+    }
+    crate::permission::lookup("node", name).is_some_and(|op| {
+        policy.permits(node, target) && policy.mode_for(op, node, target) != Mode::Deny
+    })
+}
+
 pub(super) async fn status(s: &Web, a: &Actor, id: Uuid) -> Result<Value> {
     let record = load(s, id)
         .await?
         .filter(|r| r.actor_id == a.id && r.kind == a.kind)
         .context("Операция не найдена")?;
     ensure!(
-        !job_change(&record.op) || record.job_visible(s, a).await?,
+        operation_visible(&a.policy, &record.op, &record.node, &record.resource)
+            && (!job_change(&record.op) || record.job_visible(s, a).await?),
         "Операция не найдена"
     );
     Ok(record.public(s, record.reads_backup(&a.policy)))
@@ -1699,7 +1730,8 @@ fn inbox_receipts(
                 AND json_extract(v,'$.boot')=?2 AND json_extract(v,'$.expires')>?3 {filter}
             )
             SELECT wanted.k,json_extract(v,'$.actor_id'),json_extract(v,'$.state'),
-                   json_extract(v,'$.boot'),json_extract(v,'$.expires'),CASE WHEN ?4 THEN NULL ELSE v END
+                   json_extract(v,'$.boot'),json_extract(v,'$.expires'),CASE WHEN ?4 THEN NULL ELSE v END,
+                   json_extract(v,'$.op'),json_extract(v,'$.node'),json_extract(v,'$.resource')
               FROM wanted CROSS JOIN kv ON kv.k=wanted.k ORDER BY wanted.k"))?;
     let rows = query.query_map(
         rusqlite::params![
@@ -1718,11 +1750,23 @@ fn inbox_receipts(
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
             ))
         },
     )?;
-    rows.map(|row| {
-        let (key, actor, status, process, expires, body) = row?;
+    let mut visible = Vec::new();
+    for row in rows {
+        let (key, actor, status, process, expires, body, op, node, resource) = row?;
+        if !owner
+            && !member.is_some_and(|m| {
+                m.assignments()
+                    .any(|(_, p)| operation_visible(p, &op, &node, &resource))
+            })
+        {
+            continue;
+        }
         let state = active.state(
             key.trim_start_matches("receipt:"),
             &status,
@@ -1730,13 +1774,13 @@ fn inbox_receipts(
             expires,
             at,
         );
-        Ok(Notice {
+        visible.push(Notice {
             id: format!("{}-{state}", key.trim_start_matches("receipt:")),
             can_decide: owner && viewer.as_ref() != Some(&actor) && state == "pending",
             record: body.as_deref().map(serde_json::from_str).transpose()?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(visible)
 }
 
 fn inbox_events(
@@ -1806,16 +1850,22 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     let selected = field(data, "id").to_owned();
     // Keep visibility, per-state receipt IDs and read markers in the same
     // snapshot. An older view cannot prune a newer tab's acknowledgement.
-    let (records, events, ids, seen, viewer) = s
+    let (records, events, episodes, ids, seen, viewer) = s
         .node
         .db
         .run(move |db| {
             let tx = db.transaction()?;
             let records = inbox_receipts(&tx, &control, viewer.as_ref(), owner, summary)?;
             let events = inbox_events(&tx, summary, owner, viewer.as_ref())?;
+            let episodes = crate::docker_events::notices(&tx, owner, viewer.as_ref())?;
             let ids = events
                 .iter()
                 .map(|event| format!("event-{}", event["id"]))
+                .chain(
+                    episodes
+                        .iter()
+                        .map(|episode| field(episode, "id").to_owned()),
+                )
                 .chain(records.iter().map(|notice| notice.id.clone()))
                 .collect::<BTreeSet<_>>();
             let mut seen = crate::store::get::<BTreeSet<String>>(&tx, &key)?.unwrap_or_default();
@@ -1834,10 +1884,10 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                 _ => bail!("Неизвестное действие с уведомлением"),
             }
             tx.commit()?;
-            Ok((records, events, ids, seen, viewer))
+            Ok((records, events, episodes, ids, seen, viewer))
         })
         .await?;
-    let mut messages = Vec::new();
+    let mut messages = episodes;
     for event in events {
         let id = format!("event-{}", event["id"]);
         if summary {

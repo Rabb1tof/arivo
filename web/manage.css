@@ -1103,3 +1103,68 @@ input[aria-invalid='true'] {
 .release-track .field {
   min-width: 0;
 }
+
+.log-picker {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  max-height: 34dvh;
+  overflow: auto;
+}
+.log-picker > div,
+.log-picker > label {
+  border: 1px solid var(--line);
+  padding: 0 10px;
+  border-radius: 10px;
+  max-width: 100%;
+}
+.log-picker label,
+.log-picker summary {
+  min-height: 40px;
+  align-content: center;
+  cursor: pointer;
+}
+.log-picker input {
+  flex: 0 0 17px;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--identity);
+}
+.log-picker > div:has(input:checked),
+.log-picker > label:has(input:checked) {
+  border-color: var(--identity);
+}
+.log-picker details {
+  padding-left: 12px;
+}
+#log-gaps:empty {
+  display: none;
+}
+#log-gaps {
+  max-height: 15dvh;
+  overflow: auto;
+}
+.projectJournal .line {
+  grid-template-columns: 212px 54px minmax(0, 1fr);
+}
+.projectJournal .line time {
+  font-size: 0.77rem;
+}
+.projectJournal .line > span {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .projectJournal .line {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .projectJournal .line > span {
+    width: 100%;
+  }
+  .log-picker > div,
+  .log-picker > label {
+    width: 100%;
+  }
+}

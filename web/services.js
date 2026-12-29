@@ -57,7 +57,7 @@ import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
-import { logStorage, canExport, openServiceLogs } from './logs.js';
+import { logStorage, canExport, openServiceLogs, composeScope } from './logs.js';
 import { controlButtons, unknownService } from './versions.js';
 import { submitTask } from './deployments.js';
 import { removeButton } from './instance-removal.js';
@@ -535,6 +535,12 @@ on('docker-mode', (id) => {
   paintMode();
   renderList();
 });
+on('group-logs', (id) => {
+  const selected = found(id);
+  if (!selected) return;
+  rememberRow(selected);
+  openServiceLogs(selected.stack, [], composeScope(selected, inventory));
+});
 on('role-logs', (id) => {
   const selected = found(id);
   const group = composeGroups(state.node, inventory.items).groups.find((g) =>
@@ -543,7 +549,11 @@ on('role-logs', (id) => {
   const service = group && [...group.roles.values()].find((r) => r.items.includes(selected));
   if (!service?.name) throw Error('Состав изменился. Обновите список.');
   rememberRow(service.items.find((s) => serviceMatches(s, query)) || selected);
-  openServiceLogs(group.name + ' · ' + service.name, service.items);
+  openServiceLogs(
+    group.name + ' · ' + service.name,
+    service.items,
+    inventory.log_history ? composeScope(selected, inventory, true) : null,
+  );
 });
 on('sync-services', (_, button) => inventoryRefresh.get(button)?.());
 on('service-filter', (id) =>
@@ -767,6 +777,10 @@ function servicePage(route, id, button) {
     return;
   }
   rememberRow(s);
+  if (route === 'logs' && inventory.log_history && s.stack && s.docker?.engine) {
+    openServiceLogs(s.name, [s], composeScope(s, inventory));
+    return;
+  }
   go(route, id, s.docker?.id || '');
 }
 on('service-view', (id, b) => servicePage('workload', id, b));

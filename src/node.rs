@@ -61,13 +61,15 @@ impl Node {
     pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
         let mut metrics = Metrics::new(db.clone());
         metrics.executor = crate::broker::Client(broker.clone());
+        let services = crate::services::Inventory::default();
+        let requests = crate::requests::Journal::with_inventory(services.all.clone());
         Self {
             sync_instances: Arc::new(std::sync::atomic::AtomicBool::new(broker.is_some())),
             metrics,
             db,
             home: Arc::new(home),
             broker: crate::broker::Client(broker),
-            services: Default::default(),
+            services,
             logs: Default::default(),
             operations: Default::default(),
             exports: Default::default(),
@@ -76,7 +78,7 @@ impl Node {
             background_sync: Default::default(),
             checks: Arc::new(Semaphore::new(1)),
             tasks: Default::default(),
-            requests: Default::default(),
+            requests,
             terminals: Default::default(),
         }
     }
@@ -634,6 +636,11 @@ impl Node {
     ) -> Result<Value> {
         let id = key.clone();
         let fingerprint = hash.clone();
+        let subject = crate::tasks::subject(&action, &data).map(|target| (action.clone(), target));
+        let container = data["container"]
+            .as_str()
+            .filter(|v| crate::docker_inventory::valid_id(v))
+            .map(str::to_owned);
         let cached = self
             .db
             .run(move |c| {
@@ -643,6 +650,9 @@ impl Node {
                     rusqlite::params![id, now(), hash],
                 )? == 1
                 {
+                    if let Some((action, target)) = subject {
+                        crate::tasks::reserve(&tx, &id, &action, target, container)?;
+                    }
                     tx.commit()?;
                     return Ok(None);
                 }
@@ -718,7 +728,7 @@ impl Node {
         } else {
             (self.dispatch(&action, data).await, false)
         };
-        let record = match &result {
+        let mut record = match &result {
             Ok(_) if action == "client-issue" => {
                 json!({"ok":{"ok":true,"applied":true,"repeat":true}})
             }
@@ -800,6 +810,7 @@ impl Node {
                 }
             }
         };
+        record["finished"] = json!(now());
         let finished = self.db.finish_operation(key, fingerprint, record).await;
         if result.is_ok()
             || result
@@ -869,6 +880,10 @@ impl Node {
             | "service-log-read" | "docker-logs" => self.service_call(action, data).await,
             "security" => self.security().await,
             "security-summary" => self.db.security_summary().await,
+            "deployment-tasks" if data["recent"] == true => {
+                let active = self.operations.lock().unwrap().keys().cloned().collect();
+                crate::tasks::recent(&self.db, active, self.tasks.list()).await
+            }
             "deployment-tasks" => Ok(json!(self.tasks.list())),
             "disk-overview" | "disk-history" | "disk-scan" | "disk-devices" | "disk-mount-plan"
             | "disk-mount" => crate::disks::call(self, action, data).await,

@@ -1,5 +1,11 @@
 import { shortReference, reference } from './components.js';
-import { html, icon, stamp, empty, button, bytes } from './components.js';
+import { html, icon, stamp, empty, button, bytes, on } from './components.js';
+import { state, go } from './client.js';
+import { allowed } from './member-access.js';
+on('audit-logs', (value) => {
+  const [target, hash, ts] = value.split('~');
+  go('logs', target, hash + '~' + ts + '~events');
+});
 
 const labels = {
   security: 'Arivo',
@@ -35,6 +41,9 @@ const verdicts = {
 };
 const names = {
   running: 'Запущено',
+  container: 'ID контейнера',
+  docker_event: 'Время Docker, нс',
+  operation: 'Квитанция',
   state: 'Состояние',
   release: 'Релиз',
   commit: 'Коммит',
@@ -92,6 +101,15 @@ export function eventList(items) {
   return html`<div class="audit-events">
     ${items.map((row) => {
       const security = row.kind === 'security';
+      const container =
+        row.target?.startsWith('docker:') &&
+        row.changes?.find?.((c) => c.field === 'container')?.after;
+      const link =
+        container &&
+        /^[a-f0-9]{64}$/.test(container) &&
+        (!state.member ||
+          state.access?.role === 'owner' ||
+          allowed('node.service-log-read', '', true));
       const external = ['firewall', 'ssh'].includes(row.kind);
       const denied = ['failed', 'denied', 'blocked'].includes(row.outcome);
       const login = row.login
@@ -161,6 +179,8 @@ export function eventList(items) {
                 </details>`
               : ''
           }
+          ${container ? html`<small>ID ${container.slice(0, 12)} · ${row.actor === 'observed' ? 'Инициатор неизвестен' : 'Действие Arivo'}</small>` : ''}
+          ${link ? button('audit-logs', 'Логи рядом', { id: [row.target, container, row.ts].join('~'), symbol: 'list' }) : ''}
           ${why ? html`<div class="audit-reason">${why}</div>` : ''}
           ${row.kind === 'error' && row.target?.includes(':') && /сборк|собрать Docker|OverlayFS|базовый образ/i.test(why) ? button('download-source', 'Скачать лог последней сборки', { id: 'build:' + row.target, symbol: 'download' }) : ''}
           ${values.length ? html`<small class="audit-meta">${values.join(' · ')}</small>` : security ? html`<small>Данные об источнике не записаны</small>` : ''}

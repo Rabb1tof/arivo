@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-const FORMAT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},"started":{{json .State.StartedAt}},"health":{{with index .State "Health"}}{{json .Status}},"checks":[{{range .Log}}{{json .End}},{{end}}null]{{else}}"none"{{end}},"ports":{{json .NetworkSettings.Ports}},"driver":{{json .HostConfig.LogConfig.Type}},"finished":{{json .State.FinishedAt}},"exit":{{json .State.ExitCode}},"oom":{{json .State.OOMKilled}},"restarts":{{json .RestartCount}},"restart_policy":{{json .HostConfig.RestartPolicy}},"mounts":{{json .Mounts}},"exposed":{{json (index .Config "ExposedPorts")}},"tmpfs":[{{with index .HostConfig "Tmpfs"}}{{range $path,$options := .}}{{json $path}},{{end}}{{end}}null]{{with .Config.Labels}},"oneoff":{{json (index . "com.docker.compose.oneoff")}},"replica":{{json (index . "com.docker.compose.container-number")}},"directory":{{json (index . "com.docker.compose.project.working_dir")}},"files":{{json (index . "com.docker.compose.project.config_files")}}{{end}}}"#;
+const FORMAT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},"started":{{json .State.StartedAt}},"health":{{with index .State "Health"}}{{json .Status}},"checks":[{{range .Log}}{{json .End}},{{end}}null]{{else}}"none"{{end}},"ports":{{json .NetworkSettings.Ports}},"driver":{{json .HostConfig.LogConfig.Type}},"finished":{{json .State.FinishedAt}},"exit":{{json .State.ExitCode}},"oom":{{json .State.OOMKilled}},"restarts":{{json .RestartCount}},"restart_policy":{{json .HostConfig.RestartPolicy}},"mounts":{{json .Mounts}},"addresses":[{{range .NetworkSettings.Networks}}{{json (index . "IPAddress")}},{{json (index . "GlobalIPv6Address")}},{{end}}null],"exposed":{{json (index .Config "ExposedPorts")}},"tmpfs":[{{with index .HostConfig "Tmpfs"}}{{range $path,$options := .}}{{json $path}},{{end}}{{end}}null]{{with .Config.Labels}},"oneoff":{{json (index . "com.docker.compose.oneoff")}},"replica":{{json (index . "com.docker.compose.container-number")}},"directory":{{json (index . "com.docker.compose.project.working_dir")}},"files":{{json (index . "com.docker.compose.project.config_files")}}{{end}}}"#;
 
 pub fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -191,6 +191,14 @@ fn enrich(row: &mut Value, details: &Value) -> bool {
     }
     row["ports"] = json!(bindings);
     row["mounts"] = json!(mounts(details));
+    row["addresses"] = json!(
+        details["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str()?.parse::<std::net::IpAddr>().ok())
+            .collect::<Vec<_>>()
+    );
     for field in ["driver", "restarts", "restart_policy", "replica"] {
         row[field] = details[field].clone();
     }

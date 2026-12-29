@@ -902,6 +902,11 @@ async fn execute(
         ensure!(human.is_some(), Denied);
     }
     let readers = || std::iter::once(p).chain(extra.iter().copied());
+    // Delegated clients get their own permission-checked receipts in the inbox.
+    ensure!(
+        op.name != "deployment-tasks" || data["recent"] != true,
+        Denied
+    );
     if op.name == "nodes" {
         return Ok(Member::visible(&s.fleet.nodes(&s.node).await?, readers()));
     }
@@ -1012,18 +1017,36 @@ async fn execute(
                     event.remove("user_agent_raw");
                     event.remove("user_agent_hidden");
                 }
+                let can_log = permission::lookup("node", "service-log-read").is_some_and(|read| {
+                    readers().any(|grant| {
+                        let instance = field(row, "instance");
+                        grant.permits(node, instance)
+                            && grant.mode_for(read, node, instance) == Mode::Allow
+                            && grant.mode_for(read, node, field(row, "log_target")) == Mode::Allow
+                    })
+                });
                 let instance = field(row, "instance");
                 if instance == "@unknown" {
                     return false;
                 }
-                readers().any(|grant| {
+                let visible = readers().any(|grant| {
                     let mode = grant.mode_for(op, node, instance);
                     grant.permits(node, instance)
                         && (mode == Mode::Allow
                             || (mode == Mode::Ask
                                 && human.is_some()
                                 && grant.mode_for(op, node, "") == Mode::Ask))
-                })
+                });
+                let external = instance.starts_with("@http:docker:");
+                if !can_log && let Some(obj) = row.as_object_mut() {
+                    obj.remove("log_target");
+                    obj.remove("log_container");
+                    if external {
+                        obj.insert("instance".into(), json!("@unknown"));
+                        obj.remove("backend");
+                    }
+                }
+                visible
             });
         }
         "personal-templates" => {

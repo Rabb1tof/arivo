@@ -433,3 +433,21 @@
   display: block;
   margin-bottom: 3px;
 }
+
+.operationButton {
+  position: relative;
+  flex: none;
+}
+@media (max-width: 480px) {
+  .mobilebar .miniNode {
+    max-width: 25vw;
+  }
+}
+@media (max-width: 380px) {
+  .mobilebar .miniNode {
+    max-width: 16vw;
+  }
+  .mobilebar > .row {
+    gap: 4px;
+  }
+}

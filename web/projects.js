@@ -39,7 +39,7 @@ import {
 import { state, call, mutate, go, refresh } from './client.js';
 import { stopMessage } from './infrastructure.js';
 import { nodeName, unavailable } from './targets.js';
-import { logView, logStorage } from './logs.js';
+import { projectJournal, logStorage } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
 import { deploying, pending, currentTask, taskBadge, submitTask } from './deployments.js';
@@ -344,7 +344,7 @@ export async function project(signal) {
   }
   const top = header(p, all, state.route);
   if (state.route === 'dependencies') return dependencies(top, p, signal);
-  if (state.route === 'project-logs') return logView(p.project, p.runtime.targets, top);
+  if (state.route === 'project-logs') return projectJournal(p, top, signal);
   if (state.route === 'branches') return branches(p, all, top, signal);
   if (state.route === 'project-metrics') return metrics(p, top, signal);
   const [gateway] = await Promise.all([serverProxy(signal), refreshClientNode(p, signal)]);
@@ -429,7 +429,7 @@ export async function project(signal) {
               }
             </div>`,
           )}
-          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${p.method === 'systemd' || instanceState(p) === 'running' ? logStorage(p.runtime.targets || []) : ''}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Чтение начинается при открытии и отключается при паузе или скрытии вкладки.')}
+          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${p.method === 'systemd' || instanceState(p) === 'running' ? logStorage(p.runtime.targets || []) : ''}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Для Compose сначала выберите сервисы. Пауза останавливает живые потоки.')}
           ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}${personalButton(p)}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>

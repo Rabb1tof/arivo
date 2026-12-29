@@ -268,6 +268,7 @@ pub(crate) fn parse(
             host: field(&raw, "RequestHost").to_lowercase(),
             protocol: field(&raw, "RequestProtocol").chars().take(16).collect(),
             method: field(&raw, "RequestMethod").chars().take(12).collect(),
+            backend_observed: backend.is_some(),
             backend: backend.map(|a| a.to_string()).unwrap_or_default(),
             status: raw["DownstreamStatus"].as_u64()?.try_into().ok()?,
             upstream: raw["OriginStatus"]
@@ -305,6 +306,7 @@ pub(crate) fn parse(
         event.upstream = status.filter(|n| (100..=599).contains(n));
         if let Ok(target) = field(&raw, "arivo_backend").parse::<SocketAddr>() {
             event.backend = target.to_string();
+            event.backend_observed = true;
         }
     } else {
         event.read_agent(field(&raw, "request_User-Agent"), with_header);

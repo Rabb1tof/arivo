@@ -44,6 +44,7 @@ import { watchBuild } from './reload.js';
 import { ports } from './ports.js';
 import { proxy } from './proxy.js';
 import { initTasks, watchTasks } from './deployments.js';
+import { operationButton } from './operation-center.js';
 import { initChoices } from './choices.js';
 import { applyAppearance, saveAppearance, theme } from './appearance.js';
 import { PlotProbe } from './plot.js';
@@ -330,14 +331,14 @@ function navigation() {
     '#head',
     html`<div class="mobilebar">
         <div class="row">${iconButton('menu', 'Меню', 'list', '', 'ghost mobnav')}${mark()}</div>
-        <div class="row">${nodeLink}${bell()}${themeSwitch()}</div>
+        <div class="row">${nodeLink}${operationButton()}${bell()}${themeSwitch()}</div>
       </div>
       <div class="pagebar">
         <div class="row headleft">
           <h1>${title}</h1>
         </div>
         <div class="row headright">
-          ${state.route === 'overview' && !isRestricted() ? mode : ''}${nodeLink}${bell()}${themeSwitch()}
+          ${state.route === 'overview' && !isRestricted() ? mode : ''}${nodeLink}${operationButton()}${bell()}${themeSwitch()}
         </div>
       </div>`,
   );
@@ -637,7 +638,10 @@ function requestNode(id, hash, input) {
 window.addEventListener('task-open', ({ detail }) =>
   requestNode(
     detail.node,
-    '#' + detail.route + (detail.id ? '/' + encodeURIComponent(detail.id) : ''),
+    '#' +
+      detail.route +
+      (detail.id ? '/' + encodeURIComponent(detail.id) : '') +
+      (detail.tab ? '/' + encodeURIComponent(detail.tab) : ''),
   ),
 );
 window.addEventListener('server-list-changed', () => {

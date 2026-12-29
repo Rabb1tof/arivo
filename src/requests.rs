@@ -188,6 +188,12 @@ pub struct Event {
     pub port_route: bool,
     pub instance: String,
     pub backend: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub backend_observed: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub log_target: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub log_container: String,
     pub protocol: String,
     pub method: String,
     pub path: String,
@@ -347,6 +353,58 @@ fn mask(ip: &str) -> String {
     }
 }
 impl Event {
+    // Resolve only the backend actually observed by the gateway. A later
+    // route, a namesake, or an address reused after the request is not evidence.
+    fn pin_source(&mut self, items: &[crate::services::Service]) {
+        let Ok(socket) = self.backend.parse::<std::net::SocketAddr>() else {
+            return;
+        };
+        if !self.backend_observed || self.instance == "@unknown" || self.instance.is_empty() {
+            return;
+        }
+        let candidates = items.iter().filter(|s| {
+            s.running
+                && (s.managed_by.as_deref() == Some(&self.instance)
+                    || self.instance.strip_prefix("@http:") == Some(&s.id))
+        });
+        let mut matched = candidates.filter_map(|s| {
+            let d = s.docker.as_ref()?;
+            let start = field(d, "started")
+                .parse::<jiff::Timestamp>()
+                .ok()?
+                .as_second();
+            if start >= self.ts {
+                return None;
+            }
+            let internal = d["addresses"]
+                .as_array()
+                .is_some_and(|ips| ips.iter().any(|ip| ip == &socket.ip().to_string()));
+            let published = d["ports"].as_array().is_some_and(|ports| {
+                ports.iter().any(|p| {
+                    p["protocol"] == "tcp"
+                        && p["host"] == socket.port()
+                        && field(p, "address")
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| {
+                                ip == socket.ip()
+                                    || (ip.is_unspecified()
+                                        && socket.ip().is_loopback()
+                                        && ip.is_ipv4() == socket.is_ipv4())
+                            })
+                })
+            });
+            let hash = field(d, "id");
+            ((internal || published) && crate::docker_inventory::valid_id(hash))
+                .then_some((s.id.as_str(), hash))
+        });
+        if let Some((id, hash)) = matched.next()
+            && matched.next().is_none()
+        {
+            self.log_target = id.into();
+            self.log_container = hash.into();
+        }
+    }
+
     fn clean(&mut self, options: &Settings) {
         self.limit_agent(options.user_agent, options.user_agent_raw);
         if !options.identify {
@@ -490,6 +548,7 @@ struct Active {
 
 #[derive(Clone, Default)]
 pub struct Journal {
+    services: Arc<tokio::sync::RwLock<Vec<crate::services::Service>>>,
     active: Arc<RwLock<Active>>,
     buffer: Arc<Mutex<Vec<Event>>>,
     missing: Arc<AtomicU64>,
@@ -497,6 +556,14 @@ pub struct Journal {
     warning: Arc<Mutex<String>>,
 }
 impl Journal {
+    pub(crate) fn with_inventory(
+        services: Arc<tokio::sync::RwLock<Vec<crate::services::Service>>>,
+    ) -> Self {
+        Self {
+            services,
+            ..Default::default()
+        }
+    }
     pub fn panel(&self) -> bool {
         let s = self.active.read().unwrap();
         s.settings.enabled && s.settings.panel
@@ -626,7 +693,9 @@ impl Journal {
         );
         *self.warning.lock().unwrap() = field(&data, "warning").to_owned();
         let events: Vec<Event> = serde_json::from_value(data["events"].clone())?;
-        for entry in events {
+        let services = self.services.read().await;
+        for mut entry in events {
+            entry.pin_source(&services);
             self.accept(entry)
         }
         Ok(())
@@ -958,6 +1027,44 @@ mod transactions;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gateway_log_links_require_one_observed_endpoint_and_a_preexisting_container() {
+        let mut event = Event {
+            instance: "shop:prod".into(),
+            ts: 1700000000,
+            backend: "10.1.1.2:80".into(),
+            ..Default::default()
+        };
+        let mut target = crate::services::Service {
+            id: "docker:web".into(),
+            kind: "docker".into(),
+            name: "web".into(),
+            description: String::new(),
+            state: "running".into(),
+            autostart: String::new(),
+            stack: "shop".into(),
+            running: true,
+            managed_by: Some("shop:prod".into()),
+            policy: Default::default(),
+            group: Default::default(),
+            docker: Some(
+                json!({"id":"a".repeat(64),"started":"2023-01-01T10:00:00Z","addresses":["10.1.1.2"]}),
+            ),
+        };
+        event.pin_source(&[target.clone()]);
+        assert!(event.log_target.is_empty());
+        event.backend_observed = true;
+        event.pin_source(&[target.clone(), target.clone()]);
+        assert!(event.log_target.is_empty());
+        target.docker.as_mut().unwrap()["started"] = json!("2025-01-01T10:00:00Z");
+        event.pin_source(&[target.clone()]);
+        assert!(event.log_target.is_empty());
+        target.docker.as_mut().unwrap()["started"] = json!("2023-01-01T10:00:00Z");
+        event.pin_source(&[target]);
+        assert_eq!(event.log_target, "docker:web");
+        assert_eq!(event.log_container, "a".repeat(64));
+    }
+
     #[tokio::test]
     async fn logs_are_opt_in_bounded_and_do_not_record_dynamic_paths() -> Result<()> {
         let log = Journal::default();

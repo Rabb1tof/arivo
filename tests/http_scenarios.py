@@ -265,6 +265,13 @@ class AccessTests(unittest.TestCase):
             time.sleep(.025)
         self.assertEqual(status, {"state": "failed", "error": "Инстанс не найден"})
         self.assertEqual(self.panel.node("project-result", ticket), status)
+        recent = self.panel.node("deployment-tasks", {"recent":True})
+        own = [entry for entry in recent if entry["id"] == ticket["id"]]
+        self.assertEqual(len(own), 1)
+        self.assertEqual(own[0]["state"],"failed")
+        self.assertEqual(own[0]["target"],"missing:prod")
+        self.assertNotIn("result",own[0])
+        self.assertNotIn(private["request_id"],json.dumps(recent))
         self.panel.node("lifecycle", body | {"action": "stop"}, 400, **header)
         self.assertEqual(self.panel.node("projects"), [])
 

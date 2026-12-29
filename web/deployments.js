@@ -70,6 +70,11 @@ function rememberJobs() {
 function draw() {
   const target = $('#deploy-dock');
   if (!target) return;
+  for (const badge of document.querySelectorAll('[data-operation-count]')) {
+    const count = list().filter(isActive).length;
+    badge.textContent = String(count);
+    badge.hidden = !count;
+  }
   const items = list().filter(
     (t) => !hidden.has(t.id) && (isActive(t) || Date.now() - t.completed < 15000),
   );
@@ -209,8 +214,8 @@ async function sync(node, generation, notify = true) {
             node,
             {
               ...t,
-              state: 'failed',
-              message: 'Состояние задания недоступно. Проверьте историю инстанса.',
+              state: 'unknown',
+              message: 'Подтверждение потеряно. Откройте «Операции» и сверьте квитанцию.',
             },
             notify,
           ) || changed;

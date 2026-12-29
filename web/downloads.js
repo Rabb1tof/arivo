@@ -20,8 +20,8 @@ export function downloadDialog(targets, preferred = '', node = state.node, conta
     throw Error('Для выгрузки обновите агент до 0.2.1 или новее.');
   if (!targets.length) throw Error('Нет доступных источников.');
   const list = targets.map((t) => [t, label(t)]);
-  if (list.length > 1 && list.length <= 4 && window.DecompressionStream)
-    list.unshift(['', 'Все источники проекта']);
+  if (list.length > 1 && list.length <= 20 && window.DecompressionStream)
+    list.unshift(['', 'Все выбранные источники']);
   dialog(
     'Скачать логи',
     form(

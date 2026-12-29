@@ -24,7 +24,7 @@ class PanelCase(unittest.TestCase):
         fixture = serve(*args)
         self.owner, code, cli = fixture.__enter__()
         self.addCleanup(fixture.__exit__, None, None, None)
-        self.owner.enroll(code)
+        self.credentials=self.owner.enroll(code)
         self.db = Path(cli[-1]) / "arivo.sqlite"
 
     def panel(self, op, expected=200, **args):
@@ -773,6 +773,126 @@ class Controlled(PanelCase):
         self.assertEqual(len(requests),2)
         self.assertEqual(self.engine.actions,[])
 
+    def test_docker_episode_replay_read_and_recovery_are_independent(self):
+        prior=self.engine.response
+        tick=int(time.time())
+        signals=[]
+        def sample(i,code):
+            return dict(action="die",hash="a"*64,name="fixture",ns=tick*1000000000+i,exit=code)
+        def events(msg):
+            if msg["op"]=="docker_events":
+                return dict(to=tick,events=signals[:])
+            data=prior(msg)
+            if msg["op"]=="inventory":
+                data[0]["engine"]="fixture-engine"
+            return data
+        self.engine.response=events
+        def read():
+            self.owner.node("services",{"refresh":True})
+            return [r for r in self.panel("inbox")["items"] if r.get("container")=="a"*64]
+        signals.extend(sample(i,137) for i in range(8))
+        rows=read()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["repeats"],8)
+        self.assertEqual(len(rows[0]["times"]),8)
+        self.panel("inbox",action="read",id=rows[0]["id"])
+        same=read()
+        self.assertEqual([x["id"] for x in same],[rows[0]["id"]])
+        self.assertTrue(same[0]["read"])
+        self.assertIsNone(same[0]["resolved"])
+        signals.extend([sample(9,0),sample(10,137)])
+        fresh=read()
+        self.assertEqual(len(fresh),2)
+        self.assertEqual(sum(r["resolved"] is None for r in fresh),1)
+        self.assertEqual(len(set(r["id"] for r in fresh)),2)
+
+    def test_log_history_batches_are_capped_and_independent_from_live_readers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        prior=self.engine.response
+        calls=[]
+        gate=threading.Lock()
+        count=peak=0
+        self.engine.features.append("logs")
+        def respond(msg):
+            nonlocal count,peak
+            if msg["op"]=="inventory":
+                return [dict(name="log-"+str(i),state="running" if i%2 else "exited",
+                        container=f"{i+1:064x}",image="app:1",service="web",stack="shop") for i in range(20)]
+            if msg["op"]=="log_history":
+                with gate:
+                    calls.append(msg["target"])
+                    count+=1
+                    peak=max(peak,count)
+                try:
+                    self.assertEqual(msg["to"]-msg["from"],900)
+                    time.sleep(.025)
+                    return {"lines":[msg["target"]],"from":msg["from"],"to":msg["to"]}
+                finally:
+                    with gate:
+                        count-=1
+            if msg["op"]=="logs":
+                raise AssertionError("a history read attempted to subscribe")
+            return prior(msg)
+        self.engine.response=respond
+        items=[s for s in self.owner.node("services",{"refresh":True})["items"] if s["kind"]=="docker"]
+        self.assertEqual(len(items),20)
+        def history(s):
+            return self.owner.node("service-log-read",{"id":s["id"],"container":s["docker"]["id"],"period":900})
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            result=list(pool.map(history,items))
+        self.assertLessEqual(peak,3)
+        self.assertEqual(len(set(calls)),20)
+        self.assertEqual([r["lines"][0] for r in result],["docker:"+s["docker"]["id"] for s in items])
+        self.assertTrue(all(r["free"]==4 for r in result))
+        self.owner.node("service-log-read",{"id":items[0]["id"],"container":"f"*64,"period":900},400)
+        self.assertEqual(len(calls),20)
+
+    def test_closed_tab_second_device_reads_the_same_safe_operation_without_replay(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlparse
+        from http_smoke import Panel,code_for
+        phone = Panel(self.owner.base)
+        password,secret=self.credentials
+        phone.token=phone.send("auth/login",dict(name="owner",password=password,otp=code_for(secret)))["token"]
+        accepted,done=threading.Event(),threading.Event()
+        previous=self.engine.response
+        calls=[]
+        def respond(msg):
+            if msg["op"]=="service_control" and msg["operation"]=="restart":
+                calls.append(msg["target"])
+                accepted.set()
+                if not done.wait(timeout=12):raise ValueError("fixture not released")
+                return {"ok":True}
+            return previous(msg)
+        self.engine.response=respond
+        body=operation(id="docker:fixture",action="restart",phase="running",container="a"*64)
+        def read():
+            rows=phone.node("deployment-tasks",{"recent":True})
+            found=[r for r in rows if r["id"]==body["request_id"]]
+            self.assertEqual(len(found),1)
+            self.assertNotIn("result",found[0])
+            self.assertEqual(found[0]["container"],"a"*64)
+            return found[0]["state"]
+        tab=HTTPConnection(urlparse(self.owner.base).netloc,timeout=12)
+        try:
+            tab.request("POST","/api/v1/nodes/local/service-control",json.dumps(body),{
+              "Authorization":"Bearer "+self.owner.token,"X-Arivo":"1","Content-Type":"application/json","Origin":self.owner.base})
+            self.assertTrue(accepted.wait(10))
+            tab.close()
+            self.assertEqual(read(),"running")
+        finally:
+            done.set()
+            tab.close()
+        deadline=time.monotonic()+15
+        while read()!="done":
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.05)
+        self.owner.node("service-control",body)
+        self.assertEqual(read(),"done")
+        self.assertEqual(calls,["docker:fixture"])
+        _,token=self.issue(["applications"])
+        machine(self.owner,token,"control/nodes/local/deployment-tasks",{"recent":True},403)
+
     def test_docker_access_scope_mount_redaction_and_stale_mode(self):
         target="docker:fixture"
         prior=self.engine.response
@@ -800,7 +920,7 @@ class Controlled(PanelCase):
         self.owner.node("service-control",operation(id=target,action="update"),400)
         self.panel("trigger-save",400,rule=dict(name="Not automatic",signal="service",service=target,
                    action="restart",dry_run=False),node="local",confirm=True)
-        _,token=self.issue(["services"],["read","change"],rules=[
+        operator,token=self.issue(["services"],["read","change"],rules=[
             dict(node="local",operation="node.services",resource="docker:shop",mode="deny"),
             dict(node="local",operation="node.service-control",mode="deny"),
             dict(node="local",operation="node.service-config",mode="deny")])
@@ -812,7 +932,12 @@ class Controlled(PanelCase):
         self.assertTrue(result["items"][0]["restart"])
         self.assertFalse(result["items"][0]["manage"])
         machine(self.owner,token,query+"service-control",operation(id=target,action="stop"),403)
-        machine(self.owner,token,query+"service-restart",operation(id=target,container="a"*64,phase="running"))
+        receipt=machine(self.owner,token,query+"service-restart",operation(id=target,container="a"*64,phase="running"))
+        link="control/operations/"+receipt["operation_id"]
+        self.assertEqual(machine(self.owner,token,link)["state"],"done")
+        version=next(v["version"] for v in self.panel("api-keys",action="list")["keys"] if v["id"]==operator)
+        self.panel("api-keys",action="edit",id=operator,name="reader",version=version,policy=policy(zones=["services"]))
+        machine(self.owner,token,link,expected=400)
         self.owner.node("service-config",operation(id=target,restart=False))
         self.owner.node("service-restart",operation(id=target,container="a"*64,phase="running"),400)
 

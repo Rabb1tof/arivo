@@ -7,6 +7,8 @@ const { startCoverage } = require('./ui_coverage.cjs');
 
 async function run(browser) {
   await require('./docker_browser.cjs')(browser);
+  await require('./source_logs.cjs')(browser);
+  await require('./diagnostics_browser.cjs')(browser);
   await require('./deployment_review_controls.cjs')(browser);
   await require('./cleanup_controls.cjs')(browser);
   await require('./automation_regression.cjs')(browser);

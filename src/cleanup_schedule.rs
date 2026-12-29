@@ -159,6 +159,13 @@ impl Run {
                 "Доступно действий · {count}. Объём выбранных объектов · {size}. Удаления не было."
             )
         };
+        if let Some(change) = result["free_change"].as_i64() {
+            detail.push_str(&format!(
+                " Свободное место {}{}.",
+                if change < 0 { "−" } else { "+" },
+                crate::util::format_size(change.unsigned_abs())
+            ));
+        }
         if let Some(left) = result["remaining"].as_u64().filter(|n| *n > 0) {
             detail.push_str(&format!(" За пределами этого прохода осталось ещё {left}."));
         }
@@ -196,6 +203,7 @@ impl Run {
             "journal",
             "journal_done",
             "journal_freed",
+            "free_change",
         ] {
             if !result[key].is_null() {
                 out[key] = result[key].clone();

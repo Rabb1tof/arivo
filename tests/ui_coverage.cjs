@@ -7,6 +7,8 @@ const sources = path.join(__dirname, '..', 'web');
 const controlled = [
   'controls',
   'docker-browser',
+  'source-logs',
+  'diagnostics',
   'navigation-controls',
   'operations-review-controls',
   'ssh-identity-controls',

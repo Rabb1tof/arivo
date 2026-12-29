@@ -60,11 +60,52 @@ impl Reader {
         }
     }
 }
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Logs {
     active: Arc<Mutex<HashMap<String, Weak<Source>>>>,
+    history: Arc<tokio::sync::Semaphore>,
+}
+const LIVE_LIMIT: usize = 4;
+impl Default for Logs {
+    fn default() -> Self {
+        Self {
+            active: Default::default(),
+            history: Arc::new(tokio::sync::Semaphore::new(3)),
+        }
+    }
 }
 impl Logs {
+    pub(crate) async fn free(&self) -> usize {
+        let mut sources = self.active.lock().await;
+        sources.retain(|_, src| src.upgrade().is_some_and(|s| s.sender.receiver_count() > 0));
+        LIVE_LIMIT.saturating_sub(sources.len())
+    }
+    pub(crate) async fn history(
+        &self,
+        client: &Client,
+        target: String,
+        period: i64,
+        at: Option<i64>,
+    ) -> Result<serde_json::Value> {
+        ensure!(
+            matches!(period, 900 | 3600 | 21600 | 86400),
+            "Выберите период журнала"
+        );
+        let (from, to) = if let Some(at) = at {
+            ensure!(
+                (61..=crate::now() + 600).contains(&at),
+                "Проверьте время обращения"
+            );
+            (at - 60, at + 60)
+        } else {
+            let now = crate::now() + 1;
+            (now - period, now)
+        };
+        let _slot = tokio::time::timeout(Duration::from_secs(12), self.history.acquire()).await??;
+        let mut result = client.run(Task::LogHistory { target, from, to }).await?;
+        result["free"] = serde_json::json!(self.free().await);
+        Ok(result)
+    }
     pub async fn subscribe(&self, client: &Client, target: &str) -> Result<Reader> {
         self.open(target, async {
             let (_, s) = client
@@ -82,7 +123,7 @@ impl Logs {
         start: impl Future<Output = Result<R>>,
     ) -> Result<Reader> {
         let mut sources = self.active.lock().await;
-        sources.retain(|_, src| src.strong_count() > 0);
+        sources.retain(|_, src| src.upgrade().is_some_and(|s| s.sender.receiver_count() > 0));
         if let Some(src) = sources.get(key).and_then(Weak::upgrade)
             && src.sender.receiver_count() > 0
         {
@@ -94,7 +135,7 @@ impl Logs {
             });
         }
         ensure!(
-            sources.len() < 4,
+            sources.len() < LIVE_LIMIT,
             "Уже открыты четыре журнала, закройте один из них"
         );
         let input = tokio::time::timeout(Duration::from_secs(8), start).await??;
@@ -201,6 +242,35 @@ mod tests {
         }
         Ok(())
     }
+    #[tokio::test]
+    async fn capacity_reports_distinct_live_sources_and_returns_all_slots() -> Result<()> {
+        let pool = Logs::default();
+        for size in [0, 1, 3, 4, 5, 6, 20] {
+            let mut active = vec![];
+            let mut writers = vec![];
+            for id in 0..size {
+                let (w, r) = tokio::io::duplex(128);
+                let found = pool.open(&format!("source-{id}"), async { Ok(r) }).await;
+                assert_eq!(found.is_ok(), id < 4);
+                if let Ok(reader) = found {
+                    active.push(reader);
+                    writers.push(w);
+                }
+            }
+            assert_eq!(pool.free().await, 4 - size.min(4));
+            if size > 0 {
+                let shared = pool
+                    .open::<tokio::io::DuplexStream>("source-0", async { panic!("duplicate") })
+                    .await?;
+                assert_eq!(pool.free().await, 4 - size.min(4));
+                drop(shared);
+            }
+            drop(active);
+            assert_eq!(pool.free().await, 4);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn slow_viewer_sees_gap_without_unbounded_buffer() -> Result<()> {
         let pool = Logs::default();

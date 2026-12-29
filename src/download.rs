@@ -233,6 +233,46 @@ fn bundle(data: &str, lines: usize, mut partial: bool) -> Result<Value> {
     }
 }
 
+// A bounded, non-following read does not consume any of the four live readers.
+pub(super) async fn history(target: &str, from: i64, to: i64) -> Result<Value> {
+    let id = target
+        .strip_prefix("docker:")
+        .context("Выберите контейнер")?;
+    ensure!(
+        crate::docker_inventory::valid_id(id)
+            && from > 0
+            && to > from
+            && to - from <= 86400
+            && to <= crate::now() + 3600,
+        "Проверьте ID и период журнала"
+    );
+    let mut cmd = program("/usr/bin/docker");
+    cmd.args([
+        "logs",
+        "--timestamps",
+        "--since",
+        &from.to_string(),
+        "--until",
+        &to.to_string(),
+        "--tail",
+        "251",
+        id,
+    ]);
+    let result = capture(cmd, 10, 96 * 1024).await?;
+    ensure!(!result.timeout, "Время чтения журнала истекло");
+    ensure!(
+        result.success,
+        "Журнал Docker недоступен. Проверьте драйвер, ротацию и ID контейнера"
+    );
+    let text = clean(&result.data, &[]);
+    let count = text.lines().count();
+    let lines = text
+        .lines()
+        .skip(count.saturating_sub(250))
+        .collect::<Vec<_>>();
+    Ok(json!({"from":from,"to":to,"lines":lines,"partial":result.truncated||count>250}))
+}
+
 pub(super) async fn export(root: &Path, target: &str, lines: u32) -> Result<Value> {
     ensure!(
         matches!(lines, 500 | 2000 | 10000),

@@ -84,11 +84,11 @@ def observe_compose(panel):
         (source / "marker").write_text("intact")
         front = "custom-" + project
         shared = {"image": "arivo-test:local", "pull_policy": "never", "init": True,
-                  "command": ["/bin/busybox", "sleep", "1800"], "stop_grace_period": "1s"}
+                  "command": ["/bin/sh", "-ec", "echo 'INFO active'; exec /bin/busybox sleep 1800"], "stop_grace_period": "1s"}
         file.write_text(json.dumps({"services":{
             "front": shared | {"container_name": front,"expose":["8080/tcp"]},
             "api": shared | {"volumes":["store:/data",str(source)+":/source:ro"]},
-            "export": shared | {"command":["/bin/busybox","true"],"volumes":["store:/data:ro"]}},
+            "export": shared | {"command":["/bin/sh","-ec","echo 'INFO exported'"],"volumes":["store:/data:ro"]}},
             "volumes":{"store":{}}}))
         cmd = ["docker", "compose", "-p", project, "-f", str(file)]
         root(*cmd, "up", "-d", "--pull", "never","--scale","api=2")
@@ -121,6 +121,23 @@ def observe_compose(panel):
             assert len(set(keys))==1 and len(keys)==3
             assert all(any(m["source"]==str(source) and not m["write"] for m in a["docker"]["mounts"])
                        for a in apis)
+            def history(row):
+                return panel.node("service-log-read",{"id":row["id"],"container":row["docker"]["id"],"period":900})
+            free = panel.node("services")["free_logs"]
+            with panel.stream("logs/"+web["id"]+"?container="+web["docker"]["id"]) as journal:
+                assert "active" in next(json.loads(v[5:])["text"] for v in journal if v.startswith(b"data:"))
+                past = history(job)
+                assert any("exported" in line for line in past["lines"]) and past["free"]==free-1
+                assert all(any("active" in line for line in history(row)["lines"]) for row in apis)
+                assert panel.node("services")["free_logs"]==free-1
+            deadline=time.monotonic()+15
+            while panel.node("services")["free_logs"]!=free:
+                assert time.monotonic()<deadline, "reader slot was not released"
+                time.sleep(.2)
+            events = panel.node("timeline", {"target":job["id"]})["items"]
+            assert any(row["actor"]=="observed" and any(v["field"]=="container" and v["after"]==completed
+                       for v in (row["changes"] or [])) for row in events)
+            print("ok  docker_events_and_bounded_history_independent_of_active_reader")
             after = snapshot()
             assert sorted(after)==ids
             assert after==before, [(i, field) for i,key in enumerate(ids) for field in before[key]

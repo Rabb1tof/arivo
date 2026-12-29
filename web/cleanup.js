@@ -14,7 +14,7 @@ import {
   empty,
   bytes,
 } from './components.js';
-import { state, call, mutate, refresh, go, requestId } from './client.js';
+import { state, call, mutate, refresh, go, requestId, panel } from './client.js';
 import { diskPanel, refreshDisks } from './disks.js';
 import {
   categories,
@@ -60,7 +60,7 @@ function timing(info) {
       <h3>${p.mode === 'off' ? 'Выключена · очистка вручную' : modes[p.mode][0]}</h3>
       ${
         p.mode !== 'off'
-          ? html`<div>${days[p.weekday]} · ${timeOf(p)} МСК</div>
+          ? html`<div>${days[p.weekday]} · ${timeOf(p)} МСК · Europe/Moscow</div>
               ${info.schedule?.next ? html`<small>Следующий запуск · ${when(info.schedule.next)}</small>` : ''}`
           : ''
       }
@@ -154,7 +154,9 @@ export async function cleanup(signal) {
           <div class="largeAmount">${host.host.capacity ? bytes(host.free, 2) : 'Нет данных'}</div>
         </div>
         <div class="actions">
-          ${config}${primary('preview-clean', 'Предпросмотр очистки', 'list')}
+          ${disks && state.nodes.find((n) => n.id === node)?.control !== false ? button('clean-measure', 'Измерить', { symbol: 'disk' }) : ''}
+          ${primary('preview-clean', 'Освободить место', 'list')}
+          ${button('growth-limits', 'Ограничить рост', { symbol: 'settings' })}${config}
         </div>
       </div>
       <div class="spaceBar">
@@ -189,6 +191,10 @@ export async function cleanup(signal) {
           : ''
       }
     </section>
+    <small
+      >Замер сохраняет показания. «Освободить место» открывает предпросмотр. Для удаления нужно
+      отдельное подтверждение.</small
+    >
     <div class="careGrid">
       ${card('Источники и сроки хранения', html`<div id="clean-scope">${scope(policy)}</div>`)}
       ${card(
@@ -197,6 +203,12 @@ export async function cleanup(signal) {
           <div class="actions">
             ${button('cleanup-config', 'Изменить расписание', { symbol: 'settings' })}${button('retry', 'Обновить', { symbol: 'rotate' })}
           </div>
+          ${
+            disks
+              ? html`<div id="measure-jobs"></div>
+                  ${button('read-measure-jobs', 'Показать расписание замеров', { symbol: 'monitor' })}`
+              : ''
+          }
           <small id="clean-stale" class="gold" role="status"></small>`,
       )}
     </div>
@@ -249,6 +261,67 @@ export async function cleanup(signal) {
     },
   };
 }
+on('clean-measure', () => {
+  const btn = $('[data-action=disk-scan]');
+  if (!btn) throw Error('Замер недоступен. Проверьте права на сервере.');
+  btn.scrollIntoView({ block: 'center' });
+  btn.click();
+});
+on('growth-limits', () =>
+  dialog(
+    'Ограничить рост',
+    html`<div class="col">
+      <b>Docker</b
+      ><span
+        >Проверьте драйвер в карточке контейнера. Ротацию внешнего проекта настраивает владелец
+        исходного Compose. Может потребоваться отдельное пересоздание.</span
+      >
+      ${button('clean-docker', 'Проверить контейнеры', { symbol: 'layers' })}
+      <b>Журнал systemd</b
+      ><span>Общие архивы всех служб, включая SSH. Текущий журнал ротирует systemd.</span>
+      <b>Файлы приложений</b
+      ><span
+        >Открытые файлы, ссылки и нераспознанные типы защищены. Если старых архивов нет, проверьте
+        настройки приложения и logrotate.</span
+      >
+      ${button('cleanup-config', 'Источники и сроки хранения', { symbol: 'settings' })}
+    </div>`,
+  ),
+);
+on('read-measure-jobs', async (_, b) => {
+  const node = state.node;
+  const { jobs } = await panel('jobs');
+  if (!b.isConnected || node !== state.node) return;
+  const selected = jobs.filter((j) => j.action === 'disks' && j.targets.includes(node));
+  paint(
+    '#measure-jobs',
+    html`${
+      selected.length
+        ? selected.map((j) => {
+            const time = (t) =>
+              t
+                ? new Date(t * 1000).toLocaleString('ru-RU', {
+                    timeZone: j.zone || 'Europe/Moscow',
+                  })
+                : '—';
+            return html`<div class="col tight break">
+              <b>Только замер · ${j.title}</b
+              ><span
+                >${j.zone || 'Europe/Moscow'} ·
+                ${j.paused ? 'На паузе' : 'Следующий запуск · ' + time(j.next?.[0])}</span
+              >
+              <small
+                >Последний запуск · ${time(j.last?.at)} ·
+                ${statuses[j.last?.state] || 'Нет результата'} ${j.last?.message || ''}</small
+              >
+              ${j.last?.targets?.filter((t) => t.node === node).map((t) => html`<small>${t.message}</small>`)}
+              ${j.skipped ? html`<small>Пропущено запусков · ${j.skipped}</small>` : ''}
+            </div>`;
+          })
+        : empty('Замеры по расписанию не настроены.')
+    }`,
+  );
+});
 on('clean-docker', () => go('services', 'docker'));
 on('cleanup-config', () => editRules(policy, supported, revision));
 on('preview-clean', (_, b) => showPreview(b));
@@ -344,7 +417,7 @@ async function showPreview(buttonEl, cursor) {
           : report.incomplete || cursor
             ? html`<small>В этой части подходящих файлов нет.</small>`
             : empty(
-                'Подходящих файлов нет. Измените источники или срок хранения и повторите проверку.',
+                'Подходящих файлов нет. Активные журналы, пользовательские тома, резервные копии и неизвестные типы файлов остаются на диске. Проверьте срок хранения и ротацию.',
                 button('cleanup-config', 'Настроить очистку', { symbol: 'settings' }),
               )
       }
@@ -405,6 +478,8 @@ on('remove-files', async (_, b) => {
   }
   const node = state.nodes.find((n) => n.id === snapshot.node);
   const description = html`Сервер · ${node?.name || node?.snapshot?.host?.name || snapshot.node}.
+  Область ·
+  ${subset ? 'только отмеченные объекты' : snapshot.incomplete || snapshot.cursor ? 'текущая страница' : 'все подходящие объекты включённых источников'}.
   Выбрано действий · ${chosen.count}. ${summaryBytes(chosen.bytes, chosen.journal)}.
   ${snapshot.incomplete || snapshot.cursor ? 'Подтверждается только эта часть списка.' : ''}
   ${chosen.journal ? 'В системном журнале это затронет историю всех служб, включая SSH. Удаляются целые архивные файлы по сроку хранения.' : ''}
@@ -459,6 +534,12 @@ on('remove-files', async (_, b) => {
     toast(
       'Выполнено действий · ' +
         result.count +
+        (result.free_change == null
+          ? ' · изменение свободного места неизвестно'
+          : ' · свободное место ' +
+            (result.free_change < 0 ? '−' : '+') +
+            bytes(Math.abs(result.free_change))) +
+        (result.server?.skipped ? ' · пропущено ' + result.server.skipped : '') +
         (result.journal_done
           ? ' · Обслуживание журнала завершено' +
             (result.journal_freed != null ? ' · освобождено ' + bytes(result.journal_freed) : '')

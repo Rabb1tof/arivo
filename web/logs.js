@@ -3,6 +3,7 @@ import { state, call, stream, go, requestId } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
 import { allowed } from './member-access.js';
+import { pickerHeader, periodPicker, selectedJournal } from './project-journal.js';
 
 export const canExport = (project = '') =>
   !state.member ||
@@ -58,6 +59,7 @@ export function logView(
   containers = {},
   project = '',
   at = 0,
+  picker = null,
 ) {
   const journal = sources.length === 1 && sources[0] === 'server:journal';
   let paused = false,
@@ -69,17 +71,21 @@ export function logView(
   const partial = new Map();
   const view = html`${header || heading(name, button('go', 'Все сервисы', { id: 'services', symbol: 'services' }))}
     <section class="card pad col logCard">
-      <small class="break"
-        >${sources.length === 1 ? sources[0] : name} ·
-        ${at ? 'пять минут до и после события · ' + new Date(at * 1000).toLocaleString('ru-RU') : 'последние записи и новые строки'}
-        · только чтение</small
-      >
+      ${
+        picker
+          ? pickerHeader(picker)
+          : html`<small class="break"
+              >${sources.length === 1 ? sources[0] : name} ·
+              ${at ? 'пять минут до и после события · ' + new Date(at * 1000).toLocaleString('ru-RU') : 'последние записи и новые строки'}
+              · только чтение</small
+            >`
+      }
       <div class="spread wrap">
         <div class="row">
           <span id="live" class="good">Подключение…</span><small id="line-count"></small>
         </div>
         <div class="actions">
-          ${logStorage(sources, node)}
+          ${!picker ? logStorage(sources, node) : ''}
           ${
             canExport(project)
               ? html`<button type="button" class="btn" id="save-logs">
@@ -107,10 +113,14 @@ export function logView(
           <option>INFO</option>
           <option>DEBUG</option>
         </select>
-        <select id="log-source" aria-label="Источник">
-          <option value="">Все источники</option>
-          ${sources.map((s) => html`<option value="${s}">${s.split(':')[1]}</option>`)}
-        </select>
+        ${
+          picker
+            ? periodPicker(picker)
+            : html`<select id="log-source" aria-label="Источник">
+                <option value="">Все источники</option>
+                ${sources.map((s) => html`<option value="${s}">${s.split(':')[1]}</option>`)}
+              </select>`
+        }
       </div>
       ${
         journal
@@ -135,6 +145,7 @@ export function logView(
       }
       <div class="console" id="log-window" role="log" tabindex="0" aria-label="Журнал"></div>
     </section>`;
+  if (picker) return selectedJournal(view, picker, sources, node);
   function show() {
     renderTimer = null;
     const box = $('#log-window');
@@ -325,13 +336,14 @@ export function logView(
   };
 }
 let serviceSelection;
-export function openServiceLogs(name, items) {
+export function openServiceLogs(name, items, scope = null) {
   const key = requestId(),
     node = state.node;
   serviceSelection = {
     key,
     node,
     name,
+    scope,
     sources: items.map((s) => s.id),
     containers: Object.fromEntries(items.map((s) => [s.id, s.docker?.id])),
   };
@@ -356,14 +368,17 @@ export async function logs() {
     return logView(
       entry.name,
       entry.sources,
-      heading(entry.name, button('services-back', 'Все сервисы')),
+      entry.scope?.header || heading(entry.name, button('services-back', 'Все сервисы')),
       entry.node,
       entry.containers,
+      entry.scope?.project || '',
+      0,
+      entry.scope,
     );
   }
-  const [hash, time] = state.tab.split('~');
+  const [hash, time, returnPage] = state.tab.split('~');
   const container = id.startsWith('docker:') && /^[a-f0-9]{64}$/.test(hash) ? hash : '';
-  const header = html`${heading(id.split(':')[1] || 'Логи', button('services-back', 'Все сервисы', { symbol: 'services' }))}${container ? html`<small>ID ${container.slice(0, 12)}</small>` : ''}`;
+  const header = html`${heading(id.split(':')[1] || 'Логи', returnPage === 'events' ? button('logs-to-events', 'К событию', { id: time }) : button('services-back', 'Все сервисы', { symbol: 'services' }))}${container ? html`<small>ID ${container.slice(0, 12)}</small>` : ''}`;
   return logView(
     id.split(':')[1] || 'Логи',
     [id],
@@ -376,6 +391,7 @@ export async function logs() {
     container && Number.isSafeInteger(Number(time)) ? Number(time) : 0,
   );
 }
+on('logs-to-events', (time) => go('events', state.id, time));
 export async function panelLogs(signal) {
   const info = await call('usage', {}, signal, 'local');
   if (!info.broker) return { view: empty('Журнал панели доступен после установки Arivo.') };
@@ -409,4 +425,80 @@ export async function journal(signal) {
       'Последние строки systemd за текущую загрузку и новые события. Чтение останавливается при паузе или скрытии вкладки.',
     ),
   );
+}
+
+export function composeScope(s, view, logical = false) {
+  const node = state.node,
+    engine = s.docker.engine,
+    stack = s.stack;
+  const resolve = (inventory) => ({
+    items: inventory.items.filter(
+      (v) =>
+        v.docker?.engine === engine &&
+        v.stack === stack &&
+        v.docker.id &&
+        v.managed_by === s.managed_by,
+    ),
+    free: inventory.free_logs,
+    warning:
+      inventory.sources?.docker?.complete === false
+        ? 'Список Docker неполный. Сверьте состав.'
+        : '',
+  });
+  return {
+    name: stack,
+    logical,
+    project: s.managed_by || '',
+    ...resolve(view),
+    refresh: async (signal) => resolve(await call('services', {}, signal, node)),
+  };
+}
+
+export async function projectJournal(project, header, signal) {
+  const node = state.node;
+  const targets = project.runtime.targets || [];
+  if (
+    project.method !== 'compose' &&
+    !(targets.length > 1 && targets.every((id) => id.startsWith('docker:')))
+  )
+    return logView(project.id, targets, header, node, {}, project.id);
+  const resolve = async (signal, first = false) => {
+    if (!state.member || state.access?.role === 'owner' || allowed('node.services', '', true)) {
+      const view = await call('services', {}, signal, node);
+      if (!view.log_history)
+        throw Error('Для выбора источников и чтения истории Compose обновите агент.');
+      return {
+        items: view.items.filter((s) => s.managed_by === project.id && s.docker?.id),
+        free: view.free_logs,
+        warning:
+          view.sources?.docker?.complete === false ? 'Состав неполный. Сверьте источники.' : '',
+      };
+    }
+    const p = first
+      ? project
+      : (await call('projects', {}, signal, node)).find((p) => p.id === project.id);
+    const all = p?.runtime?.targets || [];
+    const items = [];
+    // A project-scoped reader cannot request a server-wide inventory.
+    for (let i = 0; i < all.length; i += 3) {
+      const rows = await Promise.all(
+        all.slice(i, i + 3).map(async (id) => {
+          const info = await call('service-log-read', { id }, signal, node).catch(() => null);
+          return info?.docker?.id ? { ...info, id } : null;
+        }),
+      );
+      items.push(...rows.filter(Boolean));
+    }
+    return {
+      items,
+      free: items[0]?.free,
+      warning: items.length === all.length ? '' : 'Некоторые источники недоступны.',
+    };
+  };
+  const initial = await resolve(signal, true);
+  return logView(project.id, [], header, node, {}, project.id, 0, {
+    name: project.id,
+    ...initial,
+    refresh: resolve,
+  });
 }

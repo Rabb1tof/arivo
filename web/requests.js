@@ -23,6 +23,7 @@ import { state, call, mutate, refresh, go } from './client.js';
 
 import { allowed, assignments, matches } from './member-access.js';
 import { nodeName } from './targets.js';
+import { openServiceLogs } from './logs.js';
 const selectedServer = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const settingsDrafts = new WeakMap();
 const ownsDialog = (source, node, control) =>
@@ -46,6 +47,16 @@ let policy,
   before,
   appliedFilters,
   revision = 0;
+let returnFilters, pageCursor;
+function clearReturn() {
+  returnFilters = undefined;
+}
+window.addEventListener('server-changing', clearReturn);
+window.addEventListener('signed-out', clearReturn);
+const logPermission = (r) =>
+  !state.member || state.access?.role === 'owner' || allowed('node.service-log-read', r.instance);
+const servicesPermission = () =>
+  !state.member || state.access?.role === 'owner' || allowed('node.services', '', true);
 for (const name of ['project', 'domain', 'port'])
   on('incoming-' + name, (id) => go('requests', name, id));
 const claimedClient = (event) =>
@@ -71,6 +82,9 @@ function list(rows) {
       entry.port,
       entry.instance,
       entry.backend,
+      entry.log_container,
+      entry.log_target,
+      entry.backend_observed,
       entry.protocol,
       entry.method,
       pageName(entry),
@@ -160,10 +174,12 @@ async function load(f, older = false) {
   const changed = older && filters !== appliedFilters;
   const paging = older && !changed && !!before;
   if (paging) options.before = before;
+  const cursor = options.before;
   const stamp = ++revision;
   const r = await call(values.full ? 'access-log-full' : 'access-log', options);
   if (!f.isConnected || stamp !== revision) return;
   appliedFilters = filters;
+  pageCursor = cursor;
   current = r.items;
   before = r.before;
   paint(
@@ -258,9 +274,38 @@ export async function requests(signal) {
     },
     mount() {
       const f = $('[data-form=request-filters]');
-      load(f).catch((e) => {
-        if (f.isConnected) f.querySelector('[role=alert]').textContent = e.message;
-      });
+      const saved = returnFilters;
+      clearReturn();
+      if (saved && saved.node === state.node && saved.route === location.hash) {
+        for (const [key, value] of saved.values) {
+          const el = f.elements.namedItem(key);
+          if (!el) continue;
+          if (el.type === 'checkbox') el.checked = true;
+          else el.value = value;
+        }
+        f.querySelector('details').open = saved.expanded;
+        before = saved.cursor;
+        appliedFilters = saved.applied;
+      }
+      load(f, !!before)
+        .then(() => {
+          if (!saved || !f.isConnected) return;
+          const index = current.findIndex(
+            (e) =>
+              e.ts === saved.ts &&
+              e.origin === saved.origin &&
+              e.host === saved.host &&
+              e.status === saved.status,
+          );
+          const anchor = $(`[data-action=request-detail][data-id="${index}"]`);
+          const group = anchor?.closest('details');
+          if (group) group.open = true;
+          anchor?.focus({ preventScroll: true });
+          window.scrollTo(0, saved.scroll);
+        })
+        .catch((e) => {
+          if (f.isConnected) f.querySelector('[role=alert]').textContent = e.message;
+        });
     },
   };
 }
@@ -283,6 +328,16 @@ on('request-detail', (idx) => {
               <span class="break"
                 >${r.reason || 'Известен только код ответа. Проверьте логи приложения или прокси.'}</span
               >
+            </div>`
+          : ''
+      }
+      ${
+        r.status >= 400 && ['caddy', 'traefik'].includes(r.origin)
+          ? html`<div class="col tight">
+              <b class="break"
+                >${r.host} → ${clients[r.origin]} → ${r.log_target || 'реплика не установлена'}</b
+              >
+              ${logPermission(r) ? button('request-logs', 'Логи рядом', { id: idx, symbol: 'list' }) : html`<small>Нет доступа к журналам приложений</small>`}
             </div>`
           : ''
       }
@@ -345,6 +400,77 @@ on('request-detail', (idx) => {
       >
     </div>`,
   );
+});
+on('request-back', () => go('requests', returnFilters?.id || '', returnFilters?.tab || ''));
+on('request-logs', async (index, anchor) => {
+  const event = current[index],
+    node = state.node;
+  if (!event || !logPermission(event)) throw Error('Нет доступа к журналу');
+  const { ts, host, origin, status, log_target: target, log_container: hash, instance } = event;
+  const resolve = async (signal) => {
+    if (!servicesPermission()) {
+      if (!target) return { items: [] };
+      const meta = await call('service-log-read', { id: target }, signal, node);
+      return { items: meta.docker?.id ? [{ ...meta, id: target }] : [], free: meta.free };
+    }
+    const view = await call('services', {}, signal, node);
+    const all = view.items.filter((s) => s.docker?.id);
+    const exact = all.find((s) => s.id === target && s.docker.id === hash);
+    const live = all.filter((s) => s.docker.domains?.includes(host));
+    const known = exact || all.find((s) => s.managed_by === instance) || live[0];
+    const items = known
+      ? all.filter(
+          (s) =>
+            s.id === known.id ||
+            (known.managed_by
+              ? s.managed_by === known.managed_by
+              : known.stack && s.stack === known.stack && s.docker.engine === known.docker.engine),
+        )
+      : [];
+    return { items, free: view.free_logs, live };
+  };
+  const data = await resolve();
+  if (node !== state.node || !anchor.isConnected || !anchor.closest('dialog[open]')) return;
+  const f = $('[data-form=request-filters]');
+  returnFilters = {
+    node,
+    ts,
+    host,
+    origin,
+    status,
+    values: [...new FormData(f)],
+    route: location.hash,
+    id: state.id,
+    tab: state.tab,
+    scroll: window.scrollY,
+    expanded: f.querySelector('details').open,
+    cursor: pageCursor,
+    applied: appliedFilters,
+  };
+  const source = data.items.find((s) => s.id === target && s.docker.id === hash);
+  const title = 'HTTP ' + status + ' · ' + stamp(ts);
+  const header = html`${heading(title, button('request-back', 'К обращениям'))}
+    <div class="col tight break">
+      <b>${host} → ${clients[origin]}</b>
+      <span
+        >На момент запроса ·
+        ${target && hash ? target + ' · ' + hash.slice(0, 12) : 'точная цель не установлена'}</span
+      >
+      <span
+        >Текущий маршрут ·
+        ${data.live?.map((s) => s.name).join(', ') || 'нет подтверждённых данных'}</span
+      >
+      ${!source ? html`<small class="warn">Исторический ID не подтверждён в текущем составе. Выберите источник вручную. Совпадение по времени не устанавливает причину.</small>` : ''}
+    </div>`;
+  close();
+  openServiceLogs(title, source ? [source] : [], {
+    ...data,
+    name: 'Журнал вокруг обращения',
+    header,
+    at: ts,
+    refresh: resolve,
+    project: source?.managed_by,
+  });
 });
 on('request-settings', async (_, source) => {
   const node = state.node;

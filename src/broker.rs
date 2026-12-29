@@ -114,6 +114,9 @@ pub enum Task {
         user_agent_raw: bool,
     },
     Software,
+    DockerEvents {
+        since: i64,
+    },
     Inventory {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         priority: Vec<String>,
@@ -287,6 +290,11 @@ pub enum Task {
     RouteFirewall {
         target: String,
         confirmation: Option<String>,
+    },
+    LogHistory {
+        target: String,
+        from: i64,
+        to: i64,
     },
     ExportLogs {
         target: String,
@@ -787,8 +795,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             target,
             confirmation,
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
+        Task::LogHistory { target, from, to } => download::history(&target, from, to).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory { priority } => inventory(root, &priority).await,
+        Task::DockerEvents { since } => crate::docker_events::collect(since).await,
         Task::DockerLogs { target, instance } => {
             crate::containers::logs::inspect(root, &target, instance.as_deref()).await
         }

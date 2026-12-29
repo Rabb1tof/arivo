@@ -104,9 +104,29 @@ module.exports = async function run(browser) {
         selectable: true,
       };
     });
+    await on('panel/jobs', () => ({
+      jobs: [
+        {
+          action: 'disks',
+          targets: ['local'],
+          zone: 'Europe/Moscow',
+          title: 'Пример',
+          next: [clock],
+          last: { at: clock - 86400, state: 'skipped', message: 'Узел недоступен' },
+        },
+      ],
+    }));
     await page.goto(origin + '/#cleanup');
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] button[type=submit]').click();
+    await action('read-measure-jobs').click();
+    await by('#measure-jobs').filter({ hasText: 'Узел недоступен' }).waitFor();
+    assert.match(await by('#measure-jobs').innerText(), /Europe\/Moscow.*17:47/);
+    await action('growth-limits').click();
+    await by('dialog').filter({ hasText: 'владелец исходного Compose' }).waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(api.commands('cleanup-run').length, 0);
+    assert.equal(previews.length, 0);
     await action('cleanup-config').click();
     assert.equal(await by('[data-action=care-open]').count(), 0);
     await field('mode').selectOption('report');
@@ -223,6 +243,17 @@ module.exports = async function run(browser) {
       batch: null,
     };
     const attempts = [];
+    await on('nodes/local/cleanup-preview', () => ({
+      count: 0,
+      bytes: 0,
+      items: [],
+      selectable: true,
+      server: { active: 1, skipped: 2 },
+    }));
+    await action('preview-clean').click();
+    await by('[data-clean-preview]').filter({ hasText: 'Активные журналы' }).waitFor();
+    assert.equal(await by('[data-action=remove-files]').count(), 0);
+    await page.keyboard.press('Escape');
     await on('nodes/local/cleanup-preview', (body) => {
       if (attempts.length)
         return {

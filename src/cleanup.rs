@@ -869,6 +869,51 @@ impl std::fmt::Display for Failure {
 }
 impl std::error::Error for Failure {}
 
+// Only compare the same mounted filesystems. Candidate sizes remain a
+// separate estimate (sparse files, shared image layers and concurrent writers).
+fn free_sample(root: &Path, base: &Path, items: &[Candidate]) -> BTreeMap<u64, (PathBuf, u64)> {
+    let mut dirs = BTreeSet::from([root.to_owned()]);
+    for c in items {
+        if c.kind > server::JOURNAL {
+            if let Some(dir) = base.join(c.name.trim_start_matches('/')).parent() {
+                dirs.insert(dir.to_owned());
+            }
+        } else if c.kind == server::JOURNAL {
+            dirs.extend([base.join("var/log"), base.join("run/log")]);
+        } else {
+            dirs.extend(
+                c.paths
+                    .iter()
+                    .filter_map(|p| p.parent().map(Path::to_owned)),
+            );
+        }
+    }
+    let mut sample = BTreeMap::new();
+    for dir in dirs {
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && meta.is_dir()
+            && !sample.contains_key(&meta.dev())
+            && let Ok((_, _, available, _)) = crate::metrics::space(&dir)
+        {
+            sample.insert(meta.dev(), (dir, available));
+        }
+    }
+    sample
+}
+fn free_change(sample: BTreeMap<u64, (PathBuf, u64)>) -> Option<i64> {
+    if sample.is_empty() {
+        return None;
+    }
+    let mut change = 0i128;
+    for (device, (dir, before)) in sample {
+        if fs::symlink_metadata(&dir).ok()?.dev() != device {
+            return None;
+        }
+        change += crate::metrics::space(&dir).ok()?.2 as i128 - before as i128;
+    }
+    change.try_into().ok()
+}
+
 async fn inspect_and_apply(
     root: &Path,
     rules: Policy,
@@ -1021,6 +1066,7 @@ async fn inspect_and_apply(
                 );
             }
         }
+        let before = free_sample(root, base, &items);
         if deadline.is_some_and(|end| now() >= end)
             || !server::remove(base, &items, deadline, started)?
         {
@@ -1056,7 +1102,7 @@ async fn inspect_and_apply(
             None
         };
         return Ok(
-            json!({"count":items.len(),"bytes":bytes,"remaining":remaining,"incomplete":next.is_some(),"journal_done":journal.is_some(),"journal_freed":journal_freed}),
+            json!({"count":items.len(),"bytes":bytes,"remaining":remaining,"incomplete":next.is_some(),"journal_done":journal.is_some(),"journal_freed":journal_freed,"free_change":free_change(before),"server":inspection}),
         );
     }
     Ok(
@@ -1198,6 +1244,13 @@ impl Node {
                 if op == "cleanup-run" {
                     let mut message =
                         format!("Очистка вручную · выполнено действий {}", r["count"]);
+                    if let Some(delta) = r["free_change"].as_i64() {
+                        message.push_str(&format!(
+                            " · свободное место {}{}",
+                            if delta < 0 { "−" } else { "+" },
+                            crate::util::format_size(delta.unsigned_abs())
+                        ));
+                    }
                     if r["journal_done"] == true {
                         message.push_str(" · ротация журнала выполнена");
                         if let Some(bytes) = r["journal_freed"].as_u64() {

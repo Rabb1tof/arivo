@@ -7,7 +7,7 @@ import {
 import { instanceState } from './instance-state.js';
 import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
-import { logView } from './logs.js';
+import { projectJournal } from './logs.js';
 import { reviewDependencyBranch } from './dependency-branch.js';
 import { detailChart, draw } from './charts.js';
 import {
@@ -812,15 +812,12 @@ export async function memberPage(signal) {
   const apps = can('projects') ? await call('projects', {}, signal) : [];
   const p = apps.find((row) => row.id === state.id);
   if (p && state.route === 'project-logs' && viewLog(p.id))
-    return logView(
-      p.id,
-      p.runtime.targets,
+    return projectJournal(
+      p,
       html`<div class="actions">
         ${button('go', 'Назад к проектам', { id: 'overview' })}<b>${p.id}</b>
       </div>`,
-      node,
-      {},
-      p.id,
+      signal,
     );
   if (p && state.route === 'project-metrics' && can('history', p.id)) {
     const target = p.runtime.targets.includes(state.tab) ? state.tab : p.runtime.targets[0];
@@ -1105,6 +1102,8 @@ const category = {
   alert: 'Оповещение',
 };
 function destination(row) {
+  if (row.destination === 'workload' && row.target && row.container)
+    return ['workload', row.target, 'Открыть контейнер'];
   if (row.destination === 'ssh-users' && !isRestricted() && row.node)
     return ['ssh-users', '', 'К доступу SSH'];
   if (row.kind !== 'update' || isRestricted()) return null;
@@ -1206,6 +1205,27 @@ function notice(row) {
         >
       </div>
       <b class="break">${titleText}</b>
+      ${
+        row.times
+          ? html`<div class="col tight">
+              <b class="${row.resolved ? 'good' : 'warn'}"
+                >${row.resolved ? 'Восстановлено · ' + stamp(row.resolved) : 'Проблема продолжается'}
+                · повторов · ${row.repeats}</b
+              >
+              <small>Начало · ${stamp(row.first)} · ID ${row.container.slice(0, 12)}</small>
+              <details>
+                <summary>Посмотреть повторы</summary>
+                ${row.times.map((t) => html`<div>${stamp(t)}</div>`)}
+                ${row.repeats > row.times.length ? html`<small>Показаны последние ${row.times.length} отметок</small>` : ''}
+                <small
+                  >Входящие Arivo · доставлено для ${state.owner}. Для внешних каналов проверяйте
+                  отдельные квитанции.</small
+                >
+                ${!isRestricted() ? button('go', 'Журнал доставки', { id: 'deliveries' }) : ''}
+              </details>
+            </div>`
+          : ''
+      }
       ${system ? html`<small class="break ${system.warning ? 'warn' : ''}">${system.text}</small>` : ''}
       ${detail.map((line) => html`<span class="notice-line break">${line}</span>`)}
       ${meta ? html`<small class="break">${meta}</small>` : ''}
@@ -1264,7 +1284,13 @@ async function inbox(filter = 'all', change = {}) {
   lastInbox = r;
   activeInboxFilter = filter;
   const list = r.items.filter(
-    (row) => filter === 'all' || (filter === 'pending' ? row.can_decide : row.kind === 'update'),
+    (row) =>
+      filter === 'all' ||
+      (filter === 'pending'
+        ? row.can_decide
+        : filter === 'problems'
+          ? row.repeats && !row.resolved
+          : row.kind === 'update'),
   );
   dialog(
     'Уведомления',
@@ -1275,6 +1301,14 @@ async function inbox(filter = 'all', change = {}) {
             ['all', 'Все'],
             ['pending', 'Требуют решения · ' + r.decisions],
             ['update', 'Обновления'],
+            ...(r.items.some((item) => item.repeats)
+              ? [
+                  [
+                    'problems',
+                    'Проблемы · ' + r.items.filter((item) => item.repeats && !item.resolved).length,
+                  ],
+                ]
+              : []),
           ].map(
             ([key, label]) =>
               html`<button
@@ -1334,9 +1368,11 @@ on('notice-open', (id, opener) => {
   close();
   if (selected && selected.id !== state.node && tab !== 'panel') {
     window.dispatchEvent(
-      new CustomEvent('task-open', { detail: { node: selected.id, route, id: tab } }),
+      new CustomEvent('task-open', {
+        detail: { node: selected.id, route, id: tab, tab: row.container },
+      }),
     );
-  } else go(route, tab);
+  } else go(route, tab, row.container || '');
 });
 on('review-op', (id) => {
   const row = lastInbox.items.find((r) => r.operation_id === id);

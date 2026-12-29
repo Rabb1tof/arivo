@@ -108,7 +108,7 @@ pub async fn query(node: &Node, data: Value) -> Result<Value> {
         let first:Option<i64>=c.query_row("SELECT min(ts) FROM events WHERE (?1='' OR target=?1) AND (?2='' OR substr(target,1,length(?2)+1)=?2||':')",params![target,project],|r|r.get(0))?;
         let mut stmt=c.prepare_cached("SELECT id,ts,kind,target,actor,outcome,login,method,message,reason,changes
           FROM events WHERE ts BETWEEN ?1 AND ?2 AND id<?3
-          AND (?4='' OR target=?4) AND (?5='' OR substr(target,1,length(?5)+1)=?5||':')
+          AND (?4='' OR target=?4 OR (target='docker' AND kind='observation' AND ?4 LIKE 'docker:%')) AND (?5='' OR substr(target,1,length(?5)+1)=?5||':')
           AND (?6='' OR outcome=?6) AND (?7='' OR actor=?7 OR login=?7 OR method=?7)
           AND (?8='' OR kind=?8) ORDER BY id DESC LIMIT ?9")?;
         let rows=stmt.query_map(params![from,to,before,target,project,outcome,actor,kind,limit as i64+1],|row|{

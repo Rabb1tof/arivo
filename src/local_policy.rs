@@ -195,9 +195,10 @@ impl Limits {
         }
         match task {
             Task::Migration { .. } => self.require(Migration),
-            Task::Logs { .. } | Task::ExportLogs { .. } | Task::DockerLogs { .. } => {
-                self.require(Logs)
-            }
+            Task::Logs { .. }
+            | Task::LogHistory { .. }
+            | Task::ExportLogs { .. }
+            | Task::DockerLogs { .. } => self.require(Logs),
             Task::Deploy {
                 config,
                 automatic_from,
@@ -347,6 +348,7 @@ impl Limits {
             | Task::Observe { .. }
             | Task::Software
             | Task::Inventory { .. }
+            | Task::DockerEvents { .. }
             | Task::DeploymentIndex
             | Task::PendingRemovals
             | Task::DeployTools { .. }

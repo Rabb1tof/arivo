@@ -267,7 +267,13 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "git-rule" => &[("project", "string", true)],
         "save-rule" => &[("project", "string", true), ("rule", "object", true)],
         "services" => &[("refresh", "boolean", false)],
-        "docker-logs" | "service-log-read" => &[("id", "string", true)],
+        "docker-logs" => &[("id", "string", true)],
+        "service-log-read" => &[
+            ("id", "string", true),
+            ("container", "string", false),
+            ("period", "integer", false),
+            ("at", "integer", false),
+        ],
         "service-restart" => &[("container", "string", false), ("phase", "string", false)],
         "service-config" => &[
             ("expected_access", "string", false),

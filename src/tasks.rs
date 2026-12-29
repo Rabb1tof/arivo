@@ -142,6 +142,79 @@ impl Drop for Running {
     }
 }
 
+// The journal retains a small index of display-only subjects. Outcomes stay
+// in the existing operation ledger and are never copied to the browser.
+const RECENT: &str = "operation-subjects";
+pub(crate) fn subject(action: &str, data: &serde_json::Value) -> Option<String> {
+    use crate::util::field;
+    let id = match action {
+        "service-control" | "service-restart" => {
+            let target = field(data, "id");
+            crate::broker::unit(target).ok()?;
+            return Some(target.to_owned());
+        }
+        "deploy" if data["config"].is_object() => format!(
+            "{}:{}",
+            field(&data["config"], "project"),
+            field(&data["config"], "instance")
+        ),
+        "deploy" => field(data, "update_id").to_owned(),
+        "lifecycle" | "dependency-apply" | "bind-domains" | "remove-instance" | "backup-create"
+        | "backup-verify" | "template-apply" => field(data, "id").to_owned(),
+        "update" | "cleanup-run" | "package-upgrade" | "package-install" | "server-reboot" => {
+            return Some("server".into());
+        }
+        _ => return None,
+    };
+    let (project, instance) = id.split_once(':')?;
+    (crate::deploy::slug(project) && crate::deploy::slug(instance)).then_some(id)
+}
+pub(crate) fn reserve(
+    tx: &rusqlite::Connection,
+    id: &str,
+    action: &str,
+    target: String,
+    container: Option<String>,
+) -> anyhow::Result<()> {
+    let mut list =
+        crate::store::get::<VecDeque<serde_json::Value>>(tx, RECENT)?.unwrap_or_default();
+    list.push_front(
+        serde_json::json!({"id":id,"operation":action,"target":target,"started":now(),"container":container}),
+    );
+    list.truncate(80);
+    crate::store::put(tx, RECENT, &list)
+}
+
+pub(crate) async fn recent(
+    db: &crate::store::Store,
+    running: std::collections::BTreeSet<String>,
+    progress: Vec<Progress>,
+) -> anyhow::Result<serde_json::Value> {
+    use rusqlite::OptionalExtension;
+    use serde_json::{Value, json};
+    db.run(move|c|{
+        let mut list=crate::store::get::<VecDeque<Value>>(c,RECENT)?.unwrap_or_default();
+        let mut query=c.prepare_cached("SELECT CASE WHEN result IS NULL THEN 'open'
+            WHEN json_extract(result,'$.unknown')=1 OR json_extract(result,'$.ok.unknown')=1 THEN 'unknown'
+            WHEN json_type(result,'$.error')='text' THEN 'failed'
+            WHEN json_extract(result,'$.ok.cleanup_pending')=1 THEN 'partial'
+            WHEN json_type(result,'$.ok') IS NOT NULL THEN 'done' ELSE 'unknown' END,
+            json_extract(result,'$.finished') FROM operations WHERE id=?1")?;
+        for entry in &mut list{
+            let id=crate::util::field(entry,"id");
+            let (mut state,finished)=query.query_row([id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,Option<i64>>(1)?))).optional()?.unwrap_or(("unknown".into(),None));
+            if state=="open"{
+                state=if !running.contains(id){"unknown"}else if let Some(task)=progress.iter().find(|t|t.id==id){
+                    if task.finished.is_some(){"checking"}else{"running"}
+                }else{"accepted"}.into();
+            }
+            entry["state"]=json!(state);
+            entry["finished"]=json!(finished);
+        }
+        Ok(json!(list))
+    }).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
