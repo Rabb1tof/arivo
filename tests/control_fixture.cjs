@@ -1,11 +1,23 @@
 // Isolated browser contracts for failures and confirmation flows. Static files
-// come from web/. Intercept every request before DNS, including the mock API.
+// and ready catalogs come from this checkout. Intercept every request before DNS, including the mock API.
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 
 const origin = 'https://panel.arivo.test';
 const root = path.join(__dirname, '..', 'web');
+const languages = path.join(__dirname, '..', 'i18n');
+const registry = JSON.parse(fs.readFileSync(path.join(languages, 'registry.json'), 'utf8'));
+const languageAssets = new Map([
+  ['i18n/registry.json', 'registry.json'],
+  ['i18n/' + registry.version + '/contracts.json', 'contracts.json'],
+]);
+for (const { tag, surfaces } of registry.locales) {
+  for (const name of new Set(surfaces.flatMap((s) => registry.surfaces[s]))) {
+    const file = 'locales/' + tag + '/' + name + '.json';
+    languageAssets.set('i18n/' + registry.version + '/' + file, file);
+  }
+}
 const assets = new Set(
   fs
     .readdirSync(root)
@@ -698,6 +710,12 @@ async function fixture(page) {
       });
     if (!url.pathname.startsWith('/api/v1/')) {
       const file = url.pathname.slice(1) || 'index.html';
+      if (languageAssets.has(file)) {
+        return route.fulfill({
+          contentType: 'application/json; charset=utf-8',
+          path: path.join(languages, languageAssets.get(file)),
+        });
+      }
       if (!assets.has(file)) {
         errors.push('Missing fixture asset ' + file);
         return route.abort();
@@ -817,4 +835,4 @@ async function fixture(page) {
     check: () => assert.deepEqual(errors, []),
   };
 }
-module.exports = { fixture, origin };
+module.exports = { fixture, origin, languageAssets };

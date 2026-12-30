@@ -6,6 +6,7 @@ const path = require('node:path');
 const sources = path.join(__dirname, '..', 'web');
 const controlled = [
   'controls',
+  'language-controls',
   'docker-browser',
   'basic-access',
   'basic-launch',

@@ -1,21 +1,30 @@
 import { I, $, esc } from './icons.js';
+import { Phrase, materialize, setText } from './language.js';
 export { $ };
 
 // Only literals, other templates and the built-in icon library can add markup.
 // Everything else, including log lines, hostnames and errors, is plain text.
 class Fragment {
-  constructor(value) {
-    this.content = value;
+  constructor(parts, values = []) {
+    this.parts = parts;
+    this.values = values;
+  }
+  render(slot) {
+    return this.parts.reduce((s, p, i) => s + p + interpolate(this.values[i], slot), '');
+  }
+  get content() {
+    return this.render(esc);
   }
 }
-function interpolate(value) {
-  if (value instanceof Fragment) return value.content;
+function interpolate(value, slot) {
+  if (value instanceof Fragment) return value.render(slot);
+  if (value instanceof Phrase) return slot(value);
   if (value == null || value === false) return '';
-  if (Array.isArray(value)) return value.map(interpolate).join('');
+  if (Array.isArray(value)) return value.map((part) => interpolate(part, slot)).join('');
   return esc(value);
 }
 export function html(parts, ...values) {
-  return new Fragment(parts.reduce((s, p, i) => s + p + interpolate(values[i]), ''));
+  return new Fragment(parts, values);
 }
 export function paint(target, fragment) {
   const root = typeof target === 'string' ? $(target) : target;
@@ -23,18 +32,18 @@ export function paint(target, fragment) {
   if (tip && root.contains(tip.button)) hideHelp();
   if (!(fragment instanceof Fragment)) throw new TypeError('Expected an HTML template');
   const template = document.createElement('template');
-  if (root.namespaceURI === 'http://www.w3.org/2000/svg') {
-    template.innerHTML = '<svg>' + fragment.content + '</svg>';
-    root.replaceChildren(...template.content.firstElementChild.childNodes);
-  } else {
-    template.innerHTML = fragment.content;
-    root.replaceChildren(template.content);
-  }
+  const svg = root.namespaceURI === 'http://www.w3.org/2000/svg';
+  materialize(template, (slot) => {
+    const rendered = fragment.render(slot);
+    return svg ? '<svg>' + rendered + '</svg>' : rendered;
+  });
+  if (svg) root.replaceChildren(...template.content.firstElementChild.childNodes);
+  else root.replaceChildren(template.content);
 }
 export function icon(name, size = 18) {
   if (!name) return '';
   if (!/^[a-zA-Z0-9]+$/.test(name) || !Number.isInteger(size)) throw new TypeError('Unknown icon');
-  return new Fragment(I(name, size));
+  return new Fragment([I(name, size)]);
 }
 export function button(
   action,
@@ -220,7 +229,7 @@ let toastTimer;
 export function toast(text) {
   const box = $('#toast');
   clearTimeout(toastTimer);
-  box.textContent = text;
+  setText(box, text);
   box.classList.add('show', 'visible');
   toastTimer = setTimeout(() => box.classList.remove('show', 'visible'), 4400);
 }

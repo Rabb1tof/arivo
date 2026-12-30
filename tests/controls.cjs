@@ -6,6 +6,7 @@ const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 
 async function run(browser) {
+  await require('./language_controls.cjs')(browser);
   await require('./docker_browser.cjs')(browser);
   await require('./basic_access.cjs')(browser);
   await require('./basic_launch.cjs')(browser);
