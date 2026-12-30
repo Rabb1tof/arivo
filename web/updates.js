@@ -298,7 +298,7 @@ export async function updates(signal) {
       ${
         separate
           ? html`<div class="spread wrap">
-              <h2>Панель и агенты</h2>
+              <h2 id="arivo-release-heading" tabindex="-1">Панель и агенты</h2>
               ${button('go', 'К обновлениям', { id: 'updates' })}
             </div>`
           : ''
@@ -306,6 +306,11 @@ export async function updates(signal) {
     </div>`,
     mount() {
       selection();
+      const entry = $('#arivo-release-heading');
+      if (entry && state.id === 'panel' && !document.querySelector('dialog[open]')) {
+        entry.focus({ preventScroll: true });
+        entry.scrollIntoView({ block: 'center' });
+      }
       if (pending) timer = setTimeout(backgroundRefresh, 5500);
     },
     dispose() {

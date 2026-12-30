@@ -36,6 +36,33 @@ class Insights(unittest.TestCase):
         return self.owner.send("panel/api-keys",dict(action="create",name="reader-"+uuid.uuid4().hex[:8],
             policy=policy(zones=zones,targets=[target],full_spec=True)))["token"]
 
+    def test_host_chart_matches_only_recorded_service_cpu_on_the_same_boot(self):
+        overview=self.owner.node("overview")
+        cores=overview["logical_cpus"]
+        self.assertGreater(cores,0)
+        self.assertEqual(cores,overview["host"]["cores"])
+        at=(overview["ts"]//60-1)*60
+        # The host, a complete child series, a partial row and a synthetic
+        # project parent share this timestamp. No actual processes are polled.
+        with sqlite3.connect(self.db) as con:
+            con.executemany("INSERT INTO samples(resolution,ts,series,cpu,elapsed) VALUES (60,?,?,?,?)",[
+                (at,"host",25,60),(at,"docker:child",100,60),
+                (at,"docker:partial",99,10),(at,"project:store:prod",100,60)])
+        points=self.owner.node("history",{"range":21600})
+        selected=next(row for row in points if row["ts"]==at)
+        self.assertEqual((selected["step"],selected["cpu"]),(60,25))
+        result=self.owner.node("cpu-interval",dict(ts=at,step=selected["step"]))
+        if at>=overview["ts"]-overview["uptime"]:
+            self.assertEqual(result["cpu"],selected["cpu"])
+            self.assertEqual(result["recorded"],1)
+            self.assertEqual(result["items"][0]["id"],"docker:child")
+            self.assertAlmostEqual(result["items"][0]["host"],100/cores)
+        else:
+            self.assertEqual(result["items"],[])
+        self.assertTrue(result["partial"])
+        self.assertEqual(self.owner.node("cpu-interval",dict(ts=at-60,step=60))["items"],[])
+        self.owner.node("cpu-interval",dict(ts=at+1,step=60),400)
+
     def test_personal_templates_and_code_profiles(self):
         reader=self.token(["applications","personal"])
         denied=self.token(["applications"])

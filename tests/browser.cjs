@@ -184,6 +184,27 @@ async function run(browser) {
     await page.keyboard.press('Escape');
     await by('#arivoSample').waitFor({ state: 'hidden' });
     await by('[data-action=range][data-id="3600"]').click();
+    await by('[data-action=range][data-id="3600"][aria-pressed=true]').waitFor();
+    await by('[data-action=inspect][data-id=cpu]').click();
+    const cpuChart = by('#detail svg[data-detail=cpu][tabindex="0"]');
+    await cpuChart.press('End');
+    const [measurement] = await Promise.all([
+      page.waitForResponse((r) => r.url().endsWith('/nodes/local/cpu-interval')),
+      cpuChart.press('Enter'),
+    ]);
+    assert(measurement.ok());
+    assert.deepEqual((await measurement.json()).items, []);
+    await by('#cpu-window')
+      .getByText(/Нет сопоставимой истории/)
+      .waitFor();
+    assert.match(await by('#cpu-window').innerText(), /сервера · замер/);
+    await by('#cpu-detail [data-id=usage]').click();
+    await by('#overhead').getByText('Процесс панели · доля одного ядра').waitFor();
+    await by('#overhead summary').click();
+    await by('#overhead details')
+      .getByText(/CPU·с \/ /)
+      .waitFor();
+    console.log('ok  browser_new_owner_pins_cpu_interval_without_service_history');
     await nav('overview');
     await by('.hero').waitFor();
     console.log('ok  browser_change_history_window_and_use_chart_by_keyboard');

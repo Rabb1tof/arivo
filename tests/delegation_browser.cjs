@@ -56,6 +56,7 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await visitor.locator('[data-action=go][data-id=settings]').last().waitFor();
     assert.equal(await visitor.locator('#side [data-rail][data-id=integrations]').count(), 0);
     assert.equal(await visitor.locator('#side [data-rail][data-id=nodes]').count(), 0);
+    assert.equal(await visitor.locator('.starter-actions').count(), 0);
     assert.equal(await visitor.locator('#side .brand + .server-switch .nodeSelect').count(), 1);
     await assertNoOverflow(visitor);
     await visitor.route('**/nodes/local/backup-status', (route) =>

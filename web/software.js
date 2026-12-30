@@ -159,7 +159,7 @@ function listView(servers, versions) {
   );
   const filtered = state.route === 'updates' && state.id === 'project' ? state.tab : '';
   const actions = versions
-    ? html`${button('software-check', 'Проверить версии', { kind: 'primary', id: 'updates', symbol: 'rotate' })}${button('job-open', 'По расписанию', { id: 'updates' })}${button('arivo-versions', 'Панель и агенты')}`
+    ? html`${button('software-check', 'Проверить версии', { kind: 'primary', id: 'updates', symbol: 'rotate' })}${button('job-open', 'По расписанию', { id: 'updates' })}${button('arivo-versions', 'Обновить Arivo')}`
     : html`${button('software-check', 'Обновить список', { kind: 'primary', id: 'inventory', symbol: 'rotate' })}${button('job-open', 'По расписанию', { id: 'inventory' })}${state.accessVersion >= 4 ? button('os-install', 'Установить', { symbol: 'plus' }) : ''}`;
   const pending = rows.filter(ready);
   const fields = html`<form

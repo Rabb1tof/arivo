@@ -1127,7 +1127,8 @@ async fn stream(
         let _visible=service_interest;
         loop {
             let mut item=rx.borrow_and_update().clone();
-            if let Some(member)=&member && !item.services.is_empty(){
+            if let Some(member)=&member {
+                Arc::make_mut(&mut item).discovery=None;
                 Arc::make_mut(&mut item).services.retain(|id,_|member.assignments().any(|(_,p)|p.metric_visible(&node,id)));
             }
             if item.ts>0{

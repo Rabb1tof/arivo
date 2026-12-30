@@ -861,6 +861,73 @@ on('package-cancel', (id, source) => {
     },
   );
 });
+function startupSummary(report) {
+  if (!report?.items?.length || !report.items.some((row) => row.verdict))
+    return html`<small class="warn"
+      >Прогноз автозапуска недоступен. Проверьте службы и политику Docker.</small
+    >`;
+  const labels = {
+    enabled: 'Автозапуск включён',
+    manual: 'Автозапуск не подтверждён',
+    conditional: 'Только при сбое · возврат не гарантирован',
+    activation: 'По таймеру или запросу',
+    unknown: 'Нужно проверить',
+  };
+  const states = {
+    active: 'активна',
+    running: 'запущен',
+    exited: 'завершён',
+    inactive: 'остановлена',
+    failed: 'ошибка',
+    paused: 'на паузе',
+    restarting: 'перезапускается',
+  };
+  const items = report.items;
+  const uncertain = items.filter((s) => s.verdict !== 'enabled');
+  const incomplete =
+    report.partial || !report.sources?.systemd?.complete || !report.sources?.docker?.complete;
+  return html`<details class="boot-plan">
+    <summary>
+      Что вернётся в работу ·
+      ${uncertain.length ? 'требуют проверки ' + uncertain.length : incomplete ? 'данные неполные' : 'явных исключений нет'}
+    </summary>
+    <div class="col">
+      ${incomplete ? html`<small class="warn">Данные неполные. Проверьте недоступные источники вручную.</small>` : ''}
+      <small
+        >Панель, агент, выбранные службы и контейнеры. Автозапуск не гарантирует готовность
+        приложения, сети или базы данных.</small
+      >
+      ${report.sources?.docker?.at ? html`<small>Состояние и политики Docker на ${stamp(report.sources.docker.at)}</small>` : ''}
+      ${toggle('boot_filter', 'Только требующие проверки', true, 'boot-filter')}
+      <div class="col tight boot-rows">
+        ${items.map(
+          (s) =>
+            html`<div
+              class="list-row wrap"
+              data-startup="${s.verdict}"
+              ${s.verdict === 'enabled' ? 'hidden' : ''}
+            >
+              <div class="grow break">
+                <b>${s.name} · ${labels[s.verdict] || 'Нужно проверить'}</b>
+                <small>Сейчас · ${states[s.current] || s.current || 'нет данных'}</small
+                ><small>${s.mechanism}</small>
+              </div>
+              ${button('startup-service', 'Карточка', { id: JSON.stringify([s.id, s.container]) })}
+            </div>`,
+        )}
+      </div>
+    </div>
+  </details>`;
+}
+onChange('boot-filter', (_, el) => {
+  for (const r of el.form.querySelectorAll('[data-startup]'))
+    r.hidden = el.checked && r.dataset.startup === 'enabled';
+});
+on('startup-service', (raw) => {
+  const [id, hash] = JSON.parse(raw);
+  close();
+  go('workload', id, hash || '');
+});
 on('reboot-review', async (_, source) => {
   const node = state.node;
   const started = session;
@@ -881,6 +948,12 @@ on('reboot-review', async (_, source) => {
     refresh();
     return toast('Сначала проверьте состояние сервера и текущую операцию.');
   }
+  const visibleNode = state.nodes.find((n) => n.id === node);
+  const report =
+    visibleNode?.snapshot?.discovery || state.snapshot?.discovery
+      ? await call('services', { boot: true }, undefined, node).catch(() => null)
+      : null;
+  if (!current() || $('#modal').open) return;
   dialog(
     'Перезагрузить сервер?',
     form(
@@ -894,6 +967,7 @@ on('reboot-review', async (_, source) => {
           Откройте «Системные пакеты» после возвращения сервера, чтобы подтвердить новую загрузку и
           проверить ядро.
         </p>
+        ${startupSummary(report)}
         ${field('host', 'Введите имя сервера · ' + system.hostname, '', { required: true, autocomplete: 'off' })}
         ${toggle('confirm', 'Согласовано время простоя', false)}
       `,

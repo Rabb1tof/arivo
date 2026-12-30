@@ -29,6 +29,15 @@ import './ssh-bulk.js';
 import { terminal } from './ssh-terminal.js';
 
 const screens = new WeakMap();
+let keyEntry;
+on('find-linux-key', () => {
+  keyEntry = state.node;
+  go('ssh-users');
+});
+for (const event of ['server-changing', 'signed-out'])
+  window.addEventListener(event, () => {
+    keyEntry = undefined;
+  });
 const plans = new WeakMap();
 const current = () => screens.get($('#ssh-access'));
 const restricted = () => state.member && state.access?.role !== 'owner';
@@ -276,7 +285,7 @@ export async function sshUsers(signal) {
   const top = heading(
     info ? userTitle(info) + ' · ' + server(node) : server(node),
     html`<div class="actions">
-      ${!user && !ctx.config?.pending && writeAllowed() && (permitted(ctx, 'ssh-admin') || permitted(ctx, 'ssh') || !ctx.limitsKnown || !ctx.owner) ? primary('ssh-access-start', 'Добавить ключ или выдать доступ', 'plus') : ''}
+      ${!user && !ctx.config?.pending && writeAllowed() && (permitted(ctx, 'ssh-admin') || permitted(ctx, 'ssh') || !ctx.limitsKnown || !ctx.owner) ? primary('ssh-access-start', 'SSH-ключ пользователя Linux и доступ', 'plus') : ''}
       ${!user && ctx.owner ? button('ssh-terminal-picker', 'Веб-терминал', { symbol: 'terminal' }) : ''}
       ${!user && ctx.owner && secure() ? button('ssh-assignments', 'Выданные ключи') : ''}
       ${canListLinux() ? button('go', 'Пользователи и группы Linux', { id: 'linux-users' }) : ''}
@@ -345,6 +354,12 @@ export async function sshUsers(signal) {
     mount() {
       mount();
       const search = $('[name=ssh-filter]');
+      if (keyEntry === node) {
+        keyEntry = undefined;
+        const entry = $('#ssh-page [data-action=ssh-access-start]') || search;
+        entry.focus({ preventScroll: true });
+        entry.scrollIntoView({ block: 'center' });
+      }
       search.oninput = () =>
         paint('#ssh-directory', render(search.value.trim().toLocaleLowerCase('ru')));
     },

@@ -122,6 +122,7 @@ const PlotProbe = (() => {
     };
     svg.onpointercancel = hide;
     svg.onclick = (e) => {
+      if (active === svg && last >= 0) config.commit?.(last);
       if (touch && e.detail !== 0) {
         e.stopPropagation();
         e.preventDefault();
@@ -134,6 +135,12 @@ const PlotProbe = (() => {
       let i = active === svg ? last : n - 1;
       if (e.key === 'Escape') {
         hide();
+        return;
+      }
+      if (config.commit && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        show(null, i);
+        config.commit(i);
         return;
       }
       if (e.key === 'Home') i = 0;

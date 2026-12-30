@@ -711,6 +711,27 @@ class Delegation(unittest.TestCase):
             else:
                 self.assertEqual(rows["alpha:prod"]["dns"],dns)
 
+    def test_diagnostics_do_not_expand_ordinary_service_or_metrics_access(self):
+        access=policy(zones=["services","servers"],rights=["read"],mode="allow")
+        _, key=self.issue(access)
+        prefix="control/nodes/local/"
+        view=machine(self.owner,key,prefix+"overview",{})
+        self.assertNotIn("discovery",view)
+        self.assertIn("items",machine(self.owner,key,prefix+"services",{}))
+        machine(self.owner,key,prefix+"services",{"boot":True},403)
+        machine(self.owner,key,prefix+"cpu-interval",{"ts":int(time.time()),"sample":True},403)
+        invitation=self.owner.send("panel/team",dict(action="invite",name="operator-read",role="viewer",policy=access))
+        guest=Panel(self.owner.base)
+        guest.token=guest.send("auth/join",dict(name="operator-read",code=invitation["code"],password=uuid.uuid4().hex))["token"]
+        self.assertNotIn("discovery",guest.node("overview"))
+        guest.node("services",{"boot":True},403)
+        guest.node("cpu-interval",{"ts":int(time.time()),"sample":True},403)
+        with raw(guest,"/api/v1/nodes/local/stream") as stream:
+            self.assertEqual(stream.status,200)
+            item=next(json.loads(l[5:]) for l in stream if l.startswith(b"data:"))
+            self.assertNotIn("discovery",item)
+            self.assertIn("ts",item)
+
     def test_scoped_member_receives_client_availability_without_node_metrics(self):
         from automation_scenarios import FakeExecutor
 

@@ -9,6 +9,7 @@ async function run(browser) {
   await require('./docker_browser.cjs')(browser);
   await require('./source_logs.cjs')(browser);
   await require('./diagnostics_browser.cjs')(browser);
+  await require('./server_observation.cjs')(browser);
   await require('./deployment_review_controls.cjs')(browser);
   await require('./cleanup_controls.cjs')(browser);
   await require('./automation_regression.cjs')(browser);
@@ -378,6 +379,9 @@ async function run(browser) {
     await field('control').check();
     await field('updates').check();
     await submit();
+    await act('copy-agent-command').click();
+    await by('html[data-command-copy=ok]').waitFor();
+    assert.equal(await by('html[data-copy=ok]').count(), 0);
     await act('copy-invite').click();
     await by('html[data-copy=ok]').waitFor();
     assert.match(await by('dialog pre').innerText(), /join --control --updates/);

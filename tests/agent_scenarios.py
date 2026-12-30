@@ -364,6 +364,79 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
         with agent(self.home):
             self.assertTrue(self.wait_for()["online"])
 
+    def test_observer_discovery_keeps_host_units_and_does_not_repeat_inventory(self):
+        from automation_scenarios import FakeExecutor
+        from ci_timing import measure
+
+        class Readonly(FakeExecutor):
+            partial=False
+            inventory_calls=0
+            event_calls=0
+            submitted=False
+
+            def response(self, msg):
+                op=msg["op"]
+                if op in ("restart","auto_restart","service_control","allow_restart","server_reboot"):
+                    self.submitted=True
+                    raise ValueError("observer requested a mutation")
+                if op=="docker_events":
+                    self.event_calls+=1
+                if op=="inventory":
+                    self.inventory_calls+=1
+                    if not self.partial:
+                        raise ValueError("no Docker on this host")
+                    return {"partial":True,"items":[dict(name="frontend",container="e"*64,
+                        image="local",state="running",engine="host",stack="already-here",
+                        service="frontend",ports=[dict(host=8080,protocol="tcp")])]}
+                return super().response(msg)
+
+        backend=Readonly()
+        backend.units=[dict(unit="site.service",load="loaded",active="active",sub="running",autostart="enabled")]
+        path=str(self.home/"observer.sock")
+        broker=backend.start(path)
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        join(self.home,self.invite(control=False,updates=False))
+        with measure("observer_discovery"), agent(self.home,"--broker",path):
+            node=self.wait_for()
+            self.assertFalse(node["control"])
+            def status():
+                return next(n for n in self.panel.send("panel/nodes") if n.get("id")==node["id"])
+            def observed(docker):
+                end=time.monotonic()+15
+                while time.monotonic()<end:
+                    info=status()["snapshot"].get("discovery")
+                    if info and info["sources"]["docker"]["available"]==docker:
+                        self.assertEqual(info["systemd"],1)
+                        self.assertTrue(info["sources"]["systemd"]["complete"])
+                        return info
+                    time.sleep(.15)
+                self.fail("no discovery snapshot")
+            prefix="nodes/"+node["id"]+"/"
+            with raw(self.panel,"/api/v1/"+prefix+"stream") as feed:
+                self.assertEqual(feed.status,200)
+                observed(False)
+                before=backend.inventory_calls
+                for _ in range(3):
+                    self.assertEqual(status()["snapshot"]["discovery"]["systemd"],1)
+                self.assertEqual(before,backend.inventory_calls)
+                backend.partial=True
+                self.panel.send(prefix+"services",{"refresh":True})
+                info=observed(True)
+            self.assertFalse(info["sources"]["docker"]["complete"])
+            self.assertEqual([info["containers"],info["groups"],info["standalone"]],[1,1,0])
+            self.assertEqual(info["ports"],[dict(host=8080,protocol="tcp",name="frontend")])
+            before=backend.inventory_calls,backend.event_calls
+            snapshot=self.panel.send(prefix+"overview")
+            self.panel.send(prefix+"usage")
+            for span in (3600,21600):
+                self.panel.send(prefix+"history",dict(range=span))
+            for _ in range(3):
+                self.panel.send(prefix+"cpu-interval",dict(ts=snapshot["ts"],sample=True))
+            self.assertEqual(before,(backend.inventory_calls,backend.event_calls))
+            self.panel.send(prefix+"service-control", operation(id="docker:frontend",action="stop"),400)
+            self.assertFalse(backend.submitted)
+
     def test_one_time_invite_local_grants_stream_and_revocation(self):
         invite = self.invite()
         join(self.home, invite)
@@ -378,7 +451,11 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
             self.assertFalse(current["control"] or current["updates"])
             self.assertNotIn("identity", current)
             prefix = "nodes/" + current["id"] + "/"
-            self.assertTrue(self.panel.send(prefix + "overview")["host"]["boot_id"])
+            overview=self.panel.send(prefix+"overview")
+            self.assertTrue(overview["host"]["boot_id"])
+            self.assertGreater(overview["logical_cpus"],0)
+            self.assertEqual(self.panel.send(prefix+"cpu-interval",dict(ts=overview["ts"],sample=True))["items"],[])
+            self.assertIn("items",self.panel.send(prefix+"services",dict(boot=True)))
             self.panel.send(prefix + "save-storage", operation(minutes=5), 400)
             for action, args in [("dependency-branch-plan", {}), ("dependency-branch", {}),
                                  ("remove-instance", {"delete_data": True}),
@@ -414,6 +491,15 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
         self.assertTrue(first == cfg.read_bytes())
         with agent(self.home):
             self.assertFalse(self.wait_for()["control"])
+        disconnected=None
+        for _ in range(40):
+            offline=[n for n in self.panel.send("panel/nodes") if n.get("id")!= "local" and not n["online"] and n.get("last_seen")]
+            if offline:
+                disconnected=offline[0]
+                break
+            time.sleep(.1)
+        self.assertIsNotNone(disconnected)
+        self.assertAlmostEqual(disconnected["last_seen"],time.time(),delta=30)
         join(self.home, new, "--replace", "--control", "--updates")
         with agent(self.home):
             second = self.wait_for("replacement")

@@ -305,6 +305,40 @@ fn observable(service: &Service) -> bool {
     }
 }
 
+fn discovered(units: &[Service], sources: &Sources) -> Value {
+    let mut groups = std::collections::BTreeSet::new();
+    let mut ungrouped = 0;
+    let mut standalone = 0;
+    let mut containers = 0;
+    let mut ports = Vec::new();
+    for unit in units {
+        let Some(info) = unit.docker.as_ref() else {
+            continue;
+        };
+        containers += 1;
+        if unit.stack.is_empty() {
+            standalone += 1;
+        } else if let Some(engine) = info["engine"].as_str().filter(|v| !v.is_empty()) {
+            groups.insert((engine, unit.stack.as_str()));
+        } else {
+            // A project label alone cannot identify its Docker engine.
+            ungrouped += 1;
+        }
+        for p in info["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["host"].is_number())
+        {
+            if ports.len() == 6 {
+                break;
+            }
+            ports.push(json!({"host":p["host"],"protocol":p["protocol"],"name":unit.name}));
+        }
+    }
+    json!({"standalone":standalone,"groups":groups.len(),"ungrouped":ungrouped,"containers":containers,"ports":ports,
+        "systemd":units.iter().filter(|s|s.kind=="systemd"&&s.state!="unknown").count(),"sources":sources})
+}
 impl Node {
     pub async fn refresh_services(&self) -> Result<()> {
         let _lock = self.services.lock.lock().await;
@@ -487,6 +521,7 @@ impl Node {
         }
         let new_sample =
             previous.docker.at != sources.docker.at || previous.systemd.at != sources.systemd.at;
+        *self.metrics.discovery.write().await = Some(discovered(&units, &sources));
         let docker_complete = sources.docker.complete;
         let replaced = crate::docker_events::replacements(&current, &units);
         *previous = sources;
@@ -709,6 +744,12 @@ impl Node {
                 row["manageable"] = json!(
                     service.managed_by.is_none() && broker::restart_target(&service.id).is_ok()
                 );
+            }
+            drop(list);
+            if data["boot"] == true {
+                let mut report = crate::startup::report(self, rows.as_array().unwrap()).await?;
+                report["sources"] = json!(sources);
+                return Ok(report);
             }
             return Ok(
                 json!({"items":rows,"warning":warning,"control":self.broker.enabled(),"version":version,"guarded_restart":true,"sources":sources,"docker_guard":true,"log_history":true,"free_logs":free}),
@@ -1051,6 +1092,41 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_summary_uses_engine_identity_and_only_projected_fields() {
+        let unit = |name: &str, engine: Option<&str>, stack: &str| Service {
+            kind: "docker".into(),
+            id: format!("docker:{name}"),
+            name: name.into(),
+            stack: stack.into(),
+            description: "not-public".into(),
+            state: "running".into(),
+            autostart: String::new(),
+            running: true,
+            managed_by: None,
+            policy: Policy::default(),
+            group: PathBuf::new(),
+            docker: Some(json!({"engine":engine,"addresses":["internal"],
+                "ports":[{"host":8080,"protocol":"tcp"},{"host":null}]})),
+        };
+        let report = discovered(
+            &[
+                unit("a", Some("host"), "shop"),
+                unit("b", Some("host"), "shop"),
+                unit("c", Some("other"), "shop"),
+                unit("d", None, "shop"),
+                unit("e", None, ""),
+            ],
+            &Sources::default(),
+        );
+        assert_eq!(report["groups"], 2);
+        assert_eq!(report["standalone"], 1);
+        assert_eq!(report["ungrouped"], 1);
+        assert_eq!(report["containers"], 5);
+        assert_eq!(report["ports"].as_array().unwrap().len(), 5);
+        assert!(!report.to_string().contains("internal"));
+        assert!(!report.to_string().contains("not-public"));
+    }
     #[test]
     fn unloaded_app_requires_live_confirmation_before_offering_start() {
         let name = format!("{}.service", crate::runtime::workload_id("ui:nightly"));

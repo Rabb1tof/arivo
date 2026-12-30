@@ -119,6 +119,8 @@ struct Device {
     control: bool,
     updates: bool,
     created: i64,
+    #[serde(default)]
+    last_seen: Option<i64>,
 }
 #[derive(Serialize, Deserialize)]
 struct AgentConfig {
@@ -795,7 +797,7 @@ impl Fleet {
             let snap = l.map(|l| l.last.borrow().clone());
             list.push(json!({"id":d.id,"name":d.name,"local":false,"control":d.control,"updates":d.updates,
                 "fingerprint":d.fingerprint,"online":l.is_some(),"version":l.map(|l|l.version.clone()),
-                "snapshot":snap.as_deref()}));
+                "snapshot":snap.as_deref(),"last_seen":snap.as_ref().map(|s|s.ts).filter(|ts|*ts>0).or(d.last_seen)}));
         }
         Ok(Value::Array(list))
     }
@@ -1117,6 +1119,7 @@ impl Service for Fleet {
             updates: policy.updates,
             fingerprint,
             created: now(),
+            last_seen: None,
         };
         let result = serde_json::to_vec(&(d.clone(), identity)).map_err(internal)?;
         let name = d.name.clone();
@@ -1236,10 +1239,20 @@ impl Service for Fleet {
             link.replies.lock().await.clear();
             link.logs.lock().unwrap().clear();
             let mut links = fleet.links.write().await;
-            if links.get(&id).is_some_and(|v| Arc::ptr_eq(v, &link)) {
+            let closed = links.get(&id).is_some_and(|v| Arc::ptr_eq(v, &link));
+            if closed {
                 links.remove(&id);
             }
             drop(links);
+            // Use receipt time on the hub. An agent's clock may be skewed.
+            let last_seen = now().saturating_sub(seen.elapsed().as_secs() as i64);
+            if closed && last_seen > 0 {
+                let key = format!("device:{id}");
+                let _=fleet.db.run(move|db|{
+                    db.execute("UPDATE kv SET v=json_set(v,'$.last_seen',?1) WHERE k=?2 AND coalesce(json_extract(v,'$.last_seen'),0)<?1",rusqlite::params![last_seen,key])?;
+                    Ok(())
+                }).await;
+            }
             let _ = fleet
                 .db
                 .audit("agent", format!("Связь потеряна · {}", d.name))
@@ -1681,6 +1694,7 @@ mod tests {
                 control: true,
                 updates: false,
                 created: 1,
+                last_seen: None,
             },
         )
         .await?;

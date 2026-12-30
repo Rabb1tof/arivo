@@ -59,6 +59,16 @@ pub struct Snapshot {
     pub rss: u64,
     pub peak: u64,
     pub overhead: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<f64>,
+    #[serde(default)]
+    pub logical_cpus: usize,
+    #[serde(skip)]
+    pub(crate) capacity_since: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<Value>,
     #[serde(default)]
     pub inventory_version: u64,
     pub services: BTreeMap<String, Usage>,
@@ -85,7 +95,7 @@ struct Raw {
     host: Host,
     sys: Cpu,
     usage: Counters,
-    proc_ticks: u64,
+    proc_ticks: Option<u64>,
     net: BTreeMap<String, (u64, u64)>,
     groups: BTreeMap<String, Counters>,
     recorded: std::collections::BTreeSet<String>,
@@ -364,7 +374,20 @@ fn info() -> Host {
     }
 }
 fn collect(mut host: Host, devices: &[String], targets: &[Target], isolated: bool) -> Result<Raw> {
-    let sys = cpu(&fs::read_to_string("/proc/stat")?)?;
+    let stats = fs::read_to_string("/proc/stat")?;
+    let sys = cpu(&stats)?;
+    let logical_cpus = stats
+        .lines()
+        .filter(|l| {
+            l.strip_prefix("cpu")
+                .is_some_and(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        })
+        .count();
+    // Host utilization uses all per-CPU rows of /proc/stat. The process
+    // affinity or cgroup quota used by available_parallelism is a different base.
+    if logical_cpus > 0 {
+        host.cores = logical_cpus;
+    }
     let mem = fs::read_to_string("/proc/meminfo")?;
     host.total = kb(&mem, "MemTotal:");
     ensure!(host.total > 0, "/proc/meminfo: total unavailable");
@@ -396,16 +419,21 @@ fn collect(mut host: Host, devices: &[String], targets: &[Target], isolated: boo
         .split_ascii_whitespace()
         .find_map(|s| s.strip_prefix("avg10=")?.parse().ok());
     let status = read("/proc/self/status");
-    let proc_ticks = read("/proc/self/stat")
-        .rsplit_once(')')
-        .map(|(_, s)| s.split_ascii_whitespace().skip(11).take(2).map(num).sum())
-        .unwrap_or_default();
+    let proc_ticks = read("/proc/self/stat").rsplit_once(')').and_then(|(_, s)| {
+        let mut fields = s.split_ascii_whitespace().skip(11);
+        fields
+            .next()?
+            .parse::<u64>()
+            .ok()?
+            .checked_add(fields.next()?.parse().ok()?)
+    });
     let groups = targets
         .iter()
         .filter_map(|target| Some((target.id.clone(), group(&target.path)?)))
         .collect();
     let snapshot = Snapshot {
         ts: now(),
+        logical_cpus,
         uptime: read("/proc/uptime")
             .split('.')
             .next()
@@ -494,9 +522,11 @@ impl Raw {
             s.iowait = cpu_ratio(self.sys.wait, p.sys.wait, time);
             // SAFETY: sysconf has no pointer arguments.
             let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+            s.interval = Some(elapsed);
             s.overhead = self
                 .proc_ticks
-                .checked_sub(p.proc_ticks)
+                .zip(p.proc_ticks)
+                .and_then(|(a, b)| a.checked_sub(b))
                 .map(|v| v as f64 * 100. / (elapsed * ticks));
         }
         for (id, a) in &self.groups {
@@ -543,6 +573,16 @@ struct Bucket {
     duration: f64,
 }
 impl Bucket {
+    // The stored elapsed column covers the whole bucket. If the cgroup
+    // counter reset mid-minute, a mean over fewer seconds would be compared
+    // to the full host window. Keep other independent measurements intact.
+    fn comparable_cpu(&self) -> Option<f64> {
+        if self.cpu.seconds == self.duration {
+            self.cpu.mean()
+        } else {
+            None
+        }
+    }
     fn push(&mut self, u: &Usage, seconds: f64) {
         self.duration += seconds;
         self.cpu.add(u.cpu, seconds);
@@ -602,13 +642,13 @@ impl Batch {
                 let batch=item.borrow();
                 let ts=batch.ts;
                 let points=batch.values.iter().map(|(key,b)|(
-                    key,b.cpu.mean(),b.ram.mean().map(|n|n as i64),b.disk.mean().map(|n|n as i64),
+                    key,b.comparable_cpu(),b.ram.mean().map(|n|n as i64),b.disk.mean().map(|n|n as i64),
                     b.rx.count(),b.tx.count(),b.rd.count(),b.wr.count(),b.cpu.max,b.ram.max.map(|n|n as i64),b.duration
                 ));
                 let traffic=&batch.traffic;
                 let mut stmt=tx.prepare_cached("INSERT INTO samples VALUES(60,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(resolution,ts,series) DO UPDATE SET
-                 cpu=coalesce((cpu*elapsed+excluded.cpu*excluded.elapsed)/(elapsed+excluded.elapsed),excluded.cpu,cpu),
+                 cpu=(cpu*elapsed+excluded.cpu*excluded.elapsed)/(elapsed+excluded.elapsed),
                  ram=coalesce(round((ram*elapsed+excluded.ram*excluded.elapsed)/(elapsed+excluded.elapsed)),excluded.ram,ram),
                  disk=coalesce(round((disk*elapsed+excluded.disk*excluded.elapsed)/(elapsed+excluded.elapsed)),excluded.disk,disk),
                  rx=coalesce(rx+excluded.rx,excluded.rx,rx), tx=coalesce(tx+excluded.tx,excluded.tx,tx),
@@ -636,7 +676,7 @@ async fn compact(db: &Store, ts: i64) -> Result<bool> {
         tx.execute(
             "INSERT OR REPLACE INTO samples
              SELECT 3600,ts/3600*3600,series,
-               sum(cpu*elapsed)/sum(elapsed) FILTER (WHERE cpu IS NOT NULL),
+               CASE WHEN count(cpu)=count(*) THEN sum(cpu*elapsed)/sum(elapsed) END,
                cast(round(sum(ram*elapsed)/sum(elapsed) FILTER (WHERE ram IS NOT NULL)) as integer),
                cast(round(sum(disk*elapsed)/sum(elapsed) FILTER (WHERE disk IS NOT NULL)) as integer),
                sum(rx),sum(tx),sum(rd),sum(wr),max(cpu_max),max(ram_max),sum(elapsed)
@@ -686,6 +726,8 @@ pub type Feed = (watch::Receiver<Arc<Snapshot>>, Option<watch::Receiver<()>>);
 
 #[path = "history_cache.rs"]
 mod history_cache;
+#[path = "cpu_interval.rs"]
+mod intervals;
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -696,6 +738,8 @@ pub struct Metrics {
     pub targets: Arc<RwLock<Vec<Target>>>,
     live_services: watch::Sender<()>,
     pub inventory_version: Arc<AtomicU64>,
+    pub discovery: Arc<RwLock<Option<Value>>>,
+    windows: Arc<RwLock<VecDeque<intervals::Window>>>,
     recent: Arc<RwLock<VecDeque<Point>>>,
     pending: Arc<RwLock<Vec<Arc<Batch>>>>,
     db: Store,
@@ -710,6 +754,8 @@ impl Metrics {
             targets: Default::default(),
             live_services: watch::channel(()).0,
             inventory_version: Default::default(),
+            discovery: Default::default(),
+            windows: Default::default(),
             recent: Default::default(),
             pending: Default::default(),
             db,
@@ -762,6 +808,7 @@ impl Metrics {
             });
         }
         let mut host = info();
+        let quota = intervals::quota();
         let mut devices = system_disks();
         let mut batch = Batch {
             ts: now() / 60 * 60,
@@ -789,6 +836,16 @@ impl Metrics {
                     let (storage, privileges) = space_rx.borrow().clone();
                     s.host_storage(storage, isolated);
                     s.privileges = privileges;
+                    s.cpu_limit = quota;
+                    {
+                        let older = self.latest.borrow();
+                        s.capacity_since = older.capacity_since;
+                        if older.ts > 0 && older.logical_cpus != s.logical_cpus {
+                            s.capacity_since = s.ts;
+                            s.usage.cpu = None;
+                        }
+                    }
+                    s.discovery = self.discovery.read().await.clone();
                     s.inventory_version = self.inventory_version.load(Ordering::Acquire);
                     host = raw.host.clone();
                     let minute = s.ts / 60 * 60;
@@ -836,6 +893,13 @@ impl Metrics {
                         }
                     }
                     batch.add(&s, &raw, previous.as_ref());
+                    {
+                        let mut windows = self.windows.write().await;
+                        while windows.len() >= 120 {
+                            windows.pop_front();
+                        }
+                        windows.push_back(intervals::Window::from_sample(&s, &raw.recorded));
+                    }
                     previous = Some(raw);
                     {
                         let mut q = self.recent.write().await;
@@ -844,7 +908,7 @@ impl Metrics {
                         }
                         q.push_back(Point {
                             ts: s.ts,
-                            step: 10,
+                            step: s.interval.unwrap_or(10.).round().clamp(1., 35.) as i64,
                             usage: s.usage.clone(),
                             cpu_max: s.usage.cpu,
                             ram_max: s.usage.ram,
@@ -913,7 +977,7 @@ impl Metrics {
                 b.values.get(&id).map(|v| {
                     json!([
                         b.ts,
-                        v.cpu.mean(),
+                        v.comparable_cpu(),
                         v.ram.mean().map(|n| n as i64),
                         v.disk.mean().map(|n| n as i64),
                         v.rx.count(),
@@ -1371,6 +1435,35 @@ mod tests {
             1200
         );
         Ok(())
+    }
+    #[test]
+    fn one_process_tick_delta_has_one_base_and_does_not_invent_zero() {
+        // SAFETY: sysconf has no pointer arguments.
+        let rate = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+        let start = Instant::now();
+        let raw = |elapsed, ticks| Raw {
+            stamp: start + std::time::Duration::from_secs(elapsed),
+            snapshot: Snapshot {
+                logical_cpus: 4,
+                ..Default::default()
+            },
+            host: Host::default(),
+            sys: Cpu::default(),
+            usage: Counters::default(),
+            net: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            recorded: Default::default(),
+            proc_ticks: ticks,
+        };
+        let before = raw(0, Some(12 * rate));
+        for (used, host) in [(0, 0.), (2, 100. / 120.), (60, 25.)] {
+            let after = raw(60, Some((12 + used) * rate)).compare(Some(&before));
+            assert_eq!(after.interval, Some(60.));
+            assert!((after.overhead.unwrap() / after.logical_cpus as f64 - host).abs() < 0.000001);
+        }
+        assert_eq!(raw(60, None).compare(Some(&before)).overhead, None);
+        assert_eq!(raw(60, Some(0)).compare(Some(&before)).overhead, None);
+        assert_eq!(raw(60, Some(1)).compare(None).overhead, None);
     }
     #[test]
     fn cpu_idle_and_device_deltas() {

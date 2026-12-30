@@ -114,7 +114,8 @@ const canManage = (s) =>
     (s.manage && can('service-restart', s.id)));
 const currentServer = () => nodeName(server() || { id: state.node });
 let scope, back, menuSubject;
-let grouped = false;
+let grouped = false,
+  standalone = false;
 const expanded = new Set();
 const groupMode = () => filter === 'docker' && grouped;
 const positions = new Map();
@@ -123,6 +124,7 @@ function clearServices() {
   inventory = scope = back = menuSubject = sort = undefined;
   positions.clear();
   grouped = false;
+  standalone = false;
   expanded.clear();
   query = '';
 }
@@ -202,7 +204,9 @@ function noRows() {
   if (docker?.complete === false && filter !== 'systemd')
     return 'В полученной части списка совпадений нет.';
   return filter === 'docker' && !query && docker?.complete
-    ? 'Контейнеров нет.'
+    ? standalone
+      ? 'Отдельных контейнеров нет.'
+      : 'Контейнеров нет.'
     : 'Подходящих служб не найдено.';
 }
 async function loadInventory(signal, manual = false) {
@@ -280,6 +284,7 @@ function renderList() {
         filter === s.kind ||
         (filter === 'selected' && s.monitor) ||
         (filter === 'running' && s.running)) &&
+      !(filter === 'docker' && standalone && s.stack) &&
       serviceMatches(s, query),
   );
   const renderRow = (s) =>
@@ -421,6 +426,15 @@ export async function services(signal) {
     }
   }
   filter = ['selected', 'running', 'systemd', 'docker'].includes(state.id) ? state.id : 'all';
+  if (
+    (filter === 'docker' && ['flat', 'groups', 'standalone'].includes(state.tab)) ||
+    (filter === 'systemd' && state.tab === 'discovery')
+  ) {
+    grouped = state.tab === 'groups';
+    standalone = state.tab === 'standalone';
+    query = '';
+    back = undefined;
+  } else if (filter === 'docker' && !back) standalone = false;
   if (back?.filter === filter && positions.has(filter)) ({ query, sort } = positions.get(filter));
   const controls = tabs(
     'Сервисы',
@@ -525,13 +539,19 @@ function paintMode() {
       [
         ['flat', 'Все по отдельности'],
         ['groups', 'По проектам'],
+        ['standalone', 'Отдельные'],
       ],
-      grouped ? 'groups' : 'flat',
+      standalone ? 'standalone' : grouped ? 'groups' : 'flat',
     ),
   );
 }
 on('docker-mode', (id) => {
   grouped = id === 'groups';
+  standalone = id === 'standalone';
+  if (state.tab) {
+    state.tab = '';
+    history.replaceState(history.state, '', '#services/docker');
+  }
   paintMode();
   renderList();
 });

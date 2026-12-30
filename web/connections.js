@@ -54,7 +54,7 @@ export function sourceManager() {
       >
     </div>
     <div class="actions">
-      ${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'SSH-ключ проекта')}${button('source-profiles', 'Все подключения')}
+      ${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'Ключ репозитория Git')}${button('source-profiles', 'Все подключения')}
     </div>
   </div>`;
 }
@@ -64,7 +64,7 @@ export function linkFields(kind) {
     ? html`<div class="col" id="git-grants">
         <div class="actions">
           ${button('git-connect', 'Добавить доступ', { symbol: 'plus' })}
-          ${button('deploy-key', 'SSH-ключ проекта', { symbol: 'lock' })}
+          ${button('deploy-key', 'Ключ репозитория Git', { symbol: 'lock' })}
           ${button('git-saved', 'Подключения')} ${button('git-refs', 'Ветки и теги')}
         </div>
         <small data-git-status class="break"></small>
@@ -357,7 +357,7 @@ function keySetup(f, initial = '', previous = null) {
   const original = initial ? gitURL(initial) : '';
   const provider = original ? guess(new URL(original).hostname) : 'github';
   dialog(
-    'SSH-ключ для одного репозитория',
+    'Ключ репозитория Git · SSH',
     form(
       'create-git-key',
       html`
@@ -388,6 +388,7 @@ function keySetup(f, initial = '', previous = null) {
   );
   const d = $('[data-form=create-git-key]');
   forms.set(d, { f, nodes });
+  d.elements.url.focus();
   function update() {
     const area = d.querySelector('[data-ssh-result]');
     if (!d.elements.url.value.trim()) return paint(area, html``);
@@ -973,7 +974,7 @@ async function profiles(f, kind = '') {
               ${f ? 'Нет подходящих подключений на выбранных серверах. Добавьте доступ в мастере.' : 'Сохранённых подключений пока нет.'}
             </p>`
       }
-      ${kind !== 'registry' ? html`<div class="actions">${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'SSH-ключ проекта')}</div>` : ''}
+      ${kind !== 'registry' ? html`<div class="actions">${button('github-account', 'Подключить GitHub', { symbol: 'branch' })}${button('deploy-key', 'Ключ репозитория Git')}</div>` : ''}
       ${
         !f
           ? html`<div class="actions">

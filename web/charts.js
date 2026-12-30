@@ -12,7 +12,7 @@ import {
 } from './components.js';
 import { state, refresh, go, call } from './client.js';
 import { PlotProbe } from './plot.js';
-import { appendSample, timeline, missingInterval, restoreSamples } from './history.js';
+import { appendSample, timeline, missingInterval, restoreSamples, windowAt } from './history.js';
 
 const percent = (n) => (n == null ? '—' : number(n) + '%');
 const speed = (n) => (n == null ? '—' : number(n / 125000, 3) + ' Мбит/с');
@@ -113,11 +113,16 @@ export function metricCards(s) {
   });
   return html`<div class="${compact ? 'card summary' : 'metrics'}">${cards}</div>`;
 }
-let selected;
+let selected, pinned;
+for (const event of ['server-changing', 'signed-out'])
+  window.addEventListener(event, () => {
+    pinned = selected = undefined;
+  });
 const chartScope = (key) => [state.node, state.route, state.id, state.tab, key].join('/');
 on('chart-events', (key) => {
   const target = ['project-metrics', 'workload'].includes(state.route) ? state.id : 'host';
-  const instant = selected?.scope === chartScope(key) ? selected.ts : Math.floor(Date.now() / 1000);
+  const anchor = pinned?.scope === chartScope(key) ? pinned : selected;
+  const instant = anchor?.scope === chartScope(key) ? anchor.ts : Math.floor(Date.now() / 1000);
   go('events', target, String(instant));
 });
 export function detailChart(key, points) {
@@ -143,7 +148,7 @@ export function detailChart(key, points) {
         ? html`<div class="actions">
             ${button('chart-events', 'События рядом с точкой', { id: key, symbol: 'events' })}
             <small data-cursor
-              >${selected?.scope === chartScope(key) ? stamp(selected.ts) : 'Выберите время на графике'}</small
+              >${pinned?.scope === chartScope(key) ? stamp(pinned.ts) : selected?.scope === chartScope(key) ? stamp(selected.ts) : 'Выберите время на графике'}</small
             >
           </div>`
         : ''
@@ -217,13 +222,26 @@ export function draw(svg, samples, key, mini = false) {
         />`;
     })}`,
   );
+  const liveCpu = !mini && key === 'cpu' && state.route === 'monitor';
   PlotProbe.attach(svg, {
+    commit: liveCpu
+      ? (i) => {
+          const p = points[i],
+            ts = p.gap ? Math.floor((p.from + p.to) / 2) : p.ts;
+          pinned = { scope: chartScope(key), ts, point: p };
+          const caption = svg
+            .closest('.history-plot')
+            ?.parentElement?.querySelector('[data-cursor]');
+          if (caption) caption.textContent = stamp(ts);
+          svg.dispatchEvent(new CustomEvent('cpu-point', { bubbles: true, detail: p }));
+        }
+      : undefined,
     select: (i) => {
       const sample = points[i];
       const ts = sample.gap ? Math.floor((sample.from + sample.to) / 2) : sample.ts;
       selected = { scope: chartScope(key), ts };
       const caption = svg.closest('.history-plot')?.parentElement?.querySelector('[data-cursor]');
-      if (caption) caption.textContent = stamp(ts);
+      if (caption) caption.textContent = stamp(pinned?.scope === chartScope(key) ? pinned.ts : ts);
     },
     lines,
     mini,
@@ -238,6 +256,16 @@ export function draw(svg, samples, key, mini = false) {
           stamp(points[i].to, state.range > 3600)
         : stamp(points[i].ts, state.range > 3600),
   });
+}
+export function restoreCpuPoint(points) {
+  if (pinned?.scope !== chartScope('cpu')) return;
+  const p = windowAt(points, pinned.ts, pinned.point, state.range);
+  if (!p) {
+    selected = pinned = undefined;
+    const caption = document.querySelector('#detail [data-cursor]');
+    if (caption) caption.textContent = 'Выберите время на графике';
+  }
+  return p;
 }
 export function renderCharts(points, root = document) {
   root

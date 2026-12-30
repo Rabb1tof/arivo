@@ -175,6 +175,7 @@ impl Node {
                 | "proxy"
                 | "proxy-ca"
                 | "history"
+                | "cpu-interval"
                 | "traffic"
                 | "events"
                 | "timeline"
@@ -1074,6 +1075,7 @@ impl Node {
                 Ok(json!(true))
             }
             "overview" => Ok(serde_json::to_value(self.metrics.latest.borrow().as_ref())?),
+            "cpu-interval" => self.metrics.interval(&data).await,
             "history" => Ok(serde_json::to_value(
                 self.metrics
                     .history(
@@ -1125,7 +1127,8 @@ impl Node {
                     .saturating_sub(1);
                 let status = self.metrics.latest.borrow().clone();
                 Ok(
-                    json!({"rss":status.rss,"peak":status.peak,"cpu":status.overhead,
+                    json!({"rss":status.rss,"peak":status.peak,"cpu":status.overhead,"overhead":status.overhead,
+                        "interval":status.interval,"logical_cpus":status.logical_cpus,"cpu_limit":status.cpu_limit,
                         "fd":fd,"db":size("arivo.sqlite"),"wal":size("arivo.sqlite-wal"),
                         "subscribers":self.metrics.latest.receiver_count(),"version":env!("CARGO_PKG_VERSION"),
                         "sampled":status.ts,"ts":now(),"broker":self.broker.enabled()}),

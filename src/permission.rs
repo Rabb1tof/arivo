@@ -1840,6 +1840,9 @@ impl Policy {
             })
     }
     pub(crate) fn filter_metrics(&self, node: &str, snapshot: &mut Value) {
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.remove("discovery");
+        }
         if let Some(services) = snapshot.get_mut("services").and_then(Value::as_object_mut) {
             services.retain(|id, _| self.metric_visible(node, id));
         }

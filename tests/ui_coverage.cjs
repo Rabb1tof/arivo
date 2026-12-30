@@ -9,6 +9,7 @@ const controlled = [
   'docker-browser',
   'source-logs',
   'diagnostics',
+  'server-observation',
   'navigation-controls',
   'operations-review-controls',
   'ssh-identity-controls',

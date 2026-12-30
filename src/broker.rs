@@ -134,6 +134,9 @@ pub enum Task {
         fingerprint: String,
     },
     SystemUnits,
+    BootSources {
+        names: Vec<String>,
+    },
     Routes,
     RefreshRoutes,
     Network {
@@ -874,6 +877,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             destination,
         } => Ok(json!(crate::peer::gateway_peer(source, destination))),
         Task::SystemUnits => crate::services::host_units().await,
+        Task::BootSources { names } => crate::startup::mechanisms(names).await,
         Task::SelectedCleanup {
             rules,
             confirm,

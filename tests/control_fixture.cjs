@@ -174,6 +174,14 @@ async function fixture(page) {
     Object.defineProperty(navigator, 'clipboard', {
       value: {
         writeText: async (value) => {
+          if (
+            value === document.querySelector('#agent-install-command')?.textContent &&
+            value.endsWith('sudo arivo join --control --updates') &&
+            !value.includes('test-invitation')
+          ) {
+            document.documentElement.dataset.commandCopy = 'ok';
+            return;
+          }
           if (value !== 'test-invitation') throw Error('Wrong invitation');
           document.documentElement.dataset.copy = 'ok';
         },

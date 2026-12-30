@@ -23,8 +23,18 @@ import {
 import { state, call, panel, go, refresh } from './client.js';
 import { serverActions } from './server-nav.js';
 import { availability, attention } from './availability.js';
-import { metricCards, detailChart, renderCharts, series, addPoint, rangePicker } from './charts.js';
+import {
+  metricCards,
+  detailChart,
+  renderCharts,
+  series,
+  addPoint,
+  rangePicker,
+  restoreCpuPoint,
+} from './charts.js';
 import { PlotProbe } from './plot.js';
+import { cpuShares } from './history.js';
+import { nodeName } from './targets.js';
 import { eventList, securityStrip } from './audit.js';
 import { timeline } from './timeline.js';
 import { showScene, appearanceSettings } from './appearance.js';
@@ -126,6 +136,18 @@ export async function overview(signal) {
         ? html`<section class="card pad">
             ${heading(series[state.metric][0], html`<small id="sample-time">${stamp(s.ts)}</small>`)}
             <div id="detail">${detailChart(state.metric, points)}</div>
+            ${
+              state.metric === 'cpu'
+                ? html`<div class="col tight mt" id="cpu-detail">
+                    <small
+                      >Нажмите на график или выберите точку стрелками и нажмите Enter. В отчёте
+                      используются только измерения выбранного интервала.</small
+                    >
+                    <div id="cpu-window" aria-live="polite"></div>
+                    <div>${button('go', 'Нагрузка Arivo', { id: 'usage', symbol: 'monitor' })}</div>
+                  </div>`
+                : ''
+            }
             ${state.metric === 'net' ? html`<div class="row mt"><span style="color:var(--graph3)">Входящий</span><span style="color:var(--graph4)">Исходящий</span></div>` : ''}
           </section>`
         : ''
@@ -133,7 +155,8 @@ export async function overview(signal) {
     ${monitor ? '' : securityStrip(accessSummary)}
     ${checks ? attention(projects, checks.items) : ''}
     <section id="home-projects">
-      ${heading('Проекты', primary('go', 'Развернуть', 'plus', 'deploy'))} ${projectTable(projects)}
+      ${heading(monitor ? 'Сейчас · проекты' : 'Проекты', primary('go', 'Развернуть', 'plus', 'deploy'))}
+      ${projectTable(projects)}
     </section>
     ${monitor ? card('Состояние системы', html`<div id="host-details">${hostDetails(s)}</div>`) : card('Последние события', eventList(events.slice(0, 4)), eventButton)} `;
   return {
@@ -142,6 +165,7 @@ export async function overview(signal) {
       showScene();
       projectNumbers(projects, s);
       renderCharts(points);
+      if (monitor && state.metric === 'cpu') attachCpu(points, signal);
     },
     update(next) {
       addPoint(points, next, signal);
@@ -178,18 +202,141 @@ export function appearance() {
     </div>`,
   };
 }
+function attachCpu(points, signal) {
+  let generation = 0,
+    request;
+  const node = state.node;
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const box = $('#cpu-window');
+  async function show(p) {
+    request?.abort();
+    request = new AbortController();
+    const ticket = ++generation;
+    if (p.gap || p.cpu == null) {
+      paint(
+        box,
+        html`<p class="warn">
+          Нет измерений · ${stamp(p.from || p.ts)} — ${stamp(p.to || p.ts)} · ${zone}. Причину
+          нагрузки установить нельзя.
+        </p>`,
+      );
+      return;
+    }
+    const modern = state.snapshot?.logical_cpus > 0;
+    if (p.unknownDuration || (!modern && p.step < 60)) {
+      paint(
+        box,
+        html`<p>
+          ${stamp(p.ts)} · ${zone} · ${number(p.cpu, 2)}% сервера. Длительность замера неизвестна.
+          Обновите агент для сравнения с историей служб.
+        </p>`,
+      );
+      return;
+    }
+    const sample = p.sample || p.step < 60;
+    const from = sample ? p.ts - p.step : p.ts,
+      to = sample ? p.ts : p.ts + p.step;
+    const duration = p.interval || p.step;
+    const text = html`<b>${stamp(from)} — ${stamp(to)} · ${zone}</b>
+      <span
+        >Среднее за ${number(duration, 2)} с · ${number(p.cpu, 2)}% сервера ·
+        ${sample ? 'замер' : 'среднее с учётом длительности измерений'}</span
+      >`;
+    paint(box, html`<div class="col tight">${text}<small>Сверяем историю служб…</small></div>`);
+    const allowed = !state.member || state.access?.role === 'owner';
+    const result =
+      allowed && modern
+        ? await call(
+            'cpu-interval',
+            { ts: p.ts, step: p.step, sample: !!sample },
+            request.signal,
+            node,
+          ).catch(() => null)
+        : null;
+    if (signal.aborted || node !== state.node || ticket !== generation || !box.isConnected) return;
+    // The open minute can change during a flush. A new measurement cannot
+    // explain a different point that was already shown.
+    const changed = result?.cpu != null && Math.abs(result.cpu - p.cpu) > 0.000001;
+    const data = changed ? null : result;
+    const values = data?.items || [];
+    paint(
+      box,
+      html`<div class="col tight">
+        ${text}
+        ${data?.seconds > 0 ? html`<small>Охват · ${number(data.seconds, 2)} с · ${data.cores} vCPU · ${sample ? 'измерений' : 'интервалов'} · ${data.samples}</small>` : ''}
+        ${
+          values.length
+            ? html`<div>Сопоставимая история служб · ${data.recorded}</div>
+                ${facts(values.map((row) => [row.id, row.host == null ? '—' : number(row.host, 2) + '% сервера']))}`
+            : html`<span
+                >${changed ? 'Измерение обновилось. Выберите точку заново.' : allowed ? 'Нет сопоставимой истории служб.' : 'Историю потребителей может открыть владелец.'}
+                Текущие показания не объясняют прошлый пик.</span
+              >`
+        }
+        <small
+          >${data?.partial ? 'Неполная выборка. ' : ''}В показателях учтены только службы с историей
+          за этот интервал. Доли не включают общую строку проекта. Включить историю на будущее можно
+          в настройках сервиса.</small
+        >
+        <div>${button('go', 'Открыть сервисы', { id: 'services' })}</div>
+      </div>`,
+    );
+  }
+  signal.addEventListener('abort', () => request?.abort(), { once: true });
+  $('#detail').addEventListener('cpu-point', (e) => show(e.detail));
+  const saved = restoreCpuPoint(points);
+  if (saved) void show(saved);
+}
 function overhead(s) {
-  return facts([
-    ['Текущая память RSS', bytes(s.rss, 2)],
-    ['Пиковая память процесса', bytes(s.peak, 2)],
-    ['Загрузка одного ядра', s.overhead == null ? '—' : number(s.overhead, 3) + '%'],
-  ]);
+  const node = state.nodes.find((n) => n.id === state.node);
+  const local = state.node === 'local';
+  const elapsed = s.interval;
+  const cpu = s.overhead ?? (s.sampled ? s.cpu : null);
+  const percent = (v) => (Number.isFinite(v) ? number(v, 3) + '%' : '—');
+  const memory = (v) => (v == null ? '—' : bytes(v, 2));
+  const cost = Number.isFinite(cpu) && elapsed > 0 ? (cpu * elapsed) / 100 : null;
+  const shares = cpuShares(cost, elapsed, s.logical_cpus);
+  return html`<div class="col">
+    ${facts([
+      ['Сервер', nodeName(node)],
+      [
+        'Замер',
+        elapsed > 0
+          ? stamp(s.sampled || s.ts) + ' · ' + number(elapsed, 2) + ' с'
+          : 'Период неизвестен',
+      ],
+      [
+        local ? 'Процесс панели · доля одного ядра' : 'Процесс агента · доля одного ядра',
+        percent(cpu),
+      ],
+      ['Доля сервера', percent(shares?.host)],
+      [
+        'Лимит CPU процесса при запуске',
+        s.cpu_limit ? number(s.cpu_limit, 2) + ' ядра' : 'Ограничение не обнаружено или неизвестно',
+      ],
+      ['Текущая память RSS процесса', memory(s.rss)],
+      ['Пиковая память процесса', memory(s.peak)],
+      ['Исполнитель за тот же интервал', 'Нет данных'],
+    ])}
+    <details>
+      <summary>Как считается</summary>
+      <p>
+        ${local ? 'Панель измеряется один раз. Отдельный агент на другом узле сюда не входит.' : 'Показан только процесс агента выбранного сервера. Панель измеряется на своём узле.'}
+        Короткоживущий исполнитель, Docker и другие службы не включены в счётчик процесса.
+      </p>
+      ${shares ? html`<p>${number(cost, 4)} CPU·с / (${s.logical_cpus} vCPU × ${number(elapsed, 2)} с) = ${percent(shares.host)}. Доля рассчитана по всем логическим процессорам сервера, возможная квота процесса показана отдельно.</p>` : ''}
+      <p>
+        Пример без квот. За 60 с на четырёх vCPU доступно 240 CPU·с. Затраты 2 CPU·с дают 0,83%
+        сервера или 3,33% одного ядра. Затраты 60 CPU·с дают 25% сервера.
+      </p>
+    </details>
+  </div>`;
 }
 export async function usage(signal) {
   const info = await call('usage', {}, signal);
   return {
     view: html`<div class="split">
-      ${card('Arivo ' + info.version, html`<div id="overhead">${overhead(info)}</div>`, iconButton('retry', 'Обновить', 'rotate'), 'Измерения процесса панели. Программы, запущенные в отдельных процессах, учитываются отдельно.')}
+      ${card('Arivo ' + info.version, html`<div id="overhead">${overhead(info)}</div>`, iconButton('retry', 'Обновить', 'rotate'), 'Данные одного процесса на выбранном сервере. Память других служб в показания не входит.')}
       ${card(
         'Хранилище и подключения',
         facts([
@@ -202,7 +349,12 @@ export async function usage(signal) {
       )}
     </div>`,
     update(s) {
-      paint('#overhead', overhead(s));
+      const box = $('#overhead');
+      const opened = box.querySelector('details')?.open;
+      const focused = document.activeElement === box.querySelector('summary');
+      paint(box, overhead(s));
+      if (opened) box.querySelector('details').open = true;
+      if (focused) box.querySelector('summary').focus({ preventScroll: true });
     },
   };
 }

@@ -451,3 +451,79 @@
     gap: 4px;
   }
 }
+
+@media (min-width: 981px) {
+  #head:has(.starter-actions) {
+    height: auto;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+  #head:has(.starter-actions) .pagebar {
+    min-height: 76px;
+  }
+}
+.boot-rows b,
+.boot-rows small {
+  display: block;
+}
+.boot-rows {
+  max-height: 34dvh;
+  overflow: auto;
+}
+.boot-rows [hidden] {
+  display: none;
+}
+.boot-plan summary {
+  cursor: pointer;
+  padding: 9px 0;
+}
+#arivo-release-heading:focus {
+  outline: 2px solid var(--identity);
+  outline-offset: 6px;
+  border-radius: 4px;
+}
+.server-discovery summary {
+  cursor: pointer;
+  min-height: 32px;
+}
+.server-discovery details small {
+  display: block;
+}
+@media (max-width: 560px) {
+  #docker-mode .seg {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  #docker-mode .seg button {
+    flex: 1;
+    min-width: 72px;
+  }
+}
+
+.starter-actions {
+  margin: 0 0 16px;
+  flex-wrap: wrap;
+  align-items: stretch;
+}
+.starter-actions .btn {
+  font-size: 0.85rem;
+  white-space: normal;
+}
+@media (max-width: 620px) {
+  .starter-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .starter-actions .btn {
+    min-height: 44px;
+    padding: 7px;
+  }
+  .starter-actions .btn svg {
+    display: none;
+  }
+  .starter-actions small {
+    grid-column: 1/-1;
+  }
+}

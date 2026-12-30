@@ -354,6 +354,7 @@ impl Limits {
             | Task::DeployTools { .. }
             | Task::ReadDeployment { .. }
             | Task::SystemUnits
+            | Task::BootSources { .. }
             | Task::Routes
             | Task::RefreshRoutes
             | Task::GatewayPeer { .. }

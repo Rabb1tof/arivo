@@ -907,6 +907,7 @@ async fn execute(
         op.name != "deployment-tasks" || data["recent"] != true,
         Denied
     );
+    ensure!(op.name != "services" || data["boot"] != true, Denied);
     if op.name == "nodes" {
         return Ok(Member::visible(&s.fleet.nodes(&s.node).await?, readers()));
     }

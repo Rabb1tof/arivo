@@ -63,6 +63,7 @@ mod ssh_diagnostics;
 mod ssh_identity;
 mod ssh_protection;
 mod ssh_terminal;
+mod startup;
 mod store;
 mod systemd;
 mod tasks;

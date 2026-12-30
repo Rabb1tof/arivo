@@ -67,6 +67,67 @@ function infrastructure(list) {
     <div class="server-grid">${list.map(nodeCard)}</div>`;
 }
 
+function discovered(n) {
+  const summary = n.snapshot?.discovery;
+  if (!n.online)
+    return html`<small
+        >${n.last_seen ? 'Последний обмен · ' + stamp(n.last_seen) : 'Время последнего обмена неизвестно'}</small
+      >${button('retry', 'Проверить подключение', { symbol: 'rotate' })}`;
+  if (!summary?.sources)
+    return html`<small
+      >Сведения о службах ещё не поступили. На старом агенте откройте «Сервисы».</small
+    >`;
+  const { docker, systemd } = summary.sources;
+  const note = (source) =>
+    source?.available
+      ? source.complete
+        ? ''
+        : ' · неполные данные'
+      : source?.at
+        ? ' · данные на ' + stamp(source.at)
+        : ' · нет данных';
+  return html`<div class="col tight server-discovery">
+    <b>Обнаружено на сервере</b>
+    ${
+      docker?.available
+        ? html`<div class="actions">
+              ${button('found-all', 'Показать контейнеры · ' + summary.containers, { id: n.id })}
+              ${button('found-compose', 'Compose · ' + summary.groups, { id: n.id })}
+              ${button('found-containers', 'Отдельные · ' + summary.standalone, { id: n.id })}
+            </div>
+            ${note(docker) ? html`<small>Список Docker${note(docker)}</small>` : ''}
+            ${summary.ungrouped ? html`<small>Движок не определён для ${summary.ungrouped} контейнеров с метками Compose. Откройте весь список.</small>` : ''}
+            ${
+              summary.ports?.length
+                ? html`<details>
+                    <summary>Публикации Docker</summary>
+                    ${summary.ports.map((p) => html`<small class="break">${p.host}/${p.protocol} · ${p.name}</small>`)}
+                  </details>`
+                : ''
+            }`
+        : html`<small
+            >Docker недоступен${note(docker)}. Проверьте наличие движка и доступ агента.</small
+          >`
+    }
+    ${systemd?.available ? button('found-units', 'Службы Linux · ' + summary.systemd + note(systemd), { id: n.id }) : html`<small>Службы Linux${note(systemd)}. Проверьте доступ к systemd.</small>`}
+    ${n.control === false ? html`<small>Наблюдение · изменения на узле запрещены</small>` : ''}
+  </div>`;
+}
+for (const [action, id, tab] of [
+  ['found-all', 'docker', 'flat'],
+  ['found-compose', 'docker', 'groups'],
+  ['found-containers', 'docker', 'standalone'],
+  ['found-units', 'systemd', 'discovery'],
+]) {
+  on(action, (node) => {
+    if (!state.nodes.find((n) => n.id === node)?.online) throw Error('Агент не подключён.');
+    if (state.node === node) go('services', id, tab);
+    else
+      window.dispatchEvent(
+        new CustomEvent('task-open', { detail: { node, route: 'services', id, tab } }),
+      );
+  });
+}
 function nodeCard(n) {
   const s = n.snapshot;
   const active = state.node === n.id;
@@ -105,7 +166,7 @@ function nodeCard(n) {
               </div>`
             : empty('Нет актуальных данных агента.')
         }
-        ${serverAccess(n)}
+        ${discovered(n)} ${serverAccess(n)}
       </div>
       <div class="col">
         ${
@@ -162,7 +223,7 @@ export async function nodes(signal) {
         if (
           grid &&
           !grid.contains(document.activeElement) &&
-          !grid.querySelector('.server-rights[open]')
+          !grid.querySelector('details[open]')
         ) {
           paint(grid, infrastructure(next));
           $('#fleet-count').textContent =
@@ -306,7 +367,8 @@ export function showAgentInvitation(result, request) {
               выполните команду подключения.</small
             >`
       }
-      <pre class="fr-cmd">${install}sudo arivo join${flags}</pre>
+      <pre class="fr-cmd" id="agent-install-command">${install}sudo arivo join${flags}</pre>
+      ${button('copy-agent-command', 'Скопировать команды установки')}
       <label class="field"
         >Действует до ${stamp(result.expires)}<textarea
           id="invitation"
@@ -324,6 +386,12 @@ ${result.code}</textarea>
   );
   if (!tunnel && known) void checkAgentPort($('#invite-ufw'), port);
 }
+on('copy-agent-command', async (_, b) => {
+  const cmd = $('#agent-install-command');
+  if (!navigator.clipboard) throw Error('Выделите команды для копирования.');
+  await navigator.clipboard.writeText(cmd.textContent);
+  b.textContent = 'Скопировано';
+});
 on('copy-invite', async (_, b) => {
   await navigator.clipboard.writeText($('#invitation').value);
   b.textContent = 'Скопировано';

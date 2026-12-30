@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendSample, timeline, closestSample, restoreSamples } from '../web/history.js';
+import {
+  appendSample,
+  timeline,
+  closestSample,
+  restoreSamples,
+  cpuShares,
+  windowAt,
+} from '../web/history.js';
 
 test('a late sample cannot replace a newer reading or duplicate its timestamp', () => {
   const values = [];
@@ -119,4 +126,61 @@ test('backfill never mixes readings from the same minute or interpolates missing
     [70, 120, 255],
   );
   assert.equal(timeline(points).points.filter((p) => p.gap).length, 1);
+});
+
+test('one core and whole machine shares use the same measured seconds and preserve zero', () => {
+  assert.equal(cpuShares(2, 60, 4).one.toFixed(2), '3.33');
+  assert.equal(cpuShares(2, 60, 4).host.toFixed(2), '0.83');
+  assert.equal(cpuShares(60, 60, 4).host, 25);
+  assert.deepEqual(cpuShares(0, 60, 4), { one: 0, host: 0 });
+  assert.equal(cpuShares(60, 30, 4).host, 50);
+  for (const input of [
+    [2, 0, 4],
+    [2, 60, 0],
+    [null, 60, 4],
+    [-1, 60, 4],
+    [Infinity, 60, 4],
+  ])
+    assert.equal(cpuShares(...input), null);
+});
+test('a pinned instant follows its recorded interval across zoom without filling gaps', () => {
+  const seconds = [
+    { ts: 620, step: 10, cpu: 12.5 },
+    { ts: 630, step: 10, cpu: 0 },
+    { ts: 800, step: 10, cpu: 0 },
+  ];
+  const minutes = [
+    { ts: 600, step: 60, cpu: 1.4 },
+    { ts: 780, step: 60, cpu: 0 },
+  ];
+  assert.equal(windowAt(seconds, 620).cpu, 12.5);
+  assert.equal(windowAt(minutes, 620).cpu, 1.4);
+  assert.equal(windowAt(minutes, 660).gap, true);
+  assert.equal(windowAt(seconds, 700).gap, true);
+  assert.equal(windowAt(seconds, 797).cpu, 0);
+  assert.equal(windowAt(minutes, 840), undefined);
+  assert.equal(windowAt(seconds, 600), undefined);
+});
+
+test('the open minute keeps the selected reading and older agents cannot imply a duration', () => {
+  const latest = { ts: 639, step: 2, cpu: 1.2, sample: true };
+  const held = { ts: 620, step: 10, cpu: 12.5 };
+  assert.equal(windowAt([latest], 620, held, 21600), held);
+  assert.equal(
+    windowAt(
+      [
+        { ts: 600, step: 60, cpu: 1.4 },
+        { ...latest, ts: 660 },
+      ],
+      620,
+      held,
+      21600,
+    ).cpu,
+    1.4,
+  );
+  assert.equal(windowAt([{ ...latest, ts: 660 }], 620, held, 21600), undefined);
+  const old = [];
+  appendSample(old, { host: {}, ts: 620, cpu: 3 }, 21600);
+  assert.equal(old[0].unknownDuration, true);
+  assert.equal(windowAt(old, 630), undefined);
 });
